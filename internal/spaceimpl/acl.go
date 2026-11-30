@@ -56,14 +56,18 @@ func (a *aclAPI) client(ctx context.Context) (aclclient.AclSpaceClient, error) {
 // on the matching row. Persist failure fails the call: the ACL invite
 // stands with a token nobody holds, and the next mint is refused as a
 // duplicate until that invite is revoked.
+//
+// The caller's context bounds the wait for the first push only: see
+// afterFirstPush.
 func (a *aclAPI) CreateInvite(ctx context.Context) (space.Invite, error) {
-	if err := ensureShareable(ctx, a.s); err != nil {
-		return space.Invite{}, err
-	}
 	cl, err := a.client(ctx)
 	if err != nil {
 		return space.Invite{}, err
 	}
+	if err := ensureShareable(ctx, a.s); err != nil {
+		return space.Invite{}, err
+	}
+	ctx = afterFirstPush(ctx)
 	res, err := cl.ReplaceInvite(ctx, aclclient.InvitePayload{
 		InviteType: aclrecordproto.AclInviteType_RequestToJoin,
 	})
@@ -88,22 +92,46 @@ func (a *aclAPI) CreateInvite(ctx context.Context) (space.Invite, error) {
 // found". This is a transient startup race on a freshly-created space,
 // so we retry with a short backoff instead of surfacing it to callers.
 func addRecordWaitingForLog(ctx context.Context, cl aclclient.AclSpaceClient, rec *consensusproto.RawRecord) error {
-	return callWaitingForLog(ctx, func() error { return cl.AddRecord(ctx, rec) })
+	return callWaitingForLog(ctx, func(ctx context.Context) error { return cl.AddRecord(ctx, rec) })
+}
+
+// afterFirstPush returns the context the steps of a sharing call run
+// under once its wait for the first push is over. The caller's context
+// ends that wait and nothing after it: a record that is published gets
+// its key stored and its accounts notified, whatever becomes of the
+// caller. The requests to the network that follow have their own limit
+// (publishTimeout).
+func afterFirstPush(ctx context.Context) context.Context {
+	return context.WithoutCancel(ctx)
+}
+
+// publishTimeout bounds one request that publishes an ACL record after
+// the first push. Such a request runs without the caller's deadline,
+// and a node that stays connected and does not answer would hold it
+// forever.
+const publishTimeout = 30 * time.Second
+
+// withPublishTimeout runs call under publishTimeout.
+func withPublishTimeout(ctx context.Context, call func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+	return call(ctx)
 }
 
 // callWaitingForLog runs an ACL publish call with the log-not-ready
 // retry described on addRecordWaitingForLog. call is re-invoked whole on
 // each attempt — for client methods without a build/publish split (e.g.
 // AddAccounts) the record is rebuilt per attempt, which is fine: prior
-// attempts were rejected, so no duplicate can land.
-func callWaitingForLog(ctx context.Context, call func() error) error {
+// attempts were rejected, so no duplicate can land. Each attempt has
+// publishTimeout.
+func callWaitingForLog(ctx context.Context, call func(ctx context.Context) error) error {
 	const (
 		maxAttempts = 35
 		backoff     = time.Second
 	)
 	var lastErr error
 	for i := 0; i < maxAttempts; i++ {
-		if err := call(); err != nil {
+		if err := withPublishTimeout(ctx, call); err != nil {
 			lastErr = err
 			if !isLogNotReady(err) {
 				return err
@@ -374,12 +402,17 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 			return err
 		}
 	}
+	cl, err := a.client(ctx)
+	if err != nil {
+		return err
+	}
 	// Same precondition as CreateInvite: the ACL record is rejected until
 	// the coordinator knows the space ("space not exists" / log not
 	// found), so register it shareable first. Idempotent + retried.
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return err
 	}
+	ctx = afterFirstPush(ctx)
 	out := make([]list.AccountAdd, 0, len(accounts))
 	for i, m := range accounts {
 		pk, err := decodeIdentity(m.Identity)
@@ -403,11 +436,7 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 		}
 		out = append(out, add)
 	}
-	cl, err := a.client(ctx)
-	if err != nil {
-		return err
-	}
-	if err := callWaitingForLog(ctx, func() error {
+	if err := callWaitingForLog(ctx, func(ctx context.Context) error {
 		return cl.AddAccounts(ctx, list.AccountsAddPayload{Additions: out})
 	}); err != nil {
 		return err
@@ -485,6 +514,10 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
 			return space.Invite{SpaceId: a.s.id, InviteKey: guestKey, Kind: space.InviteKindGuest}, nil
 		}
 	}
+	cl, err := a.client(ctx)
+	if err != nil {
+		return space.Invite{}, err
+	}
 	// Same publish preconditions as AddAccounts: coordinator must know
 	// the space, consensus log must exist. No metadata and no inbox
 	// notification — the guest identity is synthetic, nobody's device
@@ -492,18 +525,15 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return space.Invite{}, err
 	}
-	if err := a.removeAllGuestIdentities(ctx); err != nil {
+	ctx = afterFirstPush(ctx)
+	if err := withPublishTimeout(ctx, a.removeAllGuestIdentities); err != nil {
 		return space.Invite{}, err
 	}
 	guestKey, _, err := crypto.GenerateRandomEd25519KeyPair()
 	if err != nil {
 		return space.Invite{}, fmt.Errorf("acl: guest key: %w", err)
 	}
-	cl, err := a.client(ctx)
-	if err != nil {
-		return space.Invite{}, err
-	}
-	if err := callWaitingForLog(ctx, func() error {
+	if err := callWaitingForLog(ctx, func(ctx context.Context) error {
 		return cl.AddAccounts(ctx, list.AccountsAddPayload{Additions: []list.AccountAdd{{
 			Identity:    guestKey.GetPublic(),
 			Permissions: list.AclPermissionsGuest,

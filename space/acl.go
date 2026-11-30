@@ -86,13 +86,18 @@ var (
 // space on the network. For a space the coordinator does not know yet
 // they wait for its first push, and return ErrSpaceUnknown when it has
 // not landed in time: after their own wait, or when the caller's
-// context ends during it, with the context's error in the chain. A
-// context that ends in a later step keeps its own error. A child space
-// the coordinator refused to sign (SpaceInfo.Refusal) is not waited
-// for: CreateInvite and AddAccounts return the error of that refusal,
-// one of ErrParentSpaceNotAvailable, ErrParentSpaceDeleted,
-// ErrParentSpaceInvalid, ErrParentPermissionDenied and
-// ErrChildSpacesLimitReached.
+// context ends during it, with the context's error in the chain and
+// nothing published. A child space the coordinator refused to sign
+// (SpaceInfo.Refusal) is not waited for: CreateInvite and AddAccounts
+// return the error of that refusal, one of ErrParentSpaceNotAvailable,
+// ErrParentSpaceDeleted, ErrParentSpaceInvalid,
+// ErrParentPermissionDenied and ErrChildSpacesLimitReached.
+//
+// The caller's context bounds that wait and nothing after it. Once the
+// wait is over the three calls run to their end whatever becomes of the
+// context, so a deadline never leaves a published record without its
+// stored key or its notifications. Each request that publishes then has
+// 30 seconds of its own.
 //
 // An organization and its spaces have no guest role: ErrNoGuestRole.
 type ACL interface {

@@ -376,12 +376,17 @@ func (f *fakeNodeClient) set(fn func()) {
 	fn()
 }
 
+// AclAddRecord takes no record on a context that has ended, as a
+// transport does.
 func (f *fakeNodeClient) AclAddRecord(ctx context.Context, spaceId string, rec *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
 	f.mu.Lock()
 	add := f.add
 	f.mu.Unlock()
 	if add == nil {
 		return f.NodeClient.AclAddRecord(ctx, spaceId, rec)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return add(spaceId, rec)
 }
@@ -3398,26 +3403,98 @@ func TestSDK_Sharing_WaitsForTheFirstPush(t *testing.T) {
 	}
 }
 
+// sharingCalls are the calls that wait for the first push of a space,
+// each with the check that its result is complete: the record is in
+// the ACL, and its key is stored or its account queued for a
+// notification.
+type sharingCall struct {
+	name     string
+	call     func(ctx context.Context) error
+	complete func(t *testing.T)
+}
+
+func sharingCalls(ctx context.Context, sdk *SDK, sp space.Space) []sharingCall {
+	added := ""
+	row := func(t *testing.T) techspace.SpaceIndexRecord {
+		t.Helper()
+		rec, ok := sdk.tsp.Get(ctx, sp.Id())
+		require.True(t, ok)
+		return rec
+	}
+	state := func(t *testing.T, read func(*list.AclState)) {
+		t.Helper()
+		handle, err := sdk.app.GetSpace(ctx, sp.Id())
+		require.NoError(t, err)
+		acl := handle.Inner().Acl()
+		acl.RLock()
+		defer acl.RUnlock()
+		read(acl.AclState())
+	}
+	return []sharingCall{
+		{"CreateInvite", func(ctx context.Context) error {
+			_, err := sp.ACL().CreateInvite(ctx)
+			return err
+		}, func(t *testing.T) {
+			state(t, func(st *list.AclState) { assert.Len(t, st.InviteIds(), 1, "the invite is on the ACL") })
+			assert.NotEmpty(t, row(t).IssuedInviteKey(techspace.IssuedKeyMember), "and its key is stored")
+		}},
+		{"AddAccounts", func(ctx context.Context) error {
+			keys, err := accountdata.NewRandom()
+			if err != nil {
+				return err
+			}
+			added = keys.SignKey.GetPublic().Account()
+			return sp.ACL().AddAccounts(ctx, []space.MemberAdd{{Identity: added, Permission: space.PermissionWriter}})
+		}, func(t *testing.T) {
+			pk, err := crypto.DecodeAccountAddress(added)
+			require.NoError(t, err)
+			state(t, func(st *list.AclState) { assert.True(t, st.Permissions(pk).CanWrite(), "the account is a member") })
+			assert.Contains(t, row(t).InviteNotifyPending, added, "and is queued for its notification")
+		}},
+		{"CreateGuestKey", func(ctx context.Context) error {
+			_, err := sp.ACL().CreateGuestKey(ctx)
+			return err
+		}, func(t *testing.T) {
+			state(t, func(st *list.AclState) {
+				guests := 0
+				for _, acc := range st.CurrentAccounts() {
+					if acc.Permissions.IsGuest() {
+						guests++
+					}
+				}
+				assert.Equal(t, 1, guests, "the guest identity is on the ACL")
+			})
+			assert.NotEmpty(t, row(t).IssuedInviteKey(techspace.IssuedKeyGuest), "and its key is stored")
+		}},
+	}
+}
+
 // A caller whose context ends while a sharing call waits for the first
 // push of the space reads ErrSpaceUnknown, with the context's error in
-// the chain: the space is not pushed yet. A context that ends in a
-// later step of the call keeps its own error.
+// the chain: the space is not pushed yet. Nothing is published.
 func TestSDK_Sharing_ContextEndsInTheWaitForTheFirstPush(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	net := installFakeNetwork(t)
 	net.coord.shareable = func(string) error { return coordinatorproto.ErrSpaceNotExists }
+	var posted atomic.Int32
+	net.nodes.add = func(string, *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+		posted.Add(1)
+		return nil, errors.New("no record is expected")
+	}
 	sdk := openChildTestSDK(t, ctx, t.TempDir())
 	defer func() { _ = sdk.Close() }()
 	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Not pushed yet"})
 	require.NoError(t, err)
 
 	// The context ends between two requests of the wait.
-	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer stop()
-	_, err = sp.ACL().CreateInvite(short)
-	require.ErrorIs(t, err, space.ErrSpaceUnknown)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	for _, c := range sharingCalls(ctx, sdk, sp) {
+		short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+		err := c.call(short)
+		stop()
+		require.ErrorIs(t, err, space.ErrSpaceUnknown, c.name)
+		require.ErrorIs(t, err, context.DeadlineExceeded, c.name)
+	}
 
 	// It ends during a request of the wait: the coordinator answered
 	// "not known" before, and the next request is cut off.
@@ -3438,21 +3515,56 @@ func TestSDK_Sharing_ContextEndsInTheWaitForTheFirstPush(t *testing.T) {
 	restore()
 	require.ErrorIs(t, err, space.ErrSpaceUnknown)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	net.coord.set(func() { net.coord.shareable = func(string) error { return nil } })
 
-	// The coordinator knows the space, and the context ends while the
-	// record is posted.
-	posting, stop := context.WithTimeout(ctx, 300*time.Millisecond)
-	defer stop()
-	net.nodes.set(func() {
-		net.nodes.add = func(string, *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
-			<-posting.Done()
-			return nil, posting.Err()
-		}
-	})
-	_, err = sp.ACL().CreateInvite(posting)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotErrorIs(t, err, space.ErrSpaceUnknown)
+	assert.Zero(t, posted.Load(), "no record is published")
+	rec, ok := sdk.tsp.Get(ctx, sp.Id())
+	require.True(t, ok)
+	assert.Empty(t, rec.IssuedInviteKey(techspace.IssuedKeyMember))
+	assert.Empty(t, rec.IssuedInviteKey(techspace.IssuedKeyGuest))
+	assert.Empty(t, rec.InviteNotifyPending)
+}
+
+// The caller's context bounds the wait for the first push and nothing
+// after it. A context that ends as the wait is over still yields the
+// complete result of each call: the record is published, and its key
+// is stored or its account queued for a notification.
+func TestSDK_Sharing_RunsToItsEndAfterTheWaitForTheFirstPush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	net := installFakeNetwork(t)
+	dataDir := t.TempDir()
+	cfg := childTestConfig(t, dataDir)
+	network := newTestNetworkKey(t, &cfg)
+	var posted atomic.Int32
+	net.nodes.add = func(_ string, rec *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+		posted.Add(1)
+		return network.accept(rec), nil
+	}
+	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Shared"})
+	require.NoError(t, err)
+
+	for _, c := range sharingCalls(ctx, sdk, sp) {
+		t.Run(c.name, func(t *testing.T) {
+			// The coordinator answers that it knows the space, and the
+			// caller's context ends with that answer.
+			callCtx, end := context.WithCancel(ctx)
+			defer end()
+			net.coord.set(func() {
+				net.coord.shareable = func(string) error {
+					end()
+					return nil
+				}
+			})
+			before := posted.Load()
+			require.NoError(t, c.call(callCtx))
+			require.ErrorIs(t, callCtx.Err(), context.Canceled, "the caller's context has ended")
+			assert.Equal(t, before+1, posted.Load(), "one record is published")
+			c.complete(t)
+		})
+	}
 }
 
 // Only the Owner of a space makes it shareable, and the coordinator

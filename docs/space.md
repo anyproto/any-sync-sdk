@@ -115,9 +115,13 @@ type AclSpaceClient interface {
   the coordinator does not know yet, and return `ErrSpaceUnknown` when
   it does not land in time or the caller's context ends first; nothing
   is published then. The context bounds that wait and nothing after it:
-  once the wait is over the call runs to its end, so a published record
-  always has its key stored or its accounts queued for the notification.
-  Each request that publishes then has 30 seconds of its own.
+  the caller's deadline does not cut the call once the wait is over.
+  Each request that publishes then has 30 seconds of its own. One that
+  is not answered in that time fails the call, and a record that did
+  land then stands without its key or its notifications: an invite with
+  a token nobody holds, for which the next `CreateInvite` returns
+  `ErrDuplicateInvite` until it is revoked, or an added account that is
+  a member and was not notified.
 - **Invite format.** SDK-defined: one base58 token carrying the space
   id, the invite private key minted by any-sync's `BuildInvite`, and the
   kind (member request-to-join, or guest). Not compatible with

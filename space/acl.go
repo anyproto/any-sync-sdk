@@ -93,11 +93,14 @@ var (
 // ErrParentSpaceDeleted, ErrParentSpaceInvalid,
 // ErrParentPermissionDenied and ErrChildSpacesLimitReached.
 //
-// The caller's context bounds that wait and nothing after it. Once the
-// wait is over the three calls run to their end whatever becomes of the
-// context, so a deadline never leaves a published record without its
-// stored key or its notifications. Each request that publishes then has
-// 30 seconds of its own.
+// The caller's context bounds that wait and nothing after it: once the
+// wait is over, the caller's deadline does not cut the three calls.
+// Each request that publishes then has 30 seconds of its own. One that
+// is not answered in that time fails the call, and a record that did
+// land then stands without its key or its notifications: an invite
+// with a token nobody holds, for which the next CreateInvite returns
+// ErrDuplicateInvite until it is revoked, or an added account that is
+// a member and was not notified.
 //
 // An organization and its spaces have no guest role: ErrNoGuestRole.
 type ACL interface {

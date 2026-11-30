@@ -256,20 +256,21 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 // refusalOver reports that the coordinator's status shows what a
 // recorded refusal was about: a child it would not sign is registered,
 // whichever device pushed it, and a space it would not delete for its
-// children is being deleted.
+// children is gone (remotelyGone).
 func refusalOver(refusal space.Refusal, status coordinatorproto.SpaceStatus) bool {
 	switch refusal {
 	case space.RefusalNone:
 		return false
 	case space.RefusalHasChildren:
-		return inDeletion(status)
+		return remotelyGone(status)
 	}
 	return status == coordinatorproto.SpaceStatus_SpaceStatusCreated
 }
 
 // inDeletion reports a coordinator status of a space whose deletion is
 // under way or done, a pending one included: it can be reverted, and
-// is a deletion the coordinator took all the same.
+// is a deletion the coordinator took all the same. DeleteChild asks it
+// of a space the index does not show as a child.
 func inDeletion(status coordinatorproto.SpaceStatus) bool {
 	return status == coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion || remotelyGone(status)
 }

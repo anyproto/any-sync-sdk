@@ -110,6 +110,14 @@ type AclSpaceClient interface {
   `ErrNoGuestRole` (docs/child-spaces.md § Members of a child).
   `RotationPending` reads the state a removal without a read key change
   leaves (docs/child-spaces.md).
+- **The caller's deadline on a sharing call.** `CreateInvite`,
+  `AddAccounts` and `CreateGuestKey` wait for the first push of a space
+  the coordinator does not know yet, and return `ErrSpaceUnknown` when
+  it does not land in time or the caller's context ends first; nothing
+  is published then. The context bounds that wait and nothing after it:
+  once the wait is over the call runs to its end, so a published record
+  always has its key stored or its accounts queued for the notification.
+  Each request that publishes then has 30 seconds of its own.
 - **Invite format.** SDK-defined: one base58 token carrying the space
   id, the invite private key minted by any-sync's `BuildInvite`, and the
   kind (member request-to-join, or guest). Not compatible with

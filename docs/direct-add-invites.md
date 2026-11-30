@@ -37,7 +37,9 @@ Two independent layers, as in the 1-1 design:
 ## Sender-side delivery
 
 `AddAccounts` appends each identity to `FieldInviteNotifyPending`, a
-device-local array on the space row. The invite send-retry loop
+device-local array on the space row, also when the caller's context
+ends after the ACL record is on its way (docs/space.md § ACL). The
+invite send-retry loop
 (`reconcileInviteOutbox`, shared with the 1-1 `toSend` marker) sends and
 clears each entry. A transient failure (offline, coordinator down) keeps
 the entry for the next pass; a permanent failure (undecodable identity)

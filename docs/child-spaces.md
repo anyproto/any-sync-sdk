@@ -225,8 +225,8 @@ A child with no refusal that the coordinator does not know yet is waited
 for like any new space, up to 35 s: one whose own parent is not pushed
 yet, for example. `ErrSpaceUnknown` when the push has not landed by
 then, or when the caller's context ends during the wait: the context's
-error is in the chain then. A context that ends in a later step of the
-call keeps its own error.
+error is in the chain then, and nothing is published. The caller's
+context bounds that wait only (docs/space.md § ACL).
 
 A refused child that is no longer wanted is removed with `Delete`, on
 any device of the account. A device asks for the child no more once its
@@ -500,11 +500,20 @@ An organization whose row shows the account in another role is deleted
 like any space the account does not own, with no network: `Delete`
 removes it from the account alone.
 
-An organization can be deleted with no answer from the coordinator: by a
-device whose SDK does not know the two types, and on this SDK for a row
-that has no type yet. The row reads deleted at once and the network
-delete is sent later. When the coordinator refuses it for children, the
-deleted row shows it:
+An organization can be deleted with no answer from the coordinator about
+its children, in three ways:
+
+- by a device whose SDK does not know the two types;
+- on this SDK for a row that has no type yet;
+- while the deletion of the account itself is pending
+  (`Account().RequestDeletion`): the coordinator holds the organization
+  in deletion and answers the delete with that, which settles it. After
+  `Account().RevertDeletion` the organization is active on the network
+  again.
+
+The row reads deleted at once and the network delete is sent later, by
+the deletion reconciler. When the coordinator refuses it for children,
+the deleted row shows it:
 
 ```go
 // in List: info.Status == space.StatusDeleted

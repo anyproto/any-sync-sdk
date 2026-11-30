@@ -599,8 +599,11 @@ type Service interface {
 	// A deleted organization whose delete the coordinator refuses for
 	// children reads RefusalHasChildren until they are gone (Children,
 	// DeleteChild) and the delete went through. Its row was deleted
-	// with no answer of the coordinator: by a device whose SDK does not
-	// know the type, or while the row had no type yet.
+	// with no answer of the coordinator about its children: by a device
+	// whose SDK does not know the type, while the row had no type yet,
+	// or during a pending deletion of the account that is reverted
+	// afterwards (the coordinator answers such a Delete that the space
+	// is in deletion).
 	Delete(ctx context.Context, spaceId string) error
 
 	// SetSettings patches the account-private per-space client settings

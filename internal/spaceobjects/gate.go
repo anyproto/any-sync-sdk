@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"go.uber.org/zap"
@@ -412,10 +414,16 @@ func (s *Store) postValueFor(ctx context.Context, obj *object.Object, ch *crdt.C
 // two callers can't both collect a row before either unparks it and
 // double-replay it (a replayed change re-tracks as unread if the user
 // read it between the deliveries).
+//
+// The ready changes of one object replay in the order of its tree. A
+// handler's verdict can depend on that order: a strict update lands
+// nothing on a record whose create has not applied, and an
+// author-gated delete of a record never created is rejected.
 func (s *Store) Drain(ctx context.Context) error {
 	s.drainMu.Lock()
 	defer s.drainMu.Unlock()
-	var ready []DetachedRow
+	// Pointers: a row is too wide to sort by value.
+	var ready []*DetachedRow
 	if err := s.IterDetached(ctx, func(row DetachedRow) bool {
 		all, err := s.allPendingKnown(ctx, row.Pending)
 		if err != nil || !all {
@@ -429,13 +437,25 @@ func (s *Store) Drain(ctx context.Context) error {
 		if row.Dataset != "" && !s.DatasetRegistered(row.Dataset) {
 			return true
 		}
-		ready = append(ready, row)
+		ready = append(ready, &row)
 		return true
 	}); err != nil {
 		return err
 	}
+	// The collection iterates in change-id order, which is unrelated to
+	// the tree; the order id is the change's place in it. The change id
+	// breaks a tie, so the order is total.
+	slices.SortFunc(ready, func(a, b *DetachedRow) int {
+		if c := strings.Compare(a.ObjectId, b.ObjectId); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.OrderId, b.OrderId); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ChangeId, b.ChangeId)
+	})
 	for _, row := range ready {
-		if err := s.replayParked(ctx, row); err != nil {
+		if err := s.replayParked(ctx, *row); err != nil {
 			if treeDeleted(err) || errors.Is(err, crdt.ErrInvalidChange) {
 				// The object is gone for good, or the change itself is
 				// malformed: it can never apply. The purge removes the

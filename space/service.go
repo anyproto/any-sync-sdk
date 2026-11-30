@@ -366,15 +366,18 @@ type Service interface {
 	// the same key is per-key LWW.
 	//
 	// Keys are the caller's vocabulary: non-empty, dot-free (one level
-	// under `settings` in v1). Values are scalars — string, bool, or
-	// any numeric type (stored as float64, JSON semantics). At least
-	// one set or unset entry is required; a key may not appear in both.
+	// under `settings` in v1). The key `anySpaceType` is the SDK's
+	// (SetAnySpaceType) and is refused with ErrSettingsBadKey. Values
+	// are scalars — string, bool, or any numeric type (stored as
+	// float64, JSON semantics). At least one set or unset entry is
+	// required; a key may not appear in both.
 	// The spaceId must be known to the account (any row in List,
 	// deleted included — a tombstone's settings stay editable).
 	//
 	// Read back via List / Get → SpaceInfo.Settings, or live via the
 	// raw spaces-dataset query (Query(SpaceIndexObjectId(), "spaces"))
-	// where the subtree appears under the row's `settings` field.
+	// where the subtree appears under the row's `settings` field,
+	// `anySpaceType` included.
 	SetSettings(ctx context.Context, spaceId string, set map[string]any, unset []string) error
 
 	// SetAnySpaceType gives a space the account already has its

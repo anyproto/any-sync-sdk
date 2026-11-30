@@ -34,8 +34,6 @@ func SpaceIndexSchema() schema.Dataset {
 			Description: "Space icon CID, mirrored from the in-space index."},
 		{Id: FieldSpaceType, Name: "Space type", Schema: str(), Scope: schema.ScopeSynced,
 			Description: "Application space type, mirrored from the in-space index."},
-		{Id: FieldAnySpaceType, Name: "Any space type", Schema: str(), Scope: schema.ScopeSynced,
-			Description: "What the account uses the space for; account-private."},
 		{Id: FieldRemoteStatus, Name: "Remote status", Schema: str(), Scope: schema.ScopeSynced,
 			Description: "Account-wide lifecycle: deleted, or a pending invite / join state."},
 		{Id: FieldLocalStatus, Name: "Local status", Schema: str(), Scope: schema.ScopeLocal,
@@ -60,7 +58,7 @@ func SpaceIndexSchema() schema.Dataset {
 		// only looks at the top-level head, so arbitrary client keys under
 		// `settings` are permitted by declaration.
 		{Id: FieldSettings, Name: "Settings", Schema: schema.Leaf(schema.KindObject), Scope: schema.ScopeSynced,
-			Description: "Client-owned per-space settings, merged per key."},
+			Description: "Per-space settings merged per key: the client's keys and the SDK's anySpaceType."},
 		{Id: FieldPushKeys, Name: "Push keys", Schema: schema.Leaf(schema.KindObject), Scope: schema.ScopeLocal,
 			Description: "Push-notification key material mirrored from the ACL."},
 		{Id: FieldOwnRole, Name: "Own role", Schema: str(), Scope: schema.ScopeLocal,
@@ -94,8 +92,8 @@ const SpaceIndexDataset = "spaces"
 // writers.
 const HandlerVersion = "spaceIndexHandler-v1"
 
-// Space-index record fields. The shape is hardcoded — tech space is
-// account-private; no cross-version writers to negotiate with.
+// Space-index record fields. A device on an older SDK drops a top-level
+// field its schema does not declare.
 const (
 	FieldType        = "type"
 	FieldName        = "name"
@@ -146,17 +144,6 @@ const (
 	// Distinct from FieldType (the on-wire header type): not pinned, so
 	// the watcher can mirror the converged value.
 	FieldSpaceType = "spaceType"
-	// FieldAnySpaceType (synced, account-wide) says what the account
-	// uses the space for, e.g. the space of one app. It is on the row
-	// only: the space itself carries nothing, so its other members never
-	// see it. Written with the row by Create, or on an existing row by
-	// Service.SetAnySpaceType. Plain last-writer-wins: the value is the
-	// caller's, and a set-once gate on local state would pin two
-	// concurrent values divergently. A schema that does not declare the
-	// field drops it on apply, so a device that applied the change under
-	// an older SDK holds a row without it until its tech index is next
-	// rebuilt from its changes.
-	FieldAnySpaceType = "anySpaceType"
 	// FieldOneToOneInviteState is a DEVICE-LOCAL field (schema.ScopeLocal)
 	// tracking whether this device still owes the peer an inbox
 	// notification for a 1-1 it initiated. Value "toSend" means the
@@ -190,8 +177,9 @@ const (
 	// stores them verbatim under per-key paths (settings.<key>) via
 	// Service.SetSettings, so concurrent edits to DIFFERENT keys merge
 	// instead of last-writer-wins on the whole object. SDK-owned fields
-	// stay siblings of `settings`, never inside it, and the spaceIndex
-	// mirror (SetSpaceMetadata) never touches it.
+	// stay siblings of `settings`, never inside it, with one exception:
+	// SettingsKeyAnySpaceType. The spaceIndex mirror (SetSpaceMetadata)
+	// never touches `settings`.
 	FieldSettings = "settings"
 	// FieldCreatedAt is the added-to-account time: a datetime instant,
 	// stamped by BeforeCreate from the creating change's timestamp when

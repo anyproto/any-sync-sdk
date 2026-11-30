@@ -189,6 +189,8 @@ func TestSettingsOps_Validation(t *testing.T) {
 		{"dotted set key", map[string]any{"a.b": "v"}, nil, techspace.ErrSettingsBadKey},
 		{"empty unset key", nil, []string{""}, techspace.ErrSettingsBadKey},
 		{"dotted unset key", nil, []string{"a.b"}, techspace.ErrSettingsBadKey},
+		{"the SDK's key set", map[string]any{techspace.SettingsKeyAnySpaceType: "notes"}, nil, techspace.ErrSettingsBadKey},
+		{"the SDK's key unset", nil, []string{techspace.SettingsKeyAnySpaceType}, techspace.ErrSettingsBadKey},
 		{"set and unset overlap", map[string]any{"k": "v"}, []string{"k"}, techspace.ErrSettingsKeyOverlap},
 		{"unsupported value", map[string]any{"k": []string{"no"}}, nil, techspace.ErrSettingsBadValue},
 		{"nil value", map[string]any{"k": nil}, nil, techspace.ErrSettingsBadValue},

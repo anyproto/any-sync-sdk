@@ -489,7 +489,7 @@ cross-space transactions).
 - The 1-1 type feeds the symmetric derived 1-1 id, so an any↔anytype 1-1
   is structurally impossible.
 - What an account uses a space for is not a space type. It is
-  `AnySpaceType`, a field on the account's own tech-space row
+  `AnySpaceType`, a value on the account's own tech-space row
   (`tech-space.md` § Space Index): given at `Create` or once by
   `Spaces().SetAnySpaceType`, synced across the account's devices,
   absent from the header and from the space.

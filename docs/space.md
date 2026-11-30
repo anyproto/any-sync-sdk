@@ -269,11 +269,14 @@ before it could push, or the push was refused) and the row is left alone.
 created (`CreateChild`). The two types, creation, a child the
 coordinator refuses, the calls of the parent's Admins and Owner and the
 deletion of a parent are in docs/child-spaces.md. `Delete` of an
-organization the account owns is not offline-first: it asks the
-coordinator before it writes anything. The coordinator refuses it while
-a child is left (`ErrSpaceHasChildren`), and with no answer from the
-coordinator `Delete` returns `ErrOffline`. Nothing is written in either
-case.
+organization the account owns, or whose owner this device does not know
+(its row shows no role, on a device that never loaded it), is not
+offline-first: the row is deleted only after an answer of the
+coordinator that settles the delete. `ErrSpaceHasChildren` while a child
+is left, `ErrOffline` when the coordinator gives no such answer. The
+call writes nothing in either case; a delete the coordinator accepted
+whose answer was lost is completed by the reconciler (docs/child-spaces.md
+§ Deleting a parent).
 
 **1-1 and guest spaces** delete locally only. `Delete` writes a synced,
 non-terminal marker (`oneToOneDeleted` / `guestDeleted`) and offloads;

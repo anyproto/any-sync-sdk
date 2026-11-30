@@ -125,10 +125,11 @@ parent, the coordinator is not asked, `RetryPush` answers
 stays `RefusalNone`. The SDK pushes the child by itself once a tree node
 holds the parent. A device learns that in four ways:
 
-- the first push of the child that has to wait asks the nodes for the
-  parent. A parent they hold already costs no wait: the coordinator is
-  asked on that push. That is the case of an organization this device
-  does not store that another device joined, or created and pushed;
+- the first push of a child that has to wait asks the nodes for the
+  parent, once for each child in a run of the SDK. A parent they hold
+  already costs no wait: the coordinator is asked on that push. That is
+  the case of an organization this device does not store that another
+  device joined, or created and pushed;
 - `RetryPush` asks the nodes for the parent on every call;
 - a device that stores the parent learns it from the parent's own sync
   with a tree node;
@@ -137,15 +138,19 @@ holds the parent. A device learns that in four ways:
   reports that parent registered. A device that does not store the
   parent learns of a parent that arrives later this way.
 
-The nodes are asked for the header of the parent, and nothing of the
-parent is stored.
+To ask, the device pulls the parent from the nodes as a joining device
+does: the nodes send the header of the space, its ACL records and its
+settings. The device keeps none of it and only learns whether a node
+serves the space. The nodes of the parent are asked one after another,
+and each has five seconds to answer: a node that does not is passed
+over, and the next one is asked.
 
 A child whose parent's own push the coordinator refuses waits the same
 way, without a refusal of its own. A child that waits for a parent whose
 row then reads deleted is asked for, and takes the coordinator's answer
 as its refusal: `RefusalParentDeleted` for a parent the coordinator
 holds as deleted or in deletion, `RefusalParentNotAvailable` for one
-that never reached the network.
+that never reached the network (*A refused child*).
 
 A parent whose row shows the account as a Writer or an Admin is on the
 network already, and its child is asked for at once.
@@ -158,8 +163,8 @@ A child the coordinator refuses to sign stays a local space: `Status` is
 
 | `Refusal` | Label | Cause | What ends it |
 |---|---|---|---|
-| `RefusalParentNotAvailable` | `parent_not_available` | The parent is not on the network yet: the coordinator does not know it, or cannot read its ACL. | The parent reaching the network |
-| `RefusalParentDeleted` | `parent_deleted` | The parent is deleted, or its deletion is under way. | Nothing, unless the owner of the parent takes its deletion back |
+| `RefusalParentNotAvailable` | `parent_not_available` | The parent is not on the network yet: the coordinator does not know it, or cannot read its ACL. | The parent reaching the network. Nothing, for a parent that was deleted before it reached the network |
+| `RefusalParentDeleted` | `parent_deleted` | The parent is deleted, or its deletion is under way. | Nothing by itself. `RetryPush`, once the owner of the parent has taken its deletion back |
 | `RefusalParentInvalid` | `parent_invalid` | The parent is not an organization. | Nothing |
 | `RefusalParentPermissionDenied` | `parent_permission_denied` | The account is below Writer in the parent. | A role of Writer or above in the parent |
 | `RefusalChildLimitReached` | `child_limit_reached` | The parent's Owner is at its child spaces limit. | A higher limit of that account, or fewer children |
@@ -177,9 +182,21 @@ refusal it got, then after two, four and so on, up to once an hour, and
 once after a restart. No device asks again by itself after
 `RefusalParentInvalid` or `RefusalParentDeleted`, in the process that
 got the answer, after a restart, or on another device that reads the
-row: only `RetryPush` asks. Two devices that hold the child each ask on
-their own; the row keeps the last answer, and a device drops its wait
-when the row reads `RefusalNone`. To ask at once:
+row: only `RetryPush` asks. A child that holds `RefusalParentDeleted`
+does not wait for its parent either, also while this device's row of the
+parent is live: `RetryPush` asks the coordinator and returns its answer.
+Two devices that hold the child each ask on their own; the row keeps the
+last answer, and a device drops its wait when the row reads
+`RefusalNone`.
+
+A parent that is deleted before it ever reaches the network never
+arrives, and the coordinator does not know it: its answer is
+`parent_not_available`, not `parent_deleted`. The child keeps
+`RefusalParentNotAvailable`, and each device that holds it asks again
+with the waits above, up to once an hour, until the application removes
+the child with `Delete`.
+
+To ask at once:
 
 ```go
 err := sdk.Spaces().RetryPush(ctx, childId)
@@ -207,7 +224,9 @@ reads; offline they fail as on any space.
 A child with no refusal that the coordinator does not know yet is waited
 for like any new space, up to 35 s: one whose own parent is not pushed
 yet, for example. `ErrSpaceUnknown` when the push has not landed by
-then.
+then, or when the caller's context ends during the wait: the context's
+error is in the chain then. A context that ends in a later step of the
+call keeps its own error.
 
 A refused child that is no longer wanted is removed with `Delete`, on
 any device of the account. A device asks for the child no more once its
@@ -447,22 +466,36 @@ for _, c := range children {
 err = sdk.Spaces().Delete(ctx, parentId)
 ```
 
-`Delete` of an organization the account owns needs the network. It
-settles the deletion with the coordinator before it writes anything:
+`Delete` of an organization the account owns, or whose owner this device
+does not know, needs the coordinator. A device does not know the owner
+of an organization it never loaded: the row shows no role there, also
+when the account is only a member of it. Such a `Delete` settles the
+deletion before it writes anything:
 
 - a child in the account's index whose row names the parent:
   `ErrSpaceHasChildren`, with no network;
 - the signed delete is sent on the call path. `ErrSpaceHasChildren`
   while `Children` still lists a child, the ones the account is not a
   member of and the ones in deletion included;
-- no answer from the coordinator: `ErrOffline`.
+- the row reads deleted and the local copy is removed after an answer
+  that settles the delete. The coordinator accepted it; or it does not
+  know the space, which was never pushed and has no children there; or
+  it holds another account as the owner, and the account leaves the
+  organization; or it holds the space as deleted or in deletion;
+- any other outcome: `ErrOffline`. The coordinator was not reached, the
+  call broke off, or the coordinator failed or turned the request down
+  for its rate.
 
-Nothing is written on any of the three: the organization stays as it
-is, in the account and on the network, and nothing repeats the call. The
-application calls `Delete` again, once `Children` lists none or the
-network is back. When the coordinator accepts, the row reads deleted and
-the local copy is removed. An organization the coordinator does not know
-was never pushed and has no children there: it is deleted the same way.
+On `ErrSpaceHasChildren` and `ErrOffline` the call wrote nothing, and
+nothing repeats it: the application calls `Delete` again, once
+`Children` lists none or the network is back. A delete the coordinator
+did accept and whose answer was lost completes by itself: the deletion
+reconciler finds the space in deletion on a later pass, marks the row
+deleted and removes the local copy.
+
+An organization whose row shows the account in another role is deleted
+like any space the account does not own, with no network: `Delete`
+removes it from the account alone.
 
 An organization can be deleted with no answer from the coordinator: by a
 device whose SDK does not know the two types, and on this SDK for a row

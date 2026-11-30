@@ -21,7 +21,8 @@ var (
 	ErrParentSpaceInvalid = coordinatorproto.ErrParentSpaceInvalid
 
 	// ErrParentPermissionDenied: the account's role in the parent space
-	// does not allow the call.
+	// does not allow the call. CreateChild returns it when the parent's
+	// row already shows a role below Writer.
 	ErrParentPermissionDenied = coordinatorproto.ErrParentPermissionDenied
 
 	// ErrChildSpacesLimitReached: the parent's Owner has as many child

@@ -24,7 +24,8 @@ var childLog = logger.NewNamed("sdk.childspaces")
 // space created like any other whose header carries the child type and
 // names the parent. The coordinator checks the parent and the caller's
 // role in it when the child is first pushed, so only what the index
-// already shows is refused here.
+// already shows is refused here: a parent that is not an organization,
+// and a role below Writer.
 func (s *Service) CreateChild(ctx context.Context, req space.CreateChildRequest) (space.Space, error) {
 	parentId := req.ParentSpaceId
 	if err := validateSpaceId(parentId); err != nil {
@@ -39,6 +40,10 @@ func (s *Service) CreateChild(ctx context.Context, req space.CreateChildRequest)
 	}
 	if why := notAParent(parent); why != "" {
 		return nil, fmt.Errorf("spaceimpl: CreateChild: parent %q is %s: %w", parentId, why, space.ErrParentSpaceInvalid)
+	}
+	// A row with no role yet is not judged.
+	if parent.OwnRole == space.PermissionReader || parent.OwnRole == space.PermissionGuest {
+		return nil, fmt.Errorf("spaceimpl: CreateChild: role %s in parent %q: %w", parent.OwnRole, parentId, space.ErrParentPermissionDenied)
 	}
 	return s.create(ctx, space.CreateRequest{
 		Name:        req.Name,

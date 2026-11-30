@@ -600,8 +600,9 @@ func TestSDK_CreateChild_TakesParentReplicationKey(t *testing.T) {
 }
 
 // CreateChild refuses a parent the index does not hold as an accepted
-// space, and one the index already shows is not an organization. No row
-// is added then.
+// space, one the index already shows is not an organization, and one
+// whose row shows the account's role below Writer. No row is added
+// then.
 func TestSDK_CreateChild_RefusedParents(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -628,14 +629,23 @@ func TestSDK_CreateChild_RefusedParents(t *testing.T) {
 		pending    = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi.2pending"
 		foreign    = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi.3foreign"
 		typedChild = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi.5child"
+		asReader   = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi.6reader"
+		asGuest    = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi.7guest"
 	)
 	for _, rec := range []techspace.SpaceIndexRecord{
 		{Id: oneToOne, Type: space.SpaceTypeOneToOne, RemoteStatus: techspace.StatusActive, OneToOnePeer: "peer"},
 		{Id: pending, RemoteStatus: techspace.InvitePendingRemoteStatus},
 		{Id: foreign, Type: "anytype.space", RemoteStatus: techspace.StatusActive},
 		{Id: typedChild, Type: space.SpaceTypeOrganizationSpace, RemoteStatus: techspace.StatusActive},
+		{Id: asReader, Type: space.SpaceTypeOrganization, RemoteStatus: techspace.StatusActive},
+		{Id: asGuest, RemoteStatus: techspace.StatusActive},
 	} {
 		_, err := sdk.tsp.Add(ctx, rec)
+		require.NoError(t, err)
+	}
+	// The role as the ACL mirror writes it.
+	for id, role := range map[string]space.Permission{asReader: space.PermissionReader, asGuest: space.PermissionGuest} {
+		_, err := sdk.tsp.SetOwnRole(ctx, id, role)
 		require.NoError(t, err)
 	}
 
@@ -657,6 +667,8 @@ func TestSDK_CreateChild_RefusedParents(t *testing.T) {
 		{"derived", derived.Id(), space.ErrParentSpaceInvalid},
 		{"1-1", oneToOne, space.ErrParentSpaceInvalid},
 		{"another header type", foreign, space.ErrParentSpaceInvalid},
+		{"organization the account is a Reader of", asReader, space.ErrParentPermissionDenied},
+		{"row with no type and the role of a guest", asGuest, space.ErrParentPermissionDenied},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -668,6 +680,16 @@ func TestSDK_CreateChild_RefusedParents(t *testing.T) {
 	after, err := spaces.List(ctx)
 	require.NoError(t, err)
 	assert.Len(t, after, len(before), "a refused CreateChild adds no row")
+
+	// A Writer is let through, and so is a row with no role yet.
+	_, err = sdk.tsp.SetOwnRole(ctx, asReader, space.PermissionWriter)
+	require.NoError(t, err)
+	_, err = sdk.tsp.SetOwnRole(ctx, asGuest, space.PermissionNone)
+	require.NoError(t, err)
+	for _, parent := range []string{asReader, asGuest} {
+		_, err = spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent})
+		require.NoError(t, err)
+	}
 }
 
 // A child the coordinator refuses to sign stays a usable local space

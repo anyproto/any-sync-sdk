@@ -19,7 +19,7 @@ import (
 // two parents; the next child is refused with the limit reason, stays
 // usable, is shared with nobody, shows the reason on the creator's
 // second device, and is accepted by RetryPush once a place frees up. A
-// Reader's child is refused for the role. A creator is not charged: the
+// Reader of the parent creates no child. A creator is not charged: the
 // Writer's own limit stays whole.
 func childSpacesCreateAndLimit(t *testing.T, net *childNet) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
@@ -97,17 +97,17 @@ func childSpacesCreateAndLimit(t *testing.T, net *childNet) {
 	})
 	assert.Equal(t, parent1.Id(), joined.ParentSpaceId, "joiner: ParentSpaceId")
 
-	// A Reader of the parent creates a child: refused for the role.
-	readersChild := reader.createChild(t, ctx, parent1.Id(), "Reader's child")
-	refused := reader.waitRow(t, ctx, readersChild.Id(), "the reader's child is refused", func(si space.SpaceInfo) bool {
-		return si.Refusal != space.RefusalNone
+	// A Reader of the parent creates no child once its row of the
+	// parent shows the role.
+	reader.waitRow(t, ctx, parent1.Id(), "the reader's role reaches its row", func(si space.SpaceInfo) bool {
+		return si.OwnRole == space.PermissionReader
 	})
-	assert.Equal(t, space.RefusalParentPermissionDenied, refused.Refusal)
-	assert.ErrorIs(t, reader.spaces().RetryPush(ctx, readersChild.Id()), space.ErrParentPermissionDenied)
+	_, err = reader.spaces().CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent1.Id(), Name: "Reader's child"})
+	assert.ErrorIs(t, err, space.ErrParentPermissionDenied, "CreateChild of a Reader")
 
 	// The limit is full: the owner's next child is refused.
 	over := owner.createChild(t, ctx, parent2.Id(), "Over the limit")
-	refused = owner.waitRow(t, ctx, over.Id(), "the child over the limit is refused", func(si space.SpaceInfo) bool {
+	refused := owner.waitRow(t, ctx, over.Id(), "the child over the limit is refused", func(si space.SpaceInfo) bool {
 		return si.Refusal != space.RefusalNone
 	})
 	assert.Equal(t, space.RefusalChildLimitReached, refused.Refusal)
@@ -169,40 +169,48 @@ func childSpacesCreateAndLimit(t *testing.T, net *childNet) {
 // device of its creator deletes stays deleted. The device that created
 // it still holds it, and asks for it no more: once the cause of the
 // refusal is gone the child is not signed, and never listed under the
-// parent.
+// parent. The creator is a Reader of the parent and creates the child
+// on a device with no copy of the parent: the row shows no role there,
+// so the coordinator is the one to refuse.
 func childSpacesRefusedChildDeletedElsewhere(t *testing.T, net *childNet) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
 	owner := net.account(t, ctx, "owner")
-	creator := net.account(t, ctx, "creator's first device")
+	member := net.account(t, ctx, "creator's first device")
 	parent := owner.createOrganization(t, ctx, "Parent")
-	addMembers(t, ctx, parent, grant{creator, space.PermissionReader})
+	addMembers(t, ctx, parent, grant{member, space.PermissionReader})
 
-	child := creator.createChild(t, ctx, parent.Id(), "Reader's child")
-	refused := creator.waitRow(t, ctx, child.Id(), "the reader's child is refused", func(si space.SpaceInfo) bool {
+	maker := net.device(t, ctx, member, "creator's second device")
+	maker.waitRow(t, ctx, parent.Id(), "the parent reaches the second device", func(si space.SpaceInfo) bool {
+		return si.Status == space.StatusActive
+	})
+	child := maker.createChild(t, ctx, parent.Id(), "Reader's child")
+	refused := maker.waitRow(t, ctx, child.Id(), "the reader's child is refused", func(si space.SpaceInfo) bool {
 		return si.Refusal != space.RefusalNone
 	})
 	refusedAt := time.Now()
 	require.Equal(t, space.RefusalParentPermissionDenied, refused.Refusal)
 
-	other := net.device(t, ctx, creator, "creator's second device")
-	other.waitRow(t, ctx, child.Id(), "the refusal reaches the second device", func(si space.SpaceInfo) bool {
+	member.waitRow(t, ctx, child.Id(), "the refusal reaches the first device", func(si space.SpaceInfo) bool {
 		return si.Refusal == space.RefusalParentPermissionDenied
 	})
-	require.NoError(t, other.spaces().Delete(ctx, child.Id()), "the second device deletes the child")
-	creator.waitRow(t, ctx, child.Id(), "the delete reaches the first device", func(si space.SpaceInfo) bool {
+	require.NoError(t, member.spaces().Delete(ctx, child.Id()), "the first device deletes the child")
+	maker.waitRow(t, ctx, child.Id(), "the delete reaches the device that created the child", func(si space.SpaceInfo) bool {
 		return si.Status == space.StatusDeleted
 	})
 
 	// The cause of the refusal goes: the creator becomes a Writer, and
 	// the coordinator signs a child it creates now.
 	require.NoError(t, parent.ACL().ChangePermissions(ctx, []space.PermissionChange{
-		{Identity: creator.id(), Permission: space.PermissionWriter},
+		{Identity: member.id(), Permission: space.PermissionWriter},
 	}), "the owner promotes the creator")
-	control := creator.createChild(t, ctx, parent.Id(), "Writer's child")
+	member.waitRow(t, ctx, parent.Id(), "the new role reaches the first device's row", func(si space.SpaceInfo) bool {
+		return si.OwnRole == space.PermissionWriter
+	})
+	control := member.createChild(t, ctx, parent.Id(), "Writer's child")
 	require.True(t, waitFor(ctx, 60*time.Second, time.Second, func() bool {
-		return creator.spaces().RetryPush(ctx, control.Id()) == nil
+		return member.spaces().RetryPush(ctx, control.Id()) == nil
 	}), "the coordinator signs a child of the promoted creator")
 	promotedAt := time.Now()
 
@@ -225,13 +233,13 @@ func childSpacesRefusedChildDeletedElsewhere(t *testing.T, net *childNet) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	err := net.coordinatorCall(ctx, creator, func(cl coordinatorproto.DRPCCoordinatorClient) error {
+	err := net.coordinatorCall(ctx, maker, func(cl coordinatorproto.DRPCCoordinatorClient) error {
 		_, err := cl.SpaceStatusCheck(ctx, &coordinatorproto.SpaceStatusCheckRequest{SpaceId: child.Id()})
 		return err
 	})
 	assert.ErrorIs(t, err, coordinatorproto.ErrSpaceNotExists, "the coordinator holds no record of the deleted child")
-	row, _ := creator.row(ctx, child.Id())
-	assert.Equal(t, space.StatusDeleted, row.Status, "the child stays deleted on the first device")
+	row, _ := maker.row(ctx, child.Id())
+	assert.Equal(t, space.StatusDeleted, row.Status, "the child stays deleted on the device that created it")
 }
 
 // childSpacesCreateOffline: a child created offline under a

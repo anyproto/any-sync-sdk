@@ -218,7 +218,10 @@ type Service interface {
 	// ErrSpaceUnknown, ErrSpaceDeleted or ErrSpaceNotAccepted for a
 	// parent the account does not hold as an accepted space;
 	// ErrParentSpaceInvalid for one the index already shows is not an
-	// organization.
+	// organization; ErrParentPermissionDenied when the parent's row
+	// shows the account's role below Writer (SpaceInfo.OwnRole), while
+	// a row with no role yet is let through. A refused CreateChild
+	// creates nothing.
 	CreateChild(ctx context.Context, req CreateChildRequest) (Space, error)
 
 	// RetryPush asks the coordinator to sign the child space spaceId

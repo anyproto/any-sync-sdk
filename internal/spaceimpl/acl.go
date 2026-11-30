@@ -234,10 +234,10 @@ func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm
 	if err != nil {
 		return err
 	}
-	return cl.AcceptRequest(ctx, list.RequestAcceptPayload{
+	return mapNoSuchRequest(cl.AcceptRequest(ctx, list.RequestAcceptPayload{
 		RequestRecordId: requestRecordId,
 		Permissions:     toAclPermissions(perm),
-	})
+	}))
 }
 
 func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
@@ -249,7 +249,7 @@ func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
 	if err != nil {
 		return err
 	}
-	return cl.DeclineRequest(ctx, pk)
+	return mapNoSuchRequest(cl.DeclineRequest(ctx, pk))
 }
 
 func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) error {
@@ -546,6 +546,15 @@ func newReadKeyChange() (list.ReadKeyChangePayload, error) {
 		return list.ReadKeyChangePayload{}, fmt.Errorf("acl: read key: %w", err)
 	}
 	return list.ReadKeyChangePayload{MetadataKey: mdKey, ReadKey: readKey}, nil
+}
+
+// mapNoSuchRequest makes any-sync's missing-request refusal match
+// space.ErrAclRecordNotFound, which covers pending requests too.
+func mapNoSuchRequest(err error) error {
+	if errors.Is(err, list.ErrNoSuchRequest) {
+		return fmt.Errorf("%w: %w", space.ErrAclRecordNotFound, err)
+	}
+	return err
 }
 
 // decodeIdentity parses the SDK-facing identity string (StrKey account

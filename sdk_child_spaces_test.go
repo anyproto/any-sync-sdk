@@ -1967,12 +1967,14 @@ func TestSDK_ChildSpace_SignWaitsForItsOwnParent(t *testing.T) {
 	assert.Equal(t, space.RefusalParentNotAvailable, foreign.Info().Refusal, "there it is a refusal")
 }
 
-// An organization another device of the account created is here a row
-// with no role and no storage: the account may own it. Its child waits
-// like the child of a parent this device stores: nothing is asked and
-// no refusal is recorded. No head-sync round tells when the network
-// holds such a parent, so the deletion reconciler asks the nodes for it
-// once the coordinator reports it registered.
+// An organization another device of the account created or joined is
+// here a row with no role and no storage: the account may own it. Its
+// child waits like the child of a parent this device stores, with
+// nothing asked of the coordinator and no refusal recorded, until a
+// tree node holds the parent. No head-sync round tells that for such a
+// parent, so the nodes are asked for it: by RetryPush, and by the
+// deletion reconciler once the coordinator reports it registered. A
+// parent the nodes hold already is not waited for.
 func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -1980,15 +1982,20 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 	net := installFakeNetwork(t)
 	coord := &net.coord
 	coord.sign = func() error { return nil }
-	var registered, onNode atomic.Bool
-	coord.status = func(string) *coordinatorproto.SpaceStatusPayload {
-		if registered.Load() {
+	// created is on no node until onNode, and the coordinator reports
+	// it once registered. joined is on the nodes, arriving reaches them
+	// with arrived: the coordinator's status starts no probe of either.
+	const created, joined, arriving = foreignSpaceA, foreignSpaceB, foreignSpaceC
+	var registered, onNode, arrived atomic.Bool
+	coord.status = func(spaceId string) *coordinatorproto.SpaceStatusPayload {
+		if spaceId == created && registered.Load() {
 			return &coordinatorproto.SpaceStatusPayload{Status: coordinatorproto.SpaceStatus_SpaceStatusCreated}
 		}
 		return &coordinatorproto.SpaceStatusPayload{Status: coordinatorproto.SpaceStatus_SpaceStatusNotExists}
 	}
 	net.nodes.answerHeaders(func(spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
-		if onNode.Load() {
+		switch {
+		case spaceId == joined, spaceId == created && onNode.Load(), spaceId == arriving && arrived.Load():
 			return &spacesyncproto.RawSpaceHeaderWithId{Id: spaceId}, nil
 		}
 		return nil, spacesyncproto.ErrSpaceMissing
@@ -1997,18 +2004,18 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 	defer func() { _ = sdk.Close() }()
 	spaces := sdk.Spaces()
 
-	// The row as it syncs in from the device that created the parent.
-	const parent = foreignSpaceA
-	_, err := sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
-		Id:           parent,
-		Type:         space.SpaceTypeOrganization,
-		SpaceType:    space.SpaceTypeOrganization,
-		RemoteStatus: techspace.StatusActive,
-	})
-	require.NoError(t, err)
-	require.False(t, sdk.app.SpaceExists(parent))
-	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent})
-	require.NoError(t, err)
+	// The rows as they sync in from the other device.
+	parents := []string{created, joined, arriving}
+	for _, parent := range parents {
+		_, err := sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+			Id:           parent,
+			Type:         space.SpaceTypeOrganization,
+			SpaceType:    space.SpaceTypeOrganization,
+			RemoteStatus: techspace.StatusActive,
+		})
+		require.NoError(t, err)
+		require.False(t, sdk.app.SpaceExists(parent))
+	}
 	signs := func() (n int) {
 		coord.set(func() { n = coord.signs })
 		return n
@@ -2019,24 +2026,47 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 			10*time.Second, 10*time.Millisecond)
 	}
 
-	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
-	passes(3)
-	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
+	// The nodes hold the parent: its child is signed with no wait.
+	ofJoined, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: joined})
+	require.NoError(t, err)
+	require.NoError(t, spaces.RetryPush(ctx, ofJoined.Id()))
+	assert.Equal(t, 1, signs())
+	assert.Equal(t, space.RefusalNone, ofJoined.Info().Refusal)
 
+	// No node holds the parent: its child waits.
+	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: created})
+	require.NoError(t, err)
+	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
 	// The coordinator signed the parent, and no node holds it yet.
 	registered.Store(true)
 	passes(3)
 	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
-	assert.Zero(t, signs(), "the coordinator is not asked")
+	assert.Equal(t, 1, signs(), "the coordinator is not asked")
 	assert.Equal(t, space.RefusalNone, child.Info().Refusal, "and no refusal is recorded")
 
-	// A tree node holds the parent.
+	// A tree node holds the parent, and a pass of the reconciler finds
+	// it there: the wait is over, whatever the nodes answer afterwards.
 	onNode.Store(true)
-	require.Eventually(t, func() bool { return spaces.RetryPush(ctx, child.Id()) == nil },
-		10*time.Second, 10*time.Millisecond, "the child is asked for by itself")
-	assert.Equal(t, 1, signs())
+	passes(3)
+	onNode.Store(false)
+	require.NoError(t, spaces.RetryPush(ctx, child.Id()))
+	assert.Equal(t, 2, signs())
 	assert.Equal(t, space.RefusalNone, child.Info().Refusal)
-	assert.False(t, sdk.app.SpaceExists(parent), "nothing of the parent is stored")
+
+	// RetryPush on a child that waits asks the nodes itself: a parent
+	// that has arrived is found with no pass of the reconciler.
+	late, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: arriving})
+	require.NoError(t, err)
+	require.ErrorIs(t, spaces.RetryPush(ctx, late.Id()), space.ErrParentSpaceNotAvailable)
+	passes(3)
+	require.ErrorIs(t, spaces.RetryPush(ctx, late.Id()), space.ErrParentSpaceNotAvailable)
+	arrived.Store(true)
+	require.NoError(t, spaces.RetryPush(ctx, late.Id()))
+	assert.Equal(t, 3, signs())
+	assert.Equal(t, space.RefusalNone, late.Info().Refusal)
+	for _, parent := range parents {
+		assert.False(t, sdk.app.SpaceExists(parent), "nothing of the parent is stored")
+	}
 }
 
 // A child waits for a parent the account owns. Another device deletes

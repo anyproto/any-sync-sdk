@@ -1973,9 +1973,11 @@ func TestSDK_ChildSpace_SignWaitsForItsOwnParent(t *testing.T) {
 // child waits like the child of a parent this device stores, with
 // nothing asked of the coordinator and no refusal recorded, until a
 // tree node holds the parent. No head-sync round tells that for such a
-// parent, so the nodes are asked for it: by RetryPush, and by the
-// deletion reconciler once the coordinator reports it registered. A
-// parent the nodes hold already is not waited for.
+// parent, so the nodes are asked for it: by the push that starts the
+// wait, by RetryPush, and by the deletion reconciler once the
+// coordinator reports it registered. A parent the nodes hold already is
+// not waited for. The test asks for the receipt as a push does: its
+// network runs no head sync.
 func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -2027,30 +2029,34 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 			10*time.Second, 10*time.Millisecond)
 	}
 
-	// The nodes hold the parent: its child is signed with no wait.
+	push := func(sp space.Space) error { return sdk.app.PushCredentialForTest(ctx, sp.Id()) }
+
+	// The nodes hold the parent: the first push of its child is signed.
 	ofJoined, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: joined})
 	require.NoError(t, err)
-	require.NoError(t, spaces.RetryPush(ctx, ofJoined.Id()))
+	require.NoError(t, push(ofJoined))
 	assert.Equal(t, 1, signs())
 	assert.Equal(t, space.RefusalNone, ofJoined.Info().Refusal)
 
 	// No node holds the parent: its child waits.
 	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: created})
 	require.NoError(t, err)
+	require.ErrorIs(t, push(child), space.ErrParentSpaceNotAvailable)
 	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
 	// The coordinator signed the parent, and no node holds it yet.
 	registered.Store(true)
 	passes(3)
-	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
+	require.ErrorIs(t, push(child), space.ErrParentSpaceNotAvailable)
 	assert.Equal(t, 1, signs(), "the coordinator is not asked")
 	assert.Equal(t, space.RefusalNone, child.Info().Refusal, "and no refusal is recorded")
 
 	// A tree node holds the parent, and a pass of the reconciler finds
-	// it there: the wait is over, whatever the nodes answer afterwards.
+	// it there: the next push is signed, whatever the nodes answer by
+	// then. A push asks the nodes only when the wait starts.
 	onNode.Store(true)
 	passes(3)
 	onNode.Store(false)
-	require.NoError(t, spaces.RetryPush(ctx, child.Id()))
+	require.NoError(t, push(child))
 	assert.Equal(t, 2, signs())
 	assert.Equal(t, space.RefusalNone, child.Info().Refusal)
 
@@ -2062,6 +2068,7 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 	passes(3)
 	require.ErrorIs(t, spaces.RetryPush(ctx, late.Id()), space.ErrParentSpaceNotAvailable)
 	arrived.Store(true)
+	require.ErrorIs(t, push(late), space.ErrParentSpaceNotAvailable, "a later push does not ask the nodes")
 	require.NoError(t, spaces.RetryPush(ctx, late.Id()))
 	assert.Equal(t, 3, signs())
 	assert.Equal(t, space.RefusalNone, late.Info().Refusal)
@@ -2073,7 +2080,10 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 // A child waits for a parent the account owns. Another device deletes
 // that parent, and the coordinator answers the sign of the child with
 // "parent deleted": the child holds that refusal, on its row and over a
-// restart, and is asked about again only by RetryPush.
+// restart. A push of the child asks the coordinator nothing after that,
+// in the process that got the answer and in the next one; RetryPush
+// asks. The test asks for the receipt as a push does: its network runs
+// no head sync.
 func TestSDK_ChildSpace_ParentDeletedIsAskedAboutOnRequestOnly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -2092,13 +2102,14 @@ func TestSDK_ChildSpace_ParentDeletedIsAskedAboutOnRequestOnly(t *testing.T) {
 	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent.Id()})
 	require.NoError(t, err)
 	childId := child.Id()
-	require.ErrorIs(t, spaces.RetryPush(ctx, childId), space.ErrParentSpaceNotAvailable)
+	require.ErrorIs(t, sdk.app.PushCredentialForTest(ctx, childId), space.ErrParentSpaceNotAvailable)
 	require.Zero(t, signs(), "the child waits for its parent")
 
-	// The tombstone of the parent arrives on its synced row.
+	// The tombstone of the parent arrives on its synced row: the next
+	// push asks the coordinator.
 	_, err = sdk.tsp.SetRemoteStatus(ctx, parent.Id(), techspace.StatusDeleted)
 	require.NoError(t, err)
-	err = spaces.RetryPush(ctx, childId)
+	err = sdk.app.PushCredentialForTest(ctx, childId)
 	require.ErrorIs(t, err, space.ErrParentSpaceDeleted)
 	require.NotErrorIs(t, err, space.ErrParentSpaceNotAvailable)
 	assert.Equal(t, 1, signs(), "the coordinator is asked: the wait is over")
@@ -2106,7 +2117,10 @@ func TestSDK_ChildSpace_ParentDeletedIsAskedAboutOnRequestOnly(t *testing.T) {
 	assert.Equal(t, space.RefusalParentDeleted, info.Refusal)
 	assert.Equal(t, space.StatusActive, info.Status, "the child stays a local space")
 	wmWrite(t, ctx, child, 1)
-
+	for range 3 {
+		require.ErrorIs(t, sdk.app.PushCredentialForTest(ctx, childId), space.ErrParentSpaceDeleted)
+	}
+	assert.Equal(t, 1, signs(), "a push asks nothing more")
 	require.NoError(t, sdk.Close())
 
 	sdk = openChildTestSDK(t, ctx, dataDir)
@@ -2116,15 +2130,60 @@ func TestSDK_ChildSpace_ParentDeletedIsAskedAboutOnRequestOnly(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, space.RefusalParentDeleted, rec.Refusal, "the row holds the refusal over a restart")
 	assert.Equal(t, "parent_deleted", spaceInfoOf(t, ctx, sdk, childId).Refusal.String())
+	for range 3 {
+		require.ErrorIs(t, sdk.app.PushCredentialForTest(ctx, childId), space.ErrParentSpaceDeleted)
+	}
+	assert.Equal(t, 1, signs(), "nor does a push of the next process")
 
-	before := signs()
 	require.ErrorIs(t, spaces.RetryPush(ctx, childId), space.ErrParentSpaceDeleted)
-	assert.Equal(t, before+1, signs(), "RetryPush asks")
+	assert.Equal(t, 2, signs(), "RetryPush asks")
 
 	// The owner of the parent took its deletion back.
 	coord.set(func() { coord.sign = func() error { return nil } })
 	require.NoError(t, spaces.RetryPush(ctx, childId))
 	assert.Equal(t, space.RefusalNone, spaceInfoOf(t, ctx, sdk, childId).Refusal)
+}
+
+// The refusal for a deleted parent reaches this device on the synced
+// row of the child while its own row of the parent is live: the
+// coordinator answered another device. The child does not wait for the
+// parent then. A push fails with the refusal and asks nothing, and
+// RetryPush asks the coordinator and returns its answer.
+func TestSDK_ChildSpace_ParentDeletedOnTheRowEndsTheWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	coord := &installFakeNetwork(t).coord
+	coord.sign = func() error { return coordinatorproto.ErrParentSpaceDeleted }
+	sdk := openChildTestSDK(t, ctx, t.TempDir())
+	defer func() { _ = sdk.Close() }()
+	spaces := sdk.Spaces()
+	signs := func() (n int) {
+		coord.set(func() { n = coord.signs })
+		return n
+	}
+
+	parent, err := spaces.Create(ctx, space.CreateRequest{Name: "Parent", SpaceType: space.SpaceTypeOrganization})
+	require.NoError(t, err)
+	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent.Id()})
+	require.NoError(t, err)
+	childId := child.Id()
+	require.ErrorIs(t, spaces.RetryPush(ctx, childId), space.ErrParentSpaceNotAvailable)
+	require.Zero(t, signs(), "the child waits for its parent")
+
+	_, err = sdk.tsp.SetRefusal(ctx, childId, space.RefusalParentDeleted)
+	require.NoError(t, err)
+	require.Equal(t, space.StatusActive, parent.Info().Status, "the row of the parent is live")
+	require.ErrorIs(t, sdk.app.PushCredentialForTest(ctx, childId), space.ErrParentSpaceDeleted)
+	assert.Zero(t, signs(), "a push asks nothing")
+
+	err = spaces.RetryPush(ctx, childId)
+	require.ErrorIs(t, err, space.ErrParentSpaceDeleted)
+	require.NotErrorIs(t, err, space.ErrParentSpaceNotAvailable)
+	assert.Equal(t, 1, signs(), "RetryPush asks the coordinator")
+
+	coord.set(func() { coord.sign = func() error { return nil } })
+	require.NoError(t, spaces.RetryPush(ctx, childId))
+	assert.Equal(t, space.RefusalNone, child.Info().Refusal)
 }
 
 func spaceInfoOf(t *testing.T, ctx context.Context, sdk *SDK, spaceId string) space.SpaceInfo {

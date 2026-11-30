@@ -42,9 +42,9 @@ const (
 // A parent the account owns reaches the network when one of its devices
 // pushes it, so a child of a parent the account owns, or may own, is
 // not asked for before a tree node holds the parent: one answered a
-// head-sync round of it, or serves its header. The nodes are asked for
-// the header when the child starts to wait, on each request made now,
-// and by ProbeAwaitedParent.
+// head-sync round of it, or serves the space to a pull. The nodes are
+// asked when a child starts to wait, on each request made now, and by
+// ProbeAwaitedParent.
 //
 // A child whose row reads deleted gets no receipt: signed, it would be
 // pushed and listed under its parent again. Another device of the
@@ -135,7 +135,9 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 			return nil, fmt.Errorf("anysyncx: space %s: %w", header.Id, space.ErrSpaceDeleted)
 		}
 	}
-	if child && c.awaitsParent(ctx, header.Id, hdr.ParentSpaceId, now) {
+	// A child refused for a deleted parent does not wait for it: the
+	// coordinator answers for that parent.
+	if child && recorded != space.RefusalParentDeleted && c.awaitsParent(ctx, header.Id, hdr.ParentSpaceId, now) {
 		return nil, fmt.Errorf("anysyncx: space %s: the network does not hold its parent %s yet: %w",
 			header.Id, hdr.ParentSpaceId, coordinatorproto.ErrParentSpaceNotAvailable)
 	}
@@ -193,8 +195,9 @@ func (c *credentialProvider) awaitsParent(ctx context.Context, spaceId, parentSp
 	return true
 }
 
-// nodesHold asks the nodes for spaceId and stores nothing: true when
-// one of them serves it.
+// nodesHold pulls spaceId from the nodes, as a joining device does, and
+// keeps nothing of the answer: true when one of them serves the space.
+// Each node has its own time to answer (nodePullTimeout).
 func (c *credentialProvider) nodesHold(ctx context.Context, spaceId string) bool {
 	if c.nodes == nil {
 		return false
@@ -335,7 +338,7 @@ func (a *App) SetOwnFn(fn func(spaceId string) bool) {
 	a.cred.own.Store(&fn)
 }
 
-// ProbeAwaitedParent asks the nodes for spaceId when the sign of a
+// ProbeAwaitedParent pulls spaceId from the nodes when the sign of a
 // child waits for it, and starts that sign when one of them holds the
 // space. A parent this device does not store has no head-sync round to
 // tell.
@@ -379,18 +382,37 @@ func (a *App) NodeAnsweredForTest(spaceId string) { a.treeNodeAnswered(spaceId) 
 // refusal started, and returns its answer. A signed space is pushed by
 // a sync round started in the background.
 func (a *App) SignSpace(ctx context.Context, spaceId string) error {
-	h, err := a.GetSpace(ctx, spaceId)
+	header, err := a.storedHeader(ctx, spaceId)
 	if err != nil {
 		return err
 	}
-	state, err := h.Inner().Storage().StateStorage().GetState(ctx)
-	if err != nil {
-		return err
-	}
-	header := &spacesyncproto.RawSpaceHeaderWithId{RawHeader: state.SpaceHeader, Id: state.SpaceId}
 	if _, err := a.cred.sign(ctx, header, true); err != nil {
 		return err
 	}
 	a.sync.SyncSpaces([]string{spaceId})
 	return nil
+}
+
+// storedHeader reads the header of spaceId from its storage.
+func (a *App) storedHeader(ctx context.Context, spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
+	h, err := a.GetSpace(ctx, spaceId)
+	if err != nil {
+		return nil, err
+	}
+	state, err := h.Inner().Storage().StateStorage().GetState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &spacesyncproto.RawSpaceHeaderWithId{RawHeader: state.SpaceHeader, Id: state.SpaceId}, nil
+}
+
+// PushCredentialForTest asks for the receipt of spaceId as a push of
+// the space to a node that lacks it does. Test seam.
+func (a *App) PushCredentialForTest(ctx context.Context, spaceId string) error {
+	header, err := a.storedHeader(ctx, spaceId)
+	if err != nil {
+		return err
+	}
+	_, err = a.cred.GetCredential(ctx, header)
+	return err
 }

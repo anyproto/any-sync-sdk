@@ -537,13 +537,16 @@ func TestCredentialProvider_WaitingChildAsksTheNodesForItsParent(t *testing.T) {
 		assert.Zero(t, f.coord.calls, "the coordinator is not asked")
 		assert.Empty(t, f.answers, "and no refusal is recorded")
 
-		// The parent arrives: a push learns it from a probe or a round of
-		// the parent, a request made now at once. The other child that
-		// waited gets a round.
+		// Another child of the parent starts to wait, and asks for
+		// itself.
 		sibling := testSpaceHeader(t, parent)
 		_, err = f.GetCredential(ctx, sibling)
 		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
 		require.Len(t, nodes.asked, 3)
+
+		// The parent arrives: a push learns it from a probe or a round of
+		// the parent, a request made now at once. The other child that
+		// waited gets a round.
 		nodes.held[parent] = true
 		_, err = f.GetCredential(ctx, child)
 		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
@@ -553,6 +556,52 @@ func TestCredentialProvider_WaitingChildAsksTheNodesForItsParent(t *testing.T) {
 		assert.Equal(t, 1, f.coord.calls)
 		assert.Equal(t, [][]string{{sibling.Id}}, *kicked)
 	})
+
+	// A child created after its parent reached the nodes asks them on
+	// its first push, whatever an earlier child of that parent was told.
+	t.Run("the parent arrives before the next child", func(t *testing.T) {
+		f, nodes, kicked := waitFixture()
+		early := testSpaceHeader(t, parent)
+		_, err := f.GetCredential(ctx, early)
+		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+
+		nodes.held[parent] = true
+		_, err = f.GetCredential(ctx, testSpaceHeader(t, parent))
+		require.NoError(t, err, "signed on its first push")
+		assert.Equal(t, []string{parent, parent}, nodes.asked)
+		assert.Equal(t, 1, f.coord.calls)
+		assert.Equal(t, [][]string{{early.Id}}, *kicked, "and the child that waited gets a round")
+	})
+}
+
+// A child whose row holds the refusal for a deleted parent does not
+// wait for that parent, also while the row of the parent is live: a
+// push fails with the refusal, and a request made now reaches the
+// coordinator and returns its answer.
+func TestCredentialProvider_ChildOfADeletedParentDoesNotWait(t *testing.T) {
+	ctx := context.Background()
+	const parent = "parent.1"
+	f, nodes, _ := waitFixture()
+	f.rows = map[string]space.Refusal{}
+	child := testSpaceHeader(t, parent)
+	f.rows[child.Id] = space.RefusalParentDeleted
+
+	_, err := f.GetCredential(ctx, child)
+	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceDeleted)
+	assert.Zero(t, f.coord.calls)
+
+	f.coord.err = coordinatorproto.ErrParentSpaceDeleted
+	_, err = f.sign(ctx, child, true)
+	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceDeleted)
+	require.NotErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+	assert.Equal(t, 1, f.coord.calls, "the coordinator answers")
+
+	// The owner of the parent took its deletion back.
+	f.coord.err = nil
+	_, err = f.sign(ctx, child, true)
+	require.NoError(t, err)
+	assert.Equal(t, space.RefusalNone, f.rows[child.Id])
+	assert.Empty(t, nodes.asked, "the nodes are not asked for the parent")
 }
 
 // A parent this device does not store has no head-sync round. The

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
@@ -38,14 +39,19 @@ type NodeClient interface {
 	SpaceHeader(ctx context.Context, spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error)
 }
 
+// nodePullTimeout is the time one node has to serve SpaceHeader.
+const nodePullTimeout = 5 * time.Second
+
 type nodeClient struct {
 	nodeclient.NodeClient
 	pool     pool.Pool
 	nodeConf nodeconf.Service
+	// turn is the time each node has to serve SpaceHeader.
+	turn time.Duration
 }
 
 func newNodeClient() NodeClient {
-	return &nodeClient{NodeClient: nodeclient.New()}
+	return &nodeClient{NodeClient: nodeclient.New(), turn: nodePullTimeout}
 }
 
 func (c *nodeClient) Init(a *app.App) error {
@@ -55,24 +61,22 @@ func (c *nodeClient) Init(a *app.App) error {
 }
 
 // SpaceHeader asks the nodes responsible for spaceId one after another:
-// a node the space has not reached answers that it is missing. The
-// error is spacesyncproto.ErrSpaceMissing when each of them says so,
-// and anynet.ErrUnableToConnect when one of them is out of reach.
+// a node the space has not reached answers that it is missing. Each
+// node has its own turn: one that does not answer in time is passed
+// over, and the next is asked. The error is
+// spacesyncproto.ErrSpaceMissing when each of them says the space is
+// missing, and anynet.ErrUnableToConnect when one of them is out of
+// reach.
 func (c *nodeClient) SpaceHeader(ctx context.Context, spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
 	nodeIds := c.nodeConf.NodeIds(spaceId)
 	var answer error
 	reached := 0
 	for _, nodeId := range nodeIds {
-		p, err := c.pool.Get(ctx, nodeId)
-		if err != nil {
+		res, dialled, err := c.pullFrom(ctx, nodeId, spaceId)
+		if !dialled {
 			continue
 		}
 		reached++
-		var res *spacesyncproto.SpacePullResponse
-		err = p.DoDrpc(ctx, func(conn drpc.Conn) (e error) {
-			res, e = spacesyncproto.NewDRPCSpaceSyncClient(conn).SpacePull(ctx, &spacesyncproto.SpacePullRequest{Id: spaceId})
-			return e
-		})
 		if err == nil {
 			return res.GetPayload().GetSpaceHeader(), nil
 		}
@@ -84,6 +88,22 @@ func (c *nodeClient) SpaceHeader(ctx context.Context, spaceId string) (*spacesyn
 		return nil, anynet.ErrUnableToConnect
 	}
 	return nil, answer
+}
+
+// pullFrom pulls spaceId from one node within that node's turn. dialled
+// is false when the node was not reached.
+func (c *nodeClient) pullFrom(ctx context.Context, nodeId, spaceId string) (res *spacesyncproto.SpacePullResponse, dialled bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, c.turn)
+	defer cancel()
+	p, err := c.pool.Get(ctx, nodeId)
+	if err != nil {
+		return nil, false, err
+	}
+	err = p.DoDrpc(ctx, func(conn drpc.Conn) (e error) {
+		res, e = spacesyncproto.NewDRPCSpaceSyncClient(conn).SpacePull(ctx, &spacesyncproto.SpacePullRequest{Id: spaceId})
+		return e
+	})
+	return res, true, err
 }
 
 // SpaceHeader reads the header of spaceId from the nodes and stores

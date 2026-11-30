@@ -46,9 +46,10 @@ func (s *Service) CreateChild(ctx context.Context, req space.CreateChildRequest)
 		return nil, fmt.Errorf("spaceimpl: CreateChild: role %s in parent %q: %w", parent.OwnRole, parentId, space.ErrParentPermissionDenied)
 	}
 	return s.create(ctx, space.CreateRequest{
-		Name:        req.Name,
-		Description: req.Description,
-		IconCID:     req.IconCID,
+		Name:         req.Name,
+		Description:  req.Description,
+		IconCID:      req.IconCID,
+		AnySpaceType: req.AnySpaceType,
 	}, parentId)
 }
 

@@ -580,6 +580,41 @@ func TestSDK_CreateChild_Offline(t *testing.T) {
 	wmWrite(t, ctx, child, 1)
 }
 
+// A child carries the AnySpaceType its request names on the account's
+// row of it, like a space with no parent, and none when the request
+// names none: the organization's is not inherited.
+func TestSDK_CreateChild_AnySpaceType(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	dataDir := t.TempDir()
+	sdk := openChildTestSDK(t, ctx, dataDir)
+	spaces := sdk.Spaces()
+
+	parent, err := spaces.Create(ctx, space.CreateRequest{
+		Name: "Parent", SpaceType: space.SpaceTypeOrganization, AnySpaceType: "acme",
+	})
+	require.NoError(t, err)
+	typed, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent.Id(), AnySpaceType: "design"})
+	require.NoError(t, err)
+	plain, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent.Id()})
+	require.NoError(t, err)
+	typedId, plainId := typed.Id(), plain.Id()
+
+	assert.Equal(t, "design", typed.Info().AnySpaceType)
+	assert.Empty(t, plain.Info().AnySpaceType, "the parent's is not inherited")
+	assert.Equal(t, "acme", parent.Info().AnySpaceType)
+	assert.Equal(t, space.SpaceTypeOrganizationSpace, typed.Info().SpaceType, "the app-level type of a child stays")
+
+	require.NoError(t, spaces.SetAnySpaceType(ctx, plainId, "notes"))
+	require.ErrorIs(t, spaces.SetAnySpaceType(ctx, typedId, "other"), space.ErrAnySpaceTypeSet)
+	require.NoError(t, sdk.Close())
+
+	sdk = openChildTestSDK(t, ctx, dataDir)
+	defer func() { _ = sdk.Close() }()
+	assert.Equal(t, "design", spaceInfoOf(t, ctx, sdk, typedId).AnySpaceType)
+	assert.Equal(t, "notes", spaceInfoOf(t, ctx, sdk, plainId).AnySpaceType)
+}
+
 // A child lives on its parent's nodes: it takes the parent's
 // replication key, not the account's.
 func TestSDK_CreateChild_TakesParentReplicationKey(t *testing.T) {

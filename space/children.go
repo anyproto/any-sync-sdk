@@ -78,6 +78,10 @@ type CreateChildRequest struct {
 	Name        string
 	Description string
 	IconCID     string
+	// AnySpaceType says what the account uses the child for, as
+	// CreateRequest.AnySpaceType does for a space with no parent.
+	// Nothing of the parent's row is inherited.
+	AnySpaceType string
 }
 
 // ChildSpace is a child of a parent space as the coordinator lists it.

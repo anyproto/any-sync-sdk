@@ -384,6 +384,20 @@ func (a *aclAPI) CancelJoinRequest(ctx context.Context) error {
 	return cl.CancelRequest(ctx)
 }
 
+// requireOwner refuses a caller that is not the space's owner with
+// space.ErrInsufficientPermissions; an ACL it cannot read is that
+// failure, not a refusal.
+func (a *aclAPI) requireOwner(ctx context.Context, op string) error {
+	owner, err := a.s.localOwnership(ctx)
+	if err != nil {
+		return fmt.Errorf("acl: %s: %w", op, err)
+	}
+	if !owner {
+		return fmt.Errorf("acl: %s: owner only: %w", op, space.ErrInsufficientPermissions)
+	}
+	return nil
+}
+
 // CreateGuestKey mints (or returns) the space's shared read-only guest
 // identity — see space.ACL.CreateGuestKey. Idempotent via owner-side
 // custody: the private key is persisted on the owner's tech-space row
@@ -399,8 +413,8 @@ func (a *aclAPI) CancelJoinRequest(ctx context.Context) error {
 // RemoveAccounts re-encrypts the rotated key for remaining members,
 // guests included.
 func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
-	if !a.s.localIdentityIsOwner(ctx) {
-		return space.Invite{}, errors.New("acl: CreateGuestKey: owner only")
+	if err := a.requireOwner(ctx, "CreateGuestKey"); err != nil {
+		return space.Invite{}, err
 	}
 	if guestKey, ok := a.s.loadIssuedKey(ctx, techspace.IssuedKeyGuest); ok {
 		guests, gErr := a.activeGuestIdentities(ctx)
@@ -449,8 +463,8 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
 // minted what), rotating the read key, and clears the owner-side
 // custody — see space.ACL.RevokeGuestKey.
 func (a *aclAPI) RevokeGuestKey(ctx context.Context) error {
-	if !a.s.localIdentityIsOwner(ctx) {
-		return errors.New("acl: RevokeGuestKey: owner only")
+	if err := a.requireOwner(ctx, "RevokeGuestKey"); err != nil {
+		return err
 	}
 	rec, _ := a.s.tsp.Get(ctx, a.s.id)
 	stored := rec.IssuedInviteKey(techspace.IssuedKeyGuest)

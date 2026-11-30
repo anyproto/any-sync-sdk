@@ -39,8 +39,9 @@ var (
 	ErrInviteNotFound = list.ErrNoSuchInvite
 
 	// ErrCoordinatorForbidden is the coordinator refusing an operation
-	// for this account. CreateInvite, CreateGuestKey and AddAccounts
-	// return it from make-shareable, which is owner-only.
+	// for this account. CreateInvite and AddAccounts return it from
+	// make-shareable, which is owner-only; CreateGuestKey refuses a
+	// non-owner itself, with ErrInsufficientPermissions.
 	ErrCoordinatorForbidden = coordinatorproto.ErrForbidden
 
 	// ErrCoordinatorLimitReached is the coordinator refusing an
@@ -148,8 +149,9 @@ type ACL interface {
 	// the owner's tech-space row, so repeated calls return the same
 	// invite while the guest identity is still active in the ACL
 	// (idempotent — the key is not recoverable from the ACL itself).
-	// Owner only: custody lives in the owner's tech space, so admins
-	// can neither fetch nor reissue it.
+	// Owner only (ErrInsufficientPermissions otherwise): custody lives
+	// in the owner's tech space, so admins can neither fetch nor
+	// reissue it.
 	CreateGuestKey(ctx context.Context) (Invite, error)
 
 	// RevokeGuestKey removes the guest identity from the ACL and
@@ -157,7 +159,8 @@ type ACL interface {
 	// (already-synced local copies stay readable on their devices).
 	// Clears the stored key; a later CreateGuestKey mints a fresh
 	// identity, so old invites die permanently. No-op error when no
-	// guest key is active.
+	// guest key is active. Owner only (ErrInsufficientPermissions
+	// otherwise).
 	RevokeGuestKey(ctx context.Context) error
 }
 

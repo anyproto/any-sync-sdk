@@ -309,6 +309,8 @@ type fakeNodeClient struct {
 	// held lists the spaces the nodes hold, when serveHeaders says
 	// which: the ACL of any other space is not on the network.
 	held map[string]bool
+	// aclReads counts the AclGetRecords that get answered.
+	aclReads int
 }
 
 func (f *fakeNodeClient) SpaceHeader(ctx context.Context, spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
@@ -353,6 +355,9 @@ func (f *fakeNodeClient) answerHeaders(header func(spaceId string) (*spacesyncpr
 func (f *fakeNodeClient) AclGetRecords(ctx context.Context, spaceId, aclHead string) ([]*consensusproto.RawRecordWithId, error) {
 	f.mu.Lock()
 	get, onNoNode := f.get, f.held != nil && !f.held[spaceId]
+	if get != nil {
+		f.aclReads++
+	}
 	f.mu.Unlock()
 	if get == nil {
 		return f.NodeClient.AclGetRecords(ctx, spaceId, aclHead)
@@ -828,7 +833,7 @@ func TestSDK_RetryPush_RefusedSpaces(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.ErrorIs(t, spaces.RetryPush(ctx, typedChild), space.ErrSpaceNotStored)
-	_, err = spaces.ChildMembers(ctx, typedChild)
+	_, _, err = spaces.ChildMembers(ctx, typedChild)
 	require.ErrorIs(t, err, space.ErrOffline, "the parent side takes it for a child too")
 	assert.Zero(t, coord.signs, "none of them reaches the coordinator")
 }
@@ -2249,11 +2254,11 @@ func TestSDK_ChildMembers_AndTheRecordsBuiltOnThem(t *testing.T) {
 	require.NoError(t, err)
 	child := newForeignChild(t, network, parent.Id())
 
-	_, err = spaces.ChildMembers(ctx, child.id)
+	_, _, err = spaces.ChildMembers(ctx, child.id)
 	require.ErrorIs(t, err, space.ErrOffline)
-	_, err = spaces.ChildMembers(ctx, parent.Id())
+	_, _, err = spaces.ChildMembers(ctx, parent.Id())
 	require.ErrorIs(t, err, space.ErrNotChildSpace)
-	_, err = spaces.ChildMembers(ctx, "not-a-space-id")
+	_, _, err = spaces.ChildMembers(ctx, "not-a-space-id")
 	require.ErrorIs(t, err, space.ErrBadSpaceId)
 
 	admin := child.addMember(t, list.AclPermissionsAdmin)
@@ -2269,13 +2274,14 @@ func TestSDK_ChildMembers_AndTheRecordsBuiltOnThem(t *testing.T) {
 	})
 	owner := child.owner.SignKey.GetPublic().Account()
 
-	members, err := spaces.ChildMembers(ctx, child.id)
+	members, pending, err := spaces.ChildMembers(ctx, child.id)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []space.ChildMember{
 		{Identity: owner, Permission: space.PermissionOwner, Status: space.MemberStatusActive},
 		{Identity: admin.Account(), Permission: space.PermissionAdmin, Status: space.MemberStatusActive},
 		{Identity: writer.Account(), Permission: space.PermissionWriter, Status: space.MemberStatusActive},
 	}, members)
+	assert.False(t, pending, "no member was removed")
 
 	// An identity the child's ACL does not hold, and the child's owner.
 	stranger := randomIdentity(t)
@@ -2297,14 +2303,15 @@ func TestSDK_ChildMembers_AndTheRecordsBuiltOnThem(t *testing.T) {
 	require.NoError(t, spaces.ChangeChildOwner(ctx, child.id, admin.Account(), space.PermissionWriter))
 	require.Len(t, posted, 2)
 
-	members, err = spaces.ChildMembers(ctx, child.id)
+	members, pending, err = spaces.ChildMembers(ctx, child.id)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []space.ChildMember{
 		{Identity: owner, Permission: space.PermissionWriter, Status: space.MemberStatusActive},
 		{Identity: admin.Account(), Permission: space.PermissionOwner, Status: space.MemberStatusActive},
 		{Identity: writer.Account(), Permission: space.PermissionNone, Status: space.MemberStatusRemoved},
 	}, members)
-	assert.True(t, child.ownerAcl(t).AclState().RotationPending(), "the removal left the read key as it was")
+	assert.True(t, pending, "the removal left the read key as it was")
+	assert.True(t, child.ownerAcl(t).AclState().RotationPending())
 	requireNothingHeld(t, ctx, sdk, child.id)
 }
 
@@ -2398,7 +2405,7 @@ func TestSDK_ChildCalls_UnknownAndDeletedSpaces(t *testing.T) {
 					return nil, tc.answer
 				}
 			})
-			_, err = spaces.ChildMembers(ctx, child.id)
+			_, _, err = spaces.ChildMembers(ctx, child.id)
 			require.ErrorIs(t, err, tc.want)
 			require.ErrorIs(t, spaces.RemoveChildMembers(ctx, child.id, []string{member}), tc.want)
 			require.ErrorIs(t, spaces.ChangeChildOwner(ctx, child.id, member, space.PermissionAdmin), tc.want)
@@ -2950,7 +2957,7 @@ func TestSDK_ChildCalls_ChildOnNoNode(t *testing.T) {
 			taken := serveAcl(t, net, coord, child, true)
 
 			net.nodes.serveHeaders()
-			_, err := spaces.ChildMembers(ctx, child.id)
+			_, _, err := spaces.ChildMembers(ctx, child.id)
 			require.ErrorIs(t, err, space.ErrSpaceUnknown)
 			require.ErrorIs(t, err, consensuserr.ErrLogNotFound, "the coordinator's answer stays in the chain")
 			_, err = spaces.ChildRotationPending(ctx, child.id)
@@ -2960,7 +2967,7 @@ func TestSDK_ChildCalls_ChildOnNoNode(t *testing.T) {
 			require.Zero(t, *taken, "no ACL record")
 
 			net.nodes.serveHeaders(child.storage.SpaceHeaderWithId)
-			members, err := spaces.ChildMembers(ctx, child.id)
+			members, _, err := spaces.ChildMembers(ctx, child.id)
 			require.NoError(t, err)
 			assert.Len(t, members, 2)
 			require.NoError(t, spaces.ChangeChildOwner(ctx, child.id, member, space.PermissionAdmin))
@@ -3000,11 +3007,25 @@ func TestSDK_ChildRotationPending(t *testing.T) {
 	pending, err := spaces.ChildRotationPending(ctx, child.id)
 	require.NoError(t, err)
 	assert.False(t, pending)
+	// ChildMembers gives the list and the flag from one read of the ACL.
+	both := func(members int, want bool) {
+		t.Helper()
+		var before, after int
+		net.nodes.set(func() { before = net.nodes.aclReads })
+		list, pending, err := spaces.ChildMembers(ctx, child.id)
+		net.nodes.set(func() { after = net.nodes.aclReads })
+		require.NoError(t, err)
+		assert.Len(t, list, members)
+		assert.Equal(t, want, pending)
+		assert.Equal(t, 1, after-before, "one read of the ACL")
+	}
+	both(2, false)
 
 	require.NoError(t, spaces.RemoveChildMembers(ctx, child.id, []string{member.Account()}))
 	pending, err = spaces.ChildRotationPending(ctx, child.id)
 	require.NoError(t, err)
 	assert.True(t, pending, "the removed member still holds the key")
+	both(2, true)
 
 	// A device of the child's owner changes the key.
 	metadataKey, _, err := crypto.GenerateRandomEd25519KeyPair()
@@ -3018,6 +3039,7 @@ func TestSDK_ChildRotationPending(t *testing.T) {
 	pending, err = spaces.ChildRotationPending(ctx, child.id)
 	require.NoError(t, err)
 	assert.False(t, pending)
+	both(2, false)
 	requireNothingHeld(t, ctx, sdk, child.id)
 }
 
@@ -3300,7 +3322,7 @@ func TestSDK_ChildCalls_MalformedSpaceId(t *testing.T) {
 				return err
 			},
 			"ChildMembers": func() error {
-				_, err := spaces.ChildMembers(ctx, id)
+				_, _, err := spaces.ChildMembers(ctx, id)
 				return err
 			},
 			"ChildRotationPending": func() error {

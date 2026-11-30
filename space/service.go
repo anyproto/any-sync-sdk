@@ -278,12 +278,15 @@ type Service interface {
 	// child's keys. The nodes serve a space's ACL to any account, so
 	// the call checks no role.
 	//
+	// rotationPending is what ChildRotationPending reports, taken from
+	// the same read of the ACL as the list.
+	//
 	// The child is not added to the index, loaded or stored. ErrOffline
 	// when the nodes cannot be reached, ErrSpaceUnknown for a space the
 	// coordinator does not know or no node holds (its ACL is not on the
 	// network), ErrNotChildSpace for a space the index shows is not a
 	// child space, ErrBadSpaceId for a malformed id.
-	ChildMembers(ctx context.Context, childSpaceId string) ([]ChildMember, error)
+	ChildMembers(ctx context.Context, childSpaceId string) (members []ChildMember, rotationPending bool, err error)
 
 	// ChildRotationPending reports, from the ACL the nodes serve,
 	// whether members removed from the child space childSpaceId still
@@ -293,7 +296,9 @@ type Service interface {
 	// members of the child. A child that stays pending has no device of
 	// an Admin or the Owner left to change the key; DeleteChild is what
 	// remains. Nothing of the child is tracked or stored. Like
-	// ChildMembers it checks no role, and its errors are the same.
+	// ChildMembers it checks no role, and its errors are the same. A
+	// caller that lists the members too takes the flag from
+	// ChildMembers: each call reads the ACL from the nodes once.
 	ChildRotationPending(ctx context.Context, childSpaceId string) (bool, error)
 
 	// RemoveChildMembers removes members of the child space

@@ -330,7 +330,7 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 // identity.
 func parentSideCalls(t *testing.T, ctx context.Context, d *device, childId, identity string, want error) {
 	t.Helper()
-	_, err := d.spaces().ChildMembers(ctx, childId)
+	_, _, err := d.spaces().ChildMembers(ctx, childId)
 	assert.ErrorIs(t, err, want, "ChildMembers")
 	_, err = d.spaces().ChildRotationPending(ctx, childId)
 	assert.ErrorIs(t, err, want, "ChildRotationPending")

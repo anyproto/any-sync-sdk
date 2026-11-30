@@ -339,7 +339,7 @@ func waitDeletionFinal(t *testing.T, ctx context.Context, asker *device, parentI
 // to d, by identity.
 func childMembers(t *testing.T, ctx context.Context, d *device, childId string) map[string]space.ChildMember {
 	t.Helper()
-	list, err := d.spaces().ChildMembers(ctx, childId)
+	list, _, err := d.spaces().ChildMembers(ctx, childId)
 	require.NoError(t, err, "%s: ChildMembers of %s", d.name, childId)
 	out := make(map[string]space.ChildMember, len(list))
 	for _, m := range list {
@@ -357,7 +357,7 @@ func waitChildMembers(t *testing.T, ctx context.Context, d *device, childId, wha
 		lastErr error
 	)
 	if !waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
-		list, err := d.spaces().ChildMembers(ctx, childId)
+		list, _, err := d.spaces().ChildMembers(ctx, childId)
 		if lastErr = err; err != nil {
 			return false
 		}

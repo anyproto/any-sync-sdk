@@ -592,9 +592,9 @@ type Service interface {
 	// one. ErrOffline for any other outcome: the coordinator was not
 	// reached, or failed. The call writes nothing in either case; a
 	// delete the coordinator accepted whose answer was lost is
-	// completed by the deletion reconciler. A deleted child counts
-	// until the coordinator has finished deleting it: Children lists it
-	// until then.
+	// completed by the deletion reconciler once the coordinator reports
+	// the space deleted. A deleted child counts until the coordinator
+	// has finished deleting it: Children lists it until then.
 	//
 	// A deleted organization whose delete the coordinator refuses for
 	// children reads RefusalHasChildren until they are gone (Children,

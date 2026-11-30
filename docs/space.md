@@ -278,8 +278,9 @@ offline-first: the row is deleted only after an answer of the
 coordinator that settles the delete. `ErrSpaceHasChildren` while a child
 is left, `ErrOffline` when the coordinator gives no such answer. The
 call writes nothing in either case; a delete the coordinator accepted
-whose answer was lost is completed by the reconciler (docs/child-spaces.md
-§ Deleting a parent).
+whose answer was lost is completed by the reconciler once the
+coordinator reports the space deleted (docs/child-spaces.md § Deleting a
+parent).
 
 **1-1 and guest spaces** delete locally only. `Delete` writes a synced,
 non-terminal marker (`oneToOneDeleted` / `guestDeleted`) and offloads;

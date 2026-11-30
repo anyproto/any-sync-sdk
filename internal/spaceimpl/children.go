@@ -406,7 +406,8 @@ func (s *Service) DeleteChild(ctx context.Context, childSpaceId string) error {
 		return nil
 	}
 	// The account's own copy goes with the child. Cut short here, the
-	// deletion reconciler does the same from the coordinator's status.
+	// deletion reconciler does the same once the coordinator reports the
+	// child deleted.
 	ctx = context.WithoutCancel(ctx)
 	if _, err := s.tsp.SetRemoteStatus(ctx, childSpaceId, techspace.StatusDeleted); err != nil {
 		s.kickDeletionReconciler()

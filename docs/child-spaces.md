@@ -489,9 +489,12 @@ deletion before it writes anything:
 On `ErrSpaceHasChildren` and `ErrOffline` the call wrote nothing, and
 nothing repeats it: the application calls `Delete` again, once
 `Children` lists none or the network is back. A delete the coordinator
-did accept and whose answer was lost completes by itself: the deletion
-reconciler finds the space in deletion on a later pass, marks the row
-deleted and removes the local copy.
+did accept and whose answer was lost completes by itself: once the
+coordinator reports the space deleted, the deletion reconciler marks
+the row deleted and removes the local copy. While that deletion is
+pending the row and the copy stay (docs/space.md § Space Lifecycle); a
+repeated `Delete` gets the answer that the space is in deletion, and
+completes at once.
 
 An organization whose row shows the account in another role is deleted
 like any space the account does not own, with no network: `Delete`
@@ -535,6 +538,6 @@ carries another type asks nothing first and works offline (docs/space.md
 | `Children` | `ErrOffline`. | Nothing is stored. |
 | `ChildMembers`, `ChildRotationPending` | `ErrOffline`. | Nothing is stored. |
 | `RemoveChildMembers`, `ChangeChildOwner` | `ErrOffline`. | One ACL record: accepted by the network or not written. |
-| `DeleteChild` | `ErrOffline`, nothing changes. | After the coordinator accepted: the deletion reconciler marks the account's row deleted and removes the local copy on its next pass. |
+| `DeleteChild` | `ErrOffline`, nothing changes. | After the coordinator accepted: the deletion reconciler marks the account's row deleted and removes the local copy once the coordinator reports the child deleted. |
 | Rotation | Retried until published. | The pending state is ACL state: the next start of the SDK sees it. |
-| `Delete` of a parent | `ErrSpaceHasChildren` from the index alone for a child whose row names the parent; otherwise `ErrOffline`, with nothing written. | Before the coordinator answered: nothing is written. After it accepted: the deletion reconciler marks the row deleted and removes the local copy on its next pass. |
+| `Delete` of a parent | `ErrSpaceHasChildren` from the index alone for a child whose row names the parent; otherwise `ErrOffline`, with nothing written. | Before the coordinator answered: nothing is written. After it accepted: the deletion reconciler marks the row deleted and removes the local copy once the coordinator reports the space deleted. |

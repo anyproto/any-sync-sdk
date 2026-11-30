@@ -3374,6 +3374,63 @@ func TestSDK_Sharing_WaitsForTheFirstPush(t *testing.T) {
 	}
 }
 
+// A caller whose context ends while a sharing call waits for the first
+// push of the space reads ErrSpaceUnknown, with the context's error in
+// the chain: the space is not pushed yet. A context that ends in a
+// later step of the call keeps its own error.
+func TestSDK_Sharing_ContextEndsInTheWaitForTheFirstPush(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	net := installFakeNetwork(t)
+	net.coord.shareable = func(string) error { return coordinatorproto.ErrSpaceNotExists }
+	sdk := openChildTestSDK(t, ctx, t.TempDir())
+	defer func() { _ = sdk.Close() }()
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Not pushed yet"})
+	require.NoError(t, err)
+
+	// The context ends between two requests of the wait.
+	short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	_, err = sp.ACL().CreateInvite(short)
+	require.ErrorIs(t, err, space.ErrSpaceUnknown)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	// It ends during a request of the wait: the coordinator answered
+	// "not known" before, and the next request is cut off.
+	during, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	var asked atomic.Int32
+	net.coord.set(func() {
+		net.coord.shareable = func(string) error {
+			if asked.Add(1) == 1 {
+				return coordinatorproto.ErrSpaceNotExists
+			}
+			<-during.Done()
+			return during.Err()
+		}
+	})
+	restore := spaceimpl.SetMakeShareableBackoffForTest(time.Millisecond)
+	err = sp.ACL().AddAccounts(during, []space.MemberAdd{{Identity: randomIdentity(t), Permission: space.PermissionWriter}})
+	restore()
+	require.ErrorIs(t, err, space.ErrSpaceUnknown)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	net.coord.set(func() { net.coord.shareable = func(string) error { return nil } })
+
+	// The coordinator knows the space, and the context ends while the
+	// record is posted.
+	posting, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer stop()
+	net.nodes.set(func() {
+		net.nodes.add = func(string, *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+			<-posting.Done()
+			return nil, posting.Err()
+		}
+	})
+	_, err = sp.ACL().CreateInvite(posting)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, space.ErrSpaceUnknown)
+}
+
 // Only the Owner of a space makes it shareable, and the coordinator
 // refuses that call from anyone else. An Admin acts in a space that is
 // shared already: it adds a member and creates an invite with no such

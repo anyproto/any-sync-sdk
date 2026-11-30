@@ -147,21 +147,26 @@ func isLogNotReady(err error) bool {
 //
 // A child the coordinator refused to sign is on no node: once the
 // coordinator answers that it does not know the space, a refusal its
-// row holds is returned with no further wait. A wait that runs out
-// returns space.ErrSpaceUnknown.
+// row holds is returned with no further wait. A wait that runs out,
+// or that the caller's context ends, returns space.ErrSpaceUnknown.
 func ensureShareable(ctx context.Context, s *spaceImpl) error {
 	const maxAttempts = 35
 	if !s.localIdentityIsOwner(ctx) {
 		return nil
 	}
 	coord := s.app.Coordinator()
+	// lastErr is the coordinator's last "space not exists".
 	var lastErr error
 	for i := 0; i < maxAttempts; i++ {
 		if err := coord.SpaceMakeShareable(ctx, s.id); err != nil {
-			lastErr = err
 			if !isSpaceNotPushedYet(err) {
+				if lastErr != nil && ctx.Err() != nil {
+					// The context ended in a request of the wait.
+					return notPushedInTime(ctx.Err())
+				}
 				return fmt.Errorf("acl: make shareable: %w", err)
 			}
+			lastErr = err
 			// Read after the coordinator's answer: the row can still hold
 			// a refusal for a child another device got signed.
 			if refused := s.signRefusal(ctx); refused != nil {
@@ -169,7 +174,7 @@ func ensureShareable(ctx context.Context, s *spaceImpl) error {
 			}
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return notPushedInTime(ctx.Err())
 			case <-time.After(time.Duration(makeShareableBackoff.Load())):
 			}
 			continue
@@ -177,6 +182,12 @@ func ensureShareable(ctx context.Context, s *spaceImpl) error {
 		return nil
 	}
 	return fmt.Errorf("acl: make shareable (after %d attempts): %w: %w", maxAttempts, space.ErrSpaceUnknown, lastErr)
+}
+
+// notPushedInTime is the error of a wait for the first push of a space
+// that the caller's context ended.
+func notPushedInTime(ctxErr error) error {
+	return fmt.Errorf("acl: make shareable: %w: %w", space.ErrSpaceUnknown, ctxErr)
 }
 
 // makeShareableBackoff is the pause between two make-shareable requests

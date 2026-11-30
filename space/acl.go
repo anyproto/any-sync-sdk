@@ -78,11 +78,14 @@ var (
 // The Owner's CreateInvite, AddAccounts and CreateGuestKey need the
 // space on the network. For a space the coordinator does not know yet
 // they wait for its first push, and return ErrSpaceUnknown when it has
-// not landed in time. A child space the coordinator refused to sign
-// (SpaceInfo.Refusal) is not waited for: CreateInvite and AddAccounts
-// return the error of that refusal, one of ErrParentSpaceNotAvailable,
-// ErrParentSpaceDeleted, ErrParentSpaceInvalid,
-// ErrParentPermissionDenied and ErrChildSpacesLimitReached.
+// not landed in time: after their own wait, or when the caller's
+// context ends during it, with the context's error in the chain. A
+// context that ends in a later step keeps its own error. A child space
+// the coordinator refused to sign (SpaceInfo.Refusal) is not waited
+// for: CreateInvite and AddAccounts return the error of that refusal,
+// one of ErrParentSpaceNotAvailable, ErrParentSpaceDeleted,
+// ErrParentSpaceInvalid, ErrParentPermissionDenied and
+// ErrChildSpacesLimitReached.
 //
 // An organization and its spaces have no guest role: ErrNoGuestRole.
 type ACL interface {

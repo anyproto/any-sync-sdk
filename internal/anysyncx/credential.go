@@ -214,9 +214,9 @@ func (c *credentialProvider) networkHolds(spaceId string) {
 // instead of asking the coordinator, nil to ask. recorded is the
 // refusal on its row, known false when it has none. A refusal the index
 // no longer holds is over, and its wait with it. A child the index
-// holds as refused for a parent that cannot be one is asked about only
-// on request. Any other refusal is asked about again once its wait is
-// over; a restart starts with no wait.
+// holds as refused for a parent that cannot be one, or that is deleted,
+// is asked about only on request. Any other refusal is asked about
+// again once its wait is over; a restart starts with no wait.
 func (c *credentialProvider) waiting(spaceId string, recorded space.Refusal, known bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -227,6 +227,8 @@ func (c *credentialProvider) waiting(spaceId string, recorded space.Refusal, kno
 			return nil
 		case space.RefusalParentInvalid:
 			return coordinatorproto.ErrParentSpaceInvalid
+		case space.RefusalParentDeleted:
+			return coordinatorproto.ErrParentSpaceDeleted
 		}
 	}
 	r := c.refused[spaceId]
@@ -256,8 +258,9 @@ func (c *credentialProvider) answered(ctx context.Context, spaceId string, err e
 		r.err = err
 		r.wait = min(max(r.wait*2, signRetryMin), signRetryMax)
 		r.next = c.now().Add(r.wait)
-		if refusal == space.RefusalParentInvalid {
-			// Headers do not change: the answer is final.
+		if refusal == space.RefusalParentInvalid || refusal == space.RefusalParentDeleted {
+			// A header does not change, and a deleted parent stays
+			// deleted: asked about again only on request.
 			r.next = time.Time{}
 		}
 	}
@@ -279,6 +282,8 @@ func refusalOf(err error) space.Refusal {
 		return space.RefusalParentPermissionDenied
 	case errors.Is(err, coordinatorproto.ErrChildSpacesLimitReached):
 		return space.RefusalChildLimitReached
+	case errors.Is(err, coordinatorproto.ErrParentSpaceDeleted):
+		return space.RefusalParentDeleted
 	}
 	return space.RefusalNone
 }

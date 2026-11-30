@@ -126,6 +126,8 @@ func refusalErr(refusal space.Refusal) error {
 		return space.ErrParentPermissionDenied
 	case space.RefusalChildLimitReached:
 		return space.ErrChildSpacesLimitReached
+	case space.RefusalParentDeleted:
+		return space.ErrParentSpaceDeleted
 	}
 	return nil
 }

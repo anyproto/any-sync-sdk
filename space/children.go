@@ -9,10 +9,18 @@ import (
 // The coordinator's refusals around parent and child spaces, re-exported
 // so consumers classify them with errors.Is against this package.
 var (
-	// ErrParentSpaceNotAvailable: the parent space does not exist on
-	// the network or is deleted, or the coordinator cannot read its
-	// ACL. The calls that return ErrNotParentMember return it then.
+	// ErrParentSpaceNotAvailable: the parent space is not on the network
+	// yet: the coordinator does not know it, or cannot read its ACL. A
+	// later request can succeed. The calls that return
+	// ErrNotParentMember return it then.
 	ErrParentSpaceNotAvailable = coordinatorproto.ErrParentSpaceNotAvailable
+
+	// ErrParentSpaceDeleted: the parent space is deleted, or its
+	// deletion is under way. The coordinator answers it to the sign of
+	// a child, to a delete or an ACL record made on the parent's
+	// authority, and to the calls that return ErrNotParentMember when
+	// the ACL of such a parent is gone from the network.
+	ErrParentSpaceDeleted = coordinatorproto.ErrParentSpaceDeleted
 
 	// ErrParentSpaceInvalid: the space cannot be a parent. A parent is
 	// an organization (SpaceTypeOrganization). CreateChild returns it
@@ -135,8 +143,8 @@ type Refusal uint8
 const (
 	// RefusalNone: the coordinator did not refuse the space.
 	RefusalNone Refusal = iota
-	// RefusalParentNotAvailable: the parent does not exist on the
-	// network or is deleted (ErrParentSpaceNotAvailable).
+	// RefusalParentNotAvailable: the parent is not on the network yet
+	// (ErrParentSpaceNotAvailable).
 	RefusalParentNotAvailable
 	// RefusalParentInvalid: the parent is not an organization
 	// (ErrParentSpaceInvalid). Final: retrying cannot change it.
@@ -151,12 +159,16 @@ const (
 	// while it has child spaces (ErrSpaceHasChildren). Set on a deleted
 	// space whose deletion on the network waits for its children.
 	RefusalHasChildren
+	// RefusalParentDeleted: the parent is deleted, or its deletion is
+	// under way (ErrParentSpaceDeleted). The SDK asks again only on
+	// request (RetryPush).
+	RefusalParentDeleted
 )
 
 // String returns the canonical wire label for the refusal — "none" /
 // "parent_not_available" / "parent_invalid" /
-// "parent_permission_denied" / "child_limit_reached" / "has_children".
-// Unknown values stringify as "none".
+// "parent_permission_denied" / "child_limit_reached" / "has_children" /
+// "parent_deleted". Unknown values stringify as "none".
 func (r Refusal) String() string {
 	switch r {
 	case RefusalParentNotAvailable:
@@ -169,6 +181,8 @@ func (r Refusal) String() string {
 		return "child_limit_reached"
 	case RefusalHasChildren:
 		return "has_children"
+	case RefusalParentDeleted:
+		return "parent_deleted"
 	default:
 		return "none"
 	}
@@ -177,7 +191,7 @@ func (r Refusal) String() string {
 // ParseRefusal maps a canonical wire label back onto the enum. Unknown
 // labels (including "") parse as RefusalNone.
 func ParseRefusal(s string) Refusal {
-	for r := RefusalParentNotAvailable; r <= RefusalHasChildren; r++ {
+	for r := RefusalParentNotAvailable; r <= RefusalParentDeleted; r++ {
 		if r.String() == s {
 			return r
 		}

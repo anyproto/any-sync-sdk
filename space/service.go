@@ -229,14 +229,16 @@ type Service interface {
 	// SpaceInfo.Refusal is set, once the cause is gone. Left alone, the
 	// SDK asks again by itself, a minute after a refusal and then less
 	// and less often, up to once an hour, and once after a restart; it
-	// never asks again by itself after RefusalParentInvalid.
+	// never asks again by itself after RefusalParentInvalid or
+	// RefusalParentDeleted.
 	//
 	// nil: the coordinator signed, the refusal is cleared and the space
 	// is pushed to the nodes in the background. One of
-	// ErrParentSpaceNotAvailable, ErrParentSpaceInvalid,
-	// ErrParentPermissionDenied, ErrChildSpacesLimitReached: it refused
-	// again, and SpaceInfo.Refusal names that check. ErrOffline: it
-	// could not be reached and nothing changed.
+	// ErrParentSpaceNotAvailable, ErrParentSpaceDeleted,
+	// ErrParentSpaceInvalid, ErrParentPermissionDenied,
+	// ErrChildSpacesLimitReached: it refused again, and
+	// SpaceInfo.Refusal names that check. ErrOffline: it could not be
+	// reached and nothing changed.
 	// ErrParentSpaceNotAvailable with no refusal recorded: the parent is
 	// the account's own, or not stored on this device, and this device
 	// has not seen a tree node hold it yet; the SDK asks when one does.
@@ -406,7 +408,8 @@ type Service interface {
 	// the network. A child space admits only members of its parent:
 	// ErrNotParentMember when the network refuses the join request of
 	// an account that is not one, ErrParentSpaceNotAvailable when the
-	// coordinator cannot read the parent's ACL, with no row written.
+	// coordinator cannot read the parent's ACL, ErrParentSpaceDeleted
+	// when that parent is deleted, with no row written.
 	Join(ctx context.Context, req JoinRequest) (Space, error)
 
 	// CancelJoin withdraws this account's pending join request for

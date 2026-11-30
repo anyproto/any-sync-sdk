@@ -81,8 +81,8 @@ var (
 // not landed in time. A child space the coordinator refused to sign
 // (SpaceInfo.Refusal) is not waited for: CreateInvite and AddAccounts
 // return the error of that refusal, one of ErrParentSpaceNotAvailable,
-// ErrParentSpaceInvalid, ErrParentPermissionDenied and
-// ErrChildSpacesLimitReached.
+// ErrParentSpaceDeleted, ErrParentSpaceInvalid,
+// ErrParentPermissionDenied and ErrChildSpacesLimitReached.
 //
 // An organization and its spaces have no guest role: ErrNoGuestRole.
 type ACL interface {
@@ -105,9 +105,10 @@ type ACL interface {
 	// joiner the given permission. requestRecordId is the id from
 	// MembersAPI.JoinRequests. Owner / admin only. In a child space
 	// ErrNotParentMember for a joiner who is no longer a member of the
-	// parent, and ErrParentSpaceNotAvailable when the coordinator
-	// cannot read the parent's ACL. ErrNoGuestRole for PermissionGuest
-	// in an organization or its spaces.
+	// parent, ErrParentSpaceNotAvailable when the coordinator cannot
+	// read the parent's ACL, and ErrParentSpaceDeleted when that parent
+	// is deleted. ErrNoGuestRole for PermissionGuest in an organization
+	// or its spaces.
 	AcceptRequest(ctx context.Context, requestRecordId string, perm Permission) error
 
 	// DeclineRequest rejects a pending join request from identity.
@@ -138,16 +139,18 @@ type ACL interface {
 	//
 	// In a child space every added account is a member of the parent:
 	// ErrNotParentMember otherwise, ErrParentSpaceNotAvailable when the
-	// coordinator cannot read the parent's ACL. ErrNoGuestRole for
-	// PermissionGuest in an organization or its spaces. Nobody of a
-	// refused batch is added.
+	// coordinator cannot read the parent's ACL, ErrParentSpaceDeleted
+	// when that parent is deleted. ErrNoGuestRole for PermissionGuest
+	// in an organization or its spaces. Nobody of a refused batch is
+	// added.
 	AddAccounts(ctx context.Context, accounts []MemberAdd) error
 
 	// OwnershipChange transfers ownership to newOwner; the old owner's
 	// permission becomes oldOwnerPerm (typically PermissionAdmin). In a
 	// child space the new owner is a member of the parent:
 	// ErrNotParentMember otherwise, ErrParentSpaceNotAvailable when the
-	// coordinator cannot read the parent's ACL.
+	// coordinator cannot read the parent's ACL, ErrParentSpaceDeleted
+	// when that parent is deleted.
 	OwnershipChange(ctx context.Context, newOwner string, oldOwnerPerm Permission) error
 
 	// RequestSelfRemove asks to be removed from this space. Self-service

@@ -793,6 +793,8 @@ func TestSpaceIndexRecord_DecodeRefusal(t *testing.T) {
 	v.Set("id", arena.NewString("s1"))
 	v.Set(techspace.FieldRefusal, arena.NewString("child_limit_reached"))
 	assert.Equal(t, space.RefusalChildLimitReached, techspace.DecodeSpaceIndexRecord(v).Refusal)
+	v.Set(techspace.FieldRefusal, arena.NewString("parent_deleted"))
+	assert.Equal(t, space.RefusalParentDeleted, techspace.DecodeSpaceIndexRecord(v).Refusal)
 
 	// A cleared refusal and a row never refused read the same.
 	v.Set(techspace.FieldRefusal, arena.NewString("none"))

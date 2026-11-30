@@ -111,6 +111,7 @@ func TestCredentialProvider_ChildRefusalNamesTheCheck(t *testing.T) {
 		{coordinatorproto.ErrParentSpaceInvalid, space.RefusalParentInvalid},
 		{coordinatorproto.ErrParentPermissionDenied, space.RefusalParentPermissionDenied},
 		{coordinatorproto.ErrChildSpacesLimitReached, space.RefusalChildLimitReached},
+		{coordinatorproto.ErrParentSpaceDeleted, space.RefusalParentDeleted},
 	}
 	for _, tc := range cases {
 		t.Run(tc.want.String(), func(t *testing.T) {
@@ -156,24 +157,38 @@ func TestCredentialProvider_RefusedChildWaits(t *testing.T) {
 	assert.Len(t, f.answers, f.coord.calls, "only an answer of the coordinator is reported")
 }
 
-// A parent that cannot be a parent stays one: the coordinator is asked
+// onRequestOnly lists the refusals no wait ends: a parent that cannot be
+// a parent stays one, and a deleted parent stays deleted.
+var onRequestOnly = []struct {
+	err     error
+	refusal space.Refusal
+}{
+	{coordinatorproto.ErrParentSpaceInvalid, space.RefusalParentInvalid},
+	{coordinatorproto.ErrParentSpaceDeleted, space.RefusalParentDeleted},
+}
+
+// A child refused for an invalid or a deleted parent is asked about
 // again only on request.
-func TestCredentialProvider_InvalidParentIsNotRetried(t *testing.T) {
+func TestCredentialProvider_RefusalAskedAboutOnRequestOnly(t *testing.T) {
 	ctx := context.Background()
-	f := newSignFixture()
-	child := testSpaceHeader(t, "parent.1")
-	f.coord.err = coordinatorproto.ErrParentSpaceInvalid
+	for _, tc := range onRequestOnly {
+		t.Run(tc.refusal.String(), func(t *testing.T) {
+			f := newSignFixture()
+			child := testSpaceHeader(t, "parent.1")
+			f.coord.err = tc.err
 
-	_, err := f.GetCredential(ctx, child)
-	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid)
-	f.clock = f.clock.Add(1000 * signRetryMax)
-	_, err = f.GetCredential(ctx, child)
-	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid)
-	assert.Equal(t, 1, f.coord.calls)
+			_, err := f.GetCredential(ctx, child)
+			require.ErrorIs(t, err, tc.err)
+			f.clock = f.clock.Add(1000 * signRetryMax)
+			_, err = f.GetCredential(ctx, child)
+			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, 1, f.coord.calls)
 
-	_, err = f.sign(ctx, child, true)
-	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid)
-	assert.Equal(t, 2, f.coord.calls)
+			_, err = f.sign(ctx, child, true)
+			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, 2, f.coord.calls)
+		})
+	}
 }
 
 // A request made now skips the wait, and a signed child is asked about
@@ -279,24 +294,69 @@ func TestCredentialProvider_RestartAsksOnce(t *testing.T) {
 	assert.Equal(t, 2, f.coord.calls)
 }
 
-// A child refused for a parent that cannot be one is not asked about
-// again by itself, in this process or after a restart.
-func TestCredentialProvider_InvalidParentIsNotRetriedAfterRestart(t *testing.T) {
+// A child whose row holds such a refusal is not asked about by itself
+// after a restart either, nor on a device the coordinator did not
+// answer.
+func TestCredentialProvider_RefusalAskedAboutOnRequestOnlyAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range onRequestOnly {
+		t.Run(tc.refusal.String(), func(t *testing.T) {
+			f := newSignFixture()
+			f.rows = map[string]space.Refusal{}
+			child := testSpaceHeader(t, "parent.1")
+			f.rows[child.Id] = tc.refusal
+
+			f.clock = f.clock.Add(1000 * signRetryMax)
+			_, err := f.GetCredential(ctx, child)
+			require.ErrorIs(t, err, tc.err)
+			assert.Zero(t, f.coord.calls)
+
+			f.coord.err = tc.err
+			_, err = f.sign(ctx, child, true)
+			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, 1, f.coord.calls, "asked on request")
+		})
+	}
+}
+
+// A child that waits for its parent is asked for once the parent's row
+// says the account's parent is gone: the coordinator answers that the
+// parent is deleted, the child holds that refusal, and nothing asks
+// again by itself.
+func TestCredentialProvider_WaitingChildLearnsItsParentIsDeleted(t *testing.T) {
 	ctx := context.Background()
 	f := newSignFixture()
 	f.rows = map[string]space.Refusal{}
-	child := testSpaceHeader(t, "parent.1")
-	f.rows[child.Id] = space.RefusalParentInvalid
+	const parent = "parent.1"
+	owned := true
+	own := func(string) bool { return owned }
+	f.own.Store(&own)
+	child := testSpaceHeader(t, parent)
+	f.rows[child.Id] = space.RefusalNone
+	f.coord.err = coordinatorproto.ErrParentSpaceDeleted
+
+	_, err := f.GetCredential(ctx, child)
+	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+	require.Zero(t, f.coord.calls, "the child waits")
+
+	// The row of the parent reads deleted.
+	owned = false
+	_, err = f.GetCredential(ctx, child)
+	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceDeleted)
+	assert.Equal(t, []signAnswer{{child.Id, space.RefusalParentDeleted}}, f.answers)
 
 	f.clock = f.clock.Add(1000 * signRetryMax)
-	_, err := f.GetCredential(ctx, child)
-	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid)
-	assert.Zero(t, f.coord.calls)
+	for range 3 {
+		_, err = f.GetCredential(ctx, child)
+		require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceDeleted)
+	}
+	assert.Equal(t, 1, f.coord.calls, "no request by itself")
 
-	f.coord.err = coordinatorproto.ErrParentSpaceInvalid
+	// The owner took the deletion back: a request made now is signed.
+	f.coord.err = nil
 	_, err = f.sign(ctx, child, true)
-	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceInvalid)
-	assert.Equal(t, 1, f.coord.calls, "asked on request")
+	require.NoError(t, err)
+	assert.Equal(t, space.RefusalNone, f.rows[child.Id])
 }
 
 // A refusal the index no longer holds is over: another device was

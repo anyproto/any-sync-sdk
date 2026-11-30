@@ -763,6 +763,7 @@ func TestSDK_ChildSpace_RefusalRecordedAndCleared(t *testing.T) {
 		{coordinatorproto.ErrParentSpaceNotAvailable, space.RefusalParentNotAvailable, space.ErrParentSpaceNotAvailable},
 		{coordinatorproto.ErrParentSpaceInvalid, space.RefusalParentInvalid, space.ErrParentSpaceInvalid},
 		{coordinatorproto.ErrParentPermissionDenied, space.RefusalParentPermissionDenied, space.ErrParentPermissionDenied},
+		{coordinatorproto.ErrParentSpaceDeleted, space.RefusalParentDeleted, space.ErrParentSpaceDeleted},
 		{coordinatorproto.ErrChildSpacesLimitReached, space.RefusalChildLimitReached, space.ErrChildSpacesLimitReached},
 	}
 	for _, tc := range cases {
@@ -1218,6 +1219,7 @@ func TestSDK_ChildGovernance_FromTheParentSide(t *testing.T) {
 	}{
 		{coordinatorproto.ErrParentPermissionDenied, space.ErrParentPermissionDenied},
 		{coordinatorproto.ErrParentSpaceNotAvailable, space.ErrParentSpaceNotAvailable},
+		{coordinatorproto.ErrParentSpaceDeleted, space.ErrParentSpaceDeleted},
 		{list.ErrInsufficientPermissions, space.ErrInsufficientPermissions},
 	}
 	for _, tc := range answers {
@@ -1563,7 +1565,7 @@ func TestSDK_Delete_OwnedSpaceWithHeldChild(t *testing.T) {
 // ErrNotParentMember on every way in: a direct add, an accepted join
 // request, a join by invite, a change of the owner. It reads
 // ErrParentSpaceNotAvailable when the coordinator cannot read the ACL
-// of the parent.
+// of the parent, and ErrParentSpaceDeleted when that parent is deleted.
 func TestSDK_ChildSpace_OnlyParentMembersAreAdmitted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -1596,6 +1598,7 @@ func TestSDK_ChildSpace_OnlyParentMembersAreAdmitted(t *testing.T) {
 	for _, tc := range []struct{ answer, want error }{
 		{coordinatorproto.ErrNotParentMember, space.ErrNotParentMember},
 		{coordinatorproto.ErrParentSpaceNotAvailable, space.ErrParentSpaceNotAvailable},
+		{coordinatorproto.ErrParentSpaceDeleted, space.ErrParentSpaceDeleted},
 	} {
 		net.nodes.set(func() {
 			net.nodes.add = func(string, *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
@@ -2034,6 +2037,63 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 	assert.Equal(t, 1, signs())
 	assert.Equal(t, space.RefusalNone, child.Info().Refusal)
 	assert.False(t, sdk.app.SpaceExists(parent), "nothing of the parent is stored")
+}
+
+// A child waits for a parent the account owns. Another device deletes
+// that parent, and the coordinator answers the sign of the child with
+// "parent deleted": the child holds that refusal, on its row and over a
+// restart, and is asked about again only by RetryPush.
+func TestSDK_ChildSpace_ParentDeletedIsAskedAboutOnRequestOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	coord := &installFakeNetwork(t).coord
+	coord.sign = func() error { return coordinatorproto.ErrParentSpaceDeleted }
+	dataDir := t.TempDir()
+	sdk := openChildTestSDK(t, ctx, dataDir)
+	spaces := sdk.Spaces()
+	signs := func() (n int) {
+		coord.set(func() { n = coord.signs })
+		return n
+	}
+
+	parent, err := spaces.Create(ctx, space.CreateRequest{Name: "Parent", SpaceType: space.SpaceTypeOrganization})
+	require.NoError(t, err)
+	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent.Id()})
+	require.NoError(t, err)
+	childId := child.Id()
+	require.ErrorIs(t, spaces.RetryPush(ctx, childId), space.ErrParentSpaceNotAvailable)
+	require.Zero(t, signs(), "the child waits for its parent")
+
+	// The tombstone of the parent arrives on its synced row.
+	_, err = sdk.tsp.SetRemoteStatus(ctx, parent.Id(), techspace.StatusDeleted)
+	require.NoError(t, err)
+	err = spaces.RetryPush(ctx, childId)
+	require.ErrorIs(t, err, space.ErrParentSpaceDeleted)
+	require.NotErrorIs(t, err, space.ErrParentSpaceNotAvailable)
+	assert.Equal(t, 1, signs(), "the coordinator is asked: the wait is over")
+	info := child.Info()
+	assert.Equal(t, space.RefusalParentDeleted, info.Refusal)
+	assert.Equal(t, space.StatusActive, info.Status, "the child stays a local space")
+	wmWrite(t, ctx, child, 1)
+
+	require.NoError(t, sdk.Close())
+
+	sdk = openChildTestSDK(t, ctx, dataDir)
+	defer func() { _ = sdk.Close() }()
+	spaces = sdk.Spaces()
+	rec, ok := sdk.tsp.Get(ctx, childId)
+	require.True(t, ok)
+	assert.Equal(t, space.RefusalParentDeleted, rec.Refusal, "the row holds the refusal over a restart")
+	assert.Equal(t, "parent_deleted", spaceInfoOf(t, ctx, sdk, childId).Refusal.String())
+
+	before := signs()
+	require.ErrorIs(t, spaces.RetryPush(ctx, childId), space.ErrParentSpaceDeleted)
+	assert.Equal(t, before+1, signs(), "RetryPush asks")
+
+	// The owner of the parent took its deletion back.
+	coord.set(func() { coord.sign = func() error { return nil } })
+	require.NoError(t, spaces.RetryPush(ctx, childId))
+	assert.Equal(t, space.RefusalNone, spaceInfoOf(t, ctx, sdk, childId).Refusal)
 }
 
 func spaceInfoOf(t *testing.T, ctx context.Context, sdk *SDK, spaceId string) space.SpaceInfo {
@@ -3092,6 +3152,7 @@ func TestSDK_ChildSpace_SharingARefusedChild(t *testing.T) {
 		{coordinatorproto.ErrParentSpaceNotAvailable, space.ErrParentSpaceNotAvailable},
 		{coordinatorproto.ErrParentSpaceInvalid, space.ErrParentSpaceInvalid},
 		{coordinatorproto.ErrParentPermissionDenied, space.ErrParentPermissionDenied},
+		{coordinatorproto.ErrParentSpaceDeleted, space.ErrParentSpaceDeleted},
 		{coordinatorproto.ErrChildSpacesLimitReached, space.ErrChildSpacesLimitReached},
 	} {
 		net.coord.set(func() { net.coord.sign = func() error { return tc.answer } })

@@ -51,8 +51,19 @@ func TestSDK_AnySpaceTypeOffline(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, plain.Info().AnySpaceType)
 
+	// The client's settings of the space do not hold the value, and a
+	// settings patch may not name its key.
+	assert.Nil(t, bao.Info().Settings)
+	require.NoError(t, sdk.Spaces().SetSettings(ctx, bao.Id(), map[string]any{"pinned": true}, nil))
+	assert.Equal(t, map[string]any{"pinned": true}, bao.Info().Settings)
+	assert.Equal(t, "bao", bao.Info().AnySpaceType)
+	assert.ErrorIs(t, sdk.Spaces().SetSettings(ctx, bao.Id(), map[string]any{"anySpaceType": "notes"}, nil), space.ErrSettingsBadKey)
+	assert.ErrorIs(t, sdk.Spaces().SetSettings(ctx, bao.Id(), nil, []string{"anySpaceType"}), space.ErrSettingsBadKey)
+
+	require.NoError(t, sdk.Spaces().SetSettings(ctx, plain.Id(), map[string]any{"pinned": true}, nil))
 	require.NoError(t, sdk.Spaces().SetAnySpaceType(ctx, plain.Id(), "notes"))
 	assert.Equal(t, "notes", plain.Info().AnySpaceType)
+	assert.Equal(t, map[string]any{"pinned": true}, plain.Info().Settings)
 	require.NoError(t, sdk.Spaces().SetAnySpaceType(ctx, plain.Id(), "notes"), "the same value again")
 	assert.ErrorIs(t, sdk.Spaces().SetAnySpaceType(ctx, plain.Id(), "other"), space.ErrAnySpaceTypeSet)
 	assert.ErrorIs(t, sdk.Spaces().SetAnySpaceType(ctx, bao.Id(), "other"), space.ErrAnySpaceTypeSet)
@@ -74,5 +85,6 @@ func TestSDK_AnySpaceTypeOffline(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = sdk2.Close() }()
 	assert.Equal(t, "bao", spaceInfoById(t, ctx, sdk2, baoId).AnySpaceType)
+	assert.Equal(t, map[string]any{"pinned": true}, spaceInfoById(t, ctx, sdk2, baoId).Settings)
 	assert.Equal(t, "notes", spaceInfoById(t, ctx, sdk2, plainId).AnySpaceType)
 }

@@ -310,6 +310,11 @@ func (s *Service) SetSpaceMetadata(ctx context.Context, spaceId, name, descripti
 // arena. local selects LocalSet (device-local, never enters the DAG)
 // vs LocalWrite (synced, account-wide).
 func (s *Service) setRowField(ctx context.Context, spaceId, field string, local bool, payload func(a *anyenc.Arena) *anyenc.Value) (object.WriteResult, error) {
+	return s.setRowPath(ctx, spaceId, []string{field}, local, payload)
+}
+
+// setRowPath is setRowField for any path of the row.
+func (s *Service) setRowPath(ctx context.Context, spaceId string, path []string, local bool, payload func(a *anyenc.Arena) *anyenc.Value) (object.WriteResult, error) {
 	if !s.open.Load() {
 		return object.WriteResult{}, errors.New("techspace: service not open")
 	}
@@ -325,7 +330,7 @@ func (s *Service) setRowField(ctx context.Context, spaceId, field string, local 
 			Id: spaceId,
 			Ops: []crdt.Op{{
 				Type:    crdt.OpSet,
-				Path:    []string{field},
+				Path:    path,
 				Payload: payload(arena),
 			}},
 		}},
@@ -367,9 +372,9 @@ func (s *Service) SetDerived(ctx context.Context, spaceId string) (object.WriteR
 }
 
 // SetAnySpaceType writes what the account uses the space for
-// (FieldAnySpaceType, synced account-wide).
+// (SettingsKeyAnySpaceType under FieldSettings, synced account-wide).
 func (s *Service) SetAnySpaceType(ctx context.Context, spaceId, anySpaceType string) (object.WriteResult, error) {
-	return s.setRowField(ctx, spaceId, FieldAnySpaceType, false, func(a *anyenc.Arena) *anyenc.Value {
+	return s.setRowPath(ctx, spaceId, []string{FieldSettings, SettingsKeyAnySpaceType}, false, func(a *anyenc.Arena) *anyenc.Value {
 		return a.NewString(anySpaceType)
 	})
 }

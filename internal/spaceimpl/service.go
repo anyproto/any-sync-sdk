@@ -25,7 +25,6 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
-	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
 
@@ -1316,8 +1315,9 @@ func (s *Service) ListDevices(ctx context.Context) ([]space.Device, error) {
 // spaces (rows flagged FieldDerived — see space.ErrIsDerivedSpace) are
 // refused outright, and so is an organization with children
 // (space.ErrSpaceHasChildren). The delete of an organization the account
-// owns needs the network: the signed delete goes to the coordinator on
-// the call path, and nothing is written without its answer
+// owns, or whose owner this device does not know, needs the network:
+// the signed delete goes to the coordinator on the call path, and
+// nothing is written without an answer that settles it
 // (space.ErrOffline).
 func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if spaceId == s.tsp.SpaceId() {
@@ -1371,8 +1371,8 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	// children, and only its owner's delete reaches the coordinator. The
 	// tombstone is not taken back, so an organization the account owns,
 	// or may own, is settled before it is written: with the index for
-	// the children it holds, and with the coordinator. Without its
-	// answer nothing is written.
+	// the children it holds, and with the coordinator. Without an
+	// answer that settles the delete nothing is written.
 	if settlesDelete(rec) {
 		if child, ok := s.heldChildOf(ctx, spaceId); ok {
 			return fmt.Errorf("spaceimpl: Delete: space %q has the child space %q: %w", spaceId, child, space.ErrSpaceHasChildren)
@@ -1384,7 +1384,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 			// The network delete is under way: the local half follows
 			// whatever becomes of the caller's context.
 			ctx = context.WithoutCancel(ctx)
-		case rpcerr.Code(err) == 0:
+		case !nothingToDelete(err):
 			return fmt.Errorf("spaceimpl: Delete: space %q: %w: %w", spaceId, space.ErrOffline, err)
 		}
 	}
@@ -1398,7 +1398,8 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 
 // settlesDelete reports a row whose delete is settled with the
 // coordinator before it is written: an organization that the account
-// owns, or may own while the ACL mirror has not written its role. A
+// owns, or may own: its row shows no role, right after Create and on a
+// device that never loaded the space. A
 // row whose header was never read (no type) says neither that the
 // space is an organization nor, without a mirrored role, whose it is.
 // It could be a child of an organization the account owns, which a
@@ -1419,14 +1420,23 @@ func settlesDelete(rec techspace.SpaceIndexRecord) bool {
 const deleteSettleTimeout = 5 * time.Second
 
 // askDelete sends the signed delete of spaceId to the coordinator on
-// the call path. An error with no rpc code is no answer: the
-// coordinator is out of reach. One of its own other than the refusal
-// for children leaves the delete to the reconciler: the coordinator
-// does not know the space yet, or knows another owner.
+// the call path.
 func (s *Service) askDelete(ctx context.Context, spaceId string) error {
 	ctx, cancel := context.WithTimeout(ctx, deleteSettleTimeout)
 	defer cancel()
 	return s.app.SpaceDelete(ctx, spaceId)
+}
+
+// nothingToDelete reports an answer of the coordinator to a signed
+// delete that leaves this account nothing to delete on the network: the
+// coordinator does not know the space, holds it as another account's,
+// or holds it as in deletion or deleted. Any other error settles
+// nothing: the coordinator was not reached, or failed.
+func nothingToDelete(err error) bool {
+	return errors.Is(err, coordinatorproto.ErrSpaceNotExists) ||
+		errors.Is(err, coordinatorproto.ErrSpaceIsCreated) ||
+		errors.Is(err, coordinatorproto.ErrSpaceDeletionPending) ||
+		errors.Is(err, coordinatorproto.ErrSpaceIsDeleted)
 }
 
 // heldChildOf returns a child of parentSpaceId the index holds as a

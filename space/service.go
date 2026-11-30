@@ -580,14 +580,21 @@ type Service interface {
 	//
 	// An organization is deleted after its child spaces: the
 	// coordinator refuses it while one is left. Delete of an
-	// organization the account owns needs the network: the signed
-	// delete is sent on the call path, before anything local is
-	// written. It returns ErrSpaceHasChildren when the index holds a
-	// child whose row names the organization as its parent, or when
-	// the coordinator holds one, and ErrOffline when the coordinator
-	// gives no answer. Nothing changes in either case. A deleted child
-	// counts until the coordinator has finished deleting it: Children
-	// lists it until then.
+	// organization the account owns, or whose owner this device does
+	// not know (its row shows no role, as on a device that never loaded
+	// it), needs the coordinator: the signed delete is sent on the call
+	// path, and the row is deleted only after an answer that settles
+	// it: the coordinator accepted the delete, does not know the space,
+	// holds another account as its owner (the account then leaves the
+	// organization), or holds the space as deleted or in deletion.
+	// ErrSpaceHasChildren when the index holds a child whose row names
+	// the organization as its parent, or when the coordinator holds
+	// one. ErrOffline for any other outcome: the coordinator was not
+	// reached, or failed. The call writes nothing in either case; a
+	// delete the coordinator accepted whose answer was lost is
+	// completed by the deletion reconciler. A deleted child counts
+	// until the coordinator has finished deleting it: Children lists it
+	// until then.
 	//
 	// A deleted organization whose delete the coordinator refuses for
 	// children reads RefusalHasChildren until they are gone (Children,

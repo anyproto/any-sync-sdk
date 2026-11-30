@@ -26,6 +26,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	anynet "github.com/anyproto/any-sync/net"
+	"github.com/anyproto/any-sync/net/rpc/limiter/limiterproto"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2141,9 +2142,10 @@ func spaceInfoOf(t *testing.T, ctx context.Context, sdk *SDK, spaceId string) sp
 
 // The owner of an organization is usually no member of the children
 // others created under it, so the index does not show them. Delete asks
-// the coordinator before anything is written. An organization with
-// children is not deleted, and neither is one the coordinator gives no
-// answer about: both stay as they are.
+// the coordinator before anything is written, and writes only after an
+// answer that settles the delete. An organization with children is not
+// deleted, and neither is one the coordinator did not answer about or
+// failed on: nothing is written for either.
 func TestSDK_Delete_OwnedSpaceAsksTheCoordinatorFirst(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -2168,28 +2170,75 @@ func TestSDK_Delete_OwnedSpaceAsksTheCoordinatorFirst(t *testing.T) {
 	assert.Equal(t, []string{parent.Id()}, coord.deleted, "the coordinator was asked")
 	unchanged("children")
 
-	// No answer: the coordinator is out of reach, or the call broke off.
-	for _, noAnswer := range []error{anynet.ErrUnableToConnect, context.DeadlineExceeded, errors.New("stream closed")} {
-		coord.set(func() { coord.del = func(string) error { return noAnswer } })
+	// Nothing settles the delete: the coordinator is out of reach, the
+	// call broke off, the coordinator failed, or its rate limiter
+	// refused the request.
+	for _, unsettled := range []error{
+		anynet.ErrUnableToConnect, context.DeadlineExceeded, errors.New("stream closed"),
+		coordinatorproto.ErrUnexpected, limiterproto.ErrLimitExceeded,
+	} {
+		coord.set(func() { coord.del = func(string) error { return unsettled } })
 		err := spaces.Delete(ctx, parent.Id())
-		require.ErrorIs(t, err, space.ErrOffline, noAnswer.Error())
+		require.ErrorIs(t, err, space.ErrOffline, unsettled.Error())
+		require.ErrorIs(t, err, unsettled, "the cause stays in the chain")
 		require.NotErrorIs(t, err, space.ErrSpaceHasChildren)
-		unchanged(noAnswer.Error())
+		unchanged(unsettled.Error())
 	}
 
-	// The coordinator finished deleting the last child.
-	coord.set(func() { coord.del = func(string) error { return nil } })
-	require.NoError(t, spaces.Delete(ctx, parent.Id()))
-	assert.Equal(t, space.StatusDeleted, spaceInfoOf(t, ctx, sdk, parent.Id()).Status)
-	assert.False(t, sdk.app.SpaceExists(parent.Id()))
+	// An answer that settles the delete: the coordinator accepted it, or
+	// holds nothing for this account to delete.
+	settled := []struct {
+		name   string
+		answer error
+	}{
+		{"accepted", nil},
+		{"the coordinator does not know the space", coordinatorproto.ErrSpaceNotExists},
+		{"another account owns the space", coordinatorproto.ErrSpaceIsCreated},
+		{"the space is in deletion", coordinatorproto.ErrSpaceDeletionPending},
+		{"the space is deleted", coordinatorproto.ErrSpaceIsDeleted},
+	}
+	for i, tc := range settled {
+		org := parent
+		if i > 0 {
+			org, err = spaces.Create(ctx, space.CreateRequest{Name: tc.name, SpaceType: space.SpaceTypeOrganization})
+			require.NoError(t, err)
+		}
+		coord.set(func() { coord.del = func(string) error { return tc.answer } })
+		require.NoError(t, spaces.Delete(ctx, org.Id()), tc.name)
+		assert.Equal(t, space.StatusDeleted, spaceInfoOf(t, ctx, sdk, org.Id()).Status, tc.name)
+		assert.False(t, sdk.app.SpaceExists(org.Id()), tc.name)
+	}
 
-	// An organization that was never pushed: the coordinator answers
-	// that it does not know the space, and it is deleted.
-	unpushed, err := spaces.Create(ctx, space.CreateRequest{Name: "Unpushed", SpaceType: space.SpaceTypeOrganization})
+	// An organization this device never loaded: its row has the type and
+	// no role, so the device cannot tell whose it is. The same rule
+	// holds, for an account that is only a member too.
+	const unloaded = foreignSpaceA
+	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+		Id:           unloaded,
+		Type:         space.SpaceTypeOrganization,
+		SpaceType:    space.SpaceTypeOrganization,
+		RemoteStatus: techspace.StatusActive,
+	})
 	require.NoError(t, err)
-	coord.set(func() { coord.del = func(string) error { return coordinatorproto.ErrSpaceNotExists } })
-	require.NoError(t, spaces.Delete(ctx, unpushed.Id()))
-	assert.Equal(t, space.StatusDeleted, spaceInfoOf(t, ctx, sdk, unpushed.Id()).Status)
+	coord.set(func() { coord.del = func(string) error { return anynet.ErrUnableToConnect } })
+	require.ErrorIs(t, spaces.Delete(ctx, unloaded), space.ErrOffline)
+	assert.Equal(t, space.StatusActive, spaceInfoOf(t, ctx, sdk, unloaded).Status)
+	coord.set(func() { coord.del = func(string) error { return coordinatorproto.ErrSpaceIsCreated } })
+	require.NoError(t, spaces.Delete(ctx, unloaded), "the member leaves the organization")
+	assert.Equal(t, space.StatusDeleted, spaceInfoOf(t, ctx, sdk, unloaded).Status)
+
+	// An organization whose row shows the account as a member is
+	// deleted with no network, like any space the account does not own.
+	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+		Id: foreignSpaceB, Type: space.SpaceTypeOrganization, RemoteStatus: techspace.StatusActive,
+	})
+	require.NoError(t, err)
+	_, err = sdk.tsp.SetOwnRole(ctx, foreignSpaceB, space.PermissionWriter)
+	require.NoError(t, err)
+	coord.set(func() { coord.del = func(string) error { return anynet.ErrUnableToConnect } })
+	asked := coord.deletesOf(foreignSpaceB)
+	require.NoError(t, spaces.Delete(ctx, foreignSpaceB))
+	assert.Equal(t, asked, coord.deletesOf(foreignSpaceB), "the coordinator is not asked")
 
 	// Only an organization has children: the delete of a child, and of
 	// a space outside any organization, does not ask first and needs no
@@ -2200,11 +2249,10 @@ func TestSDK_Delete_OwnedSpaceAsksTheCoordinatorFirst(t *testing.T) {
 	require.NoError(t, err)
 	plain, err := spaces.Create(ctx, space.CreateRequest{Name: "Plain"})
 	require.NoError(t, err)
-	asked := len(coord.deleted)
-	coord.set(func() { coord.del = func(string) error { return anynet.ErrUnableToConnect } })
+	sent := len(coord.deleted)
 	require.NoError(t, spaces.Delete(ctx, child.Id()))
 	require.NoError(t, spaces.Delete(ctx, plain.Id()))
-	assert.Len(t, coord.deleted, asked)
+	assert.Len(t, coord.deleted, sent)
 }
 
 // parentDelete is a fake coordinator's side of the signed delete of one

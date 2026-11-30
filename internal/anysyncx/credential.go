@@ -39,8 +39,9 @@ const (
 //
 // The coordinator signs a child only under a parent the network holds.
 // A parent the account owns reaches the network when one of its devices
-// pushes it, so a child of such a parent is not asked for before a tree
-// node answered a head-sync round of the parent.
+// pushes it, so a child of a parent the account owns, or may own, is
+// not asked for before a tree node holds the parent: one answered a
+// head-sync round of it, or serves it to ProbeAwaitedParent.
 //
 // A child whose row reads deleted gets no receipt: signed, it would be
 // pushed and listed under its parent again. Another device of the
@@ -59,10 +60,10 @@ type credentialProvider struct {
 	// outlives the process; the waits below are this process's own.
 	recorded atomic.Pointer[func(spaceId string) (refusal space.Refusal, deleted, ok bool)]
 
-	// ownStored reports a space this device stores and the account
-	// owns: one the network holds only once a device of the account
-	// pushed it.
-	ownStored atomic.Pointer[func(spaceId string) bool]
+	// own reports a space the account owns, or may own, by its row: one
+	// the network holds only once a device of the account pushed it.
+	// This device need not store it.
+	own atomic.Pointer[func(spaceId string) bool]
 	// kick starts a head-sync round of the given spaces.
 	kick func(spaceIds []string)
 
@@ -70,8 +71,8 @@ type credentialProvider struct {
 
 	mu      sync.Mutex
 	refused map[string]*signRefusal
-	// onNetwork holds the spaces a tree node answered a head-sync
-	// round of in this run: the network holds them.
+	// onNetwork holds the spaces a tree node held in this run: one
+	// answered a head-sync round of the space, or served it.
 	onNetwork map[string]struct{}
 	// awaiting maps a parent the network does not hold yet to the
 	// children whose sign waits for it.
@@ -157,7 +158,7 @@ func (c *credentialProvider) awaitsParent(spaceId, parentSpaceId string) bool {
 	if c.holds(parentSpaceId) {
 		return false
 	}
-	own := c.ownStored.Load()
+	own := c.own.Load()
 	if own == nil || !(*own)(parentSpaceId) {
 		return false
 	}
@@ -182,8 +183,15 @@ func (c *credentialProvider) holds(spaceId string) bool {
 	return ok
 }
 
-// networkHolds records that a tree node answered a head-sync round of
-// spaceId, and starts a round of the children that waited for it.
+// awaited reports that the sign of a child waits for spaceId.
+func (c *credentialProvider) awaited(spaceId string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.awaiting[spaceId]) > 0
+}
+
+// networkHolds records that a tree node holds spaceId, and starts a
+// round of the children that waited for it.
 func (c *credentialProvider) networkHolds(spaceId string) {
 	c.mu.Lock()
 	if _, ok := c.onNetwork[spaceId]; ok {
@@ -288,11 +296,24 @@ func (a *App) OnChildSign(
 	a.cred.recorded.Store(&recorded)
 }
 
-// SetOwnStoredFn registers what tells whether this device stores a
-// space the account owns. The sign of a child of such a space waits for
-// a tree node to hold the parent.
-func (a *App) SetOwnStoredFn(fn func(spaceId string) bool) {
-	a.cred.ownStored.Store(&fn)
+// SetOwnFn registers what tells whether the account owns, or may own,
+// a space. The sign of a child of such a space waits for a tree node to
+// hold the parent.
+func (a *App) SetOwnFn(fn func(spaceId string) bool) {
+	a.cred.own.Store(&fn)
+}
+
+// ProbeAwaitedParent asks the nodes for spaceId when the sign of a
+// child waits for it, and starts that sign when one of them holds the
+// space. A parent this device does not store has no head-sync round to
+// tell.
+func (a *App) ProbeAwaitedParent(ctx context.Context, spaceId string) {
+	if !a.cred.awaited(spaceId) {
+		return
+	}
+	if _, err := a.nodes.SpaceHeader(ctx, spaceId); err == nil {
+		a.cred.networkHolds(spaceId)
+	}
 }
 
 // nodeAnswered is told every head-sync round of spaceId a peer

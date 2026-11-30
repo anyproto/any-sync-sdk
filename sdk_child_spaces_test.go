@@ -818,6 +818,15 @@ const (
 	foreignSpaceC = "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku.2a5s8kx60jkm"
 )
 
+// trackAsWriter adds the row of a space another account owns, with the
+// role of a Writer for this account.
+func trackAsWriter(t *testing.T, ctx context.Context, sdk *SDK, spaceId string) {
+	t.Helper()
+	require.NoError(t, sdk.Spaces().Track(ctx, spaceId))
+	_, err := sdk.tsp.SetOwnRole(ctx, spaceId, space.PermissionWriter)
+	require.NoError(t, err)
+}
+
 // Children comes from the coordinator and from nowhere else: no answer
 // offline, a typed error for a caller without the role, and no row or
 // storage for the spaces it lists.
@@ -1820,7 +1829,7 @@ func TestSDK_ChildSpace_DeletedOnAnotherDeviceIsNotAskedFor(t *testing.T) {
 	defer func() { _ = sdk.Close() }()
 	spaces := sdk.Spaces()
 
-	require.NoError(t, spaces.Track(ctx, foreignSpaceA))
+	trackAsWriter(t, ctx, sdk, foreignSpaceA)
 	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: foreignSpaceA})
 	require.NoError(t, err)
 	childId := child.Id()
@@ -1874,14 +1883,87 @@ func TestSDK_ChildSpace_SignWaitsForItsOwnParent(t *testing.T) {
 	require.NoError(t, spaces.RetryPush(ctx, child.Id()))
 	assert.Equal(t, 1, coord.signs)
 
-	// Someone else's parent, known here as a row with no storage.
-	require.NoError(t, spaces.Track(ctx, foreignSpaceA))
+	// Someone else's parent: its row shows another role than the
+	// Owner's.
+	trackAsWriter(t, ctx, sdk, foreignSpaceA)
 	foreign, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: foreignSpaceA})
 	require.NoError(t, err)
 	coord.set(func() { coord.sign = func() error { return coordinatorproto.ErrParentSpaceNotAvailable } })
 	require.ErrorIs(t, spaces.RetryPush(ctx, foreign.Id()), space.ErrParentSpaceNotAvailable)
 	assert.Equal(t, 2, coord.signs, "asked at once")
 	assert.Equal(t, space.RefusalParentNotAvailable, foreign.Info().Refusal, "there it is a refusal")
+}
+
+// An organization another device of the account created is here a row
+// with no role and no storage: the account may own it. Its child waits
+// like the child of a parent this device stores: nothing is asked and
+// no refusal is recorded. No head-sync round tells when the network
+// holds such a parent, so the deletion reconciler asks the nodes for it
+// once the coordinator reports it registered.
+func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	defer spaceimpl.SetDeletionReconcileIntervalForTest(50 * time.Millisecond)()
+	net := installFakeNetwork(t)
+	coord := &net.coord
+	coord.sign = func() error { return nil }
+	var registered, onNode atomic.Bool
+	coord.status = func(string) *coordinatorproto.SpaceStatusPayload {
+		if registered.Load() {
+			return &coordinatorproto.SpaceStatusPayload{Status: coordinatorproto.SpaceStatus_SpaceStatusCreated}
+		}
+		return &coordinatorproto.SpaceStatusPayload{Status: coordinatorproto.SpaceStatus_SpaceStatusNotExists}
+	}
+	net.nodes.answerHeaders(func(spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
+		if onNode.Load() {
+			return &spacesyncproto.RawSpaceHeaderWithId{Id: spaceId}, nil
+		}
+		return nil, spacesyncproto.ErrSpaceMissing
+	})
+	sdk := openChildTestSDK(t, ctx, t.TempDir())
+	defer func() { _ = sdk.Close() }()
+	spaces := sdk.Spaces()
+
+	// The row as it syncs in from the device that created the parent.
+	const parent = foreignSpaceA
+	_, err := sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+		Id:           parent,
+		Type:         space.SpaceTypeOrganization,
+		SpaceType:    space.SpaceTypeOrganization,
+		RemoteStatus: techspace.StatusActive,
+	})
+	require.NoError(t, err)
+	require.False(t, sdk.app.SpaceExists(parent))
+	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent})
+	require.NoError(t, err)
+	signs := func() (n int) {
+		coord.set(func() { n = coord.signs })
+		return n
+	}
+	passes := func(n int64) {
+		from := spaceimpl.DeletionReconcilePassesForTest()
+		require.Eventually(t, func() bool { return spaceimpl.DeletionReconcilePassesForTest() >= from+n },
+			10*time.Second, 10*time.Millisecond)
+	}
+
+	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
+	passes(3)
+	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
+
+	// The coordinator signed the parent, and no node holds it yet.
+	registered.Store(true)
+	passes(3)
+	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
+	assert.Zero(t, signs(), "the coordinator is not asked")
+	assert.Equal(t, space.RefusalNone, child.Info().Refusal, "and no refusal is recorded")
+
+	// A tree node holds the parent.
+	onNode.Store(true)
+	require.Eventually(t, func() bool { return spaces.RetryPush(ctx, child.Id()) == nil },
+		10*time.Second, 10*time.Millisecond, "the child is asked for by itself")
+	assert.Equal(t, 1, signs())
+	assert.Equal(t, space.RefusalNone, child.Info().Refusal)
+	assert.False(t, sdk.app.SpaceExists(parent), "nothing of the parent is stored")
 }
 
 func spaceInfoOf(t *testing.T, ctx context.Context, sdk *SDK, spaceId string) space.SpaceInfo {
@@ -2883,7 +2965,7 @@ func TestSDK_ChildSpace_SharingARefusedChild(t *testing.T) {
 	defer func() { _ = sdk.Close() }()
 	spaces := sdk.Spaces()
 
-	require.NoError(t, spaces.Track(ctx, foreignSpaceA))
+	trackAsWriter(t, ctx, sdk, foreignSpaceA)
 	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: foreignSpaceA})
 	require.NoError(t, err)
 	share := map[string]func(context.Context) error{
@@ -2958,7 +3040,7 @@ func TestSDK_Sharing_WaitsForTheFirstPush(t *testing.T) {
 
 	top, err := spaces.Create(ctx, space.CreateRequest{Name: "Top-level"})
 	require.NoError(t, err)
-	require.NoError(t, spaces.Track(ctx, foreignSpaceA))
+	trackAsWriter(t, ctx, sdk, foreignSpaceA)
 	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: foreignSpaceA})
 	require.NoError(t, err)
 

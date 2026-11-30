@@ -124,19 +124,16 @@ func refusalErr(refusal space.Refusal) error {
 	return nil
 }
 
-// ownsStored reports a space this device stores and the account owns,
-// as far as the index tells: a role the ACL mirror has not written yet
-// counts as the owner's.
-func (s *Service) ownsStored(spaceId string) bool {
+// ownsOrMayOwn reports a live row whose space the account owns, or may
+// own. This device need not store the space.
+func (s *Service) ownsOrMayOwn(spaceId string) bool {
 	rec, ok := s.tsp.Get(context.Background(), spaceId)
-	if !ok || rec.IsDeleted() || !mayOwn(rec) {
-		return false
-	}
-	return s.app.SpaceExists(spaceId)
+	return ok && !rec.IsDeleted() && mayOwn(rec)
 }
 
 // mayOwn reports a row whose space the account owns, or may own: the
-// ACL mirror has not written a role yet.
+// ACL mirror has not written a role yet, as on a device that does not
+// store the space.
 func mayOwn(rec techspace.SpaceIndexRecord) bool {
 	return rec.OwnRole == space.PermissionOwner || rec.OwnRole == space.PermissionNone
 }

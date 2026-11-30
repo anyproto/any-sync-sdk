@@ -211,8 +211,8 @@ type Service interface {
 	// parent's Owner below its child spaces limit. A child the
 	// coordinator refuses stays a usable local space with
 	// SpaceInfo.Refusal naming the failed check; see RetryPush. A child
-	// of a parent the account owns is pushed once the network holds the
-	// parent.
+	// of a parent the account owns, or of one this device does not
+	// store, is pushed once the network holds the parent.
 	//
 	// ErrBadSpaceId for a parent id that is not a space id;
 	// ErrSpaceUnknown, ErrSpaceDeleted or ErrSpaceNotAccepted for a
@@ -235,8 +235,8 @@ type Service interface {
 	// again, and SpaceInfo.Refusal names that check. ErrOffline: it
 	// could not be reached and nothing changed.
 	// ErrParentSpaceNotAvailable with no refusal recorded: the parent is
-	// the account's own and the network does not hold it yet; the SDK
-	// asks when it does.
+	// the account's own, or not stored on this device, and this device
+	// has not seen a tree node hold it yet; the SDK asks when one does.
 	//
 	// ErrBadSpaceId for an id that is not a space id, ErrSpaceUnknown,
 	// ErrSpaceDeleted or ErrSpaceNotAccepted for a

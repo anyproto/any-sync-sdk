@@ -204,6 +204,10 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 	if refusalOver(row.Refusal, st.Status) {
 		s.setRefusal(ctx, row.Id, space.RefusalNone)
 	}
+	if st.Status == coordinatorproto.SpaceStatus_SpaceStatusCreated {
+		// The sign of a child can wait for the nodes to hold this space.
+		s.app.ProbeAwaitedParent(ctx, row.Id)
+	}
 	if row.Derived {
 		// Derived rows never participate in deletion reconciliation
 		// (space.ErrIsDerivedSpace), and this return is the only guard:

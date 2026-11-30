@@ -360,16 +360,16 @@ func TestCredentialProvider_DeletedChildIsNotAskedFor(t *testing.T) {
 	assert.Len(t, f.answers, 1, "and nothing is recorded")
 }
 
-// A child of a parent the account owns and this device stores is not
-// asked for before the network holds the parent: the coordinator would
-// answer that the parent is not available. It is asked as soon as a
-// tree node answered a round of the parent.
+// A child of a parent the account owns, or may own, is not asked for
+// before the network holds the parent: the coordinator would answer
+// that the parent is not available. It is asked as soon as a tree node
+// answered a round of the parent.
 func TestCredentialProvider_ChildWaitsForItsOwnParent(t *testing.T) {
 	ctx := context.Background()
 	f := newSignFixture()
 	const parent = "parent.1"
-	ownStored := func(spaceId string) bool { return spaceId == parent }
-	f.ownStored.Store(&ownStored)
+	own := func(spaceId string) bool { return spaceId == parent }
+	f.own.Store(&own)
 	var kicked [][]string
 	f.kick = func(spaceIds []string) { kicked = append(kicked, spaceIds) }
 	child := testSpaceHeader(t, parent)
@@ -397,8 +397,8 @@ func TestCredentialProvider_ChildWaitsForItsOwnParent(t *testing.T) {
 func TestCredentialProvider_ForeignParentIsNotWaitedFor(t *testing.T) {
 	ctx := context.Background()
 	f := newSignFixture()
-	ownStored := func(string) bool { return false }
-	f.ownStored.Store(&ownStored)
+	own := func(string) bool { return false }
+	f.own.Store(&own)
 	child := testSpaceHeader(t, "parent.1")
 	f.coord.err = coordinatorproto.ErrParentSpaceNotAvailable
 
@@ -406,6 +406,61 @@ func TestCredentialProvider_ForeignParentIsNotWaitedFor(t *testing.T) {
 	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
 	assert.Equal(t, 1, f.coord.calls)
 	assert.Equal(t, []signAnswer{{child.Id, space.RefusalParentNotAvailable}}, f.answers)
+}
+
+// headerNodes answers SpaceHeader for the spaces in held and counts the
+// requests.
+type headerNodes struct {
+	NodeClient
+	held  map[string]bool
+	asked []string
+}
+
+func (n *headerNodes) SpaceHeader(_ context.Context, spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
+	n.asked = append(n.asked, spaceId)
+	if !n.held[spaceId] {
+		return nil, spacesyncproto.ErrSpaceMissing
+	}
+	return &spacesyncproto.RawSpaceHeaderWithId{Id: spaceId}, nil
+}
+
+// A parent this device does not store has no head-sync round. The
+// nodes are asked for it while the sign of a child waits for it, and
+// that sign starts once one of them holds the parent.
+func TestApp_ProbeAwaitedParent(t *testing.T) {
+	ctx := context.Background()
+	f := newSignFixture()
+	const parent = "parent.1"
+	own := func(string) bool { return true }
+	f.own.Store(&own)
+	var kicked [][]string
+	f.kick = func(spaceIds []string) { kicked = append(kicked, spaceIds) }
+	nodes := &headerNodes{held: map[string]bool{}}
+	a := &App{cred: f.credentialProvider, nodes: nodes}
+
+	a.ProbeAwaitedParent(ctx, parent)
+	assert.Empty(t, nodes.asked, "no child waits: the nodes are not asked")
+
+	child := testSpaceHeader(t, parent)
+	_, err := f.GetCredential(ctx, child)
+	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+	a.ProbeAwaitedParent(ctx, parent)
+	assert.Equal(t, []string{parent}, nodes.asked)
+	assert.Empty(t, kicked, "no node holds the parent")
+	_, err = f.GetCredential(ctx, child)
+	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+	assert.Zero(t, f.coord.calls)
+
+	nodes.held[parent] = true
+	a.ProbeAwaitedParent(ctx, parent)
+	require.Equal(t, [][]string{{child.Id}}, kicked, "the child's push starts at once")
+	_, err = f.GetCredential(ctx, child)
+	require.NoError(t, err)
+	assert.Equal(t, 1, f.coord.calls)
+	assert.Equal(t, []signAnswer{{child.Id, space.RefusalNone}}, f.answers, "no refusal was recorded on the way")
+
+	a.ProbeAwaitedParent(ctx, parent)
+	assert.Len(t, nodes.asked, 2, "a parent the network holds is not asked for again")
 }
 
 // Only a round with a tree node of the space says the network holds

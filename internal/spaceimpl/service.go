@@ -299,7 +299,7 @@ func New(app *anysyncx.App, tsp *techspace.Service, indexer space.Indexer, db an
 	}
 	s.seedCtx, s.seedCancel = context.WithCancel(context.Background())
 	app.OnChildSign(s.childSignAnswered, s.recordedRow)
-	app.SetOwnStoredFn(s.ownsStored)
+	app.SetOwnFn(s.ownsOrMayOwn)
 	app.OnNodeRound(s.nodeRound)
 	s.startJoinController()
 	// Wire the Total source for the sync-status rollup. The rollup

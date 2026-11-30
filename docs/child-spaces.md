@@ -119,21 +119,33 @@ the parent says the account owns it or may own it: `OwnRole` is `owner`
 or `none`. That covers a parent the account created, on the device that
 created it, for example when parent and child were created offline, and
 every parent this device does not store, such as an organization another
-device of the account created. Until a tree node holds the parent, the
-coordinator is not asked, `RetryPush` answers
+device of the account created or joined. Until a tree node holds the
+parent, the coordinator is not asked, `RetryPush` answers
 `ErrParentSpaceNotAvailable`, and no refusal is recorded: `Refusal`
 stays `RefusalNone`. The SDK pushes the child by itself once a tree node
-holds the parent:
+holds the parent. A device learns that in four ways:
 
+- the first push of the child that has to wait asks the nodes for the
+  parent. A parent they hold already costs no wait: the coordinator is
+  asked on that push. That is the case of an organization this device
+  does not store that another device joined, or created and pushed;
+- `RetryPush` asks the nodes for the parent on every call;
 - a device that stores the parent learns it from the parent's own sync
   with a tree node;
 - on each pass of the deletion reconciler, every three minutes, a device
   asks the nodes for a parent a child waits for, once the coordinator
   reports that parent registered. A device that does not store the
-  parent learns it this way. Nothing of the parent is stored for that.
+  parent learns of a parent that arrives later this way.
+
+The nodes are asked for the header of the parent, and nothing of the
+parent is stored.
 
 A child whose parent's own push the coordinator refuses waits the same
-way, without a refusal of its own.
+way, without a refusal of its own. A child that waits for a parent whose
+row then reads deleted is asked for, and takes the coordinator's answer
+as its refusal: `RefusalParentDeleted` for a parent the coordinator
+holds as deleted or in deletion, `RefusalParentNotAvailable` for one
+that never reached the network.
 
 A parent whose row shows the account as a Writer or an Admin is on the
 network already, and its child is asked for at once.
@@ -146,7 +158,8 @@ A child the coordinator refuses to sign stays a local space: `Status` is
 
 | `Refusal` | Label | Cause | What ends it |
 |---|---|---|---|
-| `RefusalParentNotAvailable` | `parent_not_available` | The parent does not exist on the network or is deleted. | Nothing, for a deleted parent |
+| `RefusalParentNotAvailable` | `parent_not_available` | The parent is not on the network yet: the coordinator does not know it, or cannot read its ACL. | The parent reaching the network |
+| `RefusalParentDeleted` | `parent_deleted` | The parent is deleted, or its deletion is under way. | Nothing, unless the owner of the parent takes its deletion back |
 | `RefusalParentInvalid` | `parent_invalid` | The parent is not an organization. | Nothing |
 | `RefusalParentPermissionDenied` | `parent_permission_denied` | The account is below Writer in the parent. | A role of Writer or above in the parent |
 | `RefusalChildLimitReached` | `child_limit_reached` | The parent's Owner is at its child spaces limit. | A higher limit of that account, or fewer children |
@@ -162,9 +175,11 @@ signs the space for any device that holds it, or reports it registered.
 Each device that holds the child asks again by itself: a minute after a
 refusal it got, then after two, four and so on, up to once an hour, and
 once after a restart. No device asks again by itself after
-`RefusalParentInvalid`. Two devices that hold the child each ask on their
-own; the row keeps the last answer, and a device drops its wait when the
-row reads `RefusalNone`. To ask at once:
+`RefusalParentInvalid` or `RefusalParentDeleted`, in the process that
+got the answer, after a restart, or on another device that reads the
+row: only `RetryPush` asks. Two devices that hold the child each ask on
+their own; the row keeps the last answer, and a device drops its wait
+when the row reads `RefusalNone`. To ask at once:
 
 ```go
 err := sdk.Spaces().RetryPush(ctx, childId)
@@ -173,8 +188,8 @@ err := sdk.Spaces().RetryPush(ctx, childId)
 | Result | Meaning |
 |---|---|
 | `nil` | Signed. `Refusal` is cleared and the space is pushed to the nodes in the background. |
-| `ErrParentSpaceNotAvailable`, `ErrParentSpaceInvalid`, `ErrParentPermissionDenied`, `ErrChildSpacesLimitReached` | Refused again. `Refusal` names that check. |
-| `ErrParentSpaceNotAvailable` with `Refusal` unchanged | The row of the parent shows the account as its Owner, or no role, and this device has not seen a tree node hold the parent. The coordinator was not asked; the SDK asks when one does. |
+| `ErrParentSpaceNotAvailable`, `ErrParentSpaceDeleted`, `ErrParentSpaceInvalid`, `ErrParentPermissionDenied`, `ErrChildSpacesLimitReached` | Refused again. `Refusal` names that check. |
+| `ErrParentSpaceNotAvailable` with `Refusal` unchanged | The row of the parent shows the account as its Owner, or no role, and no tree node holds the parent: the call asked the nodes for it. The coordinator was not asked; the SDK asks when a node holds the parent. |
 | `ErrOffline` | The coordinator could not be reached. Nothing changed. |
 | `ErrNotChildSpace` | The space is not a child. |
 | `ErrSpaceNotStored` | This device has no copy of the space. A device that holds it retries the push. |
@@ -183,8 +198,9 @@ A refused child is shared with nobody: no node holds it. On it
 `ACL().CreateInvite` and `ACL().AddAccounts` ask the coordinator once
 and, when it does not know the child, return the error of the recorded
 refusal with no wait, the one `RetryPush` returns for it:
-`ErrParentSpaceNotAvailable`, `ErrParentSpaceInvalid`,
-`ErrParentPermissionDenied` or `ErrChildSpacesLimitReached`. When the
+`ErrParentSpaceNotAvailable`, `ErrParentSpaceDeleted`,
+`ErrParentSpaceInvalid`, `ErrParentPermissionDenied` or
+`ErrChildSpacesLimitReached`. When the
 coordinator knows the child the calls go on, whatever the row still
 reads; offline they fail as on any space.
 
@@ -312,7 +328,8 @@ Errors of these calls:
 | `ErrInsufficientPermissions` | The ACL forbids the record: the child's Owner or the caller among the removed identities; a new owner who is the Owner already; an `oldOwnerPerm` of `none`, `guest` or `owner`. |
 | any other error from `RemoveChildMembers` or `ChangeChildOwner` | The record names the ACL head it was built on, and another record reached the child's ACL first (`records conflict`, `incorrect prev id of a record`). Nothing was written: call again. |
 | `ErrSpaceUnknown` | The coordinator does not know the space. That includes a space this account created and has not pushed yet: a parent given to `Children`, and a child that waits for its parent or that the coordinator refused. The error passes once the space is pushed. Also a space the coordinator knows that no node holds yet. From `ChildMembers`, `ChildRotationPending`, `RemoveChildMembers` and `ChangeChildOwner`: its ACL is not on the network. From `DeleteChild`, for a space the account owns: its header cannot be read. |
-| `ErrParentSpaceNotAvailable` | The coordinator cannot read the ACL of the parent. From `Children`: it knows the parent and the ACL is not on the network yet, which passes once the parent is pushed. From `RemoveChildMembers`, `ChangeChildOwner` and `DeleteChild`: the ACL of the child's parent. |
+| `ErrParentSpaceNotAvailable` | The coordinator cannot read the ACL of the parent, and the parent is not deleted: the ACL can reach the network later. From `Children`: it knows the parent and the ACL is not on the network yet, which passes once the parent is pushed. From `RemoveChildMembers`, `ChangeChildOwner` and `DeleteChild`: the ACL of the child's parent. |
+| `ErrParentSpaceDeleted` | The parent of the child is deleted, or its deletion is under way, and the coordinator cannot read its ACL. From `RemoveChildMembers`, `ChangeChildOwner` and `DeleteChild`. |
 | `ErrSpaceDeleted` | The coordinator holds the space as deleted or in deletion. `DeleteChild` of such a child returns `nil`: it is done. So it does for the account's own space the index does not tell about, a top-level one included, and a row with no type becomes a deleted one. The error is no proof that the space is gone for good: the coordinator lets the space's own owner take back a deletion that owner started. |
 | `ErrNotChildSpace` | The space is not a child. The index shows it for a space the account holds whose row has a type and is not the row of a child, an organization, the tech space and a 1-1 space included, and nothing is sent. The same when the header of a space the account owns names no parent (`ChangeChildOwner`, `DeleteChild`). `DeleteChild` also returns it for an active top-level space of another account, an organization included, which the coordinator shows; `RemoveChildMembers` and `ChangeChildOwner` see only the ACL of such a space. The device refuses with `ErrInsufficientPermissions` when the record names the space's Owner or the caller, and with `ErrAccountNotFound` for an identity that is no account of it. For another member of the space the coordinator refuses the record, and that error carries no sentinel. Not covered: for the tech space of another account, or a 1-1 space the account does not hold, `DeleteChild` returns the coordinator's untyped error, and for a space of another account that is deleted or in deletion it returns `nil`, as for any space the coordinator holds so. |
 | `ErrBadSpaceId`, `ErrBadIdentity` | Malformed input. |
@@ -386,7 +403,8 @@ The coordinator checks every way in, and its refusal is
 | `ACL().OwnershipChange`, `ChangeChildOwner` | the new owner is not a member of the parent |
 
 The same calls return `ErrParentSpaceNotAvailable` when the coordinator
-cannot read the ACL of the parent.
+cannot read the ACL of the parent, and `ErrParentSpaceDeleted` when that
+parent is deleted or its deletion is under way.
 
 ### No guest role
 
@@ -478,8 +496,8 @@ carries another type asks nothing first and works offline (docs/space.md
 | Flow | Offline | Killed |
 |---|---|---|
 | `CreateChild` | Works. The child is pushed when the network is back. | As `Create`: a child whose row was not written yet is not in the list. |
-| A child that waits for its parent | Nothing is asked. | The wait is the process's own: the next push of the child starts it again, with no refusal recorded. |
-| Refusal | Nothing is asked; the recorded reason stays. | The reason is on the row. The next push asks once, then the waits start again; `RefusalParentInvalid` is not asked about. |
+| A child that waits for its parent | Nothing is asked. | The wait is the process's own: the next push of the child starts it again and asks the nodes for the parent, with no refusal recorded. |
+| Refusal | Nothing is asked; the recorded reason stays. | The reason is on the row. The next push asks once, then the waits start again; `RefusalParentInvalid` and `RefusalParentDeleted` are not asked about. |
 | `RetryPush` | `ErrOffline`, nothing changes. | The coordinator's answer is recorded before the call returns; a signed space is pushed by the next sync round. |
 | `Children` | `ErrOffline`. | Nothing is stored. |
 | `ChildMembers`, `ChildRotationPending` | `ErrOffline`. | Nothing is stored. |

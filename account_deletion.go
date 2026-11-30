@@ -83,24 +83,6 @@ func (n networkDeletion) state(ctx context.Context) (netAccountState, time.Time,
 	return accountStateOf(st)
 }
 
-// accountStateOf maps the tech space's coordinator status to the
-// account's; deleteAt is set while pending.
-func accountStateOf(st *coordinatorproto.SpaceStatusPayload) (netAccountState, time.Time, error) {
-	switch st.GetStatus() {
-	case coordinatorproto.SpaceStatus_SpaceStatusCreated:
-		return netAccountActive, time.Time{}, nil
-	case coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion:
-		return netAccountPending, time.Unix(st.GetDeletionTimestamp(), 0).UTC(), nil
-	case coordinatorproto.SpaceStatus_SpaceStatusDeletionStarted,
-		coordinatorproto.SpaceStatus_SpaceStatusDeleted:
-		return netAccountDeleted, time.Time{}, nil
-	case coordinatorproto.SpaceStatus_SpaceStatusNotExists:
-		return netAccountUnknown, time.Time{}, nil
-	default:
-		return 0, time.Time{}, fmt.Errorf("%w %d", errUnknownAccountStatus, st.GetStatus())
-	}
-}
-
 // The coordinator answers ErrAccountIsDeleted to a request for an
 // account that is pending, deleted or unregistered.
 func (n networkDeletion) request(ctx context.Context) (time.Time, bool, error) {
@@ -119,6 +101,24 @@ func (n networkDeletion) revert(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	return false, err
+}
+
+// accountStateOf maps the tech space's coordinator status to the
+// account's; deleteAt is set while pending.
+func accountStateOf(st *coordinatorproto.SpaceStatusPayload) (netAccountState, time.Time, error) {
+	switch st.GetStatus() {
+	case coordinatorproto.SpaceStatus_SpaceStatusCreated:
+		return netAccountActive, time.Time{}, nil
+	case coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion:
+		return netAccountPending, time.Unix(st.GetDeletionTimestamp(), 0).UTC(), nil
+	case coordinatorproto.SpaceStatus_SpaceStatusDeletionStarted,
+		coordinatorproto.SpaceStatus_SpaceStatusDeleted:
+		return netAccountDeleted, time.Time{}, nil
+	case coordinatorproto.SpaceStatus_SpaceStatusNotExists:
+		return netAccountUnknown, time.Time{}, nil
+	default:
+		return 0, time.Time{}, fmt.Errorf("%w %d", errUnknownAccountStatus, st.GetStatus())
+	}
 }
 
 // storedDeletion is the state as kept on the device. Its field names
@@ -160,16 +160,6 @@ type deletionState struct {
 
 	kick    chan struct{} // wakes the watch for a read now
 	changed chan struct{} // wakes the dispatcher
-}
-
-func (a *accountImpl) initDeletion(src deletionSource, kv limitsKV) {
-	d := &a.deletion
-	d.src, d.kv = src, kv
-	d.poll, d.retry, d.callTimeout = deletionPoll, deletionRetry, deletionCallTimeout
-	d.subs = map[uint64]func(space.AccountDeletion){}
-	d.call = make(chan struct{}, 1)
-	d.kick = make(chan struct{}, 1)
-	d.changed = make(chan struct{}, 1)
 }
 
 // stop keeps new goroutines from starting. Called by close before it
@@ -222,6 +212,16 @@ func (d *deletionState) loadLocked(ctx context.Context) error {
 	}
 	d.cur = &cur
 	return nil
+}
+
+func (a *accountImpl) initDeletion(src deletionSource, kv limitsKV) {
+	d := &a.deletion
+	d.src, d.kv = src, kv
+	d.poll, d.retry, d.callTimeout = deletionPoll, deletionRetry, deletionCallTimeout
+	d.subs = map[uint64]func(space.AccountDeletion){}
+	d.call = make(chan struct{}, 1)
+	d.kick = make(chan struct{}, 1)
+	d.changed = make(chan struct{}, 1)
 }
 
 // Deletion returns the kept state. See AccountAPI.Deletion.
@@ -280,19 +280,6 @@ func (a *accountImpl) keepDeletion(st space.AccountDeletion, gen uint64, own boo
 		}
 	}
 	return true
-}
-
-// publicDeletion is a network status as the API reports it. An account
-// the coordinator has never registered has nothing scheduled: active.
-func publicDeletion(st netAccountState, deleteAt time.Time) space.AccountDeletion {
-	out := space.AccountDeletion{State: space.AccountActive, FetchedAt: time.Now().UTC()}
-	switch st {
-	case netAccountPending:
-		out.State, out.DeleteAt = space.AccountDeletionPending, deleteAt
-	case netAccountDeleted:
-		out.State = space.AccountDeleted
-	}
-	return out
 }
 
 // startDeletionWatch starts reading the deletion state from the
@@ -440,15 +427,6 @@ func (a *accountImpl) deletionRefused(ctx, callCtx context.Context, refusedIn ne
 	}
 }
 
-// deletionCallError is a failed coordinator call as the caller sees it:
-// its own cancellation, or an unavailable network.
-func deletionCallError(ctx context.Context, err error) error {
-	if errors.Is(ctx.Err(), context.Canceled) {
-		return ctx.Err()
-	}
-	return fmt.Errorf("%w: %w", space.ErrNetworkUnavailable, err)
-}
-
 // SubscribeDeletion registers cb. See AccountAPI.SubscribeDeletion.
 func (a *accountImpl) SubscribeDeletion(cb func(space.AccountDeletion)) (cancel func()) {
 	d := &a.deletion
@@ -501,4 +479,26 @@ func (a *accountImpl) dispatchDeletion() {
 			}
 		}
 	}
+}
+
+// publicDeletion is a network status as the API reports it. An account
+// the coordinator has never registered has nothing scheduled: active.
+func publicDeletion(st netAccountState, deleteAt time.Time) space.AccountDeletion {
+	out := space.AccountDeletion{State: space.AccountActive, FetchedAt: time.Now().UTC()}
+	switch st {
+	case netAccountPending:
+		out.State, out.DeleteAt = space.AccountDeletionPending, deleteAt
+	case netAccountDeleted:
+		out.State = space.AccountDeleted
+	}
+	return out
+}
+
+// deletionCallError is a failed coordinator call as the caller sees it:
+// its own cancellation, or an unavailable network.
+func deletionCallError(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
+	return fmt.Errorf("%w: %w", space.ErrNetworkUnavailable, err)
 }

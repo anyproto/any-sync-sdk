@@ -1141,6 +1141,12 @@ type AccountAPI interface {
 	// after, and Deletion and SubscribeDeletion report what the
 	// network holds. Requests and reverts run one at a time; one that
 	// waits for its turn longer than thirty seconds fails the same way.
+	//
+	// space.ErrSpaceHasChildren: the coordinator refuses the request
+	// while a space the account owns holds a child space of another
+	// account, and changes nothing. Delete those children
+	// (Spaces().DeleteChild) or hand their organizations to another
+	// owner first, then ask again.
 	RequestDeletion(ctx context.Context) (space.AccountDeletion, error)
 
 	// RevertDeletion cancels a pending deletion: the account's spaces

@@ -536,6 +536,13 @@ Only an organization has children, so `Delete` of a space whose row
 carries another type asks nothing first and works offline (docs/space.md
 § Space Lifecycle).
 
+The deletion of an account is refused the same way:
+`Account().RequestDeletion` returns `ErrSpaceHasChildren`, with nothing
+changed, while a space the account owns holds a child space of another
+account. The caller deletes those children (`DeleteChild`) or hands
+their organizations to another owner first, and asks again. The
+account's own children are deleted with it.
+
 ## Without the network, and when the process is killed
 
 | Flow | Offline | Killed |

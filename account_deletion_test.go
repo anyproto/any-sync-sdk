@@ -224,6 +224,28 @@ func TestAccountDeletion_Refused(t *testing.T) {
 	}
 }
 
+// The coordinator refuses to delete an account while a space it owns
+// holds a child space of another account. RequestDeletion returns that
+// refusal, not an unavailable network, and the account's state stays
+// as it was; a request made after the children are gone is taken.
+func TestAccountDeletion_RefusedForChildrenOfOthers(t *testing.T) {
+	ctx := context.Background()
+	net := newFakeDeletion(netAccountActive)
+	net.requestErr = fmt.Errorf("anysyncx: coordinator AccountDelete: %w", coordinatorproto.ErrSpaceHasChildren)
+	acc := newDeletionAccount(t, net, newMemKV())
+
+	_, err := acc.RequestDeletion(ctx)
+	require.ErrorIs(t, err, space.ErrSpaceHasChildren)
+	require.NotErrorIs(t, err, space.ErrNetworkUnavailable)
+	assert.Nil(t, deletionOf(t, acc), "nothing of the account's state changed")
+	net.set(func(f *fakeDeletion) { assert.Equal(t, netAccountActive, f.st) })
+
+	net.set(func(f *fakeDeletion) { f.requestErr = nil })
+	st, err := acc.RequestDeletion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, space.AccountDeletionPending, st.State)
+}
+
 func TestAccountDeletion_Unavailable(t *testing.T) {
 	down := errors.New("unable to connect")
 	net := newFakeDeletion(netAccountActive)

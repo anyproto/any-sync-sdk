@@ -58,6 +58,8 @@ var (
 	// ErrSpaceHasChildren: an organization that still has child spaces
 	// is not deleted. Delete returns it for one the account owns when
 	// the index holds a child of it or the coordinator says so.
+	// Account().RequestDeletion returns it while a space the account
+	// owns holds a child space of another account.
 	ErrSpaceHasChildren = coordinatorproto.ErrSpaceHasChildren
 )
 

@@ -37,6 +37,13 @@ A device whose SDK does not know the two types lists, joins and loads an
 organization and its children as ordinary spaces, under these type
 strings. It creates no organization and no child.
 
+Such an SDK declares neither `parentSpaceId` nor `refusal` on the index
+row. It drops both fields when it applies a row, and holds the row
+without them, also after it upgrades, until its tech index is next
+rebuilt from its changes (docs/versioning.md): a child shows no parent
+and no refusal there. So every device of an account runs an SDK that
+knows the two types before the account uses organizations.
+
 ## The parent link
 
 `SpaceInfo.ParentSpaceId` is the parent of a child space, empty for a
@@ -74,6 +81,13 @@ Only `CreateChild` makes a space of that type: `Create` refuses it with
 derived spaces (`DeriveRequest.SpaceType`); a derived space is neither a
 child nor a parent.
 
+`CreateChildRequest.AnySpaceType` says what the account uses the child
+for. It is written on the account's own row of the child and read from
+`SpaceInfo.AnySpaceType`, as `CreateRequest.AnySpaceType` is for a space
+with no parent (docs/tech-space.md § Space Index). A child takes nothing
+from the row of its organization: a request that names none leaves the
+child without one.
+
 The parent is an organization of the account's index. `CreateChild`
 refuses what the index already shows:
 
@@ -84,24 +98,45 @@ refuses what the index already shows:
 | deleted | `ErrSpaceDeleted` |
 | join or invite not accepted yet | `ErrSpaceNotAccepted` |
 | not an organization: a space of type `any.space` or of any other header type, a child, a derived space, a 1-1 space, the tech space | `ErrParentSpaceInvalid` |
+| the row shows the account's role below Writer: `OwnRole` is `reader` or `guest` | `ErrParentPermissionDenied` |
+
+Nothing is created on any of them.
 
 A parent whose row has no type yet, a joined space the account has
 loaded on no device, is not judged here. The coordinator refuses a child
 of a space that is not an organization at its first push
 (`RefusalParentInvalid`).
 
-The caller's role in the parent is not checked locally. The coordinator
-checks it when the child is first pushed: the account must then be a
-Writer, an Admin or the Owner of the parent, and the parent's Owner below
-its child spaces limit. Read the role from the parent's
-`SpaceInfo.OwnRole` to decide whether to offer the action.
+A row with no role yet is not judged either. `SpaceInfo.OwnRole` is
+device-local: `none` until the device has loaded the parent and mirrored
+its ACL, so on a device that does not store the parent it stays `none`.
+The coordinator checks the role when the child is first pushed: the
+account must then be a Writer, an Admin or the Owner of the parent, and
+the parent's Owner below its child spaces limit.
 
-A child of a parent this account owns is sent to the network only after
-the parent is, for example when both were created offline. Until then
-`RetryPush` answers `ErrParentSpaceNotAvailable` and no refusal is
-recorded: `Refusal` stays `RefusalNone`, and the SDK pushes the child by
-itself as soon as a tree node holds the parent. A parent owned by another
-account is on the network already, and its child is asked for at once.
+A child is sent to the network only after its parent is, when the row of
+the parent says the account owns it or may own it: `OwnRole` is `owner`
+or `none`. That covers a parent the account created, on the device that
+created it, for example when parent and child were created offline, and
+every parent this device does not store, such as an organization another
+device of the account created. Until a tree node holds the parent, the
+coordinator is not asked, `RetryPush` answers
+`ErrParentSpaceNotAvailable`, and no refusal is recorded: `Refusal`
+stays `RefusalNone`. The SDK pushes the child by itself once a tree node
+holds the parent:
+
+- a device that stores the parent learns it from the parent's own sync
+  with a tree node;
+- on each pass of the deletion reconciler, every three minutes, a device
+  asks the nodes for a parent a child waits for, once the coordinator
+  reports that parent registered. A device that does not store the
+  parent learns it this way. Nothing of the parent is stored for that.
+
+A child whose parent's own push the coordinator refuses waits the same
+way, without a refusal of its own.
+
+A parent whose row shows the account as a Writer or an Admin is on the
+network already, and its child is asked for at once.
 
 ## A refused child
 
@@ -139,7 +174,7 @@ err := sdk.Spaces().RetryPush(ctx, childId)
 |---|---|
 | `nil` | Signed. `Refusal` is cleared and the space is pushed to the nodes in the background. |
 | `ErrParentSpaceNotAvailable`, `ErrParentSpaceInvalid`, `ErrParentPermissionDenied`, `ErrChildSpacesLimitReached` | Refused again. `Refusal` names that check. |
-| `ErrParentSpaceNotAvailable` with `Refusal` unchanged | The parent is the account's own and no tree node holds it yet. The coordinator was not asked; the SDK asks when one does. |
+| `ErrParentSpaceNotAvailable` with `Refusal` unchanged | The row of the parent shows the account as its Owner, or no role, and this device has not seen a tree node hold the parent. The coordinator was not asked; the SDK asks when one does. |
 | `ErrOffline` | The coordinator could not be reached. Nothing changed. |
 | `ErrNotChildSpace` | The space is not a child. |
 | `ErrSpaceNotStored` | This device has no copy of the space. A device that holds it retries the push. |
@@ -209,7 +244,7 @@ synced. Each needs the network and returns `ErrOffline` without it.
 | Call | The network accepts it from | Effect in the child |
 |---|---|---|
 | `Children(ctx, parentId)` | an Admin or the Owner of the parent | None: lists the children of the parent. |
-| `ChildMembers(ctx, childId)`, `ChildRotationPending(ctx, childId)` | any account: the nodes serve the ACL of a space to whoever asks | None: the accounts of the child with role and status; whether a rotation is pending. |
+| `ChildMembers(ctx, childId)`, `ChildRotationPending(ctx, childId)` | any account: the nodes serve the ACL of a space to whoever asks | None. `ChildMembers`: the accounts of the child with role and status, and whether a rotation is pending. `ChildRotationPending`: that flag alone. |
 | `RemoveChildMembers(ctx, childId, identities)` | an Admin or the Owner of the parent, and nobody else: no role in the child allows it | The members lose their permissions at once. The read key is not changed: see *Rotation pending*. The child's Owner cannot be removed, and an Admin of the parent does not remove an account that is an Admin or the Owner of the parent. |
 | `ChangeChildOwner(ctx, childId, newOwner, oldOwnerPerm)` | the Owner of the parent; the child's own Owner | `newOwner`, an active member of the child and a member of the parent, becomes its Owner. The previous owner stays a member with `oldOwnerPerm`. |
 | `DeleteChild(ctx, childId)` | the Owner of the parent; the child's own owner | The child is deleted on the network. |
@@ -233,14 +268,16 @@ identities to remove, and the active members one of whom can become the
 owner.
 
 ```go
-members, err := sdk.Spaces().ChildMembers(ctx, childId)
+members, rotationPending, err := sdk.Spaces().ChildMembers(ctx, childId)
 for _, m := range members {
 	// m.Identity, m.Permission, m.Status
 }
+// rotationPending: see Rotation pending
 ```
 
-It reads the child's ACL off the nodes. An ACL names accounts by
-identity; names are not readable without the child's keys. The read is
+It reads the child's ACL off the nodes once, and both results come from
+that read. An ACL names accounts by identity; names are not readable
+without the child's keys. The read is
 not limited to children: for any space the account does not hold, a
 top-level one included, `ChildMembers` and `ChildRotationPending`
 answer, so whoever knows the id of a space reads its accounts and their
@@ -274,7 +311,7 @@ Errors of these calls:
 | `ErrAccountNotFound` | An identity is no member of the child: one of the removed, or the new owner. |
 | `ErrInsufficientPermissions` | The ACL forbids the record: the child's Owner or the caller among the removed identities; a new owner who is the Owner already; an `oldOwnerPerm` of `none`, `guest` or `owner`. |
 | any other error from `RemoveChildMembers` or `ChangeChildOwner` | The record names the ACL head it was built on, and another record reached the child's ACL first (`records conflict`, `incorrect prev id of a record`). Nothing was written: call again. |
-| `ErrSpaceUnknown` | The coordinator does not know the space. That includes a space this account created and has not pushed yet, a parent given to `Children` for example: the error passes once the space is pushed. Also a space the coordinator knows that no node holds yet. From `ChildMembers`, `ChildRotationPending`, `RemoveChildMembers` and `ChangeChildOwner`: its ACL is not on the network. From `DeleteChild`, for a space the account owns: its header cannot be read. |
+| `ErrSpaceUnknown` | The coordinator does not know the space. That includes a space this account created and has not pushed yet: a parent given to `Children`, and a child that waits for its parent or that the coordinator refused. The error passes once the space is pushed. Also a space the coordinator knows that no node holds yet. From `ChildMembers`, `ChildRotationPending`, `RemoveChildMembers` and `ChangeChildOwner`: its ACL is not on the network. From `DeleteChild`, for a space the account owns: its header cannot be read. |
 | `ErrParentSpaceNotAvailable` | The coordinator cannot read the ACL of the parent. From `Children`: it knows the parent and the ACL is not on the network yet, which passes once the parent is pushed. From `RemoveChildMembers`, `ChangeChildOwner` and `DeleteChild`: the ACL of the child's parent. |
 | `ErrSpaceDeleted` | The coordinator holds the space as deleted or in deletion. `DeleteChild` of such a child returns `nil`: it is done. So it does for the account's own space the index does not tell about, a top-level one included, and a row with no type becomes a deleted one. The error is no proof that the space is gone for good: the coordinator lets the space's own owner take back a deletion that owner started. |
 | `ErrNotChildSpace` | The space is not a child. The index shows it for a space the account holds whose row has a type and is not the row of a child, an organization, the tech space and a 1-1 space included, and nothing is sent. The same when the header of a space the account owns names no parent (`ChangeChildOwner`, `DeleteChild`). `DeleteChild` also returns it for an active top-level space of another account, an organization included, which the coordinator shows; `RemoveChildMembers` and `ChangeChildOwner` see only the ACL of such a space. The device refuses with `ErrInsufficientPermissions` when the record names the space's Owner or the caller, and with `ErrAccountNotFound` for an identity that is no account of it. For another member of the space the coordinator refuses the record, and that error carries no sentinel. Not covered: for the tech space of another account, or a 1-1 space the account does not hold, `DeleteChild` returns the coordinator's untyped error, and for a space of another account that is deleted or in deletion it returns `nil`, as for any space the coordinator holds so. |
@@ -322,7 +359,8 @@ pending, err := sdk.Spaces().ChildRotationPending(ctx, childId)
 
 It is `true` from the removal until the child's key is changed. A child
 that stays pending has no device of an Admin or the Owner left to change
-the key.
+the key. `ChildMembers` returns the same flag with the list of accounts,
+from one read of the ACL.
 
 `RotationPending` reads `false` on a device once the change is applied
 there. A child with no device of an Admin or the Owner left that holds
@@ -391,20 +429,28 @@ for _, c := range children {
 err = sdk.Spaces().Delete(ctx, parentId)
 ```
 
-`Delete` of an organization the account owns settles this before it
-writes anything:
+`Delete` of an organization the account owns needs the network. It
+settles the deletion with the coordinator before it writes anything:
 
 - a child in the account's index whose row names the parent:
   `ErrSpaceHasChildren`, with no network;
-- the coordinator in reach: the signed delete is sent on the call path.
-  `ErrSpaceHasChildren` while `Children` still lists a child, the ones
-  the account is not a member of and the ones in deletion included.
-  Nothing is written then, and nothing repeats the call: the application
-  calls `Delete` again once `Children` lists none.
+- the signed delete is sent on the call path. `ErrSpaceHasChildren`
+  while `Children` still lists a child, the ones the account is not a
+  member of and the ones in deletion included;
+- no answer from the coordinator: `ErrOffline`.
 
-With no coordinator in reach `Delete` stays offline-first: the space
-leaves the account at once and the network delete is sent later. When the
-coordinator then refuses it for children, the deleted row shows it:
+Nothing is written on any of the three: the organization stays as it
+is, in the account and on the network, and nothing repeats the call. The
+application calls `Delete` again, once `Children` lists none or the
+network is back. When the coordinator accepts, the row reads deleted and
+the local copy is removed. An organization the coordinator does not know
+was never pushed and has no children there: it is deleted the same way.
+
+An organization can be deleted with no answer from the coordinator: by a
+device whose SDK does not know the two types, and on this SDK for a row
+that has no type yet. The row reads deleted at once and the network
+delete is sent later. When the coordinator refuses it for children, the
+deleted row shows it:
 
 ```go
 // in List: info.Status == space.StatusDeleted
@@ -424,16 +470,15 @@ above in the parent and holds it as an active space creates children
 under it, and each new child is one more the deletion waits for.
 
 Only an organization has children, so `Delete` of a space whose row
-carries another type asks nothing first (docs/space.md § Space
-Lifecycle). A device whose SDK does not know the two types deletes an
-organization the same way: the row reads deleted at once, and the
-network delete is refused until the children are gone.
+carries another type asks nothing first and works offline (docs/space.md
+§ Space Lifecycle).
 
 ## Without the network, and when the process is killed
 
 | Flow | Offline | Killed |
 |---|---|---|
 | `CreateChild` | Works. The child is pushed when the network is back. | As `Create`: a child whose row was not written yet is not in the list. |
+| A child that waits for its parent | Nothing is asked. | The wait is the process's own: the next push of the child starts it again, with no refusal recorded. |
 | Refusal | Nothing is asked; the recorded reason stays. | The reason is on the row. The next push asks once, then the waits start again; `RefusalParentInvalid` is not asked about. |
 | `RetryPush` | `ErrOffline`, nothing changes. | The coordinator's answer is recorded before the call returns; a signed space is pushed by the next sync round. |
 | `Children` | `ErrOffline`. | Nothing is stored. |
@@ -441,4 +486,4 @@ network delete is refused until the children are gone.
 | `RemoveChildMembers`, `ChangeChildOwner` | `ErrOffline`. | One ACL record: accepted by the network or not written. |
 | `DeleteChild` | `ErrOffline`, nothing changes. | After the coordinator accepted: the deletion reconciler marks the account's row deleted and removes the local copy on its next pass. |
 | Rotation | Retried until published. | The pending state is ACL state: the next start of the SDK sees it. |
-| `Delete` of a parent | `ErrSpaceHasChildren` from the index alone for a child whose row names the parent; otherwise deferred, and a later refusal is `RefusalHasChildren` on the deleted row. | After the coordinator accepted: the deletion reconciler marks the row deleted and removes the local copy on its next pass. After the row was marked: the reconciler sends the delete. |
+| `Delete` of a parent | `ErrSpaceHasChildren` from the index alone for a child whose row names the parent; otherwise `ErrOffline`, with nothing written. | Before the coordinator answered: nothing is written. After it accepted: the deletion reconciler marks the row deleted and removes the local copy on its next pass. |

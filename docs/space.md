@@ -269,8 +269,11 @@ before it could push, or the push was refused) and the row is left alone.
 created (`CreateChild`). The two types, creation, a child the
 coordinator refuses, the calls of the parent's Admins and Owner and the
 deletion of a parent are in docs/child-spaces.md. `Delete` of an
-organization the account owns asks the coordinator before it writes
-anything: the coordinator refuses it while a child is left.
+organization the account owns is not offline-first: it asks the
+coordinator before it writes anything. The coordinator refuses it while
+a child is left (`ErrSpaceHasChildren`), and with no answer from the
+coordinator `Delete` returns `ErrOffline`. Nothing is written in either
+case.
 
 **1-1 and guest spaces** delete locally only. `Delete` writes a synced,
 non-terminal marker (`oneToOneDeleted` / `guestDeleted`) and offloads;
@@ -485,9 +488,9 @@ cross-space transactions).
   is structurally impossible.
 - What an account uses a space for is not a space type. It is
   `AnySpaceType`, a field on the account's own tech-space row
-  (`tech-space.md` § Space Index): given at `Create` or once by
-  `Spaces().SetAnySpaceType`, synced across the account's devices,
-  absent from the header and from the space.
+  (`tech-space.md` § Space Index): given at `Create` or `CreateChild`,
+  or once by `Spaces().SetAnySpaceType`, synced across the account's
+  devices, absent from the header and from the space.
 - Rows registered before the header is readable (join, track, invite
   pending) carry an empty `type`, filled once from the header on first
   load.

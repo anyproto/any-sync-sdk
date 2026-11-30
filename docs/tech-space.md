@@ -130,7 +130,8 @@ converges the others.
 space of one app (`SpaceInfo.AnySpaceType`). It is on the row only: the
 space carries nothing, so no other member sees it, and every device of
 the account reads it with the space list, before the space loads.
-`Create` writes it with the row (`CreateRequest.AnySpaceType`);
+`Create` and `CreateChild` write it with the row
+(`CreateRequest.AnySpaceType`, `CreateChildRequest.AnySpaceType`);
 `Spaces().SetAnySpaceType` writes it on a row that has none and refuses
 another value (`ErrAnySpaceTypeSet`) and a deleted row. The refusal
 reads this device's row and the handler pins nothing, so a writer that
@@ -140,6 +141,11 @@ keeps the rest of the row: a device that applied the change under an
 SDK without the field holds a row without it, also after it upgrades,
 until its tech index is next rebuilt from its changes
 (`versioning.md`).
+
+**`parentSpaceId`, `refusal`** — the fields of child spaces
+(docs/child-spaces.md). A schema that declares neither drops them on
+apply, as it does `anySpaceType`: every device of an account runs an SDK
+that declares them before the account uses organizations.
 
 **`aclHeadId`** — an ACL head at or after the account's current join
 request. The any-sync ACL waiter reports a decline only when the request

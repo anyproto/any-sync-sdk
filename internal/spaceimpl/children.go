@@ -233,7 +233,7 @@ func (s *Service) ownedIsChild(ctx context.Context, op, spaceId string) error {
 	if len(statuses) != 1 || statuses[0] == nil {
 		return fmt.Errorf("spaceimpl: %s: space %q: no status from the coordinator", op, spaceId)
 	}
-	status, gone := statuses[0].Status, remotelyGone(statuses[0].Status)
+	status, gone := statuses[0].Status, inDeletion(statuses[0].Status)
 	switch {
 	case status == coordinatorproto.SpaceStatus_SpaceStatusNotExists:
 		return networkErr(op, coordinatorproto.ErrSpaceNotExists)

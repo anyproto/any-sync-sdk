@@ -2,38 +2,38 @@ package techspace_test
 
 import (
 	"context"
-	"path/filepath"
-	"slices"
 	"testing"
 
-	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
-	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 )
 
-// The row carries the account's use of the space from its create, and
-// a later write replaces it: the handler pins nothing.
+// The row carries the account's use of the space under its settings
+// from its create, and a later write replaces it: the handler pins
+// nothing.
 func TestSpaceIndexRecord_AnySpaceType(t *testing.T) {
 	ctx := context.Background()
 	arena := &anyenc.Arena{}
 	with := techspace.SpaceIndexRecord{Id: "s1", Type: "any.space", AnySpaceType: "bao"}.EncodeCreate(arena)
-	assert.Equal(t, "bao", with.GetString(techspace.FieldAnySpaceType))
+	assert.Equal(t, "bao", with.GetString(techspace.FieldSettings, techspace.SettingsKeyAnySpaceType))
 	without := techspace.SpaceIndexRecord{Id: "s2", Type: "any.space"}.EncodeCreate(arena)
-	assert.Nil(t, without.Get(techspace.FieldAnySpaceType), "an empty value is omitted")
+	assert.Nil(t, without.Get(techspace.FieldSettings), "an empty value is omitted")
 
 	ctrl := newSpaceIndexController(t)
-	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v1", "s1", true, crdt.Op{Type: crdt.OpSet, Payload: with})))
+	res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", "s1", true, crdt.Op{Type: crdt.OpSet, Payload: with}))
+	require.NoError(t, err)
+	assert.Empty(t, res.Rejections)
 	rec := techspace.DecodeSpaceIndexRecord(ctrl.Get(ctx, techspace.SpaceIndexDataset, "s1"))
 	assert.Equal(t, "bao", rec.AnySpaceType)
+	assert.Nil(t, rec.Settings, "the key is not a client setting")
 
-	res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v2", "s1", false, crdt.Op{
+	res, err = ctrl.ApplyChangeWithResult(ctx, makeChange("v2", "s1", false, crdt.Op{
 		Type:    crdt.OpSet,
-		Path:    []string{techspace.FieldAnySpaceType},
+		Path:    []string{techspace.FieldSettings, techspace.SettingsKeyAnySpaceType},
 		Payload: arena.NewString("notes"),
 	}))
 	require.NoError(t, err)
@@ -42,40 +42,66 @@ func TestSpaceIndexRecord_AnySpaceType(t *testing.T) {
 	assert.Equal(t, "notes", rec.AnySpaceType)
 }
 
-// A schema that does not declare the field drops it from a create and
-// keeps the rest of the row, and drops a write of the field alone.
-func TestSpaceIndexHandler_AnySpaceTypeShedByOlderSchema(t *testing.T) {
+// The account's use of the space and the client's settings share the
+// settings object: a patch of a client key leaves the use in place, on
+// a row created with it and on one that got it later.
+func TestSpaceIndexRecord_AnySpaceTypeBesideClientSettings(t *testing.T) {
 	ctx := context.Background()
-	older := techspace.SpaceIndexSchema()
-	older.Fields = slices.DeleteFunc(older.Fields, func(f schema.Field) bool { return f.Id == techspace.FieldAnySpaceType })
-
-	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "test.db"), nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	ctrl, err := crdt.NewController(ctx, testObjectId, db,
-		crdt.HandlerReg{Name: techspace.SpaceIndexDataset, Handler: techspace.SpaceIndexHandler{}, Schema: older},
-	)
-	require.NoError(t, err)
-
 	arena := &anyenc.Arena{}
-	create := techspace.SpaceIndexRecord{Id: "s1", Type: "any.space", Name: "Bao", AnySpaceType: "bao"}.EncodeCreate(arena)
-	res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", "s1", true, crdt.Op{Type: crdt.OpSet, Payload: create}))
-	require.NoError(t, err)
-	require.Len(t, res.Rejections, 1, "only the undeclared key is shed")
+	ctrl := newSpaceIndexController(t)
+	create := techspace.SpaceIndexRecord{Id: "s1", Type: "any.space", AnySpaceType: "bao"}.EncodeCreate(arena)
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v1", "s1", true, crdt.Op{Type: crdt.OpSet, Payload: create})))
 
+	ops, err := techspace.SettingsOps(arena, map[string]any{"pinned": true}, nil)
+	require.NoError(t, err)
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v2", "s1", false, ops...)))
 	rec := techspace.DecodeSpaceIndexRecord(ctrl.Get(ctx, techspace.SpaceIndexDataset, "s1"))
-	assert.Equal(t, "Bao", rec.Name)
-	assert.Equal(t, "any.space", rec.Type)
-	assert.Empty(t, rec.AnySpaceType)
+	assert.Equal(t, "bao", rec.AnySpaceType)
+	assert.Equal(t, map[string]any{"pinned": true}, rec.Settings)
 
-	res, err = ctrl.ApplyChangeWithResult(ctx, makeChange("v2", "s1", false, crdt.Op{
-		Type:    crdt.OpSet,
-		Path:    []string{techspace.FieldAnySpaceType},
-		Payload: arena.NewString("bao"),
-	}))
+	ops, err = techspace.SettingsOps(arena, nil, []string{"pinned"})
 	require.NoError(t, err)
-	require.Len(t, res.Rejections, 1)
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v3", "s1", false, ops...)))
 	rec = techspace.DecodeSpaceIndexRecord(ctrl.Get(ctx, techspace.SpaceIndexDataset, "s1"))
+	assert.Equal(t, "bao", rec.AnySpaceType)
+	assert.Nil(t, rec.Settings)
+
+	plain := techspace.SpaceIndexRecord{Id: "s2", Type: "any.space"}.EncodeCreate(arena)
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v4", "s2", true, crdt.Op{Type: crdt.OpSet, Payload: plain})))
+	ops, err = techspace.SettingsOps(arena, map[string]any{"pinned": true}, nil)
+	require.NoError(t, err)
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v5", "s2", false, ops...)))
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v6", "s2", false, crdt.Op{
+		Type:    crdt.OpSet,
+		Path:    []string{techspace.FieldSettings, techspace.SettingsKeyAnySpaceType},
+		Payload: arena.NewString("notes"),
+	})))
+	rec = techspace.DecodeSpaceIndexRecord(ctrl.Get(ctx, techspace.SpaceIndexDataset, "s2"))
+	assert.Equal(t, "notes", rec.AnySpaceType)
+	assert.Equal(t, map[string]any{"pinned": true}, rec.Settings)
+
+	ops, err = techspace.SettingsOps(arena, nil, []string{"pinned"})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v7", "s2", false, ops...)))
+	rec = techspace.DecodeSpaceIndexRecord(ctrl.Get(ctx, techspace.SpaceIndexDataset, "s2"))
+	assert.Equal(t, "notes", rec.AnySpaceType)
+	assert.Nil(t, rec.Settings)
+}
+
+// A value under the key that is not a string reads as none, and is no
+// client setting either.
+func TestSpaceIndexRecord_AnySpaceTypeNotAString(t *testing.T) {
+	ctx := context.Background()
+	arena := &anyenc.Arena{}
+	ctrl := newSpaceIndexController(t)
+	create := techspace.SpaceIndexRecord{Id: "s1", Type: "any.space"}.EncodeCreate(arena)
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v1", "s1", true, crdt.Op{Type: crdt.OpSet, Payload: create})))
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v2", "s1", false, crdt.Op{
+		Type:    crdt.OpSet,
+		Path:    []string{techspace.FieldSettings, techspace.SettingsKeyAnySpaceType},
+		Payload: arena.NewTrue(),
+	})))
+	rec := techspace.DecodeSpaceIndexRecord(ctrl.Get(ctx, techspace.SpaceIndexDataset, "s1"))
 	assert.Empty(t, rec.AnySpaceType)
-	assert.Equal(t, "Bao", rec.Name)
+	assert.Nil(t, rec.Settings)
 }

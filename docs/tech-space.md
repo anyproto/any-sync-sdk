@@ -94,7 +94,6 @@ shape (tombstone, offload markers, ended join) surfaces as `Removed`.
 | `type` | synced | On-wire header type: `any.space`, `any.organization`, `any.organization.space`, `any.onetoone`, or an `anytype.*` type on a joined or tracked row. Set once; empty until the header is readable (join/track rows), then filled from the loaded header |
 | `name`, `description`, `icon` | synced | Display metadata, mirrored from the space's `spaceIndex` object |
 | `spaceType` | synced | App-level tag mirrored from `spaceIndex.spaceType`; not pinned |
-| `anySpaceType` | synced | What the account uses the space for, below |
 | `localStatus` | local | Per-device lifecycle, below |
 | `remoteStatus` | synced | Account-wide lifecycle, below |
 | `aclHeadId` | local | Join-request head credential, below |
@@ -109,7 +108,7 @@ shape (tombstone, offload markers, ended join) surfaces as `Removed`.
 | `oneToOnePeer` | synced | The other identity on a 1-1 row (needed to materialize storage; a spaceId doesn't encode it invertibly) |
 | `oneToOneInviteState` | local | `toSend` while this device owes the peer a 1-1 inbox notification |
 | `inviteNotifyPending` | local | Identities this device still owes a direct-add inbox notification after `AddAccounts` |
-| `settings` | synced | Client-owned free-form object, written per key via `SetSettings`, so edits to different keys merge |
+| `settings` | synced | Client-owned free-form object, written per key via `SetSettings`, so edits to different keys merge. Its key `anySpaceType` is the SDK's, below |
 
 **`localStatus`** — `active` (or absent), `oneToOnePending` (incoming 1-1
 prompt), `inviteLoading` / `guestLoading`, `guestRevoked`. Local because
@@ -127,25 +126,32 @@ account is not a member of, and a verdict observed on one device
 converges the others.
 
 **`anySpaceType`** — what the account uses the space for, such as the
-space of one app (`SpaceInfo.AnySpaceType`). It is on the row only: the
-space carries nothing, so no other member sees it, and every device of
-the account reads it with the space list, before the space loads.
+space of one app (`SpaceInfo.AnySpaceType`). It is the key
+`anySpaceType` of the row's `settings` object and nothing in the space,
+so no other member sees it, and every device of the account reads it
+with the space list, before the space loads. Every SDK since v0.1.8
+keeps the keys of `settings`, so a device whose SDK does not know this
+one stores it, lists it among the settings, and reads it as
+`AnySpaceType` once it updates. A value that is not a string reads as
+none.
 `Create` and `CreateChild` write it with the row
 (`CreateRequest.AnySpaceType`, `CreateChildRequest.AnySpaceType`);
 `Spaces().SetAnySpaceType` writes it on a row that has none and refuses
 another value (`ErrAnySpaceTypeSet`) and a deleted row. The refusal
 reads this device's row and the handler pins nothing, so a writer that
 does not see another's value succeeds and the later change in the tree
-stands. A schema that does not declare the field drops it on apply and
-keeps the rest of the row: a device that applied the change under an
-SDK without the field holds a row without it, also after it upgrades,
-until its tech index is next rebuilt from its changes
-(`versioning.md`).
+stands. `SetSettings` refuses the key (`ErrSettingsBadKey`) and
+`SpaceInfo.Settings` leaves it out; a raw query of the `spaces` dataset
+shows it under `settings`. An SDK that does not know the key accepts a
+settings patch that names it.
 
 **`parentSpaceId`, `refusal`** — the fields of child spaces
 (docs/child-spaces.md). A schema that declares neither drops them on
-apply, as it does `anySpaceType`: every device of an account runs an SDK
-that declares them before the account uses organizations.
+apply and keeps the rest of the row: a device that applied the change
+under an SDK without the fields holds a row without them, also after it
+upgrades, until its tech index is next rebuilt from its changes
+(`versioning.md`). So every device of an account runs an SDK that
+declares them before the account uses organizations.
 
 **`aclHeadId`** — an ACL head at or after the account's current join
 request. The any-sync ACL waiter reports a decline only when the request

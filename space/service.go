@@ -612,15 +612,18 @@ type Service interface {
 	// the same key is per-key LWW.
 	//
 	// Keys are the caller's vocabulary: non-empty, dot-free (one level
-	// under `settings` in v1). Values are scalars — string, bool, or
-	// any numeric type (stored as float64, JSON semantics). At least
-	// one set or unset entry is required; a key may not appear in both.
+	// under `settings` in v1). The key `anySpaceType` is the SDK's
+	// (SetAnySpaceType) and is refused with ErrSettingsBadKey. Values
+	// are scalars — string, bool, or any numeric type (stored as
+	// float64, JSON semantics). At least one set or unset entry is
+	// required; a key may not appear in both.
 	// The spaceId must be known to the account (any row in List,
 	// deleted included — a tombstone's settings stay editable).
 	//
 	// Read back via List / Get → SpaceInfo.Settings, or live via the
 	// raw spaces-dataset query (Query(SpaceIndexObjectId(), "spaces"))
-	// where the subtree appears under the row's `settings` field.
+	// where the subtree appears under the row's `settings` field,
+	// `anySpaceType` included.
 	SetSettings(ctx context.Context, spaceId string, set map[string]any, unset []string) error
 
 	// SetAnySpaceType gives a space the account already has its
@@ -814,6 +817,65 @@ type ChildSpacesLimits struct {
 	// FetchedAt is when the network gave this answer.
 	FetchedAt time.Time
 }
+
+// AccountDeletionState is where the account stands on the network.
+type AccountDeletionState uint8
+
+const (
+	// AccountActive: no deletion is requested.
+	AccountActive AccountDeletionState = iota + 1
+	// AccountDeletionPending: deletion is requested and can still be
+	// reverted. Until it is, the network may stop syncing the spaces
+	// the account owns.
+	AccountDeletionPending
+	// AccountDeleted: the deletion can no longer be reverted — the
+	// network is deleting the account's data or has deleted it.
+	AccountDeleted
+)
+
+func (s AccountDeletionState) String() string {
+	switch s {
+	case AccountActive:
+		return "active"
+	case AccountDeletionPending:
+		return "pending"
+	case AccountDeleted:
+		return "deleted"
+	default:
+		return "unknown"
+	}
+}
+
+// AccountDeletion is the account's deletion state on the network.
+// Returned by Account().Deletion, RequestDeletion and RevertDeletion.
+type AccountDeletion struct {
+	State AccountDeletionState
+	// DeleteAt is when the network deletes the account's data. Set
+	// while State is AccountDeletionPending.
+	DeleteAt time.Time
+	// FetchedAt is when the network gave this answer.
+	FetchedAt time.Time
+}
+
+var (
+	// ErrAccountDeletionPending is returned by Account().RequestDeletion
+	// when the account's deletion is already pending.
+	ErrAccountDeletionPending = errors.New("space: account deletion is already pending")
+	// ErrAccountDeletionNotPending is returned by
+	// Account().RevertDeletion when no deletion is pending.
+	ErrAccountDeletionNotPending = errors.New("space: account deletion is not pending")
+	// ErrAccountDeleted is returned by Account().RequestDeletion and
+	// RevertDeletion once the network has deleted the account.
+	ErrAccountDeleted = errors.New("space: account is deleted")
+	// ErrAccountNotOnNetwork is returned by Account().RequestDeletion
+	// and RevertDeletion for an account the network has never
+	// registered: it holds nothing of the account.
+	ErrAccountNotOnNetwork = errors.New("space: account is not on the network")
+	// ErrNetworkUnavailable is returned by Account().RequestDeletion
+	// and RevertDeletion when the coordinator could not be reached or
+	// did not complete the call.
+	ErrNetworkUnavailable = errors.New("space: network unavailable")
+)
 
 // AccountMetadata is the owner/member metadata attached to ACL join
 // records (identityRepo-backed on the wire).

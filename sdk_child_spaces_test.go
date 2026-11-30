@@ -611,6 +611,14 @@ func TestSDK_CreateChild_AnySpaceType(t *testing.T) {
 	assert.Equal(t, "acme", parent.Info().AnySpaceType)
 	assert.Equal(t, space.SpaceTypeOrganizationSpace, typed.Info().SpaceType, "the app-level type of a child stays")
 
+	// As for a space with no parent, the client's settings of the child
+	// do not hold the value, and a settings patch may not name its key.
+	assert.Nil(t, typed.Info().Settings)
+	require.NoError(t, spaces.SetSettings(ctx, typed.Id(), map[string]any{"pinned": true}, nil))
+	assert.Equal(t, map[string]any{"pinned": true}, typed.Info().Settings)
+	assert.Equal(t, "design", typed.Info().AnySpaceType)
+	assert.ErrorIs(t, spaces.SetSettings(ctx, typed.Id(), map[string]any{"anySpaceType": "other"}, nil), space.ErrSettingsBadKey)
+
 	require.NoError(t, spaces.SetAnySpaceType(ctx, plainId, "notes"))
 	require.ErrorIs(t, spaces.SetAnySpaceType(ctx, typedId, "other"), space.ErrAnySpaceTypeSet)
 	require.NoError(t, sdk.Close())
@@ -1359,20 +1367,24 @@ func TestSDK_DeleteChild_HeldByTheAccount(t *testing.T) {
 	assert.Equal(t, space.StatusActive, parentSpace.Info().Status, "the parent stays")
 }
 
-// A child the coordinator holds as being deleted while the account's
-// row is live: the state a DeleteChild leaves when the process dies
-// after the coordinator accepted it, and the state after a delete from
-// another device. The deletion reconciler marks the row deleted and
-// removes the local copy.
+// A child the coordinator holds in deletion while the account's row is
+// live: the state a DeleteChild leaves when the process dies after the
+// coordinator accepted it, and the state after a delete from another
+// device. A pending deletion can be reverted, so the local copy stays.
+// Once the coordinator reports the child deleted, the deletion
+// reconciler marks the row deleted and removes the local copy.
 func TestSDK_ChildInDeletionOnTheNetwork_IsRemovedByTheReconciler(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	defer spaceimpl.SetDeletionReconcileIntervalForTest(50 * time.Millisecond)()
 	net := installFakeNetwork(t)
-	var pendingDeletion atomic.Pointer[string]
+	var (
+		inDeletion  atomic.Pointer[string]
+		childStatus atomic.Int32
+	)
 	net.coord.status = func(spaceId string) *coordinatorproto.SpaceStatusPayload {
-		if id := pendingDeletion.Load(); id != nil && *id == spaceId {
-			return &coordinatorproto.SpaceStatusPayload{Status: coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion}
+		if id := inDeletion.Load(); id != nil && *id == spaceId {
+			return &coordinatorproto.SpaceStatusPayload{Status: coordinatorproto.SpaceStatus(childStatus.Load())}
 		}
 		return &coordinatorproto.SpaceStatusPayload{Status: coordinatorproto.SpaceStatus_SpaceStatusCreated}
 	}
@@ -1386,12 +1398,24 @@ func TestSDK_ChildInDeletionOnTheNetwork_IsRemovedByTheReconciler(t *testing.T) 
 	require.NoError(t, err)
 	childId := child.Id()
 
-	pendingDeletion.Store(&childId)
+	// Pending: the row stays live and the copy stays.
+	childStatus.Store(int32(coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion))
+	inDeletion.Store(&childId)
+	passes := spaceimpl.DeletionReconcilePassesForTest()
+	require.Eventually(t, func() bool { return spaceimpl.DeletionReconcilePassesForTest() >= passes+3 },
+		10*time.Second, 10*time.Millisecond)
+	rec, ok := sdk.tsp.Get(ctx, childId)
+	require.True(t, ok)
+	assert.False(t, rec.IsDeleted(), "a pending deletion keeps the row")
+	assert.True(t, sdk.app.SpaceExists(childId), "and the local copy")
+
+	// The coordinator deletes the child.
+	childStatus.Store(int32(coordinatorproto.SpaceStatus_SpaceStatusDeletionStarted))
 	require.Eventually(t, func() bool {
 		rec, ok := sdk.tsp.Get(ctx, childId)
 		return ok && rec.RemoteStatus == techspace.StatusDeleted && !sdk.app.SpaceExists(childId)
 	}, 10*time.Second, 10*time.Millisecond)
-	rec, ok := sdk.tsp.Get(ctx, parent.Id())
+	rec, ok = sdk.tsp.Get(ctx, parent.Id())
 	require.True(t, ok)
 	assert.False(t, rec.IsDeleted())
 }

@@ -35,8 +35,8 @@ type SpaceIndexRecord struct {
 	SpaceType string
 
 	// AnySpaceType says what the account uses the space for
-	// (FieldAnySpaceType, synced, account-private). Empty on a space
-	// the account gave no such use.
+	// (SettingsKeyAnySpaceType under FieldSettings, synced,
+	// account-private). Empty on a space the account gave no such use.
 	AnySpaceType string
 
 	Name        string
@@ -79,8 +79,9 @@ type SpaceIndexRecord struct {
 
 	// Settings is the client-writable free-form settings object
 	// (FieldSettings, synced account-wide), decoded to Go natives —
-	// string / float64 / bool per JSON semantics. Nil when never
-	// written. Edited per key via Service.SetSettings.
+	// string / float64 / bool per JSON semantics, without
+	// SettingsKeyAnySpaceType. Nil when it holds no client key. Edited
+	// per key via Service.SetSettings.
 	Settings map[string]any
 
 	// PushKeys is the device-local push-notification key material
@@ -150,7 +151,7 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		Id:                  v.GetString("id"),
 		Type:                v.GetString(FieldType),
 		SpaceType:           v.GetString(FieldSpaceType),
-		AnySpaceType:        v.GetString(FieldAnySpaceType),
+		AnySpaceType:        v.GetString(FieldSettings, SettingsKeyAnySpaceType),
 		Name:                v.GetString(FieldName),
 		Description:         v.GetString(FieldDescription),
 		IconCID:             v.GetString(FieldIcon),
@@ -182,7 +183,10 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		// GoType converts recursively to JSON-shaped natives
 		// (map[string]any / []any / string / float64 / bool / nil).
 		if m, ok := st.GoType().(map[string]any); ok {
-			r.Settings = m
+			delete(m, SettingsKeyAnySpaceType)
+			if len(m) > 0 {
+				r.Settings = m
+			}
 		}
 	}
 	if ik := v.Get(FieldIssuedInviteKeys); ik != nil && ik.Type() == anyenc.TypeObject {
@@ -230,7 +234,11 @@ func (r SpaceIndexRecord) EncodeCreate(a *anyenc.Arena) *anyenc.Value {
 		obj.Set(FieldSpaceType, a.NewString(r.SpaceType))
 	}
 	if r.AnySpaceType != "" {
-		obj.Set(FieldAnySpaceType, a.NewString(r.AnySpaceType))
+		// Replaces the whole settings object, so set only on the create
+		// of a new row; on an existing row it drops the client's keys.
+		settings := a.NewObject()
+		settings.Set(SettingsKeyAnySpaceType, a.NewString(r.AnySpaceType))
+		obj.Set(FieldSettings, settings)
 	}
 	if r.Name != "" {
 		obj.Set(FieldName, a.NewString(r.Name))

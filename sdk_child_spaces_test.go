@@ -3,6 +3,7 @@ package anysyncsdk
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -604,6 +605,8 @@ func TestSDK_CreateChild_TakesParentReplicationKey(t *testing.T) {
 func TestSDK_CreateChild_RefusedParents(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	// The coordinator takes the delete of an organization.
+	installFakeNetwork(t).coord.del = func(string) error { return nil }
 	sdk := openChildTestSDK(t, ctx, t.TempDir())
 	defer func() { _ = sdk.Close() }()
 	spaces := sdk.Spaces()
@@ -1457,12 +1460,15 @@ func TestSDK_ChildSpace_RotationCompletedByTheWatcher(t *testing.T) {
 	assert.EqualValues(t, 1, posted.Load())
 }
 
-// A space the account owns is not deleted while the index holds a child
-// of it: the coordinator would refuse the deletion, and Delete removes
-// the local copy before the coordinator answers.
+// An organization the account owns is not deleted while the index holds
+// a child of it: the coordinator would refuse the deletion. The index
+// answers by itself, and the coordinator is asked once it shows no
+// child.
 func TestSDK_Delete_OwnedSpaceWithHeldChild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+	coord := &installFakeNetwork(t).coord
+	coord.del = func(string) error { return nil }
 	sdk := openChildTestSDK(t, ctx, t.TempDir())
 	defer func() { _ = sdk.Close() }()
 	spaces := sdk.Spaces()
@@ -1482,10 +1488,12 @@ func TestSDK_Delete_OwnedSpaceWithHeldChild(t *testing.T) {
 	assert.Equal(t, space.StatusActive, parent.Info().Status)
 	assert.True(t, sdk.app.SpaceExists(parent.Id()), "nothing of the parent is removed")
 	wmWrite(t, ctx, parent, 1)
+	assert.Zero(t, coord.deletesOf(parent.Id()), "the coordinator is not asked")
 
 	require.NoError(t, spaces.Delete(ctx, second.Id()))
 	require.NoError(t, spaces.Delete(ctx, parent.Id()))
 	assert.Equal(t, space.StatusDeleted, parent.Info().Status)
+	assert.Equal(t, 1, coord.deletesOf(parent.Id()))
 }
 
 // A child space admits only members of its parent, and takes only one
@@ -1980,9 +1988,10 @@ func spaceInfoOf(t *testing.T, ctx context.Context, sdk *SDK, spaceId string) sp
 }
 
 // The owner of an organization is usually no member of the children
-// others created under it, so the index does not show them. With the
-// coordinator in reach, Delete asks it before anything is written: an
-// organization with children is not deleted and stays as it is.
+// others created under it, so the index does not show them. Delete asks
+// the coordinator before anything is written. An organization with
+// children is not deleted, and neither is one the coordinator gives no
+// answer about: both stay as they are.
 func TestSDK_Delete_OwnedSpaceAsksTheCoordinatorFirst(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -1995,13 +2004,26 @@ func TestSDK_Delete_OwnedSpaceAsksTheCoordinatorFirst(t *testing.T) {
 	// Right after Create the ACL mirror may not have written the role.
 	parent, err := spaces.Create(ctx, space.CreateRequest{Name: "Parent", SpaceType: space.SpaceTypeOrganization})
 	require.NoError(t, err)
+	unchanged := func(why string) {
+		t.Helper()
+		info := parent.Info()
+		assert.Equal(t, space.StatusActive, info.Status, why)
+		assert.Equal(t, space.RefusalNone, info.Refusal, why)
+		assert.True(t, sdk.app.SpaceExists(parent.Id()), "nothing of the space is removed: %s", why)
+		wmWrite(t, ctx, parent, 1)
+	}
 	require.ErrorIs(t, spaces.Delete(ctx, parent.Id()), space.ErrSpaceHasChildren)
 	assert.Equal(t, []string{parent.Id()}, coord.deleted, "the coordinator was asked")
-	info := parent.Info()
-	assert.Equal(t, space.StatusActive, info.Status)
-	assert.Equal(t, space.RefusalNone, info.Refusal)
-	assert.True(t, sdk.app.SpaceExists(parent.Id()), "nothing of the space is removed")
-	wmWrite(t, ctx, parent, 1)
+	unchanged("children")
+
+	// No answer: the coordinator is out of reach, or the call broke off.
+	for _, noAnswer := range []error{anynet.ErrUnableToConnect, context.DeadlineExceeded, errors.New("stream closed")} {
+		coord.set(func() { coord.del = func(string) error { return noAnswer } })
+		err := spaces.Delete(ctx, parent.Id())
+		require.ErrorIs(t, err, space.ErrOffline, noAnswer.Error())
+		require.NotErrorIs(t, err, space.ErrSpaceHasChildren)
+		unchanged(noAnswer.Error())
+	}
 
 	// The coordinator finished deleting the last child.
 	coord.set(func() { coord.del = func(string) error { return nil } })
@@ -2009,8 +2031,17 @@ func TestSDK_Delete_OwnedSpaceAsksTheCoordinatorFirst(t *testing.T) {
 	assert.Equal(t, space.StatusDeleted, spaceInfoOf(t, ctx, sdk, parent.Id()).Status)
 	assert.False(t, sdk.app.SpaceExists(parent.Id()))
 
+	// An organization that was never pushed: the coordinator answers
+	// that it does not know the space, and it is deleted.
+	unpushed, err := spaces.Create(ctx, space.CreateRequest{Name: "Unpushed", SpaceType: space.SpaceTypeOrganization})
+	require.NoError(t, err)
+	coord.set(func() { coord.del = func(string) error { return coordinatorproto.ErrSpaceNotExists } })
+	require.NoError(t, spaces.Delete(ctx, unpushed.Id()))
+	assert.Equal(t, space.StatusDeleted, spaceInfoOf(t, ctx, sdk, unpushed.Id()).Status)
+
 	// Only an organization has children: the delete of a child, and of
-	// a space outside any organization, does not ask first.
+	// a space outside any organization, does not ask first and needs no
+	// network.
 	other, err := spaces.Create(ctx, space.CreateRequest{Name: "Other", SpaceType: space.SpaceTypeOrganization})
 	require.NoError(t, err)
 	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: other.Id()})
@@ -2068,17 +2099,19 @@ func newParentDelete(coord *fakeCoordinator, first error) *parentDelete {
 	return p
 }
 
-// With no coordinator in reach the delete is deferred: the space leaves
-// the account at once. When the coordinator then refuses it for
-// children, the deleted row says so. The owner deletes the children,
-// and the delete goes through once the coordinator has finished
-// deleting them: until then they are children still.
+// A device whose SDK does not ask the coordinator first deletes an
+// organization at once: its tombstone arrives here on the synced row,
+// and the reconciler sends the delete. When the coordinator refuses it
+// for children, the deleted row says so. The owner deletes the
+// children, and the delete goes through once the coordinator has
+// finished deleting them: until then they are children still.
 func TestSDK_Delete_DeferredDeleteWaitsForChildren(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	defer spaceimpl.SetDeletionReconcileIntervalForTest(50 * time.Millisecond)()
 	coord := &installFakeNetwork(t).coord
-	parentDelete := newParentDelete(coord, anynet.ErrUnableToConnect)
+	// The coordinator holds two children of the space.
+	parentDelete := newParentDelete(coord, coordinatorproto.ErrSpaceHasChildren)
 	sdk := openChildTestSDK(t, ctx, t.TempDir())
 	defer func() { _ = sdk.Close() }()
 	spaces := sdk.Spaces()
@@ -2090,14 +2123,8 @@ func TestSDK_Delete_DeferredDeleteWaitsForChildren(t *testing.T) {
 	firstChild, lastChild := foreignChildId(t, parentId), foreignChildId(t, parentId)
 	refusal := func() space.Refusal { return spaceInfoOf(t, ctx, sdk, parentId).Refusal }
 
-	require.NoError(t, spaces.Delete(ctx, parentId), "out of reach: deferred")
-	info := spaceInfoOf(t, ctx, sdk, parentId)
-	assert.Equal(t, space.StatusDeleted, info.Status)
-	assert.Equal(t, space.RefusalNone, info.Refusal)
-	assert.False(t, sdk.app.SpaceExists(parentId))
-
-	// The coordinator is back and holds two children of the space.
-	parentDelete.answers(coordinatorproto.ErrSpaceHasChildren)
+	_, err = sdk.tsp.SetRemoteStatus(ctx, parentId, techspace.StatusDeleted)
+	require.NoError(t, err)
 	require.Eventually(t, func() bool { return refusal() == space.RefusalHasChildren },
 		10*time.Second, 10*time.Millisecond, "the deleted row says what its deletion waits for")
 	assert.Equal(t, space.StatusDeleted, spaceInfoOf(t, ctx, sdk, parentId).Status)
@@ -2126,7 +2153,7 @@ func TestSDK_DeleteChild_SendsAWaitingParentDeleteAgain(t *testing.T) {
 	// Only a kick starts a pass of the reconciler.
 	defer spaceimpl.SetDeletionReconcileIntervalForTest(time.Hour)()
 	coord := &installFakeNetwork(t).coord
-	parentDelete := newParentDelete(coord, anynet.ErrUnableToConnect)
+	parentDelete := newParentDelete(coord, coordinatorproto.ErrSpaceHasChildren)
 	sdk := openChildTestSDK(t, ctx, t.TempDir())
 	defer func() { _ = sdk.Close() }()
 	spaces := sdk.Spaces()
@@ -2135,9 +2162,10 @@ func TestSDK_DeleteChild_SendsAWaitingParentDeleteAgain(t *testing.T) {
 	require.NoError(t, err)
 	parentId := parent.Id()
 	parentDelete.id.Store(&parentId)
-	require.NoError(t, spaces.Delete(ctx, parentId), "out of reach: deferred")
+	// The tombstone of a device that did not ask the coordinator first.
+	_, err = sdk.tsp.SetRemoteStatus(ctx, parentId, techspace.StatusDeleted)
+	require.NoError(t, err)
 
-	parentDelete.answers(coordinatorproto.ErrSpaceHasChildren)
 	sent := parentDelete.sent.Load()
 	require.NoError(t, spaces.DeleteChild(ctx, foreignChildId(t, parentId)))
 	require.Eventually(t, func() bool {

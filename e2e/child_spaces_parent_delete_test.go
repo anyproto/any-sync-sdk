@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -102,11 +103,11 @@ func childSpacesDeleteParent(t *testing.T, net *childNet) {
 	}
 }
 
-// childSpacesDeleteParentOffline: a parent deleted offline
-// leaves the account at once. Back online the coordinator refuses the
-// deletion for a child the owner's device never held, and the deleted
-// row says so. The parent's Owner deletes that child; once its deletion
-// is final the parent's deletion goes through and the refusal clears.
+// childSpacesDeleteParentOffline: with the network away, Delete of a
+// parent the account owns returns ErrOffline and changes nothing. Back
+// online it is refused for a child the owner's device never held. The
+// parent's Owner deletes that child; once its deletion is final the
+// parent's deletion goes through.
 func childSpacesDeleteParentOffline(t *testing.T, net *childNet) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
@@ -122,23 +123,36 @@ func childSpacesDeleteParentOffline(t *testing.T, net *childNet) {
 	child := writer.createChild(t, ctx, parent.Id(), "Writer's child")
 	waitSigned(t, ctx, owner, parent.Id(), child.Id())
 
+	unchanged := func(why string) {
+		t.Helper()
+		row, ok := owner.row(ctx, parent.Id())
+		require.True(t, ok)
+		assert.Equal(t, space.StatusActive, row.Status, why)
+		assert.Equal(t, space.RefusalNone, row.Refusal, why)
+		_, err := owner.spaces().Get(ctx, parent.Id())
+		assert.NoError(t, err, "the parent still loads: %s", why)
+	}
+
 	stop()
-	require.NoError(t, owner.spaces().Delete(ctx, parent.Id()), "an offline delete is deferred")
-	row, _ := owner.row(ctx, parent.Id())
-	require.Equal(t, space.StatusDeleted, row.Status, "the parent leaves the account at once")
+	require.ErrorIs(t, owner.spaces().Delete(ctx, parent.Id()), space.ErrOffline)
+	unchanged("with no network nothing is deleted")
 	stop = startTCPProxies(t, routes)
 
-	owner.waitRow(t, ctx, parent.Id(), "the coordinator refuses the deferred delete", func(si space.SpaceInfo) bool {
-		return si.Refusal == space.RefusalHasChildren
-	})
+	var err error
+	require.Eventually(t, func() bool {
+		err = owner.spaces().Delete(ctx, parent.Id())
+		return !errors.Is(err, space.ErrOffline)
+	}, time.Minute, time.Second, "the coordinator answers again")
+	require.ErrorIs(t, err, space.ErrSpaceHasChildren)
+	unchanged("the parent has a child")
 	assert.Equal(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, net.coordinatorStatus(t, ctx, owner, parent.Id()))
-	listed := children(t, ctx, owner, parent.Id())
-	require.Equal(t, space.ChildStatusActive, listed[child.Id()], "Children works on the locally deleted parent")
 
-	require.NoError(t, owner.spaces().DeleteChild(ctx, child.Id()), "DeleteChild works on the locally deleted parent")
-	owner.waitRow(t, ctx, parent.Id(), "the deferred delete goes through", func(si space.SpaceInfo) bool {
-		return si.Refusal == space.RefusalNone
-	})
+	require.NoError(t, owner.spaces().DeleteChild(ctx, child.Id()))
+	waitDeletionFinal(t, ctx, owner, parent.Id(), child.Id())
+	require.NoError(t, owner.spaces().Delete(ctx, parent.Id()))
+	row, _ := owner.row(ctx, parent.Id())
+	assert.Equal(t, space.StatusDeleted, row.Status)
+	assert.Equal(t, space.RefusalNone, row.Refusal)
 	assert.NotEqual(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, net.coordinatorStatus(t, ctx, owner, parent.Id()))
 	writer.waitRow(t, ctx, parent.Id(), "the member sees the parent go", func(si space.SpaceInfo) bool {
 		return si.Status == space.StatusDeleted

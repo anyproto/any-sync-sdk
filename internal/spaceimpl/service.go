@@ -25,6 +25,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
 
@@ -1314,9 +1315,10 @@ func (s *Service) ListDevices(ctx context.Context) ([]space.Device, error) {
 // The tech space (system-owned, never in the list) and seed-derived
 // spaces (rows flagged FieldDerived — see space.ErrIsDerivedSpace) are
 // refused outright, and so is an organization with children
-// (space.ErrSpaceHasChildren): for one the account owns the signed
-// delete goes to the coordinator on the call path when it answers,
-// before anything local is written.
+// (space.ErrSpaceHasChildren). The delete of an organization the account
+// owns needs the network: the signed delete goes to the coordinator on
+// the call path, and nothing is written without its answer
+// (space.ErrOffline).
 func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if spaceId == s.tsp.SpaceId() {
 		return fmt.Errorf("spaceimpl: Delete: %w", space.ErrIsTechSpace)
@@ -1369,8 +1371,8 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	// children, and only its owner's delete reaches the coordinator. The
 	// tombstone is not taken back, so an organization the account owns,
 	// or may own, is settled before it is written: with the index for
-	// the children it holds, and with the coordinator when it answers.
-	// Without an answer the delete is deferred.
+	// the children it holds, and with the coordinator. Without its
+	// answer nothing is written.
 	if settlesDelete(rec) {
 		if child, ok := s.heldChildOf(ctx, spaceId); ok {
 			return fmt.Errorf("spaceimpl: Delete: space %q has the child space %q: %w", spaceId, child, space.ErrSpaceHasChildren)
@@ -1382,6 +1384,8 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 			// The network delete is under way: the local half follows
 			// whatever becomes of the caller's context.
 			ctx = context.WithoutCancel(ctx)
+		case rpcerr.Code(err) == 0:
+			return fmt.Errorf("spaceimpl: Delete: space %q: %w: %w", spaceId, space.ErrOffline, err)
 		}
 	}
 	if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusDeleted); err != nil {
@@ -1410,14 +1414,15 @@ func settlesDelete(rec techspace.SpaceIndexRecord) bool {
 	return rec.Type != "" && rec.OwnRole == space.PermissionNone
 }
 
-// deleteSettleTimeout bounds how long Delete waits for the coordinator
-// before it defers the network delete to the reconciler.
+// deleteSettleTimeout bounds how long Delete waits for the coordinator's
+// answer.
 const deleteSettleTimeout = 5 * time.Second
 
 // askDelete sends the signed delete of spaceId to the coordinator on
-// the call path. An error other than the coordinator's refusal for
-// children leaves the delete to the reconciler: the coordinator is out
-// of reach, does not know the space yet, or knows another owner.
+// the call path. An error with no rpc code is no answer: the
+// coordinator is out of reach. One of its own other than the refusal
+// for children leaves the delete to the reconciler: the coordinator
+// does not know the space yet, or knows another owner.
 func (s *Service) askDelete(ctx context.Context, spaceId string) error {
 	ctx, cancel := context.WithTimeout(ctx, deleteSettleTimeout)
 	defer cancel()

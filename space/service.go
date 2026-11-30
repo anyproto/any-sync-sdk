@@ -566,17 +566,21 @@ type Service interface {
 	// member's space.
 	//
 	// An organization is deleted after its child spaces: the
-	// coordinator refuses it while one is left. For an organization the
-	// account owns, Delete returns ErrSpaceHasChildren and changes
-	// nothing when the index holds a child whose row names it as the
-	// parent, or when the coordinator is in reach and holds one: the
-	// signed delete is then sent before anything local is written. With
-	// no coordinator in reach the delete is deferred as for any space;
-	// if the coordinator later refuses it for children, the deleted row
-	// reads RefusalHasChildren until they are gone (Children,
-	// DeleteChild) and the delete went through. A deleted child counts
-	// until the coordinator has finished deleting it: Children lists it
-	// until then.
+	// coordinator refuses it while one is left. Delete of an
+	// organization the account owns needs the network: the signed
+	// delete is sent on the call path, before anything local is
+	// written. It returns ErrSpaceHasChildren when the index holds a
+	// child whose row names the organization as its parent, or when
+	// the coordinator holds one, and ErrOffline when the coordinator
+	// gives no answer. Nothing changes in either case. A deleted child
+	// counts until the coordinator has finished deleting it: Children
+	// lists it until then.
+	//
+	// A deleted organization whose delete the coordinator refuses for
+	// children reads RefusalHasChildren until they are gone (Children,
+	// DeleteChild) and the delete went through. Its row was deleted
+	// with no answer of the coordinator: by a device whose SDK does not
+	// know the type, or while the row had no type yet.
 	Delete(ctx context.Context, spaceId string) error
 
 	// SetSettings patches the account-private per-space client settings

@@ -304,12 +304,6 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	if len(accounts) == 0 {
 		return errors.New("acl: AddAccounts: empty accounts")
 	}
-	// Same precondition as CreateInvite: the ACL record is rejected until
-	// the coordinator knows the space ("space not exists" / log not
-	// found), so register it shareable first. Idempotent + retried.
-	if err := ensureShareable(ctx, a.s); err != nil {
-		return err
-	}
 	out := make([]list.AccountAdd, 0, len(accounts))
 	for i, m := range accounts {
 		pk, err := decodeIdentity(m.Identity)
@@ -332,6 +326,14 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 			add.Metadata = []byte(enc)
 		}
 		out = append(out, add)
+	}
+	// Same precondition as CreateInvite: the ACL record is rejected until
+	// the coordinator knows the space ("space not exists" / log not
+	// found), so register it shareable first. Idempotent + retried. It
+	// runs after the identities decode, so a malformed identity leaves
+	// the space unshared.
+	if err := ensureShareable(ctx, a.s); err != nil {
+		return err
 	}
 	cl, err := a.client(ctx)
 	if err != nil {

@@ -367,6 +367,10 @@ func (a *accountImpl) RequestDeletion(ctx context.Context) (space.AccountDeletio
 	callCtx, cancel := context.WithTimeout(ctx, d.callTimeout)
 	defer cancel()
 	deleteAt, refused, err := d.src.request(callCtx)
+	if errors.Is(err, space.ErrSpaceHasChildren) {
+		// The coordinator's refusal: it took nothing.
+		return space.AccountDeletion{}, fmt.Errorf("anysyncsdk: RequestDeletion: %w", err)
+	}
 	if err != nil {
 		// The coordinator may have taken the request: read the state.
 		d.readNow()

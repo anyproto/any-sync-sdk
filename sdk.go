@@ -687,6 +687,12 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// anything the forward catch-up or a lazy Get re-materialized.
 		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id), rec.Id),
 			zap.String("spaceId", rec.Id))
+		// A child space can wait for this device to change its read
+		// key (docs/child-spaces.md § Rotation pending). The watcher
+		// that does it starts here for a child, not at its first Get.
+		if spaceimpl.IsChild(rec) {
+			s.spaces.StartAclMirror(ctx, rec.Id)
+		}
 	}
 
 	// Replay published read frontiers through the idempotent merge —
@@ -1088,7 +1094,8 @@ type AccountAPI interface {
 	OpenIcon(ctx context.Context) (space.FileReader, error)
 
 	// Limits returns what the network grants the account: the
-	// file-storage pool with its usage, and the shared-spaces limit.
+	// file-storage pool with its usage, the shared-spaces limit and the
+	// child-spaces limit.
 	// Each part is asked from the network, no more often than every
 	// ten seconds, and kept on the device. A call waits for the
 	// network no longer than five seconds, and not at all while the
@@ -1134,6 +1141,12 @@ type AccountAPI interface {
 	// after, and Deletion and SubscribeDeletion report what the
 	// network holds. Requests and reverts run one at a time; one that
 	// waits for its turn longer than thirty seconds fails the same way.
+	//
+	// space.ErrSpaceHasChildren: the coordinator refuses the request
+	// while a space the account owns holds a child space of another
+	// account, and changes nothing. Delete those children
+	// (Spaces().DeleteChild) or hand their organizations to another
+	// owner first, then ask again.
 	RequestDeletion(ctx context.Context) (space.AccountDeletion, error)
 
 	// RevertDeletion cancels a pending deletion: the account's spaces
@@ -1166,10 +1179,10 @@ type accountImpl struct {
 	tsp    *techspace.Service
 	spaces *spaceimpl.Service
 	// limits is the network side of Limits; limitsKV keeps its answers.
-	limits             limitsSource
-	limitsKV           limitsKV
-	storageLimits      limitsPart[space.StorageLimits]
-	sharedSpacesLimits limitsPart[space.SharedSpacesLimits]
+	limits        limitsSource
+	limitsKV      limitsKV
+	storageLimits limitsPart[space.StorageLimits]
+	spacesLimits  limitsPart[spacesLimits]
 	// deletion keeps the account's deletion state on the network.
 	deletion deletionState
 	// pushMu serializes each local-profile-read/write → IdentityRepoPut
@@ -1228,7 +1241,7 @@ func (a *accountImpl) close() {
 	a.closeOnce.Do(a.closeCancel)
 	a.stopIconWatch()
 	a.storageLimits.stop()
-	a.sharedSpacesLimits.stop()
+	a.spacesLimits.stop()
 	a.deletion.stop()
 	a.wg.Wait()
 }

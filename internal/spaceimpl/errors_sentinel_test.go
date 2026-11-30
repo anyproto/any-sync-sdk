@@ -5,6 +5,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/anyproto/any-sync/consensus/consensusproto"
+	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/net/rpc/rpcerr"
+	"storj.io/drpc/drpcerr"
+
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -36,5 +41,38 @@ func TestDecodeIdentityBadIdentity(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "decode identity") {
 		t.Errorf("message lost %q phrase: %v", "decode identity", err)
+	}
+}
+
+// The coordinator finds no log of an ACL when no node holds the space,
+// and the nodes pass its answer on as an rpc code. What the node client
+// makes of that code reads as an unknown space.
+func TestNetworkErrAclNotOnTheNetwork(t *testing.T) {
+	code := uint64(consensusproto.ErrCodes_ErrorOffset) + uint64(consensusproto.ErrCodes_LogNotFound)
+	answer := rpcerr.Unwrap(drpcerr.WithCode(errors.New("log not found"), code))
+	if err := networkErr("ChildMembers", answer); !errors.Is(err, space.ErrSpaceUnknown) {
+		t.Errorf("want ErrSpaceUnknown, got %v", err)
+	}
+}
+
+// The coordinator's code for a deleted parent reads as
+// space.ErrParentSpaceDeleted on a call of the parent side, and not as
+// a parent that is not on the network yet. The refusal a row holds for
+// it reads as the same error.
+func TestNetworkErrParentSpaceDeleted(t *testing.T) {
+	code := uint64(coordinatorproto.ErrorCodes_ErrorOffset) + uint64(coordinatorproto.ErrorCodes_ParentSpaceDeleted)
+	answer := rpcerr.Unwrap(drpcerr.WithCode(errors.New("parent space is deleted"), code))
+	err := networkErr("DeleteChild", answer)
+	if !errors.Is(err, space.ErrParentSpaceDeleted) {
+		t.Errorf("want ErrParentSpaceDeleted, got %v", err)
+	}
+	if errors.Is(err, space.ErrParentSpaceNotAvailable) || errors.Is(err, space.ErrOffline) {
+		t.Errorf("reads as another error too: %v", err)
+	}
+	if got := refusalErr(space.RefusalParentDeleted); got != space.ErrParentSpaceDeleted {
+		t.Errorf("refusalErr: want ErrParentSpaceDeleted, got %v", got)
+	}
+	if got := refusalErr(space.RefusalParentNotAvailable); got != space.ErrParentSpaceNotAvailable {
+		t.Errorf("refusalErr: want ErrParentSpaceNotAvailable, got %v", got)
 	}
 }

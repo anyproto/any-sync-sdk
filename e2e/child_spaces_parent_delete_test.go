@@ -158,3 +158,53 @@ func childSpacesDeleteParentOffline(t *testing.T, net *childNet) {
 		return si.Status == space.StatusDeleted
 	})
 }
+
+// childSpacesDeletedParent: the Owner deletes an organization on the
+// network while the device of a member, which is offline, holds it as
+// an active space. The member creates a child under it. Back online,
+// the coordinator answers the sign of that child with "parent deleted":
+// the answer is stored as the refusal on the child's row, the child
+// stays a usable local space, and RetryPush answers
+// ErrParentSpaceDeleted.
+func childSpacesDeletedParent(t *testing.T, net *childNet) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+
+	proxied, routes := proxiedNetwork(t, net.yaml)
+	stop := startTCPProxies(t, routes)
+	defer func() { stop() }()
+	owner := net.account(t, ctx, "owner")
+	member := net.open(t, ctx, "member behind proxies", newFixedSeedProvider(t), proxied)
+
+	parent := owner.createOrganization(t, ctx, "Parent")
+	addMembers(t, ctx, parent, grant{member, space.PermissionWriter})
+	member.waitRow(t, ctx, parent.Id(), "the member's role reaches its row", func(si space.SpaceInfo) bool {
+		return si.OwnRole == space.PermissionWriter
+	})
+
+	// The member goes offline, and the Owner deletes the organization.
+	stop()
+	require.NoError(t, owner.spaces().Delete(ctx, parent.Id()), "the Owner deletes the organization")
+	require.NotEqual(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, net.coordinatorStatus(t, ctx, owner, parent.Id()))
+
+	// The member's device has not heard of it: it holds the parent as an
+	// active space, and creates a child under it.
+	row, ok := member.row(ctx, parent.Id())
+	require.True(t, ok)
+	require.Equal(t, space.StatusActive, row.Status, "the member holds the parent as an active space")
+	child := member.createChild(t, ctx, parent.Id(), "Child of a deleted parent")
+	note := writeNote(t, ctx, child, "written under a deleted parent")
+
+	// Back online, the coordinator answers the sign of the child.
+	stop = startTCPProxies(t, routes)
+	refused := member.waitRow(t, ctx, child.Id(), "the coordinator's answer reaches the child's row", func(si space.SpaceInfo) bool {
+		return si.Refusal != space.RefusalNone
+	})
+	assert.Equal(t, space.RefusalParentDeleted, refused.Refusal)
+	assert.Equal(t, space.StatusActive, refused.Status, "a refused child stays an active space")
+	assert.True(t, readsNote(ctx, child, note, "written under a deleted parent"), "and stays usable")
+
+	assert.ErrorIs(t, member.spaces().RetryPush(ctx, child.Id()), space.ErrParentSpaceDeleted)
+	row, _ = member.row(ctx, child.Id())
+	assert.Equal(t, space.RefusalParentDeleted, row.Refusal, "RetryPush leaves the refusal on the row")
+}

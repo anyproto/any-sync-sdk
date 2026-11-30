@@ -53,6 +53,7 @@ func TestE2E_ChildSpaces(t *testing.T) {
 		{"Scopes", childSpacesScopes},
 		{"DeleteParent", childSpacesDeleteParent},
 		{"DeleteParentOffline", childSpacesDeleteParentOffline},
+		{"DeletedParent", childSpacesDeletedParent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -117,9 +117,11 @@ can still be admitted to a child or act on one.
 4. The creator pushes the child with the receipt.
 
 Steps 1 and 2 work offline. The child exists on the network only after the
-push. A creator who loses the role before the first push is refused. A
-child of a parent that the same account created offline is sent after the
-parent.
+push. A creator who loses the role before the first push is refused, and
+the SDK creates nothing for an account whose own copy of the parent shows
+a role below Writer. A child of a parent that the same account created and
+that is not on the network yet waits for it and is sent after it, on
+whichever device of the account the parent was created.
 
 Only the sign that registers a child is checked this way. A registered
 child is signed again without the parent checks, so a later change in the
@@ -131,13 +133,20 @@ the V1 header too. A node refuses a child whose stored root is not its
 creator's own.
 
 A child the coordinator refuses is kept as a local space with a status
-that names the failed check: the parent is not available, the parent or
-the child cannot be nested, the creator's role in the parent is too low,
-or the limit is reached. The status is synced across the account's
-devices. The client can retry the push or remove the space, and decides
-what to offer the user for each reason.
+that names the failed check: the parent is not on the network yet, the
+parent is deleted or in deletion, the parent or the child cannot be
+nested, the creator's role in the parent is too low, or the limit is
+reached. The status is synced across the account's devices. The client can
+retry the push or remove the space, and decides what to offer the user for
+each reason. The SDK does not ask again by itself for a child whose parent
+is deleted or in deletion: when that deletion is taken back, the child
+stays refused until the client retries. A parent that is deleted before it
+reaches the network never arrives, and its child keeps the first of these
+reasons.
 
-The creation role is fixed. A parent has no setting for it.
+The creation role is fixed. A parent has no setting for it. In an
+organization whose members are Readers, an account at Writer or above
+creates the child, adds the member and hands the ownership over.
 
 ## Billing
 
@@ -147,9 +156,11 @@ uses nobody's shared-spaces limit. It is one number per account, counted
 across the children of every parent that account owns. There is no cap per
 member or per parent.
 
-A child counts until its deletion is final. A network that configures no
-limit allows no children. An account's stored limit of zero means the
-network's default.
+A child counts until its deletion is final. The limit is a plain number,
+and zero allows no children. An account with no stored limits takes the
+network's default, and a network that configures none allows no children.
+A call that sets an account's limits sets this one too: a caller that
+leaves it out sets zero.
 
 The limit does not hold back a transfer of a parent: a parent can go to an
 owner whose limit its children exceed, and that owner creates no more
@@ -202,9 +213,10 @@ A normal removal rotates the read key in the same record, which needs the
 key. The keyless removal is therefore its own record,
 `AclAccountRemoveNoRotate`, and the removal has two steps:
 
-1. **Removal.** The record takes effect at once: the removed member has no
-   permissions and their writes are no longer accepted. The child is now
-   in a "rotation pending" state.
+1. **Removal.** The record takes effect at once: from it on the removed
+   member has no permissions. As after any removal, the network accepts a
+   change of that member that names an ACL record from before the removal.
+   The child is in a "rotation pending" state.
 2. **Rotation.** An Admin or the Owner of the child, who holds the read
    key, writes the standard read-key rotation. The SDK does this by itself
    on a device of such a member that holds the child, also after a
@@ -237,7 +249,8 @@ part of the application, is outside V1.
 ## Changing a child's owner
 
 The parent's Owner can hand a child to any active member of that child and
-names the role the previous owner keeps. The new owner is already a member
+names the role the previous owner keeps: Reader, Writer or Admin. The new
+owner is already a member
 and already holds the read key. The previous owner stays a member; removing
 them is a separate step.
 
@@ -247,9 +260,10 @@ The new owner must also be a member of the parent.
 
 The parent's Owner can delete a child without access to its data. The
 coordinator accepts the parent's current owner in place of the child's
-owner. The child's owner cannot undo a deletion made by the parent's
-Owner, also when the child's owner had asked for the deletion first: the
-deletion then becomes the parent Owner's.
+owner. A deletion made by the parent's Owner is final: neither the child's
+owner nor the parent's Owner undoes it. This holds also when the child's
+owner had asked for the deletion first: the deletion then becomes the
+parent Owner's.
 
 ## Deleting a parent
 
@@ -258,9 +272,16 @@ refuses the deletion. A child counts until its deletion is final. The
 parent's Owner deletes the children first, and deletes the parent once its
 list of children is empty.
 
+The SDK deletes an organization the account owns, or whose owner the
+device does not know, only with an answer of the coordinator that settles
+the deletion. Without one it writes nothing and reports that the network
+is not reachable.
+
 The deletion of an account is refused the same way while a space it owns
 has a child of another account. The children the account owns itself go
-into deletion with it.
+into deletion with it. While the deletion of an account is pending, a
+child created under one of its organizations is refused as under a deleted
+parent.
 
 A child in deletion comes back only under a parent that is neither deleted
 nor in deletion. When the deletion of an account is taken back, its
@@ -272,7 +293,13 @@ The any-sync change that adds child spaces raises the protocol version to
 14. A node on an older version skips a keyless removal and applies an
 ownership change by the parent's Owner wrongly, so every tree node and
 file node runs the new version before a coordinator admits these records.
-No gate refuses a client on an older version for a child space.
+No gate refuses a client on an older version for a child space. Such a
+client's own copy of a child's ACL can show two owners until the
+application is updated; the nodes and the coordinator decide what the
+network accepts.
+
+By default a node accepts the versions 13, 14 and 15. A network that
+serves clients on 12 lists it in its node configuration.
 
 ## SDK surface
 
@@ -320,6 +347,9 @@ is the client's work.
   the SDK. Anytype clients neither create nor open them; support there
   comes later. A device on an SDK that does not know the two types opens
   an organization and its spaces as ordinary spaces and creates neither.
+  It drops the parent id and the refusal status from the space list it
+  receives, and an update alone does not bring them back: the devices of
+  an account are updated before it uses organizations.
 
 ## Open questions
 
@@ -332,7 +362,8 @@ is the client's work.
    - whether a parent's Admin can remove from a child an Admin or the
      Owner of the parent. V1 refuses it.
 2. **Limits and payments.** The payment service does not set the limit on
-   child spaces yet, so every account takes the network's default. Whether
+   child spaces yet: an account whose limits it sets has none, and every
+   other account takes the network's default. Whether
    a child's member limits and file storage are charged to the legalOwner
    is decided with it.
 3. **A parent handed to an account in deletion.** The ownership change does

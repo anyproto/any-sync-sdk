@@ -379,13 +379,20 @@ func spaceIndexHasNamespace(ctx context.Context, store *spaceobjects.Store, spac
 // Parallel to localIdentityActive in space.go — kept here so the
 // spaceIndex code is grouped on disk.
 func (s *spaceImpl) localIdentityIsOwner(ctx context.Context) bool {
+	owner, err := s.localOwnership(ctx)
+	return err == nil && owner
+}
+
+// localOwnership reports whether the local account holds the Owner
+// permission on this space's ACL, or why the ACL could not be read.
+func (s *spaceImpl) localOwnership(ctx context.Context) (bool, error) {
 	handle, err := s.app.GetSpace(ctx, s.id)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("load space: %w", err)
 	}
 	acl := handle.Inner().Acl()
 	if acl == nil {
-		return false
+		return false, errors.New("space has no ACL")
 	}
 	acl.RLock()
 	defer acl.RUnlock()
@@ -393,8 +400,8 @@ func (s *spaceImpl) localIdentityIsOwner(ctx context.Context) bool {
 	me := state.Identity()
 	for _, acc := range state.CurrentAccounts() {
 		if acc.PubKey.Equals(me) {
-			return acc.Permissions == list.AclPermissionsOwner
+			return acc.Permissions == list.AclPermissionsOwner, nil
 		}
 	}
-	return false
+	return false, nil
 }

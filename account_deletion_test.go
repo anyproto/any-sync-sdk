@@ -15,27 +15,36 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// fakeDeletion is a coordinator: it holds the account's status, moves
-// it on request and revert like the real one, and can fail, refuse or
-// hang.
+// fakeDeletion is a coordinator: it holds the status of the account's
+// tech space, moves it on register, request and revert like the real
+// one, and can fail, refuse or hang.
 type fakeDeletion struct {
 	mu       sync.Mutex
 	account  string
 	st       netAccountState
 	deleteAt time.Time
 	period   time.Duration
-	// stateErr, requestErr and revertErr make the matching call fail.
-	stateErr, requestErr, revertErr error
-	// refuse makes request and revert refused whatever the status.
-	refuse bool
+	// otherTechSpace: the identity has another created tech space, so a
+	// request is taken while this one is unregistered.
+	otherTechSpace bool
+	// stateErr, registerErr, requestErr and revertErr make the matching
+	// call fail.
+	stateErr, registerErr, requestErr, revertErr error
+	// refuse makes request and revert refused whatever the status;
+	// refuseRegister does the same for register.
+	refuse, refuseRegister bool
 	// lostReply makes request fail after the status moved: the
 	// coordinator took it and the answer never arrived.
 	lostReply   bool
 	hang        chan struct{} // non-nil: state blocks on it
 	requestGate chan struct{} // non-nil: request blocks on it
+	// onRequest runs as the coordinator takes a request, under mu.
+	onRequest   func(f *fakeDeletion)
 	revertDelay time.Duration // how long revert takes
 	stateCalls  int
 	revertCalls int
+	// log names the state, register and request calls in order.
+	log []string
 }
 
 func newFakeDeletion(st netAccountState) *fakeDeletion {
@@ -54,6 +63,12 @@ func (f *fakeDeletion) calls() int {
 	return f.stateCalls
 }
 
+func (f *fakeDeletion) callLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.log...)
+}
+
 func (f *fakeDeletion) scope() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -63,6 +78,7 @@ func (f *fakeDeletion) scope() string {
 func (f *fakeDeletion) state(ctx context.Context) (netAccountState, time.Time, error) {
 	f.mu.Lock()
 	f.stateCalls++
+	f.log = append(f.log, "state")
 	hang := f.hang
 	// The status is read before the hang: a hung read answers stale.
 	st, deleteAt, err := f.st, f.deleteAt, f.stateErr
@@ -77,8 +93,29 @@ func (f *fakeDeletion) state(ctx context.Context) (netAccountState, time.Time, e
 	return st, deleteAt, err
 }
 
+func (f *fakeDeletion) register(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.log = append(f.log, "register")
+	if f.registerErr != nil {
+		return false, f.registerErr
+	}
+	if f.refuseRegister {
+		return true, nil
+	}
+	switch f.st {
+	case netAccountUnknown:
+		f.st = netAccountActive
+	case netAccountActive:
+	default:
+		return true, nil
+	}
+	return false, nil
+}
+
 func (f *fakeDeletion) request(ctx context.Context) (time.Time, bool, error) {
 	f.mu.Lock()
+	f.log = append(f.log, "request")
 	gate := f.requestGate
 	f.mu.Unlock()
 	if gate != nil {
@@ -90,17 +127,26 @@ func (f *fakeDeletion) request(ctx context.Context) (time.Time, bool, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onRequest != nil {
+		f.onRequest(f)
+	}
 	if f.requestErr != nil {
 		return time.Time{}, false, f.requestErr
 	}
-	if f.refuse || f.st != netAccountActive {
+	taken := f.st == netAccountActive || f.st == netAccountUnknown && f.otherTechSpace
+	if f.refuse || !taken {
 		return time.Time{}, true, nil
 	}
-	f.st, f.deleteAt = netAccountPending, time.Now().Add(f.period).UTC().Truncate(time.Second)
+	// Every created space of the identity moves; an unregistered one
+	// stays unknown.
+	deleteAt := time.Now().Add(f.period).UTC().Truncate(time.Second)
+	if f.st == netAccountActive {
+		f.st, f.deleteAt = netAccountPending, deleteAt
+	}
 	if f.lostReply {
 		return time.Time{}, false, errors.New("connection closed")
 	}
-	return f.deleteAt, false, nil
+	return deleteAt, false, nil
 }
 
 func (f *fakeDeletion) revert(ctx context.Context) (bool, error) {
@@ -197,7 +243,6 @@ func TestAccountDeletion_Refused(t *testing.T) {
 	}{
 		{"request while pending", netAccountPending, false, false, space.ErrAccountDeletionPending, space.AccountDeletionPending},
 		{"request once deleted", netAccountDeleted, false, false, space.ErrAccountDeleted, space.AccountDeleted},
-		{"request for an unregistered account", netAccountUnknown, false, false, space.ErrAccountNotOnNetwork, space.AccountActive},
 		{"request refused while active", netAccountActive, true, false, space.ErrNetworkUnavailable, space.AccountActive},
 		{"revert while active", netAccountActive, false, true, space.ErrAccountDeletionNotPending, space.AccountActive},
 		{"revert once deleted", netAccountDeleted, false, true, space.ErrAccountDeleted, space.AccountDeleted},
@@ -224,6 +269,127 @@ func TestAccountDeletion_Refused(t *testing.T) {
 	}
 }
 
+// The coordinator takes a request for an identity with any created tech
+// space, and the state is read from the account's own: a request first
+// registers its tech space, and sends nothing when that fails.
+func TestAccountDeletion_RegistersTechSpace(t *testing.T) {
+	down := errors.New("unable to connect")
+	cases := []struct {
+		name    string
+		st      netAccountState
+		set     func(f *fakeDeletion)
+		wantErr error
+		wantLog []string
+		// wantNet is the tech space's status after the call; want the
+		// state kept, none when nil.
+		wantNet netAccountState
+		want    *space.AccountDeletionState
+	}{
+		{
+			name:    "registered",
+			st:      netAccountActive,
+			wantLog: []string{"state", "request"},
+			wantNet: netAccountPending,
+			want:    ptr(space.AccountDeletionPending),
+		},
+		{
+			name:    "unregistered",
+			st:      netAccountUnknown,
+			wantLog: []string{"state", "register", "request"},
+			wantNet: netAccountPending,
+			want:    ptr(space.AccountDeletionPending),
+		},
+		{
+			name:    "status read fails",
+			st:      netAccountUnknown,
+			set:     func(f *fakeDeletion) { f.stateErr = down },
+			wantErr: space.ErrNetworkUnavailable,
+			wantLog: []string{"state"},
+			wantNet: netAccountUnknown,
+		},
+		{
+			name:    "registration fails",
+			st:      netAccountUnknown,
+			set:     func(f *fakeDeletion) { f.registerErr = down },
+			wantErr: space.ErrNetworkUnavailable,
+			wantLog: []string{"state", "register"},
+			wantNet: netAccountUnknown,
+		},
+		{
+			// The refusal is named by the status read after it.
+			name: "registered, refusal unnamed",
+			st:   netAccountActive,
+			set: func(f *fakeDeletion) {
+				f.refuse = true
+				f.onRequest = func(f *fakeDeletion) { f.stateErr = down }
+			},
+			wantErr: space.ErrNetworkUnavailable,
+			wantLog: []string{"state", "request", "state"},
+			wantNet: netAccountActive,
+		},
+		{
+			// A local-only (headless) tech space.
+			name:    "registration refused",
+			st:      netAccountUnknown,
+			set:     func(f *fakeDeletion) { f.refuseRegister = true },
+			wantErr: space.ErrAccountNotOnNetwork,
+			wantLog: []string{"state", "register", "state"},
+			wantNet: netAccountUnknown,
+			want:    ptr(space.AccountActive),
+		},
+		{
+			// The identity is pending or deleted through another tech
+			// space; this one reads unknown, so nothing is kept.
+			name:    "registration refused for the identity",
+			st:      netAccountUnknown,
+			set:     func(f *fakeDeletion) { f.registerErr = errIdentityDeleting },
+			wantErr: space.ErrAccountDeletionPending,
+			wantLog: []string{"state", "register"},
+			wantNet: netAccountUnknown,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			net := newFakeDeletion(c.st)
+			net.otherTechSpace = true
+			if c.set != nil {
+				c.set(net)
+			}
+			acc := newDeletionAccount(t, net, newMemKV())
+			st, err := acc.RequestDeletion(context.Background())
+			if c.wantErr != nil {
+				require.ErrorIs(t, err, c.wantErr)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, space.AccountDeletionPending, st.State)
+			}
+			assert.Equal(t, c.wantLog, net.callLog())
+			net.mu.Lock()
+			assert.Equal(t, c.wantNet, net.st)
+			net.mu.Unlock()
+			kept := deletionOf(t, acc)
+			if c.want == nil {
+				assert.Nil(t, kept)
+				return
+			}
+			require.NotNil(t, kept)
+			assert.Equal(t, *c.want, kept.State)
+			if c.wantErr != nil {
+				return
+			}
+			// The next read and the next request see the pending state.
+			acc.readDeletion()
+			kept = deletionOf(t, acc)
+			require.NotNil(t, kept)
+			assert.Equal(t, space.AccountDeletionPending, kept.State)
+			_, err = acc.RequestDeletion(context.Background())
+			require.ErrorIs(t, err, space.ErrAccountDeletionPending)
+		})
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
 func TestAccountDeletion_Unavailable(t *testing.T) {
 	down := errors.New("unable to connect")
 	net := newFakeDeletion(netAccountActive)
@@ -238,8 +404,8 @@ func TestAccountDeletion_Unavailable(t *testing.T) {
 	assert.Nil(t, deletionOf(t, acc), "a failed call keeps nothing")
 
 	// The refusal cannot be named while the status read fails.
-	net.set(func(f *fakeDeletion) { f.requestErr, f.refuse, f.stateErr = nil, true, down })
-	_, err = acc.RequestDeletion(context.Background())
+	net.set(func(f *fakeDeletion) { f.revertErr, f.refuse, f.stateErr = nil, true, down })
+	_, err = acc.RevertDeletion(context.Background())
 	require.ErrorIs(t, err, space.ErrNetworkUnavailable)
 
 	// The caller's cancellation is its own error.
@@ -322,13 +488,15 @@ func TestAccountDeletion_StaleRead(t *testing.T) {
 
 	acc.startDeletionWatch()
 	require.Eventually(t, func() bool { return net.calls() == 1 }, time.Second, time.Millisecond)
+	// Later reads answer at once; the one in flight stays hung.
+	net.set(func(f *fakeDeletion) { f.hang = nil })
 	_, err := acc.RequestDeletion(context.Background())
 	require.NoError(t, err)
+	n := net.calls()
 
-	net.set(func(f *fakeDeletion) { f.hang = nil })
 	close(hang)
 	// The dropped read is followed by a fresh one at once.
-	require.Eventually(t, func() bool { return net.calls() >= 2 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return net.calls() > n }, time.Second, time.Millisecond)
 	kept := deletionOf(t, acc)
 	require.NotNil(t, kept)
 	assert.Equal(t, space.AccountDeletionPending, kept.State)
@@ -481,11 +649,12 @@ func TestAccountDeletion_UnknownStatus(t *testing.T) {
 	acc.deletion.poll = time.Hour
 	_, err := acc.RequestDeletion(context.Background())
 	require.ErrorIs(t, err, space.ErrAccountDeletionPending)
+	n := net.calls()
 
 	net.set(func(f *fakeDeletion) { f.stateErr = fmt.Errorf("%w 99", errUnknownAccountStatus) })
 	acc.startDeletionWatch()
-	require.Eventually(t, func() bool { return net.calls() >= 2 }, time.Second, time.Millisecond)
-	n := net.calls()
+	require.Eventually(t, func() bool { return net.calls() > n }, time.Second, time.Millisecond)
+	n = net.calls()
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, n, net.calls(), "an unknown status is not a failed read")
 	kept := deletionOf(t, acc)

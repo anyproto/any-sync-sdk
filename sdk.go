@@ -1126,14 +1126,24 @@ type AccountAPI interface {
 	// local copies; derived spaces and the tech space stay until the
 	// embedder removes the account's data.
 	//
+	// The state is the status of the account's tech space, so a tech
+	// space the network does not know yet is registered first, and
+	// nothing is requested when that fails. An identity pending or
+	// deleted through another product's tech space refuses the
+	// registration: the call answers space.ErrAccountDeletionPending
+	// and keeps no state. A headless SDK's tech space never registers:
+	// there the call answers space.ErrAccountNotOnNetwork unless
+	// another device of the account has pushed it.
+	//
 	// Errors: space.ErrAccountDeletionPending, space.ErrAccountDeleted,
 	// space.ErrAccountNotOnNetwork, and space.ErrNetworkUnavailable
-	// when the coordinator does not complete the call within thirty
-	// seconds. A call that fails that way may still have reached the
-	// coordinator: the SDK, unless headless, reads the state right
-	// after, and Deletion and SubscribeDeletion report what the
-	// network holds. Requests and reverts run one at a time; one that
-	// waits for its turn longer than thirty seconds fails the same way.
+	// when the coordinator does not complete the registration or the
+	// request within thirty seconds each. A call that fails that way
+	// may still have reached the coordinator: the SDK, unless
+	// headless, reads the state right after, and Deletion and
+	// SubscribeDeletion report what the network holds. Requests and
+	// reverts run one at a time; one that waits for its turn longer
+	// than thirty seconds fails the same way.
 	RequestDeletion(ctx context.Context) (space.AccountDeletion, error)
 
 	// RevertDeletion cancels a pending deletion: the account's spaces

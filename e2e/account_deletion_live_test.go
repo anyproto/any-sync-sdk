@@ -5,12 +5,15 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	anysyncsdk "github.com/anyproto/any-sync-sdk"
 	"github.com/anyproto/any-sync-sdk/config"
@@ -170,8 +173,8 @@ func TestE2E_AccountDeletionRequestAndRevert(t *testing.T) {
 		return qerr == nil && rec != nil
 	}), "alice B never saw rec-1")
 
-	// Request. The coordinator knows the account once its tech space
-	// has been pushed.
+	// Request. The tech space need not be pushed yet: the request
+	// registers it.
 	var (
 		st   space.AccountDeletion
 		lost bool // an attempt failed without an answer
@@ -181,7 +184,7 @@ func TestE2E_AccountDeletionRequestAndRevert(t *testing.T) {
 		if errors.Is(err, space.ErrNetworkUnavailable) {
 			lost = true
 		}
-		return !errors.Is(err, space.ErrAccountNotOnNetwork) && !errors.Is(err, space.ErrNetworkUnavailable)
+		return !errors.Is(err, space.ErrNetworkUnavailable)
 	}), "the coordinator never took alice's request: %v", err)
 	if lost && errors.Is(err, space.ErrAccountDeletionPending) {
 		// The coordinator took the attempt whose answer was lost.
@@ -272,4 +275,86 @@ func TestE2E_AccountDeletionRequestAndRevert(t *testing.T) {
 		rec, qerr := privateB.Query(privateObj, blocksDataset).Filter(map[string]any{"id": "rec-2"}).One(ctx)
 		return qerr == nil && rec != nil
 	}), "a record written after the revert never reached alice B")
+}
+
+// TestE2E_AccountDeletionUnpushedTechSpace requests an account deletion
+// while the account's tech space is not on the network: the sync nodes
+// are unreachable, the coordinator is not. The request registers the
+// tech space first, so its status, which the SDK reads as the account's
+// state, moves to pending with the rest of the account.
+//
+// Requires a running any-sync network; set ANYSYNC_LOCAL_NETWORK to its
+// node-config YAML to run. Skipped otherwise.
+func TestE2E_AccountDeletionUnpushedTechSpace(t *testing.T) {
+	netPath := os.Getenv("ANYSYNC_LOCAL_NETWORK")
+	if netPath == "" {
+		t.Skip("set ANYSYNC_LOCAL_NETWORK to the node-config YAML to run this live test")
+	}
+	yml, err := os.ReadFile(netPath)
+	require.NoError(t, err, "read network config %s", netPath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	cfg := config.Config{
+		Storage: config.Storage{DataDir: t.TempDir(), Topology: config.StorageShared},
+		Network: config.Network{NodeConfYAML: treeNodesAt(t, yml, refusedAddr(t))},
+	}
+	sdk, err := anysyncsdk.Open(ctx, cfg, newFixedSeedProvider(t))
+	require.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = sdk.Close() })
+
+	var lost bool // an attempt failed without an answer
+	require.True(t, waitFor(ctx, time.Minute, time.Second, func() bool {
+		_, err = sdk.Account().RequestDeletion(ctx)
+		if errors.Is(err, space.ErrNetworkUnavailable) {
+			lost = true
+			return false
+		}
+		return true
+	}), "the coordinator never answered: %v", err)
+	if !lost || !errors.Is(err, space.ErrAccountDeletionPending) {
+		require.NoError(t, err, "RequestDeletion with the tech space not pushed")
+	}
+
+	// The tech space's status is pending: the state reads pending, and a
+	// second request is refused as pending.
+	kept, err := sdk.Account().Deletion(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, kept)
+	require.Equal(t, space.AccountDeletionPending, kept.State)
+	_, err = sdk.Account().RequestDeletion(ctx)
+	require.ErrorIs(t, err, space.ErrAccountDeletionPending)
+
+	st, err := sdk.Account().RevertDeletion(ctx)
+	require.NoError(t, err, "RevertDeletion")
+	require.Equal(t, space.AccountActive, st.State)
+}
+
+// treeNodesAt rewrites the address of every sync node to addr; the
+// other nodes keep theirs.
+func treeNodesAt(t *testing.T, netYaml []byte, addr string) []byte {
+	t.Helper()
+	var conf map[string]any
+	require.NoError(t, yaml.Unmarshal(netYaml, &conf))
+	nodes, _ := conf["nodes"].([]any)
+	for _, n := range nodes {
+		node, _ := n.(map[string]any)
+		types, _ := node["types"].([]any)
+		if slices.Contains(types, any("tree")) {
+			node["addresses"] = []any{addr}
+		}
+	}
+	out, err := yaml.Marshal(conf)
+	require.NoError(t, err)
+	return out
+}
+
+// refusedAddr is a local address that refuses connections.
+func refusedAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
 }

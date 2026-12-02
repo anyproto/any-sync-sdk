@@ -274,7 +274,14 @@ to delete the account. The coordinator moves every space the account
 owns, whatever its type — the tech space, derived and regular spaces,
 the 1-1 spaces it registered — to pending deletion for the network's
 deletion period, and returns the date it deletes them. Spaces the
-account only joined are not touched.
+account only joined are not touched. The state is the status of the
+tech space, so a tech space the coordinator does not know yet is
+registered first, and nothing is requested when that fails. An identity
+pending or deleted through another product's tech space refuses the
+registration: the request answers `space.ErrAccountDeletionPending` and
+keeps no state. A headless SDK's tech space never registers: there the
+request answers `space.ErrAccountNotOnNetwork` unless another device of
+the account has pushed it.
 
 - Nothing changes on the device, and local reads and writes keep
   working. While the deletion is pending, sync of those spaces with the

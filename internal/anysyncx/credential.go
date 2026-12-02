@@ -2,6 +2,7 @@ package anysyncx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/anyproto/any-sync/app"
@@ -9,6 +10,10 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 )
+
+// ErrSpaceLocalOnly: a local-only space never asks the coordinator for
+// a receipt.
+var ErrSpaceLocalOnly = errors.New("anysyncx: space is local-only")
 
 // credentialProvider obtains space receipts from the coordinator via
 // SpaceSign. Required by any-sync when joining or pushing spaces.
@@ -33,7 +38,7 @@ func (c *credentialProvider) Name() string { return credentialprovider.CName }
 
 func (c *credentialProvider) GetCredential(ctx context.Context, header *spacesyncproto.RawSpaceHeaderWithId) ([]byte, error) {
 	if c.localOnly.has(header.Id) {
-		return nil, fmt.Errorf("anysyncx: space %s is local-only; refusing coordinator receipt", header.Id)
+		return nil, fmt.Errorf("%w: refusing coordinator receipt for %s", ErrSpaceLocalOnly, header.Id)
 	}
 	receipt, err := c.coordClient.SpaceSign(ctx, coordinatorclient.SpaceSignPayload{
 		SpaceId:     header.Id,

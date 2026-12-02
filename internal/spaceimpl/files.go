@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"io"
+	"sort"
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -291,39 +292,80 @@ func (f *filesAPI) rowToInfo(ctx context.Context, row payloads.Row) space.FileIn
 
 // List returns the space's files. See space.Files.
 func (f *filesAPI) List(ctx context.Context, opts space.FileListOpts) ([]space.FileInfo, error) {
-	pa := f.s.PayloadsInternal()
-	var out []space.FileInfo
-	appendRows := func(rows []payloads.Row) bool {
-		for _, row := range rows {
-			out = append(out, f.rowToInfo(ctx, row))
-			if opts.Limit > 0 && len(out) >= opts.Limit {
-				return false
-			}
-		}
-		return true
+	opts.Cursor = ""
+	page, err := f.ListPage(ctx, opts)
+	return page.Files, err
+}
+
+// ListPage returns one page of the space's files. See space.Files.
+//
+// It reads the payloads rows the projection store holds and opens no
+// payloads object: building each object's tree only to read rows
+// already on disk made a large space's listing cost seconds and keep
+// every tree in memory (PayloadsAPI.objectIds, scanRows).
+func (f *filesAPI) ListPage(ctx context.Context, opts space.FileListOpts) (space.FilePage, error) {
+	if opts.Limit < 0 {
+		return space.FilePage{}, fmt.Errorf("files: negative limit %d", opts.Limit)
 	}
-	if opts.ObjectId != "" {
-		rows, err := pa.ListRows(ctx, opts.ObjectId)
-		if err != nil {
-			return nil, err
-		}
-		appendRows(rows)
-		return out, nil
-	}
-	objIds, err := f.s.store.TreeIdsByChangeType(ctx, payloads.ChangeType)
+	after, err := decodeFileCursor(opts.Cursor)
 	if err != nil {
-		return nil, err
+		return space.FilePage{}, err
 	}
-	for _, objId := range objIds {
-		rows, err := pa.listRowsIn(ctx, objId)
-		if err != nil {
-			return nil, err
+	pa := f.s.PayloadsInternal()
+	var objIds []string
+	if opts.ObjectId != "" {
+		gone, err := pa.ownerDeleted(ctx, opts.ObjectId)
+		if err != nil || gone {
+			return space.FilePage{}, err
 		}
-		if !appendRows(rows) {
+		objId, ok, err := pa.existingObjectId(ctx, opts.ObjectId)
+		if err != nil || !ok {
+			return space.FilePage{}, err
+		}
+		if after.objId != "" && after.objId != objId {
+			return space.FilePage{}, fmt.Errorf("files: cursor of another object: %w", space.ErrInvalidCursor)
+		}
+		objIds = []string{objId}
+	} else if objIds, err = pa.objectIds(ctx); err != nil {
+		return space.FilePage{}, err
+	}
+	// Resume at the cursor's object; it may be gone since, which
+	// resumes at the next one.
+	start := sort.SearchStrings(objIds, after.objId)
+	// One row past the page says whether the page is the last.
+	type listedRow struct {
+		objId string
+		row   payloads.Row
+	}
+	var rows []listedRow
+	owners := &deletedOwners{store: f.s.store}
+	full := func() bool { return opts.Limit > 0 && len(rows) > opts.Limit }
+	for _, objId := range objIds[start:] {
+		from := ""
+		if objId == after.objId {
+			from = after.fileId
+		}
+		if err := pa.scanRows(ctx, objId, from, owners, func(row payloads.Row) bool {
+			rows = append(rows, listedRow{objId: objId, row: row})
+			return !full()
+		}); err != nil {
+			return space.FilePage{}, err
+		}
+		if full() {
 			break
 		}
 	}
-	return out, nil
+	page := space.FilePage{}
+	if full() {
+		rows = rows[:opts.Limit]
+		last := rows[len(rows)-1]
+		page.Cursor = encodeFileCursor(fileCursor{objId: last.objId, fileId: last.row.Id})
+	}
+	page.Files = make([]space.FileInfo, 0, len(rows))
+	for _, row := range rows {
+		page.Files = append(page.Files, f.rowToInfo(ctx, row.row))
+	}
+	return page, nil
 }
 
 // Query returns the generic query surface over one object's payload

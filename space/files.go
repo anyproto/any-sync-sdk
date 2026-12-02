@@ -8,6 +8,9 @@ import (
 
 // Typed file errors — match with errors.Is, never by message.
 var (
+	// ErrInvalidCursor — a Files().ListPage cursor that ListPage did
+	// not issue.
+	ErrInvalidCursor = errors.New("space: invalid cursor")
 	// ErrFileNotAvailable — the file's content is neither local nor
 	// fetchable right now: the file is not backed up yet (the P2P rung
 	// lands later), the network advertises no public read base, or a
@@ -113,13 +116,25 @@ type Files interface {
 	// over the wire — a second call fails like any other read).
 	Delete(ctx context.Context, fileId string) error
 
-	// List returns the space's files as typed infos. Opts.ObjectId
-	// restricts to one object's files (the fast path — one indexed
-	// lookup). The unfiltered listing walks every file in the space:
-	// fine for human-scale spaces, but a consumer tracking a very
-	// large space should page with Opts.Limit or drive Query/Changes
-	// instead of re-listing.
+	// List returns the space's files as typed infos, in ListPage's
+	// order: the first page of ListPage(opts) without its cursor.
+	// Opts.ObjectId restricts to one object's files. Without a Limit it
+	// returns every file in the space; a consumer of a large space pages
+	// with ListPage or drives Query/Changes instead of re-listing.
 	List(ctx context.Context, opts FileListOpts) ([]FileInfo, error)
+
+	// ListPage returns one page of the space's files and the cursor of
+	// the next. Opts.Limit is the page size (0 = the rest of the list);
+	// Opts.Cursor is the Cursor of the previous page, empty for the
+	// first. An empty Cursor in the page means the list is exhausted.
+	//
+	// Files come grouped by the object that stores them and in fileId
+	// order within it. A cursor does not float under inserts: a file
+	// added ahead of it is not listed by the pages after it, one added
+	// behind it is. The listing reads the stored rows and opens no
+	// object, so a page costs what it lists. ErrInvalidCursor for a
+	// cursor this method did not issue.
+	ListPage(ctx context.Context, opts FileListOpts) (FilePage, error)
 
 	// Query returns the generic query surface (filter / sort /
 	// subscribe — see space.Query) over the payload rows of ONE
@@ -134,12 +149,23 @@ type Files interface {
 	Query(objectId string) (Query, error)
 }
 
-// FileListOpts filters List.
+// FileListOpts filters List and ListPage.
 type FileListOpts struct {
 	// ObjectId restricts the listing to files bound to one object.
 	ObjectId string
 	// Limit caps the result (0 = unlimited). Applied after ObjectId.
 	Limit int
+	// Cursor resumes a ListPage listing after the page that returned
+	// it. Opaque; empty starts at the beginning.
+	Cursor string
+}
+
+// FilePage is one page of ListPage.
+type FilePage struct {
+	Files []FileInfo
+	// Cursor resumes the listing after this page; empty when no file
+	// follows it.
+	Cursor string
 }
 
 // FileSyncState is the durability state of one file.

@@ -2,12 +2,16 @@ package spaceimpl
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/query"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/util/crypto"
 
@@ -413,6 +417,12 @@ func (p *PayloadsAPI) IndexedPayloadsObject(ctx context.Context, fileId string) 
 	return kv.GetKV(ctx, fileIndexKey(p.s.id, fileId))
 }
 
+// ObjectResident reports whether the payloads object objId is loaded.
+// Test seam: listing files must leave the objects unloaded.
+func (p *PayloadsAPI) ObjectResident(objId string) bool {
+	return p.s.store.PeekLoaded(objId) != nil
+}
+
 // FindRow resolves a bare fileId to its row: the local index first
 // (one KV read + one row read), falling back to a scan of the space's
 // payloads objects for rows that arrived via sync, and backfilling the
@@ -473,11 +483,22 @@ func (p *PayloadsAPI) findRow(ctx context.Context, fileId string) (payloads.Row,
 			_ = kv.DeleteKV(ctx, fileIndexKey(p.s.id, fileId))
 		}
 	}
-	objIds, err := p.s.store.TreeIdsByChangeType(ctx, payloads.ChangeType)
+	objIds, err := p.objectIds(ctx)
 	if err != nil {
 		return payloads.Row{}, err
 	}
 	for _, objId := range objIds {
+		// Probe the stored rows without loading the object; only the
+		// object that holds the row is read through its load.
+		if !p.s.store.Rebuilding(objId) {
+			held, err := p.storedRowExists(ctx, objId, fileId)
+			if err != nil {
+				return payloads.Row{}, err
+			}
+			if !held {
+				continue
+			}
+		}
 		row, err := p.getRowIn(ctx, objId, fileId)
 		if err == nil {
 			if kv != nil {
@@ -490,6 +511,34 @@ func (p *PayloadsAPI) findRow(ctx context.Context, fileId string) (payloads.Row,
 		}
 	}
 	return payloads.Row{}, space.ErrNotFound
+}
+
+// storedRowExists reports whether the projection store holds a live
+// row fileId for the payloads object objId, without loading it.
+func (p *PayloadsAPI) storedRowExists(ctx context.Context, objId, fileId string) (bool, error) {
+	for attempt := 0; ; attempt++ {
+		held, err := p.storedRowExistsOnce(ctx, objId, fileId)
+		if errors.Is(err, anystore.ErrCollectionClosed) && attempt == 0 {
+			continue // closed under the read: open it again
+		}
+		return held, err
+	}
+}
+
+func (p *PayloadsAPI) storedRowExistsOnce(ctx context.Context, objId, fileId string) (bool, error) {
+	coll, release, err := p.s.store.PeekObjectCollection(ctx, objId, payloads.Dataset)
+	if err != nil || coll == nil {
+		return false, err
+	}
+	defer release()
+	doc, err := coll.FindId(ctx, fileId)
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return doc.Value().Get(crdt.DeletedAtField) == nil, nil
 }
 
 // ListRows returns every live row of the owner's payloads object,
@@ -545,6 +594,161 @@ func (p *PayloadsAPI) readRowsIn(ctx context.Context, payloadsObjId string, owne
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// payloadsClass names the Store.DerivedTreeIds set of payloads
+// objects.
+const payloadsClass = "payloads"
+
+// objectIds lists the space's payloads objects in id order without
+// building a tree: the Store keeps the set in memory and brings it up
+// to date from the head entries changed since the last listing, so a
+// listing costs what changed, not the size of the space. Deleted ones
+// may linger until a reader drops them (scanRows).
+//
+// A payloads object is always derived (Derive is its only maker), so
+// signed trees are never looked at. A derived child is a signed owner's
+// payloads object exactly when its id is the one the payloads
+// derivation gives for its parent: the id is the cid of the root, so a
+// match proves the root's changeType without reading it. The rest — a
+// derived owner's unparented payloads object, other derived trees — are
+// classified by their root once, as TreeIdsByChangeType does.
+func (p *PayloadsAPI) objectIds(ctx context.Context) ([]string, error) {
+	store := p.s.store
+	return store.DerivedTreeIds(ctx, payloadsClass, func(ctx context.Context, t spaceobjects.DerivedTree) (bool, error) {
+		if t.ParentId != "" {
+			id, err := store.DeriveId(ctx, payloadsDeriveOpts(t.ParentId, false))
+			if err != nil {
+				return false, err
+			}
+			if id == t.Id {
+				return true, nil
+			}
+		}
+		changeType, ok, err := store.RootChangeType(ctx, t.Id)
+		return ok && changeType == payloads.ChangeType, err
+	})
+}
+
+// scanRows calls fn with each live row of one payloads object whose
+// fileId sorts after `after` (all of them when empty), in fileId order,
+// until fn returns false. A deleted object has none and leaves the
+// objectIds set; rows whose owner is deleted are skipped (owners
+// memoizes that). The rows are read from the projection store
+// without loading the object (Store.PeekObjectCollection); an object
+// rebuilding its rows is read through its load, which waits for them.
+func (p *PayloadsAPI) scanRows(ctx context.Context, objId, after string, owners *deletedOwners, fn func(payloads.Row) bool) error {
+	e, err := p.s.store.TreeEntry(ctx, objId)
+	if err != nil {
+		return err
+	}
+	if !e.Present || e.Deleted {
+		p.s.store.ForgetDerivedTree(payloadsClass, objId)
+		return nil
+	}
+	if p.s.store.Rebuilding(objId) {
+		rows, err := p.readRowsIn(ctx, objId, owners)
+		if err != nil {
+			return err
+		}
+		sort.Slice(rows, func(i, j int) bool { return rows[i].Id < rows[j].Id })
+		for _, row := range rows {
+			if row.Id > after && !fn(row) {
+				return nil
+			}
+		}
+		return nil
+	}
+	// A handle closed under the scan (another listing released it, or
+	// the object was evicted) is opened again once, from the last row
+	// passed on.
+	for attempt := 0; ; attempt++ {
+		last, done, err := p.scanStored(ctx, objId, after, owners, fn)
+		if errors.Is(err, anystore.ErrCollectionClosed) && attempt == 0 && !done {
+			after = last
+			continue
+		}
+		return err
+	}
+}
+
+// scanStored is one pass of scanRows over the stored collection: the
+// fileId of the last row it passed to fn (after, when none) and whether
+// fn stopped it.
+func (p *PayloadsAPI) scanStored(ctx context.Context, objId, after string, owners *deletedOwners, fn func(payloads.Row) bool) (last string, done bool, err error) {
+	last = after
+	coll, release, err := p.s.store.PeekObjectCollection(ctx, objId, payloads.Dataset)
+	if err != nil || coll == nil {
+		return last, false, err
+	}
+	defer release()
+	filter := withoutTombstones(nil)
+	if after != "" {
+		filter = withoutTombstones(query.Key{Path: []string{crdt.IdField}, Filter: query.NewComp(query.CompOpGt, after)})
+	}
+	iter, err := coll.Find(filter).Sort(crdt.IdField).Iter(ctx)
+	if err != nil {
+		return last, false, fmt.Errorf("payloads: scan %s: %w", objId, err)
+	}
+	defer iter.Close()
+	for iter.Next() {
+		doc, err := iter.Doc()
+		if err != nil {
+			return last, false, fmt.Errorf("payloads: scan %s: %w", objId, err)
+		}
+		row, err := payloads.RowFromValue(doc.Value())
+		if err != nil {
+			return last, false, err
+		}
+		gone, err := owners.deleted(ctx, row.ObjectId)
+		if err != nil {
+			return last, false, err
+		}
+		if gone {
+			continue
+		}
+		if err := row.Unseal(ctx, p.keys); err != nil {
+			return last, false, err
+		}
+		last = row.Id
+		if !fn(row) {
+			return last, true, nil
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return last, false, fmt.Errorf("payloads: scan %s: %w", objId, err)
+	}
+	return last, false, nil
+}
+
+// fileCursor is a ListPage position: the last file listed and the
+// payloads object that stores it.
+type fileCursor struct {
+	objId  string
+	fileId string
+}
+
+// encodeFileCursor makes the opaque wire form: base64url of
+// "<payloadsObjectId>/<fileId>". Neither id contains a slash.
+func encodeFileCursor(c fileCursor) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(c.objId + "/" + c.fileId))
+}
+
+// decodeFileCursor reads a cursor encodeFileCursor made; the zero
+// cursor for an empty one.
+func decodeFileCursor(s string) (fileCursor, error) {
+	if s == "" {
+		return fileCursor{}, nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return fileCursor{}, fmt.Errorf("files: %w", space.ErrInvalidCursor)
+	}
+	objId, fileId, ok := strings.Cut(string(raw), "/")
+	if !ok || objId == "" || fileId == "" || strings.Contains(fileId, "/") {
+		return fileCursor{}, fmt.Errorf("files: %w", space.ErrInvalidCursor)
+	}
+	return fileCursor{objId: objId, fileId: fileId}, nil
 }
 
 // rowFromValue decodes and best-effort-unseals one row. An ErrNoKey

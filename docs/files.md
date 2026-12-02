@@ -250,9 +250,18 @@ unreferenced; the only copy of a not-yet-durable file is never dropped.
 
 ## Listing and queries
 
-- `List(opts)` — typed `FileInfo`s; `ObjectId` is the indexed fast path,
-  `Limit` caps the result. An unfiltered listing walks every file in the
-  space; large-space consumers page or use `Query` / `Changes`.
+- `ListPage(opts)` — one page of typed `FileInfo`s and the opaque cursor
+  of the next (empty on the last page); `ObjectId` restricts it to one
+  object's files, `Limit` is the page size. Files come grouped by
+  payloads object and in fileId order within it. A page reads the rows
+  the projection store holds and opens no payloads object, so it costs
+  what it lists. The payloads objects are found from head storage: a
+  payloads object is always derived, and a derived child whose id is the
+  payloads derivation of its parent needs no root read. The set is kept
+  in memory per space and refreshed from the head entries changed since
+  the last listing.
+- `List(opts)` — the first page of `ListPage` without a cursor; no
+  `Limit` lists every file.
 - `Query(objectId)` — the generic query surface over one object's rows
   (cleartext fields only). `ErrNotFound` until the object's first file is
   attached.

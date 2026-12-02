@@ -262,6 +262,17 @@ type Store struct {
 	purgeHook func(ctx context.Context, objectId string)
 	// purgeMu runs one deletion purge at a time; see purgeAndDrop.
 	purgeMu sync.Mutex
+	// rootTypes keeps the root changeType of trees RootChangeType read:
+	// tree id → changeType. A root never changes.
+	rootTypes sync.Map
+	// treeClasses holds the DerivedTreeIds sets: class → *treeClass.
+	treeClasses sync.Map
+	// peekMu orders a PeekObjectCollection release against a load of
+	// the same object and guards peekReaders (see there).
+	peekMu sync.Mutex
+	// peekReaders counts the PeekObjectCollection readers of each
+	// collection opened by name: collection name → readers.
+	peekReaders map[string]int
 
 	// engine drives windowed live queries (Query.Subscribe). The
 	// afterApply hook gates on engine.HasSubscribers so the cold-
@@ -463,6 +474,12 @@ func (s *Store) getWithPayload(ctx context.Context, objectId string, payload *tr
 // a load under the caller's ctx is marked as run before anything can
 // fail (getWithPayload).
 func (s *Store) load(ctx context.Context, objectId string) (ocache.Object, error) {
+	// The cache holds this load's entry now: a PeekObjectCollection
+	// release that takes peekMu after this point sees it and leaves the
+	// handle this load's controller may adopt open; one that took it
+	// before has closed its handle before the controller opens any.
+	s.peekMu.Lock()
+	s.peekMu.Unlock() //nolint:staticcheck // a barrier, not a critical section
 	return s.loadObject(ctx, objectId, loadPayloadFromCtx(ctx))
 }
 
@@ -2731,6 +2748,207 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 		}
 	}
 	return out, nil
+}
+
+// DerivedTree is one live derived tree of the space as head storage
+// records it: its id and, for a child, its parent.
+type DerivedTree struct {
+	Id       string
+	ParentId string
+}
+
+// treeClass is one DerivedTreeIds set: the trees accept took, as of
+// head storage's add sequence seq.
+type treeClass struct {
+	mu     sync.Mutex
+	built  bool
+	seq    uint64
+	ids    map[string]struct{}
+	sorted []string // ids in order; replaced, never changed in place
+}
+
+// DerivedTreeIds returns, in id order, the live derived trees of the
+// space that accept takes. The set is kept in memory under class for
+// the store's lifetime: the first call reads every head entry, a later
+// one only the entries added to or changed since the previous call
+// (head storage's add sequence), so its cost follows what changed, not
+// the size of the space. No tree storage is opened here; accept may
+// open it to classify a tree it is shown once. A tree that leaves the
+// class later — it is deleted — stays in the set until the caller drops
+// it (ForgetDerivedTree), so callers check what they read.
+//
+// Every object a Derive made is a derived tree, a signed object never
+// is, so a class of derived objects skips the signed trees — most of a
+// space — unread.
+func (s *Store) DerivedTreeIds(ctx context.Context, class string, accept func(context.Context, DerivedTree) (bool, error)) ([]string, error) {
+	v, _ := s.treeClasses.LoadOrStore(class, &treeClass{})
+	tc := v.(*treeClass)
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	hs, ok, err := s.headStorage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrSpaceStorageUnavailable
+	}
+	// Read before the scan: an entry added or changed while it runs is
+	// past top, and the next call reads it.
+	top, err := hs.MaxLastAddSeq(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("spaceobjects: heads max add seq: %w", err)
+	}
+	if tc.built && top == tc.seq {
+		return tc.sorted, nil
+	}
+	opts := headstorage.IterOpts{}
+	if tc.built {
+		opts.MinLastAddSeq = tc.seq
+	}
+	var candidates []DerivedTree
+	if err := hs.IterateEntries(ctx, opts, func(e headstorage.HeadsEntry) (bool, error) {
+		if _, known := tc.ids[e.Id]; !known && e.IsDerived {
+			candidates = append(candidates, DerivedTree{Id: e.Id, ParentId: e.ParentId})
+		}
+		return true, nil
+	}); err != nil {
+		return nil, fmt.Errorf("spaceobjects: iterate heads entries: %w", err)
+	}
+	added := false
+	for _, t := range candidates {
+		take, err := accept(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		if take {
+			if tc.ids == nil {
+				tc.ids = make(map[string]struct{})
+			}
+			tc.ids[t.Id] = struct{}{}
+			added = true
+		}
+	}
+	if added || !tc.built {
+		tc.sorted = sortedKeys(tc.ids)
+	}
+	tc.built, tc.seq = true, top
+	return tc.sorted, nil
+}
+
+// ForgetDerivedTree drops id from the DerivedTreeIds set of class.
+func (s *Store) ForgetDerivedTree(class, id string) {
+	v, ok := s.treeClasses.Load(class)
+	if !ok {
+		return
+	}
+	tc := v.(*treeClass)
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if _, known := tc.ids[id]; known {
+		delete(tc.ids, id)
+		tc.sorted = sortedKeys(tc.ids)
+	}
+}
+
+func sortedKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// RootChangeType reads the changeType of treeId's root, which
+// TreeIdsByChangeType classifies by. A root never changes, so the
+// answer is kept for the store's lifetime and the tree's storage is
+// opened once. ok is false for a tree whose root is not stored here (a
+// heads-only stub, or no tree), which is never kept.
+func (s *Store) RootChangeType(ctx context.Context, treeId string) (changeType string, ok bool, err error) {
+	if v, hit := s.rootTypes.Load(treeId); hit {
+		return v.(string), true, nil
+	}
+	handle, err := s.app.GetSpace(ctx, s.spaceId)
+	if err != nil {
+		return "", false, fmt.Errorf("spaceobjects: get space: %w", err)
+	}
+	st := handle.Inner().Storage()
+	if st == nil {
+		return "", false, ErrSpaceStorageUnavailable
+	}
+	ts, err := st.TreeStorage(ctx, treeId)
+	if err != nil {
+		return "", false, nil
+	}
+	rootCh, err := ts.Root(ctx)
+	if err != nil {
+		return "", false, nil
+	}
+	root, err := parseVerifiedRoot(rootCh.RawTreeChangeWithId())
+	if err != nil {
+		return "", false, nil
+	}
+	s.rootTypes.Store(treeId, root.ChangeType)
+	return root.ChangeType, true, nil
+}
+
+// PeekObjectCollection returns objectId's collection of dataset for a
+// read that loads nothing: the loaded object's handle, else the stored
+// collection opened by name. A nil collection with a nil error means
+// the dataset has no collection. The rows are what the projection
+// store holds, which is what every space-wide read serves; a caller
+// checks Rebuilding first, as a rebuild wipes the rows before it
+// replays them.
+//
+// The caller calls release when it is done reading. A handle opened by
+// name is closed by the last of its readers here, unless the object has
+// entered the cache since:
+// any-store hands one handle to every opener of a name, so the object's
+// controller may have adopted it, and closing it would fail the
+// controller's reads. peekMu orders that check against load, which
+// passes it before the controller opens anything. Without the close
+// every listed object would keep its handle — its index sketches —
+// for the life of the process.
+//
+// Another reader of a handle opened by name can see it close under it
+// (any-store's ErrCollectionClosed); it opens the collection again.
+func (s *Store) PeekObjectCollection(ctx context.Context, objectId, dataset string) (coll anystore.Collection, release func(), err error) {
+	if obj := s.PeekLoaded(objectId); obj != nil {
+		coll, err = obj.Controller().PeekCollection(ctx, dataset)
+		return coll, func() {}, err
+	}
+	name := objectId + "_" + dataset
+	s.peekMu.Lock()
+	if s.peekReaders == nil {
+		s.peekReaders = make(map[string]int)
+	}
+	s.peekReaders[name]++
+	s.peekMu.Unlock()
+	release = func() {
+		s.peekMu.Lock()
+		defer s.peekMu.Unlock()
+		if s.peekReaders[name]--; s.peekReaders[name] > 0 {
+			return // another reader holds the same handle
+		}
+		delete(s.peekReaders, name)
+		peeker, ok := s.cache.(ocache.Peeker)
+		if coll == nil || !ok {
+			return
+		}
+		if _, state := peeker.Peek(objectId, false); state == ocache.PeekMiss {
+			_ = coll.Close()
+		}
+	}
+	coll, err = s.db.OpenCollection(ctx, name)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		release()
+		return nil, func() {}, nil
+	}
+	if err != nil {
+		release()
+		return nil, func() {}, err
+	}
+	return coll, release, nil
 }
 
 // Derive makes a deterministic object on the space. Idempotent — a

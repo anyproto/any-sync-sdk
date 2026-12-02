@@ -154,6 +154,9 @@ func (unsupportedFiles) Delete(context.Context, string) error {
 func (unsupportedFiles) List(context.Context, space.FileListOpts) ([]space.FileInfo, error) {
 	return nil, errUnsupported("Files().List")
 }
+func (unsupportedFiles) ListPage(context.Context, space.FileListOpts) (space.FilePage, error) {
+	return space.FilePage{}, errUnsupported("Files().ListPage")
+}
 func (unsupportedFiles) Query(string) (space.Query, error) {
 	return nil, errUnsupported("Files().Query")
 }

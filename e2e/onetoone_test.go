@@ -355,8 +355,11 @@ func TestE2E_OneToOne_ApproveIncoming(t *testing.T) {
 	si, ok = infoByID(t, ctx, bob, id)
 	require.True(t, ok)
 	assert.Equal(t, space.StatusActive, si.Status)
-	_, err = bob.Spaces().Join(ctx, space.JoinRequest{Invite: forged})
-	require.ErrorIs(t, err, space.ErrAlreadyMember, "a forged token on an active 1-1")
+	require.Eventually(t, func() bool {
+		_, joinErr = bob.Spaces().Join(ctx, space.JoinRequest{Invite: forged})
+		return errors.Is(joinErr, space.ErrAlreadyMember) || errors.Is(joinErr, space.ErrInviteNotFound)
+	}, 60*time.Second, time.Second, "join with a forged token never reached the network")
+	require.ErrorIs(t, joinErr, space.ErrAlreadyMember, "a forged token on an active 1-1")
 
 	// Cross-device acceptance: bob accepted on device 1 only. Once the
 	// synced remote=active reaches device 2 it wins over the stale

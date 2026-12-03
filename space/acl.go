@@ -34,9 +34,10 @@ var (
 	ErrAclRecordNotFound = list.ErrNoSuchRecord
 
 	// ErrInviteNotFound is returned by Join when the space's ACL holds
-	// no such invite (revoked, replaced, or never minted) and the account
-	// has no active, joining or ended-join row the ACL grants, and by
-	// RevokeInvite for an unknown invite record.
+	// no such invite (revoked, replaced, or never minted), unless the
+	// account's request is still pending there or its row is active or
+	// joining and the ACL grants it; and by RevokeInvite for an unknown
+	// invite record.
 	ErrInviteNotFound = list.ErrNoSuchInvite
 
 	// ErrCoordinatorForbidden is the coordinator refusing an operation

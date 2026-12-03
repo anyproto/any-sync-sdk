@@ -1852,14 +1852,11 @@ func deriveOneToOneId(mySignKey crypto.PrivKey, peerPub crypto.PubKey) (string, 
 // ErrJoinPending wraps the public space.ErrJoinPending for errors.Is.
 var ErrJoinPending = fmt.Errorf("spaceimpl: %w", space.ErrJoinPending)
 
-// joinLifecycleRow reports a row a gone invite may still resolve: active,
-// or left by a member join (joining, ended).
-func joinLifecycleRow(rec techspace.SpaceIndexRecord) bool {
-	switch mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) {
-	case space.StatusActive, space.StatusJoining:
-		return true
-	}
-	return rec.JoinEnded()
+// goneInviteRow reports a row whose gone invite is settled on the network
+// ACL: active (a member asking again) or joining (accepted elsewhere).
+func goneInviteRow(rec techspace.SpaceIndexRecord) bool {
+	st := mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus)
+	return st == space.StatusActive || st == space.StatusJoining
 }
 
 // Join implements space.Service.Join. v1 only supports RequestToJoin
@@ -1917,11 +1914,11 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		// already grants permissions, but checks the invite first: for a
 		// gone invite one more snapshot says whether the account is a
 		// member. Decided by the network ACL, never the device's mirror
-		// (stale for a member removed offline). Only active and member-join
-		// rows take it: a direct add and a 1-1 move to active through their
-		// own accept.
+		// (stale for a member removed offline). Only active and joining rows
+		// take it: the ACL also grants a direct add, a 1-1, and an ended join
+		// the owner later added directly, and no token accepts those.
 		member := errors.Is(err, list.ErrInsufficientPermissions)
-		if !member && exists && joinLifecycleRow(rec) && errors.Is(err, list.ErrNoSuchInvite) {
+		if !member && exists && goneInviteRow(rec) && errors.Is(err, list.ErrNoSuchInvite) {
 			res := s.resolveJoin(ctx, inv.SpaceId)
 			if res.err != nil {
 				return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
@@ -1947,10 +1944,9 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		s.startJoinLoad(inv.SpaceId)
 		return nil, ErrJoinPending
 	}
-	// Nothing posted for an active row: the node that answered has not
-	// applied the accept, or another device posted the request and synced
-	// joining itself. The row is left as it is, so a member is never
-	// demoted to joining.
+	// Nothing posted for an active row: the node that answered lists our
+	// request. A member (the node is behind the accept) is not demoted to
+	// joining; otherwise the request stands and the row records it below.
 	if aclHeadId == "" && exists && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
 		res := s.resolveJoin(ctx, inv.SpaceId)
 		if res.err != nil {
@@ -1959,7 +1955,7 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		if res.granted {
 			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
 		}
-		return nil, ErrJoinPending
+		aclHeadId = res.head
 	}
 	// Record the pending join in the tech space — SYNCED, so every
 	// device of the account reads the row as joining: List shows

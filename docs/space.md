@@ -197,9 +197,9 @@ the owner accepted meanwhile, the delete proceeds as for a member.
   its storage.
 - `Join` on a non-active row the network ACL already grants loads the
   space without a new request; on an active row it returns
-  `ErrAlreadyMember`. With a gone invite this holds for active, joining
-  and ended-join rows only: a direct-add or 1-1 row moves to active
-  through its own accept.
+  `ErrAlreadyMember`. With a gone invite this holds for active and
+  joining rows only: a direct add or a 1-1 moves to active through its
+  own accept.
 
 **No handler transition rules for join values.** The space-index handler
 sees the local pre-op state at arrival and the CRDT is per-path LWW, so a

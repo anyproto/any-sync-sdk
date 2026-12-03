@@ -168,12 +168,10 @@ func newRandomIdentity(t *testing.T) string {
 //     ACL record propagates via headsync, period ~30s).
 //  4. Owner calls ACL.AcceptRequest with PermissionWriter.
 //  5. Owner sees the joiner in Members.List with the granted perm.
+//  6. The joiner's row flips active; joining again, with the invite
+//     and after its revoke, is ErrAlreadyMember.
 //
-// The joiner side does not yet pull the space post-acceptance — that
-// loader is a follow-up. This test asserts the owner-side state
-// transitions only.
-//
-// Slow (~60-90s due to staging round-trips and a single headsync wait).
+// Slow on staging (several network round-trips and headsync waits).
 // Skips if staging is unreachable. Each Open uses a separate temp dir
 // and a fresh account key so the two SDKs are genuinely distinct.
 func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {

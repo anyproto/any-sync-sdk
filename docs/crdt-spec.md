@@ -90,6 +90,8 @@ When a finer write splits a collapsed or `*`-covered entry, the inherited versio
 
 **A landed nested write makes every ancestor an object.** A `$set` or `$unset` that lands at a nested path creates each missing ancestor as `{}` and replaces a non-object one, even when it leaves no value behind: `$unset a.y` on a record without `a` yields `a: {}`. Once a broad write and a leaf `$set` have both applied, the record no longer shows what the broad write was, so a leaf `$unset` that kept a scalar ancestor, or left a missing one missing, would depend on delivery order. A position whose `_ver` entry is an object therefore always holds an object.
 
+The rule comes without a handler-version bump (versioning.md), so a row applied by a release that lacks it keeps its shape until the object is rebuilt: there the ancestor of a nested `$unset` can still be absent or a scalar.
+
 ### 3.3 Auto-creation via Upsert
 
 There is no `insert` op. `RecordChange.upsert` controls creation:
@@ -147,7 +149,7 @@ A dataset declared `DeleteBy: none` (user-datasets.md § Declaration vocabulary)
 
 **Not a default.** Looking up an unenumerated field never falls back to `_ver.id`; it returns `""` unless a `*` applies. Per-field gating stays intact.
 
-**Across delete.** A delete above the marker keeps it, so the deleted record sorts where it was created. A delete below the marker, written by a peer that never saw the create, lowers it. An upsert that hits the tombstone is still dropped, but lowers the marker when older, so peers that saw the delete first agree with peers that saw the upsert first. A delete without `upsert` that reaches a tombstone changes nothing (§3.4): when the lower of two concurrent deletes is such a delete and is below every upsert, the marker depends on which of the two was delivered first.
+**Across delete.** A delete above the marker keeps it, so the deleted record sorts where it was created. A delete below the marker, written by a peer that never saw the create, lowers it; a tombstone written by a release that lacks this rule keeps the create's version until the object is rebuilt (versioning.md). An upsert that hits the tombstone is still dropped, but lowers the marker when older, so peers that saw the delete first agree with peers that saw the upsert first. A delete without `upsert` that reaches a tombstone changes nothing (§3.4): when the lower of two concurrent deletes is such a delete and is below every upsert, the marker depends on which of the two was delivered first.
 
 ### 3.6 `_traces` — trace-id correlation map
 

@@ -134,14 +134,18 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 - **Splitting preserves coverage.** Expanding a collapsed entry to write a
   finer leaf copies the inherited version as `*` onto every created
   intermediate, so unlisted deeper siblings keep their version.
+- **Nested writes shape their ancestors.** A `$set` or `$unset` that lands at
+  a nested path makes every ancestor an object: `$unset a.y` on a record
+  without `a` yields `a: {}`. The shape of a position then doesn't depend on
+  which write arrived first.
 - **Creation marker.** Every record carries `_ver.id`, the smallest versionId
   of any upsert that targeted the id. Each upsert applies `_ver.id =
   min(current, incoming)`, so the marker only moves down. This gives a
   deterministic cross-peer sort order under concurrent upserts; otherwise
   whichever upsert ran first would stamp a different marker on each peer and
-  `ORDER BY _ver.id` would diverge. Strict modifies don't touch it, delete
-  preserves it, and a delete on an absent record seeds it from the delete's
-  version (still lowered by later upserts).
+  `ORDER BY _ver.id` would diverge. Strict modifies don't touch it. A delete
+  that writes a tombstone lowers it to its own version when that is smaller,
+  and seeds it on an absent record (still lowered by later upserts).
 - **Auto-create.** A record created by its first upsert starts with
   `_ver = { "id": creationVersion }` plus entries for the fields the create
   wrote. Unwritten fields have no version: lookup returns `""`, the smallest
@@ -206,7 +210,8 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 ## Conflict rules
 
 - **LWW by versionId** for every op except the commutative `$inc`,
-  `$addToSet` and `$pull`.
+  `$addToSet` and `$pull`. A field takes either the commutative ops or
+  `$set`, never both concurrently (spec §15.4, §17).
 - **Delete wins.** Tombstones are sticky: every modify on a tombstoned record
   is dropped regardless of version, and there is no resurrect. The drop is
   reported to the local writer as a whole-record rejection (`ErrRecordDeleted`

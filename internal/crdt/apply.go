@@ -91,7 +91,7 @@ func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path []
 		return
 	}
 	if merged == nil {
-		unsetNested(rec, path)
+		unsetNested(arena, rec, path)
 	} else {
 		setNested(arena, rec, path, merged)
 	}
@@ -119,7 +119,7 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 		if gate >= version {
 			return
 		}
-		unsetNested(rec, path)
+		unsetNested(arena, rec, path)
 		SetRecordVersion(arena, rec, version, path...)
 		return
 	}
@@ -130,7 +130,7 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 		return
 	}
 	if merged == nil {
-		unsetNested(rec, path)
+		unsetNested(arena, rec, path)
 	} else {
 		setNested(arena, rec, path, merged)
 	}
@@ -367,19 +367,20 @@ func newRecord(arena *anyenc.Arena, id string, version VersionId) *anyenc.Value 
 	return rec
 }
 
-// newTombstone builds a tombstone record, preserving the creation-version
-// marker from an existing record if available.
+// newTombstone builds a tombstone record. `_ver.id` follows the min rule:
+// the lower of the existing creation marker and the delete version, which
+// is what a peer that applied the delete before the create ends with.
 func newTombstone(arena *anyenc.Arena, id string, ch Change, existing *anyenc.Value) *anyenc.Value {
-	var preservedIdVersion VersionId
+	var idVersion VersionId
 	if existing != nil {
 		if v := existing.Get(VersionsKey); v != nil {
 			if idVer := v.Get(IdField); idVer != nil && idVer.Type() == anyenc.TypeString {
-				preservedIdVersion = VersionId(idVer.GetStringBytes())
+				idVersion = VersionId(idVer.GetStringBytes())
 			}
 		}
 	}
-	if preservedIdVersion == "" {
-		preservedIdVersion = ch.VersionId
+	if idVersion == "" || ch.VersionId < idVersion {
+		idVersion = ch.VersionId
 	}
 	tomb := arena.NewObject()
 	tomb.Set(IdField, arena.NewString(id))
@@ -388,7 +389,7 @@ func newTombstone(arena *anyenc.Arena, id string, ch Change, existing *anyenc.Va
 	// ABIs), recording a pre-1970 delete time past 2038.
 	tomb.Set(DeletedAtField, arena.NewDateTimeMillis(ch.Timestamp*1000))
 	o := arena.NewObject()
-	o.Set(IdField, arena.NewString(string(preservedIdVersion)))
+	o.Set(IdField, arena.NewString(string(idVersion)))
 	o.Set(defaultKey, arena.NewString(string(ch.VersionId)))
 	tomb.Set(VersionsKey, o)
 	// Preserve _traces across delete. GC in updateTraces prunes entries for
@@ -473,26 +474,17 @@ func setNested(arena *anyenc.Arena, record *anyenc.Value, path []string, value *
 	}
 }
 
-func unsetNested(record *anyenc.Value, path []string) bool {
+// unsetNested removes the last key of path and leaves an object at every
+// ancestor: a missing or non-object ancestor becomes {}, as under
+// setNested. A landed $unset then shapes its ancestors exactly like a
+// landed $set, so the shape of a position never depends on which of the
+// two reached the peer first.
+func unsetNested(arena *anyenc.Arena, record *anyenc.Value, path []string) {
 	if len(path) == 0 {
-		return false
+		return
 	}
-	cur := record
-	for i, key := range path {
-		if i == len(path)-1 {
-			if cur.Get(key) == nil {
-				return false
-			}
-			cur.Del(key)
-			return true
-		}
-		next := cur.Get(key)
-		if next == nil || next.Type() != anyenc.TypeObject {
-			return false
-		}
-		cur = next
-	}
-	return false
+	parent, leaf := walkParent(arena, record, path)
+	parent.Del(leaf)
 }
 
 func addToSet(arena *anyenc.Arena, record *anyenc.Value, path []string, value *anyenc.Value) {

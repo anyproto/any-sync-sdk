@@ -46,12 +46,22 @@ const (
 // does not know. The kept state stands.
 var errUnknownAccountStatus = errors.New("anysyncsdk: unknown tech space status")
 
+// errIdentityDeleting: the coordinator refused to register the tech
+// space because the identity is pending or deleted through another
+// tech space. Which of the two, and the date, are not known.
+var errIdentityDeleting = errors.New("anysyncsdk: identity pending or deleted")
+
 // deletionSource is the network side of the account's deletion.
 type deletionSource interface {
 	// scope names the network and the account the state belongs to.
 	scope() string
 	// state reads the account's status; deleteAt is set while pending.
 	state(ctx context.Context) (st netAccountState, deleteAt time.Time, err error)
+	// register registers the account's tech space on the network. It
+	// reports refused when the tech space is in no state to register,
+	// state tells why, and fails with errIdentityDeleting when the
+	// identity is.
+	register(ctx context.Context) (refused bool, err error)
 	// request and revert report refused when the coordinator answered
 	// that the account is in no state for the call; state tells why.
 	request(ctx context.Context) (deleteAt time.Time, refused bool, err error)
@@ -81,6 +91,21 @@ func (n networkDeletion) state(ctx context.Context) (netAccountState, time.Time,
 		return 0, time.Time{}, err
 	}
 	return accountStateOf(st)
+}
+
+// The coordinator answers ErrAccountIsDeleted to a registration while
+// the identity is pending or deleted through another tech space, and
+// ErrSpaceIsDeleted while this tech space is. A local-only (headless)
+// tech space never registers.
+func (n networkDeletion) register(ctx context.Context) (bool, error) {
+	err := n.app.SpaceRegister(ctx, n.spaceId())
+	if errors.Is(err, coordinatorproto.ErrAccountIsDeleted) {
+		return false, fmt.Errorf("%w: %w", errIdentityDeleting, err)
+	}
+	if errors.Is(err, coordinatorproto.ErrSpaceIsDeleted) || errors.Is(err, anysyncx.ErrSpaceLocalOnly) {
+		return true, nil
+	}
+	return false, err
 }
 
 // The coordinator answers ErrAccountIsDeleted to a request for an
@@ -364,6 +389,9 @@ func (a *accountImpl) RequestDeletion(ctx context.Context) (space.AccountDeletio
 		return space.AccountDeletion{}, err
 	}
 	defer func() { <-d.call }()
+	if err := a.registerForDeletion(ctx); err != nil {
+		return space.AccountDeletion{}, err
+	}
 	callCtx, cancel := context.WithTimeout(ctx, d.callTimeout)
 	defer cancel()
 	deleteAt, refused, err := d.src.request(callCtx)
@@ -378,6 +406,41 @@ func (a *accountImpl) RequestDeletion(ctx context.Context) (space.AccountDeletio
 	st := space.AccountDeletion{State: space.AccountDeletionPending, DeleteAt: deleteAt, FetchedAt: time.Now().UTC()}
 	a.keepDeletion(st, 0, true)
 	return st, nil
+}
+
+// registerForDeletion registers the account's tech space when the
+// network does not know it. The coordinator takes a request for an
+// identity with any created tech space, another product's too, and
+// moves all its spaces; the state is read from this tech space alone.
+// Registered first, it moves with them, so the state reads true. The
+// registration has a call's time of its own.
+func (a *accountImpl) registerForDeletion(ctx context.Context) error {
+	d := &a.deletion
+	callCtx, cancel := context.WithTimeout(ctx, d.callTimeout)
+	defer cancel()
+	st, _, err := d.src.state(callCtx)
+	if errors.Is(err, errUnknownAccountStatus) {
+		// Registered in a status this code does not know.
+		return nil
+	}
+	if err != nil {
+		return deletionCallError(ctx, err)
+	}
+	if st != netAccountUnknown {
+		return nil
+	}
+	refused, err := d.src.register(callCtx)
+	if errors.Is(err, errIdentityDeleting) {
+		// No date, and this tech space reads unknown: nothing is kept.
+		return space.ErrAccountDeletionPending
+	}
+	if err != nil {
+		return deletionCallError(ctx, err)
+	}
+	if refused {
+		return a.deletionRefused(ctx, callCtx, netAccountPending, space.ErrAccountDeletionPending)
+	}
+	return nil
 }
 
 // RevertDeletion cancels a pending deletion. See

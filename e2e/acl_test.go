@@ -280,6 +280,14 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(joinerDir, "anysync", sp.Id()+".db"),
 		"a pending join must not create any-sync space storage")
 
+	// A guest token over a pending member request reports the request.
+	guestKey, _, err := anySyncCryptoGenerate()
+	require.NoError(t, err)
+	guestToken, err := space.EncodeInvite(space.Invite{SpaceId: sp.Id(), InviteKey: guestKey, Kind: space.InviteKindGuest})
+	require.NoError(t, err)
+	_, err = joiner.Spaces().JoinGuest(ctx, guestToken)
+	require.ErrorIs(t, err, space.ErrJoinPending, "a guest token over a pending member request")
+
 	// 4. Owner polls JoinRequests until the joiner's request lands.
 	// The request arrives via the owner's per-space headsync pulling
 	// fresh ACL records from the consensus node — period 30s.
@@ -498,6 +506,8 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 
 	_, err = joiner.Spaces().Join(ctx, space.JoinRequest{Invite: token})
 	require.ErrorIs(t, err, space.ErrAlreadyMember, "a member joining again")
+	_, err = joiner.Spaces().JoinGuest(ctx, guestToken)
+	require.ErrorIs(t, err, space.ErrAlreadyMember, "a guest token from a member")
 
 	// Custody boundary: the invite key is recoverable only on the
 	// minting account's devices. The owner's listing carries it; the

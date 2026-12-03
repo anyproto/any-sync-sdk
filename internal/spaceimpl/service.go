@@ -1849,9 +1849,7 @@ func deriveOneToOneId(mySignKey crypto.PrivKey, peerPub crypto.PubKey) (string, 
 	return payload.SpaceHeaderWithId.Id, nil
 }
 
-// ErrJoinPending is returned by Join after a RequestToJoin invite was
-// successfully posted but the owner has not yet accepted. Wraps the
-// public space.ErrJoinPending for errors.Is.
+// ErrJoinPending wraps the public space.ErrJoinPending for errors.Is.
 var ErrJoinPending = fmt.Errorf("spaceimpl: %w", space.ErrJoinPending)
 
 // Join sends a join request via the invite. v1 only supports
@@ -1916,9 +1914,10 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		// already grants permissions, but checks the invite first: for a
 		// gone invite one more snapshot says whether the account is a
 		// member. Decided by the network ACL, never the device's mirror
-		// (stale for a member removed offline).
+		// (stale for a member removed offline). A 1-1 has no invites and
+		// activates only through its own accept.
 		member := errors.Is(err, list.ErrInsufficientPermissions)
-		if !member && exists && errors.Is(err, list.ErrNoSuchInvite) {
+		if !member && exists && rec.Type != space.SpaceTypeOneToOne && errors.Is(err, list.ErrNoSuchInvite) {
 			res := s.resolveJoin(ctx, inv.SpaceId)
 			if res.err != nil {
 				return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
@@ -1943,6 +1942,17 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		s.stopJoinWaiter(inv.SpaceId)
 		s.startJoinLoad(inv.SpaceId)
 		return nil, ErrJoinPending
+	}
+	// Nothing posted for an active row: the node that answered still lists
+	// our accepted request. A member is not demoted to joining.
+	if aclHeadId == "" && exists && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+		res := s.resolveJoin(ctx, inv.SpaceId)
+		if res.err != nil {
+			return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+		}
+		if res.granted {
+			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
 	}
 	// Record the pending join in the tech space — SYNCED, so every
 	// device of the account reads the row as joining: List shows
@@ -2185,6 +2195,10 @@ func (s *Service) JoinGuest(ctx context.Context, invite string) (space.Space, er
 				inv.SpaceId, space.ErrSpaceDeleted)
 		}
 		if rec.GuestKey == "" {
+			if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusJoining {
+				return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q has a member join request pending on this account: %w",
+					inv.SpaceId, space.ErrJoinPending)
+			}
 			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q is already tracked by this account — guest access would demote it: %w",
 				inv.SpaceId, space.ErrAlreadyMember)
 		}

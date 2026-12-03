@@ -93,10 +93,12 @@ var ErrGuestJoinPending = errors.New("space: guest join recorded; space load pen
 // has no row in the account's space index.
 var ErrSpaceUnknown = errors.New("unknown space")
 
-// ErrJoinPending is returned by Join after the RequestToJoin was
-// posted but the owner has not yet accepted. The space is recorded in
-// the index with StatusJoining; callers poll List for the status flip
-// and then call Get.
+// ErrJoinPending is returned by Join while the account's join request
+// awaits the owner (the row reads StatusJoining), and when the ACL
+// already grants a space whose row is not active (the space loads and
+// the row flips to StatusActive). JoinGuest returns it while a member
+// request is pending. Callers poll List for the status flip and then
+// call Get.
 var ErrJoinPending = errors.New("join pending owner approval")
 
 // ErrAlreadyMember is returned by Join when the account's row is active
@@ -192,9 +194,11 @@ type Service interface {
 	// active for the rest. A row left by an earlier join that ended
 	// without membership (owner declined, or withdrawn via CancelJoin —
 	// surfaced as StatusDeleted) is revived: the request is posted again
-	// and the row returns to StatusJoining. A synced tombstone (Delete)
-	// is sticky and refused with ErrSpaceDeleted before anything reaches
-	// the network. An active member joining again gets ErrAlreadyMember.
+	// and the row returns to StatusJoining. A row the ACL already grants
+	// (accepted elsewhere, added directly) loads without a request. A
+	// synced tombstone (Delete) is sticky and refused with ErrSpaceDeleted
+	// before anything reaches the network. An active member joining again
+	// gets ErrAlreadyMember.
 	Join(ctx context.Context, req JoinRequest) (Space, error)
 
 	// CancelJoin withdraws this account's pending join request for
@@ -225,8 +229,9 @@ type Service interface {
 	// read-only for life: synced writes fail with ErrReadOnlySpace and
 	// Info reports OwnRole = PermissionGuest. Remove it with Delete
 	// (local drop — a guest cannot write to the ACL). A space the account
-	// tracks outside guest mode is refused with ErrAlreadyMember, a
-	// synced tombstone with ErrSpaceDeleted.
+	// tracks outside guest mode is refused with ErrAlreadyMember
+	// (ErrJoinPending while its member request is pending), a synced
+	// tombstone with ErrSpaceDeleted.
 	JoinGuest(ctx context.Context, invite string) (Space, error)
 
 	// Derive a deterministic space from the account keys. Used for

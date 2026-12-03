@@ -408,6 +408,44 @@ func TestSchemaHandler_NestedUnsetNoReshape(t *testing.T) {
 	assert.Equal(t, anyenc.TypeArray, rec.Get("tags").Type())
 }
 
+// The nested-$unset check inside a closed object and on the create
+// path: a declared sub-key unsets, an undeclared one is rejected, and a
+// create carrying a reshaping $unset is dropped whole.
+func TestSchemaHandler_NestedUnsetClosedObjectAndCreate(t *testing.T) {
+	ds := shDecl()
+	ds.Fields = append(ds.Fields, schema.Field{Id: "meta", MutableBy: schema.MutableByAnyone, Schema: &schema.Schema{
+		Kind:       schema.KindObject,
+		Properties: map[string]*schema.Schema{"x": schema.Leaf(schema.KindString)},
+	}})
+	st := newSchemaHandlerController(t, ds)
+	a := &anyenc.Arena{}
+	shSeed(t, st)
+
+	apply := func(version string, ops ...Op) ApplyResult {
+		res, err := st.ApplyChangeWithResult(ctx, shChange(version, shAuthorB, 200, RecordChange{Id: "row-1", Ops: ops}))
+		require.NoError(t, err)
+		return res
+	}
+	require.Empty(t, apply("v2", Op{Type: OpSet, Path: []string{"meta", "x"}, Payload: a.NewString("m")}).Rejections)
+	require.Len(t, apply("v3", Op{Type: OpUnset, Path: []string{"meta", "undeclared"}}).Rejections, 1)
+	require.Len(t, apply("v4", Op{Type: OpUnset, Path: []string{"meta", "undeclared", "deep"}}).Rejections, 1)
+	assert.Equal(t, "m", string(st.Get(ctx, shTestDS, "row-1").GetStringBytes("meta", "x")))
+	require.Empty(t, apply("v5", Op{Type: OpUnset, Path: []string{"meta", "x"}}).Rejections)
+	assert.Nil(t, st.Get(ctx, shTestDS, "row-1").Get("meta", "x"))
+
+	title := a.NewObject()
+	title.Set("title", a.NewString("t"))
+	res, err := st.ApplyChangeWithResult(ctx, shChange("v6", shAuthorA, 300, RecordChange{
+		Id: "row-2", Upsert: true, Ops: []Op{
+			{Type: OpSet, Payload: title},
+			{Type: OpUnset, Path: []string{"note", "x"}},
+		},
+	}))
+	require.NoError(t, err)
+	require.NotEmpty(t, res.Rejections)
+	assert.Nil(t, st.Get(ctx, shTestDS, "row-2"))
+}
+
 // Convergence: every SchemaHandler verdict must be arrival-order
 // independent. The adversarial delete-races-create case (a non-author
 // delete of a user-chosen id arriving before OR after the create) must

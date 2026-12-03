@@ -236,16 +236,18 @@ SetNested(doc, path, value) ==
 
 RECURSIVE UnsetNested(_, _)
 UnsetNested(doc, path) ==
-    IF path = <<>> \/ doc.kind /= "obj" THEN doc
+    IF path = <<>> THEN doc
     ELSE
         LET key  == Head(path)
             rest == Tail(path)
-        IN IF ~(key \in DOMAIN doc.m) THEN doc
-        ELSE IF rest = <<>> THEN
-            ObjVal(MapDel(doc.m, key))
-        ELSE IF doc.m[key].kind /= "obj" THEN doc
+            base == IF doc.kind = "obj" THEN doc ELSE EmptyObjVal
+        IN IF rest = <<>> THEN
+            ObjVal(MapDel(base.m, key))
         ELSE
-            ObjVal(MapPut(doc.m, key, UnsetNested(doc.m[key], rest)))
+            LET next == IF key \in DOMAIN base.m /\ base.m[key].kind = "obj"
+                        THEN base.m[key]
+                        ELSE EmptyObjVal
+            IN ObjVal(MapPut(base.m, key, UnsetNested(next, rest)))
 
 \* ---------------------------------------------------------------------------
 \* Broad write merge: apply.go (mergeReplace)
@@ -465,7 +467,7 @@ ApplyChangeUncompacted(rec, ch) ==
             ELSE rec
         ELSE
             LET preservedId ==
-                    IF rec.state = "live" /\ IdField \in DOMAIN rec.ver.m
+                    IF rec.state = "live" /\ IdField \in DOMAIN rec.ver.m /\ rec.ver.m[IdField].v < v
                     THEN rec.ver.m[IdField].v
                     ELSE v
                 tombVer == ObjVer((IdField :> StrVer(preservedId)) @@ (DefaultKey :> StrVer(v)))

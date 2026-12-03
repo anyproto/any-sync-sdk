@@ -18,7 +18,7 @@ EXTENDS CRDTModel
 
 CONSTANTS
     NumChanges,     \* Number of concurrent changes per scenario (e.g. 3 or 4)
-    Mode            \* "nested" | "nested_no_leaf_unset" | "deep" | "deep_set_only"
+    Mode            \* "nested" | "deep"
 
 VARIABLES
     changes,        \* Function [1..NumChanges -> Change]
@@ -37,9 +37,9 @@ DeepPaths   == {<<"a">>, <<"a", "u">>, <<"a", "b">>, <<"a", "b", "u">>}
                \cup {<<"a", "b", k>> : k \in Keys}
 
 CheckPaths ==
-    CASE Mode \in {"nested", "nested_no_leaf_unset"} -> NestedPaths
-      [] Mode \in {"deep", "deep_set_only"}          -> DeepPaths
-      [] OTHER                                       -> NestedPaths
+    CASE Mode = "nested" -> NestedPaths
+      [] Mode = "deep"   -> DeepPaths
+      [] OTHER           -> NestedPaths
 
 \* Small scalar values used as $set payloads.
 ScalarVals == {ScalarVal(s) : s \in Scalars}
@@ -83,14 +83,8 @@ DeepOps ==
 BaseChanges ==
     CASE Mode = "nested" ->
         {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] : op \in NestedOps}
-      [] Mode = "nested_no_leaf_unset" ->
-        {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] :
-            op \in {o \in NestedOps : ~(o.type = "$unset" /\ Len(o.path) > 1)}}
       [] Mode = "deep" ->
         {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] : op \in DeepOps}
-      [] Mode = "deep_set_only" ->
-        {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] :
-            op \in {o \in DeepOps : o.type = "$set"}}
       [] OTHER -> {}
 
 ChangeAt(chs, v) ==

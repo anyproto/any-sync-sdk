@@ -195,6 +195,37 @@ InvCreationMarkerConverges ==
 InvTracesConverge ==
     TracesView(rec) = TracesView(RefRec(changes, applied))
 
+\* Accepted two-delete exceptions (documented, not fixed):
+\*   1. When two concurrent deletes race, the first delivered delete wins
+\*      `_ver.*`, `_deletedAt`, and `_traces`.
+\*   2. Final `_ver.id = min(all upsert versions, first delivered delete)`, so
+\*      `_ver.id` depends on order only when two concurrent deletes race and
+\*      the lower one is a non-upsert delete below every upsert version.
+HasConcurrentDeletes ==
+    \E d1, d2 \in applied :
+        /\ d1 < d2
+        /\ HasDelete(changes[d1].ops)
+        /\ HasDelete(changes[d2].ops)
+        /\ ~(d1 \in Ancestors(prevs, d2))
+
+HasUnboundedConcurrentDeletes ==
+    \E d1, d2 \in applied :
+        /\ d1 < d2
+        /\ HasDelete(changes[d1].ops)
+        /\ HasDelete(changes[d2].ops)
+        /\ ~(d1 \in Ancestors(prevs, d2))
+        /\ ~changes[d1].upsert
+        /\ \A u \in applied : changes[u].upsert => d1 < u
+
+InvVersionLookupConvergesExceptConcurrentDeletes ==
+    ~HasConcurrentDeletes => InvVersionLookupConverges
+
+InvTracesConvergeExceptConcurrentDeletes ==
+    ~HasConcurrentDeletes => InvTracesConverge
+
+InvCreationMarkerConvergesExceptConcurrentDeletes ==
+    ~HasUnboundedConcurrentDeletes => InvCreationMarkerConverges
+
 InvIdempotent ==
     \A v \in applied : ApplyChange(rec, ChangeAt(changes, v)) = rec
 

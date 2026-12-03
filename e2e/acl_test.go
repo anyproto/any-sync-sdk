@@ -25,6 +25,22 @@ func anySyncCryptoGenerate() (crypto.PrivKey, crypto.PubKey, error) {
 	return crypto.GenerateEd25519Key(rand.Reader)
 }
 
+// joinAnswer calls Join until it answers with an outcome rather than a
+// network error, for up to a minute, and returns that answer.
+func joinAnswer(ctx context.Context, sdk *anysyncsdk.SDK, token string) error {
+	deadline := time.Now().Add(time.Minute)
+	for {
+		_, err := sdk.Spaces().Join(ctx, space.JoinRequest{Invite: token})
+		settled := err == nil || errors.Is(err, space.ErrAlreadyMember) ||
+			errors.Is(err, space.ErrInviteNotFound) || errors.Is(err, space.ErrJoinPending) ||
+			errors.Is(err, space.ErrSpaceDeleted) || errors.Is(err, space.ErrUnsupported)
+		if settled || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 // TestSDK_ACL_OwnerSurface walks the owner-side ACL surface against a
 // freshly created space:
 //
@@ -502,9 +518,17 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	joinerSp, err := joiner.Spaces().Get(ctx, sp.Id())
 	require.NoError(t, err, "Get must succeed once the join is accepted")
 
-	_, err = joiner.Spaces().Join(ctx, space.JoinRequest{Invite: token})
+	// A node behind the accept still lists the request and answers
+	// pending; the row heals back to active once the accept is seen.
+	require.Eventually(t, func() bool {
+		err = joinAnswer(ctx, joiner, token)
+		return !errors.Is(err, space.ErrJoinPending)
+	}, time.Minute, time.Second, "a member joining again stayed pending")
 	require.ErrorIs(t, err, space.ErrAlreadyMember, "a member joining again")
-	_, err = joiner.Spaces().JoinGuest(ctx, guestToken)
+	require.Eventually(t, func() bool {
+		_, err = joiner.Spaces().JoinGuest(ctx, guestToken)
+		return !errors.Is(err, space.ErrJoinPending)
+	}, time.Minute, time.Second, "a guest token from a member stayed pending")
 	require.ErrorIs(t, err, space.ErrAlreadyMember, "a guest token from a member")
 
 	// Custody boundary: the invite key is recoverable only on the

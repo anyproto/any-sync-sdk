@@ -1916,7 +1916,7 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		// member. Decided by the network ACL, never the device's mirror
 		// (stale for a member removed offline). Only active and joining rows
 		// take it: the ACL also grants a direct add, a 1-1, and an ended join
-		// the owner later added directly, and no token accepts those.
+		// the owner later added directly, which a gone invite never accepts.
 		member := errors.Is(err, list.ErrInsufficientPermissions)
 		if !member && exists && goneInviteRow(rec) && errors.Is(err, list.ErrNoSuchInvite) {
 			res := s.resolveJoin(ctx, inv.SpaceId)

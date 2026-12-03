@@ -184,11 +184,7 @@ func TestE2E_DirectAdd_InboxInvite(t *testing.T) {
 	require.NoError(t, err)
 	forged, err := space.EncodeInvite(space.Invite{SpaceId: sp.Id(), InviteKey: forgedKey})
 	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		_, err = carol.Spaces().Join(ctx, space.JoinRequest{Invite: forged})
-		return errors.Is(err, space.ErrInviteNotFound) || errors.Is(err, space.ErrJoinPending)
-	}, 60*time.Second, time.Second, "join with a forged token never reached the network")
-	require.ErrorIs(t, err, space.ErrInviteNotFound, "a forged token on a declined direct add")
+	require.ErrorIs(t, joinAnswer(ctx, carol, forged), space.ErrInviteNotFound, "a forged token on a declined direct add")
 	si, ok = infoByID(t, ctx, carol, sp.Id())
 	require.True(t, ok)
 	assert.Equal(t, space.StatusInviteDeclined, si.Status, "a forged token must not reverse a decline")

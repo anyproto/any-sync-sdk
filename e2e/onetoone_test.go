@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -316,12 +315,7 @@ func TestE2E_OneToOne_ApproveIncoming(t *testing.T) {
 	require.NoError(t, err)
 	forged, err := space.EncodeInvite(space.Invite{SpaceId: id, InviteKey: forgedKey})
 	require.NoError(t, err)
-	var joinErr error
-	require.Eventually(t, func() bool {
-		_, joinErr = bob.Spaces().Join(ctx, space.JoinRequest{Invite: forged})
-		return errors.Is(joinErr, space.ErrInviteNotFound) || errors.Is(joinErr, space.ErrJoinPending)
-	}, 60*time.Second, time.Second, "the 1-1 never reached the network")
-	require.ErrorIs(t, joinErr, space.ErrInviteNotFound, "a forged token on a pending 1-1")
+	require.ErrorIs(t, joinAnswer(ctx, bob, forged), space.ErrInviteNotFound, "a forged token on a pending 1-1")
 	si, ok = infoByID(t, ctx, bob, id)
 	require.True(t, ok)
 	assert.Equal(t, space.StatusOneToOnePending, si.Status, "a forged token must not accept a 1-1")
@@ -355,11 +349,7 @@ func TestE2E_OneToOne_ApproveIncoming(t *testing.T) {
 	si, ok = infoByID(t, ctx, bob, id)
 	require.True(t, ok)
 	assert.Equal(t, space.StatusActive, si.Status)
-	require.Eventually(t, func() bool {
-		_, joinErr = bob.Spaces().Join(ctx, space.JoinRequest{Invite: forged})
-		return errors.Is(joinErr, space.ErrAlreadyMember) || errors.Is(joinErr, space.ErrInviteNotFound)
-	}, 60*time.Second, time.Second, "join with a forged token never reached the network")
-	require.ErrorIs(t, joinErr, space.ErrAlreadyMember, "a forged token on an active 1-1")
+	require.ErrorIs(t, joinAnswer(ctx, bob, forged), space.ErrAlreadyMember, "a forged token on an active 1-1")
 
 	// Cross-device acceptance: bob accepted on device 1 only. Once the
 	// synced remote=active reaches device 2 it wins over the stale

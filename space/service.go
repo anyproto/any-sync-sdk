@@ -196,10 +196,12 @@ type Service interface {
 	// without membership (owner declined, or withdrawn via CancelJoin —
 	// surfaced as StatusDeleted) is revived: the request is posted again
 	// and the row returns to StatusJoining. A row the ACL already grants
-	// (accepted elsewhere, added directly) loads without a request. A
-	// synced tombstone (Delete) is sticky and refused with ErrSpaceDeleted
-	// before anything reaches the network. An active member joining again
-	// gets ErrAlreadyMember.
+	// (accepted elsewhere, added directly) loads without a request; with
+	// a gone invite only a joining row does. A synced tombstone (Delete)
+	// is sticky and refused with ErrSpaceDeleted before anything reaches
+	// the network. An active member joining again gets ErrAlreadyMember;
+	// an active row the network ACL no longer grants, with the account's
+	// request pending, returns to StatusJoining.
 	Join(ctx context.Context, req JoinRequest) (Space, error)
 
 	// CancelJoin withdraws this account's pending join request for

@@ -516,8 +516,8 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	assert.Equal(t, ownerInvs[0].RecordId, joinerInvs[0].RecordId)
 	assert.Nil(t, joinerInvs[0].Key, "non-minting account must not recover the invite key")
 
-	// Once the role is mirrored, a member is refused before the network:
-	// a revoked invite gets ErrAlreadyMember, not ErrInviteNotFound.
+	// Once the role is mirrored, a revoked invite from a member gets
+	// ErrAlreadyMember, not ErrInviteNotFound.
 	require.Eventually(t, func() bool {
 		infos, lErr := joiner.Spaces().List(ctx)
 		if lErr != nil {

@@ -196,10 +196,9 @@ the owner accepted meanwhile, the delete proceeds as for a member.
   grants membership; the boot pass and the orphan-collection sweep keep
   its storage.
 - `Join` with a valid invite on any non-active row the ACL already grants
-  loads the space without a new request. On an active row whose mirrored
-  `ownRole` is a member role it returns `ErrAlreadyMember` before any
-  network call; with the role not mirrored yet, after the ACL refuses the
-  request.
+  loads the space without a new request. On an active row it returns
+  `ErrAlreadyMember` when the ACL refuses the request, or when the invite
+  is gone and the row's mirrored `ownRole` is a member role.
 
 **No handler transition rules for join values.** The space-index handler
 sees the local pre-op state at arrival and the CRDT is per-path LWW, so a

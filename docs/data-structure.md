@@ -198,9 +198,9 @@ key (nil unsets). `Collections().Patch` does the same over
 `collection.*`.
 
 Nested writes on the objects row (`{ownerId}.{propId}.{key…}`) are
-admitted only under an object-kind property, `$set` only, merging per
-leaf. Below any other kind the op is dropped. `$inc`, `$addToSet` and
-`$pull` address the property itself.
+admitted only under an object-kind property, `$set` and `$unset` only,
+merging per leaf. Below any other kind the op is dropped. `$inc`,
+`$addToSet` and `$pull` address the property itself.
 
 A definition object **implicitly implements itself**: its row carries
 only the marker, yet it may hold `{ownId}.{propId}` values and the

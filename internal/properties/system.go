@@ -626,14 +626,19 @@ func (h *SystemPropertiesHandler) buildPreflight(ch *crdt.Change, before *anyenc
 // validateOp routes by op shape. pf != nil enables the local pre-flight
 // membership check; nil is apply-time mode. shed lets an apply-time
 // multi-field op keep its passing keys (see validateMultiField).
-// $unset / $delete touch no value and are always valid (no `required`
-// keyword in v1).
+// $delete, and a $unset of a property or a container, touch no value
+// and are always valid (no `required` keyword in v1). A nested $unset
+// leaves an object at the property, so it follows the nested-write
+// rule (validateFieldPath).
 func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight, shed bool) *ValidationError {
-	if op.Type == crdt.OpUnset || op.Type == crdt.OpDelete {
+	if op.Type == crdt.OpDelete {
 		return nil
 	}
 	if len(op.Path) == 0 {
 		return h.validateMultiField(op, pf, shed && pf == nil)
+	}
+	if op.Type == crdt.OpUnset && len(op.Path) <= 2 {
+		return nil
 	}
 	return h.validateSinglePath(op.Path, op.Payload, op.Type, pf)
 }
@@ -698,6 +703,9 @@ func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight,
 
 // validateMultiFieldKey checks one dotted key of a multi-field op.
 func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
+	if opType == crdt.OpUnset && strings.Count(key, ".") < 2 {
+		return nil
+	}
 	dot := strings.IndexByte(key, '.')
 	if dot <= 0 || dot == len(key)-1 {
 		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
@@ -717,12 +725,13 @@ func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Va
 // the property: a nested write is admitted only under an object-kind
 // property (the value shape below it is the writer's — a free-form
 // object such as the meta-type's `meta` bag), and every op type on it
-// must be a $set (the container ops address the property itself).
+// must be a $set or a $unset (the container ops address the property
+// itself).
 func (h *SystemPropertiesHandler) validateFieldPath(typeId, propId string, nested bool, payload *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
 	if !nested {
 		return h.validateField(typeId, propId, payload, opType, pf)
 	}
-	if opType != crdt.OpSet {
+	if opType != crdt.OpSet && opType != crdt.OpUnset {
 		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{typeId, propId}}
 	}
 	// Resolve and scope-check the property as a whole, then require an

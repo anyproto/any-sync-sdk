@@ -57,6 +57,82 @@ func applyAll(t *testing.T, changes ...crdt.Change) *anyenc.Value {
 	return c.Get(ctx, testDS, "r1")
 }
 
+// anyencToGo converts an anyenc tree into order-independent Go values so
+// full records (including _ver) can be compared across delivery orders.
+func anyencToGo(v *anyenc.Value) any {
+	if v == nil {
+		return nil
+	}
+	switch v.Type() {
+	case anyenc.TypeObject:
+		obj, _ := v.Object()
+		m := make(map[string]any, obj.Len())
+		obj.Visit(func(k []byte, val *anyenc.Value) {
+			m[string(k)] = anyencToGo(val)
+		})
+		return m
+	case anyenc.TypeArray:
+		items, _ := v.Array()
+		out := make([]any, len(items))
+		for i, it := range items {
+			out[i] = anyencToGo(it)
+		}
+		return out
+	case anyenc.TypeString:
+		return string(v.GetStringBytes())
+	case anyenc.TypeNumber:
+		return v.GetFloat64()
+	case anyenc.TypeTrue:
+		return true
+	case anyenc.TypeFalse:
+		return false
+	case anyenc.TypeNull:
+		return nil
+	default:
+		return v.String()
+	}
+}
+
+// assertAllOrdersConverge applies prefix and then every permutation of
+// concurrent on fresh controllers, asserts that the full record (content
+// and _ver) is identical in every order, and returns the converged record.
+func assertAllOrdersConverge(t *testing.T, prefix []crdt.Change, concurrent ...crdt.Change) *anyenc.Value {
+	t.Helper()
+	var (
+		refVal  *anyenc.Value
+		refGo   any
+		refPerm []int
+	)
+	var permute func(perm, rest []int)
+	permute = func(perm, rest []int) {
+		if len(rest) > 0 {
+			for i := range rest {
+				next := append(append([]int{}, rest[:i]...), rest[i+1:]...)
+				permute(append(append([]int{}, perm...), rest[i]), next)
+			}
+			return
+		}
+		seq := make([]crdt.Change, 0, len(prefix)+len(perm))
+		seq = append(seq, prefix...)
+		for _, idx := range perm {
+			seq = append(seq, concurrent[idx])
+		}
+		rec := applyAll(t, seq...)
+		got := anyencToGo(rec)
+		if refGo == nil {
+			refVal, refGo, refPerm = rec, got, perm
+			return
+		}
+		require.Equalf(t, refGo, got, "order %v diverged from order %v", perm, refPerm)
+	}
+	all := make([]int, len(concurrent))
+	for i := range all {
+		all[i] = i
+	}
+	permute(nil, all)
+	return refVal
+}
+
 func assertEmptyObj(t *testing.T, v *anyenc.Value, msg string) {
 	t.Helper()
 	require.NotNil(t, v, msg)
@@ -64,9 +140,9 @@ func assertEmptyObj(t *testing.T, v *anyenc.Value, msg string) {
 	assert.Equal(t, "{}", v.String(), msg)
 }
 
-// Finding #1 (FIXED — materialize rule):
-// v1: $unset a  vs  v3: $unset a.y (plus 3-op variant with v2: $set a.y = 7).
-// Every delivery order converges to `a: {}`.
+// Nested $unset materializes ancestor objects: broad $unset a racing
+// newer leaf $unset a.y (and the 3-op race with $set a.y) converges to
+// the same full record (content and _ver) with `a: {}` in every order.
 func TestTLC_BroadUnsetVsNewerLeafUnset(t *testing.T) {
 	arena := &anyenc.Arena{}
 	create := makeChange("v0", true, 1, nil, crdt.Op{
@@ -82,20 +158,16 @@ func TestTLC_BroadUnsetVsNewerLeafUnset(t *testing.T) {
 		Type: crdt.OpUnset, Path: []string{"a", "y"},
 	})
 
-	rec13 := applyAll(t, create, unsetA, unsetAY)
-	rec31 := applyAll(t, create, unsetAY, unsetA)
-	assertEmptyObj(t, rec13.Get("a"), "order [v1,v3]")
-	assertEmptyObj(t, rec31.Get("a"), "order [v3,v1]")
+	rec2 := assertAllOrdersConverge(t, []crdt.Change{create}, unsetA, unsetAY)
+	assertEmptyObj(t, rec2.Get("a"), "2-op broad unset vs leaf unset")
 
-	rec123 := applyAll(t, create, unsetA, setAY, unsetAY)
-	rec132 := applyAll(t, create, unsetA, unsetAY, setAY)
-	assertEmptyObj(t, rec123.Get("a"), "order [v1,v2,v3]")
-	assertEmptyObj(t, rec132.Get("a"), "order [v1,v3,v2]")
+	rec3 := assertAllOrdersConverge(t, []crdt.Change{create}, unsetA, setAY, unsetAY)
+	assertEmptyObj(t, rec3.Get("a"), "3-op broad unset + leaf set + leaf unset")
 }
 
-// Finding #2 (FIXED — materialize rule):
-// v1: $set a = "s1" (scalar)  vs  v3: $unset a.y (plus 3-op variant with v2: $set a.y = 7).
-// Every delivery order converges to `a: {}`.
+// Nested $unset materializes ancestor objects: broad scalar $set a="s1"
+// racing newer leaf $unset a.y (and the 3-op race with $set a.y) converges
+// to the same full record (content and _ver) with `a: {}` in every order.
 func TestTLC_BroadScalarSetVsNewerLeafUnset(t *testing.T) {
 	arena := &anyenc.Arena{}
 	create := makeChange("v0", true, 1, nil, crdt.Op{
@@ -111,21 +183,17 @@ func TestTLC_BroadScalarSetVsNewerLeafUnset(t *testing.T) {
 		Type: crdt.OpUnset, Path: []string{"a", "y"},
 	})
 
-	rec13 := applyAll(t, create, setA, unsetAY)
-	rec31 := applyAll(t, create, unsetAY, setA)
-	assertEmptyObj(t, rec13.Get("a"), "order [v1,v3]")
-	assertEmptyObj(t, rec31.Get("a"), "order [v3,v1]")
+	rec2 := assertAllOrdersConverge(t, []crdt.Change{create}, setA, unsetAY)
+	assertEmptyObj(t, rec2.Get("a"), "2-op broad scalar set vs leaf unset")
 
-	rec123 := applyAll(t, create, setA, setAY, unsetAY)
-	rec132 := applyAll(t, create, setA, unsetAY, setAY)
-	assertEmptyObj(t, rec123.Get("a"), "order [v1,v2,v3]")
-	assertEmptyObj(t, rec132.Get("a"), "order [v1,v3,v2]")
+	rec3 := assertAllOrdersConverge(t, []crdt.Change{create}, setA, setAY, unsetAY)
+	assertEmptyObj(t, rec3.Get("a"), "3-op broad scalar set + leaf set + leaf unset")
 }
 
-// Finding #4 + blind-delete-vs-create (FIXED — newTombstone _ver.id min-rule):
-// An older delete (upsert or non-upsert) landing on a newer live record sets
-// _ver.id = min(existing _ver.id, delete version), matching the reverse order
-// and keeping replay idempotent.
+// Tombstone creation marker follows the min rule: an older delete (with or
+// without upsert) landing on a newer live record sets _ver.id = min(existing,
+// delete version), matching the reverse delivery order and keeping replay
+// idempotent.
 func TestTLC_OlderDeleteCreationMarkerAndReplayIdempotent(t *testing.T) {
 	arena := &anyenc.Arena{}
 	ctx := context.Background()
@@ -147,26 +215,22 @@ func TestTLC_OlderDeleteCreationMarkerAndReplayIdempotent(t *testing.T) {
 			c := newController(t)
 			require.NoError(t, c.ApplyChange(ctx, upsertSet))
 			require.NoError(t, c.ApplyChange(ctx, del))
-			afterFirst := string(c.Get(ctx, testDS, "r1").Get("_ver", "id").GetStringBytes())
+			afterFirst := anyencToGo(c.Get(ctx, testDS, "r1"))
+			assert.Equal(t, "v2", string(c.Get(ctx, testDS, "r1").Get("_ver", "id").GetStringBytes()))
 
-			// Replay the exact same delete change.
 			require.NoError(t, c.ApplyChange(ctx, del))
-			afterReplay := string(c.Get(ctx, testDS, "r1").Get("_ver", "id").GetStringBytes())
+			afterReplay := anyencToGo(c.Get(ctx, testDS, "r1"))
+			assert.Equal(t, afterFirst, afterReplay, "replay must be idempotent")
 
-			// Reverse delivery order: delete first, upsert second.
 			rev := applyAll(t, del, upsertSet)
-			revId := string(rev.Get("_ver", "id").GetStringBytes())
-
-			assert.Equal(t, "v2", afterFirst, "first apply must lower _ver.id via min rule")
-			assert.Equal(t, "v2", afterReplay, "replay must be idempotent")
-			assert.Equal(t, "v2", revId, "reverse delivery order must converge to the same _ver.id")
+			assert.Equal(t, afterFirst, anyencToGo(rev), "reverse delivery order must converge")
 		})
 	}
 }
 
-// Finding #3 (DOCUMENTED, not fixed):
-// Concurrent deletes at v1 and v2: first delivered delete wins tombstone metadata
-// (_ver.*, _deletedAt, _traces, and _ver.id when both delete an absent record).
+// Concurrent deletes on an absent record: the first delivered delete wins
+// tombstone metadata (_ver.*, _deletedAt, _traces, and _ver.id when the
+// lower delete has no upsert and sits below every upsert).
 func TestTLC_ConcurrentDeletesDivergeMetadata(t *testing.T) {
 	del1 := makeChange("v1", false, 100, []string{"t1"}, crdt.Op{Type: crdt.OpDelete})
 	del2 := makeChange("v2", false, 200, []string{"t2"}, crdt.Op{Type: crdt.OpDelete})
@@ -178,11 +242,14 @@ func TestTLC_ConcurrentDeletesDivergeMetadata(t *testing.T) {
 	assert.Equal(t, crdt.VersionId("v2"), crdt.GetRecordVersion(rec21, "a"))
 	assert.Equal(t, "v1", string(rec12.Get("_ver", "id").GetStringBytes()))
 	assert.Equal(t, "v2", string(rec21.Get("_ver", "id").GetStringBytes()))
+	assert.NotEqual(t, rec12.Get("_deletedAt").String(), rec21.Get("_deletedAt").String())
+	assert.Equal(t, map[string]any{"v1": []any{"t1"}}, anyencToGo(rec12.Get("_traces")))
+	assert.Equal(t, map[string]any{"v2": []any{"t2"}}, anyencToGo(rec21.Get("_traces")))
 }
 
-// Finding #5 (DOCUMENTED, spec-only):
-// Concurrent $set (v3) and $addToSet (v4 > v3) on the same field diverge:
-// a field is either a set ($addToSet/$pull) or settable ($set), never both concurrently.
+// Concurrent $set (v3) and higher-version $addToSet (v4) on the same field
+// diverge: a field takes either $addToSet/$pull or $set, never both
+// concurrently (docs/crdt-spec.md §15.4).
 func TestTLC_AddToSetHigherVersionVsConcurrentSet(t *testing.T) {
 	arena := &anyenc.Arena{}
 	create := makeChange("v1", true, 1, nil, crdt.Op{
@@ -206,8 +273,8 @@ func TestTLC_AddToSetHigherVersionVsConcurrentSet(t *testing.T) {
 	assert.Len(t, arr43, 1)
 }
 
-// Finding #6 (DOCUMENTED, ignored in this round):
-// Replaying an already-applied $inc change double-counts because $inc does not update _ver.
+// $inc does not stamp _ver, so replaying an already-applied $inc change
+// increments the counter again.
 func TestTLC_IncReplayDoubleCounts(t *testing.T) {
 	arena := &anyenc.Arena{}
 	ctx := context.Background()

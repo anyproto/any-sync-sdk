@@ -90,6 +90,8 @@ When a finer write splits a collapsed or `*`-covered entry, the inherited versio
 
 **A landed nested write makes every ancestor an object.** A `$set` or `$unset` that lands at a nested path creates each missing ancestor as `{}` and replaces a non-object one, even when it leaves no value behind: `$unset a.y` on a record without `a` yields `a: {}`. Once a broad write and a leaf `$set` have both applied, the record no longer shows what the broad write was, so a leaf `$unset` that kept a scalar ancestor, or left a missing one missing, would depend on delivery order. A position whose `_ver` entry is an object therefore always holds an object.
 
+The rule comes without a handler-version bump (versioning.md), so a row applied by a release that lacks it keeps its shape until the object is rebuilt: there the ancestor of a nested `$unset` can still be absent or a scalar.
+
 ### 3.3 Auto-creation via Upsert
 
 There is no `insert` op. `RecordChange.upsert` controls creation:
@@ -99,7 +101,7 @@ There is no `insert` op. `RecordChange.upsert` controls creation:
 
 A create is usually `upsert: true` with a multi-field `$set` (§5.1). Concurrent creates of one id merge per field through gating. Handler hooks see only the first one a replica applies as a create (`BeforeCreate`); a later one runs `BeforeModify`, so a create-only rule depends on arrival order ([user-datasets.md](user-datasets.md) § The IdRule: user contract).
 
-`delete` ignores the flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen.
+`delete` needs no flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen. A delete that carries the flag also applies the creation-marker min rule when it reaches a tombstone (§3.4).
 
 #### Empty record id
 
@@ -129,25 +131,25 @@ Delete keeps the record as a tombstone:
 ```json
 { "id": "block_42", "_deletedAt": "2024-05-06T12:53:20Z", "_ver": { "id": "!A0", "*": "!C9" } }
 ```
-`_deletedAt` is a datetime taken from the change timestamp. Content fields are wiped. `_ver` shrinks to `id` (the creation marker, §3.5) and `*` (the delete version). `_traces` carry over as in §3.6. Sorting by `_ver.id` still places the tombstone at its creation point.
+`_deletedAt` is a datetime taken from the change timestamp. Content fields are wiped. `_ver` shrinks to `id` (the creation marker, §3.5) and `*` (the delete version). `_traces` carry over as in §3.6. A sort by `_ver.id` places the tombstone at its creation point, or lower when the delete is older than the create (§3.5).
 
 **Tombstones are sticky.** Every later modify on a tombstone is dropped regardless of version; the CRDT has no resurrection. An undelete feature belongs above the CRDT.
 
 The local writer sees the drop: a non-delete modify (upsert included) on a tombstone adds a whole-record rejection (`OpIndex -1`, `ErrRecordDeleted`, re-exported as `space.ErrRecordDeleted`) to the apply result. The creation-marker min rule still applies. Deleting a tombstone is not a rejection; repeated deletes are idempotent.
 
-Of two concurrent deletes, the one delivered first writes the tombstone and the other changes nothing, so `_deletedAt`, `_ver.*` and `_traces` are those of the first delivered delete and may differ between peers. A delete that reaches a tombstone can't be merged in: it skips `BeforeDelete`, whose author gate needs the creator stamp the tombstone no longer holds.
+Of two concurrent deletes, the one delivered first writes the tombstone. The other changes nothing, unless it carries `upsert` and is below the creation marker: it then lowers the marker and adds its `_traces` entry. So `_deletedAt`, `_ver.*` and `_traces` depend on which delete was delivered first and may differ between peers. A delete that reaches a tombstone can't be merged in: it skips `BeforeDelete`, whose author gate needs the creator stamp the tombstone no longer holds. For the same reason a delete carrying `upsert` lowers the marker of a tombstone even where `BeforeDelete` rejects it on a live or absent record, so under an author gate the marker then depends on delivery order. The SDK's writers send no delete with `upsert`.
 
 A dataset declared `DeleteBy: none` (user-datasets.md § Declaration vocabulary) never writes a tombstone: the local pre-flight refuses the delete with `ErrDatasetUndeletable` before the change exists, and apply drops one written elsewhere.
 
 ### 3.5 `_ver.id` creation-version marker
 
-`_ver.id` holds the version of the record's earliest upsert. Callers use it as an indexed creation-order key; chat datasets, for example, sort messages by `_ver.id` descending.
+`_ver.id` holds the lowest version among the record's upserts and the delete that wrote its tombstone. Callers use it as an indexed creation-order key; chat datasets, for example, sort messages by `_ver.id` descending.
 
 **Min rule.** Every upsert sets `_ver.id = min(current, incoming)`; the marker only moves down. Strict modifies leave it alone. A delete that writes a tombstone applies the rule too: the tombstone takes `min(current, delete version)`, or the delete version when the record is absent, and an older upsert can still lower it. `min` is commutative and associative, so peers that receive concurrent upserts in different orders converge on the causally earliest one.
 
 **Not a default.** Looking up an unenumerated field never falls back to `_ver.id`; it returns `""` unless a `*` applies. Per-field gating stays intact.
 
-**Across delete.** A tombstone keeps `_ver.id`, so a deleted record sorts where it was created. An upsert that hits the tombstone is still dropped, but lowers the marker when older, so peers that saw the delete first agree with peers that saw the upsert first. A delete below the marker, written by a peer that never saw the create, lowers it the same way. A delete that reaches a tombstone changes nothing (§3.4): when two concurrent deletes are both below every upsert, the marker is the version of the one delivered first.
+**Across delete.** A delete above the marker keeps it, so the deleted record sorts where it was created. A delete below the marker, written by a peer that never saw the create, lowers it; a tombstone written by a release that lacks this rule keeps the create's version until the object is rebuilt (versioning.md). An upsert that hits the tombstone is still dropped, but lowers the marker when older, so peers that saw the delete first agree with peers that saw the upsert first. A delete without `upsert` that reaches a tombstone changes nothing (§3.4): when the lower of two concurrent deletes is such a delete and is below every upsert, the marker depends on which of the two was delivered first.
 
 ### 3.6 `_traces` — trace-id correlation map
 
@@ -267,7 +269,7 @@ Gated like `$set`. When newer, removes the field and sets `_ver[path] = versionI
 ```
 - Skipped when `_ver[field] ≥ versionId`: a newer `$set`/`$unset` replaced the whole field.
 - Skipped when the field holds a non-array value.
-- Otherwise adds the element if absent. `_ver[field]` is not updated, so concurrent adds all land.
+- Otherwise adds the element if absent. `_ver[field]` is not updated, so concurrent adds all land. The element is appended, so peers that received concurrent adds in different orders hold the same elements in different order.
 
 ### 5.4 `$pull` (commutative)
 ```json
@@ -295,7 +297,7 @@ No payload; the id comes from `RecordChange.id`.
 
 - Absent record → a tombstone with `_deletedAt` from the change timestamp and `_ver = { "id": versionId, "*": versionId }`.
 - Live record → replaced by a tombstone with `_ver.id = min(existing, versionId)` (§3.5).
-- Tombstone → no-op.
+- Tombstone → no-op; with `upsert`, the min rule on `_ver.id` (§3.5).
 
 Tombstones are sticky (§3.4).
 
@@ -400,7 +402,9 @@ applyChange(change):
 applyRecord(id, rc, change):
     rec = records[id]
     if rc has a delete op:
-        if rec is tombstone: return                    // idempotent
+        if rec is tombstone:                           // idempotent
+            if rc.upsert: rec._ver.id = min(rec._ver.id, change.v)
+            return
         handler.BeforeDelete                           // error → reject record
         records[id] = tombstone(
             _deletedAt = change.timestamp,

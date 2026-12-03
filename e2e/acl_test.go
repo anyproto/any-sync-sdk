@@ -496,6 +496,9 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	joinerSp, err := joiner.Spaces().Get(ctx, sp.Id())
 	require.NoError(t, err, "Get must succeed once the join is accepted")
 
+	_, err = joiner.Spaces().Join(ctx, space.JoinRequest{Invite: token})
+	require.ErrorIs(t, err, space.ErrAlreadyMember, "a member joining again")
+
 	// Custody boundary: the invite key is recoverable only on the
 	// minting account's devices. The owner's listing carries it; the
 	// joiner sees the same record with Key nil — their account never

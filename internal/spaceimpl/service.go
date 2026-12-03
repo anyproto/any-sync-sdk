@@ -1921,10 +1921,12 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		// loads now and the row flips to active after the load — no
 		// request, no waiter, and no synced "joining" that would briefly
 		// misreport a member on the account's other devices. An active
-		// row keeps the error — it is a member asking to join again.
-		if !errors.Is(err, list.ErrInsufficientPermissions) || !exists ||
-			mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+		// row is a member asking to join again.
+		if !errors.Is(err, list.ErrInsufficientPermissions) || !exists {
 			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
+		}
+		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
 		}
 		s.clearLegacyJoinMarker(ctx, rec)
 		s.stopJoinWaiter(inv.SpaceId)
@@ -2168,10 +2170,12 @@ func (s *Service) JoinGuest(ctx context.Context, invite string) (space.Space, er
 		rejoin := rec.GuestKey != "" && rec.RemoteStatus == techspace.GuestDeletedRemoteStatus &&
 			rec.LocalStatus != techspace.StatusDeleted
 		if rec.IsDeleted() && !rejoin {
-			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q was deleted on this account (tombstones are sticky)", inv.SpaceId)
+			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q was deleted on this account (tombstones are sticky): %w",
+				inv.SpaceId, space.ErrSpaceDeleted)
 		}
 		if rec.GuestKey == "" {
-			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q is already tracked by this account — guest access would demote it", inv.SpaceId)
+			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q is already tracked by this account — guest access would demote it: %w",
+				inv.SpaceId, space.ErrAlreadyMember)
 		}
 		// Guest row already exists (another device joined, a prior
 		// attempt, or a guestDeleted row being re-added) — refresh the

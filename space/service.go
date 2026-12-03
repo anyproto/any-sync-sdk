@@ -99,6 +99,11 @@ var ErrSpaceUnknown = errors.New("unknown space")
 // and then call Get.
 var ErrJoinPending = errors.New("join pending owner approval")
 
+// ErrAlreadyMember is returned by Join when the account's row is active
+// and the ACL already grants it permissions, and by JoinGuest when the
+// account tracks the space outside guest mode.
+var ErrAlreadyMember = errors.New("already a member")
+
 // ErrJoinNotPending is returned by CancelJoin when there is no pending
 // join request to withdraw: the row is not StatusJoining, or the ACL
 // no longer holds the request because the owner already accepted it
@@ -189,7 +194,7 @@ type Service interface {
 	// surfaced as StatusDeleted) is revived: the request is posted again
 	// and the row returns to StatusJoining. A synced tombstone (Delete)
 	// is sticky and refused with ErrSpaceDeleted before anything reaches
-	// the network.
+	// the network. An active member joining again gets ErrAlreadyMember.
 	Join(ctx context.Context, req JoinRequest) (Space, error)
 
 	// CancelJoin withdraws this account's pending join request for
@@ -219,7 +224,9 @@ type Service interface {
 	// finishes in the background (resumed across restarts). The space is
 	// read-only for life: synced writes fail with ErrReadOnlySpace and
 	// Info reports OwnRole = PermissionGuest. Remove it with Delete
-	// (local drop — a guest cannot write to the ACL).
+	// (local drop — a guest cannot write to the ACL). A space the account
+	// tracks outside guest mode is refused with ErrAlreadyMember, a
+	// synced tombstone with ErrSpaceDeleted.
 	JoinGuest(ctx context.Context, invite string) (Space, error)
 
 	// Derive a deterministic space from the account keys. Used for

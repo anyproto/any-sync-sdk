@@ -257,7 +257,8 @@ contract of spec §8):
   (no creation marker yet). Convergent because an author's own
   create→delete is self-causally ordered: a delete arriving before
   its record's create can only be a non-author's, which both orderings
-  reject.
+  reject. A delete that reaches a tombstone is not gated
+  (crdt-spec.md §3.4).
 - **`DeleteBy: none` rejects every delete**, whoever wrote it and
   whether or not the record exists here, so no replica ever writes a
   tombstone for the dataset. It reads no record fact and needs no

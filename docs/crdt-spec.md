@@ -101,7 +101,7 @@ There is no `insert` op. `RecordChange.upsert` controls creation:
 
 A create is usually `upsert: true` with a multi-field `$set` (§5.1). Concurrent creates of one id merge per field through gating. Handler hooks see only the first one a replica applies as a create (`BeforeCreate`); a later one runs `BeforeModify`, so a create-only rule depends on arrival order ([user-datasets.md](user-datasets.md) § The IdRule: user contract).
 
-`delete` ignores the flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen.
+`delete` needs no flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen. A delete that carries the flag also applies the creation-marker min rule when it reaches a tombstone (§3.4).
 
 #### Empty record id
 
@@ -137,7 +137,7 @@ Delete keeps the record as a tombstone:
 
 The local writer sees the drop: a non-delete modify (upsert included) on a tombstone adds a whole-record rejection (`OpIndex -1`, `ErrRecordDeleted`, re-exported as `space.ErrRecordDeleted`) to the apply result. The creation-marker min rule still applies. Deleting a tombstone is not a rejection; repeated deletes are idempotent.
 
-Of two concurrent deletes, the one delivered first writes the tombstone and the other only applies the creation-marker min rule when it carries `upsert`, so `_deletedAt`, `_ver.*` and `_traces` are those of the first delivered delete and may differ between peers. A delete that reaches a tombstone can't be merged in: it skips `BeforeDelete`, whose author gate needs the creator stamp the tombstone no longer holds.
+Of two concurrent deletes, the one delivered first writes the tombstone. The other changes nothing, unless it carries `upsert` and is below the creation marker: it then lowers the marker and adds its `_traces` entry. So `_deletedAt`, `_ver.*` and `_traces` depend on which delete was delivered first and may differ between peers. A delete that reaches a tombstone can't be merged in: it skips `BeforeDelete`, whose author gate needs the creator stamp the tombstone no longer holds. For the same reason a delete carrying `upsert` lowers the marker of a tombstone even where `BeforeDelete` rejects it on a live or absent record, so under an author gate the marker then depends on delivery order. The SDK's writers send no delete with `upsert`.
 
 A dataset declared `DeleteBy: none` (user-datasets.md § Declaration vocabulary) never writes a tombstone: the local pre-flight refuses the delete with `ErrDatasetUndeletable` before the change exists, and apply drops one written elsewhere.
 
@@ -402,7 +402,9 @@ applyChange(change):
 applyRecord(id, rc, change):
     rec = records[id]
     if rc has a delete op:
-        if rec is tombstone: return                    // idempotent
+        if rec is tombstone:                           // idempotent
+            if rc.upsert: rec._ver.id = min(rec._ver.id, change.v)
+            return
         handler.BeforeDelete                           // error → reject record
         records[id] = tombstone(
             _deletedAt = change.timestamp,

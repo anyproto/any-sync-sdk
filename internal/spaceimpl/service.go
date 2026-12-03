@@ -1854,15 +1854,6 @@ func deriveOneToOneId(mySignKey crypto.PrivKey, peerPub crypto.PubKey) (string, 
 // public space.ErrJoinPending for errors.Is.
 var ErrJoinPending = fmt.Errorf("spaceimpl: %w", space.ErrJoinPending)
 
-// isMemberRole reports whether p is an ACL member's role.
-func isMemberRole(p space.Permission) bool {
-	switch p {
-	case space.PermissionOwner, space.PermissionAdmin, space.PermissionWriter, space.PermissionReader:
-		return true
-	}
-	return false
-}
-
 // Join sends a join request via the invite. v1 only supports
 // RequestToJoin invites — AnyoneCanJoin is deferred until any-sync
 // ships v2 of that invite type.
@@ -1921,13 +1912,13 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		Metadata:  joinMeta,
 	})
 	if err != nil {
-		// An active row is a member asking again. The network ACL decides;
-		// the ACL checks the invite first, so for an invite already gone
-		// the row's mirrored role does. Never before the network: a
-		// removed member's mirror can be stale, and a request must win.
+		// An active row is a member asking again, decided by the network
+		// ACL, never the device's mirror (stale for a member removed
+		// offline). The ACL checks the invite first, so a gone invite
+		// takes one more snapshot.
 		if exists && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive &&
 			(errors.Is(err, list.ErrInsufficientPermissions) ||
-				errors.Is(err, list.ErrNoSuchInvite) && isMemberRole(rec.OwnRole)) {
+				errors.Is(err, list.ErrNoSuchInvite) && s.resolveJoin(ctx, inv.SpaceId).granted) {
 			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
 		}
 		// The record builder refuses a request from an identity the ACL

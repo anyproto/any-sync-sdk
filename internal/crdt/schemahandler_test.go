@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -369,6 +370,42 @@ func TestSchemaHandler_DottedKeysNoBypass(t *testing.T) {
 	require.NotEmpty(t, res.Rejections)
 	rec := st.Get(ctx, shTestDS, "row-1")
 	assert.Nil(t, rec.Get("note", "x"))
+}
+
+// A nested $unset leaves an object at every ancestor of its path, so one
+// below a declared scalar or array is rejected in both op forms: the
+// declared value stays.
+func TestSchemaHandler_NestedUnsetNoReshape(t *testing.T) {
+	st := newSchemaHandlerController(t, shDecl())
+	a := &anyenc.Arena{}
+	shSeed(t, st)
+
+	res, err := st.ApplyChangeWithResult(ctx, shChange("v2", shAuthorB, 200, RecordChange{
+		Id: "row-1", Ops: []Op{{Type: OpAddToSet, Path: []string{"tags"}, Payload: a.NewString("x")}},
+	}))
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+
+	deep := a.NewObject()
+	deep.Set("note.x", a.NewTrue())
+	for i, op := range []Op{
+		{Type: OpUnset, Path: []string{"note", "x"}},
+		{Type: OpUnset, Path: []string{"tags", "0"}},
+		{Type: OpUnset, Payload: deep},
+	} {
+		res, err = st.ApplyChangeWithResult(ctx, shChange(fmt.Sprintf("v%d", 3+i), shAuthorB, int64(300+i), RecordChange{
+			Id: "row-1", Ops: []Op{op},
+		}))
+		require.NoError(t, err)
+		require.Lenf(t, res.Rejections, 1, "op %d", i)
+		assert.ErrorIs(t, res.Rejections[0].Err, ErrValidation)
+	}
+	assert.Error(t, st.handlers[shTestDS].(*SchemaHandler).preValidateExistingOp(&Op{Type: OpUnset, Payload: deep}))
+
+	rec := st.Get(ctx, shTestDS, "row-1")
+	assert.Equal(t, "n", string(rec.GetStringBytes("note")))
+	require.NotNil(t, rec.Get("tags"))
+	assert.Equal(t, anyenc.TypeArray, rec.Get("tags").Type())
 }
 
 // Convergence: every SchemaHandler verdict must be arrival-order

@@ -231,7 +231,9 @@ Enforcement:
   the controller's probe): mutability gate, value shapes, `modifyTime`
   bump on accepted mutable writes. Writes descending below the
   declared shape (under a scalar, into an undeclared closed-object
-  property) are rejected.
+  property) are rejected. So is a nested `$unset` there or under an
+  array: it would leave an object in place of the declared value
+  (crdt-spec.md §3.2).
 - **BeforeDelete**: the `DeleteBy: author` gate; under `DeleteBy: none`
   every delete is dropped.
 - **PreValidateMulti**: the strict local mirror with caller-readable

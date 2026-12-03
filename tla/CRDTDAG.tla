@@ -2,22 +2,28 @@
 (***************************************************************************)
 (* Causal-DAG delivery model for internal/crdt.                            *)
 (*                                                                         *)
-(* Models any-sync's prevIds invariant (crdt-spec.md §17): a receiver      *)
+(* Models any-sync's PreviousIds invariant (crdt-spec.md §17): a receiver  *)
 (* delivers change `v` only after every causal ancestor in `prevs[v]` has  *)
-(* been applied. Every non-root change descends from a creating root, so   *)
-(* strict modify-before-create is impossible.                              *)
+(* been applied.                                                           *)
 (*                                                                         *)
 (* Modes:                                                                  *)
-(*   - "dag_commutative": $inc on counter field "c", $addToSet + $set on   *)
-(*     set field "tags", $set/$unset on LWW field "name", and delete.      *)
-(*   - "dag_incgated":    includes $incGated on "c" (expected to violate   *)
-(*     InvUserContentConverges, reproducing crdt-spec.md §15.6).           *)
+(*   - "dag_disjoint":       root create + concurrent $inc (counter "c"),  *)
+(*                           $addToSet ("tags"), $set/$unset ("name"),     *)
+(*                           and delete.                                   *)
+(*   - "dag_mixed_set":      adds $set on "tags" racing $addToSet.         *)
+(*   - "dag_incgated":       $incGated on "c" (crdt-spec.md §15.6).        *)
+(*   - "dag_lifecycle":      absent record -> upsert, strict modify        *)
+(*                           (strictly requiring an upsert ancestor),      *)
+(*                           and SDK-style delete (upsert = FALSE).        *)
+(*   - "dag_lifecycle_wire": same, also allowing wire-level upsert=TRUE    *)
+(*                           on delete.                                    *)
 (***************************************************************************)
 EXTENDS CRDTModel
 
 CONSTANTS
-    NumChanges,     \* Total changes including root create (v = 1)
+    NumChanges,     \* Total changes in the DAG
     Mode            \* "dag_disjoint" | "dag_mixed_set" | "dag_incgated"
+                    \* | "dag_lifecycle" | "dag_lifecycle_wire"
 
 VARIABLES
     changes,        \* [1..NumChanges -> Change template]
@@ -61,6 +67,17 @@ IncGatedOps ==
     {IncGatedOp(<<"c">>, 1),
      IncGatedOp(<<"c">>, 2)}
 
+LifeModifyOps ==
+    {SetOp(<<k>>, ScalarVal(s)) : k \in Keys, s \in Scalars}
+    \cup {UnsetOp(<<k>>) : k \in Keys}
+
+LifecycleChanges(allowUpsertDelete) ==
+    {[upsert |-> u, ops |-> <<op>>, hasTrace |-> t] :
+        u \in {FALSE, TRUE}, op \in LifeModifyOps, t \in {FALSE, TRUE}}
+    \cup {[upsert |-> u, ops |-> <<DeleteOp>>, hasTrace |-> t] :
+        u \in (IF allowUpsertDelete THEN {FALSE, TRUE} ELSE {FALSE}),
+        t \in {FALSE, TRUE}}
+
 ChildBaseChanges ==
     CASE Mode = "dag_disjoint" ->
         {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] : op \in DisjointOps}
@@ -73,12 +90,30 @@ ChildBaseChanges ==
 ChangeAt(chs, v) ==
     [v |-> v, upsert |-> chs[v].upsert, ops |-> chs[v].ops, hasTrace |-> chs[v].hasTrace]
 
-\* Valid DAGs: root 1 has no parents; every v >= 2 depends at least on 1
-\* (directly or transitively via some non-empty subset of 1..(v-1)).
-ValidPrevs ==
+IsLifecycleMode == Mode \in {"dag_lifecycle", "dag_lifecycle_wire"}
+
+\* Transitive ancestors of node `v` in DAG `p` (where p[u] \subseteq 1..(u-1)).
+RECURSIVE Ancestors(_, _)
+Ancestors(p, v) ==
+    p[v] \cup UNION {Ancestors(p, u) : u \in p[v]}
+
+\* Rooted DAGs (v=1 is the creating root; every v >= 2 depends on 1).
+ValidRootedPrevs ==
     {p \in [1..NumChanges -> SUBSET (1..NumChanges)] :
         /\ p[1] = {}
         /\ \A v \in 2..NumChanges : p[v] /= {} /\ p[v] \subseteq 1..(v-1)}
+
+\* General DAGs (multiple concurrent creates/deletes can start at tree root).
+ValidGeneralPrevs ==
+    {p \in [1..NumChanges -> SUBSET (1..NumChanges)] :
+        \A v \in 1..NumChanges : p[v] \subseteq 1..(v-1)}
+
+\* any-sync causal rule: a strict modify (upsert=FALSE, non-delete) must have
+\* an upsert creator in its causal ancestry.
+StrictModifyHasCreator(chs, p) ==
+    \A v \in 1..NumChanges :
+        (~chs[v].upsert /\ ~HasDelete(chs[v].ops)) =>
+            \E u \in Ancestors(p, v) : chs[u].upsert /\ ~HasDelete(chs[u].ops)
 
 \* ---------------------------------------------------------------------------
 \* Canonical topological order: 1..NumChanges is always valid because
@@ -98,15 +133,30 @@ UserView(r) ==
       [] r.state = "tomb"   -> [state |-> "tomb"]
       [] r.state = "live"   -> [state |-> "live", doc |-> r.doc]
 
+CreationMarker(r) ==
+    IF r.state = "absent" THEN 0
+    ELSE IF IdField \in DOMAIN r.ver.m THEN r.ver.m[IdField].v
+    ELSE 0
+
+TracesView(r) ==
+    IF r.state = "absent" THEN EmptyMap ELSE r.traces
+
+CheckPaths == {<<k>> : k \in (Keys \cup {"u"})}
+
 \* ---------------------------------------------------------------------------
 \* State machine
 \* ---------------------------------------------------------------------------
 
 Init ==
-    /\ changes \in {f \in [1..NumChanges -> ({RootChange} \cup ChildBaseChanges)] :
-                        /\ f[1] = RootChange
-                        /\ \A v \in 2..NumChanges : f[v] \in ChildBaseChanges}
-    /\ prevs \in ValidPrevs
+    /\ IF IsLifecycleMode THEN
+           /\ changes \in [1..NumChanges -> LifecycleChanges(Mode = "dag_lifecycle_wire")]
+           /\ prevs \in ValidGeneralPrevs
+           /\ StrictModifyHasCreator(changes, prevs)
+       ELSE
+           /\ changes \in {f \in [1..NumChanges -> ({RootChange} \cup ChildBaseChanges)] :
+                               /\ f[1] = RootChange
+                               /\ \A v \in 2..NumChanges : f[v] \in ChildBaseChanges}
+           /\ prevs \in ValidRootedPrevs
     /\ applied = {}
     /\ rec = AbsentRec
 
@@ -129,13 +179,36 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* ---------------------------------------------------------------------------
-\* Invariants
+\* Invariants & Safety Properties
 \* ---------------------------------------------------------------------------
 
 InvUserContentConverges ==
     UserView(rec) = UserView(RefRec(changes, applied))
 
+InvVersionLookupConverges ==
+    LET ref == RefRec(changes, applied) IN
+    \A p \in CheckPaths : GetRecordVersion(rec, p) = GetRecordVersion(ref, p)
+
+InvCreationMarkerConverges ==
+    CreationMarker(rec) = CreationMarker(RefRec(changes, applied))
+
+InvTracesConverge ==
+    TracesView(rec) = TracesView(RefRec(changes, applied))
+
 InvIdempotent ==
     \A v \in applied : ApplyChange(rec, ChangeAt(changes, v)) = rec
+
+InvCompactionLossless ==
+    /\ CompactVersions(rec) = rec
+    /\ \A v \in 1..NumChanges :
+        LET u == ApplyChangeUncompacted(rec, ChangeAt(changes, v))
+            c == CompactVersions(u)
+        IN /\ (u.state = "absent" /\ c.state = "absent")
+              \/ (u.state /= "absent" /\ c.state /= "absent"
+                  /\ CollectVersionIds(u.ver) = CollectVersionIds(c.ver)
+                  /\ \A p \in CheckPaths : GetVersion(u.ver, p) = GetVersion(c.ver, p))
+
+PropStickyTombstone ==
+    [][rec.state = "tomb" => rec'.state = "tomb"]_vars
 
 =============================================================================

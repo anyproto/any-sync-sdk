@@ -18,7 +18,7 @@ EXTENDS CRDTModel
 
 CONSTANTS
     NumChanges,     \* Number of concurrent changes per scenario (e.g. 3 or 4)
-    Mode            \* "nested" | "nested_no_leaf_unset" | "deep" | "deep_set_only" | "lifecycle"
+    Mode            \* "nested" | "nested_no_leaf_unset" | "deep" | "deep_set_only"
 
 VARIABLES
     changes,        \* Function [1..NumChanges -> Change]
@@ -35,13 +35,11 @@ NestedPaths == {<<"a">>, <<"b">>, <<"u">>}
                \cup {<<"a", k>> : k \in (Keys \cup {"u"})}
 DeepPaths   == {<<"a">>, <<"a", "u">>, <<"a", "b">>, <<"a", "b", "u">>}
                \cup {<<"a", "b", k>> : k \in Keys}
-LifePaths   == {<<k>> : k \in (Keys \cup {"u"})}
 
 CheckPaths ==
     CASE Mode \in {"nested", "nested_no_leaf_unset"} -> NestedPaths
       [] Mode \in {"deep", "deep_set_only"}          -> DeepPaths
-      [] Mode = "lifecycle"                          -> LifePaths
-      [] OTHER                                       -> LifePaths
+      [] OTHER                                       -> NestedPaths
 
 \* Small scalar values used as $set payloads.
 ScalarVals == {ScalarVal(s) : s \in Scalars}
@@ -81,12 +79,6 @@ DeepOps ==
     \cup {UnsetOp(<<"a">>), UnsetOp(<<"a", "b">>)}
     \cup {UnsetOp(<<"a", "b", lk>>) : lk \in Keys}
 
-\* Mode "lifecycle": absent -> upsert/strict/delete/sticky tombstone/_ver.id/_traces.
-LifecycleOps ==
-    {SetOp(<<k>>, ScalarVal(s)) : k \in Keys, s \in Scalars}
-    \cup {UnsetOp(<<k>>) : k \in Keys}
-    \cup {DeleteOp}
-
 \* Change templates (version `v` is attached by index 1..NumChanges).
 BaseChanges ==
     CASE Mode = "nested" ->
@@ -99,18 +91,14 @@ BaseChanges ==
       [] Mode = "deep_set_only" ->
         {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] :
             op \in {o \in DeepOps : o.type = "$set"}}
-      [] Mode = "lifecycle" ->
-        {[upsert |-> u, ops |-> <<op>>, hasTrace |-> t] :
-            u \in {FALSE, TRUE}, op \in LifecycleOps, t \in {FALSE, TRUE}}
       [] OTHER -> {}
 
 ChangeAt(chs, v) ==
     [v |-> v, upsert |-> chs[v].upsert, ops |-> chs[v].ops, hasTrace |-> chs[v].hasTrace]
 
-\* Initial record before the concurrent changes arrive.
+\* Initial live record (all concurrent changes descend from its creating root).
 InitialRec ==
-    IF Mode = "lifecycle" THEN AbsentRec
-    ELSE LiveRec(EmptyObjVal, ObjVer(IdField :> StrVer(0)), EmptyMap)
+    LiveRec(EmptyObjVal, ObjVer(IdField :> StrVer(0)), EmptyMap)
 
 \* ---------------------------------------------------------------------------
 \* Canonical reference: apply subset S in sorted version order 1..NumChanges

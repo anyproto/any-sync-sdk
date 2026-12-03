@@ -1912,27 +1912,33 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		Metadata:  joinMeta,
 	})
 	if err != nil {
-		// An active row is a member asking again, decided by the network
-		// ACL, never the device's mirror (stale for a member removed
-		// offline). The ACL checks the invite first, so a gone invite
-		// takes one more snapshot.
-		if exists && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive &&
-			(errors.Is(err, list.ErrInsufficientPermissions) ||
-				errors.Is(err, list.ErrNoSuchInvite) && s.resolveJoin(ctx, inv.SpaceId).granted) {
-			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
-		}
 		// The record builder refuses a request from an identity the ACL
-		// already grants permissions: the account became a member by
-		// another route — accepted after a join from another device, or
-		// added directly — while this device's row still reads ended or
-		// pending. Nothing watches the ACL of an unloaded space, so this
-		// is the moment to notice: the account is a member, so the space
-		// loads now and the row flips to active after the load — no
-		// request, no waiter, and no synced "joining" that would briefly
-		// misreport a member on the account's other devices.
-		if !errors.Is(err, list.ErrInsufficientPermissions) || !exists {
+		// already grants permissions, but checks the invite first: for a
+		// gone invite one more snapshot says whether the account is a
+		// member. Decided by the network ACL, never the device's mirror
+		// (stale for a member removed offline).
+		member := errors.Is(err, list.ErrInsufficientPermissions)
+		if !member && exists && errors.Is(err, list.ErrNoSuchInvite) {
+			res := s.resolveJoin(ctx, inv.SpaceId)
+			if res.err != nil {
+				return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+			}
+			member = res.granted
+		}
+		if !member || !exists {
 			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
 		}
+		// An active row is a member asking again.
+		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
+		// Any other row: the account became a member by another route —
+		// accepted after a join from another device, or added directly —
+		// while this device's row still reads ended or pending. Nothing
+		// watches the ACL of an unloaded space, so this is the moment to
+		// notice: the space loads now and the row flips to active after the
+		// load — no request, no waiter, and no synced "joining" that would
+		// briefly misreport a member on the account's other devices.
 		s.clearLegacyJoinMarker(ctx, rec)
 		s.stopJoinWaiter(inv.SpaceId)
 		s.startJoinLoad(inv.SpaceId)

@@ -517,7 +517,13 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	assert.Nil(t, joinerInvs[0].Key, "non-minting account must not recover the invite key")
 
 	// A revoked invite from a member is ErrAlreadyMember, not ErrInviteNotFound.
+	// Waiting for the joiner to see the revoke keeps the join off the
+	// insufficient-permissions path.
 	require.NoError(t, sp.ACL().RevokeInvite(ctx, ownerInvs[0].RecordId))
+	require.Eventually(t, func() bool {
+		invs, iErr := joinerSp.Members().Invites(ctx)
+		return iErr == nil && len(invs) == 0
+	}, 60*time.Second, 500*time.Millisecond, "joiner never saw the revoke")
 	_, err = joiner.Spaces().Join(ctx, space.JoinRequest{Invite: token})
 	require.ErrorIs(t, err, space.ErrAlreadyMember, "a member joining again with a revoked invite")
 }

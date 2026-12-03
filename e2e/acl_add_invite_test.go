@@ -179,6 +179,17 @@ func TestE2E_DirectAdd_InboxInvite(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, space.StatusInviteDeclined, si.Status)
 
+	// A gone invite does not override the decline: only AcceptInvite does.
+	forgedKey, _, err := anySyncCryptoGenerate()
+	require.NoError(t, err)
+	forged, err := space.EncodeInvite(space.Invite{SpaceId: sp.Id(), InviteKey: forgedKey})
+	require.NoError(t, err)
+	_, err = carol.Spaces().Join(ctx, space.JoinRequest{Invite: forged})
+	require.ErrorIs(t, err, space.ErrInviteNotFound, "a forged token on a declined direct add")
+	si, ok = infoByID(t, ctx, carol, sp.Id())
+	require.True(t, ok)
+	assert.Equal(t, space.StatusInviteDeclined, si.Status, "a forged token must not reverse a decline")
+
 	// Decline is not terminal: Carol changes her mind and accepts.
 	_, err = carol.Spaces().AcceptInvite(ctx, sp.Id())
 	if err != nil {

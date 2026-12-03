@@ -195,9 +195,11 @@ the owner accepted meanwhile, the delete proceeds as for a member.
   boot) is probed by the controller's tick pass and reloaded when the ACL
   grants membership; the boot pass and the orphan-collection sweep keep
   its storage.
-- `Join` on a non-active row the network ACL already grants (not a 1-1,
-  which has no invites) loads the space without a new request; on an active row it returns
-  `ErrAlreadyMember`. Both hold whether or not the invite still stands.
+- `Join` on a non-active row the network ACL already grants loads the
+  space without a new request; on an active row it returns
+  `ErrAlreadyMember`. With a gone invite this holds for active, joining
+  and ended-join rows only: a direct-add or 1-1 row moves to active
+  through its own accept.
 
 **No handler transition rules for join values.** The space-index handler
 sees the local pre-op state at arrival and the CRDT is per-path LWW, so a

@@ -95,8 +95,9 @@ var ErrSpaceUnknown = errors.New("unknown space")
 
 // ErrJoinPending is returned by Join while the account's join request
 // awaits the owner (the row reads StatusJoining), and when the ACL
-// already grants a space whose row is not active (the space loads and
-// the row flips to StatusActive). JoinGuest returns it while a member
+// already grants a space whose row is not active: the space starts
+// loading and the row flips to StatusActive once it loads (after a
+// restart, Join again resumes it). JoinGuest returns it while a member
 // request is pending. Callers poll List for the status flip and then
 // call Get.
 var ErrJoinPending = errors.New("join pending owner approval")

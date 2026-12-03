@@ -184,7 +184,7 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	}
 
 	// Two contexts, generous timeouts — staging plus headsync waits.
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
 	mkSDK := func(name string) (*anysyncsdk.SDK, string) {

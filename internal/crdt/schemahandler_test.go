@@ -400,7 +400,10 @@ func TestSchemaHandler_NestedUnsetNoReshape(t *testing.T) {
 		require.Lenf(t, res.Rejections, 1, "op %d", i)
 		assert.ErrorIs(t, res.Rejections[0].Err, ErrValidation)
 	}
-	assert.Error(t, st.handlers[shTestDS].(*SchemaHandler).preValidateExistingOp(&Op{Type: OpUnset, Payload: deep}))
+	h := st.handlers[shTestDS].(*SchemaHandler)
+	assert.Error(t, h.preValidateExistingOp(&Op{Type: OpUnset, Payload: deep}))
+	assert.Error(t, h.preValidateExistingOp(&Op{Type: OpUnset, Path: []string{"tags", "0"}}))
+	assert.NoError(t, h.preValidateExistingOp(&Op{Type: OpUnset, Path: []string{"tags"}}))
 
 	rec := st.Get(ctx, shTestDS, "row-1")
 	assert.Equal(t, "n", string(rec.GetStringBytes("note")))
@@ -409,8 +412,9 @@ func TestSchemaHandler_NestedUnsetNoReshape(t *testing.T) {
 }
 
 // The nested-$unset check inside a closed object and on the create
-// path: a declared sub-key unsets, an undeclared one is rejected, and a
-// create carrying a reshaping $unset is dropped whole.
+// path: a key of the object unsets, declared or not; a path through an
+// undeclared key is rejected; a create carrying a reshaping $unset is
+// dropped whole.
 func TestSchemaHandler_NestedUnsetClosedObjectAndCreate(t *testing.T) {
 	ds := shDecl()
 	ds.Fields = append(ds.Fields, schema.Field{Id: "meta", MutableBy: schema.MutableByAnyone, Schema: &schema.Schema{
@@ -427,9 +431,9 @@ func TestSchemaHandler_NestedUnsetClosedObjectAndCreate(t *testing.T) {
 		return res
 	}
 	require.Empty(t, apply("v2", Op{Type: OpSet, Path: []string{"meta", "x"}, Payload: a.NewString("m")}).Rejections)
-	require.Len(t, apply("v3", Op{Type: OpUnset, Path: []string{"meta", "undeclared"}}).Rejections, 1)
+	require.Empty(t, apply("v3", Op{Type: OpUnset, Path: []string{"meta", "undeclared"}}).Rejections)
 	require.Len(t, apply("v4", Op{Type: OpUnset, Path: []string{"meta", "undeclared", "deep"}}).Rejections, 1)
-	assert.Equal(t, "m", string(st.Get(ctx, shTestDS, "row-1").GetStringBytes("meta", "x")))
+	assert.Equal(t, `{"x":"m"}`, st.Get(ctx, shTestDS, "row-1").Get("meta").String())
 	require.Empty(t, apply("v5", Op{Type: OpUnset, Path: []string{"meta", "x"}}).Rejections)
 	assert.Nil(t, st.Get(ctx, shTestDS, "row-1").Get("meta", "x"))
 

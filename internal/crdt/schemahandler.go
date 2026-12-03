@@ -623,23 +623,22 @@ func checkUnsetShape(rs *ruleSet, op *Op) error {
 
 // checkUnsetPath rejects a nested $unset that would reshape a declared
 // field. A landed nested $unset leaves an object at every ancestor of
-// its path, so one that descends below a scalar or an array, or through
-// a property a closed object doesn't declare, would replace the declared
-// value with an object.
+// its path, so an ancestor that is a scalar, an array, or a property a
+// closed object doesn't declare would end up holding an object.
 func checkUnsetPath(rs *ruleSet, path []string) error {
 	rule, ok := rs.rules[path[0]]
 	if !ok || rule.shape == nil {
 		return nil
 	}
-	s := rule.shape
-	for _, seg := range path[1:] {
+	s := rule.shape // shape of the ancestor path[i-1]
+	for i := 1; i < len(path); i++ {
 		if s.Kind != schema.KindObject {
 			return fmt.Errorf("%w: field %q: path descends below the declared shape", ErrValidation, strings.Join(path, "."))
 		}
-		if s.Properties == nil {
-			return nil // free shape: any layout below
+		if s.Properties == nil || i == len(path)-1 {
+			return nil // free shape below, or path[i] is the key to remove
 		}
-		next, ok := s.Properties[seg]
+		next, ok := s.Properties[path[i]]
 		if !ok {
 			return fmt.Errorf("%w: field %q: path descends below the declared shape", ErrValidation, strings.Join(path, "."))
 		}

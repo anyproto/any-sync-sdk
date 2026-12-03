@@ -49,12 +49,13 @@ func applyOrders(t *testing.T, orderA, orderB []Change) map[string]any {
 }
 
 // applyAllOrders applies prefix and then every permutation of concurrent
-// on fresh controllers, requires all final records to be equal, and
-// returns the converged record.
+// on fresh controllers, requires all final records to be equal, `_ver`
+// included, and returns the converged record without `_ver`.
 func applyAllOrders(t *testing.T, prefix []Change, concurrent ...Change) map[string]any {
 	t.Helper()
 	var (
 		ref     map[string]any
+		refVer  any
 		refPerm []int
 	)
 	var permute func(perm, rest []int)
@@ -73,12 +74,14 @@ func applyAllOrders(t *testing.T, prefix []Change, concurrent ...Change) map[str
 		for _, i := range perm {
 			require.NoError(t, st.ApplyChange(ctx, concurrent[i]))
 		}
-		got := canonicalRecord(st.Get(ctx, testDS, "r1"))
+		rec := st.Get(ctx, testDS, "r1")
+		got, gotVer := canonicalRecord(rec), anyencToGo(rec.Get(VersionsKey))
 		if ref == nil {
-			ref, refPerm = got, perm
+			ref, refVer, refPerm = got, gotVer, perm
 			return
 		}
 		require.Equalf(t, ref, got, "order %v diverged from order %v", perm, refPerm)
+		require.Equalf(t, refVer, gotVer, "_ver: order %v diverged from order %v", perm, refPerm)
 	}
 	all := make([]int, len(concurrent))
 	for i := range all {

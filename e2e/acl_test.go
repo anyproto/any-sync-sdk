@@ -515,6 +515,24 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	}, 60*time.Second, 2*time.Second, "joiner never saw the invite record")
 	assert.Equal(t, ownerInvs[0].RecordId, joinerInvs[0].RecordId)
 	assert.Nil(t, joinerInvs[0].Key, "non-minting account must not recover the invite key")
+
+	// Once the role is mirrored, a member is refused before the network:
+	// a revoked invite gets ErrAlreadyMember, not ErrInviteNotFound.
+	require.Eventually(t, func() bool {
+		infos, lErr := joiner.Spaces().List(ctx)
+		if lErr != nil {
+			return false
+		}
+		for _, info := range infos {
+			if info.Id == sp.Id() {
+				return info.OwnRole == space.PermissionWriter
+			}
+		}
+		return false
+	}, 30*time.Second, 250*time.Millisecond, "joiner's own role never mirrored")
+	require.NoError(t, sp.ACL().RevokeInvite(ctx, ownerInvs[0].RecordId))
+	_, err = joiner.Spaces().Join(ctx, space.JoinRequest{Invite: token})
+	require.ErrorIs(t, err, space.ErrAlreadyMember, "a member joining again with a revoked invite")
 }
 
 // TestSDK_Spaces_Derive verifies the deterministic-derive surface:

@@ -1907,6 +1907,16 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		return nil, fmt.Errorf("spaceimpl: Join: space %q is a guest-mode space on this account; a member upgrade in place is %w",
 			inv.SpaceId, space.ErrUnsupported)
 	}
+	// A member asking again is refused on the mirrored role, before the
+	// network: a revoked invite or no connection gets the same answer. A
+	// removed member's role reads none; a role not mirrored yet is left
+	// to RequestJoin below.
+	if exists && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+		switch rec.OwnRole {
+		case space.PermissionOwner, space.PermissionAdmin, space.PermissionWriter, space.PermissionReader:
+			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
+	}
 	aclHeadId, err := jc.RequestJoin(ctx, inv.SpaceId, list.RequestJoinPayload{
 		InviteKey: inv.InviteKey,
 		Metadata:  joinMeta,

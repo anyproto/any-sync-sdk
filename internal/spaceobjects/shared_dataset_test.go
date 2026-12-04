@@ -35,7 +35,7 @@ func sharedDatasetStore(t *testing.T) (context.Context, *Store, string, string) 
 	seedSharedDatasetDefs(t, ctx, db, catTypeId, "samples", "a")
 	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "b")
 
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 	return ctx, store, types.CollectionName(catTypeId, "samples"), types.CollectionName(catTypeId, "notes")
 }
@@ -289,7 +289,7 @@ func TestSharedDataset_PurgeCoversARemovedDefinition(t *testing.T) {
 	require.NoError(t, store.purgeObject(ctx, "obj1"))
 	assert.Equal(t, []string{"obj2/r1"}, collectionIds(t, ctx, coll))
 
-	fresh := NewStore(nil, store.db, nil, "spaceA", nil, nil, nil, nil)
+	fresh := NewStore(StoreConfig{DB: store.db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = fresh.Close() })
 	require.NoError(t, fresh.purgeObject(ctx, "obj2"))
 	assert.Equal(t, []string{"obj2/r1"}, collectionIds(t, ctx, coll))
@@ -325,7 +325,7 @@ func TestSharedDataset_PurgeInChunks(t *testing.T) {
 	// Every apply persists the object's _meta row with its rows.
 	metaColl, err := store.metaCollection(ctx)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(tx.Context(), metaColl, "obj1", 1, 1, nil, store.spaceId))
+	require.NoError(t, crdt.WriteMetaRow(tx.Context(), metaColl, crdt.MetaWrite{ObjectId: "obj1", SpaceId: store.spaceId, MaxAddSeq: 1, MaxApplySeq: 1}))
 	require.NoError(t, tx.Commit())
 
 	all := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
@@ -387,14 +387,14 @@ func TestSharedDataset_ReindexKeepsLocalValues(t *testing.T) {
 	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
 	seedSharedDatasetDefs(t, ctx, db, catTypeId, "samples", "a")
 	seedFieldDef(t, ctx, db, catTypeId, "samples", "seen", "boolean", "local", "a9")
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 	samples := types.CollectionName(catTypeId, "samples")
 
 	setSeen := func(ctrl *crdt.Controller, objectId string) {
 		a := &anyenc.Arena{}
 		ch := crdt.Change{
-			ObjectId: objectId, Dataset: samples, DataVersion: "dv", Timestamp: 1, Local: true,
+			ObjectId: objectId, Dataset: samples, DataVersion: "dv", Timestamp: 1, Route: crdt.RouteLocal,
 			Records: []crdt.RecordChange{{Id: "r1", Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"seen"}, Payload: a.NewTrue()}}}},
 		}
 		ch.VersionId = ctrl.NextLocalVersion(ctx, &ch)
@@ -448,10 +448,18 @@ func TestSharedDataset_RegistrationVersion(t *testing.T) {
 
 	meta, err := store.db.Collection(ctx, crdt.MetaCollectionName)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(ctx, meta, "obj1", 1, 0,
-		map[string]int{samples: crdt.SchemaHandlerVersion, notes: crdt.SchemaHandlerVersion}, "spaceA"))
-	require.NoError(t, crdt.PersistMeta(ctx, meta, "obj2", 1, 0,
-		map[string]int{samples: regs[samples].Version, notes: crdt.SchemaHandlerVersion}, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, meta, crdt.MetaWrite{
+		ObjectId:        "obj1",
+		SpaceId:         "spaceA",
+		MaxAddSeq:       1,
+		HandlerVersions: map[string]int{samples: crdt.SchemaHandlerVersion, notes: crdt.SchemaHandlerVersion},
+	}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, meta, crdt.MetaWrite{
+		ObjectId:        "obj2",
+		SpaceId:         "spaceA",
+		MaxAddSeq:       1,
+		HandlerVersions: map[string]int{samples: regs[samples].Version, notes: crdt.SchemaHandlerVersion},
+	}))
 
 	c1, err := store.newController(ctx, "obj1")
 	require.NoError(t, err)

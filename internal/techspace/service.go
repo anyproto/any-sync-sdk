@@ -147,7 +147,7 @@ func (s *Service) Open(ctx context.Context) error {
 		}
 	}
 
-	s.store = spaceobjects.NewStoreWithConfig(spaceobjects.StoreConfig{
+	s.store = spaceobjects.NewStore(spaceobjects.StoreConfig{
 		App:            s.app,
 		DB:             s.db,
 		SignKey:        keys.SignKey,

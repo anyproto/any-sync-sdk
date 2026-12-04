@@ -226,7 +226,7 @@ func TestCompact_NoopOnEmpty(t *testing.T) {
 	arena := &anyenc.Arena{}
 	rec := arena.NewObject()
 	rec.Set(IdField, arena.NewString("rec"))
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	// No _ver to compact — must not create one.
 	assert.Nil(t, rec.Get(VersionsKey))
 }
@@ -237,7 +237,7 @@ func TestCompact_NoopOnCanonicalRoot(t *testing.T) {
 		IdField:    "v1",
 		defaultKey: "v1",
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	// Already in canonical {id, *} shape — leave untouched.
 	o := rec.Get(VersionsKey)
 	require.NotNil(t, o)
@@ -258,7 +258,7 @@ func TestCompact_NoopOnTombstone(t *testing.T) {
 		"name":   "v9",
 		"author": "v9",
 	}))
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	o := rec.Get(VersionsKey)
 	require.NotNil(t, o)
 	assert.Equal(t, 3, o.GetObject().Len(), "tombstone _ver must not be touched")
@@ -272,7 +272,7 @@ func TestCompact_NoRootFactor_SharedVersionsStayExplicit(t *testing.T) {
 		"kind":     "v1",
 		"propId":   "v1",
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	// Shared versions are NOT factored into `*` — no write ever claimed
 	// authority over unenumerated fields, so inventing a default would
 	// gate out concurrent older writes to fresh fields (divergence).
@@ -296,7 +296,7 @@ func TestCompact_NoRootFactor_OutlierUnaffected(t *testing.T) {
 		"spaceId":   "v1",
 		"name":      "v9",
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	o := rec.Get(VersionsKey)
 	require.NotNil(t, o)
 	// Nothing factored; every field keeps its explicit version.
@@ -313,7 +313,7 @@ func TestCompact_NoRootFactorOnSingleNonIdSibling(t *testing.T) {
 		IdField: "v1",
 		"name":  "v2",
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	// Only one non-id sibling — no factoring (would change semantics for
 	// unenumerated fields without any supporting evidence).
 	o := rec.Get(VersionsKey)
@@ -331,7 +331,7 @@ func TestCompact_RootStar_DropsOnlyEntriesEqualToDefault(t *testing.T) {
 		"b":        "v9",
 		"c":        "v5", // equal to the default — redundant, lookup unchanged
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	o := rec.Get(VersionsKey)
 	require.NotNil(t, o)
 	assert.Equal(t, VersionId("v5"), VersionId(o.Get(defaultKey).GetStringBytes()))
@@ -353,7 +353,7 @@ func TestCompact_SubtreeAllSameWithoutStarStaysExpanded(t *testing.T) {
 			"pos":      "v5",
 		},
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	o := rec.Get(VersionsKey)
 	require.NotNil(t, o)
 	// No `*` at nav — the three leaf writes never claimed nav's other
@@ -377,7 +377,7 @@ func TestCompact_SubtreeMixedNotCollapsed(t *testing.T) {
 			"name":        "v3", // mixed — must stay expanded
 		},
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	any := rec.Get(VersionsKey).Get("any")
 	require.NotNil(t, any)
 	assert.Equal(t, anyenc.TypeObject, any.Type())
@@ -397,7 +397,7 @@ func TestCompact_SubtreeSingleEntryNotCollapsed(t *testing.T) {
 			},
 		},
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	a := rec.Get(VersionsKey).Get("a")
 	require.NotNil(t, a)
 	assert.Equal(t, anyenc.TypeObject, a.Type())
@@ -418,7 +418,7 @@ func TestCompact_SubtreeWithStarCollapsesEvenSingleEntry(t *testing.T) {
 			"color":    "v5",
 		},
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	meta := rec.Get(VersionsKey).Get("meta")
 	require.NotNil(t, meta)
 	assert.Equal(t, anyenc.TypeString, meta.Type())
@@ -438,7 +438,7 @@ func TestCompact_BottomUpCascades(t *testing.T) {
 			"y":        map[string]any{defaultKey: "v5", "a": "v5", "b": "v5"},
 		},
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	outer := rec.Get(VersionsKey).Get("outer")
 	require.NotNil(t, outer)
 	assert.Equal(t, anyenc.TypeString, outer.Type())
@@ -451,7 +451,7 @@ func TestCompact_BottomUpCascades(t *testing.T) {
 			"y": map[string]any{"a": "v5", "b": "v5"},
 		},
 	})
-	compactVersions(arena, rec2)
+	compactVersions(rec2)
 	outer2 := rec2.Get(VersionsKey).Get("outer")
 	require.NotNil(t, outer2)
 	assert.Equal(t, anyenc.TypeObject, outer2.Type())
@@ -472,10 +472,10 @@ func TestCompact_Idempotent(t *testing.T) {
 			"parentId": "v5",
 		},
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	first := encodeVer(t, rec)
-	compactVersions(arena, rec)
-	compactVersions(arena, rec)
+	compactVersions(rec)
+	compactVersions(rec)
 	second := encodeVer(t, rec)
 	assert.Equal(t, first, second, "compactVersions must be idempotent")
 }
@@ -497,7 +497,7 @@ func TestCompact_PreservesIdAlwaysExplicit(t *testing.T) {
 		"a":     "v1",
 		"b":     "v1",
 	})
-	compactVersions(arena, rec)
+	compactVersions(rec)
 	o := rec.Get(VersionsKey)
 	require.NotNil(t, o)
 	// _ver.id stays as an explicit string entry, never factored into `*`.

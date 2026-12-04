@@ -12,15 +12,15 @@ func TestQueryChangedObjects_FiltersBySpaceAndSince(t *testing.T) {
 	require.NoError(t, EnsureMetaIndexes(ctx, coll))
 
 	// Space A objects at various AddSeqs.
-	require.NoError(t, PersistMeta(ctx, coll, "a1", 5, 5, nil, "spaceA"))
-	require.NoError(t, PersistMeta(ctx, coll, "a2", 12, 12, nil, "spaceA"))
-	require.NoError(t, PersistMeta(ctx, coll, "a3", 20, 20, nil, "spaceA"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "a1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "a2", SpaceId: "spaceA", MaxAddSeq: 12, MaxApplySeq: 12}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "a3", SpaceId: "spaceA", MaxAddSeq: 20, MaxApplySeq: 20}))
 	// A different space — must never leak into spaceA results.
-	require.NoError(t, PersistMeta(ctx, coll, "b1", 99, 99, nil, "spaceB"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "b1", SpaceId: "spaceB", MaxAddSeq: 99, MaxApplySeq: 99}))
 	// The per-space watermark row (keyed space:<id>, no `sp`) — excluded.
 	require.NoError(t, PersistSpaceMaxAddSeq(ctx, coll, "spaceA", 1000))
 
-	got, err := QueryChangedObjects(ctx, coll, "spaceA", 10, 0)
+	got, err := QueryChangedObjects(ctx, coll, ChangedObjectsQuery{SpaceId: "spaceA", Since: 10})
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	// Ordered ascending by ApplySeq.
@@ -33,17 +33,17 @@ func TestQueryChangedObjects_PaginatesByAddSeq(t *testing.T) {
 	require.NoError(t, EnsureMetaIndexes(ctx, coll))
 
 	for i, id := range []string{"o1", "o2", "o3", "o4"} {
-		require.NoError(t, PersistMeta(ctx, coll, id, uint64((i+1)*10), uint64((i+1)*10), nil, "s"))
+		require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: id, SpaceId: "s", MaxAddSeq: uint64((i + 1) * 10), MaxApplySeq: uint64((i + 1) * 10)}))
 	}
 
-	page1, err := QueryChangedObjects(ctx, coll, "s", 0, 2)
+	page1, err := QueryChangedObjects(ctx, coll, ChangedObjectsQuery{SpaceId: "s", Limit: 2})
 	require.NoError(t, err)
 	require.Len(t, page1, 2)
 	assert.Equal(t, "o1", page1[0].ObjectId)
 	assert.Equal(t, "o2", page1[1].ObjectId)
 
 	// Resume from the last ApplySeq of page1.
-	page2, err := QueryChangedObjects(ctx, coll, "s", page1[1].ApplySeq, 2)
+	page2, err := QueryChangedObjects(ctx, coll, ChangedObjectsQuery{SpaceId: "s", Since: page1[1].ApplySeq, Limit: 2})
 	require.NoError(t, err)
 	require.Len(t, page2, 2)
 	assert.Equal(t, "o3", page2[0].ObjectId)
@@ -56,10 +56,10 @@ func TestQueryChangedObjects_SkipsUnscopedRows(t *testing.T) {
 
 	// A row written before space-scoping (no `sp`) — invisible until its
 	// next change backfills the field (lazy "index from now on").
-	require.NoError(t, PersistMeta(ctx, coll, "legacy", 50, 50, nil, ""))
-	require.NoError(t, PersistMeta(ctx, coll, "scoped", 60, 60, nil, "s"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "legacy", MaxAddSeq: 50, MaxApplySeq: 50}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "scoped", SpaceId: "s", MaxAddSeq: 60, MaxApplySeq: 60}))
 
-	got, err := QueryChangedObjects(ctx, coll, "s", 0, 0)
+	got, err := QueryChangedObjects(ctx, coll, ChangedObjectsQuery{SpaceId: "s"})
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, "scoped", got[0].ObjectId)
@@ -73,9 +73,9 @@ func TestMaxObjectApplySeq(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(0), got, "empty space")
 
-	require.NoError(t, PersistMeta(ctx, coll, "o1", 10, 10, nil, "s"))
-	require.NoError(t, PersistMeta(ctx, coll, "o2", 35, 35, nil, "s"))
-	require.NoError(t, PersistMeta(ctx, coll, "other", 99, 99, nil, "otherSpace"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "o1", SpaceId: "s", MaxAddSeq: 10, MaxApplySeq: 10}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "o2", SpaceId: "s", MaxAddSeq: 35, MaxApplySeq: 35}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "other", SpaceId: "otherSpace", MaxAddSeq: 99, MaxApplySeq: 99}))
 
 	got, err = MaxObjectApplySeq(ctx, coll, "s")
 	require.NoError(t, err)
@@ -89,16 +89,16 @@ func TestBackfillApplySeq(t *testing.T) {
 	require.NoError(t, EnsureMetaIndexes(ctx, coll))
 
 	// Legacy rows: addSeq only (pre-applySeq schema).
-	require.NoError(t, PersistMeta(ctx, coll, "old1", 5, 0, nil, "s"))
-	require.NoError(t, PersistMeta(ctx, coll, "old2", 9, 0, nil, "s"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "old1", SpaceId: "s", MaxAddSeq: 5}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "old2", SpaceId: "s", MaxAddSeq: 9}))
 	// A post-applySeq row — backfill must not touch it.
-	require.NoError(t, PersistMeta(ctx, coll, "new1", 3, 12, nil, "s"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "new1", SpaceId: "s", MaxAddSeq: 3, MaxApplySeq: 12}))
 	// Another space's legacy row — out of scope.
-	require.NoError(t, PersistMeta(ctx, coll, "other", 50, 0, nil, "other"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "other", SpaceId: "other", MaxAddSeq: 50}))
 
 	require.NoError(t, BackfillApplySeq(ctx, coll, "s"))
 
-	got, err := QueryChangedObjects(ctx, coll, "s", 0, 0)
+	got, err := QueryChangedObjects(ctx, coll, ChangedObjectsQuery{SpaceId: "s"})
 	require.NoError(t, err)
 	require.Len(t, got, 3)
 	assert.Equal(t, ObjectSeq{ObjectId: "old1", ApplySeq: 5}, got[0])
@@ -111,12 +111,12 @@ func TestBackfillApplySeq(t *testing.T) {
 
 	// Idempotent — the flag short-circuits, values unchanged.
 	require.NoError(t, BackfillApplySeq(ctx, coll, "s"))
-	again, err := QueryChangedObjects(ctx, coll, "s", 0, 0)
+	again, err := QueryChangedObjects(ctx, coll, ChangedObjectsQuery{SpaceId: "s"})
 	require.NoError(t, err)
 	assert.Equal(t, got, again)
 
 	// The other space stays unbackfilled until its own call.
-	other, err := QueryChangedObjects(ctx, coll, "other", 0, 0)
+	other, err := QueryChangedObjects(ctx, coll, ChangedObjectsQuery{SpaceId: "other"})
 	require.NoError(t, err)
 	assert.Empty(t, other)
 }

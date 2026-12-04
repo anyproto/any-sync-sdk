@@ -94,85 +94,149 @@ func EnsureMetaIndexes(ctx context.Context, coll anystore.Collection) error {
 // SpaceMetaKey returns the _meta document id for a space's row.
 func SpaceMetaKey(spaceId string) string { return spaceMetaKeyPrefix + spaceId }
 
-// LoadMeta reads the per-object metadata from the _meta collection.
-// Returns zero values if the document doesn't exist yet.
-func LoadMeta(ctx context.Context, coll anystore.Collection, objectId string) (maxAddSeq, maxApplySeq uint64, handlerVersions map[string]int, err error) {
-	v, err := loadMetaRow(ctx, coll, objectId)
-	if err != nil || v == nil {
-		return 0, 0, nil, err
-	}
-	maxAddSeq, maxApplySeq, handlerVersions = decodeMetaRow(v)
-	return maxAddSeq, maxApplySeq, handlerVersions, nil
+// ReindexLocalAction controls how WriteMetaRow updates the rl field.
+type ReindexLocalAction uint8
+
+const (
+	// ReindexLocalKeep leaves any existing rl field untouched.
+	ReindexLocalKeep ReindexLocalAction = iota
+	// ReindexLocalSet overwrites rl with MetaWrite.ReindexLeaves.
+	ReindexLocalSet
+	// ReindexLocalClear removes the rl field.
+	ReindexLocalClear
+)
+
+// MetaRow represents the decoded state of a per-object document in _meta.
+type MetaRow struct {
+	ObjectId        string
+	SpaceId         string
+	MaxAddSeq       uint64
+	MaxApplySeq     uint64
+	Deleted         bool
+	ReindexPending  bool
+	HandlerVersions map[string]int
+	ReindexLeaves   []LocalLeaf
 }
 
-// loadMetaRow reads one _meta row; nil (no error) when it doesn't exist.
-// The returned value is only valid until the next call on the collection.
-func loadMetaRow(ctx context.Context, coll anystore.Collection, objectId string) (*anyenc.Value, error) {
+// MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched.
+type MetaWrite struct {
+	ObjectId        string
+	SpaceId         string
+	MaxAddSeq       uint64
+	MaxApplySeq     uint64
+	HandlerVersions map[string]int
+	ReindexLeaves   []LocalLeaf
+	LocalAction     ReindexLocalAction
+}
+
+// ReadMetaRow loads and decodes one per-object _meta row.
+func ReadMetaRow(ctx context.Context, coll anystore.Collection, objectId string) (row MetaRow, ok bool, err error) {
 	doc, err := coll.FindId(ctx, objectId)
 	if err != nil {
 		if errors.Is(err, anystore.ErrDocNotFound) {
-			return nil, nil
+			return MetaRow{}, false, nil
 		}
-		return nil, err
+		return MetaRow{}, false, err
 	}
-	return doc.Value(), nil
+	row = DecodeMetaRow(doc.Value())
+	if row.ObjectId == "" {
+		row.ObjectId = objectId
+	}
+	return row, true, nil
 }
 
-func decodeMetaRow(v *anyenc.Value) (maxAddSeq, maxApplySeq uint64, handlerVersions map[string]int) {
-	maxAddSeq = uint64(v.GetInt(metaAddSeqKey))
-	maxApplySeq = uint64(v.GetInt(metaApplySeqKey))
+// DecodeMetaRow decodes a _meta document value into a MetaRow.
+func DecodeMetaRow(v *anyenc.Value) (row MetaRow) {
+	if v == nil {
+		return row
+	}
+	row.ObjectId = v.GetString(IdField)
+	row.SpaceId = v.GetString(metaSpaceIdKey)
+	decodeMetaCore(v, &row)
+	return row
+}
+
+func decodeMetaCore(v *anyenc.Value, row *MetaRow) {
+	row.MaxAddSeq = uint64(v.GetInt(metaAddSeqKey))
+	row.MaxApplySeq = uint64(v.GetInt(metaApplySeqKey))
+	row.Deleted = v.GetBool(metaDeletedKey)
 	if hv := v.Get(metaHandlerVersionsKey); hv != nil && hv.Type() == anyenc.TypeObject {
-		handlerVersions = make(map[string]int)
-		obj, _ := hv.Object()
-		obj.Visit(func(k []byte, vv *anyenc.Value) {
-			if vv.Type() == anyenc.TypeNumber {
-				handlerVersions[string(k)] = vv.GetInt()
-			}
-		})
+		row.HandlerVersions = make(map[string]int)
+		decodeHandlerVersionsInto(hv, row.HandlerVersions)
 	}
-	return maxAddSeq, maxApplySeq, handlerVersions
+	if rl := v.Get(metaReindexLocalKey); rl != nil {
+		row.ReindexPending = true
+		row.ReindexLeaves = decodeLocalLeaves(rl)
+	}
 }
 
-// PersistMeta writes per-object metadata to the _meta collection. Call
-// inside the same WriteTx as the record mutations for atomicity.
-//
-// spaceId scopes the row for the change-index query; pass "" to leave it
-// unset (unit tests without a space). An unset row is
-// invisible to QueryChangedObjects, which is the accepted lazy-backfill
-// behaviour.
-func PersistMeta(ctx context.Context, coll anystore.Collection, objectId string, maxAddSeq, maxApplySeq uint64, handlerVersions map[string]int, spaceId string) error {
-	return persistMeta(ctx, coll, objectId, maxAddSeq, maxApplySeq, handlerVersions, spaceId, nil)
+func decodeHandlerVersionsInto(hv *anyenc.Value, dst map[string]int) {
+	if hv == nil || hv.Type() != anyenc.TypeObject {
+		return
+	}
+	obj, _ := hv.Object()
+	obj.Visit(func(k []byte, vv *anyenc.Value) {
+		if vv.Type() == anyenc.TypeNumber {
+			dst[string(k)] = vv.GetInt()
+		}
+	})
 }
 
-// persistMeta is PersistMeta with an optional extra mutation applied to
-// the row in the same upsert — the re-index path uses it to write and
-// clear its captured local leaves atomically with the watermark.
-//
-// The applySeq watermark only moves up: a purge stamps the row from
-// outside the controller (PersistDeletionMark), and a rebuild that
-// started from an older value must not take that stamp back.
-func persistMeta(ctx context.Context, coll anystore.Collection, objectId string, maxAddSeq, maxApplySeq uint64, handlerVersions map[string]int, spaceId string, extra func(a *anyenc.Arena, v *anyenc.Value)) error {
+type metaCoreStamp struct {
+	maxAdd   int
+	maxApply uint64
+	spaceId  string
+	hv       map[string]int
+}
+
+func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
+	v.Set(metaAddSeqKey, a.NewNumberInt(s.maxAdd))
+	// Monotonic: a purge stamps applySeq via PersistDeletionMark and a rebuild must not regress it.
+	if s.maxApply > uint64(v.GetInt(metaApplySeqKey)) {
+		v.Set(metaApplySeqKey, a.NewNumberInt(int(s.maxApply)))
+	}
+	if s.spaceId != "" {
+		v.Set(metaSpaceIdKey, a.NewString(s.spaceId))
+	}
+	if len(s.hv) > 0 {
+		hv := a.NewObject()
+		for name, ver := range s.hv {
+			hv.Set(name, a.NewNumberInt(ver))
+		}
+		v.Set(metaHandlerVersionsKey, hv)
+	}
+}
+
+// WriteMetaRow upserts a per-object _meta row inside the record WriteTx.
+// Empty SpaceId leaves sp unset, Deleted is untouched, and MaxApplySeq is monotonic.
+func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) error {
+	core := metaCoreStamp{
+		maxAdd:   int(w.MaxAddSeq),
+		maxApply: w.MaxApplySeq,
+		spaceId:  w.SpaceId,
+		hv:       w.HandlerVersions,
+	}
+	if w.LocalAction == ReindexLocalKeep {
+		mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+			core.apply(a, v)
+			return v, true, nil
+		})
+		_, err := coll.UpsertId(ctx, w.ObjectId, mod)
+		return err
+	}
+	action := w.LocalAction
+	leaves := w.ReindexLeaves
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
-		v.Set(metaAddSeqKey, a.NewNumberInt(int(maxAddSeq)))
-		if maxApplySeq > uint64(v.GetInt(metaApplySeqKey)) {
-			v.Set(metaApplySeqKey, a.NewNumberInt(int(maxApplySeq)))
-		}
-		if spaceId != "" {
-			v.Set(metaSpaceIdKey, a.NewString(spaceId))
-		}
-		if len(handlerVersions) > 0 {
-			hv := a.NewObject()
-			for name, ver := range handlerVersions {
-				hv.Set(name, a.NewNumberInt(ver))
-			}
-			v.Set(metaHandlerVersionsKey, hv)
-		}
-		if extra != nil {
-			extra(a, v)
+		core.apply(a, v)
+		switch action {
+		case ReindexLocalSet:
+			v.Set(metaReindexLocalKey, encodeLocalLeaves(a, leaves))
+		case ReindexLocalClear:
+			v.Del(metaReindexLocalKey)
 		}
 		return v, true, nil
 	})
-	_, err := coll.UpsertId(ctx, objectId, mod)
+	_, err := coll.UpsertId(ctx, w.ObjectId, mod)
 	return err
 }
 
@@ -196,35 +260,25 @@ type ObjectSeq struct {
 	Deleted  bool
 }
 
-// QueryChangedObjects returns the objects in spaceId whose persisted max
-// applySeq exceeds `since`, ordered ascending so the caller can page by
-// passing the last returned ApplySeq as the next `since`. limit<=0
-// means no cap. Backs the change-index "what changed" pull path.
-//
-// Keyed on applySeq (not AddSeq) so non-DAG mutations — the account
-// mirror's injected applies and device-local writes — surface to
-// consumers; legacy rows are seeded applySeq := addSeq by
-// BackfillApplySeq, keeping pre-existing cursors on one axis.
-//
-// The spaceId filter naturally excludes the `space:<id>` watermark rows
-// (no `sp` field) and per-object rows written before space-scoping.
-func QueryChangedObjects(ctx context.Context, coll anystore.Collection, spaceId string, since uint64, limit int) ([]ObjectSeq, error) {
-	filter, err := query.ParseCondition(map[string]any{
-		metaSpaceIdKey:  spaceId,
-		metaApplySeqKey: map[string]any{"$gt": int(since)},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("crdt: build changed-objects filter: %w", err)
+// ChangedObjectsQuery specifies a paged scan of changed objects (Limit <= 0 means uncapped; rows without sp are excluded).
+type ChangedObjectsQuery struct {
+	SpaceId string
+	Since   uint64
+	Limit   int
+}
+
+// QueryChangedObjects returns objects in q.SpaceId with applySeq > q.Since in ascending order.
+// Page with the last ApplySeq; space: rows are excluded.
+func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q ChangedObjectsQuery) ([]ObjectSeq, error) {
+	filter := query.And{
+		query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, q.SpaceId)},
+		query.Key{Path: []string{metaApplySeqKey}, Filter: query.NewComp(query.CompOpGt, int(q.Since))},
 	}
-	sort, err := query.ParseSort(metaApplySeqKey)
-	if err != nil {
-		return nil, fmt.Errorf("crdt: build changed-objects sort: %w", err)
+	fq := coll.Find(filter).Sort(metaApplySeqKey)
+	if q.Limit > 0 {
+		fq = fq.Limit(uint(q.Limit))
 	}
-	q := coll.Find(filter).Sort(sort)
-	if limit > 0 {
-		q = q.Limit(uint(limit))
-	}
-	iter, err := q.Iter(ctx)
+	iter, err := fq.Iter(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("crdt: changed-objects iter: %w", err)
 	}
@@ -248,21 +302,10 @@ func QueryChangedObjects(ctx context.Context, coll anystore.Collection, spaceId 
 	return out, nil
 }
 
-// MaxObjectApplySeq returns the highest persisted per-object applySeq
-// in spaceId — the current upper bound a change-index cursor can reach,
-// and the ApplySeqAllocator's seed. Returns 0 when the space has no
-// scoped object rows yet. Run BackfillApplySeq first so legacy rows
-// participate.
+// MaxObjectApplySeq returns the highest persisted per-object applySeq in spaceId; run BackfillApplySeq first.
 func MaxObjectApplySeq(ctx context.Context, coll anystore.Collection, spaceId string) (uint64, error) {
-	filter, err := query.ParseCondition(map[string]any{metaSpaceIdKey: spaceId})
-	if err != nil {
-		return 0, fmt.Errorf("crdt: build max-applyseq filter: %w", err)
-	}
-	sort, err := query.ParseSort("-" + metaApplySeqKey)
-	if err != nil {
-		return 0, fmt.Errorf("crdt: build max-applyseq sort: %w", err)
-	}
-	iter, err := coll.Find(filter).Sort(sort).Limit(1).Iter(ctx)
+	filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
+	iter, err := coll.Find(filter).Sort("-" + metaApplySeqKey).Limit(1).Iter(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("crdt: max-applyseq iter: %w", err)
 	}
@@ -278,6 +321,11 @@ func MaxObjectApplySeq(ctx context.Context, coll anystore.Collection, spaceId st
 		return 0, fmt.Errorf("crdt: max-applyseq iter: %w", err)
 	}
 	return 0, nil
+}
+
+var missingApplySeqFilter = query.Key{
+	Path:   []string{metaApplySeqKey},
+	Filter: query.Not{Filter: query.Exists{}},
 }
 
 // BackfillApplySeq seeds applySeq := addSeq on this space's legacy
@@ -297,12 +345,9 @@ func BackfillApplySeq(ctx context.Context, coll anystore.Collection, spaceId str
 		return err
 	}
 
-	filter, err := query.ParseCondition(map[string]any{
-		metaSpaceIdKey:  spaceId,
-		metaApplySeqKey: map[string]any{"$exists": false},
-	})
-	if err != nil {
-		return fmt.Errorf("crdt: build applyseq-backfill filter: %w", err)
+	filter := query.And{
+		query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)},
+		missingApplySeqFilter,
 	}
 	// Collect ids first (the iterator and per-row updates can't share a
 	// cursor), then stamp each row. Legacy rows are bounded by the
@@ -363,29 +408,35 @@ func (c *Controller) HandlerVersions() map[string]int {
 	return hv
 }
 
-// PersistMeta writes the Controller's watermarks and handler versions to
-// the _meta collection. The caller should pass a context carrying the same
-// WriteTx as the record mutations for atomicity.
+// PersistMeta writes the Controller's watermarks and handler versions inside the caller's WriteTx; empty spaceId leaves sp unset.
 func (c *Controller) PersistMeta(ctx context.Context, metaColl anystore.Collection) error {
-	return PersistMeta(ctx, metaColl, c.objectId, c.maxAddSeq, c.maxApplySeq, c.HandlerVersions(), c.spaceId)
+	return WriteMetaRow(ctx, metaColl, MetaWrite{
+		ObjectId:        c.objectId,
+		SpaceId:         c.spaceId,
+		MaxAddSeq:       c.maxAddSeq,
+		MaxApplySeq:     c.maxApplySeq,
+		HandlerVersions: c.versions,
+	})
 }
 
-// LoadAndSeedMeta reads metadata from the _meta collection, seeds the
-// Controller's maxAddSeq, and returns the stored handler versions so the
-// caller can compare them with current versions for re-indexing decisions.
+// LoadAndSeedMeta reads _meta, seeds watermarks (and pending rebuild state when rl is present), and returns stored handler versions.
 func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Collection) (handlerVersions map[string]int, err error) {
-	v, err := loadMetaRow(ctx, metaColl, c.objectId)
-	if err != nil || v == nil {
+	doc, err := metaColl.FindId(ctx, c.objectId)
+	if err != nil {
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return nil, nil
+		}
 		return nil, err
 	}
-	c.maxAddSeq, c.maxApplySeq, handlerVersions = decodeMetaRow(v)
-	// An in-flight rebuild left its captured local leaves on the row;
-	// copied out because the row buffer dies with the read.
-	if rl := v.Get(metaReindexLocalKey); rl != nil {
+	var row MetaRow
+	decodeMetaCore(doc.Value(), &row)
+	c.maxAddSeq = row.MaxAddSeq
+	c.maxApplySeq = row.MaxApplySeq
+	if row.ReindexPending {
 		c.reindexPending = true
-		c.reindexLocal = rl.MarshalTo(nil)
+		c.reindexLeaves = row.ReindexLeaves
 	}
-	return handlerVersions, nil
+	return row.HandlerVersions, nil
 }
 
 // LoadSpaceMaxAddSeq reads the persisted space-level head-store
@@ -434,43 +485,43 @@ func LoadSpaceDeletedGate(ctx context.Context, coll anystore.Collection, spaceId
 	return v.GetString(metaDeletedHeadKey), v.GetInt(metaReconcileVerKey), nil
 }
 
-// PersistSpaceDeletedGate writes the deletion-reconcile gate. Sets only
-// dh/dv via ModifyFunc so the forward-catchup watermark "q" and the
-// generation "gen" on the same space:<id> row are preserved. Called ONLY
-// after a fully successful reconcile sweep.
-func PersistSpaceDeletedGate(ctx context.Context, coll anystore.Collection, spaceId, head string, ver int) error {
+// SpaceDeletedGate holds the settings-tree head and reconcile version on a space:<id> _meta row.
+type SpaceDeletedGate struct {
+	Head    string
+	Version int
+}
+
+// PersistSpaceDeletedGate writes the deletion-reconcile gate, preserving q and gen on the space:<id> row.
+func PersistSpaceDeletedGate(ctx context.Context, coll anystore.Collection, spaceId string, gate SpaceDeletedGate) error {
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
-		v.Set(metaDeletedHeadKey, a.NewString(head))
-		v.Set(metaReconcileVerKey, a.NewNumberInt(ver))
+		v.Set(metaDeletedHeadKey, a.NewString(gate.Head))
+		v.Set(metaReconcileVerKey, a.NewNumberInt(gate.Version))
 		return v, true, nil
 	})
 	_, err := coll.UpsertId(ctx, SpaceMetaKey(spaceId), mod)
 	return err
 }
 
-// PersistDeletionMark stamps the object's kept _meta row as deleted, in
-// place: del=true, as=applySeq (a fresh seq > the object's last content
-// applySeq), and re-asserts sp so a sparse-history object is guaranteed
-// visible to the change-index query. Leaves q/hv intact. Call inside the
-// same WriteTx as the shared-`objects` row removal so the deletion is
-// announced atomically with the purge.
-func PersistDeletionMark(ctx context.Context, coll anystore.Collection, objectId, spaceId string, applySeq uint64) error {
+// DeletionMark describes a purged-object stamp on _meta.
+type DeletionMark struct {
+	ObjectId string
+	SpaceId  string
+	ApplySeq uint64
+}
+
+// PersistDeletionMark stamps del=true, overwrites as=mark.ApplySeq (must exceed the object's last applySeq), and sets sp=mark.SpaceId inside the purge WriteTx.
+func PersistDeletionMark(ctx context.Context, coll anystore.Collection, mark DeletionMark) error {
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(metaDeletedKey, a.NewTrue())
-		v.Set(metaApplySeqKey, a.NewNumberInt(int(applySeq)))
-		v.Set(metaSpaceIdKey, a.NewString(spaceId))
+		v.Set(metaApplySeqKey, a.NewNumberInt(int(mark.ApplySeq)))
+		v.Set(metaSpaceIdKey, a.NewString(mark.SpaceId))
 		return v, true, nil
 	})
-	_, err := coll.UpsertId(ctx, objectId, mod)
+	_, err := coll.UpsertId(ctx, mark.ObjectId, mod)
 	return err
 }
 
-// MetaStatus reports whether a space-scoped per-object _meta row exists —
-// i.e. the object was ever materialized/indexed in this space — and
-// whether it carries the deletion mark. Gates the del-stamp for objects
-// that were fed but never got a shared `objects` row (base-dataset-only),
-// and keeps a second purge from stamping again. Read with the caller's
-// (tx) ctx.
+// MetaStatus reports whether a space-scoped per-object _meta row exists and carries the deletion mark.
 func MetaStatus(ctx context.Context, coll anystore.Collection, objectId, spaceId string) (exists, deleted bool, err error) {
 	doc, err := coll.FindId(ctx, objectId)
 	if err != nil {
@@ -479,11 +530,11 @@ func MetaStatus(ctx context.Context, coll anystore.Collection, objectId, spaceId
 		}
 		return false, false, err
 	}
-	sp, del := MetaOwnership(doc.Value())
-	if sp != spaceId {
+	v := doc.Value()
+	if string(v.GetStringBytes(metaSpaceIdKey)) != spaceId {
 		return false, false, nil
 	}
-	return true, del, nil
+	return true, v.GetBool(metaDeletedKey), nil
 }
 
 // LoadOrInitGeneration returns the per-space rebuild epoch on the
@@ -532,19 +583,9 @@ func newObjectID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// PurgeSpaceMeta removes every _meta row belonging to spaceId: the
-// space-scoped per-object watermark rows (matched on sp), any explicit
-// objectIds (pre-scoping rows without sp), and the `space:<id>` row —
-// dropping it rotates the generation on the next rebuild, the signal
-// change-index consumers full-reindex on. Offload calls this: a stale
-// MaxAddSeq watermark is NOT inert once a space can re-materialize
-// (guest rejoin) — the rebuilt controllers would trust it and skip the
-// entire cold-restore replay, leaving synced trees with zero rows.
+// PurgeSpaceMeta removes every _meta row belonging to spaceId, including its space:<id> row.
 func PurgeSpaceMeta(ctx context.Context, coll anystore.Collection, spaceId string, objectIds []string) error {
-	filter, err := query.ParseCondition(map[string]any{metaSpaceIdKey: spaceId})
-	if err != nil {
-		return fmt.Errorf("crdt: build purge-meta filter: %w", err)
-	}
+	filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
 	iter, err := coll.Find(filter).Iter(ctx)
 	if err != nil {
 		return fmt.Errorf("crdt: purge-meta iter: %w", err)

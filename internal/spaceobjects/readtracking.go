@@ -11,6 +11,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // buildReadTracking collects the static read-tracking registrations by
@@ -73,34 +74,31 @@ func (s *Store) trackedDatasets() map[string]*crdt.ReadTracking {
 // dataset in this space opted into tracking.
 func (s *Store) ReadState() *readstate.Engine { return s.readState }
 
-// UnreadSince pages the space's unread entries above seq, oldest
-// arrival first, and returns the cursor to resume from. A gen other
-// than the store's Generation starts at the present: no entries, and
-// the highest persisted apply seq. Every unread entry sits at or below
-// it and no later apply is stamped at or below it.
-func (s *Store) UnreadSince(ctx context.Context, gen string, seq uint64, limit int) ([]readstate.Entry, string, uint64, error) {
+// UnreadSince pages unread entries above cur.StateSeq and returns the next cursor; a mismatched generation starts at the present.
+func (s *Store) UnreadSince(ctx context.Context, cur space.ReadCursor, limit int) (entries []readstate.Entry, next space.ReadCursor, err error) {
 	if s.readState == nil {
-		return nil, "", 0, readstate.ErrNotOpen
+		return nil, space.ReadCursor{}, readstate.ErrNotOpen
 	}
-	cur, err := s.Generation(ctx)
+	gen, err := s.Generation(ctx)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, space.ReadCursor{}, err
 	}
-	if gen != cur {
+	if cur.Generation != gen {
 		present, err := s.MaxApplySeq(ctx)
 		if err != nil {
-			return nil, "", 0, err
+			return nil, space.ReadCursor{}, err
 		}
-		return nil, cur, present, nil
+		return nil, space.ReadCursor{Generation: gen, StateSeq: present}, nil
 	}
-	entries, err := s.readState.UnreadSince(ctx, seq, limit)
+	entries, err = s.readState.UnreadSince(ctx, cur.StateSeq, limit)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, space.ReadCursor{}, err
 	}
+	seq := cur.StateSeq
 	if n := len(entries); n > 0 {
 		seq = entries[n-1].StateSeq
 	}
-	return entries, cur, seq, nil
+	return entries, space.ReadCursor{Generation: gen, StateSeq: seq}, nil
 }
 
 // readResolver backs the engine's gap traversal with any-sync's
@@ -161,15 +159,10 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 	}
 	return func(txCtx context.Context, ch *crdt.Change, recordIds []string, res *crdt.ApplyResult) error {
 		rt := s.readTrackingFor(ch.Dataset)
-		if rt == nil || rt.Classify == nil || ch.Local || ch.Injected || ch.ChangeId == "" {
+		if rt == nil || rt.Classify == nil || !ch.IsSynced() || ch.ChangeId == "" {
 			return nil
 		}
-		if _, restoring := s.readSeedPending.Load(ch.ObjectId); restoring {
-			// First restore of a first-sight object: everything present
-			// gets seeded read right after, so tracking each historical
-			// change (insert + transition, then delete + transition)
-			// would be pure write amplification. The seed's frontier
-			// covers this change instead.
+		if s.hasLoadFlag(ch.ObjectId, loadFlagSkipReadTrack) {
 			return nil
 		}
 		rejected := rejectedOps(res)
@@ -216,7 +209,7 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 			if !cl.Track {
 				continue
 			}
-			if cl.Audience != nil && !recordMatchesAudience(txCtx, ctrl, ch.Dataset, recordIds[i], cl.Audience) {
+			if cl.Audience != nil && !recordMatchesAudience(txCtx, ctrl, recordLookupRef{dataset: ch.Dataset, id: recordIds[i]}, cl.Audience) {
 				// Audience-restricted entry whose target record doesn't
 				// match on this replica: applies untracked here — the
 				// key above still supersedes/clears.
@@ -313,18 +306,17 @@ func survivingRecord(rec *crdt.RecordChange, rejected map[int]struct{}) (*crdt.R
 	return &out, true
 }
 
-// recordMatchesAudience resolves an audience-restricted verdict: one
-// in-tx point read of the (already-applied) target record, matched
-// in-memory against the verdict's typed filter. Missing record ⇒
-// nobody's audience. Deterministic across replays because changes
-// apply in DAG causal order (the record's create precedes anything
-// that targets it) and audience filters consult immutable fields by
-// contract.
-func recordMatchesAudience(ctx context.Context, ctrl *crdt.Controller, dataset, recordId string, f query.Filter) bool {
+type recordLookupRef struct {
+	dataset string
+	id      string
+}
+
+// recordMatchesAudience point-reads ref inside txCtx and evaluates the audience filter (absent record returns false).
+func recordMatchesAudience(ctx context.Context, ctrl *crdt.Controller, ref recordLookupRef, f query.Filter) bool {
 	if ctrl == nil {
 		return false
 	}
-	doc := ctrl.Get(ctx, dataset, recordId)
+	doc := ctrl.Get(ctx, ref.dataset, ref.id)
 	if doc == nil {
 		return false
 	}

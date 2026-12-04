@@ -68,11 +68,11 @@ func TestApplySeq_StampsAndPersists(t *testing.T) {
 	assert.Equal(t, 102, rec.GetInt(ApplySeqField), "record stamp advanced")
 
 	// Per-object meta watermark persisted; feed sees the object.
-	_, maxApply, _, err := LoadMeta(ctx, metaColl, "obj1")
+	metaRow, _, err := ReadMetaRow(ctx, metaColl, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(102), maxApply)
+	assert.Equal(t, uint64(102), metaRow.MaxApplySeq)
 
-	rows, err := QueryChangedObjects(ctx, metaColl, "s", 101, 0)
+	rows, err := QueryChangedObjects(ctx, metaColl, ChangedObjectsQuery{SpaceId: "s", Since: 101})
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, ObjectSeq{ObjectId: "obj1", ApplySeq: 102}, rows[0])

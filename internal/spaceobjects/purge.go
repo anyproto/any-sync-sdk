@@ -205,6 +205,7 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 		s.purgeHistoryRows(ctx, objectId)
 	}
 	s.unparkObject(ctx, objectId)
+	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectId)
 	_ = s.unmarkSkipped(ctx, objectId)
 	// A deleted TYPE object must leave the runtime catalog, or its
 	// dataset names stay occupied forever (blocking e.g. a bundle
@@ -414,6 +415,7 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		}
 		s.fireDeletionEvents(id, p)
 	}
+	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectIds...)
 	if s.SelectiveMode() {
 		// Skip markers exist for ids that never materialized, so sweep
 		// the full input list, not just the purged rows.

@@ -270,7 +270,7 @@ func TestReindex_SweepLoadsStaleObjectsOnly(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = s.cache.Close() })
 
-	defer swapSweepPacing(time.Millisecond, time.Millisecond)()
+	defer swapSweepPacing(time.Millisecond)()
 	s.StartReindexSweep()
 
 	require.Eventually(t, func() bool {
@@ -289,10 +289,10 @@ func TestReindex_SweepLoadsStaleObjectsOnly(t *testing.T) {
 
 // swapSweepPacing shortens the sweep's timers for the duration of a test
 // and returns the restore func.
-func swapSweepPacing(start, pace time.Duration) func() {
-	oldStart, oldPace := reindexSweepStartDelay, reindexSweepPace
-	reindexSweepStartDelay, reindexSweepPace = start, pace
-	return func() { reindexSweepStartDelay, reindexSweepPace = oldStart, oldPace }
+func swapSweepPacing(start time.Duration) func() {
+	oldStart := reindexSweepStartDelay
+	reindexSweepStartDelay = start
+	return func() { reindexSweepStartDelay = oldStart }
 }
 
 // A wipe that cannot even enumerate the object's collections must fail
@@ -335,7 +335,7 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = s.cache.Close() })
 
-	defer swapSweepPacing(time.Millisecond, time.Millisecond)()
+	defer swapSweepPacing(time.Millisecond)()
 	s.StartReindexSweep()
 
 	select {

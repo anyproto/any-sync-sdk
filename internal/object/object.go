@@ -304,6 +304,9 @@ func (o *Object) Close() error {
 func (o *Object) TryClose(_ time.Duration) (bool, error) {
 	if o.tree == nil {
 		if !o.closed {
+			if o.ctrl != nil && o.ctrl.ReindexPending() {
+				return false, nil
+			}
 			o.closed = true
 			o.releaseResources()
 		}
@@ -316,11 +319,40 @@ func (o *Object) TryClose(_ time.Duration) (bool, error) {
 		o.tree.Unlock()
 		return true, nil
 	}
+	if o.ctrl != nil && o.ctrl.ReindexPending() {
+		o.tree.Unlock()
+		return false, nil
+	}
 	o.setListenerNilLocked()
 	o.closed = true
 	o.tree.Unlock()
 	o.releaseResources()
 	return true, o.tree.Close()
+}
+
+// RetireForRebuild runs prepare under tree.Lock, then closes and detaches this Object so no further writes can land before eviction.
+func (o *Object) RetireForRebuild(prepare func() error) error {
+	if o.tree == nil {
+		return ErrTreeNotSet
+	}
+	o.tree.Lock()
+	if o.closed {
+		o.tree.Unlock()
+		return ErrClosed
+	}
+	if o.deleted {
+		o.tree.Unlock()
+		return ErrDeleted
+	}
+	if err := prepare(); err != nil {
+		o.tree.Unlock()
+		return err
+	}
+	o.setListenerNilLocked()
+	o.closed = true
+	o.tree.Unlock()
+	o.releaseResources()
+	return o.tree.Close()
 }
 
 // MarkDeleted flags the Object as deleted. Taken under tree.Lock, so

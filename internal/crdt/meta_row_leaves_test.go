@@ -34,7 +34,7 @@ func readMetaRLGolden(t *testing.T) string {
 	return string(b)
 }
 
-// ResetForReindex stores readable leaves as the golden "rl" array, in input
+// ResetForReindex stores readable leaves in _reindex_local as the golden array, in input
 // order, dropping leaves whose Value does not parse.
 func TestMetaRow_LocalLeavesEncodeGolden(t *testing.T) {
 	db, coll := openMetaColl(t)
@@ -45,7 +45,13 @@ func TestMetaRow_LocalLeavesEncodeGolden(t *testing.T) {
 	input = append(input, LocalLeaf{Dataset: testDS, RecordId: "empty", Path: []string{"x"}})
 
 	require.NoError(t, newMetaController(t, db, "obj1", "spaceA").ResetForReindex(ctx, input))
-	rl := storedMetaRow(t, coll, "obj1").Get("rl")
+	assert.Nil(t, storedMetaRow(t, coll, "obj1").Get("rl"))
+	assert.True(t, storedMetaRow(t, coll, "obj1").GetBool("rp"))
+	localColl, err := db.OpenCollection(ctx, ReindexLocalCollectionName)
+	require.NoError(t, err)
+	chunkDoc, err := localColl.FindId(ctx, "obj1 00000000")
+	require.NoError(t, err)
+	rl := chunkDoc.Value().Get("l")
 	require.NotNil(t, rl)
 	assert.JSONEq(t, readMetaRLGolden(t), rl.String())
 	assert.Equal(t, anyenc.TypeBinary, rl.Get("4", "v").Type(), "binary leaf keeps its kind")

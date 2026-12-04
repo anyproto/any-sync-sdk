@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // The contacts dataset has the tech-space identities dataset's shape:
@@ -204,7 +205,6 @@ func keysOf(v *anyenc.Value) []string {
 // A row that only local writes created survives a rebuild with its
 // local values.
 func TestRebuildLocalOnly_RowSurvivesWithItsLocalValues(t *testing.T) {
-	t.Skip("waits for the rebuild to recreate local-only rows; on 2d15447 the row is absent afterwards (restore is a strict modify: ErrStrictSkipAbsent)")
 	f := newRebuildFixture(t)
 	f.synced(crdt.Change{ChangeId: "c-alice", Records: []crdt.RecordChange{{Id: "alice", Upsert: true, Ops: []crdt.Op{setOp("symKey", "k-alice")}}}})
 	f.reopen(contactsRegs{auxVersion: 1})
@@ -320,4 +320,21 @@ func TestRebuildLocalOnly_VerOfRestoredLocalFields(t *testing.T) {
 	restored := after.GetString(crdt.VersionsKey, "firstSeen")
 	assert.Greater(t, restored, created, "the restore re-stamps the re-derived field: %s", after)
 	assert.Equal(t, restored, after.GetString(crdt.VersionsKey, "spaceIds"), "%s", after)
+}
+
+func TestStore_ReindexPreservesLocalLeavesAndFencesMissing(t *testing.T) {
+	f := newRebuildFixture(t)
+	f.synced(crdt.Change{ChangeId: "c-alice", Records: []crdt.RecordChange{{Id: "alice", Upsert: true, Ops: []crdt.Op{setOp("symKey", "k-alice")}}}})
+	f.reopen(contactsRegs{auxVersion: 1})
+	obj := f.load()
+	f.addSpace(obj, "alice", "space-1")
+	f.addSpace(obj, "bob", "space-2")
+
+	require.NoError(t, f.store.Reindex(f.ctx, rebuildObject))
+	assert.Equal(t, "k-alice", f.row("alice").GetString("symKey"))
+	assert.Equal(t, []string{"space-1"}, stringsOf(f.row("alice"), "spaceIds"))
+	assert.Equal(t, []string{"space-2"}, stringsOf(f.row("bob"), "spaceIds"))
+
+	err := f.store.Reindex(f.ctx, "missing-object")
+	assert.ErrorIs(t, err, space.ErrObjectNotFound)
 }

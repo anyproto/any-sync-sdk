@@ -41,7 +41,7 @@ func ltHandlerVersions(t *testing.T, st *Store) map[string]int {
 	t.Helper()
 	hv, err := st.handlerVersions()
 	require.NoError(t, err)
-	return hv
+	return map[string]int{ltDataset: hv[ltDataset]}
 }
 
 // interrupt runs the version-2 load of objectId on db, cancels it inside

@@ -158,6 +158,7 @@ type Store struct {
 	// spaceIndexObjId is the space's derived spaceIndex object, the one
 	// row the objects handler admits with `spaceIndex` as its type.
 	spaceIndexObjId string
+	bundleIndexId   string
 
 	// extTypes are the caller-supplied type catalog entries; their
 	// handlers are carried onto every per-object Controller
@@ -315,14 +316,17 @@ type Store struct {
 	selfIdentity string
 	readMat      *readMaterializer
 
-	// The background re-index sweep: one per store, started once, stopped
-	// with the store and waited for (Close must not return while a
-	// rebuild is still writing — an offload drops collections right
-	// after). See reindex.go.
-	sweepOnce  sync.Once
-	sweepStop  chan struct{}
-	sweepClose sync.Once
-	sweepDone  chan struct{}
+	// Background re-index sweep state coordinated with the shared mb sweeper.
+	sweeper      *ReindexSweeper
+	ownsSweeper  bool
+	sweepMu      sync.Mutex
+	sweepCtx     context.Context
+	sweepCancel  context.CancelFunc
+	sweepActive  sync.WaitGroup
+	sweepStarted bool
+	sweepClosed  bool
+	// datasetVersions holds per-dataset runtime handler version overrides.
+	datasetVersions map[string]int
 	// gaps holds the ids of objects whose stored changes may sit above
 	// their watermark unapplied (see GapSet). The space service owns
 	// it across store rebuilds (SetGapSet); a store built without one
@@ -492,6 +496,15 @@ type StoreConfig struct {
 	// spaceimpl for regular spaces; the tech space leaves it unset so all
 	// internal trees sync unconditionally. See selective.go.
 	SelectiveTypes []string
+
+	// Sweeper is the shared SDK-wide background reindex worker; nil creates a store-owned sweeper on demand.
+	Sweeper *ReindexSweeper
+
+	// DatasetVersions overrides consumer handler versions for named runtime datasets, bundle ids, or type xkeys.
+	DatasetVersions map[string]int
+
+	// BundleIndexId overrides the object id holding the bundles dataset when different from spaceIndex (tech space).
+	BundleIndexId string
 }
 
 // SetWriteGateErr installs (non-nil) or clears (nil) the user-write
@@ -557,8 +570,19 @@ func NewStore(cfg StoreConfig) *Store {
 		rowEvents:      fanout.New[RowEvent](),
 		indexBuilds:    fanout.New[IndexBuild](),
 		disableHistory: cfg.DisableHistory,
+		sweeper:        cfg.Sweeper,
+	}
+	if len(cfg.DatasetVersions) > 0 {
+		s.datasetVersions = make(map[string]int, len(cfg.DatasetVersions))
+		for k, v := range cfg.DatasetVersions {
+			s.datasetVersions[k] = v
+		}
 	}
 	s.spaceIndexObjId = s.deriveSpaceIndexId()
+	s.bundleIndexId = cfg.BundleIndexId
+	if s.bundleIndexId == "" {
+		s.bundleIndexId = s.spaceIndexObjId
+	}
 	if len(cfg.SelectiveTypes) > 0 {
 		s.selective = make(map[string]struct{}, len(cfg.SelectiveTypes))
 		for _, t := range cfg.SelectiveTypes {
@@ -709,7 +733,6 @@ func NewStore(cfg StoreConfig) *Store {
 		ocache.WithTTL(objectCacheTTL),
 		ocache.WithGCPeriod(objectCacheGC),
 	)
-	s.sweepStop = make(chan struct{})
 	s.drainer = newDrainer(s)
 	s.drainer.Run()
 	return s

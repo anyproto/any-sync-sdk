@@ -61,7 +61,8 @@ type Service struct {
 	// object and the account-values carriers carry no `objects` row;
 	// their datasets live at <indexId>_spaces, <indexId>_profile, …
 	// History indexing is off: the tech space has no history surface.
-	store *spaceobjects.Store
+	store           *spaceobjects.Store
+	datasetVersions map[string]int
 
 	// crdtVersionSeen is the highest CRDT version mark this replica has
 	// applied (crdtversion.go); above space.CRDTVersion the account is
@@ -94,6 +95,18 @@ func deriveCfg(signKey crypto.PrivKey) spacepayloads.SpaceDerivePayload {
 // New returns a Service ready for Open.
 func New(app *anysyncx.App, db anystore.DB) *Service {
 	return &Service{app: app, db: db, claimSem: make(chan struct{}, 1)}
+}
+
+// SetDatasetVersions configures runtime dataset version overrides before Open.
+func (s *Service) SetDatasetVersions(v map[string]int) {
+	if len(v) == 0 {
+		s.datasetVersions = nil
+		return
+	}
+	s.datasetVersions = make(map[string]int, len(v))
+	for k, ver := range v {
+		s.datasetVersions[k] = ver
+	}
 }
 
 // SyncHeads forces an immediate head-sync round on the tech space, so
@@ -147,15 +160,28 @@ func (s *Service) Open(ctx context.Context) error {
 		}
 	}
 
+	var bundleIndexId string
+	if idxRoot, derr := objecttree.DeriveObjectTreeRoot(objecttree.ObjectTreeDerivePayload{
+		ChangePayload: []byte(SpaceIndexDeriveSeed),
+		SpaceId:       s.spaceId,
+		IsEncrypted:   true,
+	}, nil); derr == nil {
+		bundleIndexId = idxRoot.Id
+	}
 	s.store = spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:            s.app,
-		DB:             s.db,
-		SignKey:        keys.SignKey,
-		SpaceId:        s.spaceId,
-		Alloc:          object.NewVersionAllocator(""),
-		SystemDatasets: s.systemDatasets(),
-		DisableHistory: true,
+		App:             s.app,
+		DB:              s.db,
+		SignKey:         keys.SignKey,
+		SpaceId:         s.spaceId,
+		Alloc:           object.NewVersionAllocator(""),
+		SystemDatasets:  s.systemDatasets(),
+		DisableHistory:  true,
+		DatasetVersions: s.datasetVersions,
+		BundleIndexId:   bundleIndexId,
 	})
+	if len(s.datasetVersions) > 0 {
+		s.store.StartReindexSweep()
+	}
 	// The CRDT version mark gates every user-authored synced write on
 	// this store too — the same account-wide gate spaceimpl installs
 	// on the regular spaces (WriteGate).

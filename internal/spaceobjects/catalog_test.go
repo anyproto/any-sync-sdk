@@ -19,6 +19,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
 	collectiontype "github.com/anyproto/any-sync-sdk/internal/types/collection"
+	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
@@ -573,4 +574,72 @@ func TestValidateExternalModules(t *testing.T) {
 			require.Error(t, ValidateExternalModules(tc.types, tc.mods))
 		})
 	}
+}
+
+func TestCatalog_DatasetVersionsOverridesBundleAndXKey(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "dsv.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	seedTypeObject(t, ctx, db, "spaceA", "fav-root")
+	seedTypeObject(t, ctx, db, "spaceA", "other-root")
+	seedDatasetDefs(t, ctx, db, "fav-root", "items", "s1")
+	seedDatasetDefs(t, ctx, db, "other-root", "notes", "s2")
+
+	objs, err := db.Collection(ctx, "spaceA_objects")
+	require.NoError(t, err)
+	_, err = objs.UpsertId(ctx, "fav-root", query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		tm := a.NewObject()
+		tm.Set(typetype.FieldXKeyProp, a.NewString("favorites"))
+		v.Set(typetype.TypeId, tm)
+		return v, true, nil
+	}))
+	require.NoError(t, err)
+
+	baseStore := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	bundleColl, err := db.Collection(ctx, baseStore.spaceIndexObjId+"_"+spaceindex.BundlesDataset)
+	require.NoError(t, err)
+	require.NoError(t, baseStore.Close())
+	_, err = bundleColl.UpsertId(ctx, "favorites/v1", query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Set(spaceindex.FieldBundleRootId, a.NewString("fav-root"))
+		roots := a.NewArray()
+		roots.SetArrayItem(0, a.NewString("fav-root"))
+		v.Set(spaceindex.FieldBundleRoots, roots)
+		return v, true, nil
+	}))
+	require.NoError(t, err)
+
+	favColl := types.CollectionName("fav-root", "items")
+	otherColl := types.CollectionName("other-root", "notes")
+
+	storeV1 := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	versV1, err := storeV1.handlerVersions()
+	require.NoError(t, err)
+	require.NoError(t, storeV1.Close())
+
+	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "fav-obj", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1,
+		HandlerVersions: map[string]int{favColl: versV1[favColl]},
+	}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "other-obj", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1,
+		HandlerVersions: map[string]int{otherColl: versV1[otherColl]},
+	}))
+
+	storeV2 := NewStore(StoreConfig{
+		DB: db, SpaceId: "spaceA",
+		DatasetVersions: map[string]int{"favorites/v1": 2},
+	})
+	t.Cleanup(func() { _ = storeV2.Close() })
+	versV2, err := storeV2.handlerVersions()
+	require.NoError(t, err)
+	assert.NotEqual(t, versV1[favColl], versV2[favColl], "bundle id override bumps only favorites dataset")
+	assert.Equal(t, versV1[otherColl], versV2[otherColl], "unrelated runtime dataset keeps its version")
+
+	stale, err := crdt.StaleObjects(ctx, metaColl, "spaceA", versV2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fav-obj"}, stale, "only objects touching favorites/v1 rebuild")
 }

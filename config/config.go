@@ -68,6 +68,9 @@ type Config struct {
 	// (Objects().Create with From). Empty or nil = the built-in `records`
 	// module only.
 	Modules []handler.Module
+
+	// DatasetVersions overrides consumer handler versions for named runtime datasets, bundle ids, or type xkeys.
+	DatasetVersions map[string]int
 }
 
 // Storage controls on-disk layout.

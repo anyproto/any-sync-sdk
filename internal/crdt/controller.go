@@ -136,8 +136,9 @@ type Controller struct {
 	// HandlerReg at registration. versions feeds the persisted _meta
 	// handler-version map; indexes are ensured when the dataset's
 	// collection is first opened.
-	versions map[string]int
-	indexes  map[string][]anystore.IndexInfo
+	versions        map[string]int
+	touchedVersions map[string]int
+	indexes         map[string][]anystore.IndexInfo
 	// prunePrefixes: dataset → name prefix under which indexes is the
 	// whole set (HandlerReg.PruneIndexPrefix).
 	prunePrefixes map[string]string
@@ -237,14 +238,15 @@ func NewController(ctx context.Context, objectId string, db anystore.DB, regs ..
 // usual per-object collection.
 func NewControllerWithShared(ctx context.Context, objectId string, db anystore.DB, shared SharedCollections, regs ...HandlerReg) (*Controller, error) {
 	c := &Controller{
-		objectId:    objectId,
-		db:          db,
-		handlers:    make(map[string]Handler, len(regs)),
-		versions:    make(map[string]int, len(regs)),
-		indexes:     make(map[string][]anystore.IndexInfo, len(regs)),
-		schemas:     make(map[string]schema.Dataset, len(regs)),
-		collections: make(map[string]anystore.Collection, len(regs)),
-		shared:      make(map[string]struct{}, len(shared)),
+		objectId:        objectId,
+		db:              db,
+		handlers:        make(map[string]Handler, len(regs)),
+		versions:        make(map[string]int, len(regs)),
+		touchedVersions: make(map[string]int),
+		indexes:         make(map[string][]anystore.IndexInfo, len(regs)),
+		schemas:         make(map[string]schema.Dataset, len(regs)),
+		collections:     make(map[string]anystore.Collection, len(regs)),
+		shared:          make(map[string]struct{}, len(shared)),
 	}
 	c.sinkPool.New = func() any { return &Sink{} }
 	c.modifierPool.New = func() any { return &recordModifier{} }
@@ -273,6 +275,13 @@ func NewControllerWithShared(ctx context.Context, objectId string, db anystore.D
 	stored, err := c.LoadAndSeedMeta(ctx, metaColl)
 	if err != nil {
 		return nil, fmt.Errorf("crdt: load meta: %w", err)
+	}
+	if !c.reindexPending || c.reindexWiped {
+		for name, ver := range stored {
+			if _, ok := c.versions[name]; ok {
+				c.touchedVersions[name] = ver
+			}
+		}
 	}
 	c.staleDatasets = staleDatasets(stored, c.versions)
 	return c, nil
@@ -761,6 +770,8 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	// BeforeModify gates the shared row's own stamp — a change that
 	// wrote nothing is not a modification.
 	landed := false
+	touched := make([]string, 1, 3)
+	touched[0] = ch.Dataset
 	for i := range ch.Records {
 		id := resolvedIds[i]
 		recOut, err := c.applyRecordChange(txCtx, recordApplyIn{
@@ -776,6 +787,7 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 			return res, false, err
 		}
 		landed = landed || recOut.wrote
+		touched = append(touched, recOut.siblings...)
 		for j := range recOut.rejections {
 			recOut.rejections[j].RecordIndex = i
 			recOut.rejections[j].RecordId = id
@@ -793,6 +805,9 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		if err := c.applyObjectStamps(txCtx, &ch, getter, &res); err != nil {
 			_ = tx.Rollback()
 			return res, false, err
+		}
+		for i := range res.ObjectStamps {
+			touched = append(touched, res.ObjectStamps[i].Dataset)
 		}
 	}
 
@@ -828,6 +843,15 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	if ch.ApplySeq > newMaxApplySeq {
 		newMaxApplySeq = ch.ApplySeq
 	}
+	nextHV := make(map[string]int, len(c.touchedVersions)+len(touched))
+	for k, v := range c.touchedVersions {
+		nextHV[k] = v
+	}
+	for _, ds := range touched {
+		if ver, ok := c.versions[ds]; ok {
+			nextHV[ds] = ver
+		}
+	}
 	if c.metaColl != nil {
 		err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 			ObjectId:        c.objectId,
@@ -835,7 +859,7 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 			MaxAddSeq:       newMaxAddSeq,
 			MaxApplySeq:     newMaxApplySeq,
 			Window:          nextWin,
-			HandlerVersions: c.versions,
+			HandlerVersions: nextHV,
 		})
 		if err != nil {
 			_ = tx.Rollback()
@@ -851,6 +875,7 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	c.maxAddSeq = newMaxAddSeq
 	c.replayWindow = cloneReplayWindow(nextWin)
 	c.maxApplySeq = newMaxApplySeq
+	c.touchedVersions = nextHV
 	res.ApplySeq = ch.ApplySeq
 	return res, true, nil
 }

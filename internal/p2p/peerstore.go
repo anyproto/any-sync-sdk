@@ -39,9 +39,10 @@ type SourceObserver func(source Source, peerId string, present bool)
 
 // SourceSpacesObserver is notified after a peer's space set in one
 // source changes, including the peer entering or leaving the source;
-// before and after are that source's sets (after is nil once the peer
-// left it). Called outside the store's lock — observers may call back
-// into the store.
+// before and after are that source's sets, and an empty after is
+// either a peer that left or one known with no spaces. The slices are
+// the observer's own. Called outside the store's lock — observers may
+// call back into the store.
 type SourceSpacesObserver func(source Source, peerId string, before, after []string)
 
 // sourceIndex is one bidirectional space↔peer index.
@@ -215,7 +216,7 @@ func (p *PeerStore) update(src Source, peerId string, spaceIds []string) {
 		}
 	}
 	for _, o := range srcSpacesObs {
-		o(src, peerId, before, after)
+		o(src, peerId, before, slices.Clone(after))
 	}
 }
 

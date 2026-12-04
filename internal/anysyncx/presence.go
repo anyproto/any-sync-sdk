@@ -2,7 +2,7 @@ package anysyncx
 
 import (
 	"context"
-	"slices"
+	"sync/atomic"
 
 	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -37,17 +37,28 @@ func pickNow(p p2p.Picker, id string) bool {
 // node that is not a tree node counts for no space.
 type presenceObserver struct {
 	status *syncstatus.Service
-	// nodeTypes is nodeconf's NodeTypes, set before the app starts; nil
-	// counts every peer.
-	nodeTypes func(peerId string) []nodeconf.NodeType
+	// skip holds the network nodes that are not tree nodes; nil counts
+	// every peer. Atomic: the dial path must not take nodeconf's lock.
+	skip atomic.Pointer[map[string]struct{}]
+}
+
+// setNodes records which nodes of c count for no space.
+func (o *presenceObserver) setNodes(c nodeconf.Configuration) {
+	skip := map[string]struct{}{}
+	for _, n := range c.Nodes {
+		if !n.HasType(nodeconf.NodeTypeTree) {
+			skip[n.PeerId] = struct{}{}
+		}
+	}
+	o.skip.Store(&skip)
 }
 
 func (o *presenceObserver) ObservePeerEvent(ev peerobserver.Event) {
 	if ev.Kind != peerobserver.KindConnected && ev.Kind != peerobserver.KindClosed {
 		return
 	}
-	if o.nodeTypes != nil {
-		if types := o.nodeTypes(ev.PeerId); len(types) > 0 && !slices.Contains(types, nodeconf.NodeTypeTree) {
+	if skip := o.skip.Load(); skip != nil {
+		if _, ok := (*skip)[ev.PeerId]; ok {
 			return
 		}
 	}

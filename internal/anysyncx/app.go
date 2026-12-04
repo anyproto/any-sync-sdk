@@ -406,15 +406,18 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// only needs registration, which is complete here.
 	out.a = a
 	out.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
-	presence.nodeTypes = out.nodeConf.NodeTypes
 	// A new configuration can move a space's responsible nodes.
-	out.nodeConf.ObserveChanges(func(_, _ nodeconf.NodeConf) { out.syncStatus.PresenceChanged() })
+	out.nodeConf.ObserveChanges(func(_, cur nodeconf.NodeConf) {
+		presence.setNodes(cur.Configuration())
+		out.syncStatus.PresenceChanged()
+	})
 	out.spaceService = a.MustComponent(commonspace.CName).(commonspace.SpaceService)
 	out.spaceCache = out.newSpaceCache()
 
 	if err := a.Start(ctx); err != nil {
 		return nil, fmt.Errorf("anysyncx: app start: %w", err)
 	}
+	presence.setNodes(out.nodeConf.Configuration())
 
 	out.coord = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	out.streamPool = a.MustComponent(streampool.CName).(streampool.StreamPool)

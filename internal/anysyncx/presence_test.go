@@ -89,15 +89,10 @@ func TestPresenceObserver(t *testing.T) {
 
 	// a network node other than a tree node counts for no space; a
 	// peer nodeconf does not know is a direct peer and counts
-	obs.nodeTypes = func(id string) []nodeconf.NodeType {
-		switch id {
-		case "coordinator":
-			return []nodeconf.NodeType{nodeconf.NodeTypeCoordinator}
-		case "tree":
-			return []nodeconf.NodeType{nodeconf.NodeTypeTree, nodeconf.NodeTypeFile}
-		}
-		return nil
-	}
+	obs.setNodes(nodeconf.Configuration{Nodes: []nodeconf.Node{
+		{PeerId: "coordinator", Types: []nodeconf.NodeType{nodeconf.NodeTypeCoordinator}},
+		{PeerId: "tree", Types: []nodeconf.NodeType{nodeconf.NodeTypeTree, nodeconf.NodeTypeFile}},
+	}})
 	for peerId, rereads := range map[string]bool{"coordinator": false, "tree": true, "device": true} {
 		before := reads.Load()
 		obs.ObservePeerEvent(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: peerId})

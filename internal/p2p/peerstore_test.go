@@ -72,8 +72,8 @@ func TestPeerStoreRemoveUnknownPeer(t *testing.T) {
 func TestPeerStoreObserverMayReenter(t *testing.T) {
 	s := NewPeerStore()
 	var reentered bool
-	s.AddSourceSpacesObserver(func(_ Source, peerId string, _, after []string) {
-		if after != nil && !reentered {
+	s.AddSourceSpacesObserver(func(_ Source, peerId string, _, _ []string) {
+		if !reentered {
 			reentered = true
 			// Must not deadlock: observers run outside the lock.
 			s.RemoveLocalPeer(peerId)

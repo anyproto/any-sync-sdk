@@ -159,13 +159,10 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 // Returns the merged value (nil = position removed), the merged `_ver`
 // node (string or object), and changed=false when the write was fully
 // gated — callers must then leave the record untouched.
-func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v VersionId) (*anyenc.Value, *anyenc.Value, bool) {
-	if def := verNode.Get(defaultKey); def != nil && def.Type() == anyenc.TypeString {
-		if VersionId(def.GetStringBytes()) >= v {
-			// The whole position is already claimed at >= v (explicit
-			// entries are never older than their level's default).
-			return oldVal, verNode, false
-		}
+func mergeReplace(arena *anyenc.Arena, oldVal, rawVer, newVal *anyenc.Value, v VersionId) (*anyenc.Value, *anyenc.Value, bool) {
+	ver := wrapVer(rawVer)
+	if ver.defaultVer() >= v {
+		return oldVal, rawVer, false
 	}
 	newIsObj := newVal != nil && newVal.Type() == anyenc.TypeObject
 
@@ -174,7 +171,7 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 	outVer.Set(defaultKey, arena.NewString(string(v)))
 	survivors := 0
 
-	verObj, _ := verNode.Object()
+	verObj, _ := rawVer.Object()
 	verObj.Visit(func(kb []byte, entry *anyenc.Value) {
 		k := string(kb)
 		if k == defaultKey {
@@ -184,10 +181,10 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 		if newIsObj {
 			incoming = newVal.Get(k)
 		}
-		switch entry.Type() {
-		case anyenc.TypeString:
-			if VersionId(entry.GetStringBytes()) >= v {
-				// Survivor: keeps its current value and version.
+		ev := wrapVer(entry)
+		switch ev.kind() {
+		case verScalar:
+			if ev.scalar() >= v {
 				if oldVal != nil {
 					if ov := oldVal.Get(k); ov != nil {
 						outVal.Set(k, ov)
@@ -197,12 +194,10 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 				survivors++
 				return
 			}
-			// Superseded: the incoming value replaces it when present;
-			// the new `*` covers the version either way.
 			if incoming != nil {
 				outVal.Set(k, cloneInto(arena, incoming))
 			}
-		case anyenc.TypeObject:
+		case verMap:
 			var childOld *anyenc.Value
 			if oldVal != nil {
 				childOld = oldVal.Get(k)
@@ -212,8 +207,7 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 				outVal.Set(k, cv)
 			}
 			if cver != nil {
-				if cver.Type() == anyenc.TypeString && VersionId(cver.GetStringBytes()) == v {
-					// Fully replaced child — covered by the new `*`.
+				if wrapVer(cver).scalar() == v {
 					return
 				}
 				outVer.Set(k, cver)
@@ -222,14 +216,12 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 		}
 	})
 
-	// Incoming keys without an explicit `_ver` entry were covered by the
-	// old default, which is < v here — they land, covered by the new `*`.
 	if newIsObj {
 		nobj, _ := newVal.Object()
 		nobj.Visit(func(kb []byte, nv *anyenc.Value) {
 			k := string(kb)
-			if verNode.Get(k) != nil {
-				return // handled above
+			if ver.child(k).kind() != verEmpty {
+				return
 			}
 			outVal.Set(k, cloneInto(arena, nv))
 		})

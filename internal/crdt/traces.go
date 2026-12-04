@@ -85,16 +85,14 @@ func collectVersionIds(verNode *anyenc.Value) map[string]struct{} {
 }
 
 func collectVersionIdsInto(node *anyenc.Value, out map[string]struct{}) {
-	if node == nil {
-		return
-	}
-	switch node.Type() {
-	case anyenc.TypeString:
-		if s := string(node.GetStringBytes()); s != "" {
+	n := wrapVer(node)
+	switch n.kind() {
+	case verScalar:
+		if s := string(n.scalar()); s != "" {
 			out[s] = struct{}{}
 		}
-	case anyenc.TypeObject:
-		obj, _ := node.Object()
+	case verMap:
+		obj, _ := n.v.Object()
 		obj.Visit(func(_ []byte, v *anyenc.Value) {
 			collectVersionIdsInto(v, out)
 		})

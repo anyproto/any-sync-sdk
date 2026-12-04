@@ -161,7 +161,7 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 	}
 	return func(txCtx context.Context, ch *crdt.Change, recordIds []string, res *crdt.ApplyResult) error {
 		rt := s.readTrackingFor(ch.Dataset)
-		if rt == nil || rt.Classify == nil || ch.Local || ch.Injected || ch.ChangeId == "" {
+		if rt == nil || rt.Classify == nil || !ch.IsSynced() || ch.ChangeId == "" {
 			return nil
 		}
 		if _, restoring := s.readSeedPending.Load(ch.ObjectId); restoring {

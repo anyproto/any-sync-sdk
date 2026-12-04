@@ -792,6 +792,7 @@ func (o *Object) LocalSet(ctx context.Context, ch crdt.Change) (WriteResult, err
 	if o.deleted {
 		return WriteResult{}, ErrDeleted
 	}
+	ch.Route = crdt.RouteLocal
 	ch.Local = true
 	ch.SpaceId = o.spaceId
 	ch.ObjectId = o.tree.Id()
@@ -841,6 +842,7 @@ func (o *Object) InjectedSet(ctx context.Context, ch crdt.Change) (WriteResult, 
 	if o.deleted {
 		return WriteResult{}, ErrDeleted
 	}
+	ch.Route = crdt.RouteInjected
 	ch.Injected = true
 	ch.SpaceId = o.spaceId
 	ch.ObjectId = o.tree.Id()

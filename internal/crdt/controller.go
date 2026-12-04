@@ -192,7 +192,7 @@ type Controller struct {
 	// until the replay finishes and PersistVersions clears them. A load
 	// that finds it set resumes the rebuild. See reindex.go.
 	reindexPending bool
-	reindexLocal   []byte
+	reindexLeaves  []LocalLeaf
 
 	// collMu guards collections. Per-object collections are opened
 	// lazily — on first write via db.Collection (creates), on read via
@@ -1320,7 +1320,14 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 		newMaxApplySeq = ch.ApplySeq
 	}
 	if c.metaColl != nil {
-		if err := PersistMeta(txCtx, c.metaColl, c.objectId, newMaxAddSeq, newMaxApplySeq, c.HandlerVersions(), c.spaceId); err != nil {
+		err := WriteMetaRow(txCtx, c.metaColl, MetaRow{
+			ObjectId:        c.objectId,
+			SpaceId:         c.spaceId,
+			MaxAddSeq:       newMaxAddSeq,
+			MaxApplySeq:     newMaxApplySeq,
+			HandlerVersions: c.HandlerVersions(),
+		})
+		if err != nil {
 			_ = tx.Rollback()
 			return res, fmt.Errorf("crdt: persist meta: %w", err)
 		}

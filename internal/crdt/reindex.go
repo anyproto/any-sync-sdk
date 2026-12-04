@@ -131,6 +131,9 @@ func decodeLocalLeaves(v *anyenc.Value) []LocalLeaf {
 		return nil
 	}
 	items := v.GetArray()
+	if len(items) == 0 {
+		return nil
+	}
 	out := make([]LocalLeaf, 0, len(items))
 	for _, item := range items {
 		val := item.Get(leafValueKey)
@@ -159,63 +162,43 @@ func (c *Controller) ReindexPending() bool {
 	return c != nil && c.reindexPending
 }
 
-// ReindexLocalLeaves returns the leaves an in-flight rebuild persisted.
-// Empty unless ReindexPending.
+// ReindexLocalLeaves returns the leaves persisted by an in-flight rebuild, or nil.
 func (c *Controller) ReindexLocalLeaves() []LocalLeaf {
-	if c == nil || len(c.reindexLocal) == 0 {
+	if c == nil || len(c.reindexLeaves) == 0 {
 		return nil
 	}
-	v, err := anyenc.Parse(c.reindexLocal)
-	if err != nil {
-		return nil
-	}
-	return decodeLocalLeaves(v)
+	out := make([]LocalLeaf, len(c.reindexLeaves))
+	copy(out, c.reindexLeaves)
+	return out
 }
 
-// ResetForReindex rewinds the controller to "never applied" so the next
-// ColdRestore replays the whole tree, and persists the rewound watermark
-// together with the captured local-scope leaves BEFORE the caller wipes
-// the materialized rows.
-//
-// Order matters: a crash between the wipe and the first re-applied change
-// must leave a watermark of 0 over the missing rows, so the next boot
-// replays them. Persisting after the wipe would leave a window where the
-// stored watermark claims changes are applied whose rows are gone. The
-// leaves ride the same upsert for the same reason — once the rows are
-// gone they exist nowhere else, and a replay interrupted at any point
-// (including the sweep's own shutdown cancel) must still find them.
-//
-// The stored handler versions are deliberately left alone — they keep the
-// stale verdict (and therefore the wipe) armed until a replay actually
-// re-applies a change, at which point its PersistMeta stamps the current
-// versions. The leaves outlive that stamp: only PersistVersions clears
-// them.
-//
-// Only the AddSeq watermark rewinds. The applySeq watermark is the
-// per-space allocator's seed on the next load and must stay at or above
-// every stamp on disk: the rows the replay rebuilds get fresh stamps
-// above it, and the ones it has not wiped keep theirs.
+// ResetForReindex rewinds MaxAddSeq to 0 and persists captured local leaves on _meta before wiping rows.
 func (c *Controller) ResetForReindex(ctx context.Context, leaves []LocalLeaf) error {
 	c.maxAddSeq = 0
 	c.staleDatasets = nil
 	c.reindexPending = true
-	c.reindexLocal = nil
-	return persistMeta(ctx, c.metaColl, c.objectId, 0, c.maxApplySeq, nil, c.spaceId, func(a *anyenc.Arena, v *anyenc.Value) {
-		v.Set(metaReindexLocalKey, encodeLocalLeaves(a, leaves))
+	c.reindexLeaves = nil
+	return WriteMetaRow(ctx, c.metaColl, MetaRow{
+		ObjectId:      c.objectId,
+		SpaceId:       c.spaceId,
+		MaxAddSeq:     0,
+		MaxApplySeq:   c.maxApplySeq,
+		ReindexLeaves: leaves,
+		LocalAction:   ReindexLocalSet,
 	})
 }
 
-// PersistVersions stamps the current watermarks and handler versions and
-// clears the in-flight mark (the persisted local leaves), ending the
-// rebuild. The replay path stamps versions from inside each apply; this
-// also covers the object whose replay re-applied nothing (an empty tree,
-// or one whose every change belongs to a dataset that is no longer
-// registered), which would otherwise be found stale again on every load.
+// PersistVersions stamps current watermarks and handler versions and clears the in-flight rebuild mark.
 func (c *Controller) PersistVersions(ctx context.Context) error {
 	c.reindexPending = false
-	c.reindexLocal = nil
-	return persistMeta(ctx, c.metaColl, c.objectId, c.maxAddSeq, c.maxApplySeq, c.HandlerVersions(), c.spaceId, func(_ *anyenc.Arena, v *anyenc.Value) {
-		v.Del(metaReindexLocalKey)
+	c.reindexLeaves = nil
+	return WriteMetaRow(ctx, c.metaColl, MetaRow{
+		ObjectId:        c.objectId,
+		SpaceId:         c.spaceId,
+		MaxAddSeq:       c.maxAddSeq,
+		MaxApplySeq:     c.maxApplySeq,
+		HandlerVersions: c.HandlerVersions(),
+		LocalAction:     ReindexLocalClear,
 	})
 }
 
@@ -285,12 +268,7 @@ func StaleObjects(ctx context.Context, coll anystore.Collection, spaceId string,
 			continue
 		}
 		clear(stored)
-		obj, _ := hv.Object()
-		obj.Visit(func(k []byte, vv *anyenc.Value) {
-			if vv.Type() == anyenc.TypeNumber {
-				stored[string(k)] = vv.GetInt()
-			}
-		})
+		decodeHandlerVersionsInto(hv, stored)
 		if len(staleDatasets(stored, registered)) > 0 {
 			out = append(out, v.GetString(IdField))
 		}

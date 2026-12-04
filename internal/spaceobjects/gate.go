@@ -40,10 +40,13 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
 			for _, p := range pairs {
-				known, kerr := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
+				known, kerr := s.definitionSatisfied(ctx, p)
 				if kerr != nil {
 					if ctx.Err() != nil {
 						return false, fmt.Errorf("gate: KnownShortId %s/%s: %w", p.TypeId, p.ShortId, kerr)
+					}
+					if s.isDefinitionDeleted(ctx, p.TypeId) {
+						continue
 					}
 					// A lookup that fails does not show the definition
 					// is known, so the change waits like any change
@@ -112,7 +115,7 @@ func (s *Store) parkGated(ctx context.Context, row DetachedRow) error {
 	for _, p := range row.Pending {
 		// A lookup that fails here is a definition still being
 		// committed: its own wake-up follows.
-		if known, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId); err != nil || !known {
+		if known, err := s.definitionSatisfied(ctx, p); err != nil || !known {
 			return nil
 		}
 	}
@@ -492,10 +495,10 @@ func (s *Store) Drain(ctx context.Context) error {
 }
 
 // allPendingKnown reports whether every (typeId, shortId) in pending
-// is now in the registry. Empty pending → trivially true.
+// is in the registry or belongs to a deleted definition. Empty pending -> true.
 func (s *Store) allPendingKnown(ctx context.Context, pending []types.DataVersionPair) (bool, error) {
 	for _, p := range pending {
-		ok, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
+		ok, err := s.definitionSatisfied(ctx, p)
 		if err != nil {
 			return false, err
 		}
@@ -504,6 +507,28 @@ func (s *Store) allPendingKnown(ctx context.Context, pending []types.DataVersion
 		}
 	}
 	return true, nil
+}
+
+func (s *Store) definitionSatisfied(ctx context.Context, p types.DataVersionPair) (bool, error) {
+	known, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
+	if err != nil || known {
+		return known, err
+	}
+	return s.isDefinitionDeleted(ctx, p.TypeId), nil
+}
+
+func (s *Store) isDefinitionDeleted(ctx context.Context, typeId string) bool {
+	if metaColl, err := s.metaCollection(ctx); err == nil {
+		if _, deleted, merr := crdt.MetaStatus(ctx, metaColl, typeId, s.spaceId); merr == nil && deleted {
+			return true
+		}
+	}
+	if s.app != nil {
+		if deleted, err := s.TreeDeleted(ctx, typeId); err == nil && deleted {
+			return true
+		}
+	}
+	return false
 }
 
 // replayParked decodes the parked payload, fills the envelope from

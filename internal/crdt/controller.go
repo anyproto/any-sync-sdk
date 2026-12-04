@@ -155,10 +155,8 @@ type Controller struct {
 	// ResetForReindex. See reindex.go.
 	staleDatasets []string
 
-	// reindexPending is set while a rebuild is in flight: the captured
-	// local-scope leaves sit on the _meta row (reindexLocal, encoded)
-	// until the replay finishes and PersistVersions clears them. A load
-	// that finds it set resumes the rebuild. See reindex.go.
+	// reindexPending is set while an interrupted rebuild has captured local
+	// leaves on the _meta row (metaReindexLocalKey) awaiting PersistVersions.
 	reindexPending bool
 	reindexLeaves  []LocalLeaf
 
@@ -477,18 +475,21 @@ func (c *Controller) ValidateChange(ch Change) error {
 	if _, ok := c.handlers[ch.Dataset]; !ok {
 		return ErrUnknownDataset
 	}
-	ds := c.schemas[ch.Dataset]
-	scopeByKey := c.scopeByKey[ch.Dataset]
 	route, err := ch.ResolveRoute()
 	if err != nil {
 		return err
+	}
+	rules := fieldScopeRules{
+		ds:         c.schemas[ch.Dataset],
+		route:      route.Scope(),
+		scopeByKey: c.scopeByKey[ch.Dataset],
 	}
 	for i, rc := range ch.Records {
 		if rc.Id == "" && !rc.Upsert {
 			return fmt.Errorf("%w (record index %d)", ErrEmptyIdRequiresUpsert, i)
 		}
 		for _, op := range rc.Ops {
-			if err := opContentValid(ds, route.Scope(), scopeByKey, op); err != nil {
+			if err := rules.contentValid(op); err != nil {
 				return errors.Join(ErrValidation, fmt.Errorf("record index %d op %s: %w", i, op.Type, err))
 			}
 		}
@@ -565,8 +566,7 @@ func (c *Controller) ApplyChange(ctx context.Context, ch Change) error {
 // validation drop only the offending op or key, recorded into
 // ApplyResult.Rejections. Local writers fail fast in ValidateChange
 // before the change enters the DAG.
-func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (ApplyResult, error) {
-	var res ApplyResult
+func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res ApplyResult, err error) {
 	if ch.DataVersion == "" {
 		return res, fmt.Errorf("%w: %w", ErrInvalidChange, ErrMissingDataVersion)
 	}
@@ -624,9 +624,11 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 	ch.Route = route
 	ch.Local = route == RouteLocal
 	ch.Injected = route == RouteInjected
-	ds := c.schemas[ch.Dataset]
-	scopeByKey := c.scopeByKey[ch.Dataset]
-	routeScope := route.Scope()
+	rules := fieldScopeRules{
+		ds:         c.schemas[ch.Dataset],
+		route:      route.Scope(),
+		scopeByKey: c.scopeByKey[ch.Dataset],
+	}
 	recordsCopied := false
 	var filterArena anyenc.Arena // backs rewritten multi-field payloads; lives through apply
 	for i := range ch.Records {
@@ -634,7 +636,7 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 		kept := ops
 		filtered := false
 		for j, op := range ops {
-			outOp, rejErrs, drop := filterOpFields(&filterArena, ds, routeScope, scopeByKey, op)
+			outOp, rejErrs, drop := rules.filterOp(&filterArena, op)
 			for _, e := range rejErrs {
 				res.Rejections = append(res.Rejections, OpRejection{
 					RecordIndex: i,
@@ -698,25 +700,29 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 	landed := false
 	for i := range ch.Records {
 		id := resolvedIds[i]
-		recRej, recDerived, wrote, err := c.applyRecordChange(txCtx, coll, handler, &ch, id, &ch.Records[i], getter)
+		recOut, err := c.applyRecordChange(txCtx, recordApplyIn{
+			coll:    coll,
+			handler: handler,
+			ch:      &ch,
+			id:      id,
+			rc:      &ch.Records[i],
+			getter:  getter,
+		})
 		if err != nil {
 			_ = tx.Rollback()
 			return res, err
 		}
-		landed = landed || wrote
-		// Tag rejections with the record-level context for the caller.
-		for j := range recRej {
-			recRej[j].RecordIndex = i
-			recRej[j].RecordId = id
+		landed = landed || recOut.wrote
+		for j := range recOut.rejections {
+			recOut.rejections[j].RecordIndex = i
+			recOut.rejections[j].RecordId = id
 		}
-		res.Rejections = append(res.Rejections, recRej...)
-		if recDerived != nil {
-			// Lazy-allocate so updates (where every record returns nil
-			// derived) don't pay for the parent slice.
+		res.Rejections = append(res.Rejections, recOut.rejections...)
+		if recOut.derived != nil {
 			if res.DerivedOps == nil {
 				res.DerivedOps = make([][]Op, len(ch.Records))
 			}
-			res.DerivedOps[i] = recDerived
+			res.DerivedOps[i] = recOut.derived
 		}
 	}
 
@@ -751,12 +757,12 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 		newMaxApplySeq = ch.ApplySeq
 	}
 	if c.metaColl != nil {
-		err := WriteMetaRow(txCtx, c.metaColl, MetaRow{
+		err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 			ObjectId:        c.objectId,
 			SpaceId:         c.spaceId,
 			MaxAddSeq:       newMaxAddSeq,
 			MaxApplySeq:     newMaxApplySeq,
-			HandlerVersions: c.HandlerVersions(),
+			HandlerVersions: c.versions,
 		})
 		if err != nil {
 			_ = tx.Rollback()
@@ -775,84 +781,50 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 	return res, nil
 }
 
-// classifyFieldWrite enforces the dataset field-class rules for an
-// input op writing `field` (a top-level field name) on a change that
-// arrived via `route` (synced DAG / LocalSet / the account mirror's
-// InjectedSet). Reserved fields (id, _*) are already rejected by
-// validateOpPaths, so this only sees user-facing field heads.
-//
-// scopeByKey (HandlerReg.DynamicScopeByKey) exempts UNDECLARED heads
-// from the direction check: those datasets carry per-key scopes the
-// controller can't see (the objects dataset's per-property scope),
-// enforced by the dataset's handler (DAG route) and writer layer
-// (local/account routes). Declared heads stay fully enforced.
-func classifyFieldWrite(ds schema.Dataset, field string, route schema.Scope, scopeByKey bool) error {
-	sc, declared := ds.ScopeOf(field)
+type fieldScopeRules struct {
+	ds         schema.Dataset
+	route      schema.Scope
+	scopeByKey bool
+}
+
+func (r fieldScopeRules) classifyWrite(field string) error {
+	sc, declared := r.ds.ScopeOf(field)
 	if !declared {
-		if !ds.Dynamic {
+		if !r.ds.Dynamic {
 			return fmt.Errorf("undeclared field on a non-dynamic dataset")
 		}
-		if scopeByKey {
-			return nil // per-key scope — owned by the dataset layer
+		if r.scopeByKey {
+			return nil
 		}
-		sc = schema.ScopeSynced // dynamic datasets default undeclared fields to synced
+		sc = schema.ScopeSynced
 	}
 	if sc == schema.ScopeDerived {
 		return fmt.Errorf("derived field is handler-only, not writable by an input op")
 	}
-	if sc != route {
-		return fmt.Errorf("%s field is not writable by the %s route", sc, route)
+	if sc != r.route {
+		return fmt.Errorf("%s field is not writable by the %s route", sc, r.route)
 	}
 	return nil
 }
 
-// opContentValid runs the per-op content checks — op-path syntax plus
-// dataset field-class (scope) enforcement — for an op arriving via
-// `route`. Shared by ValidateChange (local fail-fast: a failure keeps
-// the whole change out of the DAG) and ApplyChangeWithResult (replay /
-// inbound: a failure drops just the offending op so one bad change
-// can't wedge cold restore). Reserved heads are already screened by
-// validateOpPaths, so classifyFieldWrite only sees user field heads.
-func opContentValid(ds schema.Dataset, route schema.Scope, scopeByKey bool, op Op) error {
+func (r fieldScopeRules) contentValid(op Op) error {
 	if err := validateOpPaths(op); err != nil {
 		return err
 	}
 	for _, field := range opFieldHeads(op) {
-		if err := classifyFieldWrite(ds, field, route, scopeByKey); err != nil {
+		if err := r.classifyWrite(field); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// filterOpFields runs the same per-op content checks as opContentValid,
-// but salvages the valid parts of a multi-field $set/$unset instead of
-// dropping the whole op. Each offending key is removed and reported in
-// rejErrs; the surviving keys are kept in a rewritten op (out). drop is
-// true only when the op carries no usable content — a single-path op
-// that violates any rule (nothing to salvage), or a multi-field op whose
-// every key offends.
-//
-// The canonical multi-field case is an old create that packed a
-// since-reclassified field in with its siblings: e.g. spaceIndex
-// localStatus, synced-scope when the create was written, later
-// reclassified ScopeLocal. Its historical synced $set bundled
-// type/name/remoteStatus/localStatus in one multi-field op; dropping the
-// whole op on replay would lose the record entirely, so only the
-// localStatus key is shed and the create still materializes. (localStatus
-// is device-local and rebuilt off the local route anyway.)
-//
-// arena backs the rewritten payload container. The surviving values are
-// referenced from the caller's change buffer — alive through apply, and
-// re-cloned into the modifier arena by applySet — so they are not copied.
-func filterOpFields(arena *anyenc.Arena, ds schema.Dataset, route schema.Scope, scopeByKey bool, op Op) (out Op, rejErrs []error, drop bool) {
-	// Only the multi-field form has sub-structure to salvage. Single-path
-	// ops, deletes, and malformed (non-object) multi-field payloads keep
-	// whole-op semantics via opContentValid.
+// filterOp validates op and salvages valid keys of multi-field $set/$unset ops.
+func (r fieldScopeRules) filterOp(arena *anyenc.Arena, op Op) (out Op, rejErrs []error, drop bool) {
 	isMultiField := (op.Type == OpSet || op.Type == OpUnset) && len(op.Path) == 0 &&
 		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject
 	if !isMultiField {
-		if err := opContentValid(ds, route, scopeByKey, op); err != nil {
+		if err := r.contentValid(op); err != nil {
 			return op, []error{err}, true
 		}
 		return op, nil, false
@@ -868,7 +840,7 @@ func filterOpFields(arena *anyenc.Arena, ds schema.Dataset, route schema.Scope, 
 			rejErrs = append(rejErrs, fmt.Errorf("key %q: %w", key, err))
 			return
 		}
-		if err := classifyFieldWrite(ds, segments[0], route, scopeByKey); err != nil {
+		if err := r.classifyWrite(segments[0]); err != nil {
 			rejErrs = append(rejErrs, fmt.Errorf("key %q: %w", key, err))
 			return
 		}
@@ -877,10 +849,10 @@ func filterOpFields(arena *anyenc.Arena, ds schema.Dataset, route schema.Scope, 
 	})
 
 	if len(rejErrs) == 0 {
-		return op, nil, false // every key valid — keep the original op untouched
+		return op, nil, false
 	}
 	if survivors == 0 {
-		return op, rejErrs, true // nothing salvageable — drop the whole op
+		return op, rejErrs, true
 	}
 	out = op
 	out.Payload = kept

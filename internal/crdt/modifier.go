@@ -20,11 +20,26 @@ import (
 // _ver.id creation marker), which the dispatcher merges into the
 // EventRecord, and wrote: whether the record materialized, applied
 // at least one op, or was tombstoned (recordModifier.wrote).
-func (c *Controller) applyRecordChange(ctx context.Context, coll anystore.Collection, handler Handler, ch *Change, id string, rc *RecordChange, getter func(dataset, id string) *anyenc.Value) ([]OpRejection, []Op, bool, error) {
+type recordApplyIn struct {
+	coll    anystore.Collection
+	handler Handler
+	ch      *Change
+	id      string
+	rc      *RecordChange
+	getter  func(dataset, id string) *anyenc.Value
+}
+
+type recordApplyOut struct {
+	rejections []OpRejection
+	derived    []Op
+	wrote      bool
+}
+
+func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (out recordApplyOut, err error) {
 	sink := c.sinkPool.Get().(*Sink)
 	mod := c.modifierPool.Get().(*recordModifier)
-	mod.set(handler, ch, id, rc, sink, getter)
-	mod.keyedObject = c.keyedObject(ch.Dataset)
+	mod.set(in, sink)
+	mod.keyedObject = c.keyedObject(in.ch.Dataset)
 
 	defer func() {
 		mod.clear()
@@ -33,55 +48,42 @@ func (c *Controller) applyRecordChange(ctx context.Context, coll anystore.Collec
 		c.sinkPool.Put(sink)
 	}()
 
-	var err error
 	opens := c.lazyOpens.Load()
-	if hasDelete(rc.Ops) || rc.Upsert {
-		_, err = coll.UpsertId(ctx, id, mod)
+	if hasDelete(in.rc.Ops) || in.rc.Upsert {
+		_, err = in.coll.UpsertId(ctx, in.id, mod)
 	} else {
-		_, err = coll.UpdateId(ctx, id, mod)
+		_, err = in.coll.UpdateId(ctx, in.id, mod)
 		if errors.Is(err, anystore.ErrDocNotFound) {
-			// Strict mode: the record doesn't exist. The change still
-			// commits to the tree (caller already ran AddContent), but
-			// nothing lands in the projection. Surface this as a
-			// per-record rejection so callers can distinguish "wrote
-			// successfully" from "structural id resolved but no
-			// projection happened".
-			return []OpRejection{{OpIndex: -1, RecordId: id, Err: ErrStrictSkipAbsent}}, nil, false, nil
+			return recordApplyOut{
+				rejections: []OpRejection{{OpIndex: -1, RecordId: in.id, Err: ErrStrictSkipAbsent}},
+			}, nil
 		}
 	}
 	if err != nil {
-		// A dropped record wrote nothing; its rejection is in mod. A
-		// failed rollback joined to the drop fails the apply.
 		if !droppedOnly(err) {
-			return nil, nil, false, err
+			return recordApplyOut{}, err
 		}
-		// The drop rolled back the call's savepoint, and with it the
-		// indexes of a dataset a hook opened first: reconcile again.
 		if c.lazyOpens.Load() != opens {
 			if err := c.reconcileOwned(ctx); err != nil {
-				return nil, nil, false, err
+				return recordApplyOut{}, err
 			}
 		}
 	}
 
-	rejections := mod.takeRejections()
-	derived := mod.takeDerived()
-	wrote := mod.wrote
-
-	// Sibling writes go on different collections and so cannot reuse
-	// the same modifier instance (collection-keyed locks). Each runs
-	// its own UpsertId in the same tx. If the record itself was
-	// rejected by the handler, drop siblings too — Project calls
-	// before the rejection are honored only when the record lands.
+	out = recordApplyOut{
+		rejections: mod.takeRejections(),
+		derived:    mod.takeDerived(),
+		wrote:      mod.wrote,
+	}
 	if mod.recordErr() != nil {
-		return rejections, derived, wrote, nil
+		return out, nil
 	}
 	if len(sink.sibling) > 0 {
-		if err := c.applySiblings(ctx, ch, sink.sibling); err != nil {
-			return rejections, derived, wrote, err
+		if err := c.applySiblings(ctx, in.ch, sink.sibling); err != nil {
+			return out, err
 		}
 	}
-	return rejections, derived, wrote, nil
+	return out, nil
 }
 
 // applySiblings runs each Sibling as its own UpsertId on the matching
@@ -297,13 +299,13 @@ type recordModifier struct {
 	took  []bool
 }
 
-func (m *recordModifier) set(h Handler, ch *Change, id string, rc *RecordChange, sink *Sink, getter func(dataset, id string) *anyenc.Value) {
-	m.handler = h
-	m.ch = ch
-	m.id = id
-	m.rec = rc
+func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
+	m.handler = in.handler
+	m.ch = in.ch
+	m.id = in.id
+	m.rec = in.rc
 	m.sink = sink
-	m.getter = getter
+	m.getter = in.getter
 	m.keyedObject = ""
 	m.siblingMode = false
 	m.siblingRec = nil
@@ -407,7 +409,7 @@ func (m *recordModifier) derivedArena() *anyenc.Arena {
 //   - new record: handler.BeforeCreate, then apply ops + drain sink.derived
 //   - existing record: per-op handler.BeforeModify with rejection-skipping,
 //     then drain sink.derived
-func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (*anyenc.Value, bool, error) {
+func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *anyenc.Value, modified bool, err error) {
 	if m.siblingMode {
 		return m.applySibling(a, existing)
 	}
@@ -503,7 +505,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (*anyen
 				m.wrote = true
 				continue
 			}
-			m.beforeModifyApply(a, existing, ctx, op, i)
+			m.beforeModifyApply(a, ctx, op, i)
 		}
 		m.drainDerivedTo(a, existing, ch)
 	}
@@ -515,30 +517,9 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (*anyen
 	return existing, true, nil
 }
 
-// beforeModifyApply runs the handler's BeforeModify gate and applies op
-// to existing when it passes, recording per-op rejections otherwise (the
-// rest of the RecordChange still applies — a drop leaves a hole, never a
-// fatal). For the multi-field $set/$unset form it salvages per-key: when
-// the handler rejects the combined op, each key is re-probed as the
-// independent single-path op it is defined to be (spec §5.1) and only the
-// rejected keys are shed — the surviving keys still apply.
-//
-// Without this, a handler constraint that tightened AFTER a change was
-// written — a field pinned/closed, a status turned terminal, or a field
-// reclassified to another scope — would drop the whole bundled op and
-// silently lose its unrelated sibling edits. Changing such rules is
-// routine, so the all-or-nothing drop would wedge otherwise-valid history
-// (e.g. an old spaceIndex create that packed `type` with name/status
-// replaying through the modify path). This is the handler-rule twin of
-// the field-class salvage filterOpFields does one layer up.
-//
-// Safe to call BeforeModify more than once: every handler's BeforeModify
-// is pure validation, or writes the sink only from the multi-field
-// branch with an idempotent row (the property handler's duplicate-create
-// shortId), so the combined-then-per-key probing has no side effects,
-// and each handler's single-path branch is the per-key equivalent of its
-// multi-field branch.
-func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, existing *anyenc.Value, ctx *ChangeCtx, op *Op, opIndex int) {
+// beforeModifyApply runs BeforeModify and salvages multi-field ops per-key on rejection.
+func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *Op, opIndex int) {
+	existing := ctx.Before
 	isMultiField := (op.Type == OpSet || op.Type == OpUnset) && len(op.Path) == 0 &&
 		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject
 
@@ -578,7 +559,7 @@ func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, existing *anyenc.Val
 // applySibling is the modifier path for a Sibling write — no handler, no
 // sink, just the same _ver stamping and apply mechanics so siblings land
 // with the triggering change's VersionId.
-func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (*anyenc.Value, bool, error) {
+func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (out *anyenc.Value, modified bool, err error) {
 	rc := m.siblingRec
 	ch := m.ch
 

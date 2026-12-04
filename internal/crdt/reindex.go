@@ -131,9 +131,6 @@ func decodeLocalLeaves(v *anyenc.Value) []LocalLeaf {
 		return nil
 	}
 	items := v.GetArray()
-	if len(items) == 0 {
-		return nil
-	}
 	out := make([]LocalLeaf, 0, len(items))
 	for _, item := range items {
 		val := item.Get(leafValueKey)
@@ -162,23 +159,30 @@ func (c *Controller) ReindexPending() bool {
 	return c != nil && c.reindexPending
 }
 
-// ReindexLocalLeaves returns the leaves persisted by an in-flight rebuild, or nil.
+// ReindexLocalLeaves returns a deep copy of the leaves persisted by an in-flight rebuild, or nil.
 func (c *Controller) ReindexLocalLeaves() []LocalLeaf {
 	if c == nil || len(c.reindexLeaves) == 0 {
 		return nil
 	}
 	out := make([]LocalLeaf, len(c.reindexLeaves))
-	copy(out, c.reindexLeaves)
+	for i, l := range c.reindexLeaves {
+		out[i] = LocalLeaf{
+			Dataset:  l.Dataset,
+			RecordId: l.RecordId,
+			Path:     append([]string(nil), l.Path...),
+			Value:    append([]byte(nil), l.Value...),
+		}
+	}
 	return out
 }
 
-// ResetForReindex rewinds MaxAddSeq to 0 and persists captured local leaves on _meta before wiping rows.
+// ResetForReindex rewinds MaxAddSeq to 0 and persists local leaves on _meta; stored hv stays intact so staleness stays armed, and the caller wipes rows.
 func (c *Controller) ResetForReindex(ctx context.Context, leaves []LocalLeaf) error {
 	c.maxAddSeq = 0
 	c.staleDatasets = nil
 	c.reindexPending = true
 	c.reindexLeaves = nil
-	return WriteMetaRow(ctx, c.metaColl, MetaRow{
+	return WriteMetaRow(ctx, c.metaColl, MetaWrite{
 		ObjectId:      c.objectId,
 		SpaceId:       c.spaceId,
 		MaxAddSeq:     0,
@@ -192,12 +196,12 @@ func (c *Controller) ResetForReindex(ctx context.Context, leaves []LocalLeaf) er
 func (c *Controller) PersistVersions(ctx context.Context) error {
 	c.reindexPending = false
 	c.reindexLeaves = nil
-	return WriteMetaRow(ctx, c.metaColl, MetaRow{
+	return WriteMetaRow(ctx, c.metaColl, MetaWrite{
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
 		MaxApplySeq:     c.maxApplySeq,
-		HandlerVersions: c.HandlerVersions(),
+		HandlerVersions: c.versions,
 		LocalAction:     ReindexLocalClear,
 	})
 }

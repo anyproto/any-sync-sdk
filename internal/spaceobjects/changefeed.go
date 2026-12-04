@@ -45,7 +45,11 @@ func (s *Store) ChangedObjects(ctx context.Context, since uint64, limit int) ([]
 	if err != nil {
 		return nil, err
 	}
-	rows, err := crdt.QueryChangedObjects(ctx, coll, s.spaceId, since, limit)
+	rows, err := crdt.QueryChangedObjects(ctx, coll, crdt.ChangedObjectsQuery{
+		SpaceId: s.spaceId,
+		Since:   since,
+		Limit:   limit,
+	})
 	if err != nil {
 		return nil, err
 	}

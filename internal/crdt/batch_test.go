@@ -68,9 +68,9 @@ func TestBatch_ManyChangesOneTransaction(t *testing.T) {
 	assert.Equal(t, uint64(N), ctrl.MaxAddSeq())
 
 	// Verify meta persisted.
-	seq, _, _, err := LoadMeta(ctx, metaColl, "obj1")
+	metaRow, _, err := ReadMetaRow(ctx, metaColl, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(N), seq)
+	assert.Equal(t, uint64(N), metaRow.MaxAddSeq)
 }
 
 // TestBatch_RollbackLeavesDBClean verifies that a rolled-back batch

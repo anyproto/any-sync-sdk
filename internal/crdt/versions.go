@@ -18,8 +18,19 @@ const (
 	verEmpty verKind = iota
 	verScalar
 	verMap
+	verOther
 )
 
+// verNode wraps one node in a record's _ver tree:
+//   - a string node (verScalar) claims its version at and below that path;
+//   - an object node (verMap) enumerates diverged child keys and may hold "*"
+//     (defaultKey) as the inherited version for unenumerated siblings;
+//   - lookup walks explicit children to return the subtree's max leaf version,
+//     or falls back to the nearest defaultKey when a key is absent;
+//   - descending for write expands a scalar or missing child into an object,
+//     copying the inherited version onto "*";
+//   - compaction runs bottom-up, dropping entries equal to their parent's "*"
+//     and collapsing inner maps where "*" is present and every entry equals it.
 type verNode struct {
 	v *anyenc.Value
 }
@@ -28,6 +39,7 @@ func wrapVer(v *anyenc.Value) verNode { return verNode{v: v} }
 
 func (n verNode) raw() *anyenc.Value { return n.v }
 
+// kind classifies n as absent (verEmpty), string (verScalar), object (verMap), or malformed (verOther).
 func (n verNode) kind() verKind {
 	if n.v == nil {
 		return verEmpty
@@ -38,10 +50,11 @@ func (n verNode) kind() verKind {
 	case anyenc.TypeObject:
 		return verMap
 	default:
-		return verEmpty
+		return verOther
 	}
 }
 
+// scalar returns n's VersionId when n is a string node, or "".
 func (n verNode) scalar() VersionId {
 	if n.kind() == verScalar {
 		return VersionId(n.v.GetStringBytes())
@@ -49,6 +62,7 @@ func (n verNode) scalar() VersionId {
 	return ""
 }
 
+// defaultVer returns the "*" entry's version on a map node, or "".
 func (n verNode) defaultVer() VersionId {
 	if n.kind() != verMap {
 		return ""
@@ -56,6 +70,7 @@ func (n verNode) defaultVer() VersionId {
 	return wrapVer(n.v.Get(defaultKey)).scalar()
 }
 
+// child returns the child node at key on a map node, or an empty verNode.
 func (n verNode) child(key string) verNode {
 	if n.kind() != verMap {
 		return verNode{}
@@ -63,6 +78,7 @@ func (n verNode) child(key string) verNode {
 	return wrapVer(n.v.Get(key))
 }
 
+// max returns the highest version string anywhere at or under n.
 func (n verNode) max() VersionId {
 	switch n.kind() {
 	case verScalar:
@@ -81,6 +97,7 @@ func (n verNode) max() VersionId {
 	}
 }
 
+// get resolves path to the max version under an explicit subtree, or the nearest defaultKey when absent.
 func (n verNode) get(path []string) VersionId {
 	cur := n
 	for _, key := range path {
@@ -101,6 +118,7 @@ func (n verNode) get(path []string) VersionId {
 	return cur.max()
 }
 
+// gate resolves path to either a scalar gate version or an explicit child map requiring per-leaf merge.
 func (n verNode) gate(path []string) (VersionId, verNode) {
 	cur := n
 	for _, key := range path {
@@ -128,7 +146,7 @@ func (n verNode) gate(path []string) (VersionId, verNode) {
 	}
 }
 
-// descendForWrite returns the map child at key, expanding missing or scalar children while propagating defaultKey.
+// descendForWrite returns the map child at key, expanding missing, scalar, or malformed children while propagating "*".
 func (n verNode) descendForWrite(arena *anyenc.Arena, key string) verNode {
 	ch := n.child(key)
 	switch ch.kind() {
@@ -149,6 +167,7 @@ func (n verNode) descendForWrite(arena *anyenc.Arena, key string) verNode {
 	}
 }
 
+// collapsible reports whether n has "*" and every entry is a scalar equal to it.
 func (n verNode) collapsible() (VersionId, bool) {
 	if n.kind() != verMap {
 		return "", false
@@ -256,7 +275,8 @@ func IsCollapsible(node *anyenc.Value) (VersionId, bool) {
 	return wrapVer(node).collapsible()
 }
 
-func compactVersions(_ *anyenc.Arena, rec *anyenc.Value) {
+// compactVersions applies lossless bottom-up compaction to rec._ver (skipping tombstones).
+func compactVersions(rec *anyenc.Value) {
 	if rec == nil || rec.Get(DeletedAtField) != nil {
 		return
 	}

@@ -468,7 +468,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 			})
 		}
 
-		if ch.Route.RunsHandlers() {
+		if ch.Route.RunsCreateModify() {
 			ctx := &ChangeCtx{Change: ch, Before: nil, Get: m.getter}
 			if err := m.handler.BeforeCreate(ctx, rc, m.sink); err != nil {
 				m.recordedErr = err
@@ -500,7 +500,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		ctx := &ChangeCtx{Change: ch, Before: existing, Get: m.getter}
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
-			if !ch.Route.RunsHandlers() {
+			if !ch.Route.RunsCreateModify() {
 				applyOp(a, existing, *ch, *op)
 				m.wrote = true
 				continue
@@ -513,7 +513,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 	stampAddSeq(a, existing, ch.AddSeq)
 	stampApplySeq(a, existing, ch.ApplySeq)
 	updateTraces(a, existing, *ch)
-	compactVersions(a, existing)
+	compactVersions(existing)
 	return existing, true, nil
 }
 
@@ -605,7 +605,7 @@ func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (
 	stampAddSeq(a, existing, ch.AddSeq)
 	stampApplySeq(a, existing, ch.ApplySeq)
 	updateTraces(a, existing, *ch)
-	compactVersions(a, existing)
+	compactVersions(existing)
 	return existing, true, nil
 }
 

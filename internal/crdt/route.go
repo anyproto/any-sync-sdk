@@ -19,28 +19,34 @@ const (
 )
 
 type routePolicy struct {
-	scope        schema.Scope
-	runsHandlers bool
-	stampsObject bool
+	scope            schema.Scope
+	runsCreateModify bool
+	runsDelete       bool
+	stampsObject     bool
 }
 
 var routePolicies = [...]routePolicy{
-	RouteSynced:   {scope: schema.ScopeSynced, runsHandlers: true, stampsObject: true},
-	RouteLocal:    {scope: schema.ScopeLocal, runsHandlers: false, stampsObject: false},
-	RouteInjected: {scope: schema.ScopeAccount, runsHandlers: false, stampsObject: false},
+	RouteSynced:   {scope: schema.ScopeSynced, runsCreateModify: true, runsDelete: true, stampsObject: true},
+	RouteLocal:    {scope: schema.ScopeLocal, runsCreateModify: false, runsDelete: true, stampsObject: false},
+	RouteInjected: {scope: schema.ScopeAccount, runsCreateModify: false, runsDelete: true, stampsObject: false},
 }
 
-// Scope returns the field scope admissible on this route.
+// Scope returns the field scope admissible on this route, or an unmatchable Scope for unknown routes.
 func (r WriteRoute) Scope() schema.Scope {
 	if int(r) >= len(routePolicies) {
-		return schema.ScopeSynced
+		return schema.Scope(255)
 	}
 	return routePolicies[r].scope
 }
 
-// RunsHandlers reports whether dataset handlers run on this route.
-func (r WriteRoute) RunsHandlers() bool {
-	return int(r) < len(routePolicies) && routePolicies[r].runsHandlers
+// RunsCreateModify reports whether BeforeCreate and BeforeModify handler hooks run on this route.
+func (r WriteRoute) RunsCreateModify() bool {
+	return int(r) < len(routePolicies) && routePolicies[r].runsCreateModify
+}
+
+// RunsDelete reports whether BeforeDelete handler hooks run on this route.
+func (r WriteRoute) RunsDelete() bool {
+	return int(r) < len(routePolicies) && routePolicies[r].runsDelete
 }
 
 // StampsObject reports whether ObjectStampers run on this route.
@@ -51,7 +57,7 @@ func (r WriteRoute) StampsObject() bool {
 // IsSynced reports whether the route is the synced DAG path.
 func (r WriteRoute) IsSynced() bool { return r == RouteSynced }
 
-// ResolveRoute determines the Change's WriteRoute, rejecting conflicting or unknown flags.
+// ResolveRoute validates and returns ch.Route.
 func (ch *Change) ResolveRoute() (WriteRoute, error) {
 	if ch == nil {
 		return RouteSynced, nil
@@ -59,18 +65,7 @@ func (ch *Change) ResolveRoute() (WriteRoute, error) {
 	if int(ch.Route) >= len(routePolicies) {
 		return 0, errors.Join(ErrValidation, errors.New("crdt: invalid WriteRoute"))
 	}
-	isLocal := ch.Route == RouteLocal || ch.Local
-	isInjected := ch.Route == RouteInjected || ch.Injected
-	if isLocal && isInjected {
-		return 0, errors.Join(ErrValidation, errors.New("crdt: Local and Injected are mutually exclusive"))
-	}
-	if isLocal {
-		return RouteLocal, nil
-	}
-	if isInjected {
-		return RouteInjected, nil
-	}
-	return RouteSynced, nil
+	return ch.Route, nil
 }
 
 // IsSynced reports whether ch arrived on the synced DAG route.

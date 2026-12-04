@@ -793,7 +793,6 @@ func (o *Object) LocalSet(ctx context.Context, ch crdt.Change) (WriteResult, err
 		return WriteResult{}, ErrDeleted
 	}
 	ch.Route = crdt.RouteLocal
-	ch.Local = true
 	ch.SpaceId = o.spaceId
 	ch.ObjectId = o.tree.Id()
 	ch.Timestamp = ts(ch.Timestamp)
@@ -843,7 +842,6 @@ func (o *Object) InjectedSet(ctx context.Context, ch crdt.Change) (WriteResult, 
 		return WriteResult{}, ErrDeleted
 	}
 	ch.Route = crdt.RouteInjected
-	ch.Injected = true
 	ch.SpaceId = o.spaceId
 	ch.ObjectId = o.tree.Id()
 	ch.Timestamp = ts(ch.Timestamp)

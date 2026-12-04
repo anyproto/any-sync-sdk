@@ -394,7 +394,7 @@ func TestSharedDataset_ReindexKeepsLocalValues(t *testing.T) {
 	setSeen := func(ctrl *crdt.Controller, objectId string) {
 		a := &anyenc.Arena{}
 		ch := crdt.Change{
-			ObjectId: objectId, Dataset: samples, DataVersion: "dv", Timestamp: 1, Local: true,
+			ObjectId: objectId, Dataset: samples, DataVersion: "dv", Timestamp: 1, Route: crdt.RouteLocal,
 			Records: []crdt.RecordChange{{Id: "r1", Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"seen"}, Payload: a.NewTrue()}}}},
 		}
 		ch.VersionId = ctrl.NextLocalVersion(ctx, &ch)

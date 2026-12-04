@@ -414,7 +414,7 @@ func (c *Controller) PersistMeta(ctx context.Context, metaColl anystore.Collecti
 	})
 }
 
-// LoadAndSeedMeta reads _meta, seeds watermarks and pending rebuild state (clearing prior state on reload), and returns stored handler versions.
+// LoadAndSeedMeta reads _meta, seeds watermarks (and pending rebuild state when rl is present), and returns stored handler versions.
 func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Collection) (handlerVersions map[string]int, err error) {
 	doc, err := metaColl.FindId(ctx, c.objectId)
 	if err != nil {
@@ -427,8 +427,10 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	decodeMetaCore(doc.Value(), &row)
 	c.maxAddSeq = row.MaxAddSeq
 	c.maxApplySeq = row.MaxApplySeq
-	c.reindexPending = row.ReindexPending
-	c.reindexLeaves = row.ReindexLeaves
+	if row.ReindexPending {
+		c.reindexPending = true
+		c.reindexLeaves = row.ReindexLeaves
+	}
 	return row.HandlerVersions, nil
 }
 

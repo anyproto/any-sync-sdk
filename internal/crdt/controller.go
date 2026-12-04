@@ -622,8 +622,8 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 		return res, fmt.Errorf("%w: %w", ErrInvalidChange, err)
 	}
 	ch.Route = route
-	ch.Local = route == RouteLocal
-	ch.Injected = route == RouteInjected
+	// Invalid ops are recorded in Rejections and dropped (salvaging valid
+	// multi-field keys) so a bad historical change never halts replay.
 	rules := fieldScopeRules{
 		ds:         c.schemas[ch.Dataset],
 		route:      route.Scope(),

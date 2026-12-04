@@ -612,11 +612,14 @@ func (s *Store) historyApplyHook() crdt.ApplyHook {
 		}
 		if s.hasLoadFlag(ch.ObjectId, loadFlagSkipHistory) {
 			if !s.hasLoadFlag(ch.ObjectId, loadFlagMarkedStale) {
+				if v, ok := s.loads.Load(ch.ObjectId); ok {
+					v.(*loadState).clearFlags(loadFlagStaleInTx)
+				}
 				if ix := s.historyIx.Load(); ix != nil {
 					if mErr := ix.MarkStale(txCtx, ch.ObjectId); mErr != nil {
 						s.historyPendingStale.Store(ch.ObjectId, struct{}{})
 					} else if v, ok := s.loads.Load(ch.ObjectId); ok {
-						v.(*loadState).addFlags(loadFlagMarkedStale)
+						v.(*loadState).addFlags(loadFlagStaleInTx)
 					}
 				} else {
 					s.historyPendingStale.Store(ch.ObjectId, struct{}{})

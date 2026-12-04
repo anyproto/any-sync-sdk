@@ -44,6 +44,12 @@ type Observer func(peerId string, before, after []string, removed bool)
 // source. Called outside the store's lock.
 type SourceObserver func(source Source, peerId string, present bool)
 
+// SourceSpacesObserver is notified after a peer's space set in one
+// source changes, including the peer entering or leaving the source;
+// before and after are that source's sets. Called outside the store's
+// lock.
+type SourceSpacesObserver func(source Source, peerId string, before, after []string)
+
 // sourceIndex is one bidirectional space↔peer index.
 type sourceIndex struct {
 	bySpace map[string][]string
@@ -65,11 +71,12 @@ func newSourceIndex() *sourceIndex {
 // LAN side is rediscovered from scratch on restart, the others are
 // rebuilt from the records.
 type PeerStore struct {
-	mu        sync.Mutex
-	sources   [3]*sourceIndex
-	observers []Observer
-	srcObs    []SourceObserver
-	status    *StatusBook
+	mu           sync.Mutex
+	sources      [3]*sourceIndex
+	observers    []Observer
+	srcObs       []SourceObserver
+	srcSpacesObs []SourceSpacesObserver
+	status       *StatusBook
 }
 
 func NewPeerStore() *PeerStore {
@@ -101,6 +108,13 @@ func (p *PeerStore) AddSourceObserver(o SourceObserver) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.srcObs = append(p.srcObs, o)
+}
+
+// AddSourceSpacesObserver registers a per-source space set callback.
+func (p *PeerStore) AddSourceSpacesObserver(o SourceSpacesObserver) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.srcSpacesObs = append(p.srcSpacesObs, o)
 }
 
 // UpdateLocalPeer records the full LAN space set for a peer; an empty
@@ -207,13 +221,16 @@ func (p *PeerStore) update(src Source, peerId string, spaceIds []string) {
 		idx.dropPeerFromSpace(spaceId, peerId)
 	}
 	unionAfter := p.spaceIdsLocked(peerId)
-	observers, srcObs := p.observers, p.srcObs
+	observers, srcObs, srcSpacesObs := p.observers, p.srcObs, p.srcSpacesObs
 	p.mu.Unlock()
 
 	if !known {
 		for _, o := range srcObs {
 			o(src, peerId, true)
 		}
+	}
+	for _, o := range srcSpacesObs {
+		o(src, peerId, before, after)
 	}
 	if !slices.Equal(unionBefore, unionAfter) {
 		for _, o := range observers {
@@ -237,11 +254,14 @@ func (p *PeerStore) remove(src Source, peerId string) {
 	}
 	unionAfter := p.spaceIdsLocked(peerId)
 	gone := len(unionAfter) == 0
-	observers, srcObs := p.observers, p.srcObs
+	observers, srcObs, srcSpacesObs := p.observers, p.srcObs, p.srcSpacesObs
 	p.mu.Unlock()
 
 	for _, o := range srcObs {
 		o(src, peerId, false)
+	}
+	for _, o := range srcSpacesObs {
+		o(src, peerId, before, nil)
 	}
 	if gone {
 		for _, o := range observers {

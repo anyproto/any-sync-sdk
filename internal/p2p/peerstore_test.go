@@ -84,6 +84,29 @@ func TestPeerStoreObserverMayReenter(t *testing.T) {
 	require.Empty(t, s.AllLocalPeers())
 }
 
+// The per-source observer fires on every change to one source's set,
+// also when the peer's spaces across sources stay the same.
+func TestPeerStoreSourceSpacesObserver(t *testing.T) {
+	s := NewPeerStore()
+	type change struct {
+		src           Source
+		before, after []string
+	}
+	var got []change
+	s.AddSourceSpacesObserver(func(src Source, _ string, before, after []string) {
+		got = append(got, change{src, before, after})
+	})
+	s.UpdateGlobalPeer("p", []string{"s1"})
+	s.UpdateLocalPeer("p", []string{"s1"})
+	s.UpdateLocalPeer("p", []string{"s1"})
+	s.RemoveLocalPeer("p")
+	require.Equal(t, []change{
+		{SourceGlobal, nil, []string{"s1"}},
+		{SourceLAN, nil, []string{"s1"}},
+		{SourceLAN, []string{"s1"}, nil},
+	}, got, "a LAN entry over a global one moves no union yet fires; a no-change update does not")
+}
+
 func TestPeerStoreSourcesAreSeparate(t *testing.T) {
 	s := NewPeerStore()
 	var srcEvents []string

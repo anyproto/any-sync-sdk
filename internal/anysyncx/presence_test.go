@@ -71,7 +71,7 @@ func TestPresenceObserver(t *testing.T) {
 	svc.For("space-1")
 	svc.Tick()
 
-	obs := presenceObserver{status: svc}
+	obs := &presenceObserver{status: svc}
 	for kind, rereads := range map[peerobserver.Kind]bool{
 		peerobserver.KindDialStarted: false,
 		peerobserver.KindConnected:   true,
@@ -83,5 +83,24 @@ func TestPresenceObserver(t *testing.T) {
 		svc.Tick()
 		assert.Equal(t, rereads, reads.Load() > before, "%s", kind)
 		svc.Tick() // spends the rest of the re-reads
+	}
+
+	// a network node other than a tree node counts for no space; a
+	// peer nodeconf does not know is a direct peer and counts
+	obs.nodeTypes = func(id string) []nodeconf.NodeType {
+		switch id {
+		case "coordinator":
+			return []nodeconf.NodeType{nodeconf.NodeTypeCoordinator}
+		case "tree":
+			return []nodeconf.NodeType{nodeconf.NodeTypeTree, nodeconf.NodeTypeFile}
+		}
+		return nil
+	}
+	for peerId, rereads := range map[string]bool{"coordinator": false, "tree": true, "device": true} {
+		before := reads.Load()
+		obs.ObservePeerEvent(peerobserver.Event{Kind: peerobserver.KindClosed, PeerId: peerId})
+		svc.Tick()
+		assert.Equal(t, rereads, reads.Load() > before, "%s", peerId)
+		svc.Tick()
 	}
 }

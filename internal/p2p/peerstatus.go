@@ -143,8 +143,7 @@ func (b *StatusBook) SetOnAdvance(fn func(peerId string)) {
 }
 
 // SetOnEnable installs the left-the-disabled-tier hook. Set at wiring
-// time. Ageing into the disabled tier fires nothing: a live peer's
-// records refresh LastSeen long before that.
+// time. Ageing into the disabled tier fires nothing.
 func (b *StatusBook) SetOnEnable(fn func(peerId string)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

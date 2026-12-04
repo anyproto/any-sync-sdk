@@ -272,9 +272,9 @@ func TestTick_RereadsOnlyWithSubscribers(t *testing.T) {
 	assert.Equal(t, []space.SyncState{space.SyncStateOffline}, seen)
 }
 
-// A peer event re-reads presence on the next two ticks and no others:
-// a connection the pool publishes after the first re-read is still
-// seen, and quiet ticks read nothing.
+// A peer event re-reads presence on the next two ticks, and a move a
+// re-read finds re-arms two more: a connection the pool publishes after
+// the first re-read is still seen, and quiet ticks read nothing.
 func TestTick_PeerEventRereadsForRecheckTicks(t *testing.T) {
 	svc := NewService()
 	defer svc.Close()
@@ -312,12 +312,79 @@ func TestTick_PeerEventRereadsForRecheckTicks(t *testing.T) {
 	nodes.Store(1)
 	svc.Tick()
 	assert.Equal(t, []space.SyncState{space.SyncStateOffline, space.SyncStateSynced}, states(), "the last re-read sees it")
+	svc.Tick()
+	svc.Tick()
 
 	done := reads.Load()
 	nodes.Store(0)
 	svc.Tick()
 	assert.Equal(t, done, reads.Load(), "the re-reads are spent")
 	assert.Len(t, states(), 2)
+}
+
+// A presence read that caught a connection mid-close is corrected on
+// the next tick, with no event.
+func TestTick_PresenceMisreadIsCorrected(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+	var nodes atomic.Int32
+	nodes.Store(1)
+	svc.SetPeerCountsFn(func(string) (int, int, int) { return int(nodes.Load()), 0, 0 })
+	var mu sync.Mutex
+	var seen []space.SyncState
+	svc.SubscribeStatus(func(ev space.SpaceSyncStatus) {
+		mu.Lock()
+		seen = append(seen, ev.State)
+		mu.Unlock()
+	})
+	tr := svc.For("space-1")
+	tr.HeadsChange("obj", []string{"h"})
+	tr.HeadsApply("node", "obj", []string{"h"}, true)
+	svc.Tick()
+
+	nodes.Store(0)
+	tr.HeadsChange("obj", []string{"h2"})
+	tr.HeadsApply("node", "obj", []string{"h2"}, true)
+	svc.Tick()
+	nodes.Store(1)
+	svc.Tick()
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []space.SyncState{space.SyncStateSynced, space.SyncStateOffline, space.SyncStateSynced}, seen)
+}
+
+// With no event, presence is still re-read every presenceBackstopTicks
+// ticks while someone subscribes.
+func TestTick_BackstopRereads(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+	var nodes atomic.Int32
+	var reads atomic.Int32
+	svc.SetPeerCountsFn(func(string) (int, int, int) {
+		reads.Add(1)
+		return int(nodes.Load()), 0, 0
+	})
+	var mu sync.Mutex
+	var seen []space.SyncState
+	svc.SubscribeStatus(func(ev space.SpaceSyncStatus) {
+		mu.Lock()
+		seen = append(seen, ev.State)
+		mu.Unlock()
+	})
+	svc.For("space-1")
+	for range presenceBackstopTicks {
+		svc.Tick()
+	}
+	nodes.Store(1)
+	quiet := reads.Load()
+	for range presenceBackstopTicks - 1 {
+		svc.Tick()
+	}
+	assert.Equal(t, quiet, reads.Load(), "no event: presence is not read before the backstop")
+	svc.Tick()
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []space.SyncState{space.SyncStateOffline, space.SyncStateUnknown}, seen, "the backstop sees the node")
 }
 
 // A forgotten space is no longer re-read or emitted and reads Unknown;

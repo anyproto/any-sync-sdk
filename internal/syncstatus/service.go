@@ -21,6 +21,10 @@ const DefaultTickInterval = time.Second
 // pool publishes after the first has read.
 const presenceRecheckTicks = 2
 
+// presenceBackstopTicks bounds how long a presence move with no event
+// goes unseen while someone subscribes.
+const presenceBackstopTicks = 30
+
 // NodeIdsFn resolves the responsible-node id list for spaceId. Wired
 // from anysyncx — the Service doesn't import nodeconf directly so
 // tests can stub it.
@@ -123,9 +127,11 @@ type Service struct {
 	// tickMu serializes Tick: two ticks interleaving would let an
 	// older rollup overwrite a newer one in lastEvent.
 	tickMu sync.Mutex
-	// seenIncompatible is the compatibility verdict the last tick read.
+	// seenIncompatible is the compatibility verdict the last tick read;
+	// ticksSinceReread counts the ticks since presence was last re-read.
 	// Under tickMu.
 	seenIncompatible bool
+	ticksSinceReread int
 }
 
 // NewService constructs an empty Service. Wire NodeIdsFn / TotalFn /
@@ -168,11 +174,13 @@ func (s *Service) Run(ctx context.Context) {
 // by Run. Safe to call from any goroutine; ticks run one at a time.
 //
 // Presence moves with no tracker event: a connection opening or closing,
-// or the network refusing this client. After PresenceChanged, or when
-// the compatibility verdict differs from the one the last tick read,
-// the next ticks with a subscriber re-read the presence of every
-// tracked space with a recorded rollup and dirty the ones that moved;
-// a pending re-read waits for a subscriber. Status reads presence live.
+// or the network refusing this client. After PresenceChanged, when the
+// compatibility verdict differs from the one the last tick read, or
+// when a recorded rollup's presence moved, the next ticks with a
+// subscriber re-read the presence of every tracked space with a
+// recorded rollup and dirty the ones that moved; a pending re-read
+// waits for a subscriber. With none pending, a tick with a subscriber
+// re-reads every presenceBackstopTicks. Status reads presence live.
 func (s *Service) Tick() {
 	s.tickMu.Lock()
 	defer s.tickMu.Unlock()
@@ -187,11 +195,16 @@ func (s *Service) Tick() {
 		s.seenIncompatible = inc
 		s.PresenceChanged()
 	}
+	s.ticksSinceReread++
+	rereadNow := hasSubs && (s.takePresenceRecheck() || s.ticksSinceReread >= presenceBackstopTicks)
+	if rereadNow {
+		s.ticksSinceReread = 0
+	}
 	s.dirtyMu.Lock()
 	dirty := s.dirty
 	s.dirty = map[string]struct{}{}
 	var reread []emitted
-	if hasSubs && s.takePresenceRecheck() {
+	if rereadNow {
 		reread = make([]emitted, 0, len(s.lastEvent))
 		for spaceId, ev := range s.lastEvent {
 			if _, ok := dirty[spaceId]; !ok {
@@ -229,6 +242,11 @@ func (s *Service) Tick() {
 		prev, had := s.lastEvent[spaceId]
 		s.lastEvent[spaceId] = cur
 		s.dirtyMu.Unlock()
+		// presence that moved is watched on: a read that caught a
+		// connection mid-close is corrected on the next tick
+		if had && !presenceEqual(prev, cur) {
+			s.PresenceChanged()
+		}
 		if hasSubs && (!had || !rollupsEqual(prev, cur)) {
 			s.spaceSubs.Dispatch(cur)
 		}
@@ -321,6 +339,14 @@ func (s *Service) incompatible() bool {
 	fn := s.networkIncompatible
 	s.mu.Unlock()
 	return fn != nil && fn()
+}
+
+// presenceEqual reports whether a and b carry the same presence slice:
+// peer counts, P2P state and the network's compatibility verdict.
+func presenceEqual(a, b space.SpaceSyncStatus) bool {
+	return a.NetworkPeers == b.NetworkPeers && a.LocalPeers == b.LocalPeers &&
+		a.GlobalPeers == b.GlobalPeers && a.P2P == b.P2P &&
+		(a.State == space.SyncStateError) == (b.State == space.SyncStateError)
 }
 
 // presenceMoved reports whether spaceId's presence slice — peer

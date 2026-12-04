@@ -173,14 +173,13 @@ func (s *Service) Run(ctx context.Context) {
 // Exposed for tests; the production path uses the goroutine started
 // by Run. Safe to call from any goroutine; ticks run one at a time.
 //
-// Presence moves with no tracker event: a connection opening or closing,
-// or the network refusing this client. After PresenceChanged, when the
-// compatibility verdict differs from the one the last tick read, or
-// when a rollup is first recorded or its presence moved, the next ticks with a
-// subscriber re-read the presence of every tracked space with a
-// recorded rollup and dirty the ones that moved; a pending re-read
-// waits for a subscriber. With none pending, a tick with a subscriber
-// re-reads every presenceBackstopTicks. Status reads presence live.
+// Presence moves with no tracker event. PresenceChanged, a compatibility
+// verdict that differs from the last tick's, and a rollup recorded for
+// the first time or with its presence moved arm a re-read: the next
+// ticks with a subscriber re-read the presence of every tracked space
+// with a recorded rollup and dirty the ones that moved. With none
+// armed, a tick with a subscriber re-reads every presenceBackstopTicks.
+// Status reads presence live.
 func (s *Service) Tick() {
 	s.tickMu.Lock()
 	defer s.tickMu.Unlock()

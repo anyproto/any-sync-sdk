@@ -344,6 +344,8 @@ func TestTick_PresenceMisreadIsCorrected(t *testing.T) {
 	tr.HeadsChange("obj", []string{"h"})
 	tr.HeadsApply("node", "obj", []string{"h"}, true)
 	svc.Tick()
+	svc.Tick() // spends the re-reads the first rollup armed
+	svc.Tick()
 
 	nodes.Store(0)
 	tr.HeadsChange("obj", []string{"h2"})

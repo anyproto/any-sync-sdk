@@ -653,3 +653,62 @@ func TestUnreadSince_IndexServed(t *testing.T) {
 	}
 	assert.Equal(t, "idx__read_sp_ss", used, ex.Plan)
 }
+
+func TestTrack_LateDrainedAncestorOfFrontierBornRead(t *testing.T) {
+	f := newFixture(t)
+	// DAG: c1(parked) <- c2 <- c3; concurrent branch b1(parked, v015 < v03) off root.
+	f.changes["c1"] = fakeChange{prev: nil, v: "v01"}
+	f.changes["b1"] = fakeChange{prev: nil, v: "v015"}
+	f.track(t, mkTrack("obj", "c2", "v02", []string{"c1"}, "message"))
+	f.track(t, mkTrack("obj", "c3", "v03", []string{"c2"}, "message"))
+
+	_, err := f.MarkRead(ctx, "obj", []string{"c3"})
+	require.NoError(t, err)
+
+	// c1 drains late: causal ancestor of frontier head c3 -> born read.
+	f.track(t, mkTrack("obj", "c1", "v01", nil, "message"))
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+	counts, err := f.Counts(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, counts)
+
+	// b1 drains late with smaller OrderId ("v015" < "v03") on a concurrent branch -> stays unread.
+	f.track(t, mkTrack("obj", "b1", "v015", nil, "message"))
+	entries, _, err = f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "b1", entries[0].ChangeId)
+}
+
+func TestMarkRead_ClearsUnreadAncestorBehindFrontierHead(t *testing.T) {
+	f := newFixture(t)
+	// Simulate pre-existing unread entry c1 sitting behind frontier head c3,
+	// plus concurrent unread branch b1 (v015 < v03).
+	f.changes["c1"] = fakeChange{prev: nil, v: "v01"}
+	f.changes["c2"] = fakeChange{prev: []string{"c1"}, v: "v02"}
+	f.changes["c3"] = fakeChange{prev: []string{"c2"}, v: "v03"}
+	f.track(t, mkTrack("obj", "c1", "v01", nil, "message"))
+	f.track(t, mkTrack("obj", "b1", "v015", nil, "message"))
+	require.NoError(t, f.persistState(ctx, "obj", &objState{
+		frontier: map[string]struct{}{"c3": {}},
+		pending:  map[string]struct{}{},
+		counters: map[string]int{"message": 2},
+		stateSeq: 10,
+	}))
+
+	// Calling MarkRead with c3 (already in frontier) must walk past c3 to clear c1,
+	// while leaving concurrent branch b1 unread.
+	res, err := f.MarkRead(ctx, "obj", []string{"c3"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c1"}, entryIds(res.Removed))
+
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "b1", entries[0].ChangeId)
+	counts, err := f.Counts(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"message": 1}, counts)
+}

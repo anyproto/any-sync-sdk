@@ -442,6 +442,13 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 
 	_, covered := st.frontier[t.ChangeId]
 	_, wasPending := st.pending[t.ChangeId]
+	if !covered && !wasPending && len(st.frontier) > 0 {
+		if (!t.SelfAuthored && t.Tracked) || (t.SelfAuthored && len(t.PrevIds) == 0) {
+			if covered, err = e.isCoveredByFrontier(ctx, t, st.frontier); err != nil {
+				return err
+			}
+		}
+	}
 
 	if t.Tracked && !t.SelfAuthored && !covered && !wasPending {
 		if err = e.insertEntry(ctx, t); err != nil {
@@ -453,7 +460,7 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 		dirty = true
 	}
 
-	if t.SelfAuthored {
+	if t.SelfAuthored && !covered {
 		// Advance the frontier in place when the change's whole causal
 		// past is already covered — keeps the published frontier fresh
 		// without a mark.
@@ -549,34 +556,78 @@ func (e *Engine) MarkRead(ctx context.Context, objectId string, changeIds []stri
 	return e.markLocked(ctx, objectId, changeIds, 0)
 }
 
+func (e *Engine) isCoveredByFrontier(ctx context.Context, t Track, frontier map[string]struct{}) (bool, error) {
+	if e.resolve == nil || len(frontier) == 0 {
+		return false, nil
+	}
+	stack := make([]string, 0, len(frontier))
+	for h := range frontier {
+		if h == t.ChangeId {
+			return true, nil
+		}
+		if slices.Contains(t.PrevIds, h) {
+			continue
+		}
+		stack = append(stack, h)
+	}
+	if len(stack) == 0 {
+		return false, nil
+	}
+	visited := make(map[string]struct{}, len(stack))
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if _, ok := visited[id]; ok {
+			continue
+		}
+		visited[id] = struct{}{}
+		if id == t.ChangeId {
+			return true, nil
+		}
+		prevIds, v, ok, err := e.resolveGap(ctx, t.ObjectId, id)
+		if err != nil {
+			if errors.Is(err, ErrObjectDeleted) {
+				continue
+			}
+			return false, err
+		}
+		if !ok || (t.VersionId != "" && v < t.VersionId) {
+			continue
+		}
+		for _, p := range prevIds {
+			if p == t.ChangeId {
+				return true, nil
+			}
+			stack = append(stack, p)
+		}
+	}
+	return false, nil
+}
+
 func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []string, stateSeq uint64) (MarkResult, error) {
 	st, err := e.loadState(ctx, objectId)
 	if err != nil {
 		return MarkResult{}, err
 	}
-	// Fast path for idempotent re-merges (startup reconcile replays
-	// every published frontier): all ids already covered → one state
-	// read, no row scan, no writes.
-	todo := changeIds[:0:0]
+	todo := make([]string, 0, len(changeIds))
 	for _, id := range changeIds {
 		if _, ok := st.frontier[id]; !ok {
 			todo = append(todo, id)
 		}
 	}
-	if len(todo) == 0 {
-		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
-	}
-	changeIds = todo
 	entries, err := e.loadEntries(ctx, objectId, "")
 	if err != nil {
 		return MarkResult{}, err
+	}
+	if len(todo) == 0 && len(entries) == 0 {
+		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
 	}
 	if len(entries) == 0 {
 		// Nothing to cover — never walk (with no unread rows the
 		// versionId prune has no floor and a walk would chase prevIds
 		// to the root). Known ids join the frontier, unknown ids park
 		// as pending.
-		return e.markNoEntries(ctx, objectId, st, changeIds, stateSeq)
+		return e.markNoEntries(ctx, objectId, st, todo, stateSeq)
 	}
 	byId := make(map[string]*Entry, len(entries))
 	minUnreadV := ""
@@ -595,7 +646,18 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 		newHeads []string // marked ids that exist locally
 	)
 	for _, id := range changeIds {
-		if _, ok := st.frontier[id]; ok {
+		if _, inFrontier := st.frontier[id]; inFrontier {
+			if _, ok := byId[id]; ok {
+				stack = append(stack, id)
+				continue
+			}
+			_, v, ok, rerr := e.resolveGap(ctx, objectId, id)
+			if rerr != nil {
+				return MarkResult{}, rerr
+			}
+			if ok && (minUnreadV == "" || v >= minUnreadV) {
+				stack = append(stack, id)
+			}
 			continue
 		}
 		if _, ok := byId[id]; ok {
@@ -623,9 +685,6 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 			continue
 		}
 		visited[id] = struct{}{}
-		if _, ok := st.frontier[id]; ok {
-			continue
-		}
 		var prevIds []string
 		if en, ok := byId[id]; ok {
 			covered = append(covered, *en)

@@ -865,7 +865,7 @@ func (o *Object) InjectedSet(ctx context.Context, ch crdt.Change) (WriteResult, 
 // already held — we must NOT re-lock here.
 //
 // The tree must be opened with SetDeferredUpdater(true) — see
-// spaceobjects/store.go:openTree. Without it, any-sync's default
+// spaceobjects/lifecycle.go:openTree. Without it, any-sync's default
 // AddRawChangesWithUpdater order fires this listener BEFORE
 // storage.AddAll, so replayLocked's IterateAfterAddSeq scan finds
 // nothing new in storage and silently no-ops; tree heads advance

@@ -30,21 +30,21 @@ var routePolicies = [...]routePolicy{
 	RouteInjected: {scope: schema.ScopeAccount, runsCreateModify: false, stampsObject: false},
 }
 
-// Scope returns the field scope admissible on this route, or an unmatchable Scope for unknown routes.
-func (r WriteRoute) Scope() schema.Scope {
+// scope returns the field scope admissible on this route, or an unmatchable Scope for unknown routes.
+func (r WriteRoute) scope() schema.Scope {
 	if int(r) >= len(routePolicies) {
 		return schema.Scope(255)
 	}
 	return routePolicies[r].scope
 }
 
-// RunsCreateModify reports whether BeforeCreate and BeforeModify handler hooks run on this route.
-func (r WriteRoute) RunsCreateModify() bool {
+// runsCreateModify reports whether BeforeCreate and BeforeModify handler hooks run on this route.
+func (r WriteRoute) runsCreateModify() bool {
 	return int(r) < len(routePolicies) && routePolicies[r].runsCreateModify
 }
 
-// StampsObject reports whether ObjectStampers run on this route.
-func (r WriteRoute) StampsObject() bool {
+// stampsObject reports whether ObjectStampers run on this route.
+func (r WriteRoute) stampsObject() bool {
 	return int(r) < len(routePolicies) && routePolicies[r].stampsObject
 }
 

@@ -236,10 +236,12 @@ func GetRecordVersion(record *anyenc.Value, path ...string) VersionId {
 	return wrapVer(record.Get(VersionsKey)).get(path)
 }
 
+// getVersion resolves path under node to the max subtree version or nearest defaultKey.
 func getVersion(node *anyenc.Value, path []string) VersionId {
 	return wrapVer(node).get(path)
 }
 
+// maxVersion returns the highest version string anywhere at or under node.
 func maxVersion(node *anyenc.Value) VersionId {
 	return wrapVer(node).max()
 }
@@ -252,6 +254,7 @@ func SetRecordVersion(arena *anyenc.Arena, record *anyenc.Value, version Version
 	setVersion(arena, ensureRootVer(arena, record).raw(), version, path)
 }
 
+// setVersion mutates object node in place to record version at path, expanding ancestors as needed.
 func setVersion(arena *anyenc.Arena, node *anyenc.Value, version VersionId, path []string) {
 	if len(path) == 0 {
 		return
@@ -264,6 +267,7 @@ func setVersion(arena *anyenc.Arena, node *anyenc.Value, version VersionId, path
 	cur.v.Set(path[0], arena.NewString(string(version)))
 }
 
+// setVersionNodeAt writes node into record._ver at path, expanding collapsed ancestors as needed.
 func setVersionNodeAt(arena *anyenc.Arena, record *anyenc.Value, node *anyenc.Value, path []string) {
 	if record == nil || len(path) == 0 {
 		return
@@ -276,6 +280,7 @@ func setVersionNodeAt(arena *anyenc.Arena, record *anyenc.Value, node *anyenc.Va
 	cur.v.Set(path[0], node)
 }
 
+// gateVersion returns a scalar gate version for path, or ("", subtree) when an explicit map below path requires per-leaf merge.
 func gateVersion(record *anyenc.Value, path []string) (VersionId, *anyenc.Value) {
 	if record == nil {
 		return "", nil
@@ -301,6 +306,7 @@ func compactVersions(rec *anyenc.Value) {
 	compactSubtree(v, true)
 }
 
+// compactSubtree collapses uniform inner maps and drops entries equal to node's "*" bottom-up.
 func compactSubtree(node verNode, isRoot bool) {
 	obj, _ := node.v.Object()
 	obj.Visit(func(k []byte, v *anyenc.Value) {

@@ -251,7 +251,7 @@ type recordCaptureIn struct {
 }
 
 // captureRecordFields captures declared local-scope fields across matching records up to reindexLocalLeafCap.
-func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLeaf) ([]localLeaf, error) {
+func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLeaf) (leaves []localLeaf, err error) {
 	coll, dataset, fields, rows := in.coll, in.dataset, in.fields, in.rows
 	for _, field := range fields {
 		var filter query.Filter = query.Key{Path: []string{field}, Filter: query.Exists{}}

@@ -481,7 +481,7 @@ func (c *Controller) ValidateChange(ch Change) error {
 	}
 	rules := fieldScopeRules{
 		ds:         c.schemas[ch.Dataset],
-		route:      route.Scope(),
+		route:      route.scope(),
 		scopeByKey: c.scopeByKey[ch.Dataset],
 	}
 	for i, rc := range ch.Records {
@@ -624,7 +624,7 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 	// multi-field keys) so a bad historical change never halts replay.
 	rules := fieldScopeRules{
 		ds:         c.schemas[ch.Dataset],
-		route:      route.Scope(),
+		route:      route.scope(),
 		scopeByKey: c.scopeByKey[ch.Dataset],
 	}
 	recordsCopied := false

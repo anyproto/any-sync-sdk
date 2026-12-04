@@ -34,7 +34,7 @@ import (
 // payload (getWithPayload: Create / Derive / PutTreeFromPayload):
 // present takes the PutTree path with BuildTree fallback on
 // ErrTreeExists; absent takes BuildTree directly.
-func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (ocache.Object, error) {
+func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (loaded ocache.Object, err error) {
 	handle, err := s.app.GetSpace(ctx, s.spaceId)
 	if err != nil {
 		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
@@ -43,24 +43,18 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if err != nil {
 		return nil, err
 	}
-	// A handler-version bump recorded on the object's _meta row rebuilds
-	// the object before anything reads it (see reindex.go). The verdict is
-	// read here; the wipe itself waits until the tree is open, below. A
-	// rebuild an earlier load started and never finished (its captured
-	// local leaves are still on the row) resumes: the replay continues
-	// from the persisted watermark and the leaves are restored after it.
 	stale := ctrl.StaleDatasets()
 	resume := len(stale) == 0 && ctrl.ReindexPending()
 	rebuilding := len(stale) > 0 || resume
-	mode := LoadLive
-	var flags uint32
+	var initFlags uint32
 	if resume {
-		mode = LoadResume
-		flags |= loadFlagRebuilding | loadFlagSkipReadTrack
+		initFlags |= loadFlagRebuilding | loadFlagSkipReadTrack
 	} else if len(stale) > 0 {
-		mode = LoadRebuild
-		flags |= loadFlagSkipReadTrack
+		initFlags |= loadFlagSkipReadTrack
 	}
+	ls := s.beginLoad(objectId, initFlags)
+	defer s.endLoad(objectId)
+
 	seedPending := false
 	var publishedSets [][]string
 	if s.readSeedable() {
@@ -68,12 +62,10 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			seedPending = true
 			publishedSets = s.publishedSeedHeads(ctx, objectId)
 			if len(publishedSets) == 0 {
-				flags |= loadFlagSkipReadTrack
+				ls.addFlags(loadFlagSkipReadTrack)
 			}
 		}
 	}
-	ls := s.beginLoad(objectId, mode, flags)
-	defer s.endLoad(objectId)
 
 	gate := s.gateFor(objectId, ctrl)
 	obj, err := object.New(object.Config{
@@ -115,9 +107,6 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	}
 	firstRestore := ctrl.MaxAddSeq() == 0 || resume
 	if firstRestore {
-		if mode == LoadLive {
-			ls.setMode(LoadFirstRestore)
-		}
 		ls.addFlags(loadFlagSkipHistory)
 	}
 	if err := obj.ColdRestore(ctx); err != nil {
@@ -179,29 +168,6 @@ func (s *Store) releaseHistoryHandle(objectId string) {
 	}
 }
 
-// openTree picks PutTree vs BuildTree based on whether the caller has
-// a creation payload in hand. Falls through to BuildTree when PutTree
-// reports ErrTreeExists — supports idempotent Derive. BuildTree itself
-// is retried once on ErrTreeExists (buildTreeOrStored).
-//
-// Sets SetDeferredUpdater(true) on the resulting tree: any-sync's
-// default order in AddRawChangesWithUpdater is
-// addChangesToTree → updater → storage.AddAll, which means our
-// listener (Object.Update → replayLocked) runs *before* the new
-// change is persisted to tree storage. replayLocked scans storage
-// via tree.IterateAfterAddSeq(ctx, MaxAddSeq, …); with the change
-// not yet in storage, GetAfterAddSeq returns nothing, no
-// applyDecodedLocked fires, the controller stays out of sync with
-// the tree, and inbound-only writes (e.g. a writer joiner's
-// sp.Delete that Owner pulls via HeadUpdate) never project into
-// the controller's collection — the in-memory tree advances heads
-// but the materialised state stays stuck.
-//
-// `SetDeferredUpdater(true)` flips the order so storage.AddAll
-// runs first; the listener then sees the new change via
-// IterateAfterAddSeq. Local writes are unaffected: tree.AddContent
-// in any-sync persists to storage before broadcasting, regardless
-// of this flag.
 type openTreeParams struct {
 	handle   anysyncx.SpaceHandle
 	objectId string
@@ -209,7 +175,8 @@ type openTreeParams struct {
 	listener updatelistener.UpdateListener
 }
 
-func (s *Store) openTree(ctx context.Context, p openTreeParams) (objecttree.ObjectTree, error) {
+// openTree opens or creates the any-sync tree with SetDeferredUpdater(true) and selective-sync probing.
+func (s *Store) openTree(ctx context.Context, p openTreeParams) (tree objecttree.ObjectTree, err error) {
 	handle, objectId, payload, listener := p.handle, p.objectId, p.payload, p.listener
 	tb := handle.Inner().TreeBuilder()
 	if payload != nil {
@@ -239,7 +206,7 @@ func (s *Store) openTree(ctx context.Context, p openTreeParams) (objecttree.Obje
 			return tb.BuildTree(ctx, objectId, o)
 		})
 	}
-	tree, err := build(opts)
+	tree, err = build(opts)
 	if errors.Is(err, errProbeSelectedType) {
 		// Selected type — fetch for real. The validator re-checks the
 		// type (a different peer may serve this request) and then

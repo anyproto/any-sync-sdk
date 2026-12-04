@@ -323,6 +323,11 @@ func MaxObjectApplySeq(ctx context.Context, coll anystore.Collection, spaceId st
 	return 0, nil
 }
 
+var missingApplySeqFilter = query.Key{
+	Path:   []string{metaApplySeqKey},
+	Filter: query.Not{Filter: query.Exists{}},
+}
+
 // BackfillApplySeq seeds applySeq := addSeq on this space's legacy
 // per-object _meta rows (rows written before the applySeq watermark
 // existed). One-off per space, guarded by a flag on the space's own
@@ -342,7 +347,7 @@ func BackfillApplySeq(ctx context.Context, coll anystore.Collection, spaceId str
 
 	filter := query.And{
 		query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)},
-		query.Key{Path: []string{metaApplySeqKey}, Filter: query.Not{Filter: query.Exists{}}},
+		missingApplySeqFilter,
 	}
 	// Collect ids first (the iterator and per-row updates can't share a
 	// cursor), then stamp each row. Legacy rows are bounded by the

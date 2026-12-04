@@ -50,7 +50,7 @@ func TestObjectsGet_ReturnsLiveRow(t *testing.T) {
 	row.Set(anytype.TypeId, anyObj)
 	require.NoError(t, coll.UpsertOne(ctx, row))
 
-	store := spaceobjects.NewStoreWithConfig(spaceobjects.StoreConfig{DB: db, SpaceId: "spaceA"})
+	store := spaceobjects.NewStore(spaceobjects.StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 	s := &spaceImpl{id: "spaceA", store: store}
 	got, err := newObjectService(s).Get(ctx, "obj-1")

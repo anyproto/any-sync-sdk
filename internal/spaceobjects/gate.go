@@ -250,17 +250,6 @@ type pendingStamps struct {
 	stamps    []crdt.ObjectStamp
 }
 
-// dispatchObjectStamps routes the object stamps a change landed on
-// shared rows (crdt.ObjectStamper — the objects row's modifiedAt bumped
-// by a write to another dataset) to live queries on those datasets.
-// A single write (LocalWrite, a drained parked change) emits at once.
-// Inside a replay batch (inbound sync, cold restore, re-index rebuild)
-// the stamps are only recorded and flushObjectStamps emits one event
-// per object after the batch, with the row's final values — so a bulk
-// catch-up of a large object cannot flood an objects subscription with
-// one event per change and overflow its mailbox.
-//
-// source is the object the apply ran on, carried as Event.Source.
 type stampDispatch struct {
 	ctrl      *crdt.Controller
 	replaying bool
@@ -277,6 +266,7 @@ type stampEvent struct {
 	stamp     crdt.ObjectStamp
 }
 
+// dispatchObjectStamps emits shared-row stamps immediately on single writes, or coalesces them during replay batches.
 func (s *Store) dispatchObjectStamps(ctx context.Context, d stampDispatch) {
 	if len(d.stamps) == 0 || d.ctrl == nil {
 		return
@@ -296,6 +286,7 @@ func (s *Store) dispatchObjectStamps(ctx context.Context, d stampDispatch) {
 	}
 }
 
+// flushObjectStamps emits coalesced replay stamps as one update event per shared row with post-batch values.
 func (s *Store) flushObjectStamps(ctx context.Context, ctrl *crdt.Controller, source any, objectId string) {
 	v, ok := s.stampPending.LoadAndDelete(objectId)
 	if !ok || ctrl == nil || s.engine == nil || !s.engine.HasSubscribers() {
@@ -339,6 +330,7 @@ func (s *Store) flushObjectStamps(ctx context.Context, ctrl *crdt.Controller, so
 	}
 }
 
+// emitObjectStamp feeds the subscription engine one synthetic update carrying ev.stamp.
 func (s *Store) emitObjectStamp(ctx context.Context, ctrl *crdt.Controller, ev stampEvent) {
 	s.emitObjectStampWith(ev, func(i int) (*anyenc.Value, error) {
 		if i != 0 {
@@ -348,6 +340,7 @@ func (s *Store) emitObjectStamp(ctx context.Context, ctrl *crdt.Controller, ev s
 	})
 }
 
+// emitObjectStampWith feeds the subscription engine one synthetic update with a caller-supplied postValue lookup.
 func (s *Store) emitObjectStampWith(ev stampEvent, postValue subscribe.PostValueFn) {
 	synthetic := crdt.Change{
 		SpaceId:   ev.spaceId,

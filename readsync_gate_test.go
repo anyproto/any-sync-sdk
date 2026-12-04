@@ -158,7 +158,7 @@ func TestReadSyncGate_ReconcileAllDeadSpace(t *testing.T) {
 		}
 	})
 	buildStore := func(spaceId string) *spaceobjects.Store {
-		st := spaceobjects.NewStoreWithConfig(spaceobjects.StoreConfig{
+		st := spaceobjects.NewStore(spaceobjects.StoreConfig{
 			DB:      db,
 			SpaceId: spaceId,
 			// One read-tracked system dataset so ReadState() is live.

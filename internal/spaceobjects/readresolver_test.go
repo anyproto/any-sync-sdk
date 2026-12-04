@@ -30,7 +30,7 @@ func TestReadResolver_ColdSpaceRefusesThenLoads(t *testing.T) {
 			},
 		},
 	}}}}
-	s := NewStoreWithConfig(StoreConfig{App: &anysyncx.App{}, DB: db, SpaceId: "spaceA", ExtTypes: tracked})
+	s := NewStore(StoreConfig{App: &anysyncx.App{}, DB: db, SpaceId: "spaceA", ExtTypes: tracked})
 	eng := s.ReadState()
 	require.NotNil(t, eng)
 

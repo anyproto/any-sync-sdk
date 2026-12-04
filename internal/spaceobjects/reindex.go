@@ -162,6 +162,7 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 			if len(fields) == 0 {
 				continue
 			}
+			// Open via OpenObjectCollection (not ctrl.Collection, which caches a handle the wipe drops).
 			coll, oerr := s.OpenObjectCollection(ctx, objectId, dataset)
 			if oerr != nil {
 				continue
@@ -185,9 +186,6 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 	return out
 }
 
-// captureSharedRow captures the object's own row in a shared collection:
-// declared local fields plus every per-property leaf the type registry
-// marks local.
 type sharedCaptureIn struct {
 	coll     anystore.Collection
 	objectId string
@@ -195,7 +193,8 @@ type sharedCaptureIn struct {
 	ctrl     *crdt.Controller
 }
 
-func (s *Store) captureSharedRow(ctx context.Context, in sharedCaptureIn, out []localLeaf) ([]localLeaf, error) {
+// captureSharedRow captures declared and per-property local-scope leaves from the object's shared row.
+func (s *Store) captureSharedRow(ctx context.Context, in sharedCaptureIn, out []localLeaf) (leaves []localLeaf, err error) {
 	coll, objectId, dataset, ctrl := in.coll, in.objectId, in.dataset, in.ctrl
 	doc, err := coll.FindId(ctx, objectId)
 	if err != nil {
@@ -244,10 +243,6 @@ func (s *Store) captureSharedRow(ctx context.Context, in sharedCaptureIn, out []
 	return out, nil
 }
 
-// captureRecordFields captures one declared local field across every
-// record of a dataset that carries it. rows narrows the scan to the
-// object's own rows where the collection holds several objects'; nil
-// for a per-object collection.
 type recordCaptureIn struct {
 	coll    anystore.Collection
 	dataset string
@@ -255,6 +250,7 @@ type recordCaptureIn struct {
 	rows    query.Filter
 }
 
+// captureRecordFields captures declared local-scope fields across matching records up to reindexLocalLeafCap.
 func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLeaf) ([]localLeaf, error) {
 	coll, dataset, fields, rows := in.coll, in.dataset, in.fields, in.rows
 	for _, field := range fields {

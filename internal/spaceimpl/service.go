@@ -471,7 +471,7 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	if s.app != nil {
 		selectiveTypes = s.app.SelectiveTreeTypes()
 	}
-	st := spaceobjects.NewStoreWithConfig(spaceobjects.StoreConfig{
+	st := spaceobjects.NewStore(spaceobjects.StoreConfig{
 		App:            s.app,
 		DB:             s.db,
 		SignKey:        s.app.AccountKeys().SignKey,

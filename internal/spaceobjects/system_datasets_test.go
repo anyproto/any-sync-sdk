@@ -28,7 +28,7 @@ func TestStore_SystemDatasets(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	store := NewStoreWithConfig(StoreConfig{
+	store := NewStore(StoreConfig{
 		DB:      db,
 		SpaceId: "tech",
 		SystemDatasets: []SystemDataset{{

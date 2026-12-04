@@ -62,12 +62,22 @@ func (n verNode) scalar() VersionId {
 	return ""
 }
 
+// defaultScalar returns the "*" entry's version on a map node when present as a string.
+func (n verNode) defaultScalar() (VersionId, bool) {
+	if n.kind() != verMap {
+		return "", false
+	}
+	def := wrapVer(n.v.Get(defaultKey))
+	if def.kind() != verScalar {
+		return "", false
+	}
+	return def.scalar(), true
+}
+
 // defaultVer returns the "*" entry's version on a map node, or "".
 func (n verNode) defaultVer() VersionId {
-	if n.kind() != verMap {
-		return ""
-	}
-	return wrapVer(n.v.Get(defaultKey)).scalar()
+	ver, _ := n.defaultScalar()
+	return ver
 }
 
 // child returns the child node at key on a map node, or an empty verNode.
@@ -146,7 +156,7 @@ func (n verNode) gate(path []string) (VersionId, verNode) {
 	}
 }
 
-// descendForWrite returns the map child at key, expanding missing, scalar, or malformed children while propagating "*".
+// descendForWrite returns the map child at key, expanding missing, scalar, or malformed children.
 func (n verNode) descendForWrite(arena *anyenc.Arena, key string) verNode {
 	ch := n.child(key)
 	switch ch.kind() {
@@ -157,6 +167,10 @@ func (n verNode) descendForWrite(arena *anyenc.Arena, key string) verNode {
 		expanded.Set(defaultKey, arena.NewStringBytes(ch.v.GetStringBytes()))
 		n.v.Set(key, expanded)
 		return wrapVer(expanded)
+	case verOther:
+		created := arena.NewObject()
+		n.v.Set(key, created)
+		return wrapVer(created)
 	default:
 		created := arena.NewObject()
 		if def := n.v.Get(defaultKey); wrapVer(def).kind() == verScalar {

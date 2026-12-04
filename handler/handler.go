@@ -53,6 +53,18 @@ type Sink = crdt.Sink
 // handler callback.
 type Change = crdt.Change
 
+// WriteRoute identifies the apply channel a Change arrived on.
+type WriteRoute = crdt.WriteRoute
+
+const (
+	// RouteSynced is the standard any-sync DAG write route.
+	RouteSynced = crdt.RouteSynced
+	// RouteLocal is the device-local materialization route.
+	RouteLocal = crdt.RouteLocal
+	// RouteInjected is the account-mirror materialization route.
+	RouteInjected = crdt.RouteInjected
+)
+
 // RecordChange groups ops applied to one record id within a Change.
 type RecordChange = crdt.RecordChange
 

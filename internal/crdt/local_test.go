@@ -66,7 +66,7 @@ func TestApply_SyncedRejectsLocalField(t *testing.T) {
 	}
 }
 
-// A Change.Local may only write Local-class fields.
+// A RouteLocal change may only write Local-class fields.
 func TestApply_LocalRejectsSyncedField(t *testing.T) {
 	st := newClassController(t)
 	arena := &anyenc.Arena{}

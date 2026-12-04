@@ -3,12 +3,17 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/stretchr/testify/assert"
+
+	"github.com/anyproto/any-sync-sdk/internal/syncstatus"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // Only a refused handshake is an error for the rollup: a network that
@@ -50,4 +55,33 @@ func TestPickNow(t *testing.T) {
 	start := time.Now()
 	assert.False(t, pickNow(dialing, "dialing"))
 	assert.Less(t, time.Since(start), 200*time.Millisecond, "a dial in flight is not waited on")
+}
+
+// A connection opening, failing or closing has sync status re-read
+// presence on the next tick; the start of a dial does not.
+func TestPresenceObserver(t *testing.T) {
+	svc := syncstatus.NewService()
+	defer svc.Close()
+	var reads atomic.Int32
+	svc.SetPeerCountsFn(func(string) (int, int, int) {
+		reads.Add(1)
+		return 0, 0, 0
+	})
+	svc.SubscribeStatus(func(space.SpaceSyncStatus) {})
+	svc.For("space-1")
+	svc.Tick()
+
+	obs := presenceObserver{status: svc}
+	for kind, rereads := range map[peerobserver.Kind]bool{
+		peerobserver.KindDialStarted: false,
+		peerobserver.KindConnected:   true,
+		peerobserver.KindDialFailed:  true,
+		peerobserver.KindClosed:      true,
+	} {
+		before := reads.Load()
+		obs.ObservePeerEvent(peerobserver.Event{Kind: kind, PeerId: "node"})
+		svc.Tick()
+		svc.Tick()
+		assert.Equal(t, rereads, reads.Load() > before, "%s", kind)
+	}
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/inboxclient"
 	"github.com/anyproto/any-sync/coordinator/nodeconfsource"
 	"github.com/anyproto/any-sync/coordinator/subscribeclient"
+	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/server"
@@ -279,8 +280,12 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		}()
 	})
 
+	// Sync status hears of every pool connection opening, failing or
+	// closing; peerservice and pool find the observer at Init.
+	syncStatus := syncstatus.NewService()
 	a := new(app.App)
 	a.Register(cfgAdapter).
+		Register(peerobserver.New(presenceObserver{status: syncStatus})).
 		Register(accountAdapter).
 		Register(debugstat.New()).
 		Register(newCredentialProvider(localOnly)).
@@ -358,7 +363,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		p2pEnabled:         p2pCfg.IsEnabled(),
 		globalEnabled:      globalEnabled,
 		headCache:          newHeadCache(),
-		syncStatus:         syncstatus.NewService(),
+		syncStatus:         syncStatus,
 		syncers:            map[string]*treeSyncerAdapter{},
 		treeLimits:         newPeerLimits(),
 		keys:               keys,
@@ -430,9 +435,10 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		out.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
 	// Peer presence for sync status: live-connection counts via a
-	// pool.Pick that never dials or waits, refreshed when the p2p peer
-	// store or the discovery possibility changes and polled each tick
-	// for the tracked spaces (docs/sync-status-proposal.md).
+	// pool.Pick that never dials or waits, re-read after a pool
+	// connection event (presenceObserver) and refreshed when the p2p
+	// peer store or the discovery possibility changes
+	// (docs/sync-status-proposal.md).
 	poolComp := a.MustComponent(pool.CName).(pool.Pool)
 	pickable := func(id string) bool { return pickNow(poolComp, id) }
 	out.syncStatus.SetPeerCountsFn(func(spaceId string) (networkPeers, localPeers, globalPeers int) {

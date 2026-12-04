@@ -126,11 +126,15 @@ round has been seen, otherwise `Unknown`.
   recomputes each rollup, and dispatches when it differs from the last
   emitted one (`LastSyncedAt` alone does not trigger an event). Only
   tracked spaces are recorded and emitted; a dirty id with no tracker
-  leaves nothing behind. A node connection dropping has no hook, so
-  while someone subscribes each tick also re-reads the presence slice
-  (peer counts, `P2P`, compatibility) of every tracked space with a
-  recorded rollup and dirties the ones that moved. Offloading a space
-  forgets its tracker and rollup.
+  leaves nothing behind. Presence moves with no tracker update: every
+  pool connection that opens, fails or closes (any-sync's peer
+  observer) has the next two ticks with a subscriber re-read the
+  presence slice (peer counts, `P2P`, compatibility) of every tracked
+  space with a recorded rollup and dirty the ones that moved; the
+  second tick covers a connection the pool publishes after the first
+  read. The compatibility verdict has no hook, so each tick with a
+  subscriber reads it, and a change starts the same re-read.
+  Offloading a space forgets its tracker and rollup.
 - **Peer presence.** Counts use the non-dialing live-connection check
   (`pool.Pick` with a spent context), read at rollup time: a peer
   still being dialed is not connected and is not waited on.

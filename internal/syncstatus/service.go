@@ -15,6 +15,11 @@ import (
 // live in a UI.
 const DefaultTickInterval = time.Second
 
+// presenceRecheckTicks is how many ticks re-read presence after a peer
+// event: the second covers a connection the pool publishes after the
+// first has read.
+const presenceRecheckTicks = 2
+
 // NodeIdsFn resolves the responsible-node id list for spaceId. Wired
 // from anysyncx — the Service doesn't import nodeconf directly so
 // tests can stub it.
@@ -104,6 +109,9 @@ type Service struct {
 	dirtyMu   sync.Mutex
 	dirty     map[string]struct{}
 	lastEvent map[string]space.SpaceSyncStatus
+	// presenceRechecks counts the ticks with a subscriber that still
+	// re-read presence; PresenceChanged sets it. Under dirtyMu.
+	presenceRechecks int
 
 	// runCancel stops the rollup loop. nil when not running (e.g.
 	// tests that call Tick directly).
@@ -113,6 +121,9 @@ type Service struct {
 	// tickMu serializes Tick: two ticks interleaving would let an
 	// older rollup overwrite a newer one in lastEvent.
 	tickMu sync.Mutex
+	// seenIncompatible is the compatibility verdict the last tick with
+	// a subscriber read. Under tickMu.
+	seenIncompatible bool
 }
 
 // NewService constructs an empty Service. Wire NodeIdsFn / TotalFn /
@@ -154,12 +165,12 @@ func (s *Service) Run(ctx context.Context) {
 // Exposed for tests; the production path uses the goroutine started
 // by Run. Safe to call from any goroutine; ticks run one at a time.
 //
-// Presence has no hook of its own: a node connection appearing or
-// dropping, or the network refusing this client, moves the rollup
-// with no tracker event. While someone subscribes, every tracked
-// space with a recorded rollup has its presence re-read on each tick
-// and is dirtied when it moved. Without a subscriber nothing listens,
-// and Status reads presence live.
+// Presence moves with no tracker event: a connection opening or closing,
+// or the network refusing this client. After PresenceChanged, or when
+// the compatibility verdict differs from the last tick's, the next
+// ticks with a subscriber re-read the presence of every tracked space
+// with a recorded rollup and dirty the ones that moved; a pending
+// re-read waits for a subscriber. Status reads presence live.
 func (s *Service) Tick() {
 	s.tickMu.Lock()
 	defer s.tickMu.Unlock()
@@ -168,20 +179,29 @@ func (s *Service) Tick() {
 		ev      space.SpaceSyncStatus
 	}
 	hasSubs := s.spaceSubs.HasSubscribers()
+	// nodeconf sets the verdict with no hook; it is one account-wide read
+	verdictMoved := false
+	if hasSubs {
+		if inc := s.incompatible(); inc != s.seenIncompatible {
+			s.seenIncompatible = inc
+			verdictMoved = true
+		}
+	}
 	s.dirtyMu.Lock()
 	dirty := s.dirty
 	s.dirty = map[string]struct{}{}
-	var polled []emitted
-	if hasSubs {
-		polled = make([]emitted, 0, len(s.lastEvent))
+	var reread []emitted
+	if hasSubs && (verdictMoved || s.presenceRechecks > 0) {
+		s.presenceRechecks = max(s.presenceRechecks-1, 0)
+		reread = make([]emitted, 0, len(s.lastEvent))
 		for spaceId, ev := range s.lastEvent {
 			if _, ok := dirty[spaceId]; !ok {
-				polled = append(polled, emitted{spaceId, ev})
+				reread = append(reread, emitted{spaceId, ev})
 			}
 		}
 	}
 	s.dirtyMu.Unlock()
-	for _, p := range polled {
+	for _, p := range reread {
 		if s.trackerNoCreate(p.spaceId) != nil && s.presenceMoved(p.spaceId, p.ev) {
 			dirty[p.spaceId] = struct{}{}
 		}
@@ -364,7 +384,7 @@ func (s *Service) For(spaceId string) *Tracker {
 	s.trackers[spaceId] = t
 	s.mu.Unlock()
 	// The space's first rollup goes out on the next tick to whoever
-	// subscribes by then, and the presence poll has its baseline.
+	// subscribes by then, and a presence re-read has its baseline.
 	s.refresh(spaceId)
 	return t
 }
@@ -488,9 +508,19 @@ func (s *Service) RefreshAll() {
 	}
 }
 
+// PresenceChanged has the next presenceRecheckTicks ticks with a
+// subscriber re-read every tracked space's presence. Called on each
+// peer connection event; it takes only dirtyMu, never held across a
+// pool call or a callback.
+func (s *Service) PresenceChanged() {
+	s.dirtyMu.Lock()
+	s.presenceRechecks = presenceRecheckTicks
+	s.dirtyMu.Unlock()
+}
+
 // Forget drops spaceId's tracker, its emitted rollup and its dirty
 // mark. For a space whose local state is being dropped (deleted or
-// left): it stops being polled and emitted. A space merely evicted
+// left): it is no longer re-read or emitted. A space merely evicted
 // keeps its tracker, so its rollup stays reported.
 func (s *Service) Forget(spaceId string) {
 	s.dirtyMu.Lock()

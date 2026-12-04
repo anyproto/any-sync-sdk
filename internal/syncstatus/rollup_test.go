@@ -88,11 +88,11 @@ func TestRollup_States(t *testing.T) {
 	})
 }
 
-// Presence moves with no tracker hook: a node connection dropping
-// flips an emitted Synced rollup to Offline on the next tick and its
-// return flips it back, one event each; a tick with nothing moved
-// emits nothing.
-func TestTick_PresenceMovesWithoutHook(t *testing.T) {
+// A peer event re-reads presence: a node connection dropping flips an
+// emitted Synced rollup to Offline on the next tick and its return
+// flips it back, one event each. A compatibility verdict that moves
+// is read with no event. A tick with nothing moved emits nothing.
+func TestTick_PresenceMovesOnPeerEvent(t *testing.T) {
 	svc := NewService()
 	defer svc.Close()
 	var nodes atomic.Int32
@@ -123,11 +123,13 @@ func TestTick_PresenceMovesWithoutHook(t *testing.T) {
 	require.Equal(t, []space.SyncState{space.SyncStateSynced}, states(), "one event for the confirmed space; a quiet tick adds none")
 
 	nodes.Store(0)
+	svc.PresenceChanged()
 	svc.Tick()
 	assert.Equal(t, []space.SyncState{space.SyncStateSynced, space.SyncStateOffline}, states(), "the node dropped")
 	assert.Equal(t, 0, svc.Status("space-1").NetworkPeers)
 
 	nodes.Store(1)
+	svc.PresenceChanged()
 	svc.Tick()
 	assert.Equal(t, []space.SyncState{space.SyncStateSynced, space.SyncStateOffline, space.SyncStateSynced}, states(), "the node is back; this run's confirmation stands")
 
@@ -141,7 +143,7 @@ func TestTick_PresenceMovesWithoutHook(t *testing.T) {
 }
 
 // A loaded space emits its first rollup on the next tick, so
-// subscribers see it at all and the presence poll has a baseline.
+// subscribers see it at all and a presence re-read has a baseline.
 func TestFor_EmitsBaselineRollup(t *testing.T) {
 	svc := NewService()
 	defer svc.Close()
@@ -162,9 +164,9 @@ func TestFor_EmitsBaselineRollup(t *testing.T) {
 	assert.Equal(t, space.SyncStateOffline, seen[0].State)
 }
 
-// Only tracked spaces are recorded, emitted and polled: an id that was
+// Only tracked spaces are recorded, emitted and re-read: an id that was
 // merely refreshed emits nothing and leaves no baseline behind.
-func TestTick_PollsTrackedSpacesOnly(t *testing.T) {
+func TestTick_RereadsTrackedSpacesOnly(t *testing.T) {
 	svc := NewService()
 	defer svc.Close()
 	var nodes atomic.Int32
@@ -182,6 +184,7 @@ func TestTick_PollsTrackedSpacesOnly(t *testing.T) {
 	svc.Refresh("refreshed-only")
 	svc.Tick()
 	nodes.Store(0)
+	svc.PresenceChanged()
 	svc.Tick()
 
 	mu.Lock()
@@ -193,9 +196,9 @@ func TestTick_PollsTrackedSpacesOnly(t *testing.T) {
 	assert.Len(t, svc.lastEvent, 1, "no baseline for an untracked id")
 }
 
-// Without a subscriber the poll is skipped; the first tick after one
-// subscribes catches up on the presence that moved meanwhile.
-func TestTick_PollsOnlyWithSubscribers(t *testing.T) {
+// Without a subscriber a peer event's re-read waits; the first tick
+// after one subscribes catches up on the presence that moved meanwhile.
+func TestTick_RereadsOnlyWithSubscribers(t *testing.T) {
 	svc := NewService()
 	defer svc.Close()
 	var nodes atomic.Int32
@@ -208,6 +211,8 @@ func TestTick_PollsOnlyWithSubscribers(t *testing.T) {
 	svc.For("space-1")
 	svc.Tick()
 	before := reads.Load()
+	nodes.Store(0)
+	svc.PresenceChanged()
 	svc.Tick()
 	assert.Equal(t, before, reads.Load(), "nobody listens: presence is not read")
 
@@ -218,16 +223,63 @@ func TestTick_PollsOnlyWithSubscribers(t *testing.T) {
 		seen = append(seen, ev.State)
 		mu.Unlock()
 	})
-	nodes.Store(0)
 	svc.Tick()
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, []space.SyncState{space.SyncStateOffline}, seen)
 }
 
-// A forgotten space stops being polled and emitted and reads Unknown;
+// A peer event re-reads presence on the next two ticks and no others:
+// a connection the pool publishes after the first re-read is still
+// seen, and quiet ticks read nothing.
+func TestTick_PeerEventRereadsForRecheckTicks(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+	var nodes atomic.Int32
+	var reads atomic.Int32
+	svc.SetPeerCountsFn(func(string) (int, int, int) {
+		reads.Add(1)
+		return int(nodes.Load()), 0, 0
+	})
+	var mu sync.Mutex
+	var seen []space.SyncState
+	svc.SubscribeStatus(func(ev space.SpaceSyncStatus) {
+		mu.Lock()
+		seen = append(seen, ev.State)
+		mu.Unlock()
+	})
+	states := func() []space.SyncState {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]space.SyncState(nil), seen...)
+	}
+	tr := svc.For("space-1")
+	tr.HeadsChange("obj", []string{"h"})
+	tr.HeadsApply("node", "obj", []string{"h"}, true)
+	svc.Tick()
+	require.Equal(t, []space.SyncState{space.SyncStateOffline}, states())
+
+	quiet := reads.Load()
+	svc.Tick()
+	assert.Equal(t, quiet, reads.Load(), "no event: presence is not read")
+
+	svc.PresenceChanged()
+	svc.Tick()
+	assert.Equal(t, []space.SyncState{space.SyncStateOffline}, states(), "the connection is not published yet")
+	nodes.Store(1)
+	svc.Tick()
+	assert.Equal(t, []space.SyncState{space.SyncStateOffline, space.SyncStateSynced}, states(), "the last re-read sees it")
+
+	done := reads.Load()
+	nodes.Store(0)
+	svc.Tick()
+	assert.Equal(t, done, reads.Load(), "the re-reads are spent")
+	assert.Len(t, states(), 2)
+}
+
+// A forgotten space is no longer re-read or emitted and reads Unknown;
 // For starts it afresh.
-func TestForget_StopsPollingAndEmitting(t *testing.T) {
+func TestForget_StopsRereadsAndEvents(t *testing.T) {
 	svc := NewService()
 	defer svc.Close()
 	var nodes atomic.Int32
@@ -254,6 +306,7 @@ func TestForget_StopsPollingAndEmitting(t *testing.T) {
 
 	svc.Forget("space-1")
 	nodes.Store(0)
+	svc.PresenceChanged()
 	svc.Tick()
 	assert.Equal(t, []space.SyncState{space.SyncStateSynced}, states(), "forgotten: nothing emitted")
 	assert.Equal(t, space.SyncStateUnknown, svc.Status("space-1").State)

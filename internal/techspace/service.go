@@ -179,9 +179,7 @@ func (s *Service) Open(ctx context.Context) error {
 		DatasetVersions: s.datasetVersions,
 		BundleIndexId:   bundleIndexId,
 	})
-	if len(s.datasetVersions) > 0 {
-		s.store.StartReindexSweep()
-	}
+	s.store.StartReindexSweep()
 	// The CRDT version mark gates every user-authored synced write on
 	// this store too — the same account-wide gate spaceimpl installs
 	// on the regular spaces (WriteGate).

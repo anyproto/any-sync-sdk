@@ -307,13 +307,13 @@ func (s *Store) instanceReg(ds types.CompiledDataset) (crdt.HandlerReg, error) {
 	return s.instanceRegWithMeta(ds, typeVersionMeta{})
 }
 
-func (s *Store) instanceRegWithMeta(ds types.CompiledDataset, meta typeVersionMeta) (crdt.HandlerReg, error) {
+func (s *Store) instanceRegWithMeta(ds types.CompiledDataset, meta typeVersionMeta) (reg crdt.HandlerReg, err error) {
 	if ds.Module == types.RecordsModule {
-		sh, err := crdt.NewSchemaHandler(ds.Schema)
-		if err != nil {
-			return crdt.HandlerReg{}, err
+		sh, shErr := crdt.NewSchemaHandler(ds.Schema)
+		if shErr != nil {
+			return crdt.HandlerReg{}, shErr
 		}
-		reg := crdt.HandlerReg{
+		reg = crdt.HandlerReg{
 			Name:        ds.Name,
 			Handler:     sh,
 			Schema:      ds.Schema,
@@ -346,11 +346,16 @@ func (s *Store) instanceRegWithMeta(ds types.CompiledDataset, meta typeVersionMe
 	if !ok {
 		return crdt.HandlerReg{}, errors.New("module not registered: " + ds.Module)
 	}
-	reg, err := moduleReg(m, handler.ModuleInstance{
+	reg, err = moduleReg(m, handler.ModuleInstance{
 		TypeId: ds.TypeId, Key: ds.Key, Collection: ds.Name,
 	})
 	if err != nil {
 		return crdt.HandlerReg{}, err
+	}
+	if override := s.runtimeDatasetVersion(ds, meta); override >= 2 {
+		base := crdt.NormalizedVersion(m.HandlerVersion)
+		consumer := ((override - 1) << runtimeConsumerShift) | (base & ((1 << runtimeConsumerShift) - 1))
+		reg.Version = crdt.ComposeVersion(base, consumer)
 	}
 	reg.SchemaRev = ds.SchemaRev
 	return reg, nil

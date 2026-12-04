@@ -179,11 +179,11 @@ Next ==
 \* Safety invariants
 \* ---------------------------------------------------------------------------
 
-\* B1 fix: no change ever applies more than once per materialization epoch.
+\* No change ever applies more than once per materialization epoch.
 InvAtMostOnce ==
     \A i \in Changes : applyCount[i] <= 1
 
-\* B1 & B10 invariant: every row in _detached sits strictly at or behind {q, w}.
+\* Every row in _detached sits strictly at or behind {q, w}.
 InvDetachedBehindCursor ==
     \A i \in detached :
         \/ addSeq[i] <= q
@@ -197,7 +197,7 @@ Quiescent ==
     /\ detached = {}
     /\ drainSnap = <<>>
 
-\* B2 fix: once replay and drain settle, zero non-skipped changes are lost.
+\* Once replay and drain settle, zero non-skipped changes are lost.
 InvQuiescentNoLoss ==
     Quiescent =>
         \A i \in Changes :

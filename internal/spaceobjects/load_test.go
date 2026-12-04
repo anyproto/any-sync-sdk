@@ -223,7 +223,7 @@ func TestLoad_ResumedRebuild(t *testing.T) {
 	assert.NotEmpty(t, mid.rows)
 	assert.NotEqual(t, ltTexts(t, clean.rows), ltTexts(t, mid.rows), "rows part-built")
 	assert.False(t, mid.historyColl)
-	assert.False(t, mid.stale)
+	assert.True(t, mid.stale)
 
 	s := env.open(t, "subject", 2)
 	assert.Equal(t, ltHandlerVersions(t, s.st), mid.versions, "the next load resumes, not restarts")
@@ -375,6 +375,17 @@ func TestLoad_InterruptedBatchReplaysTheRest(t *testing.T) {
 			assert.Equal(t, ltNormalize(t, clean.rows), ltNormalize(t, st.rows), db)
 			assert.Equal(t, g.addSeq, st.addSeq, db)
 			assert.False(t, st.pendingLeaves, db)
+			assert.False(t, st.historyColl, db)
+			assert.True(t, st.stale, db)
+			assert.Equal(t, ltHandlerVersions(t, s.st), st.versions, db)
+			s.close()
+
+			// Third load applies nothing and keeps identical state.
+			s = env.open(t, db, 2)
+			s.get(id)
+			_, total := env.probe.snapshot()
+			assert.Zero(t, total, db)
+			assert.Equal(t, st, s.state(id), db)
 			s.close()
 		}
 	})
@@ -393,6 +404,19 @@ func TestLoad_InterruptedBatchReplaysTheRest(t *testing.T) {
 		st := s.state(id)
 		assert.Equal(t, ltNormalize(t, clean.rows), ltNormalize(t, st.rows))
 		assert.Equal(t, g.addSeq, st.addSeq)
+		assert.False(t, st.historyColl)
+		assert.True(t, st.stale)
+		assert.Equal(t, ltHandlerVersions(t, s.st), st.versions)
+		seeded, unread := s.readState(id)
+		assert.True(t, seeded)
+		assert.Empty(t, unread)
+		s.close()
+
+		s = env.open(t, "subject", 1)
+		s.get(id)
+		_, total := env.probe.snapshot()
+		assert.Zero(t, total)
+		assert.Equal(t, st, s.state(id))
 		s.close()
 	})
 }

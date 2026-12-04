@@ -420,7 +420,7 @@ func (c *Controller) DatasetSchemaRev(dataset string) string {
 }
 
 // NextLocalVersion returns the VersionId to stamp on a device-local
-// (Change.Local) write: one version for the whole change, strictly
+// (RouteLocal) write: one version for the whole change, strictly
 // greater than every targeted field's current version on its record.
 // Because local fields are handler-exclusive and never written by a
 // synced change, a single bump above their current versions is
@@ -609,14 +609,12 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 
 	// Field-class enforcement (the dataset schema is the source of truth):
 	//   - Derived fields are handler-only — no input op may write one;
-	//   - Local fields never sync — only a Change.Local may write one,
-	//     and a Change.Local may write ONLY Local fields;
+	//   - Local fields never sync — only RouteLocal may write one, and
+	//     RouteLocal may write ONLY Local fields (RouteInjected likewise
+	//     for ScopeAccount);
 	//   - on a non-Dynamic dataset, an undeclared field is rejected.
 	// This keeps the classes disjoint, so a local field's locally-allocated
 	// version never competes with a synced field's any-sync OrderId.
-	//
-	// Local+Injected mutual exclusion is a constructed-change invariant
-	// (a DAG change is neither), so it stays a hard abort.
 	route, err := ch.ResolveRoute()
 	if err != nil {
 		return res, fmt.Errorf("%w: %w", ErrInvalidChange, err)
@@ -787,6 +785,7 @@ type fieldScopeRules struct {
 	scopeByKey bool
 }
 
+// classifyWrite enforces field-class scope rules; assumes validateOpPaths already ran.
 func (r fieldScopeRules) classifyWrite(field string) error {
 	sc, declared := r.ds.ScopeOf(field)
 	if !declared {
@@ -819,7 +818,7 @@ func (r fieldScopeRules) contentValid(op Op) error {
 	return nil
 }
 
-// filterOp validates op and salvages valid keys of multi-field $set/$unset ops.
+// filterOp validates op and salvages valid multi-field keys; out.Payload aliases arena and the input Change through apply.
 func (r fieldScopeRules) filterOp(arena *anyenc.Arena, op Op) (out Op, rejErrs []error, drop bool) {
 	isMultiField := (op.Type == OpSet || op.Type == OpUnset) && len(op.Path) == 0 &&
 		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject

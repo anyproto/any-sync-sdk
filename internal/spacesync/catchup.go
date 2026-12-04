@@ -51,7 +51,8 @@ import (
 // trees with LastAddSeq > sdkSeq (any-sync v0.12.4+ pushes the filter
 // down via IterOpts.MinLastAddSeq). For a steady-state restart with no
 // missed changes, this is two cheap reads and the function returns.
-func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store, spaceId string) error {
+func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
+	spaceId := store.SpaceId()
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {
 		return fmt.Errorf("spacesync: open _meta: %w", err)

@@ -118,7 +118,7 @@ type MetaRow struct {
 	ReindexLeaves   []LocalLeaf
 }
 
-// MetaWrite describes a per-object _meta upsert command.
+// MetaWrite describes a per-object _meta upsert command; nil HandlerVersions leaves stored hv untouched.
 type MetaWrite struct {
 	ObjectId        string
 	SpaceId         string
@@ -260,7 +260,7 @@ type ObjectSeq struct {
 	Deleted  bool
 }
 
-// ChangedObjectsQuery specifies a paged scan of changed objects in a space.
+// ChangedObjectsQuery specifies a paged scan of changed objects (Limit <= 0 means uncapped; rows without sp are excluded).
 type ChangedObjectsQuery struct {
 	SpaceId string
 	Since   uint64
@@ -504,7 +504,7 @@ type DeletionMark struct {
 	ApplySeq uint64
 }
 
-// PersistDeletionMark stamps del=true, as=mark.ApplySeq, and sp=mark.SpaceId inside the purge WriteTx.
+// PersistDeletionMark stamps del=true, overwrites as=mark.ApplySeq (must exceed the object's last applySeq), and sets sp=mark.SpaceId inside the purge WriteTx.
 func PersistDeletionMark(ctx context.Context, coll anystore.Collection, mark DeletionMark) error {
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(metaDeletedKey, a.NewTrue())

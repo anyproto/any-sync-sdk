@@ -21,14 +21,13 @@ const (
 type routePolicy struct {
 	scope            schema.Scope
 	runsCreateModify bool
-	runsDelete       bool
 	stampsObject     bool
 }
 
 var routePolicies = [...]routePolicy{
-	RouteSynced:   {scope: schema.ScopeSynced, runsCreateModify: true, runsDelete: true, stampsObject: true},
-	RouteLocal:    {scope: schema.ScopeLocal, runsCreateModify: false, runsDelete: true, stampsObject: false},
-	RouteInjected: {scope: schema.ScopeAccount, runsCreateModify: false, runsDelete: true, stampsObject: false},
+	RouteSynced:   {scope: schema.ScopeSynced, runsCreateModify: true, stampsObject: true},
+	RouteLocal:    {scope: schema.ScopeLocal, runsCreateModify: false, stampsObject: false},
+	RouteInjected: {scope: schema.ScopeAccount, runsCreateModify: false, stampsObject: false},
 }
 
 // Scope returns the field scope admissible on this route, or an unmatchable Scope for unknown routes.
@@ -42,11 +41,6 @@ func (r WriteRoute) Scope() schema.Scope {
 // RunsCreateModify reports whether BeforeCreate and BeforeModify handler hooks run on this route.
 func (r WriteRoute) RunsCreateModify() bool {
 	return int(r) < len(routePolicies) && routePolicies[r].runsCreateModify
-}
-
-// RunsDelete reports whether BeforeDelete handler hooks run on this route.
-func (r WriteRoute) RunsDelete() bool {
-	return int(r) < len(routePolicies) && routePolicies[r].runsDelete
 }
 
 // StampsObject reports whether ObjectStampers run on this route.

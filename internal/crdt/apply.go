@@ -142,28 +142,6 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 	setVersionNodeAt(arena, rec, mergedVer, path)
 }
 
-// mergeReplace computes the result of a broad $set (newVal != nil) or
-// $unset (newVal == nil) at version v over a position whose `_ver` entry
-// is an object — finer-grained writes exist below the target path, so
-// the write has no single gate and must merge per-leaf:
-//
-//   - existing parts whose version >= v survive with their values;
-//   - existing parts whose version < v are replaced by the incoming
-//     value (or removed when the incoming value doesn't cover them);
-//   - the merged `_ver` node carries `*: v`, claiming every path not
-//     explicitly enumerated, so a late-arriving older write to a key
-//     this peer never saw gates against the broad write's authority;
-//   - when nothing survives, the write takes whole-subtree authority:
-//     the value is replaced outright and `_ver` collapses to string v.
-//
-// A non-object incoming value lands only when nothing survives —
-// surviving newer leaves keep the position an object, mirroring how a
-// finer newer write splits a collapsed older ancestor, so both delivery
-// orders agree on the final shape.
-//
-// Returns the merged value (nil = position removed), the merged `_ver`
-// node (string or object), and changed=false when the write was fully
-// gated — callers must then leave the record untouched.
 type mergeInput struct {
 	oldVal *anyenc.Value
 	rawVer *anyenc.Value
@@ -171,6 +149,7 @@ type mergeInput struct {
 	ver    VersionId
 }
 
+// mergeReplace merges a broad $set (newVal != nil) or $unset (newVal == nil) at in.ver over a _ver map subtree; changed is false when fully gated.
 func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *anyenc.Value, changed bool) {
 	oldVal, rawVer, newVal, v := in.oldVal, in.rawVer, in.newVal, in.ver
 	ver := wrapVer(rawVer)

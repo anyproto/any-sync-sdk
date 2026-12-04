@@ -176,7 +176,7 @@ func (s *Service) Run(ctx context.Context) {
 // Presence moves with no tracker event: a connection opening or closing,
 // or the network refusing this client. After PresenceChanged, when the
 // compatibility verdict differs from the one the last tick read, or
-// when a recorded rollup's presence moved, the next ticks with a
+// when a rollup is first recorded or its presence moved, the next ticks with a
 // subscriber re-read the presence of every tracked space with a
 // recorded rollup and dirty the ones that moved; a pending re-read
 // waits for a subscriber. With none pending, a tick with a subscriber
@@ -242,9 +242,9 @@ func (s *Service) Tick() {
 		prev, had := s.lastEvent[spaceId]
 		s.lastEvent[spaceId] = cur
 		s.dirtyMu.Unlock()
-		// presence that moved is watched on: a read that caught a
-		// connection mid-close is corrected on the next tick
-		if had && !presenceEqual(prev, cur) {
+		// a first or moved presence is watched on: a read that caught
+		// a connection mid-close is corrected on the next tick
+		if !had || !presenceEqual(prev, cur) {
 			s.PresenceChanged()
 		}
 		if hasSubs && (!had || !rollupsEqual(prev, cur)) {

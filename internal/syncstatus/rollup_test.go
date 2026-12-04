@@ -132,7 +132,8 @@ func TestTick_PresenceMovesOnPeerEvent(t *testing.T) {
 	svc.PresenceChanged()
 	svc.Tick()
 	assert.Equal(t, []space.SyncState{space.SyncStateSynced, space.SyncStateOffline, space.SyncStateSynced}, states(), "the node is back; this run's confirmation stands")
-	svc.Tick() // spends the peer event's re-reads
+	svc.Tick() // spends the re-reads the move armed
+	svc.Tick()
 
 	incompatible.Store(true)
 	svc.Tick()
@@ -301,6 +302,8 @@ func TestTick_PeerEventRereadsForRecheckTicks(t *testing.T) {
 	tr.HeadsApply("node", "obj", []string{"h"}, true)
 	svc.Tick()
 	require.Equal(t, []space.SyncState{space.SyncStateOffline}, states())
+	svc.Tick() // spends the re-reads the first rollup armed
+	svc.Tick()
 
 	quiet := reads.Load()
 	svc.Tick()
@@ -353,6 +356,29 @@ func TestTick_PresenceMisreadIsCorrected(t *testing.T) {
 	assert.Equal(t, []space.SyncState{space.SyncStateSynced, space.SyncStateOffline, space.SyncStateSynced}, seen)
 }
 
+// A space's first rollup arms a re-read too: a baseline read that caught
+// a connection mid-close is corrected on the next tick.
+func TestTick_FirstRollupMisreadIsCorrected(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+	var nodes atomic.Int32
+	svc.SetPeerCountsFn(func(string) (int, int, int) { return int(nodes.Load()), 0, 0 })
+	var mu sync.Mutex
+	var seen []space.SyncState
+	svc.SubscribeStatus(func(ev space.SpaceSyncStatus) {
+		mu.Lock()
+		seen = append(seen, ev.State)
+		mu.Unlock()
+	})
+	svc.For("space-1")
+	svc.Tick()
+	nodes.Store(1)
+	svc.Tick()
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []space.SyncState{space.SyncStateOffline, space.SyncStateUnknown}, seen)
+}
+
 // With no event, presence is still re-read every presenceBackstopTicks
 // ticks while someone subscribes.
 func TestTick_BackstopRereads(t *testing.T) {
@@ -372,9 +398,9 @@ func TestTick_BackstopRereads(t *testing.T) {
 		mu.Unlock()
 	})
 	svc.For("space-1")
-	for range presenceBackstopTicks {
-		svc.Tick()
-	}
+	svc.Tick()
+	svc.Tick() // spends the re-reads the first rollup armed
+	svc.Tick()
 	nodes.Store(1)
 	quiet := reads.Load()
 	for range presenceBackstopTicks - 1 {

@@ -130,8 +130,8 @@ round has been seen, otherwise `Unknown`.
   changing. Presence also moves with no tracker update: a pool
   connection to a tree node or a direct peer opening or closing
   (any-sync's peer observer), a new nodeconf configuration, a global
-  peer leaving the disabled tier, or a recorded rollup whose presence
-  moved has the next two ticks with a subscriber re-read the presence
+  peer leaving the disabled tier, or a rollup first recorded or whose
+  presence moved has the next two ticks with a subscriber re-read the presence
   slice (peer counts, `P2P`, compatibility) of every tracked space with
   a recorded rollup and dirty the ones that moved. The second tick
   covers a connection the pool publishes after the first read; the

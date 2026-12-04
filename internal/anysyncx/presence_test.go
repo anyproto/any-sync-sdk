@@ -70,6 +70,8 @@ func TestPresenceObserver(t *testing.T) {
 	svc.SubscribeStatus(func(space.SpaceSyncStatus) {})
 	svc.For("space-1")
 	svc.Tick()
+	svc.Tick() // spends the re-reads the first rollup armed
+	svc.Tick()
 
 	obs := &presenceObserver{status: svc}
 	for kind, rereads := range map[peerobserver.Kind]bool{

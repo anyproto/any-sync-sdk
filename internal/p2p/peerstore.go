@@ -216,7 +216,7 @@ func (p *PeerStore) update(src Source, peerId string, spaceIds []string) {
 		}
 	}
 	for _, o := range srcSpacesObs {
-		o(src, peerId, before, slices.Clone(after))
+		o(src, peerId, slices.Clone(before), slices.Clone(after))
 	}
 }
 
@@ -239,7 +239,7 @@ func (p *PeerStore) remove(src Source, peerId string) {
 		o(src, peerId, false)
 	}
 	for _, o := range srcSpacesObs {
-		o(src, peerId, before, nil)
+		o(src, peerId, slices.Clone(before), nil)
 	}
 }
 

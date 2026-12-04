@@ -407,8 +407,8 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	out.a = a
 	out.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 	// A new configuration can move a space's responsible nodes.
-	out.nodeConf.ObserveChanges(func(_, cur nodeconf.NodeConf) {
-		presence.setNodes(cur.Configuration())
+	out.nodeConf.ObserveChanges(func(_, _ nodeconf.NodeConf) {
+		presence.refreshNodes(out.nodeConf)
 		out.syncStatus.PresenceChanged()
 	})
 	out.spaceService = a.MustComponent(commonspace.CName).(commonspace.SpaceService)
@@ -417,7 +417,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	if err := a.Start(ctx); err != nil {
 		return nil, fmt.Errorf("anysyncx: app start: %w", err)
 	}
-	presence.setNodes(out.nodeConf.Configuration())
+	presence.refreshNodes(out.nodeConf)
 
 	out.coord = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	out.streamPool = a.MustComponent(streampool.CName).(streampool.StreamPool)

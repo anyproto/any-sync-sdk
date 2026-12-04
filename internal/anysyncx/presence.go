@@ -2,6 +2,7 @@ package anysyncx
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 
 	"github.com/anyproto/any-sync/net/peerobserver"
@@ -40,6 +41,17 @@ type presenceObserver struct {
 	// skip holds the network nodes that are not tree nodes; nil counts
 	// every peer. Atomic: the dial path must not take nodeconf's lock.
 	skip atomic.Pointer[map[string]struct{}]
+	// refreshMu orders refreshNodes, so an older set never replaces a
+	// newer one.
+	refreshMu sync.Mutex
+}
+
+// refreshNodes re-reads which nodes count for no space from nc's
+// current configuration.
+func (o *presenceObserver) refreshNodes(nc nodeconf.NodeConf) {
+	o.refreshMu.Lock()
+	defer o.refreshMu.Unlock()
+	o.setNodes(nc.Configuration())
 }
 
 // setNodes records which nodes of c count for no space.

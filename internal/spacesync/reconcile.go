@@ -42,6 +42,9 @@ const reconcileVersion = 1
 // independently. Best-effort, same contract as Run — a returned error means
 // the gate stays stale and the next boot retries.
 func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
+	if store == nil {
+		return nil
+	}
 	spaceId := store.SpaceId()
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {

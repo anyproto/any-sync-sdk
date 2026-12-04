@@ -24,7 +24,7 @@ func newStoreOnceService(t *testing.T) (*Service, func(spaceId string) *spaceobj
 	t.Cleanup(func() { _ = db.Close() })
 	s := &Service{stores: map[string]*spaceobjects.Store{}, building: map[string]chan struct{}{}}
 	bare := func(spaceId string) *spaceobjects.Store {
-		st := spaceobjects.NewStoreWithConfig(spaceobjects.StoreConfig{
+		st := spaceobjects.NewStore(spaceobjects.StoreConfig{
 			DB: db, SpaceId: spaceId, Alloc: object.NewVersionAllocator(""), DisableHistory: true,
 		})
 		t.Cleanup(func() { _ = st.Close() })

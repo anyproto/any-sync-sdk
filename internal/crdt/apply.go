@@ -149,11 +149,12 @@ type mergeInput struct {
 	ver    VersionId
 }
 
-// mergeReplace merges a broad $set (newVal != nil) or $unset (newVal == nil) at in.ver over a _ver map subtree; changed is false when fully gated.
+// mergeReplace merges a broad $set or $unset at in.ver over a _ver map subtree.
+// Nil mergedVal removes the position; when changed is false callers must leave the record untouched.
 func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *anyenc.Value, changed bool) {
 	oldVal, rawVer, newVal, v := in.oldVal, in.rawVer, in.newVal, in.ver
 	ver := wrapVer(rawVer)
-	if ver.defaultVer() >= v {
+	if def, ok := ver.defaultScalar(); ok && def >= v {
 		return oldVal, rawVer, false
 	}
 	newIsObj := newVal != nil && newVal.Type() == anyenc.TypeObject
@@ -204,7 +205,7 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 				outVal.Set(k, cv)
 			}
 			if cver != nil {
-				if wrapVer(cver).scalar() == v {
+				if cvn := wrapVer(cver); cvn.kind() == verScalar && cvn.scalar() == v {
 					return
 				}
 				outVer.Set(k, cver)

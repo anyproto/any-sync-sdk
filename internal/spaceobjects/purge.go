@@ -283,10 +283,7 @@ func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Coll
 	return res, nil
 }
 
-// fireDeletionEvents emits the best-effort notifications after a committed
-// purge: the live query engine + row-event Removed (only when a live row was
-// actually removed, so a redundant purge fires nothing), and the
-// change-index deletion entry (when a del-stamp was written).
+// fireDeletionEvents emits post-purge notifications; subscribers observe Removed before CloseObject(ErrObjectDeleted).
 func (s *Store) fireDeletionEvents(objectId string, res purgeResult) {
 	if res.removed {
 		if s.engine != nil {

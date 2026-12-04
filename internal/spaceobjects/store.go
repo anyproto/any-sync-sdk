@@ -297,8 +297,8 @@ type Store struct {
 	// mirror's replay and GC triggers. See SubscribeRowEvents.
 	rowEvents *fanout.Registry[RowEvent]
 
-	// loads tracks per-object LoadMode and active load flags (rebuilding,
-	// read-seed skip, cold-restore history skip) for in-flight loadObject calls.
+	// loads tracks per-object active load flags (rebuilding, skip read
+	// tracking, skip cold-restore history indexing) for in-flight loads.
 	loads sync.Map
 
 	// stampPending holds, per objectId, the object stamps landed during
@@ -460,7 +460,7 @@ type SystemDataset struct {
 	DataVersion string
 }
 
-// StoreConfig is the input to NewStoreWithConfig. Every store runs the
+// StoreConfig is the input to NewStore. Every store runs the
 // same path: LiveRegistry, shared `objects` collection, built-in
 // handler set, runtime dataset catalog, schema gate. ExtTypes and
 // SystemDatasets extend the handler set.
@@ -542,9 +542,9 @@ func moduleInfoOf(m handler.Module) types.ModuleInfo {
 	}
 }
 
-// NewStoreWithConfig constructs a Store from cfg. The async drainer is
+// NewStore constructs a Store from cfg. The async drainer is
 // built and started here — it lives until Close.
-func NewStoreWithConfig(cfg StoreConfig) *Store {
+func NewStore(cfg StoreConfig) *Store {
 	s := &Store{
 		gaps:           NewGapSet(),
 		app:            cfg.App,

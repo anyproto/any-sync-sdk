@@ -306,18 +306,12 @@ func survivingRecord(rec *crdt.RecordChange, rejected map[int]struct{}) (*crdt.R
 	return &out, true
 }
 
-// recordMatchesAudience resolves an audience-restricted verdict: one
-// in-tx point read of the (already-applied) target record, matched
-// in-memory against the verdict's typed filter. Missing record ⇒
-// nobody's audience. Deterministic across replays because changes
-// apply in DAG causal order (the record's create precedes anything
-// that targets it) and audience filters consult immutable fields by
-// contract.
 type recordLookupRef struct {
 	dataset string
 	id      string
 }
 
+// recordMatchesAudience point-reads ref inside txCtx and evaluates the audience filter (absent record returns false).
 func recordMatchesAudience(ctx context.Context, ctrl *crdt.Controller, ref recordLookupRef, f query.Filter) bool {
 	if ctrl == nil {
 		return false

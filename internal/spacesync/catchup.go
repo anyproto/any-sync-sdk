@@ -39,19 +39,16 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 )
 
-// Run executes one catch-up pass for spaceId. Best-effort by design:
+// Run executes one catch-up pass for store's space. Best-effort by design:
 // per-tree load failures are tolerated (caller logs), and the space
 // watermark is advanced as long as the head-store snapshot read and
 // iteration succeed. Returning an error means the snapshot itself
 // could not be established; the watermark stays at the prior value so
 // the next boot retries.
-//
-// Cost: one any-store read for the SDK watermark, one any-sync
-// MaxLastAddSeq read, and a filtered IterateEntries that only yields
-// trees with LastAddSeq > sdkSeq (any-sync v0.12.4+ pushes the filter
-// down via IterOpts.MinLastAddSeq). For a steady-state restart with no
-// missed changes, this is two cheap reads and the function returns.
 func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
+	if store == nil {
+		return nil
+	}
 	spaceId := store.SpaceId()
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {

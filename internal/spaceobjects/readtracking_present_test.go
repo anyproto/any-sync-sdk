@@ -8,6 +8,7 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // A mark on an object that never arrived keeps its seq in a read-state
@@ -29,12 +30,12 @@ func TestUnreadSince_PresentSurvivesUnstampedPurge(t *testing.T) {
 		_, err := s.readState.MergeHeads(txCtx, "ghost", []string{"h1"})
 		return err
 	}))
-	none, gen, present, err := s.UnreadSince(ctx, "", 0, 0)
+	none, cur, err := s.UnreadSince(ctx, space.ReadCursor{}, 0)
 	require.NoError(t, err)
 	require.Empty(t, none)
 	stateMax, err := readstate.MaxStateSeq(ctx, s.db, s.spaceId)
 	require.NoError(t, err)
-	require.Greater(t, stateMax, present, "the mark's seq lives in the read state only")
+	require.Greater(t, stateMax, cur.StateSeq, "the mark's seq lives in the read state only")
 
 	require.NoError(t, s.purgeObject(ctx, "ghost"))
 	s.applySeqs = crdt.NewApplySeqAllocator(s.seedApplySeq) // restart
@@ -47,9 +48,9 @@ func TestUnreadSince_PresentSurvivesUnstampedPurge(t *testing.T) {
 		RecordIds: []string{"r9"}, Tags: []string{"message"}, Tracked: true,
 	}))
 
-	got, _, resume, err := s.UnreadSince(ctx, gen, present, 0)
+	got, resume, err := s.UnreadSince(ctx, cur, 0)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, "c9", got[0].ChangeId)
-	require.Equal(t, next, resume)
+	require.Equal(t, next, resume.StateSeq)
 }

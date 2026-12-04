@@ -132,11 +132,13 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 			if coll == nil {
 				continue // never materialized
 			}
-			out, err = s.captureSharedRow(ctx, coll, objectId, dataset, ctrl, out)
+			out, err = s.captureSharedRow(ctx, sharedCaptureIn{
+				coll:     coll,
+				objectId: objectId,
+				dataset:  dataset,
+				ctrl:     ctrl,
+			}, out)
 		} else if ctrl.IsKeyed(dataset) {
-			// The object's rows in a shared dataset's per-space
-			// collection: the handle is the store's and outlives the
-			// wipe, which deletes rows, not the collection.
 			fields := ctrl.LocalFields(dataset)
 			if len(fields) == 0 {
 				continue
@@ -146,9 +148,12 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 				continue
 			}
 			n := len(out)
-			out, err = captureRecordFields(ctx, coll, dataset, fields, crdt.KeyedRows(objectId), out)
-			// A leaf is restored through a local write, which takes
-			// the record id a change carries.
+			out, err = captureRecordFields(ctx, recordCaptureIn{
+				coll:    coll,
+				dataset: dataset,
+				fields:  fields,
+				rows:    crdt.KeyedRows(objectId),
+			}, out)
 			for i := n; i < len(out); i++ {
 				out[i].RecordId = crdt.KeyedRecordId(objectId, out[i].RecordId)
 			}
@@ -157,18 +162,15 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 			if len(fields) == 0 {
 				continue
 			}
-			// Deliberately NOT ctrl.Collection: that caches the handle on
-			// the controller, and the wipe drops the collection out from
-			// under it — the replay would then write through a dead
-			// handle. Not closed either: any-store hands back the
-			// process-wide registry handle, shared with every other
-			// reader of the same name, and the collection is dropped
-			// moments later anyway.
 			coll, oerr := s.OpenObjectCollection(ctx, objectId, dataset)
 			if oerr != nil {
-				continue // never materialized
+				continue
 			}
-			out, err = captureRecordFields(ctx, coll, dataset, fields, nil, out)
+			out, err = captureRecordFields(ctx, recordCaptureIn{
+				coll:    coll,
+				dataset: dataset,
+				fields:  fields,
+			}, out)
 		}
 		if err != nil {
 			storeLog.Warn("reindex: capture local values",
@@ -186,7 +188,15 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 // captureSharedRow captures the object's own row in a shared collection:
 // declared local fields plus every per-property leaf the type registry
 // marks local.
-func (s *Store) captureSharedRow(ctx context.Context, coll anystore.Collection, objectId, dataset string, ctrl *crdt.Controller, out []localLeaf) ([]localLeaf, error) {
+type sharedCaptureIn struct {
+	coll     anystore.Collection
+	objectId string
+	dataset  string
+	ctrl     *crdt.Controller
+}
+
+func (s *Store) captureSharedRow(ctx context.Context, in sharedCaptureIn, out []localLeaf) ([]localLeaf, error) {
+	coll, objectId, dataset, ctrl := in.coll, in.objectId, in.dataset, in.ctrl
 	doc, err := coll.FindId(ctx, objectId)
 	if err != nil {
 		if errors.Is(err, anystore.ErrDocNotFound) {
@@ -238,7 +248,15 @@ func (s *Store) captureSharedRow(ctx context.Context, coll anystore.Collection, 
 // record of a dataset that carries it. rows narrows the scan to the
 // object's own rows where the collection holds several objects'; nil
 // for a per-object collection.
-func captureRecordFields(ctx context.Context, coll anystore.Collection, dataset string, fields []string, rows query.Filter, out []localLeaf) ([]localLeaf, error) {
+type recordCaptureIn struct {
+	coll    anystore.Collection
+	dataset string
+	fields  []string
+	rows    query.Filter
+}
+
+func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLeaf) ([]localLeaf, error) {
+	coll, dataset, fields, rows := in.coll, in.dataset, in.fields, in.rows
 	for _, field := range fields {
 		var filter query.Filter = query.Key{Path: []string{field}, Filter: query.Exists{}}
 		if rows != nil {

@@ -297,10 +297,9 @@ type Store struct {
 	// mirror's replay and GC triggers. See SubscribeRowEvents.
 	rowEvents *fanout.Registry[RowEvent]
 
-	// rebuilding marks objects whose rows a load is rebuilding from the
-	// tree (reindex.go): refills and lookups of their rows are deferred
-	// until the load ends. A failed load leaves no mark.
-	rebuilding sync.Map
+	// loads tracks per-object LoadMode and active load flags (rebuilding,
+	// read-seed skip, cold-restore history skip) for in-flight loadObject calls.
+	loads sync.Map
 
 	// stampPending holds, per objectId, the object stamps landed during
 	// the current replay batch, emitted as one event per object by the
@@ -324,9 +323,6 @@ type Store struct {
 	sweepStop  chan struct{}
 	sweepClose sync.Once
 	sweepDone  chan struct{}
-	// readSeedPending marks objects mid-first-restore: the apply hook
-	// skips tracking for them (the seed covers everything present).
-	readSeedPending sync.Map
 	// gaps holds the ids of objects whose stored changes may sit above
 	// their watermark unapplied (see GapSet). The space service owns
 	// it across store rebuilds (SetGapSet); a store built without one
@@ -362,11 +358,6 @@ type Store struct {
 	// cached — the next HistoryIndex call retries, so a transient
 	// fault never disables history for the Store's lifetime.
 	historyMu sync.Mutex
-	// historySkipIndex marks objects mid-cold-restore: the apply hook
-	// skips history-index rows for them (the object is marked stale
-	// and lazily backfilled instead — proposal §4.4 cold path). Same
-	// pattern as readSeedPending.
-	historySkipIndex sync.Map
 	// historyPendingStale collects objectIds whose index rows were
 	// skipped or failed while the index was unavailable (or whose
 	// in-tx MarkStale failed). Flushed to MarkStale on every
@@ -501,28 +492,6 @@ type StoreConfig struct {
 	// the regular-space path (NewStore) sets it — the tech space is
 	// always fully synced. See selective.go.
 	SelectiveTypes []string
-}
-
-// NewStore constructs a regular type/properties-backed Store. The
-// allocator is per-space (shared across all objects in this space).
-//
-// extTypes is the caller-supplied type catalog and modules the
-// caller-supplied dataset modules. Each type's handlers and each
-// module's canonical collection are wired onto every per-object
-// Controller built by this store, alongside the built-in system
-// handlers; module instances a type declares join through the runtime
-// catalog. Validation happens in ValidateExternalTypes /
-// ValidateExternalModules — call them before NewStore at the SDK
-// boundary so collisions are caught at Open time.
-func NewStore(app *anysyncx.App, db anystore.DB, signKey crypto.PrivKey, spaceId string, alloc *object.VersionAllocator, extTypes []handler.Type, extCollections []handler.Collection, modules []handler.Module) *Store {
-	var selectiveTypes []string
-	if app != nil {
-		selectiveTypes = app.SelectiveTreeTypes()
-	}
-	return NewStoreWithConfig(StoreConfig{
-		App: app, DB: db, SignKey: signKey, SpaceId: spaceId, Alloc: alloc, ExtTypes: extTypes, ExtCollections: extCollections, Modules: modules,
-		SelectiveTypes: selectiveTypes,
-	})
 }
 
 // SetWriteGateErr installs (non-nil) or clears (nil) the user-write
@@ -1595,8 +1564,7 @@ func (s *Store) PeekLoaded(objectId string) *object.Object {
 
 // Rebuilding reports whether a load is rebuilding objectId's rows.
 func (s *Store) Rebuilding(objectId string) bool {
-	_, ok := s.rebuilding.Load(objectId)
-	return ok
+	return s.hasLoadFlag(objectId, loadFlagRebuilding)
 }
 
 // Get returns the *object.Object for objectId, lazy-loading on first

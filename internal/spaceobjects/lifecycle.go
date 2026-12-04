@@ -52,16 +52,15 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	stale := ctrl.StaleDatasets()
 	resume := len(stale) == 0 && ctrl.ReindexPending()
 	rebuilding := len(stale) > 0 || resume
+	mode := LoadLive
+	var flags uint32
 	if resume {
-		// A resumed rebuild: the rows are not final until this load ends.
-		s.rebuilding.Store(objectId, struct{}{})
-		defer s.rebuilding.Delete(objectId)
+		mode = LoadResume
+		flags |= loadFlagRebuilding | loadFlagSkipReadTrack
+	} else if len(stale) > 0 {
+		mode = LoadRebuild
+		flags |= loadFlagSkipReadTrack
 	}
-	// First tracked load: prefer the account's published read state
-	// (tech-space KV usually syncs before chat trees) — restore with
-	// tracking ON and merge the published frontiers after. Only when
-	// nothing was published does first-sight seeding apply, with
-	// tracking skipped during the restore (the seed covers it all).
 	seedPending := false
 	var publishedSets [][]string
 	if s.readSeedable() {
@@ -69,19 +68,13 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			seedPending = true
 			publishedSets = s.publishedSeedHeads(ctx, objectId)
 			if len(publishedSets) == 0 {
-				s.readSeedPending.Store(objectId, struct{}{})
-				defer s.readSeedPending.Delete(objectId)
+				flags |= loadFlagSkipReadTrack
 			}
 		}
 	}
-	if rebuilding {
-		// The replay re-applies every change in the tree, which would mark
-		// the whole object unread. Read state itself survives the wipe (it
-		// lives outside the object's collections) and the materializer
-		// re-projects the flags once the rows are back.
-		s.readSeedPending.Store(objectId, struct{}{})
-		defer s.readSeedPending.Delete(objectId)
-	}
+	ls := s.beginLoad(objectId, mode, flags)
+	defer s.endLoad(objectId)
+
 	gate := s.gateFor(objectId, ctrl)
 	obj, err := object.New(object.Config{
 		SpaceId:        s.spaceId,
@@ -100,21 +93,19 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		ApplyGap: s.gaps.Has(objectId),
 		OnGap:    func(gap bool) { s.gaps.Set(objectId, gap) },
 	}, func(listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
-		return s.openTree(ctx, handle, objectId, payload, listener)
+		return s.openTree(ctx, openTreeParams{
+			handle:   handle,
+			objectId: objectId,
+			payload:  payload,
+			listener: listener,
+		})
 	})
 	if err != nil {
 		return nil, err
 	}
-	// Tree is open, so the replay can actually run: capture device-local
-	// values, rewind and wipe. Doing this before object.New would leave a
-	// failed open (offline, tree removed, selective-mode reject) with the
-	// rows gone, nothing to replay them back, and the captured local
-	// values dropped on the error path.
 	var reindexLeaves []localLeaf
 	if len(stale) > 0 {
-		// The wipe starts here.
-		s.rebuilding.Store(objectId, struct{}{})
-		defer s.rebuilding.Delete(objectId)
+		ls.addFlags(loadFlagRebuilding)
 		if reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale); err != nil {
 			return nil, err
 		}
@@ -122,16 +113,12 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		storeLog.Info("reindex: resuming interrupted rebuild", zap.String("objectId", objectId))
 		reindexLeaves = ctrl.ReindexLocalLeaves()
 	}
-	// First materialization (fresh controller, no watermark): the cold
-	// restore may drain the whole tree — skip per-change history-index
-	// rows (protected perf path, proposal §4.4) and mark the object
-	// stale for lazy backfill if anything was actually restored. A
-	// resumed rebuild is the same case mid-way: its first attempt skipped
-	// the rows and never reached the mark.
 	firstRestore := ctrl.MaxAddSeq() == 0 || resume
 	if firstRestore {
-		s.historySkipIndex.Store(objectId, struct{}{})
-		defer s.historySkipIndex.Delete(objectId)
+		if mode == LoadLive {
+			ls.setMode(LoadFirstRestore)
+		}
+		ls.addFlags(loadFlagSkipHistory)
 	}
 	if err := obj.ColdRestore(ctx); err != nil {
 		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, err)
@@ -143,16 +130,13 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 				s.historyPendingStale.Store(objectId, struct{}{})
 			}
 		} else if !errors.Is(ixErr, ErrHistoryUnavailable) {
-			// Index not openable right now: queue the mark so the next
-			// successful open repairs it.
 			s.historyPendingStale.Store(objectId, struct{}{})
 		}
 	}
 	if rebuilding {
 		s.reindexFinish(ctx, obj, ctrl, reindexLeaves)
-		s.rebuilding.Delete(objectId)
+		ls.clearFlags(loadFlagRebuilding)
 		if s.engine != nil {
-			// Re-read the windows the rebuild deferred.
 			s.engine.Resync(objectId, obj)
 		}
 	}
@@ -218,7 +202,15 @@ func (s *Store) releaseHistoryHandle(objectId string) {
 // IterateAfterAddSeq. Local writes are unaffected: tree.AddContent
 // in any-sync persists to storage before broadcasting, regardless
 // of this flag.
-func (s *Store) openTree(ctx context.Context, handle anysyncx.SpaceHandle, objectId string, payload *treestorage.TreeStorageCreatePayload, listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
+type openTreeParams struct {
+	handle   anysyncx.SpaceHandle
+	objectId string
+	payload  *treestorage.TreeStorageCreatePayload
+	listener updatelistener.UpdateListener
+}
+
+func (s *Store) openTree(ctx context.Context, p openTreeParams) (objecttree.ObjectTree, error) {
+	handle, objectId, payload, listener := p.handle, p.objectId, p.payload, p.listener
 	tb := handle.Inner().TreeBuilder()
 	if payload != nil {
 		tree, err := tb.PutTree(ctx, *payload, listener)
@@ -393,8 +385,8 @@ func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Contr
 // shared collection (row id = ObjectId). Shared collections are NOT
 // opened here — the live path opens the space one (SharedObjects), the
 // history replay path opens scratch ones (proposal §4.1).
-func (s *Store) buildRegs() ([]crdt.HandlerReg, []string, error) {
-	regs := []crdt.HandlerReg{
+func (s *Store) buildRegs() (regs []crdt.HandlerReg, shared []string, err error) {
+	regs = []crdt.HandlerReg{
 		// DynamicScopeByKey: undeclared heads (`any`, typeIds) carry
 		// per-PROPERTY scopes resolved from the type registry — the
 		// handler enforces them on the DAG route, Properties.Set on
@@ -492,7 +484,7 @@ func (s *Store) buildRegs() ([]crdt.HandlerReg, []string, error) {
 // dataset names for a history scratch replay (history.ViewParams).
 // Fresh per call: handlers like properties.New hold registry pointers
 // and must not be shared with live controllers' mutable state.
-func (s *Store) HistoryReplayRegs() ([]crdt.HandlerReg, []string, error) {
+func (s *Store) HistoryReplayRegs() (regs []crdt.HandlerReg, shared []string, err error) {
 	return s.buildRegs()
 }
 
@@ -640,7 +632,7 @@ func (s *Store) historyApplyHook() crdt.ApplyHook {
 		if ch.ChangeId == "" || !ch.IsSynced() {
 			return nil
 		}
-		if _, restoring := s.historySkipIndex.Load(ch.ObjectId); restoring {
+		if s.hasLoadFlag(ch.ObjectId, loadFlagSkipHistory) {
 			return nil
 		}
 		// Atomic read only — never open the index from inside the

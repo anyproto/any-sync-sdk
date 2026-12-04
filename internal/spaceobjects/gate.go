@@ -174,7 +174,13 @@ func (s *Store) afterApplyFor() object.AfterApply {
 			}
 			s.engine.OnApply(ev, postValue)
 			if res != nil && len(res.ObjectStamps) > 0 && obj != nil {
-				s.dispatchObjectStamps(ctx, obj.Controller(), obj.Replaying(), obj, ch, res.ObjectStamps)
+				s.dispatchObjectStamps(ctx, stampDispatch{
+					ctrl:      obj.Controller(),
+					replaying: obj.Replaying(),
+					source:    obj,
+					ch:        ch,
+					stamps:    res.ObjectStamps,
+				})
 			}
 		}
 
@@ -255,23 +261,41 @@ type pendingStamps struct {
 // one event per change and overflow its mailbox.
 //
 // source is the object the apply ran on, carried as Event.Source.
-func (s *Store) dispatchObjectStamps(ctx context.Context, ctrl *crdt.Controller, replaying bool, source any, ch *crdt.Change, stamps []crdt.ObjectStamp) {
-	if len(stamps) == 0 || ctrl == nil {
+type stampDispatch struct {
+	ctrl      *crdt.Controller
+	replaying bool
+	source    any
+	ch        *crdt.Change
+	stamps    []crdt.ObjectStamp
+}
+
+type stampEvent struct {
+	source    any
+	spaceId   string
+	objectId  string
+	versionId crdt.VersionId
+	stamp     crdt.ObjectStamp
+}
+
+func (s *Store) dispatchObjectStamps(ctx context.Context, d stampDispatch) {
+	if len(d.stamps) == 0 || d.ctrl == nil {
 		return
 	}
-	if replaying {
-		s.stampPending.Store(ch.ObjectId, pendingStamps{versionId: ch.VersionId, stamps: stamps})
+	if d.replaying {
+		s.stampPending.Store(d.ch.ObjectId, pendingStamps{versionId: d.ch.VersionId, stamps: d.stamps})
 		return
 	}
-	for _, st := range stamps {
-		s.emitObjectStamp(ctx, ctrl, source, ch.SpaceId, ch.ObjectId, ch.VersionId, st)
+	for _, st := range d.stamps {
+		s.emitObjectStamp(ctx, d.ctrl, stampEvent{
+			source:    d.source,
+			spaceId:   d.ch.SpaceId,
+			objectId:  d.ch.ObjectId,
+			versionId: d.ch.VersionId,
+			stamp:     st,
+		})
 	}
 }
 
-// flushObjectStamps emits the stamps recorded for objectId during a
-// replay batch as one update event per shared row, re-reading each
-// stamped path from the row so the event carries the batch's final
-// values. No-op when nothing was recorded or nobody listens.
 func (s *Store) flushObjectStamps(ctx context.Context, ctrl *crdt.Controller, source any, objectId string) {
 	v, ok := s.stampPending.LoadAndDelete(objectId)
 	if !ok || ctrl == nil || s.engine == nil || !s.engine.HasSubscribers() {
@@ -281,11 +305,13 @@ func (s *Store) flushObjectStamps(ctx context.Context, ctrl *crdt.Controller, so
 	for _, st := range pending.stamps {
 		row, err := ctrl.Lookup(ctx, st.Dataset, st.RowId)
 		if err != nil {
-			// The row could not be read: the event still goes out,
-			// with an unreadable post value, so each window in scope
-			// settles from storage or closes.
-			s.emitObjectStampWith(ctx, source, s.spaceId, objectId, pending.versionId, st,
-				func(int) (*anyenc.Value, error) { return nil, err })
+			s.emitObjectStampWith(stampEvent{
+				source:    source,
+				spaceId:   s.spaceId,
+				objectId:  objectId,
+				versionId: pending.versionId,
+				stamp:     st,
+			}, func(int) (*anyenc.Value, error) { return nil, err })
 			continue
 		}
 		if row == nil {
@@ -303,38 +329,38 @@ func (s *Store) flushObjectStamps(ctx context.Context, ctrl *crdt.Controller, so
 		if len(ops) == 0 {
 			continue
 		}
-		s.emitObjectStamp(ctx, ctrl, source, s.spaceId, objectId, pending.versionId,
-			crdt.ObjectStamp{Dataset: st.Dataset, RowId: st.RowId, Ops: ops})
+		s.emitObjectStamp(ctx, ctrl, stampEvent{
+			source:    source,
+			spaceId:   s.spaceId,
+			objectId:  objectId,
+			versionId: pending.versionId,
+			stamp:     crdt.ObjectStamp{Dataset: st.Dataset, RowId: st.RowId, Ops: ops},
+		})
 	}
 }
 
-// emitObjectStamp feeds the engine one event shaped like an update of
-// the stamped row carrying only the stamp ops; the row's post value is
-// read on demand like any other apply event.
-func (s *Store) emitObjectStamp(ctx context.Context, ctrl *crdt.Controller, source any, spaceId, objectId string, versionId crdt.VersionId, st crdt.ObjectStamp) {
-	s.emitObjectStampWith(ctx, source, spaceId, objectId, versionId, st, func(i int) (*anyenc.Value, error) {
+func (s *Store) emitObjectStamp(ctx context.Context, ctrl *crdt.Controller, ev stampEvent) {
+	s.emitObjectStampWith(ev, func(i int) (*anyenc.Value, error) {
 		if i != 0 {
 			return nil, nil
 		}
-		return ctrl.Lookup(ctx, st.Dataset, st.RowId)
+		return ctrl.Lookup(ctx, ev.stamp.Dataset, ev.stamp.RowId)
 	})
 }
 
-// emitObjectStampWith is emitObjectStamp with the post-value lookup
-// supplied; source is carried as Event.Source.
-func (s *Store) emitObjectStampWith(_ context.Context, source any, spaceId, objectId string, versionId crdt.VersionId, st crdt.ObjectStamp, postValue subscribe.PostValueFn) {
+func (s *Store) emitObjectStampWith(ev stampEvent, postValue subscribe.PostValueFn) {
 	synthetic := crdt.Change{
-		SpaceId:   spaceId,
-		ObjectId:  objectId,
-		Dataset:   st.Dataset,
-		VersionId: versionId,
-		Records:   []crdt.RecordChange{{Id: st.RowId}},
+		SpaceId:   ev.spaceId,
+		ObjectId:  ev.objectId,
+		Dataset:   ev.stamp.Dataset,
+		VersionId: ev.versionId,
+		Records:   []crdt.RecordChange{{Id: ev.stamp.RowId}},
 	}
-	ev := subscribe.BuildEvent(&synthetic, []string{st.RowId}, [][]crdt.Op{st.Ops}, nil, postValue)
-	if source != nil {
-		ev.Source = source
+	subEv := subscribe.BuildEvent(&synthetic, []string{ev.stamp.RowId}, [][]crdt.Op{ev.stamp.Ops}, nil, postValue)
+	if ev.source != nil {
+		subEv.Source = ev.source
 	}
-	s.engine.OnApply(ev, postValue)
+	s.engine.OnApply(subEv, postValue)
 }
 
 // afterReplayFor is the per-batch hook: flushes the object stamps

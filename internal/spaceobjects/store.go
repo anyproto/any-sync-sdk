@@ -488,9 +488,9 @@ type StoreConfig struct {
 	// no history surface (the tech space).
 	DisableHistory bool
 
-	// SelectiveTypes is the selective-sync tree-type allowlist. Only
-	// the regular-space path (NewStore) sets it — the tech space is
-	// always fully synced. See selective.go.
+	// SelectiveTypes is the selective-sync tree-type allowlist, set by
+	// spaceimpl for regular spaces; the tech space leaves it unset so all
+	// internal trees sync unconditionally. See selective.go.
 	SelectiveTypes []string
 }
 

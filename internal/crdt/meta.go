@@ -118,7 +118,7 @@ type MetaRow struct {
 	ReindexLeaves   []LocalLeaf
 }
 
-// MetaWrite describes a per-object _meta upsert command; nil HandlerVersions leaves stored hv untouched.
+// MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched.
 type MetaWrite struct {
 	ObjectId        string
 	SpaceId         string

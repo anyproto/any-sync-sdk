@@ -467,14 +467,20 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	s.mu.Lock()
 	s.allocs[spaceId] = alloc
 	s.mu.Unlock()
-	var selectiveTypes []string
+	var (
+		selectiveTypes []string
+		signKey        crypto.PrivKey
+	)
 	if s.app != nil {
 		selectiveTypes = s.app.SelectiveTreeTypes()
+		if keys := s.app.AccountKeys(); keys != nil {
+			signKey = keys.SignKey
+		}
 	}
 	st := spaceobjects.NewStore(spaceobjects.StoreConfig{
 		App:            s.app,
 		DB:             s.db,
-		SignKey:        s.app.AccountKeys().SignKey,
+		SignKey:        signKey,
 		SpaceId:        spaceId,
 		Alloc:          alloc,
 		ExtTypes:       s.extTypes,

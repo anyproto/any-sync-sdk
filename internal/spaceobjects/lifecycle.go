@@ -46,6 +46,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	stale := ctrl.StaleDatasets()
 	resume := len(stale) == 0 && ctrl.ReindexPending()
 	rebuilding := len(stale) > 0 || resume
+	// Rebuilds skip read tracking (readState survives the wipe and re-projects after);
+	// resumed rebuilds also mark rebuilding up front before any seed probe.
 	var initFlags uint32
 	if resume {
 		initFlags |= loadFlagRebuilding | loadFlagSkipReadTrack
@@ -62,6 +64,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			seedPending = true
 			publishedSets = s.publishedSeedHeads(ctx, objectId)
 			if len(publishedSets) == 0 {
+				// First-sight seed covers everything restored; skip per-change tracking.
 				ls.addFlags(loadFlagSkipReadTrack)
 			}
 		}
@@ -95,6 +98,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if err != nil {
 		return nil, err
 	}
+	// Wipe only after the tree is open so a failed open never drops materialized rows.
 	var reindexLeaves []localLeaf
 	if len(stale) > 0 {
 		ls.addFlags(loadFlagRebuilding)
@@ -105,6 +109,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		storeLog.Info("reindex: resuming interrupted rebuild", zap.String("objectId", objectId))
 		reindexLeaves = ctrl.ReindexLocalLeaves()
 	}
+	// Cold restore from 0 (or resumed rebuild) skips per-change history writes and marks stale after.
 	firstRestore := ctrl.MaxAddSeq() == 0 || resume
 	if firstRestore {
 		ls.addFlags(loadFlagSkipHistory)
@@ -175,7 +180,8 @@ type openTreeParams struct {
 	listener updatelistener.UpdateListener
 }
 
-// openTree opens or creates the any-sync tree with SetDeferredUpdater(true) and selective-sync probing.
+// openTree opens or creates the any-sync tree with selective-sync probing and SetDeferredUpdater(true)
+// (so storage.AddAll persists inbound changes before the listener scans via IterateAfterAddSeq).
 func (s *Store) openTree(ctx context.Context, p openTreeParams) (tree objecttree.ObjectTree, err error) {
 	handle, objectId, payload, listener := p.handle, p.objectId, p.payload, p.listener
 	tb := handle.Inner().TreeBuilder()
@@ -270,16 +276,6 @@ func deferIfSyncTree(tree objecttree.ObjectTree) {
 	}
 }
 
-// newController opens or creates the per-object Controller, registering
-// the standard handler set. Each object lives in the SDK DB with
-// collection-name prefix `<objectId>/`.
-// newController builds the per-object Controller. Every object
-// routes its `objects` dataset writes to the per-space shared
-// collection (id = ch.ObjectId, one row per object). Type objects
-// are no different — their own metadata (any.name etc.) lives in
-// the same per-space collection as everyone else; what's
-// type-specific is the `properties` dataset (definitions), which
-// stays per-type-object.
 // objectsDatasetSchema is the per-space `objects` (properties) dataset
 // schema: Dynamic (user props are `{typeId}.{propId}`, allowed as
 // synced) with the derived row-root fields (id/author/spaceId/
@@ -307,6 +303,7 @@ func objectsDatasetSchema() schema.Dataset {
 	return schema.Dataset{Fields: fields, Dynamic: true}
 }
 
+// newController builds the per-object Controller, wiring the shared `objects` and keyed collections.
 func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Controller, error) {
 	regs, sharedNames, err := s.buildRegs()
 	if err != nil {
@@ -371,7 +368,7 @@ func (s *Store) buildRegs() (regs []crdt.HandlerReg, shared []string, err error)
 		// full-collection scan+sort as the shortIds dataset grows.
 		{Name: typetype.ShortIdsDataset, Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}, Indexes: []anystore.IndexInfo{{Name: "idx__ver_id", Fields: []string{"_ver.id"}}}},
 		// `datasets` — runtime dataset definitions on type objects
-		// (docs: SYN-147). Dynamic keyspace; the handler pins the
+		// (docs/user-datasets.md). Dynamic keyspace; the handler pins the
 		// schema-bearing fields and projects shortId rows so the
 		// DataVersion gate covers dataset-def state too.
 		{Name: typetype.DatasetDefs, Handler: typetype.DatasetDefsHandler{}, Schema: schema.Dataset{Dynamic: true}, Version: typetype.DatasetDefsLocalVersion},

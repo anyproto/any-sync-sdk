@@ -22,28 +22,12 @@ import (
 // so a binary downgrade does not re-trigger a full-space rescan.
 const reconcileVersion = 1
 
-// ReconcileDeletions purges local projections for objects any-sync has
-// flipped to DeletedStatusDeleted but whose SDK row survived — the sdk.db
-// REBUILD case: any-sync only re-fires the delete callback for Queued ids,
-// and forward catch-up (Run) excludes deleted trees, so a previously-deleted
-// object could otherwise re-surface as a live row (the SDK keeps no
-// `objects` tombstone). Purging also stamps the consumer deletion feed for
-// any surviving row (see spaceobjects.Store.PurgeObjects).
-//
-// Gated on the any-sync settings-tree head: the settings tree records only
-// deletions, so its head advances iff a deletion happened. On boot we read
-// it and compare against the value persisted on the space's `_meta` row; an
-// unchanged head (and no reconcileVersion bump) means no new deletions since
-// the last sweep — two point reads and return. A wiped sdk.db drops the
-// persisted gate, forcing exactly one sweep.
-//
-// Sibling of Run (not nested): Run fast-returns on snapshot<=sdkSeq before
-// any deletion logic, and the two gates ("q" watermark vs "dh"/"dv") fire
-// independently. Best-effort, same contract as Run — a returned error means
-// the gate stays stale and the next boot retries.
+// ReconcileDeletions purges surviving local projections for objects any-sync
+// marked DeletedStatusDeleted, gated on the settings-tree head checksum on
+// space:<id> (two point reads on an unchanged head; errors leave the gate stale so next boot retries).
 func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
 	if store == nil {
-		return nil
+		return errors.New("spacesync: nil store")
 	}
 	spaceId := store.SpaceId()
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)

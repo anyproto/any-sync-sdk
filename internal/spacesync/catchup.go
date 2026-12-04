@@ -29,6 +29,7 @@ package spacesync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -42,12 +43,11 @@ import (
 // Run executes one catch-up pass for store's space. Best-effort by design:
 // per-tree load failures are tolerated (caller logs), and the space
 // watermark is advanced as long as the head-store snapshot read and
-// iteration succeed. Returning an error means the snapshot itself
-// could not be established; the watermark stays at the prior value so
-// the next boot retries.
+// iteration succeed. Steady-state restart with no missed changes costs two
+// point reads and returns.
 func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
 	if store == nil {
-		return nil
+		return errors.New("spacesync: nil store")
 	}
 	spaceId := store.SpaceId()
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)

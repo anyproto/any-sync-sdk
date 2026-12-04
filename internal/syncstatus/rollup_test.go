@@ -132,6 +132,7 @@ func TestTick_PresenceMovesOnPeerEvent(t *testing.T) {
 	svc.PresenceChanged()
 	svc.Tick()
 	assert.Equal(t, []space.SyncState{space.SyncStateSynced, space.SyncStateOffline, space.SyncStateSynced}, states(), "the node is back; this run's confirmation stands")
+	svc.Tick() // spends the peer event's re-reads
 
 	incompatible.Store(true)
 	svc.Tick()
@@ -194,6 +195,48 @@ func TestTick_RereadsTrackedSpacesOnly(t *testing.T) {
 	svc.dirtyMu.Lock()
 	defer svc.dirtyMu.Unlock()
 	assert.Len(t, svc.lastEvent, 1, "no baseline for an untracked id")
+}
+
+// A verdict that moves while nobody subscribes is caught up on: the
+// first subscriber sees the rollup ticks recorded meanwhile corrected,
+// then the network refusing the client again.
+func TestTick_VerdictMovesWithoutSubscriber(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+	svc.SetPeerCountsFn(func(string) (int, int, int) { return 1, 0, 0 })
+	var incompatible atomic.Bool
+	svc.SetNetworkIncompatibleFn(incompatible.Load)
+	tr := svc.For("space-1")
+	tr.HeadsChange("obj", []string{"h"})
+	tr.HeadsApply("node", "obj", []string{"h"}, true)
+	svc.Tick()
+
+	incompatible.Store(true)
+	tr.HeadsChange("obj", []string{"h2"})
+	tr.HeadsApply("node", "obj", []string{"h2"}, true)
+	svc.Tick()
+	incompatible.Store(false)
+	svc.Tick()
+
+	var mu sync.Mutex
+	var seen []space.SyncState
+	svc.SubscribeStatus(func(ev space.SpaceSyncStatus) {
+		mu.Lock()
+		seen = append(seen, ev.State)
+		mu.Unlock()
+	})
+	states := func() []space.SyncState {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]space.SyncState(nil), seen...)
+	}
+	svc.Tick()
+	assert.Equal(t, []space.SyncState{space.SyncStateSynced}, states(), "the Error recorded unheard is corrected")
+	svc.Tick()
+	svc.Tick()
+	incompatible.Store(true)
+	svc.Tick()
+	assert.Equal(t, []space.SyncState{space.SyncStateSynced, space.SyncStateError}, states())
 }
 
 // Without a subscriber a peer event's re-read waits; the first tick

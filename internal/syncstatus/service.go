@@ -3,6 +3,7 @@ package syncstatus
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
@@ -15,9 +16,9 @@ import (
 // live in a UI.
 const DefaultTickInterval = time.Second
 
-// presenceRecheckTicks is how many ticks re-read presence after a peer
-// event: the second covers a connection the pool publishes after the
-// first has read.
+// presenceRecheckTicks is how many ticks with a subscriber re-read
+// presence after PresenceChanged: the second covers a connection the
+// pool publishes after the first has read.
 const presenceRecheckTicks = 2
 
 // NodeIdsFn resolves the responsible-node id list for spaceId. Wired
@@ -109,9 +110,10 @@ type Service struct {
 	dirtyMu   sync.Mutex
 	dirty     map[string]struct{}
 	lastEvent map[string]space.SpaceSyncStatus
+
 	// presenceRechecks counts the ticks with a subscriber that still
-	// re-read presence; PresenceChanged sets it. Under dirtyMu.
-	presenceRechecks int
+	// re-read presence. Atomic: PresenceChanged runs on the dial path.
+	presenceRechecks atomic.Int32
 
 	// runCancel stops the rollup loop. nil when not running (e.g.
 	// tests that call Tick directly).
@@ -121,8 +123,8 @@ type Service struct {
 	// tickMu serializes Tick: two ticks interleaving would let an
 	// older rollup overwrite a newer one in lastEvent.
 	tickMu sync.Mutex
-	// seenIncompatible is the compatibility verdict the last tick with
-	// a subscriber read. Under tickMu.
+	// seenIncompatible is the compatibility verdict the last tick read.
+	// Under tickMu.
 	seenIncompatible bool
 }
 
@@ -167,10 +169,10 @@ func (s *Service) Run(ctx context.Context) {
 //
 // Presence moves with no tracker event: a connection opening or closing,
 // or the network refusing this client. After PresenceChanged, or when
-// the compatibility verdict differs from the last tick's, the next
-// ticks with a subscriber re-read the presence of every tracked space
-// with a recorded rollup and dirty the ones that moved; a pending
-// re-read waits for a subscriber. Status reads presence live.
+// the compatibility verdict differs from the one the last tick read,
+// the next ticks with a subscriber re-read the presence of every
+// tracked space with a recorded rollup and dirty the ones that moved;
+// a pending re-read waits for a subscriber. Status reads presence live.
 func (s *Service) Tick() {
 	s.tickMu.Lock()
 	defer s.tickMu.Unlock()
@@ -179,20 +181,17 @@ func (s *Service) Tick() {
 		ev      space.SpaceSyncStatus
 	}
 	hasSubs := s.spaceSubs.HasSubscribers()
-	// nodeconf sets the verdict with no hook; it is one account-wide read
-	verdictMoved := false
-	if hasSubs {
-		if inc := s.incompatible(); inc != s.seenIncompatible {
-			s.seenIncompatible = inc
-			verdictMoved = true
-		}
+	// nodeconf sets the verdict with no hook: one account-wide read a
+	// tick, with or without a subscriber, as rollups record it either way
+	if inc := s.incompatible(); inc != s.seenIncompatible {
+		s.seenIncompatible = inc
+		s.PresenceChanged()
 	}
 	s.dirtyMu.Lock()
 	dirty := s.dirty
 	s.dirty = map[string]struct{}{}
 	var reread []emitted
-	if hasSubs && (verdictMoved || s.presenceRechecks > 0) {
-		s.presenceRechecks = max(s.presenceRechecks-1, 0)
+	if hasSubs && s.takePresenceRecheck() {
 		reread = make([]emitted, 0, len(s.lastEvent))
 		for spaceId, ev := range s.lastEvent {
 			if _, ok := dirty[spaceId]; !ok {
@@ -510,12 +509,22 @@ func (s *Service) RefreshAll() {
 
 // PresenceChanged has the next presenceRecheckTicks ticks with a
 // subscriber re-read every tracked space's presence. Called on each
-// peer connection event; it takes only dirtyMu, never held across a
-// pool call or a callback.
+// event that can move presence; it takes no lock.
 func (s *Service) PresenceChanged() {
-	s.dirtyMu.Lock()
-	s.presenceRechecks = presenceRecheckTicks
-	s.dirtyMu.Unlock()
+	s.presenceRechecks.Store(presenceRecheckTicks)
+}
+
+// takePresenceRecheck spends one pending re-read, if any.
+func (s *Service) takePresenceRecheck() bool {
+	for {
+		n := s.presenceRechecks.Load()
+		if n <= 0 {
+			return false
+		}
+		if s.presenceRechecks.CompareAndSwap(n, n-1) {
+			return true
+		}
+	}
 }
 
 // Forget drops spaceId's tracker, its emitted rollup and its dirty

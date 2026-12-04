@@ -31,16 +31,15 @@ func pickNow(p p2p.Picker, id string) bool {
 	return err == nil && pr != nil
 }
 
-// presenceObserver feeds pool connection events to sync status, which
-// has no other hook for presence. A failed dial counts too: the network
-// refusing this client follows a failed handshake.
+// presenceObserver feeds pool connections opening and closing to sync
+// status. A failed dial moves nothing pool.Pick reads.
 type presenceObserver struct {
 	status *syncstatus.Service
 }
 
 func (o presenceObserver) ObservePeerEvent(ev peerobserver.Event) {
 	switch ev.Kind {
-	case peerobserver.KindConnected, peerobserver.KindClosed, peerobserver.KindDialFailed:
+	case peerobserver.KindConnected, peerobserver.KindClosed:
 		o.status.PresenceChanged()
 	}
 }

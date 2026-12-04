@@ -57,8 +57,8 @@ func TestPickNow(t *testing.T) {
 	assert.Less(t, time.Since(start), 200*time.Millisecond, "a dial in flight is not waited on")
 }
 
-// A connection opening, failing or closing has sync status re-read
-// presence on the next tick; the start of a dial does not.
+// A connection opening or closing has sync status re-read presence on
+// the next tick; a dial starting or failing does not.
 func TestPresenceObserver(t *testing.T) {
 	svc := syncstatus.NewService()
 	defer svc.Close()
@@ -75,13 +75,13 @@ func TestPresenceObserver(t *testing.T) {
 	for kind, rereads := range map[peerobserver.Kind]bool{
 		peerobserver.KindDialStarted: false,
 		peerobserver.KindConnected:   true,
-		peerobserver.KindDialFailed:  true,
+		peerobserver.KindDialFailed:  false,
 		peerobserver.KindClosed:      true,
 	} {
 		before := reads.Load()
 		obs.ObservePeerEvent(peerobserver.Event{Kind: kind, PeerId: "node"})
 		svc.Tick()
-		svc.Tick()
 		assert.Equal(t, rereads, reads.Load() > before, "%s", kind)
+		svc.Tick() // spends the rest of the re-reads
 	}
 }

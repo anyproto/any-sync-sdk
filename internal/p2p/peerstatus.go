@@ -69,6 +69,14 @@ func TierFor(age time.Duration, th Thresholds) Tier {
 	}
 }
 
+// tierOf classifies rec at now; a peer never seen is disabled.
+func tierOf(rec PeerRecord, now time.Time, th Thresholds) Tier {
+	if rec.LastSeen.IsZero() {
+		return TierDisabled
+	}
+	return TierFor(now.Sub(rec.LastSeen), th)
+}
+
 // PeerRecord is the persisted liveness record of one peer.
 type PeerRecord struct {
 	// LastSeen is the newest evidence the peer is alive: a key-value
@@ -111,6 +119,9 @@ type StatusBook struct {
 	// onAdvance fires (outside the lock) when a peer's LastSeen moved
 	// forward — the connector's reactivation wake-up.
 	onAdvance func(peerId string)
+	// onEnable fires (outside the lock) when Seen or Attempt takes a
+	// peer out of the disabled tier, which the peer store hides.
+	onEnable func(peerId string)
 }
 
 // NewStatusBook creates a book persisted at path; empty path keeps it
@@ -129,6 +140,15 @@ func (b *StatusBook) SetOnAdvance(fn func(peerId string)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.onAdvance = fn
+}
+
+// SetOnEnable installs the left-the-disabled-tier hook. Set at wiring
+// time. Ageing into the disabled tier fires nothing: a live peer's
+// records refresh LastSeen long before that.
+func (b *StatusBook) SetOnEnable(fn func(peerId string)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.onEnable = fn
 }
 
 // Load reads the persisted records; a missing file is an empty book.
@@ -182,14 +202,19 @@ func (b *StatusBook) Seen(peerId string, at time.Time) bool {
 		b.mu.Unlock()
 		return false
 	}
+	was := tierOf(rec, now, b.th)
 	rec.LastSeen = at
 	rec.Failures = 0
 	b.peers[peerId] = rec
 	b.markDirtyLocked()
 	fn := b.onAdvance
+	enabled := b.enabledHookLocked(was, rec, now)
 	b.mu.Unlock()
 	if fn != nil {
 		fn(peerId)
+	}
+	if enabled != nil {
+		enabled(peerId)
 	}
 	return true
 }
@@ -200,6 +225,7 @@ func (b *StatusBook) Attempt(peerId string, ok bool) {
 	now := b.now()
 	b.mu.Lock()
 	rec := b.peers[peerId]
+	was := tierOf(rec, now, b.th)
 	rec.LastAttempt = now
 	if ok {
 		rec.Failures = 0
@@ -211,7 +237,20 @@ func (b *StatusBook) Attempt(peerId string, ok bool) {
 	}
 	b.peers[peerId] = rec
 	b.markDirtyLocked()
+	enabled := b.enabledHookLocked(was, rec, now)
 	b.mu.Unlock()
+	if enabled != nil {
+		enabled(peerId)
+	}
+}
+
+// enabledHookLocked returns onEnable when rec left the disabled tier
+// from was, else nil. Callers hold b.mu.
+func (b *StatusBook) enabledHookLocked(was Tier, rec PeerRecord, now time.Time) func(string) {
+	if was != TierDisabled || tierOf(rec, now, b.th) == TierDisabled {
+		return nil
+	}
+	return b.onEnable
 }
 
 // Get returns a peer's record.
@@ -231,11 +270,8 @@ func (b *StatusBook) LastSeen(peerId string) time.Time {
 // Tier classifies a peer now. Unknown peers are disabled: every global
 // peer gets a Seen call from its key-value record before it is used.
 func (b *StatusBook) Tier(peerId string) Tier {
-	rec, ok := b.Get(peerId)
-	if !ok || rec.LastSeen.IsZero() {
-		return TierDisabled
-	}
-	return TierFor(b.now().Sub(rec.LastSeen), b.th)
+	rec, _ := b.Get(peerId)
+	return tierOf(rec, b.now(), b.th)
 }
 
 // Thresholds returns the configured tier boundaries.

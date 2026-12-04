@@ -280,9 +280,11 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		}()
 	})
 
-	// Sync status hears of every pool connection opening, failing or
-	// closing; peerservice and pool find the observer at Init.
+	// Sync status hears of every pool connection opening or closing
+	// (peerservice and pool find the observer at Init) and of a global
+	// peer the peer store stops hiding.
 	syncStatus := syncstatus.NewService()
+	statusBook.SetOnEnable(func(string) { syncStatus.PresenceChanged() })
 	a := new(app.App)
 	a.Register(cfgAdapter).
 		Register(peerobserver.New(presenceObserver{status: syncStatus})).
@@ -402,6 +404,8 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// only needs registration, which is complete here.
 	out.a = a
 	out.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
+	// A new configuration can move a space's responsible nodes.
+	out.nodeConf.ObserveChanges(func(_, _ nodeconf.NodeConf) { out.syncStatus.PresenceChanged() })
 	out.spaceService = a.MustComponent(commonspace.CName).(commonspace.SpaceService)
 	out.spaceCache = out.newSpaceCache()
 
@@ -436,9 +440,9 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	}
 	// Peer presence for sync status: live-connection counts via a
 	// pool.Pick that never dials or waits, re-read after a pool
-	// connection event (presenceObserver) and refreshed when the p2p
-	// peer store or the discovery possibility changes
-	// (docs/sync-status-proposal.md).
+	// connection event, a nodeconf change or a global peer leaving the
+	// disabled tier, and refreshed when the p2p peer store or the
+	// discovery possibility changes (docs/sync-status-proposal.md).
 	poolComp := a.MustComponent(pool.CName).(pool.Pool)
 	pickable := func(id string) bool { return pickNow(poolComp, id) }
 	out.syncStatus.SetPeerCountsFn(func(spaceId string) (networkPeers, localPeers, globalPeers int) {

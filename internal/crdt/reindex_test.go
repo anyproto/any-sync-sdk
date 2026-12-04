@@ -1,6 +1,8 @@
 package crdt
 
 import (
+	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -290,4 +292,128 @@ func TestReindex_ResetNeverLowersApplySeqWatermark(t *testing.T) {
 	row, _, err = ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
 	assert.Equal(t, uint64(99), row.MaxApplySeq)
+}
+
+type siblingEmitHandler struct {
+	DefaultHandler
+}
+
+func (siblingEmitHandler) BeforeCreate(_ *ChangeCtx, rec *RecordChange, sink *Sink) error {
+	a := &anyenc.Arena{}
+	sink.Project("shortIds", RecordChange{
+		Id: "sid-" + rec.Id, Upsert: true,
+		Ops: []Op{{Type: OpSet, Path: []string{"target"}, Payload: a.NewString(rec.Id)}},
+	})
+	return nil
+}
+
+type testObjectStamper struct {
+	DefaultHandler
+}
+
+func (testObjectStamper) StampObject(_ *ChangeCtx, sink *Sink) {
+	a := &anyenc.Arena{}
+	sink.Derive(Op{Type: OpSet, Path: []string{"modifiedBy"}, Payload: a.NewString("acct")})
+}
+
+func TestReindex_TouchScopedHandlerVersions(t *testing.T) {
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "touch.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	shared, err := db.Collection(ctx, "spaceA_objects")
+	require.NoError(t, err)
+	require.NoError(t, shared.UpsertOne(ctx, anyenc.MustParseJson(`{"id":"obj1","_ver":{"id":"v0"}}`)))
+
+	open := func(unusedVer, defsVer int) *Controller {
+		ctrl, err := NewControllerWithShared(ctx, "obj1", db,
+			SharedCollections{"objects": shared},
+			HandlerReg{Name: "objects", Version: 1, Handler: testObjectStamper{}, Schema: dynSchema},
+			HandlerReg{Name: "defs", Version: defsVer, Handler: siblingEmitHandler{}, Schema: dynSchema},
+			HandlerReg{Name: "shortIds", Version: 3, Handler: DefaultHandler{}, Schema: dynSchema},
+			HandlerReg{Name: "unused", Version: unusedVer, Handler: DefaultHandler{}, Schema: dynSchema},
+		)
+		require.NoError(t, err)
+		ctrl.SetSpaceId("spaceA")
+		return ctrl
+	}
+
+	ctrl := open(1, 2)
+	a := &anyenc.Arena{}
+	ch := Change{
+		SpaceId: "spaceA", ObjectId: "obj1", Dataset: "defs", DataVersion: "defs-v1",
+		ChangeId: "c1", VersionId: "v1", AddSeq: 1,
+		Records: []RecordChange{{Id: "p1", Upsert: true, Ops: []Op{
+			{Type: OpSet, Path: []string{"name"}, Payload: a.NewString("Title")},
+		}}},
+	}
+	require.NoError(t, ctrl.ApplyChange(ctx, ch))
+
+	metaColl, err := db.OpenCollection(ctx, MetaCollectionName)
+	require.NoError(t, err)
+	row, ok, err := ReadMetaRow(ctx, metaColl, "obj1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, map[string]int{"objects": 1, "defs": 2, "shortIds": 3}, row.HandlerVersions,
+		"only touched dataset, emitted sibling dataset, and landed ObjectStamper dataset enter hv")
+
+	assert.Empty(t, open(99, 2).StaleDatasets(), "bumping an untouched dataset must not mark the object stale")
+	assert.Equal(t, []string{"defs"}, open(99, 5).StaleDatasets(), "bumping a touched dataset marks the object stale")
+
+	rebuilding := open(99, 5)
+	require.NoError(t, rebuilding.ResetForReindex(ctx, nil))
+	require.NoError(t, rebuilding.MarkReindexWiped(ctx))
+	resumed := open(99, 5)
+	require.True(t, resumed.ReindexPending())
+	require.True(t, resumed.ReindexWiped())
+	assert.Empty(t, resumed.StaleDatasets(), "crash after wipe clears pre-wipe stale hv")
+	require.NoError(t, resumed.PersistVersions(ctx))
+	assert.Empty(t, open(99, 5).StaleDatasets(), "empty replay after crash-after-wipe disarms trigger")
+}
+
+func TestReindex_MultiChunkLocalLeavesAndPurge(t *testing.T) {
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "chunks.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	const total = 20_600
+	a := &anyenc.Arena{}
+	leaves := make([]LocalLeaf, total)
+	for i := 0; i < total; i++ {
+		leaves[i] = LocalLeaf{
+			Dataset:  "contacts",
+			RecordId: fmt.Sprintf("rec-%06d", i),
+			Path:     []string{"spaceIds"},
+			Value:    a.NewNumberInt(i).MarshalTo(nil),
+			Upsert:   i%2 == 0,
+		}
+	}
+
+	ctrl := reindexCtrl(t, db, 1)
+	require.NoError(t, ctrl.ResetForReindex(ctx, leaves))
+
+	reloaded := reindexCtrl(t, db, 1)
+	got := reloaded.ReindexLocalLeaves()
+	require.Len(t, got, total, "uncapped multi-chunk _reindex_local round-trips >20k leaves")
+	assert.Equal(t, leaves[0], got[0])
+	assert.Equal(t, leaves[total-1], got[total-1])
+
+	ctrl2, err := NewController(context.Background(), "obj2", db, HandlerReg{
+		Name: "blocks", Version: 1, Handler: DefaultHandler{}, Schema: dynSchema,
+	})
+	require.NoError(t, err)
+	ctrl2.SetSpaceId("spaceB")
+	require.NoError(t, ctrl2.ResetForReindex(ctx, leaves[:10]))
+
+	require.NoError(t, PurgeSpaceReindexLocal(ctx, db, "spaceA", nil))
+	afterA, err := ReadReindexLocalLeaves(ctx, db, "obj1")
+	require.NoError(t, err)
+	assert.Empty(t, afterA)
+	afterB, err := ReadReindexLocalLeaves(ctx, db, "obj2")
+	require.NoError(t, err)
+	assert.Len(t, afterB, 10)
+
+	require.NoError(t, PurgeObjectReindexLocal(ctx, db, "obj2"))
+	afterB, err = ReadReindexLocalLeaves(ctx, db, "obj2")
+	require.NoError(t, err)
+	assert.Empty(t, afterB)
 }

@@ -159,7 +159,7 @@ type MetaRow struct {
 	ReindexLeaves   []LocalLeaf
 }
 
-// MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched.
+// MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched unless ReplaceVersions is set.
 type MetaWrite struct {
 	ObjectId        string
 	SpaceId         string
@@ -167,6 +167,7 @@ type MetaWrite struct {
 	MaxApplySeq     uint64
 	Window          *ReplayWindow
 	HandlerVersions map[string]int
+	ReplaceVersions bool
 	ReindexLeaves   []LocalLeaf
 	LocalAction     ReindexLocalAction
 	ReindexState    ReindexMetaState
@@ -236,10 +237,11 @@ func decodeHandlerVersionsInto(hv *anyenc.Value, dst map[string]int) {
 }
 
 type metaCoreStamp struct {
-	maxAdd   int
-	maxApply uint64
-	spaceId  string
-	hv       map[string]int
+	maxAdd     int
+	maxApply   uint64
+	spaceId    string
+	hv         map[string]int
+	replaceVer bool
 }
 
 func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
@@ -260,6 +262,8 @@ func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
 			hv.Set(name, a.NewNumberInt(ver))
 		}
 		v.Set(metaHandlerVersionsKey, hv)
+	} else if s.replaceVer {
+		v.Del(metaHandlerVersionsKey)
 	}
 }
 
@@ -294,10 +298,11 @@ func applyReindexMetaState(a *anyenc.Arena, v *anyenc.Value, state ReindexMetaSt
 // Empty SpaceId leaves sp unset, Deleted is untouched, and MaxApplySeq is monotonic.
 func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) error {
 	core := metaCoreStamp{
-		maxAdd:   int(w.MaxAddSeq),
-		maxApply: w.MaxApplySeq,
-		spaceId:  w.SpaceId,
-		hv:       w.HandlerVersions,
+		maxAdd:     int(w.MaxAddSeq),
+		maxApply:   w.MaxApplySeq,
+		spaceId:    w.SpaceId,
+		hv:         w.HandlerVersions,
+		replaceVer: w.ReplaceVersions,
 	}
 	if w.LocalAction == ReindexLocalKeep && w.ReindexState == ReindexMetaKeep && (w.Window == nil || w.Window.Target == 0) {
 		mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
@@ -495,7 +500,7 @@ func (c *Controller) HandlerVersions() map[string]int {
 	return hv
 }
 
-// PersistMeta writes the Controller's watermarks and handler versions inside the caller's WriteTx; empty spaceId leaves sp unset.
+// PersistMeta writes the Controller's watermarks and touched handler versions inside the caller's WriteTx; empty spaceId leaves sp unset.
 func (c *Controller) PersistMeta(ctx context.Context, metaColl anystore.Collection) error {
 	return WriteMetaRow(ctx, metaColl, MetaWrite{
 		ObjectId:        c.objectId,
@@ -503,7 +508,7 @@ func (c *Controller) PersistMeta(ctx context.Context, metaColl anystore.Collecti
 		MaxAddSeq:       c.maxAddSeq,
 		MaxApplySeq:     c.maxApplySeq,
 		Window:          c.replayWindow,
-		HandlerVersions: c.versions,
+		HandlerVersions: c.touchedVersions,
 	})
 }
 
@@ -524,7 +529,15 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	if row.ReindexPending {
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
-		c.reindexLeaves = row.ReindexLeaves
+		if len(row.ReindexLeaves) > 0 {
+			c.reindexLeaves = row.ReindexLeaves
+		} else if c.db != nil {
+			leaves, lerr := ReadReindexLocalLeaves(ctx, c.db, c.objectId)
+			if lerr != nil {
+				return nil, lerr
+			}
+			c.reindexLeaves = leaves
+		}
 	}
 	return row.HandlerVersions, nil
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/subscribe"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
@@ -219,6 +220,13 @@ func (s *Store) afterApplyFor() object.AfterApply {
 			}
 		}
 
+		if len(s.datasetVersions) > 0 {
+			if ch.Dataset == properties.Dataset && s.catalogHasType(ch.ObjectId) {
+				s.refreshType(ctx, ch.ObjectId)
+			} else if ch.Dataset == spaceindex.BundlesDataset && ch.ObjectId == s.bundleIndexId {
+				s.refreshBundleCatalog(ctx)
+			}
+		}
 		if ch.Dataset != typetype.DatasetPropertyDefs && ch.Dataset != typetype.DatasetDefs {
 			return
 		}

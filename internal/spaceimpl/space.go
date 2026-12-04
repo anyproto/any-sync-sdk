@@ -192,6 +192,11 @@ func (s *spaceImpl) TreeHeads(ctx context.Context) ([]space.TreeHeads, error) {
 	return out, nil
 }
 
+// Reindex forces a whole-object rebuild of objectId from its DAG while preserving local-scope values.
+func (s *spaceImpl) Reindex(ctx context.Context, objectId string) error {
+	return s.store.Reindex(ctx, objectId)
+}
+
 // SyncStatus returns the per-space sync-status accessor backed by the
 // account-level syncstatus.Service held on anysyncx.App. The accessor
 // is a thin pointer wrapper — safe to construct on every call (no

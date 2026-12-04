@@ -1301,7 +1301,7 @@ seed 10
   apply ok seq=7 ids=["r1"]
   derived r0: $set _ver.id "!!#,"
 rows _meta
-  "obj1" {"as":7,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":2,"sp":"space1"}
+  "obj1" {"as":7,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":2,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":2,"_applySeq":3,"_ver":{"id":"!!(Y"},"creates":2,"id":"idx"}
 rows obj1_notes
@@ -1540,7 +1540,7 @@ seed 12
   apply ok seq=19 ids=["r2"]
   reject r0 op-1 "r2": crdt: record is deleted; the id cannot be reused
 rows _meta
-  "obj1" {"as":19,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":9,"sp":"space1"}
+  "obj1" {"as":19,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":9,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":8,"_applySeq":13,"_ver":{"id":"!!+u"},"creates":4,"deletes":1,"id":"idx"}
   "r1" {"_addSeq":9,"_applySeq":15,"_traces":{"!!5k":["tr14"]},"_ver":{"g":{"d":"!!5k"},"id":"!!5k"},"g":{"d":"s3"},"id":"r1"}
@@ -1616,7 +1616,7 @@ seed 13
   apply ok seq=8 ids=["r2"]
   reject r0 op0 "r2": crdt: validation rejected | op $unset: key "cr": derived field is handler-only, not writable by an input op
 rows _meta
-  "obj1" {"as":8,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":3,"sp":"space1"}
+  "obj1" {"as":8,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":3,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":3,"_applySeq":5,"_ver":{"id":"!!)c"},"creates":2,"id":"idx"}
   "r1" {"_addSeq":1,"_applySeq":1,"_ver":{"a":"!!)c","id":"!!)c"},"id":"r1"}
@@ -2079,7 +2079,7 @@ seed 17
   apply ok seq=20 ids=["r2"]
   reject r0 op-1 "r2": crdt: record is deleted; the id cannot be reused
 rows _meta
-  "obj1" {"as":20,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":12,"sp":"space1"}
+  "obj1" {"as":20,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":12,"sp":"space1"}
 rows obj1_blocks
   "4s1wKm62w9C" {"_addSeq":10,"_applySeq":17,"_ver":{"e":{"b":"!!;<"},"id":"!!;<"},"a":["s2"],"e":{"b":-1},"id":"4s1wKm62w9C"}
   "J1Ge2AmupQS" {"_addSeq":12,"_applySeq":19,"_ver":{"e":{"b":{"c":"!!:3"}},"id":"!!:3"},"e":{"b":{"c":"s2"}},"id":"J1Ge2AmupQS"}
@@ -2661,7 +2661,7 @@ seed 23
   apply ok seq=7 ids=["r3"]
   reject r0 op1 "r3": crdt: validation rejected | op $addToSet: crdt: invalid path: top-level field "_x" is reserved (underscore prefix is protocol-owned)
 rows _meta
-  "obj1" {"as":7,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":3,"sp":"space1"}
+  "obj1" {"as":7,"hv":{"blocks":1,"objects":1,"objs":1},"id":"obj1","q":3,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":3,"_applySeq":6,"_deletedAt":date(1700000035000),"_traces":{"!!+u":["tr5"]},"_ver":{"*":"!!+u","id":"!!*l"},"id":"idx"}
   "r2" {"_addSeq":1,"_applySeq":2,"_traces":{"!!(Y":["tr0"]},"_ver":{"id":"!!(Y"},"id":"r2"}
@@ -2733,7 +2733,7 @@ seed 24
   apply ok seq=9 ids=["fonLxk45rnd"]
   reject r0 op0 "fonLxk45rnd": crdt: validation rejected | op $inc: local field is not writable by the synced route
 rows _meta
-  "obj1" {"as":9,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":6,"sp":"space1"}
+  "obj1" {"as":9,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":6,"sp":"space1"}
 rows obj1_blocks
   "dk3wLUAFRSA" {"_addSeq":2,"_applySeq":3,"_ver":{"id":"!!(Y"},"id":"dk3wLUAFRSA"}
   "idx" {"_addSeq":6,"_applySeq":7,"_ver":{"id":"!!'P"},"creates":3,"deletes":2,"id":"idx"}
@@ -2911,7 +2911,7 @@ seed 27
   apply ok seq=7 ids=["r2"]
   reject r0 op-1 "r2": crdt: strict modify (Upsert=false) skipped because record id does not exist
 rows _meta
-  "obj1" {"as":7,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":3,"sp":"space1"}
+  "obj1" {"as":7,"hv":{"blocks":1,"notes":1,"objects":1},"id":"obj1","q":3,"sp":"space1"}
 rows obj1_blocks
   "bZnNJEzDFxx" {"_addSeq":2,"_applySeq":5,"_ver":{"id":"!!*l"},"a":0.5,"id":"bZnNJEzDFxx"}
   "fonLxk45rnd" {"_addSeq":1,"_applySeq":4,"_ver":{"e":{"d":"!!'P"},"g":"!!'P","id":"!!'P"},"e":{"d":null},"g":false,"id":"fonLxk45rnd"}
@@ -3204,7 +3204,7 @@ seed 30
   validate: ok
   apply ok seq=8 ids=["r2"]
 rows _meta
-  "obj1" {"as":8,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":3,"sp":"space1"}
+  "obj1" {"as":8,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":3,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":1,"_applySeq":2,"_deletedAt":date(1700000007000),"_ver":{"*":"!!(Y","id":"!!(Y"},"id":"idx"}
   "r3" {"_applySeq":1,"_ver":{"id":"!!#,"},"id":"r3"}
@@ -3298,7 +3298,7 @@ seed 31
   reject r0 op-1 "r2": crdt: strict modify (Upsert=false) skipped because record id does not exist
   reject r1 op-1 "r2": crdt: strict modify (Upsert=false) skipped because record id does not exist
 rows _meta
-  "obj1" {"as":13,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":8,"sp":"space1"}
+  "obj1" {"as":13,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":8,"sp":"space1"}
 rows obj1_blocks
   "X7zzAb4DSEx" {"_addSeq":2,"_applySeq":6,"_ver":{"a":{"b":{"c":"!!(Y"}},"id":"!!(Y"},"a":{"b":{}},"id":"X7zzAb4DSEx"}
   "idx" {"_addSeq":3,"_applySeq":8,"_deletedAt":date(1700000049000),"_ver":{"*":"!!.+","id":"!!&G"},"id":"idx"}
@@ -3419,7 +3419,7 @@ seed 32
   apply ok seq=19 ids=["r3"]
   reject r0 op-1 "r3": crdt: strict modify (Upsert=false) skipped because record id does not exist
 rows _meta
-  "obj1" {"as":19,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":9,"sp":"space1"}
+  "obj1" {"as":19,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":9,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":6,"_applySeq":13,"_ver":{"id":"!!3X"},"creates":1,"id":"idx"}
   "r2" {"_addSeq":7,"_applySeq":15,"_traces":{"!!.+":["tr10","trX"],"!!4b":["tr14","trX"]},"_ver":{"a":"!!4b","e":{"b":"!!4b"},"id":"!!.+"},"a":{"d":-1.5,"k":0},"e":{},"id":"r2"}
@@ -3545,7 +3545,7 @@ seed 34
   apply ok seq=7 ids=["VzhMdUfo3ni"]
   derived r0: $set _ver.id "!!.+"; $set cr 1700000049
 rows _meta
-  "obj1" {"as":7,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":7,"sp":"space1"}
+  "obj1" {"as":7,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":7,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":7,"_applySeq":7,"_ver":{"id":"!!'P"},"creates":2,"id":"idx"}
   "r1" {"_addSeq":6,"_applySeq":6,"_ver":{"e":{"b":{"c":"!!,~"}},"g":"!!,~","id":"!!*l"},"e":{"b":{"c":7}},"g":"s1","id":"r1"}
@@ -3754,7 +3754,7 @@ seed 36
   reject r0 op2 "1363dGAEnrH": crdt: validation rejected | op $pull: crdt: invalid path: path is empty
   derived r0: $set _ver.id "!!6t"; $set cr 1700000105
 rows _meta
-  "obj1" {"as":16,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":13,"sp":"space1"}
+  "obj1" {"as":16,"hv":{"blocks":1,"notes":1,"objs":1},"id":"obj1","q":13,"sp":"space1"}
 rows obj1_blocks
   "USGGUJyxVTX" {"_addSeq":6,"_applySeq":7,"_ver":{"a":"!!,~","id":"!!,~"},"a":{"c":-1},"id":"USGGUJyxVTX"}
   "idx" {"_addSeq":7,"_applySeq":8,"_deletedAt":date(1700000049000),"_traces":{"!!&G":["tr0"]},"_ver":{"*":"!!,~","id":"!!&G"},"id":"idx"}

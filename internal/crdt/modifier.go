@@ -23,6 +23,7 @@ type recordApplyIn struct {
 type recordApplyOut struct {
 	rejections []OpRejection
 	derived    []Op
+	siblings   []string
 	wrote      bool
 }
 
@@ -71,18 +72,18 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 		return out, nil
 	}
 	if len(sink.sibling) > 0 {
-		if err := c.applySiblings(ctx, in.ch, sink.sibling); err != nil {
+		sibs, err := c.applySiblings(ctx, in.ch, sink.sibling)
+		if err != nil {
 			return out, err
 		}
+		out.siblings = sibs
 	}
 	return out, nil
 }
 
-// applySiblings runs each Sibling as its own UpsertId on the matching
-// collection. Sibling.Record's ops are subject to the same _ver stamping
-// as the triggering change. Unknown dataset = silent skip (the Sibling's
-// dataset wasn't registered on this Controller).
-func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling) error {
+// applySiblings runs each Sibling as its own UpsertId on the matching collection and returns the registered datasets touched.
+func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling) ([]string, error) {
+	var touched []string
 	for i := range siblings {
 		sib := &siblings[i]
 		if _, ok := c.handlers[sib.Dataset]; !ok {
@@ -92,8 +93,9 @@ func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []S
 		}
 		coll, err := c.collectionForWrite(ctx, sib.Dataset)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		touched = append(touched, sib.Dataset)
 		mod := c.modifierPool.Get().(*recordModifier)
 		mod.setSibling(ch, sib)
 		id := c.StoreId(sib.Dataset, sib.Record.Id)
@@ -111,10 +113,10 @@ func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []S
 		mod.clear()
 		c.modifierPool.Put(mod)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return touched, nil
 }
 
 // objectStamper pairs a shared dataset with its ObjectStamper handler.

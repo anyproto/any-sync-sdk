@@ -106,9 +106,11 @@ type Service struct {
 	// extTypes and modules carry through to every per-space Store
 	// created by storeFor — each type's handlers and each module's
 	// canonical collection are applied alongside the built-in catalog.
-	extTypes       []handler.Type
-	extCollections []handler.Collection
-	modules        []handler.Module
+	extTypes        []handler.Type
+	extCollections  []handler.Collection
+	modules         []handler.Module
+	datasetVersions map[string]int
+	sweeper         *spaceobjects.ReindexSweeper
 
 	// files/fetch/fstore/fqueue are the SDK-level byte-layer services
 	// behind every space's Files() surface. Set once by SetFiles right
@@ -273,6 +275,7 @@ func New(app *anysyncx.App, tsp *techspace.Service, indexer space.Indexer, db an
 		extTypes:            extTypes,
 		extCollections:      extCollections,
 		modules:             modules,
+		sweeper:             spaceobjects.NewReindexSweeper(),
 		stores:              make(map[string]*spaceobjects.Store),
 		allocs:              make(map[string]*object.VersionAllocator),
 		gapSets:             make(map[string]*spaceobjects.GapSet),
@@ -335,6 +338,20 @@ func (s *Service) hasLiveTree(spaceId, treeId string) bool {
 // from sdk.Open before any Space handle is handed out.
 func (s *Service) SetFiles(up *upload.Service, fe *fetch.Service, st *filestore.Store, q *status.Queue) {
 	s.files, s.fetch, s.fstore, s.fqueue = up, fe, st, q
+}
+
+// SetDatasetVersions configures runtime dataset version overrides before spaces load.
+func (s *Service) SetDatasetVersions(v map[string]int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(v) == 0 {
+		s.datasetVersions = nil
+		return
+	}
+	s.datasetVersions = make(map[string]int, len(v))
+	for k, ver := range v {
+		s.datasetVersions[k] = ver
+	}
 }
 
 // filesStore returns the local payload store (nil-safe accessor for
@@ -466,6 +483,7 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	alloc := object.NewVersionAllocator("")
 	s.mu.Lock()
 	s.allocs[spaceId] = alloc
+	dsVersions := s.datasetVersions
 	s.mu.Unlock()
 	var (
 		selectiveTypes []string
@@ -478,15 +496,17 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 		}
 	}
 	st := spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:            s.app,
-		DB:             s.db,
-		SignKey:        signKey,
-		SpaceId:        spaceId,
-		Alloc:          alloc,
-		ExtTypes:       s.extTypes,
-		ExtCollections: s.extCollections,
-		Modules:        s.modules,
-		SelectiveTypes: selectiveTypes,
+		App:             s.app,
+		DB:              s.db,
+		SignKey:         signKey,
+		SpaceId:         spaceId,
+		Alloc:           alloc,
+		ExtTypes:        s.extTypes,
+		ExtCollections:  s.extCollections,
+		Modules:         s.modules,
+		SelectiveTypes:  selectiveTypes,
+		Sweeper:         s.sweeper,
+		DatasetVersions: dsVersions,
 	})
 	st.SetGapSet(s.gapSetFor(spaceId))
 	// Account-wide gate: once the tech space carries a CRDT version
@@ -2424,6 +2444,7 @@ func (s *Service) Close(_ context.Context) error {
 	s.stopJoinWaiters()
 	s.watchers.stopAll()
 	s.closeStores()
+	_ = s.sweeper.Close()
 	return nil
 }
 

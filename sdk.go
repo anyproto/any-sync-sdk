@@ -233,7 +233,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 
 	tsp := techspace.New(app, db)
+	tsp.SetDatasetVersions(cfg.DatasetVersions)
 	spaces := spaceimpl.New(app, tsp, tsp, db, cfg.Types, cfg.Collections, cfg.Modules)
+	spaces.SetDatasetVersions(cfg.DatasetVersions)
 	// Per-space p2p advertising: the tech-space row's switch, on unless
 	// set off; the tech space itself never carries a device row (own
 	// devices come from the account record). Wired before tsp.Open loads

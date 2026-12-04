@@ -245,6 +245,9 @@ func (s *Service) dropSpaceCollections(ctx context.Context, spaceId string) erro
 	if pErr := s.purgeMetaChunk(ctx, spaceId, objectIds); pErr != nil {
 		return pErr
 	}
+	if pErr := s.purgeReindexLocalChunk(ctx, spaceId, objectIds); pErr != nil {
+		return pErr
+	}
 	if pErr := s.purgeReadStateChunk(ctx, spaceId); pErr != nil {
 		return pErr
 	}
@@ -349,6 +352,14 @@ func (s *Service) purgeMetaChunk(ctx context.Context, spaceId string, objectIds 
 		sweepChunkCommitted(len(ids) + 1)
 	}
 	return nil
+}
+
+func (s *Service) purgeReindexLocalChunk(ctx context.Context, spaceId string, objectIds map[string]struct{}) error {
+	ids := make([]string, 0, len(objectIds))
+	for id := range objectIds {
+		ids = append(ids, id)
+	}
+	return crdt.PurgeSpaceReindexLocal(ctx, s.db, spaceId, ids)
 }
 
 // purgeReadStateChunk removes the space's read-state rows in their own

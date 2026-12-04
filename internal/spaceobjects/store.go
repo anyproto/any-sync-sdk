@@ -3452,7 +3452,7 @@ func (s *Store) historyApplyHook() crdt.ApplyHook {
 		return nil
 	}
 	return func(txCtx context.Context, ch *crdt.Change, recordIds []string, _ *crdt.ApplyResult) error {
-		if ch.ChangeId == "" || ch.Local || ch.Injected {
+		if ch.ChangeId == "" || !ch.IsSynced() {
 			return nil
 		}
 		if _, restoring := s.historySkipIndex.Load(ch.ObjectId); restoring {

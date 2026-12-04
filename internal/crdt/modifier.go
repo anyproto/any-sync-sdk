@@ -149,7 +149,7 @@ type objectStamper struct {
 // are reported on res.ObjectStamps (a gated-out stamp must not reach
 // subscribers as a stale $set). Sink.Project from a stamper is ignored.
 func (c *Controller) applyObjectStamps(ctx context.Context, ch *Change, getter func(dataset, id string) *anyenc.Value, res *ApplyResult) error {
-	if len(c.objectStampers) == 0 || ch.Local || ch.Injected || ch.ObjectId == "" {
+	if len(c.objectStampers) == 0 || !ch.Route.StampsObject() || ch.ObjectId == "" {
 		return nil
 	}
 	for i := range c.objectStampers {
@@ -466,9 +466,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (*anyen
 			})
 		}
 
-		// Local and Injected materializations are handler-exclusive —
-		// their validation is writer-side (Properties.Set / the mirror).
-		if !ch.Local && !ch.Injected {
+		if ch.Route.RunsHandlers() {
 			ctx := &ChangeCtx{Change: ch, Before: nil, Get: m.getter}
 			if err := m.handler.BeforeCreate(ctx, rc, m.sink); err != nil {
 				m.recordedErr = err
@@ -500,10 +498,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (*anyen
 		ctx := &ChangeCtx{Change: ch, Before: existing, Get: m.getter}
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
-			// Local and Injected materializations are handler-exclusive
-			// (see Change.Local / Change.Injected): no handler
-			// validation/derivation, just the gated apply.
-			if ch.Local || ch.Injected {
+			if !ch.Route.RunsHandlers() {
 				applyOp(a, existing, *ch, *op)
 				m.wrote = true
 				continue

@@ -479,16 +479,16 @@ func (c *Controller) ValidateChange(ch Change) error {
 	}
 	ds := c.schemas[ch.Dataset]
 	scopeByKey := c.scopeByKey[ch.Dataset]
-	route := routeOf(&ch)
+	route, err := ch.ResolveRoute()
+	if err != nil {
+		return err
+	}
 	for i, rc := range ch.Records {
-		// Empty record id only resolves at apply time (when ChangeId
-		// is known); enforcing the Upsert requirement here keeps
-		// callers honest before AddContent.
 		if rc.Id == "" && !rc.Upsert {
 			return fmt.Errorf("%w (record index %d)", ErrEmptyIdRequiresUpsert, i)
 		}
 		for _, op := range rc.Ops {
-			if err := opContentValid(ds, route, scopeByKey, op); err != nil {
+			if err := opContentValid(ds, route.Scope(), scopeByKey, op); err != nil {
 				return errors.Join(ErrValidation, fmt.Errorf("record index %d op %s: %w", i, op.Type, err))
 			}
 		}
@@ -617,26 +617,16 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 	//
 	// Local+Injected mutual exclusion is a constructed-change invariant
 	// (a DAG change is neither), so it stays a hard abort.
-	if ch.Local && ch.Injected {
-		return res, fmt.Errorf("%w: %w", ErrInvalidChange, errors.Join(ErrValidation, errors.New("crdt: Local and Injected are mutually exclusive")))
+	route, err := ch.ResolveRoute()
+	if err != nil {
+		return res, fmt.Errorf("%w: %w", ErrInvalidChange, err)
 	}
-	// Per-op content validation (op-path syntax + field-class scope) is
-	// NON-fatal here: an invalid op is dropped and recorded in
-	// res.Rejections while the rest of the change still commits. This
-	// honors the replay contract (object.replayLocked) — a single bad
-	// historical change must not halt cold restore. Canonical case: a
-	// field that was synced-scope when an older peer wrote it, later
-	// reclassified local-scope; its historical synced $set now violates
-	// field-class and would otherwise wedge every boot. For a multi-field
-	// $set the offending field is shed key-by-key (filterOpFields) so the
-	// op's still-valid siblings survive — without this, an old create that
-	// packed the reclassified field in one op with its synced fields would
-	// drop wholesale and the record would never materialize. Local writers
-	// still fail fast — ValidateChange runs the same checks before
-	// AddContent, so a fresh scope-violating change never enters the DAG.
+	ch.Route = route
+	ch.Local = route == RouteLocal
+	ch.Injected = route == RouteInjected
 	ds := c.schemas[ch.Dataset]
 	scopeByKey := c.scopeByKey[ch.Dataset]
-	route := routeOf(&ch)
+	routeScope := route.Scope()
 	recordsCopied := false
 	var filterArena anyenc.Arena // backs rewritten multi-field payloads; lives through apply
 	for i := range ch.Records {
@@ -644,7 +634,7 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 		kept := ops
 		filtered := false
 		for j, op := range ops {
-			outOp, rejErrs, drop := filterOpFields(&filterArena, ds, route, scopeByKey, op)
+			outOp, rejErrs, drop := filterOpFields(&filterArena, ds, routeScope, scopeByKey, op)
 			for _, e := range rejErrs {
 				res.Rejections = append(res.Rejections, OpRejection{
 					RecordIndex: i,
@@ -783,19 +773,6 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (Appl
 	c.maxApplySeq = newMaxApplySeq
 	res.ApplySeq = ch.ApplySeq
 	return res, nil
-}
-
-// routeOf maps a change's flags to the write route it arrived on —
-// the scope a field must declare for the write to be admissible.
-func routeOf(ch *Change) schema.Scope {
-	switch {
-	case ch.Local:
-		return schema.ScopeLocal
-	case ch.Injected:
-		return schema.ScopeAccount
-	default:
-		return schema.ScopeSynced
-	}
 }
 
 // classifyFieldWrite enforces the dataset field-class rules for an

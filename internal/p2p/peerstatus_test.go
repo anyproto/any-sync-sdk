@@ -70,6 +70,34 @@ func TestStatusBookSeenClampsAndAdvances(t *testing.T) {
 	require.Equal(t, TierActive, b.Tier("p"))
 }
 
+// onEnable fires when Seen or a successful Attempt takes a peer out of
+// the disabled tier, and on nothing else.
+func TestStatusBookOnEnable(t *testing.T) {
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	b := NewStatusBook("", testThresholds)
+	b.now = func() time.Time { return now }
+	var enabled []string
+	b.SetOnEnable(func(id string) { enabled = append(enabled, id) })
+
+	require.True(t, b.Seen("p", now))
+	require.Equal(t, []string{"p"}, enabled, "a first sighting enables")
+	now = now.Add(time.Minute)
+	require.True(t, b.Seen("p", now))
+	b.Attempt("p", true)
+	require.Equal(t, []string{"p"}, enabled, "an enabled peer advancing enables nothing")
+
+	now = now.Add(31 * 24 * time.Hour)
+	b.Attempt("p", false)
+	require.True(t, b.Seen("p", now.Add(-31*24*time.Hour+time.Hour)))
+	require.Equal(t, TierDisabled, b.Tier("p"))
+	require.Equal(t, []string{"p"}, enabled, "a failure or a sighting too old to enable fires nothing")
+	b.Attempt("p", true)
+	require.Equal(t, []string{"p", "p"}, enabled, "a successful dial enables a disabled peer")
+
+	b.Attempt("q", true)
+	require.Equal(t, []string{"p", "p", "q"}, enabled)
+}
+
 func TestStatusBookPersistRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "p2p_peers.json")
 	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)

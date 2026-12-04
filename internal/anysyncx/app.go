@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/inboxclient"
 	"github.com/anyproto/any-sync/coordinator/nodeconfsource"
 	"github.com/anyproto/any-sync/coordinator/subscribeclient"
+	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/server"
@@ -279,8 +281,15 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		}()
 	})
 
+	// Sync status hears of every pool connection opening or closing
+	// (peerservice and pool find the observer at Init) and of a global
+	// peer the peer store stops hiding.
+	syncStatus := syncstatus.NewService()
+	statusBook.SetOnEnable(func(string) { syncStatus.PresenceChanged() })
+	presence := &presenceObserver{status: syncStatus}
 	a := new(app.App)
 	a.Register(cfgAdapter).
+		Register(peerobserver.New(presence)).
 		Register(accountAdapter).
 		Register(debugstat.New()).
 		Register(newCredentialProvider(localOnly)).
@@ -358,7 +367,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		p2pEnabled:         p2pCfg.IsEnabled(),
 		globalEnabled:      globalEnabled,
 		headCache:          newHeadCache(),
-		syncStatus:         syncstatus.NewService(),
+		syncStatus:         syncStatus,
 		syncers:            map[string]*treeSyncerAdapter{},
 		treeLimits:         newPeerLimits(),
 		keys:               keys,
@@ -397,12 +406,18 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// only needs registration, which is complete here.
 	out.a = a
 	out.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
+	// A new configuration can move a space's responsible nodes.
+	out.nodeConf.ObserveChanges(func(_, _ nodeconf.NodeConf) {
+		presence.refreshNodes(out.nodeConf)
+		out.syncStatus.PresenceChanged()
+	})
 	out.spaceService = a.MustComponent(commonspace.CName).(commonspace.SpaceService)
 	out.spaceCache = out.newSpaceCache()
 
 	if err := a.Start(ctx); err != nil {
 		return nil, fmt.Errorf("anysyncx: app start: %w", err)
 	}
+	presence.refreshNodes(out.nodeConf)
 
 	out.coord = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	out.streamPool = a.MustComponent(streampool.CName).(streampool.StreamPool)
@@ -430,9 +445,11 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		out.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
 	// Peer presence for sync status: live-connection counts via a
-	// pool.Pick that never dials or waits, refreshed when the p2p peer
-	// store or the discovery possibility changes and polled each tick
-	// for the tracked spaces (docs/sync-status-proposal.md).
+	// pool.Pick that never dials or waits, re-read after a pool
+	// connection event, a nodeconf change or a global peer leaving the
+	// disabled tier, refreshed when the p2p peer store or the discovery
+	// possibility changes, and re-read on a slow backstop
+	// (docs/sync-status-proposal.md).
 	poolComp := a.MustComponent(pool.CName).(pool.Pool)
 	pickable := func(id string) bool { return pickNow(poolComp, id) }
 	out.syncStatus.SetPeerCountsFn(func(spaceId string) (networkPeers, localPeers, globalPeers int) {
@@ -456,25 +473,20 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	out.syncStatus.SetP2PStateFn(func(spaceId string) space.P2PState {
 		return p2pStateFor(out.p2pEnabled, globalEnabled, discovery.Possibility(), peerStore.LocalPeerIds(spaceId), peerStore.GlobalPeerIds(spaceId), pickable)
 	})
-	peerStore.AddObserver(func(_ string, before, after []string, _ bool) {
-		seen := map[string]struct{}{}
-		for _, id := range append(append([]string{}, before...), after...) {
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
+	// A peer's spaces moving in any one source move those spaces' counts,
+	// even when its spaces across sources stay the same. A sibling
+	// carries no space set and counts for every space's GlobalPeers.
+	peerStore.AddSourceSpacesObserver(func(src p2p.Source, _ string, before, after []string) {
+		if src == p2p.SourceAccount {
+			out.syncStatus.RefreshAll()
+			return
+		}
+		for _, id := range append(slices.Clone(before), after...) {
 			out.syncStatus.Refresh(id)
 		}
 	})
 	discovery.RegisterPossibilityHook(func(sdkp2p.Possibility) {
 		out.syncStatus.RefreshAll()
-	})
-	// a sibling carries no space set, so the space observer above never
-	// fires for it; it counts for every space's GlobalPeers
-	peerStore.AddSourceObserver(func(src p2p.Source, _ string, _ bool) {
-		if src == p2p.SourceAccount {
-			out.syncStatus.RefreshAll()
-		}
 	})
 	// Start the rollup loop. The loop ticks once per second, drains
 	// the dirty set, and dispatches SpaceSyncStatus events to

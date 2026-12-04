@@ -126,11 +126,26 @@ round has been seen, otherwise `Unknown`.
   recomputes each rollup, and dispatches when it differs from the last
   emitted one (`LastSyncedAt` alone does not trigger an event). Only
   tracked spaces are recorded and emitted; a dirty id with no tracker
-  leaves nothing behind. A node connection dropping has no hook, so
-  while someone subscribes each tick also re-reads the presence slice
-  (peer counts, `P2P`, compatibility) of every tracked space with a
-  recorded rollup and dirties the ones that moved. Offloading a space
-  forgets its tracker and rollup.
+  leaves nothing behind. A peer-store change is one source's space set
+  changing. Offloading a space forgets its tracker and rollup.
+- **Presence re-read.** Presence (peer counts, `P2P`, compatibility)
+  also moves with no tracker update. These arm a re-read:
+  - a pool connection to a tree node or a direct peer opening or
+    closing (any-sync's peer observer);
+  - a new nodeconf configuration;
+  - a global peer leaving the disabled tier;
+  - a compatibility verdict that differs from the last tick's (it has
+    no hook, so each tick reads it);
+  - a rollup recorded for the first time or with its presence moved,
+    which corrects a read that caught a connection mid-close.
+
+  An armed re-read runs on the next two ticks with a subscriber: each
+  re-reads the presence of every tracked space with a recorded rollup
+  and dirties the ones that moved. The second tick covers a connection
+  the pool publishes after the first read. With nothing armed, a tick
+  with a subscriber re-reads every 30 ticks, which bounds how long a
+  move with no event, such as a record ageing into the disabled tier,
+  goes unseen.
 - **Peer presence.** Counts use the non-dialing live-connection check
   (`pool.Pick` with a spent context), read at rollup time: a peer
   still being dialed is not connected and is not waited on.

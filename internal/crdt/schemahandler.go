@@ -203,6 +203,10 @@ func (h *SchemaHandler) checkCreatePayload(rs *ruleSet, rec *RecordChange) error
 			if err := h.checkOpShape(rs, op); err != nil {
 				return err
 			}
+		case OpUnset:
+			if err := checkUnsetShape(rs, op); err != nil {
+				return err
+			}
 		}
 	}
 	for _, id := range rs.requiredIds {
@@ -302,6 +306,9 @@ func (h *SchemaHandler) BeforeModify(ctx *ChangeCtx, _ *RecordChange, op *Op, si
 		return err
 	}
 	if op.Type == OpUnset {
+		if err := checkUnsetPath(&h.apply, op.Path); err != nil {
+			return err
+		}
 		h.bumpModifyTime(ctx, sink)
 		return nil
 	}
@@ -336,7 +343,11 @@ func (h *SchemaHandler) beforeModifyMulti(ctx *ChangeCtx, op *Op, sink *Sink) er
 			firstErr = err
 			return
 		}
-		if op.Type == OpUnset || rule.shape == nil {
+		if op.Type == OpUnset {
+			firstErr = checkUnsetPath(&h.apply, strings.Split(string(k), "."))
+			return
+		}
+		if rule.shape == nil {
 			return
 		}
 		shape := rule.shape
@@ -553,7 +564,11 @@ func (h *SchemaHandler) preValidateExistingOp(op *Op) error {
 				firstErr = fmt.Errorf("%w: field %q is write-once (set at create only)", ErrValidation, head)
 				return
 			}
-			if op.Type == OpUnset || rule.shape == nil {
+			if op.Type == OpUnset {
+				firstErr = checkUnsetPath(&h.local, strings.Split(string(k), "."))
+				return
+			}
+			if rule.shape == nil {
 				return
 			}
 			shape := rule.shape
@@ -581,7 +596,55 @@ func (h *SchemaHandler) preValidateExistingOp(op *Op) error {
 	if rule.mutableBy == schema.MutableNever {
 		return fmt.Errorf("%w: field %q is write-once (set at create only)", ErrValidation, op.Path[0])
 	}
+	if op.Type == OpUnset {
+		return checkUnsetPath(&h.local, op.Path)
+	}
 	return h.checkOpShape(&h.local, op)
+}
+
+// checkUnsetShape applies checkUnsetPath to a $unset op: its path, or
+// each dotted key of the multi-field form.
+func checkUnsetShape(rs *ruleSet, op *Op) error {
+	if len(op.Path) > 0 {
+		return checkUnsetPath(rs, op.Path)
+	}
+	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+		return nil
+	}
+	obj, _ := op.Payload.Object()
+	var firstErr error
+	obj.Visit(func(k []byte, _ *anyenc.Value) {
+		if firstErr == nil {
+			firstErr = checkUnsetPath(rs, strings.Split(string(k), "."))
+		}
+	})
+	return firstErr
+}
+
+// checkUnsetPath rejects a nested $unset that would reshape a declared
+// field. A landed nested $unset leaves an object at every ancestor of
+// its path, so an ancestor that is a scalar, an array, or a property a
+// closed object doesn't declare would end up holding an object.
+func checkUnsetPath(rs *ruleSet, path []string) error {
+	rule, ok := rs.rules[path[0]]
+	if !ok || rule.shape == nil {
+		return nil
+	}
+	s := rule.shape // shape of the ancestor path[i-1]
+	for i := 1; i < len(path); i++ {
+		if s.Kind != schema.KindObject {
+			return fmt.Errorf("%w: field %q: path descends below the declared shape", ErrValidation, strings.Join(path, "."))
+		}
+		if s.Properties == nil || i == len(path)-1 {
+			return nil // free shape below, or path[i] is the key to remove
+		}
+		next, ok := s.Properties[path[i]]
+		if !ok {
+			return fmt.Errorf("%w: field %q: path descends below the declared shape", ErrValidation, strings.Join(path, "."))
+		}
+		s = next
+	}
+	return nil
 }
 
 // subShape descends a value shape along a dotted path remainder.

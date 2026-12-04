@@ -1,0 +1,63 @@
+# CRDT TLA+ Verification Suite
+
+Formal TLA+ model of `internal/crdt` (`apply.go`, `versions.go`, `traces.go`, `controller.go`) aligned with `any-sync`'s DAG guarantees (`OrderId` deterministic relative order and `PreviousIds` causal delivery), plus Go cross-check tests (`crosscheck_test.go`) against `crdt.Controller`.
+
+## Layout
+
+| File | Purpose |
+|------|---------|
+| `CRDTModel.tla` | Pure functional TLA+ specification of the record CRDT (`_ver` tree, `*` defaults, `mergeReplace`, `compactVersions`, materializing `unsetNested`, min-rule `newTombstone`, `lowerCreationMarker`, `_traces` GC, `$set`, `$unset`, `$inc`, `$incGated`, `$addToSet`, `$pull`, `delete`) |
+| `CRDTConvergence.tla` | Exhaustive delivery-order permutation harness for concurrent children of an existing record (nested `$set` / `$unset`, compaction losslessness, replay idempotence) |
+| `CRDTDAG.tla` | Causal-DAG (`PreviousIds`) delivery harness covering lifecycle (`upsert` / strict modify / `delete` / sticky tombstones / `_ver.id` / `_traces`) and commutative ops (`$inc`, `$addToSet`, `$set`, `$unset`, `$incGated`) |
+| `crosscheck_test.go` | Go tests exercising the modeled convergence rules and known boundaries directly against `crdt.Controller` |
+
+## Running
+
+With `tlc` on `PATH` (from `tla2tools.jar`):
+
+```bash
+cd tla
+
+# Passing suites (exhaustive, 0 errors):
+tlc -workers auto -cleanup -config NestedLWW.cfg CRDTConvergence.tla
+tlc -workers auto -cleanup -config DeepNestedLWW.cfg CRDTConvergence.tla
+tlc -workers auto -cleanup -config DAGDisjoint.cfg CRDTDAG.tla
+tlc -workers auto -cleanup -config DAGLifecycle.cfg CRDTDAG.tla
+tlc -workers auto -cleanup -config DAGLifecycleWire.cfg CRDTDAG.tla
+
+# Boundary demos (each isolates one documented non-convergence / non-idempotence case):
+tlc -workers auto -cleanup -config DAGMixedSetAdd.cfg CRDTDAG.tla   # $set vs newer $addToSet
+tlc -workers auto -cleanup -config DAGIncReplay.cfg CRDTDAG.tla     # $inc replay double-count
+tlc -workers auto -cleanup -config IncGatedDiverge.cfg CRDTDAG.tla  # $incGated divergence
+
+# Cross-check against the Go implementation:
+cd .. && go test -v ./tla
+```
+
+## Scope & Simplifications
+
+The model covers the core record-apply algorithm and leaves out:
+
+- **Op multiplicity:** non-root changes carry one op; multi-field `$set`/`$unset` ops are not modeled separately (each key applies as an independent single-path op sharing the change's version).
+- **Handlers & schema validation:** no `SchemaHandler`, `SystemPropertiesHandler`, or custom hooks — TLC does not check `checkUnsetPath`, the objects-row nested-write rule, arrival-order-dependent `BeforeCreate`, or author-gated `BeforeDelete` (including wire-level `{upsert: true, delete}` on an author-gated dataset, which lowers `_ver.id` on a tombstone without running `BeforeDelete` while being rejected on a live or absent record; see `docs/crdt-spec.md §3.4`).
+- **Nested commutative ops:** `$inc`, `$incGated`, and `$addToSet` are modeled at top-level fields only.
+- **Set ordering:** `SetVal` models `$addToSet`/`$pull` as unordered sets. In Go (`internal/crdt/apply.go`), `$addToSet` appends elements in delivery order, so concurrent adds store the same elements in delivery-dependent order (`["t1","t2"]` vs `["t2","t1"]`, `docs/crdt-spec.md §5.3`). `DAGDisjoint.cfg` therefore checks set membership convergence, not stored array order.
+
+## Verified Suites (0 errors)
+
+- **`NestedLWW.cfg`** (depth 1–2 `$set` scalar/object/`{}` + broad and leaf `$unset`; checks user content, `_ver` lookup, canonical `_ver`, `_traces` — which follows from `_ver` here since every change carries a trace — replay idempotence, and compaction losslessness):
+  - `NumChanges = 3`: 68,782 states (39,304 distinct), 0 errors.
+  - `NumChanges = 4`: 2,839,714 states (1,336,336 distinct), 0 errors.
+- **`DeepNestedLWW.cfg`** (depth 1–3 `$set` + `$unset`, recursive `mergeReplace` and ancestor expansion; same invariants as `NestedLWW.cfg`):
+  - `NumChanges = 3`: 57,344 states (32,768 distinct), 0 errors.
+  - `NumChanges = 4`: 2,228,224 states (1,048,576 distinct), 0 errors.
+- **`DAGDisjoint.cfg`** (causal DAG delivery, counter-only `$inc`, set-only `$addToSet` membership, LWW `$set`/`$unset`, `delete`): 58,866 states (43,774 distinct), 0 errors on `InvUserContentConverges`.
+- **`DAGLifecycle.cfg`** (causal DAG delivery from absent record: `upsert`, strict modify requiring an `upsert` ancestor, SDK-style `delete` with `upsert = FALSE`, with the concurrent-delete metadata exceptions encoded explicitly): 58,944 states (40,920 distinct), 0 errors across user content, `_ver` lookup, `_ver.id`, `_traces`, replay idempotence, compaction losslessness, and sticky tombstones.
+- **`DAGLifecycleWire.cfg`** (same, also allowing wire-level `upsert = TRUE` on `delete`): 98,808 states (68,880 distinct), 0 errors — including `InvIdempotent` and `_ver.id` convergence for wire-level upsert deletes and blind deletes racing creates.
+
+## Documented Boundaries (not convergent / not idempotent)
+
+- **Concurrent `delete` tombstone metadata (first-delivered-wins by decision):** when two concurrent deletes race, the first delivered delete writes the tombstone; the other changes nothing unless it carries `upsert` and is below the creation marker, in which case it lowers `_ver.id` and adds its `_traces` entry. So `_ver.*`, `_deletedAt`, and `_traces` depend on which delete was delivered first. Final `_ver.id = min(all upsert versions, first delivered delete)`, so `_ver.id` depends on order only when two concurrent deletes race and the lower one is a non-upsert delete below every upsert version (`docs/crdt-spec.md §3.4`, `§3.5`). A delete hitting an existing tombstone skips `BeforeDelete` (the tombstone no longer holds the creator stamp an author gate needs), so merging on that path would let a rejected delete rewrite the tombstone and diverge author-gated datasets. Encoded explicitly in `DAGLifecycle.cfg` / `DAGLifecycleWire.cfg` via `HasConcurrentDeletes` and `HasUnboundedConcurrentDeletes`.
+- **Concurrent `$set` vs `$addToSet` on the same field (`DAGMixedSetAdd.cfg`):** a field is either a set (`$addToSet`/`$pull`) or settable (`$set`), never both concurrently (`docs/crdt-spec.md §15.4`, `§17`).
+- **`$inc` replay (`DAGIncReplay.cfg`):** `$inc` does not stamp `_ver`, so re-applying an already-applied `$inc` change increments the counter again.
+- **`$incGated` under concurrent delivery (`IncGatedDiverge.cfg`):** LWW on post-mutation value, not a CRDT counter (`docs/crdt-spec.md §15.6`).

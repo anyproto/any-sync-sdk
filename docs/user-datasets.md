@@ -231,7 +231,9 @@ Enforcement:
   the controller's probe): mutability gate, value shapes, `modifyTime`
   bump on accepted mutable writes. Writes descending below the
   declared shape (under a scalar, into an undeclared closed-object
-  property) are rejected.
+  property) are rejected. So is a nested `$unset` whose path runs
+  through a scalar, an array or such a property: it would leave an
+  object there (crdt-spec.md §3.2).
 - **BeforeDelete**: the `DeleteBy: author` gate; under `DeleteBy: none`
   every delete is dropped.
 - **PreValidateMulti**: the strict local mirror with caller-readable
@@ -255,7 +257,8 @@ contract of spec §8):
   (no creation marker yet). Convergent because an author's own
   create→delete is self-causally ordered: a delete arriving before
   its record's create can only be a non-author's, which both orderings
-  reject.
+  reject. A delete that reaches a tombstone is not gated
+  (crdt-spec.md §3.4).
 - **`DeleteBy: none` rejects every delete**, whoever wrote it and
   whether or not the record exists here, so no replica ever writes a
   tombstone for the dataset. It reads no record fact and needs no

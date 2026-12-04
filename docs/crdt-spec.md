@@ -88,6 +88,10 @@ Siblings that happen to share a version are never factored into a `*` or collaps
 
 When a finer write splits a collapsed or `*`-covered entry, the inherited version is copied as a `*` onto every intermediate object the split creates, so the broad write still covers unenumerated deeper siblings.
 
+**A landed nested write makes every ancestor an object.** A `$set` or `$unset` that lands at a nested path creates each missing ancestor as `{}` and replaces a non-object one, even when it leaves no value behind: `$unset a.y` on a record without `a` yields `a: {}`. Once a broad write and a leaf `$set` have both applied, the record no longer shows what the broad write was, so a leaf `$unset` that kept a scalar ancestor, or left a missing one missing, would depend on delivery order. A position whose `_ver` entry is an object therefore always holds an object.
+
+The rule comes without a handler-version bump (versioning.md), so a row applied by a release that lacks it keeps its shape until the object is rebuilt: there the ancestor of a nested `$unset` can still be absent or a scalar.
+
 ### 3.3 Auto-creation via Upsert
 
 There is no `insert` op. `RecordChange.upsert` controls creation:
@@ -97,7 +101,7 @@ There is no `insert` op. `RecordChange.upsert` controls creation:
 
 A create is usually `upsert: true` with a multi-field `$set` (§5.1). Concurrent creates of one id merge per field through gating. Handler hooks see only the first one a replica applies as a create (`BeforeCreate`); a later one runs `BeforeModify`, so a create-only rule depends on arrival order ([user-datasets.md](user-datasets.md) § The IdRule: user contract).
 
-`delete` ignores the flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen.
+`delete` needs no flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen. A delete that carries the flag also applies the creation-marker min rule when it reaches a tombstone (§3.4).
 
 #### Empty record id
 
@@ -127,23 +131,25 @@ Delete keeps the record as a tombstone:
 ```json
 { "id": "block_42", "_deletedAt": "2024-05-06T12:53:20Z", "_ver": { "id": "!A0", "*": "!C9" } }
 ```
-`_deletedAt` is a datetime taken from the change timestamp. Content fields are wiped. `_ver` shrinks to `id` (the preserved creation version, §3.5) and `*` (the delete version). `_traces` carry over as in §3.6. Sorting by `_ver.id` still places the tombstone at its creation point.
+`_deletedAt` is a datetime taken from the change timestamp. Content fields are wiped. `_ver` shrinks to `id` (the creation marker, §3.5) and `*` (the delete version). `_traces` carry over as in §3.6. A sort by `_ver.id` places the tombstone at its creation point, or lower when the delete is older than the create (§3.5).
 
 **Tombstones are sticky.** Every later modify on a tombstone is dropped regardless of version; the CRDT has no resurrection. An undelete feature belongs above the CRDT.
 
 The local writer sees the drop: a non-delete modify (upsert included) on a tombstone adds a whole-record rejection (`OpIndex -1`, `ErrRecordDeleted`, re-exported as `space.ErrRecordDeleted`) to the apply result. The creation-marker min rule still applies. Deleting a tombstone is not a rejection; repeated deletes are idempotent.
 
+Of two concurrent deletes, the one delivered first writes the tombstone. The other changes nothing, unless it carries `upsert` and is below the creation marker: it then lowers the marker and adds its `_traces` entry. So `_deletedAt`, `_ver.*` and `_traces` depend on which delete was delivered first and may differ between peers. A delete that reaches a tombstone can't be merged in: it skips `BeforeDelete`, whose author gate needs the creator stamp the tombstone no longer holds. For the same reason a delete carrying `upsert` lowers the marker of a tombstone even where `BeforeDelete` rejects it on a live or absent record, so under an author gate the marker then depends on delivery order. The SDK's writers send no delete with `upsert`.
+
 A dataset declared `DeleteBy: none` (user-datasets.md § Declaration vocabulary) never writes a tombstone: the local pre-flight refuses the delete with `ErrDatasetUndeletable` before the change exists, and apply drops one written elsewhere.
 
 ### 3.5 `_ver.id` creation-version marker
 
-`_ver.id` holds the version of the record's earliest upsert. Callers use it as an indexed creation-order key; chat datasets, for example, sort messages by `_ver.id` descending.
+`_ver.id` holds the lowest version among the record's upserts and the delete that wrote its tombstone. Callers use it as an indexed creation-order key; chat datasets, for example, sort messages by `_ver.id` descending.
 
-**Min rule.** Every upsert sets `_ver.id = min(current, incoming)`; the marker only moves down. Strict modifies leave it alone. Deleting a live record keeps its `_ver.id`; deleting an absent record seeds it with the delete version, which an older upsert can still lower. `min` is commutative and associative, so peers that receive concurrent upserts in different orders converge on the causally earliest one.
+**Min rule.** Every upsert sets `_ver.id = min(current, incoming)`; the marker only moves down. Strict modifies leave it alone. A delete that writes a tombstone applies the rule too: the tombstone takes `min(current, delete version)`, or the delete version when the record is absent, and an older upsert can still lower it. `min` is commutative and associative, so peers that receive concurrent upserts in different orders converge on the causally earliest one.
 
 **Not a default.** Looking up an unenumerated field never falls back to `_ver.id`; it returns `""` unless a `*` applies. Per-field gating stays intact.
 
-**Across delete.** A tombstone keeps `_ver.id`, so a deleted record sorts where it was created. An upsert that hits the tombstone is still dropped, but lowers the marker when older, so peers that saw the delete first agree with peers that saw the upsert first.
+**Across delete.** A delete above the marker keeps it, so the deleted record sorts where it was created. A delete below the marker, written by a peer that never saw the create, lowers it; a tombstone written by a release that lacks this rule keeps the create's version until the object is rebuilt (versioning.md). An upsert that hits the tombstone is still dropped, but lowers the marker when older, so peers that saw the delete first agree with peers that saw the upsert first. A delete without `upsert` that reaches a tombstone changes nothing (§3.4): when the lower of two concurrent deletes is such a delete and is below every upsert, the marker depends on which of the two was delivered first.
 
 ### 3.6 `_traces` — trace-id correlation map
 
@@ -255,7 +261,7 @@ For each path: if `_ver[path] < versionId`, write the value and set `_ver[path] 
 ```json
 { "$unset": { "description": "" } }
 ```
-Gated like `$set`. When newer, removes the field and sets `_ver[path] = versionId`. The multi-field form takes an object whose keys are unset; values are ignored.
+Gated like `$set`. When newer, removes the field and sets `_ver[path] = versionId`. A nested `$unset` that lands leaves an object at every ancestor of its path (§3.2). The multi-field form takes an object whose keys are unset; values are ignored.
 
 ### 5.3 `$addToSet` (commutative)
 ```json
@@ -263,7 +269,7 @@ Gated like `$set`. When newer, removes the field and sets `_ver[path] = versionI
 ```
 - Skipped when `_ver[field] ≥ versionId`: a newer `$set`/`$unset` replaced the whole field.
 - Skipped when the field holds a non-array value.
-- Otherwise adds the element if absent. `_ver[field]` is not updated, so concurrent adds all land.
+- Otherwise adds the element if absent. `_ver[field]` is not updated, so concurrent adds all land. The element is appended, so peers that received concurrent adds in different orders hold the same elements in different order.
 
 ### 5.4 `$pull` (commutative)
 ```json
@@ -290,8 +296,8 @@ Adds the delta. Skipped when `_ver[field] ≥ versionId` (a newer `$set` owns th
 No payload; the id comes from `RecordChange.id`.
 
 - Absent record → a tombstone with `_deletedAt` from the change timestamp and `_ver = { "id": versionId, "*": versionId }`.
-- Live record → replaced by a tombstone that keeps the existing `_ver.id`.
-- Tombstone → no-op.
+- Live record → replaced by a tombstone with `_ver.id = min(existing, versionId)` (§3.5).
+- Tombstone → no-op; with `upsert`, the min rule on `_ver.id` (§3.5).
 
 Tombstones are sticky (§3.4).
 
@@ -396,11 +402,13 @@ applyChange(change):
 applyRecord(id, rc, change):
     rec = records[id]
     if rc has a delete op:
-        if rec is tombstone: return                    // idempotent
+        if rec is tombstone:                           // idempotent
+            if rc.upsert: rec._ver.id = min(rec._ver.id, change.v)
+            return
         handler.BeforeDelete                           // error → reject record
         records[id] = tombstone(
             _deletedAt = change.timestamp,
-            _ver       = { "id": rec?._ver.id or change.v, "*": change.v },
+            _ver       = { "id": min(rec?._ver.id, change.v), "*": change.v },
         )
         return
 
@@ -477,6 +485,8 @@ mergeReplace(rec, path, verSubtree, value, v):         // value nil = unset
     // No survivors → write value outright and collapse _ver at path to v.
     // A non-object value lands only when nothing survives.
 ```
+
+`writeValue` and `removeValue` make every ancestor of `path` an object (§3.2).
 
 `gateVersion(rec, path)` walks `_ver` along the path and returns either one authoritative version (an explicit string, a collapsed ancestor, the local `*`, or `""` when untracked) or, when the entry at the path is an object, that subtree, meaning finer writes exist below and the per-leaf merge must run.
 
@@ -814,7 +824,7 @@ Device A creates `block_42` with a multi-field `$set`. Device B, not having seen
 - `$set` has the lower versionId: it creates the record, then the delete replaces it with a tombstone.
 - The delete has the lower versionId: it writes a tombstone, and the later `$set` hits the sticky tombstone and is dropped entirely.
 
-Either way the delete wins.
+Either way the delete wins, and `_ver.id` is the lower of the two versions (§3.5).
 
 ### 15.4 `$addToSet` racing `$set` on the same field
 Device A at v20: `$addToSet(tags, "urgent")`
@@ -825,6 +835,13 @@ Device C receives them out of order.
 - B first: `tags = ["done"]`, `_ver.tags = "v21"`. Then A at v20 ≤ v21 is skipped.
 
 Both orders converge to `["done"]`.
+
+That holds only while the `$set` has the higher version. With the versions swapped (`$set` at v20, `$addToSet` at v21) the orders diverge:
+
+- `$set` first: `tags = ["done"]`, `_ver.tags = "v20"`. Then the add at v21 lands: `["done", "urgent"]`.
+- `$addToSet` first: `tags = ["urgent"]`, `_ver.tags` untracked. Then the `$set` at v20 replaces it: `["done"]`.
+
+`$addToSet` doesn't stamp `_ver`, so the `$set` can't see that a newer add already landed. A field is either a set (`$addToSet`/`$pull`) or a settable value (`$set`), never both concurrently (§17).
 
 ### 15.5 Concurrent `$inc`
 ```
@@ -856,7 +873,7 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 ## 16. Out of Scope
 
 - **Text CRDT** — rich text with per-character merging.
-- **Per-element versions for sets** — concurrent `$addToSet` and `$pull` of one element depend on delivery order (§5.4).
+- **Per-element versions for sets** — concurrent `$addToSet` and `$pull` of one element depend on delivery order (§5.4), and so does a `$set` racing a newer `$addToSet` or `$pull` (§15.4).
 - **Ordered lists / CRDT arrays** — only commutative set operations exist.
 - **Atomic multi-dataset changes** (§6.3).
 - **Tombstone pruning** — record tombstones are kept.
@@ -868,7 +885,7 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 
 1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
 
-2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case.
+2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. `$addToSet` and `$pull` follow the same rule against a concurrent `$set` (§15.4): a field is either a set or a settable value.
 
 3. **`_ver.id` min-update is transactional.** `lowerCreationMarker` mutates the record even when every op is otherwise dropped (the sticky-tombstone case). It runs inside the change's `WriteTx`, so a crash can't persist the marker without the rest of the change.
 

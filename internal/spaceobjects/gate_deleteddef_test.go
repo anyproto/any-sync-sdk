@@ -195,7 +195,6 @@ func (f *defFixture) eventuallyApplied() {
 
 // A change naming a definition already deleted when it arrives applies.
 func TestGateDeletedDefinition_AppliesWhenDeletedAtArrival(t *testing.T) {
-	t.Skip("waits for a deleted definition to be terminal at the gate; on 2d15447 the change parks (pending [coll-gone <shortId>]) and the member gets no row")
 	f := newDefFixture(t)
 	f.materializeCollection()
 	f.deleteCollection()
@@ -210,7 +209,6 @@ func TestGateDeletedDefinition_AppliesWhenDeletedAtArrival(t *testing.T) {
 // A change parked on a definition not known yet applies once the
 // definition is deleted: the purge wakes the drainer.
 func TestGateDeletedDefinition_ParkedRowDrainsWhenDefinitionPurged(t *testing.T) {
-	t.Skip("waits for a definition's purge to drain changes parked on it; on 2d15447 the row stays parked (pending [coll-gone <shortId>]) and the member gets no row")
 	f := newDefFixture(t)
 	f.materializeCollection()
 	// A later definition change of the collection this device never got.
@@ -226,7 +224,6 @@ func TestGateDeletedDefinition_ParkedRowDrainsWhenDefinitionPurged(t *testing.T)
 // A row parked by an earlier run on a definition deleted since drains
 // on the drain kick that follows the store's start.
 func TestGateDeletedDefinition_ParkedRowDrainsOnStartKick(t *testing.T) {
-	t.Skip("waits for Drain to treat a deleted definition as ready; on 2d15447 the start kick leaves the row parked (pending [coll-gone <shortId>]) and the member gets no row")
 	f := newDefFixture(t)
 	f.materializeCollection()
 	f.deleteCollection()
@@ -251,7 +248,6 @@ func TestGateDeletedDefinition_ParkedRowDrainsOnStartKick(t *testing.T) {
 // The applied change keeps the type, the collections, the name and the
 // live type's property.
 func TestGateDeletedDefinition_AppliedRowKeepsItsValues(t *testing.T) {
-	t.Skip("waits for a deleted definition to be terminal at the gate; on 2d15447 the change parks and the member gets no row")
 	f := newDefFixture(t)
 	f.materializeCollection()
 	f.deleteCollection()

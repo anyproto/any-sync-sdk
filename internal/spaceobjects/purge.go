@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
+	"github.com/anyproto/any-sync-sdk/internal/types"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -215,6 +216,9 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 		s.refreshType(ctx, objectId)
 	}
 	s.fireDeletionEvents(objectId, res)
+	if det, _ := s.detachedIfExists(ctx); det != nil {
+		s.drainer.Notify(types.DataVersionPair{TypeId: objectId})
+	}
 	return nil
 }
 
@@ -416,6 +420,9 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		for _, id := range objectIds {
 			_ = s.unmarkSkipped(ctx, id)
 		}
+	}
+	if len(parked) > 0 || perr != nil {
+		s.drainer.Notify(types.DataVersionPair{})
 	}
 	return nil
 }

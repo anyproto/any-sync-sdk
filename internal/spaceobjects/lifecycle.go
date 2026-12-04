@@ -44,12 +44,14 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		return nil, err
 	}
 	stale := ctrl.StaleDatasets()
-	resume := len(stale) == 0 && ctrl.ReindexPending()
-	rebuilding := len(stale) > 0 || resume
+	pending := ctrl.ReindexPending()
+	needWipe := len(stale) > 0 || (pending && !ctrl.ReindexWiped())
+	resume := !needWipe && pending
+	rebuilding := needWipe || resume
 	// Rebuilds skip read tracking (readState survives the wipe and re-projects after);
-	// resumed rebuilds also mark rebuilding up front before any seed probe.
+	// in-flight rebuilds also mark rebuilding up front before any seed probe.
 	var initFlags uint32
-	if resume {
+	if pending {
 		initFlags |= loadFlagRebuilding | loadFlagSkipReadTrack
 	} else if len(stale) > 0 {
 		initFlags |= loadFlagSkipReadTrack
@@ -98,9 +100,15 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if err != nil {
 		return nil, err
 	}
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			_ = obj.Close()
+		}
+	}()
 	// Wipe only after the tree is open so a failed open never drops materialized rows.
 	var reindexLeaves []localLeaf
-	if len(stale) > 0 {
+	if needWipe {
 		ls.addFlags(loadFlagRebuilding)
 		if reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale); err != nil {
 			return nil, err
@@ -117,6 +125,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if err := obj.ColdRestore(ctx); err != nil {
 		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, err)
 	}
+	closeOnErr = false
 	if firstRestore && ctrl.MaxAddSeq() > 0 {
 		if ix, ixErr := s.HistoryIndex(ctx); ixErr == nil {
 			if mErr := ix.MarkStale(ctx, objectId); mErr != nil {

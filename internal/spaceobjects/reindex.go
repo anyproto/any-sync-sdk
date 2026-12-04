@@ -94,11 +94,24 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	} else {
 		leaves = s.captureLocalLeaves(ctx, objectId, ctrl)
 	}
-	if err := ctrl.ResetForReindex(ctx, leaves); err != nil {
+	detColl, derr := s.detachedIfExists(ctx)
+	if derr != nil {
+		return nil, fmt.Errorf("spaceobjects: reindex check detached %s: %w", objectId, derr)
+	}
+	var unparkInTx func(context.Context) error
+	if detColl != nil {
+		unparkInTx = func(txCtx context.Context) error {
+			return unparkObjectInColl(txCtx, detColl, objectId)
+		}
+	}
+	if err := ctrl.ResetForReindexWith(ctx, leaves, unparkInTx); err != nil {
 		return nil, fmt.Errorf("spaceobjects: reindex rewind %s: %w", objectId, err)
 	}
 	if err := s.wipeMaterialized(ctx, objectId, ctrl); err != nil {
 		return nil, err
+	}
+	if err := ctrl.MarkReindexWiped(ctx); err != nil {
+		return nil, fmt.Errorf("spaceobjects: reindex mark wiped %s: %w", objectId, err)
 	}
 	return leaves, nil
 }

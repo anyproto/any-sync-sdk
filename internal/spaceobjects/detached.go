@@ -87,6 +87,10 @@ func (s *Store) Park(ctx context.Context, row DetachedRow) error {
 	if err != nil {
 		return err
 	}
+	return parkInColl(ctx, coll, row)
+}
+
+func parkInColl(ctx context.Context, coll anystore.Collection, row DetachedRow) error {
 	a := &anyenc.Arena{}
 	doc := a.NewObject()
 	doc.Set("id", a.NewString(row.ChangeId))
@@ -113,13 +117,24 @@ func (s *Store) Unpark(ctx context.Context, changeId string) error {
 	if err != nil {
 		return err
 	}
-	if err := coll.DeleteId(ctx, changeId); err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) {
-			return nil
-		}
+	return unparkInColl(ctx, coll, changeId)
+}
+
+func unparkInColl(ctx context.Context, coll anystore.Collection, changeId string) error {
+	if err := coll.DeleteId(ctx, changeId); err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
 		return err
 	}
 	return nil
+}
+
+func claimDetachedInColl(ctx context.Context, coll anystore.Collection, changeId string) (bool, error) {
+	if err := coll.DeleteId(ctx, changeId); err != nil {
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // detachedIfExists is Detached without the create: nil when the space
@@ -159,8 +174,12 @@ func (s *Store) UnparkObject(ctx context.Context, objectId string) error {
 	if err != nil || coll == nil {
 		return err
 	}
+	return unparkObjectInColl(ctx, coll, objectId)
+}
+
+func unparkObjectInColl(ctx context.Context, coll anystore.Collection, objectId string) error {
 	filter := query.Key{Path: []string{"objectId"}, Filter: query.NewComp(query.CompOpEq, objectId)}
-	_, err = coll.Find(filter).Delete(ctx)
+	_, err := coll.Find(filter).Delete(ctx)
 	return err
 }
 

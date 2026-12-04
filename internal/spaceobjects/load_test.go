@@ -6,6 +6,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -319,34 +320,8 @@ func TestLoad_TreeFromPeer(t *testing.T) {
 	assert.Equal(t, ltSorted(ids), unread, "the seed covered the root only")
 }
 
-// Current behavior: the tree-open listener replay writes per-change history rows before the first-replay skip is set.
-func TestLoad_HistoryIndexedAtTreeOpen(t *testing.T) {
-	t.Run("first restore", func(t *testing.T) {
-		env := newLoadEnv(t, "a")
-		w := env.open(t, "writer", 1)
-		objectId, ids := w.createWithHistory(6)
-		w.close()
-		r := env.open(t, "reader", 1)
-		r.get(objectId)
-		assert.Equal(t, ltSorted(ids), r.historyChangeIds(objectId))
-		assert.False(t, r.state(objectId).stale)
-	})
-	t.Run("resumed rebuild", func(t *testing.T) {
-		env := newLoadEnv(t, "a")
-		setup := ltRebuildSetup(t, env, "subject")
-		env.interrupt(t, "subject", setup.objectId, 5)
-		s := env.open(t, "subject", 2)
-		s.get(setup.objectId)
-		applies, _ := env.probe.snapshot()
-		k := ltAppliedSuffix(t, setup.changeIds, applies)
-		assert.Equal(t, ltSorted(setup.changeIds[k:]), s.historyChangeIds(setup.objectId))
-		assert.True(t, s.state(setup.objectId).stale)
-	})
-}
-
 // Agreed behavior: the first replay of a load writes no per-change history rows and marks the object stale.
 func TestLoad_FirstReplaySkipsHistoryIndex(t *testing.T) {
-	t.Skip("waits for the removal of the replay the tree listener runs at tree open")
 	t.Run("first restore", func(t *testing.T) {
 		env := newLoadEnv(t, "a")
 		w := env.open(t, "writer", 1)
@@ -370,50 +345,36 @@ func TestLoad_FirstReplaySkipsHistoryIndex(t *testing.T) {
 	})
 }
 
-// Current behavior: a load interrupted inside a batch sharing one AddSeq loses the rest of the batch for good.
-func TestLoad_InterruptedInsideSharedAddSeqBatch(t *testing.T) {
+// Agreed behavior: a load interrupted inside a batch sharing one AddSeq applies the rest of the batch once on the next load.
+func TestLoad_InterruptedBatchReplaysTheRest(t *testing.T) {
 	t.Run("stale rebuild", func(t *testing.T) {
-		g := ltGroupSetup(t, ltBatchN, "clean", "cancelled", "killed")
+		g := ltGroupSetup(t, ltBatchN, "clean", "subject", "killed")
 		env, id := g.env, g.objectId
 		c := env.open(t, "clean", 2)
 		c.get(id)
 		clean := c.state(id)
 		c.close()
-		require.Equal(t, ltGroupRecords(0, ltBatchN), ltRowIds(clean.rows))
 
-		mid := env.interrupt(t, "cancelled", id, ltBatchK+1)
+		mid := env.interrupt(t, "subject", id, ltBatchK+1)
 		assert.Equal(t, ltGroupRecords(0, ltBatchK), ltRowIds(mid.rows))
-		assert.Equal(t, g.addSeq, mid.addSeq, "the batch's first commit moves the watermark past the whole batch")
+		assert.Zero(t, mid.addSeq, "completed AddSeq watermark stays at 0 until the shared-AddSeq window closes")
 		assert.True(t, mid.pendingLeaves)
-		assert.False(t, mid.stale)
 
-		// A process killed inside the same apply leaves the same database.
 		env = env.killedLoad(t, ltKill{DB: "killed", ObjectId: id, Version: 2, At: ltBatchK + 1})
-		cancelled, killed := env.dumpDB(t, "cancelled"), env.dumpDB(t, "killed")
+		cancelled, killed := env.dumpDB(t, "subject"), env.dumpDB(t, "killed")
 		ltDropGeneration(cancelled)
 		ltDropGeneration(killed)
 		assert.Equal(t, cancelled, killed)
 
-		for _, db := range []string{"cancelled", "killed"} {
+		for _, db := range []string{"subject", "killed"} {
 			s := env.open(t, db, 2)
 			s.get(id)
 			applies, _ := env.probe.snapshot()
-			assert.Empty(t, applies, db)
+			assert.Equal(t, ltOnce(g.changeIds[ltBatchK:]), applies, db)
 			st := s.state(id)
-			assert.Equal(t, ltGroupRecords(0, ltBatchK), ltRowIds(st.rows), db)
-			assert.Equal(t, ltPick(ltNormalize(t, clean.rows), ltGroupRecords(0, ltBatchK)), ltNormalize(t, st.rows), db)
+			assert.Equal(t, ltNormalize(t, clean.rows), ltNormalize(t, st.rows), db)
 			assert.Equal(t, g.addSeq, st.addSeq, db)
-			assert.Equal(t, ltHandlerVersions(t, s.st), st.versions, db)
 			assert.False(t, st.pendingLeaves, db)
-			assert.True(t, st.stale, db)
-			assert.False(t, st.historyColl, db)
-			s.close()
-
-			s = env.open(t, db, 2)
-			s.get(id)
-			applies, _ = env.probe.snapshot()
-			assert.Empty(t, applies, db)
-			assert.Equal(t, st, s.state(id), db)
 			s.close()
 		}
 	})
@@ -424,72 +385,49 @@ func TestLoad_InterruptedInsideSharedAddSeqBatch(t *testing.T) {
 		clean := c.state(id)
 		c.close()
 
-		// The tree-open replay runs on a context no load cancels; only a kill interrupts it.
 		env = env.killedLoad(t, ltKill{DB: "subject", ObjectId: id, Version: 1, At: ltBatchK + 1})
 		s := env.open(t, "subject", 1)
-		mid := s.state(id)
-		assert.Equal(t, ltGroupRecords(0, ltBatchK), ltRowIds(mid.rows))
-		assert.Equal(t, g.addSeq, mid.addSeq)
-		seeded, _ := s.readState(id)
-		assert.False(t, seeded)
-
 		s.get(id)
 		applies, _ := env.probe.snapshot()
-		assert.Empty(t, applies)
+		assert.Equal(t, ltOnce(g.changeIds[ltBatchK:]), applies)
 		st := s.state(id)
-		assert.Equal(t, mid, st)
-		assert.Equal(t, ltPick(ltNormalize(t, clean.rows), ltGroupRecords(0, ltBatchK)), ltNormalize(t, st.rows))
-		assert.Equal(t, ltHandlerVersions(t, s.st), st.versions)
-		assert.Equal(t, ltSorted(g.changeIds[:ltBatchK]), s.historyChangeIds(id))
-		assert.False(t, st.stale, "the partial history index carries no stale mark")
-		seeded, unread := s.readState(id)
-		assert.True(t, seeded)
-		assert.Empty(t, unread, "seeded at heads, past the lost changes")
+		assert.Equal(t, ltNormalize(t, clean.rows), ltNormalize(t, st.rows))
+		assert.Equal(t, g.addSeq, st.addSeq)
 		s.close()
-
-		s = env.open(t, "subject", 1)
-		s.get(id)
-		applies, _ = env.probe.snapshot()
-		assert.Empty(t, applies)
-		assert.Equal(t, st, s.state(id))
 	})
 }
 
-// Agreed behavior: a load interrupted inside a batch sharing one AddSeq applies the rest of the batch once on the next load.
-func TestLoad_InterruptedBatchReplaysTheRest(t *testing.T) {
-	t.Skip("waits for the replay cursor")
-	t.Run("stale rebuild", func(t *testing.T) {
-		g := ltGroupSetup(t, ltBatchN, "clean", "subject")
-		env, id := g.env, g.objectId
-		c := env.open(t, "clean", 2)
-		c.get(id)
-		clean := c.state(id)
-		c.close()
+func TestLoad_UnwipedRebuildAlwaysWipesOnResume(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	setup := ltRebuildSetup(t, env, "clean", "subject")
+	id := setup.objectId
 
-		env.interrupt(t, "subject", id, ltBatchK+1)
-		s := env.open(t, "subject", 2)
-		s.get(id)
-		applies, _ := env.probe.snapshot()
-		assert.Equal(t, ltOnce(g.changeIds[ltBatchK:]), applies)
-		st := s.state(id)
-		assert.Equal(t, ltNormalize(t, clean.rows), ltNormalize(t, st.rows))
-		assert.Equal(t, g.addSeq, st.addSeq)
-		assert.False(t, st.pendingLeaves)
-	})
-	t.Run("first restore", func(t *testing.T) {
-		g := ltGroupSetup(t, ltBatchN, "clean")
-		env, id := g.env, g.objectId
-		c := env.open(t, "clean", 1)
-		clean := c.state(id)
-		c.close()
+	c := env.open(t, "clean", 2)
+	c.get(id)
+	clean := c.state(id)
+	c.close()
 
-		env = env.killedLoad(t, ltKill{DB: "subject", ObjectId: id, Version: 1, At: ltBatchK + 1})
-		s := env.open(t, "subject", 1)
-		s.get(id)
-		applies, _ := env.probe.snapshot()
-		assert.Equal(t, ltOnce(g.changeIds[ltBatchK:]), applies)
-		st := s.state(id)
-		assert.Equal(t, ltNormalize(t, clean.rows), ltNormalize(t, st.rows))
-		assert.Equal(t, g.addSeq, st.addSeq)
-	})
+	// Simulate a crash after ResetForReindex committed (rp=true, rw=false) and after
+	// hv was already stamped to 2, before wipeMaterialized ran — leaving a bogus row on disk.
+	s := env.open(t, "subject", 2)
+	ctrl, err := s.st.newController(env.ctx, id)
+	require.NoError(t, err)
+	leaves := s.st.captureLocalLeaves(env.ctx, id, ctrl)
+	require.NoError(t, ctrl.ResetForReindex(env.ctx, leaves))
+	metaColl, err := s.db.Collection(env.ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	require.NoError(t, ctrl.PersistMeta(env.ctx, metaColl))
+	coll, err := s.db.Collection(env.ctx, id+"_"+ltDataset)
+	require.NoError(t, err)
+	require.NoError(t, coll.UpsertOne(env.ctx, anyenc.MustParseJson(`{"id":"ghost","text":"unwiped"}`)))
+	s.close()
+
+	// Next load sees len(stale)==0 && ReindexPending() && !ReindexWiped(): must wipe "ghost" and rebuild cleanly.
+	s = env.open(t, "subject", 2)
+	s.get(id)
+	st := s.state(id)
+	assert.NotContains(t, st.rows, "ghost")
+	assert.Equal(t, ltNormalize(t, clean.rows), ltNormalize(t, st.rows))
+	assert.False(t, st.pendingLeaves)
+	s.close()
 }

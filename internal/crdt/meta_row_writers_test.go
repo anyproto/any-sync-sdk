@@ -51,7 +51,7 @@ func TestMetaRow_ValueKinds(t *testing.T) {
 	require.NoError(t, PersistDeletionMark(ctx, coll, DeletionMark{ObjectId: "obj1", SpaceId: "spaceA", ApplySeq: 10}))
 	assert.Equal(t, map[string]string{
 		"id": "string", "q": "number", "as": "number", "sp": "string",
-		"hv": "object", "rl": "array", "del": "bool",
+		"hv": "object", "rp": "bool", "rl": "array", "del": "bool",
 	}, metaRowKinds(t, coll, "obj1"))
 
 	require.NoError(t, PersistSpaceMaxAddSeq(ctx, coll, "spaceA", 100))
@@ -185,12 +185,12 @@ func TestMetaRow_ReindexSequence(t *testing.T) {
 		ctrl.SetApplySeqAllocator(seedFromMeta(coll, "spaceA"))
 
 		require.NoError(t, ctrl.ResetForReindex(ctx, leaves))
-		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"as":55,"sp":"spaceA","hv":{"blocks":1,"gone":3},"rl":`+rl+`}`)
+		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"as":55,"sp":"spaceA","hv":{"blocks":1,"gone":3},"rp":true,"rl":`+rl+`}`)
 
 		ch := makeUpsert("v1", "r1", Op{Type: OpSet, Payload: recordPayload(arena, map[string]any{"name": "hi"})})
 		ch.AddSeq = 3
 		require.NoError(t, ctrl.ApplyChange(ctx, ch))
-		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":3,"as":56,"sp":"spaceA","hv":{"blocks":2},"rl":`+rl+`}`)
+		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":3,"as":56,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rl":`+rl+`}`)
 
 		require.NoError(t, ctrl.PersistVersions(ctx))
 		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":3,"as":56,"sp":"spaceA","hv":{"blocks":2}}`)
@@ -200,7 +200,7 @@ func TestMetaRow_ReindexSequence(t *testing.T) {
 		db, coll := openMetaColl(t)
 		ctrl := newMetaController(t, db, "obj1", "")
 		require.NoError(t, ctrl.ResetForReindex(ctx, nil))
-		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"rl":[]}`)
+		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"rp":true,"rl":[]}`)
 
 		require.NoError(t, ctrl.PersistVersions(ctx))
 		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"hv":{"blocks":2}}`)
@@ -360,7 +360,7 @@ func TestMetaRow_WritersKeepOtherKeys(t *testing.T) {
 			seed:  `{"id":"obj1","q":1,"as":2,"sp":"spaceA","hv":{"blocks":1},` + extra + `}`,
 			write: reset,
 			id:    "obj1",
-			want:  `{"id":"obj1","q":0,"as":2,"sp":"spaceA","hv":{"blocks":1},"rl":[],` + extra + `}`,
+			want:  `{"id":"obj1","q":0,"as":2,"sp":"spaceA","hv":{"blocks":1},"rp":true,"rl":[],` + extra + `}`,
 		},
 		{
 			name: "PersistVersions",

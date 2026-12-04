@@ -157,3 +157,58 @@ type closableStubTree struct{ stubTree }
 
 func (s *closableStubTree) TryLock() bool { return s.mu.TryLock() }
 func (s *closableStubTree) Close() error  { return nil }
+
+func TestDrain_InTxTokenPreventsDoubleApply(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, t.TempDir()+"/drain-once.db", nil)
+	require.NoError(t, err)
+	defer db.Close()
+
+	sp := newScriptSpace()
+	store := NewStore(StoreConfig{
+		DB:      db,
+		SpaceId: "spaceA",
+		SystemDatasets: []SystemDataset{{
+			Reg:         crdt.HandlerReg{Name: "counters", Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}},
+			DataVersion: "counters-v1",
+		}},
+	})
+	defer store.Close()
+	sp.serve(t, store)
+
+	// Tree has an $inc(+1) change above watermark 0, AND a stale _detached row for the same change
+	// (simulating an evicted/rebuilt object whose parked row sits above its current watermark).
+	a := &anyenc.Arena{}
+	incCh := crdt.Change{
+		ChangeId:    "c-inc",
+		Dataset:     "counters",
+		DataVersion: "typeT:sA",
+		Records: []crdt.RecordChange{{
+			Id:     "r1",
+			Upsert: true,
+			Ops:    []crdt.Op{{Type: crdt.OpInc, Path: []string{"n"}, Payload: a.NewNumberInt(1)}},
+		}},
+	}
+	tree := sp.tree("obj-counter")
+	tree.add(t, incCh)
+	stored := tree.stored(0)
+
+	landShortId(t, ctx, store, "typeT", "sA")
+	require.NoError(t, store.Park(ctx, DetachedRow{
+		ChangeId: stored.Id, SpaceId: "spaceA", ObjectId: "obj-counter",
+		AddSeq: stored.AddSeq, OrderId: stored.OrderId, Timestamp: stored.Timestamp,
+		Payload: stored.Data, Dataset: "counters",
+		Pending: []types.DataVersionPair{{TypeId: "typeT", ShortId: "sA"}},
+	}))
+
+	// Drain loads non-resident obj-counter (which runs ColdRestore and deletes c-inc in-tx),
+	// then replayParked sees c-inc already absent from _detached and skips the second apply.
+	require.NoError(t, store.Drain(ctx))
+	assert.Empty(t, countDetached(t, ctx, store))
+
+	obj, err := store.Get(ctx, "obj-counter")
+	require.NoError(t, err)
+	rec := obj.Controller().Get(ctx, "counters", "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, 1, rec.GetInt("n"), "$inc must apply once, never twice")
+}

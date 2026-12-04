@@ -138,8 +138,8 @@ func TestReplayOpen_PendingChangesApplyOnceInOrder(t *testing.T) {
 	requireBlocks(t, o, 1, 2, 3, 4, 5, 6, 7)
 }
 
-// Entrance, not result (changes when the open-time listener replay goes): New's build-time Rebuild applies all, ColdRestore none.
-func TestEntranceAtOpen_ListenerReplayAppliesBeforeColdRestore(t *testing.T) {
+// New suppresses the open-time listener replay; ColdRestore offers and applies pending changes once.
+func TestEntranceAtOpen_ListenerReplayDeferredToColdRestore(t *testing.T) {
 	f := newRealFixture(t)
 	ctrl, pending := pendingAtOpen(t, f)
 	h := newHooks()
@@ -150,23 +150,25 @@ func TestEntranceAtOpen_ListenerReplayAppliesBeforeColdRestore(t *testing.T) {
 	o := f.open(cfg)
 
 	assert.Equal(t, []string{"rebuild"}, f.callbacks, "the sync tree build fires Rebuild once")
-	assert.Equal(t, pending, h.offered, "offered during New")
-	assert.Equal(t, pending, h.appliedIds(0), "applied during New")
+	assert.Empty(t, h.offered, "nothing offered during New")
+	assert.Empty(t, h.applies, "nothing applied during New")
+	assert.Zero(t, h.replays)
+	assert.Empty(t, h.gaps)
+
+	require.NoError(t, o.ColdRestore(f.ctx))
+	assert.Equal(t, pending, h.offered)
+	assert.Equal(t, pending, h.appliedIds(0))
 	for _, e := range h.applies {
-		assert.False(t, e.bound, "applied before New bound the tree: %s", e.changeId)
+		assert.True(t, e.bound, "applied after New bound the tree: %s", e.changeId)
 		assert.True(t, e.replaying, e.changeId)
 	}
-	assert.Equal(t, 1, h.replays, "AfterReplay during New")
-	assert.Equal(t, []bool{false}, h.gaps, "gap closed during New")
+	assert.Equal(t, 1, h.replays)
+	assert.Equal(t, []bool{false}, h.gaps, "gap closed during ColdRestore")
 	assert.Equal(t, f.addSeqOf(pending[4]), ctrl.MaxAddSeq())
-
-	before := h.mark()
-	require.NoError(t, o.ColdRestore(f.ctx))
-	assert.Equal(t, before, h.mark(), "ColdRestore offers, applies and flips nothing")
 }
 
-// Entrance (changes when the open-time listener replay goes): a held tail change is offered by New's replay and again by ColdRestore.
-func TestEntranceAtOpen_HeldTailChangeOfferedByBothReplays(t *testing.T) {
+// A held tail change is offered and parked once by ColdRestore, advancing the cursor so subsequent replays skip it.
+func TestEntranceAtOpen_HeldTailChangeOfferedOnceByColdRestore(t *testing.T) {
 	f := newRealFixture(t)
 	ids := f.authorN(3)
 	f.storeEach(ids...)
@@ -175,18 +177,22 @@ func TestEntranceAtOpen_HeldTailChangeOfferedByBothReplays(t *testing.T) {
 	ctrl := f.controller()
 
 	o := f.open(h.config(ctrl))
-	assert.Equal(t, ids, h.offered)
-	assert.Equal(t, ids[:2], h.appliedIds(0))
+	assert.Empty(t, h.offered)
+	assert.Empty(t, h.applies)
 
 	require.NoError(t, o.ColdRestore(f.ctx))
-	assert.Equal(t, append(append([]string{}, ids...), ids[2]), h.offered)
+	assert.Equal(t, ids, h.offered)
 	assert.Equal(t, ids[:2], h.appliedIds(0))
-	assert.Len(t, h.parked, 2, "parked by each replay")
-	assert.Equal(t, f.addSeqOf(ids[1]), ctrl.MaxAddSeq())
+	assert.Len(t, h.parked, 1)
+	assert.Equal(t, f.addSeqOf(ids[2]), ctrl.MaxAddSeq())
+
+	require.NoError(t, o.ColdRestore(f.ctx))
+	assert.Equal(t, ids, h.offered, "parked tail is not re-offered")
+	assert.Len(t, h.parked, 1)
 }
 
-// Entrance (changes when the open-time listener replay goes): an apply error in New's replay is dropped, ColdRestore retries it.
-func TestEntranceAtOpen_ListenerApplyErrorRetriedByColdRestore(t *testing.T) {
+// An apply error in ColdRestore leaves a gap; a second ColdRestore retries from the failed change and closes the gap.
+func TestEntranceAtOpen_ColdRestoreErrorRetriedByNextColdRestore(t *testing.T) {
 	f := newRealFixture(t)
 	ids := f.authorN(3)
 	f.storeEach(ids...)
@@ -195,6 +201,9 @@ func TestEntranceAtOpen_ListenerApplyErrorRetriedByColdRestore(t *testing.T) {
 	failApplies(ctrl, map[string]int{ids[1]: 1})
 
 	o := f.open(h.config(ctrl))
+	assert.Empty(t, h.offered)
+
+	require.ErrorContains(t, o.ColdRestore(f.ctx), "apply "+ids[1])
 	assert.Equal(t, ids[:2], h.offered)
 	assert.Equal(t, ids[:1], h.appliedIds(0))
 	assert.Equal(t, []bool{true}, h.gaps)
@@ -341,8 +350,8 @@ func TestReplayGate_HeldChangeIsPassedAndNotOfferedAgain(t *testing.T) {
 	requireBlocks(t, o, 1, 2, 3, 4, 5)
 }
 
-// A held change with nothing applied after it is re-offered by every replay until its drain moves the watermark.
-func TestReplayGate_HeldTailChangeIsOfferedAgain(t *testing.T) {
+// A held tail change advances the replay cursor in its park tx and is never re-offered; draining applies it once.
+func TestReplayGate_HeldTailChangeAdvancesCursor(t *testing.T) {
 	f := newRealFixture(t)
 	ids := f.authorN(3)
 	f.storeEach(ids[0])
@@ -359,14 +368,14 @@ func TestReplayGate_HeldTailChangeIsOfferedAgain(t *testing.T) {
 	assert.Equal(t, ids[2:], h.offered[m.offered:])
 	assert.Equal(t, m.applied, len(h.applies))
 	assert.Equal(t, m.replays, h.replays, "no AfterReplay when nothing applied")
-	assert.Equal(t, f.addSeqOf(ids[1]), ctrl.MaxAddSeq())
+	assert.Equal(t, f.addSeqOf(ids[2]), ctrl.MaxAddSeq(), "parking advances the replay cursor")
 
 	require.NoError(t, o.ColdRestore(f.ctx))
-	assert.Equal(t, []string{ids[2], ids[2]}, h.offered[m.offered:], "offered again")
-	require.Len(t, h.parked, 2)
+	assert.Equal(t, ids[2:], h.offered[m.offered:], "not re-offered after parking")
+	require.Len(t, h.parked, 1)
 
-	require.NoError(t, drain(f.ctx, o, h.parked[1]))
-	assert.Equal(t, f.addSeqOf(ids[2]), ctrl.MaxAddSeq(), "the drain moves the watermark")
+	require.NoError(t, drain(f.ctx, o, h.parked[0]))
+	assert.Equal(t, f.addSeqOf(ids[2]), ctrl.MaxAddSeq())
 	m = h.mark()
 	require.NoError(t, o.ColdRestore(f.ctx))
 	assert.Equal(t, m, h.mark())
@@ -571,8 +580,8 @@ func TestReplay_ApplyErrorStopsWatermarkAtLastApplied(t *testing.T) {
 	requireBlocks(t, o, 1, 2, 3, 4)
 }
 
-// Today: an apply error mid shared-AddSeq batch leaves the watermark at that AddSeq, so the batch's rest is never replayed.
-func TestReplay_ApplyErrorInsideSharedAddSeqBatchSkipsTheRest(t *testing.T) {
+// An apply error mid shared-AddSeq batch persists the active window cursor and replays the remaining batch items on the next pass.
+func TestReplay_ApplyErrorInsideSharedAddSeqBatchResumesWindow(t *testing.T) {
 	f := newRealFixture(t)
 	ids := f.authorN(5)
 	f.store(ids[0])
@@ -588,18 +597,21 @@ func TestReplay_ApplyErrorInsideSharedAddSeqBatchSkipsTheRest(t *testing.T) {
 	assert.Equal(t, ids[1:3], h.offered[m.offered:])
 	assert.Equal(t, ids[1:2], h.appliedIds(m.applied))
 	assert.Equal(t, []bool{true}, h.gaps)
-	assert.Equal(t, batchSeq, ctrl.MaxAddSeq(), "the watermark is at the batch's AddSeq")
+	assert.Equal(t, f.addSeqOf(ids[0]), ctrl.MaxAddSeq(), "MaxAddSeq stays at the completed batch")
+	require.NotNil(t, ctrl.ReplayWindow())
+	assert.Equal(t, batchSeq, ctrl.ReplayWindow().Target)
 
 	m = h.mark()
 	_, err = f.deliver(o, ids[4])
 	require.NoError(t, err)
-	assert.Equal(t, ids[4:], h.offered[m.offered:], "the batch's rest is not offered")
-	assert.Equal(t, ids[4:], h.appliedIds(m.applied))
+	assert.Equal(t, ids[2:5], h.offered[m.offered:], "resumes from the failed item without re-offering ids[1]")
+	assert.Equal(t, ids[2:5], h.appliedIds(m.applied))
 	assert.Equal(t, []bool{true, false}, h.gaps)
+	assert.Nil(t, ctrl.ReplayWindow())
+	assert.Equal(t, f.addSeqOf(ids[4]), ctrl.MaxAddSeq())
 
 	m = h.mark()
 	require.NoError(t, o.ColdRestore(f.ctx))
 	assert.Equal(t, m, h.mark())
-	requireBlocks(t, o, 1, 2, 5)
-	requireNoBlocks(t, o, 3, 4)
+	requireBlocks(t, o, 1, 2, 3, 4, 5)
 }

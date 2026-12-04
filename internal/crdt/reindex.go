@@ -150,13 +150,14 @@ func decodeLocalLeaves(v *anyenc.Value) []LocalLeaf {
 	return out
 }
 
-// ReindexPending reports whether a rebuild of this object was started
-// and never finished restoring its local-scope leaves — a crash, or the
-// sweep cancelled at shutdown, between ResetForReindex and
-// PersistVersions. The next load resumes: the replay continues from the
-// persisted watermark and the leaves come back from the _meta row.
+// ReindexPending reports whether a rebuild of this object was started and awaits PersistVersions.
 func (c *Controller) ReindexPending() bool {
 	return c != nil && c.reindexPending
+}
+
+// ReindexWiped reports whether wipeMaterialized finished on the in-flight rebuild.
+func (c *Controller) ReindexWiped() bool {
+	return c != nil && c.reindexWiped
 }
 
 // ReindexLocalLeaves returns a deep copy of the leaves persisted by an in-flight rebuild, or nil.
@@ -176,34 +177,83 @@ func (c *Controller) ReindexLocalLeaves() []LocalLeaf {
 	return out
 }
 
-// ResetForReindex rewinds MaxAddSeq to 0 and persists local leaves on _meta; stored hv stays intact so staleness stays armed, and the caller wipes rows.
+// ResetForReindex rewinds MaxAddSeq to 0, clears any active replay window, and persists local leaves on _meta.
 func (c *Controller) ResetForReindex(ctx context.Context, leaves []LocalLeaf) error {
-	c.maxAddSeq = 0
-	c.staleDatasets = nil
-	c.reindexPending = true
-	c.reindexLeaves = nil
-	return WriteMetaRow(ctx, c.metaColl, MetaWrite{
+	return c.ResetForReindexWith(ctx, leaves, nil)
+}
+
+// ResetForReindexWith rewinds the replay cursor and marks an un-wiped rebuild in one WriteTx alongside inTx.
+func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf, inTx func(txCtx context.Context) error) error {
+	tx, err := c.db.WriteTx(ctx)
+	if err != nil {
+		return fmt.Errorf("crdt: begin reindex reset tx: %w", err)
+	}
+	txCtx := tx.Context()
+	if inTx != nil {
+		if err := inTx(txCtx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 		ObjectId:      c.objectId,
 		SpaceId:       c.spaceId,
 		MaxAddSeq:     0,
 		MaxApplySeq:   c.maxApplySeq,
 		ReindexLeaves: leaves,
 		LocalAction:   ReindexLocalSet,
-	})
+		ReindexState:  ReindexMetaReset,
+	}); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("crdt: commit reindex reset: %w", err)
+	}
+	c.maxAddSeq = 0
+	c.replayWindow = nil
+	c.staleDatasets = nil
+	c.reindexPending = true
+	c.reindexWiped = false
+	c.reindexLeaves = nil
+	return nil
+}
+
+// MarkReindexWiped records that wipeMaterialized completed for the in-flight rebuild.
+func (c *Controller) MarkReindexWiped(ctx context.Context) error {
+	if err := WriteMetaRow(ctx, c.metaColl, MetaWrite{
+		ObjectId:     c.objectId,
+		SpaceId:      c.spaceId,
+		MaxAddSeq:    c.maxAddSeq,
+		MaxApplySeq:  c.maxApplySeq,
+		Window:       c.replayWindow,
+		ReindexState: ReindexMetaWiped,
+	}); err != nil {
+		return err
+	}
+	c.reindexPending = true
+	c.reindexWiped = true
+	return nil
 }
 
 // PersistVersions stamps current watermarks and handler versions and clears the in-flight rebuild mark.
 func (c *Controller) PersistVersions(ctx context.Context) error {
-	c.reindexPending = false
-	c.reindexLeaves = nil
-	return WriteMetaRow(ctx, c.metaColl, MetaWrite{
+	if err := WriteMetaRow(ctx, c.metaColl, MetaWrite{
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
 		MaxApplySeq:     c.maxApplySeq,
+		Window:          c.replayWindow,
 		HandlerVersions: c.versions,
 		LocalAction:     ReindexLocalClear,
-	})
+		ReindexState:    ReindexMetaClear,
+	}); err != nil {
+		return err
+	}
+	c.reindexPending = false
+	c.reindexWiped = false
+	c.reindexLeaves = nil
+	return nil
 }
 
 // LocalFields returns the dataset's declared local-scope top-level field
@@ -263,7 +313,7 @@ func StaleObjects(ctx context.Context, coll anystore.Collection, spaceId string,
 		if v.GetBool(metaDeletedKey) {
 			continue
 		}
-		if v.Get(metaReindexLocalKey) != nil {
+		if v.GetBool(metaReindexPendingKey) || v.Get(metaReindexLocalKey) != nil {
 			out = append(out, v.GetString(IdField))
 			continue
 		}

@@ -82,7 +82,12 @@ func (f *stampFixture) noteWrite(t *testing.T, ver crdt.VersionId, ts int64, rep
 	res, err := f.ctrl.ApplyChangeWithResult(f.ctx, ch)
 	require.NoError(t, err)
 	require.Len(t, res.ObjectStamps, 1)
-	f.store.dispatchObjectStamps(f.ctx, f.ctrl, replaying, nil, &ch, res.ObjectStamps)
+	f.store.dispatchObjectStamps(f.ctx, stampDispatch{
+		ctrl:      f.ctrl,
+		replaying: replaying,
+		ch:        &ch,
+		stamps:    res.ObjectStamps,
+	})
 }
 
 func (f *stampFixture) noEvent(t *testing.T) {
@@ -189,8 +194,13 @@ func TestObjectStamps_UnreadableStampCarriesSource(t *testing.T) {
 
 	src := &struct{ id string }{stampObj}
 	stamp := crdt.ObjectStamp{Dataset: properties.Dataset, RowId: stampObj, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"modifiedAt"}}}}
-	f.store.emitObjectStampWith(f.ctx, src, "spaceA", stampObj, "v9", stamp,
-		func(int) (*anyenc.Value, error) { return nil, errors.New("read failed") })
+	f.store.emitObjectStampWith(stampEvent{
+		source:    src,
+		spaceId:   "spaceA",
+		objectId:  stampObj,
+		versionId: "v9",
+		stamp:     stamp,
+	}, func(int) (*anyenc.Value, error) { return nil, errors.New("read failed") })
 	require.Len(t, sources, 1)
 	assert.Same(t, src, sources[0])
 	assert.NoError(t, sub.Err(), "the refill settled the row")
@@ -202,9 +212,9 @@ func TestObjectStamps_UnreadableStampCarriesSource(t *testing.T) {
 func TestStore_RebuildingHidesTheObject(t *testing.T) {
 	s := &Store{}
 	assert.False(t, s.Rebuilding("o1"))
-	s.rebuilding.Store("o1", struct{}{})
+	s.beginLoad("o1", LoadRebuild, loadFlagRebuilding)
 	assert.True(t, s.Rebuilding("o1"))
 	assert.Nil(t, s.PeekLoaded("o1"))
-	s.rebuilding.Delete("o1")
+	s.endLoad("o1")
 	assert.False(t, s.Rebuilding("o1"))
 }

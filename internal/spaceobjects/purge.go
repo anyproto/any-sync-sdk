@@ -214,7 +214,7 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 	if reclaim && s.catalogHasType(objectId) {
 		s.refreshType(ctx, objectId)
 	}
-	s.fireDeletionEvents(objectId, res.removed, res.stamped, res.seq)
+	s.fireDeletionEvents(objectId, res)
 	return nil
 }
 
@@ -287,8 +287,8 @@ func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Coll
 // purge: the live query engine + row-event Removed (only when a live row was
 // actually removed, so a redundant purge fires nothing), and the
 // change-index deletion entry (when a del-stamp was written).
-func (s *Store) fireDeletionEvents(objectId string, removed, stamped bool, seq uint64) {
-	if removed {
+func (s *Store) fireDeletionEvents(objectId string, res purgeResult) {
+	if res.removed {
 		if s.engine != nil {
 			s.engine.NotifyDeleted(s.spaceId, properties.Dataset, objectId)
 		}
@@ -297,13 +297,10 @@ func (s *Store) fireDeletionEvents(objectId string, removed, stamped bool, seq u
 		}
 	}
 	if s.engine != nil {
-		// Per-object subscriptions (any dataset) end here: the object
-		// is gone, nothing will reach them again. After the Removed
-		// above, so a consumer sees the row leave before the close.
 		s.engine.CloseObject(objectId, space.ErrObjectDeleted)
 	}
-	if stamped && s.changeSubs.HasSubscribers() {
-		s.changeSubs.Dispatch(ObjectChange{ObjectId: objectId, ApplySeq: seq, Deleted: true})
+	if res.stamped && s.changeSubs.HasSubscribers() {
+		s.changeSubs.Dispatch(ObjectChange{ObjectId: objectId, ApplySeq: res.seq, Deleted: true})
 	}
 }
 
@@ -414,7 +411,7 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		if materialized && s.catalogHasType(id) {
 			s.refreshType(ctx, id)
 		}
-		s.fireDeletionEvents(id, p.removed, p.stamped, p.seq)
+		s.fireDeletionEvents(id, p)
 	}
 	if s.SelectiveMode() {
 		// Skip markers exist for ids that never materialized, so sweep

@@ -1,0 +1,667 @@
+package spaceobjects
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"go.uber.org/zap"
+
+	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/history"
+	"github.com/anyproto/any-sync-sdk/internal/object"
+	"github.com/anyproto/any-sync-sdk/internal/payloads"
+	"github.com/anyproto/any-sync-sdk/internal/properties"
+	"github.com/anyproto/any-sync-sdk/internal/schema"
+	"github.com/anyproto/any-sync-sdk/internal/types"
+	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
+	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
+	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
+	"github.com/anyproto/any-sync-sdk/space"
+)
+
+// loadObject is the body of the cache's LoadFunc (load). Builds
+// Controller + Object + any-sync tree + ColdRestore in one atomic step
+// under ocache's per-id load lock. payload is the caller's creation
+// payload (getWithPayload: Create / Derive / PutTreeFromPayload):
+// present takes the PutTree path with BuildTree fallback on
+// ErrTreeExists; absent takes BuildTree directly.
+func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (ocache.Object, error) {
+	handle, err := s.app.GetSpace(ctx, s.spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
+	}
+	ctrl, err := s.newController(ctx, objectId)
+	if err != nil {
+		return nil, err
+	}
+	// A handler-version bump recorded on the object's _meta row rebuilds
+	// the object before anything reads it (see reindex.go). The verdict is
+	// read here; the wipe itself waits until the tree is open, below. A
+	// rebuild an earlier load started and never finished (its captured
+	// local leaves are still on the row) resumes: the replay continues
+	// from the persisted watermark and the leaves are restored after it.
+	stale := ctrl.StaleDatasets()
+	resume := len(stale) == 0 && ctrl.ReindexPending()
+	rebuilding := len(stale) > 0 || resume
+	if resume {
+		// A resumed rebuild: the rows are not final until this load ends.
+		s.rebuilding.Store(objectId, struct{}{})
+		defer s.rebuilding.Delete(objectId)
+	}
+	// First tracked load: prefer the account's published read state
+	// (tech-space KV usually syncs before chat trees) — restore with
+	// tracking ON and merge the published frontiers after. Only when
+	// nothing was published does first-sight seeding apply, with
+	// tracking skipped during the restore (the seed covers it all).
+	seedPending := false
+	var publishedSets [][]string
+	if s.readSeedable() {
+		if seeded, sErr := s.readState.Seeded(ctx, objectId); sErr == nil && !seeded {
+			seedPending = true
+			publishedSets = s.publishedSeedHeads(ctx, objectId)
+			if len(publishedSets) == 0 {
+				s.readSeedPending.Store(objectId, struct{}{})
+				defer s.readSeedPending.Delete(objectId)
+			}
+		}
+	}
+	if rebuilding {
+		// The replay re-applies every change in the tree, which would mark
+		// the whole object unread. Read state itself survives the wipe (it
+		// lives outside the object's collections) and the materializer
+		// re-projects the flags once the rows are back.
+		s.readSeedPending.Store(objectId, struct{}{})
+		defer s.readSeedPending.Delete(objectId)
+	}
+	gate := s.gateFor(objectId, ctrl)
+	obj, err := object.New(object.Config{
+		SpaceId:        s.spaceId,
+		SignKey:        s.signKey,
+		Controller:     ctrl,
+		Allocator:      s.alloc,
+		Gate:           gate,
+		AfterApply:     s.afterApplyFor(),
+		AfterReplay:    s.afterReplayFor(),
+		WriteGate:      s.CheckWrite,
+		PlaintextSpecs: plaintextSpecs,
+		OnClose: func() {
+			s.releaseHistoryHandle(objectId)
+			s.stampPending.Delete(objectId)
+		},
+		ApplyGap: s.gaps.Has(objectId),
+		OnGap:    func(gap bool) { s.gaps.Set(objectId, gap) },
+	}, func(listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
+		return s.openTree(ctx, handle, objectId, payload, listener)
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Tree is open, so the replay can actually run: capture device-local
+	// values, rewind and wipe. Doing this before object.New would leave a
+	// failed open (offline, tree removed, selective-mode reject) with the
+	// rows gone, nothing to replay them back, and the captured local
+	// values dropped on the error path.
+	var reindexLeaves []localLeaf
+	if len(stale) > 0 {
+		// The wipe starts here.
+		s.rebuilding.Store(objectId, struct{}{})
+		defer s.rebuilding.Delete(objectId)
+		if reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale); err != nil {
+			return nil, err
+		}
+	} else if resume {
+		storeLog.Info("reindex: resuming interrupted rebuild", zap.String("objectId", objectId))
+		reindexLeaves = ctrl.ReindexLocalLeaves()
+	}
+	// First materialization (fresh controller, no watermark): the cold
+	// restore may drain the whole tree — skip per-change history-index
+	// rows (protected perf path, proposal §4.4) and mark the object
+	// stale for lazy backfill if anything was actually restored. A
+	// resumed rebuild is the same case mid-way: its first attempt skipped
+	// the rows and never reached the mark.
+	firstRestore := ctrl.MaxAddSeq() == 0 || resume
+	if firstRestore {
+		s.historySkipIndex.Store(objectId, struct{}{})
+		defer s.historySkipIndex.Delete(objectId)
+	}
+	if err := obj.ColdRestore(ctx); err != nil {
+		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, err)
+	}
+	if firstRestore && ctrl.MaxAddSeq() > 0 {
+		if ix, ixErr := s.HistoryIndex(ctx); ixErr == nil {
+			if mErr := ix.MarkStale(ctx, objectId); mErr != nil {
+				storeLog.Warn("history: mark stale failed", zap.String("objectId", objectId), zap.Error(mErr))
+				s.historyPendingStale.Store(objectId, struct{}{})
+			}
+		} else if !errors.Is(ixErr, ErrHistoryUnavailable) {
+			// Index not openable right now: queue the mark so the next
+			// successful open repairs it.
+			s.historyPendingStale.Store(objectId, struct{}{})
+		}
+	}
+	if rebuilding {
+		s.reindexFinish(ctx, obj, ctrl, reindexLeaves)
+		s.rebuilding.Delete(objectId)
+		if s.engine != nil {
+			// Re-read the windows the rebuild deferred.
+			s.engine.Resync(objectId, obj)
+		}
+	}
+	if seedPending {
+		if len(publishedSets) > 0 {
+			s.seedFromPublished(ctx, objectId, publishedSets)
+		} else {
+			s.seedReadState(ctx, obj, objectId)
+		}
+	}
+	return obj, nil
+}
+
+// releaseHistoryHandle closes the registry handle of the object's
+// `<objectId>__history` collection on eviction — the history index
+// opens it by name per write/read (never caching), but any-store keeps
+// every opened handle in its registry, so without this the handle (and
+// its planner sketch + caches) outlives the object's residency, one
+// per object ever applied. Best-effort: a collection that was never
+// materialised (ErrCollectionNotFound) or a concurrent close are both
+// fine — the next history write/read re-opens by name.
+//
+// Serialization mirrors the controller handles: the only `__history`
+// writer inside an apply runs under this object's tree.Lock, which the
+// Object close path holds/held before firing OnClose. The lazy history
+// backfill iterates a separate history tree without that lock — it can
+// race this close, fail one flush with ErrCollectionClosed, and be
+// retried by the next history query (the stale flag only clears on a
+// completed backfill).
+func (s *Store) releaseHistoryHandle(objectId string) {
+	if s.disableHistory {
+		return
+	}
+	coll, err := s.db.OpenCollection(context.Background(), objectId+history.HistoryCollectionSuffix)
+	if err != nil {
+		return
+	}
+	if err := coll.Close(); err != nil {
+		storeLog.Warn("close history handle", zap.String("objectId", objectId), zap.Error(err))
+	}
+}
+
+// openTree picks PutTree vs BuildTree based on whether the caller has
+// a creation payload in hand. Falls through to BuildTree when PutTree
+// reports ErrTreeExists — supports idempotent Derive. BuildTree itself
+// is retried once on ErrTreeExists (buildTreeOrStored).
+//
+// Sets SetDeferredUpdater(true) on the resulting tree: any-sync's
+// default order in AddRawChangesWithUpdater is
+// addChangesToTree → updater → storage.AddAll, which means our
+// listener (Object.Update → replayLocked) runs *before* the new
+// change is persisted to tree storage. replayLocked scans storage
+// via tree.IterateAfterAddSeq(ctx, MaxAddSeq, …); with the change
+// not yet in storage, GetAfterAddSeq returns nothing, no
+// applyDecodedLocked fires, the controller stays out of sync with
+// the tree, and inbound-only writes (e.g. a writer joiner's
+// sp.Delete that Owner pulls via HeadUpdate) never project into
+// the controller's collection — the in-memory tree advances heads
+// but the materialised state stays stuck.
+//
+// `SetDeferredUpdater(true)` flips the order so storage.AddAll
+// runs first; the listener then sees the new change via
+// IterateAfterAddSeq. Local writes are unaffected: tree.AddContent
+// in any-sync persists to storage before broadcasting, regardless
+// of this flag.
+func (s *Store) openTree(ctx context.Context, handle anysyncx.SpaceHandle, objectId string, payload *treestorage.TreeStorageCreatePayload, listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
+	tb := handle.Inner().TreeBuilder()
+	if payload != nil {
+		tree, err := tb.PutTree(ctx, *payload, listener)
+		if err == nil {
+			deferIfSyncTree(tree)
+			return tree, nil
+		}
+		if !errors.Is(err, treestorage.ErrTreeExists) {
+			// PutTree checks the deleted status first, so a re-created
+			// id whose tree was deleted here reports it on this branch.
+			return nil, treeOpenError("PutTree", objectId, err)
+		}
+		// fall through to BuildTree on ErrTreeExists
+	}
+	opts := objecttreebuilder.BuildTreeOpts{Listener: listener}
+	if s.SelectiveMode() {
+		// Probe-first: a remote fetch of an unknown tree asks for root +
+		// heads only; the validator classifies by root changeType before
+		// anything is persisted. Local trees are unaffected (probe only
+		// applies when tree storage misses).
+		opts.Probe = true
+		opts.TreeValidator = s.selectiveTreeValidator(true)
+	}
+	build := func(o objecttreebuilder.BuildTreeOpts) (objecttree.ObjectTree, error) {
+		return buildTreeOrStored(func() (objecttree.ObjectTree, error) {
+			return tb.BuildTree(ctx, objectId, o)
+		})
+	}
+	tree, err := build(opts)
+	if errors.Is(err, errProbeSelectedType) {
+		// Selected type — fetch for real. The validator re-checks the
+		// type (a different peer may serve this request) and then
+		// delegates to any-sync's default validation.
+		tree, err = build(objecttreebuilder.BuildTreeOpts{
+			Listener:      listener,
+			TreeValidator: s.selectiveTreeValidator(false),
+		})
+	}
+	if err != nil {
+		return nil, treeOpenError("BuildTree", objectId, err)
+	}
+	deferIfSyncTree(tree)
+	return tree, nil
+}
+
+// buildTreeOrStored runs build, and once more when it reports
+// treestorage.ErrTreeExists. BuildTree fetches a tree missing from
+// storage from a peer, and the sync job's storage fetcher
+// (anysyncx.storageFetcher) stores trees outside the object cache's
+// per-id load lock: when it stores this tree while the request is out,
+// any-sync refuses the peer's answer with ErrTreeExists instead of
+// opening the stored copy. The tree is in storage by then, so the second
+// build takes the local path, which never reports ErrTreeExists; one
+// retry is enough, and any other error is returned as is.
+func buildTreeOrStored(build func() (objecttree.ObjectTree, error)) (objecttree.ObjectTree, error) {
+	tree, err := build()
+	if errors.Is(err, treestorage.ErrTreeExists) {
+		tree, err = build()
+	}
+	return tree, err
+}
+
+// treeOpenError wraps a failure to open an object's tree, joining
+// space.ErrObjectNotFound when the tree is unknown here or already
+// deleted — the two ways an object is not addressable on this device.
+// Both tree-open routes go through it: BuildTree reports a missing or
+// deleted tree, and PutTree reports a deleted one (it checks the
+// deleted status before creating storage).
+//
+// Consumers match that one sentinel at the API boundary instead of
+// any-sync's storage errors; the underlying error stays in the chain,
+// so callers branching on treestorage.ErrUnknownTreeId still match.
+func treeOpenError(op, objectId string, err error) error {
+	if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, spacestorage.ErrTreeStorageAlreadyDeleted) {
+		return fmt.Errorf("spaceobjects: %s %s: %w: %w", op, objectId, space.ErrObjectNotFound, err)
+	}
+	return fmt.Errorf("spaceobjects: %s %s: %w", op, objectId, err)
+}
+
+// deferIfSyncTree flips the SyncTree into deferred-updater mode (see
+// openTree's docstring for the rationale). No-op when the returned
+// objecttree implementation isn't a SyncTree (defensive — every
+// production path returns a SyncTree, but tests may stub).
+func deferIfSyncTree(tree objecttree.ObjectTree) {
+	type deferredSetter interface {
+		SetDeferredUpdater(deferred bool)
+	}
+	if d, ok := tree.(deferredSetter); ok {
+		d.SetDeferredUpdater(true)
+	}
+}
+
+// newController opens or creates the per-object Controller, registering
+// the standard handler set. Each object lives in the SDK DB with
+// collection-name prefix `<objectId>/`.
+// newController builds the per-object Controller. Every object
+// routes its `objects` dataset writes to the per-space shared
+// collection (id = ch.ObjectId, one row per object). Type objects
+// are no different — their own metadata (any.name etc.) lives in
+// the same per-space collection as everyone else; what's
+// type-specific is the `properties` dataset (definitions), which
+// stays per-type-object.
+// objectsDatasetSchema is the per-space `objects` (properties) dataset
+// schema: Dynamic (user props are `{typeId}.{propId}`, allowed as
+// synced) with the derived row-root fields (id/author/spaceId/
+// createdAt/modifiedAt/modifiedBy) declared handler-only.
+//
+// Only TOP-LEVEL field heads can be declared, and the synced `any`
+// values (name/description/icon/types/tags) are not heads — they live
+// under the dynamic `any` namespace, described by the `any` type's
+// properties (Types().Properties), so declaring them here would
+// advertise a root path nothing accepts. Per-PROPERTY scope
+// (synced/account/local on a user propId) is enforced by
+// SystemPropertiesHandler against the type Registry — the dataset
+// schema can't see second path segments.
+func objectsDatasetSchema() schema.Dataset {
+	fields := make([]schema.Field, 0, len(anytype.Properties))
+	for _, p := range anytype.Properties {
+		if p.Scope != schema.ScopeDerived {
+			continue
+		}
+		fields = append(fields, schema.Field{
+			Id: p.Id, Name: p.Name, Schema: schema.Leaf(p.Kind), Scope: p.Scope,
+			Description: p.Description, XFormat: types.CloneXFormat(p.XFormat),
+		})
+	}
+	return schema.Dataset{Fields: fields, Dynamic: true}
+}
+
+func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Controller, error) {
+	regs, sharedNames, err := s.buildRegs()
+	if err != nil {
+		return nil, err
+	}
+	// Open the history index eagerly, outside any apply tx, so the
+	// apply hook only ever reads the atomic pointer (see HistoryIndex
+	// for why opening in-tx is unsafe). A failure here is tolerated —
+	// the hook defers to the stale/backfill path and the next open
+	// retries.
+	if !s.disableHistory {
+		if _, ixErr := s.HistoryIndex(ctx); ixErr != nil {
+			storeLog.Warn("history index open failed; deferring to backfill", zap.Error(ixErr))
+		}
+	}
+	shared := crdt.SharedCollections{}
+	for _, name := range sharedNames {
+		coll, cerr := s.SharedObjects(ctx)
+		if cerr != nil {
+			return nil, cerr
+		}
+		shared[name] = coll
+	}
+	for _, name := range crdt.KeyedNames(regs) {
+		coll, cerr := s.keyedCollection(ctx, name)
+		if cerr != nil {
+			return nil, cerr
+		}
+		shared[name] = coll
+	}
+	ctrl, err := crdt.NewControllerWithShared(ctx, objectId, s.db, shared, regs...)
+	if err != nil {
+		return nil, err
+	}
+	ctrl.SetSpaceId(s.spaceId)
+	ctrl.SetApplySeqAllocator(s.applySeqs)
+	ctrl.SetApplyHook(s.composedApplyHook(ctrl))
+	return ctrl, nil
+}
+
+// buildRegs returns the handler registrations every controller in this
+// store runs, plus the dataset names that project into a per-space
+// shared collection (row id = ObjectId). Shared collections are NOT
+// opened here — the live path opens the space one (SharedObjects), the
+// history replay path opens scratch ones (proposal §4.1).
+func (s *Store) buildRegs() ([]crdt.HandlerReg, []string, error) {
+	regs := []crdt.HandlerReg{
+		// DynamicScopeByKey: undeclared heads (`any`, typeIds) carry
+		// per-PROPERTY scopes resolved from the type registry — the
+		// handler enforces them on the DAG route, Properties.Set on
+		// the local/account routes. Declared derived heads (author /
+		// createdAt / spaceId) stay controller-enforced. Module
+		// namespaces are granted off the catalog's owner sets.
+		{Name: properties.Dataset, Handler: s.objectsHandler(), Schema: objectsDatasetSchema(), DynamicScopeByKey: true, Version: properties.LocalVersion},
+		// `properties` defs + `shortIds` carry content-addressed / dynamic
+		// keyspaces — declared Dynamic (synced).
+		{Name: typetype.DatasetPropertyDefs, Handler: typetype.PropertyHandler{}, Schema: schema.Dataset{Dynamic: true}, Version: typetype.PropertyHandlerLocalVersion},
+		// `_ver.id` index backs LiveRegistry.LatestShortId, which reads the
+		// greatest `_ver.id` (Sort("-_ver.id").Limit(1)) to derive a type's
+		// DataVersion. `_ver.id` is stamped on every row, so the index is
+		// dense (never sparse) — a reverse-scan to the last key replaces a
+		// full-collection scan+sort as the shortIds dataset grows.
+		{Name: typetype.ShortIdsDataset, Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}, Indexes: []anystore.IndexInfo{{Name: "idx__ver_id", Fields: []string{"_ver.id"}}}},
+		// `datasets` — runtime dataset definitions on type objects
+		// (docs: SYN-147). Dynamic keyspace; the handler pins the
+		// schema-bearing fields and projects shortId rows so the
+		// DataVersion gate covers dataset-def state too.
+		{Name: typetype.DatasetDefs, Handler: typetype.DatasetDefsHandler{}, Schema: schema.Dataset{Dynamic: true}, Version: typetype.DatasetDefsLocalVersion},
+		// `payloads` — the node-readable per-file index. Registered on
+		// every controller (uniform handler set), but only payloads
+		// objects (plaintext class, see plaintextSpecs) ever write it:
+		// LocalWrite on a regular object could technically carry it,
+		// which is harmless (encrypted change, empty collection) and
+		// fenced off at the public Modify API anyway.
+		{Name: payloads.Dataset, Handler: payloads.Handler{}, Schema: payloads.Schema()},
+		// `bundles` — the per-space installed-bundles registry.
+		// Registered on every controller (uniform handler set); only the
+		// spaceIndex object carries rows by convention — the typed
+		// Bundles API always targets it.
+		{Name: spaceindex.BundlesDataset, Handler: spaceindex.BundlesHandler{}, Schema: spaceindex.BundlesSchema()},
+		// `identityKeys` — the one-to-one participants' metadata symkey
+		// exchange. Same footing as bundles: registered everywhere, rows
+		// only on a 1-1's spaceIndex object; the handler admits a row
+		// only from the identity it is keyed by.
+		{Name: spaceindex.IdentityKeysDataset, Handler: spaceindex.IdentityKeysHandler{}, Schema: spaceindex.IdentityKeysSchema()},
+	}
+	// Per-store system datasets: same footing as payloads/bundles.
+	regs = append(regs, s.systemRegs...)
+	for _, t := range s.extTypes {
+		for _, d := range t.Datasets {
+			h := d.Handler
+			if h == nil {
+				// Declared-schema dataset with no bespoke behavior: the
+				// generic schema handler enforces the declaration.
+				// Memoized at store open (SchemaHandler is read-only
+				// after construction — sharing across controllers and
+				// history scratch replays is safe).
+				if h = s.staticSchemaHandlers[d.Name]; h == nil {
+					sh, err := crdt.NewSchemaHandler(datasetSchema(d))
+					if err != nil {
+						return nil, nil, fmt.Errorf("spaceobjects: dataset %q: %w", d.Name, err)
+					}
+					h = sh
+				}
+			}
+			version := crdt.NormalizedVersion(d.HandlerVersion)
+			if d.Handler == nil {
+				// Declared-schema dataset: the SDK owns the apply logic,
+				// so its version participates too. Encoded as a pair
+				// rather than summed — a sum lets a consumer bump cancel
+				// an SDK bump and suppress the rebuild both asked for.
+				version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, version)
+			}
+			regs = append(regs, crdt.HandlerReg{
+				Name: d.Name, Handler: h, Indexes: d.Indexes, Schema: datasetSchema(d),
+				Version:               version,
+				ReadTracking:          d.ReadTracking,
+				SkipHistory:           d.SkipHistory,
+				DisableFilteredReplay: d.DisableFilteredReplay,
+			})
+		}
+	}
+	// Module canonical collections and the namespaced instances
+	// registered types declare statically: on every controller, built
+	// once at store open.
+	regs = append(regs, s.canonicalRegs...)
+	regs = append(regs, s.staticInstanceRegs...)
+	// Namespaced runtime datasets: one pre-built reg per catalog entry
+	// (the generic schema handler for records, a module instance
+	// otherwise). One atomic snapshot load — no storage reads or
+	// declaration compiles on the controller-construction path.
+	snap := s.catalog.snapshot()
+	for _, name := range sortedCatalogNames(snap) {
+		if reg, ok := snap.regs[name]; ok {
+			regs = append(regs, reg)
+		}
+	}
+	return regs, []string{properties.Dataset}, nil
+}
+
+// HistoryReplayRegs returns a fresh handler-reg set plus the shared
+// dataset names for a history scratch replay (history.ViewParams).
+// Fresh per call: handlers like properties.New hold registry pointers
+// and must not be shared with live controllers' mutable state.
+func (s *Store) HistoryReplayRegs() ([]crdt.HandlerReg, []string, error) {
+	return s.buildRegs()
+}
+
+// ErrHistoryUnavailable — this store has no history index
+// (DisableHistory: the tech space carries internal bookkeeping only,
+// no history surface).
+var ErrHistoryUnavailable = errors.New("spaceobjects: history index unavailable for this store")
+
+// HistoryIndex returns the per-space version-history index, opening it
+// on first use. The skip list is derived from the registered datasets'
+// SkipHistory flags. Open failures are returned but NOT cached — the
+// next call retries. Every successful call also flushes pending stale
+// marks and deferred history purges recorded while the index was
+// unavailable.
+//
+// Never call this from inside an apply WriteTx (the collection DDL
+// would nest in — and be reverted with — the apply tx while the opened
+// handles survive in memory); the apply hook reads the atomic pointer
+// instead and defers indexing via historyPendingStale until an
+// out-of-tx caller (newController, a history query) has opened it.
+func (s *Store) HistoryIndex(ctx context.Context) (*history.Index, error) {
+	if s.disableHistory {
+		return nil, ErrHistoryUnavailable
+	}
+	ix := s.historyIx.Load()
+	if ix == nil {
+		s.historyMu.Lock()
+		if ix = s.historyIx.Load(); ix == nil {
+			regs, _, err := s.buildRegs()
+			if err != nil {
+				s.historyMu.Unlock()
+				return nil, err
+			}
+			var skip []string
+			for _, reg := range regs {
+				if reg.SkipHistory {
+					skip = append(skip, reg.Name)
+				}
+			}
+			ix, err = history.OpenIndex(ctx, s.db, s.spaceId, skip)
+			if err != nil {
+				s.historyMu.Unlock()
+				return nil, err
+			}
+			s.historyIx.Store(ix)
+		}
+		s.historyMu.Unlock()
+	}
+	s.flushPendingStale(ctx, ix)
+	s.flushPendingPurge(ctx, ix)
+	return ix, nil
+}
+
+// flushPendingStale marks every deferred object stale so the lazy
+// backfill repairs rows the warm path could not write. Entries that
+// fail to mark stay queued for the next flush.
+func (s *Store) flushPendingStale(ctx context.Context, ix *history.Index) {
+	s.historyPendingStale.Range(func(key, _ any) bool {
+		objectId := key.(string)
+		if err := ix.MarkStale(ctx, objectId); err != nil {
+			storeLog.Warn("history: pending stale mark failed",
+				zap.String("objectId", objectId), zap.Error(err))
+			return true
+		}
+		s.historyPendingStale.Delete(objectId)
+		return true
+	})
+}
+
+// purgeHistoryRows removes a deleted object's space-level history rows
+// (trace rows, _history_meta), queueing a retry when the index is
+// unavailable or the purge fails. A queued purge supersedes any queued
+// stale mark — a deleted object must not be re-marked for backfill.
+func (s *Store) purgeHistoryRows(ctx context.Context, objectId string) {
+	if s.disableHistory {
+		return
+	}
+	s.historyPendingStale.Delete(objectId)
+	ix := s.historyIx.Load()
+	if ix == nil {
+		s.historyPendingPurge.Store(objectId, struct{}{})
+		return
+	}
+	if err := ix.PurgeObject(ctx, objectId); err != nil {
+		storeLog.Warn("purge: history index cleanup", zap.String("treeId", objectId), zap.Error(err))
+		s.historyPendingPurge.Store(objectId, struct{}{})
+		return
+	}
+	s.historyPendingPurge.Delete(objectId)
+}
+
+// flushPendingPurge retries deferred history purges. Runs AFTER
+// flushPendingStale so a pending purge also removes any meta row a
+// stale flush just (re)wrote for the same object. Entries that fail
+// stay queued.
+func (s *Store) flushPendingPurge(ctx context.Context, ix *history.Index) {
+	s.historyPendingPurge.Range(func(key, _ any) bool {
+		objectId := key.(string)
+		if err := ix.PurgeObject(ctx, objectId); err != nil {
+			storeLog.Warn("history: pending purge failed",
+				zap.String("objectId", objectId), zap.Error(err))
+			return true
+		}
+		s.historyPendingPurge.Delete(objectId)
+		return true
+	})
+}
+
+// composedApplyHook chains the read-tracking hook and the history-index
+// hook. Nil when both are disabled so untracked spaces keep paying a
+// single nil check per apply.
+func (s *Store) composedApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
+	read := s.readApplyHook(ctrl)
+	hist := s.historyApplyHook()
+	switch {
+	case read == nil && hist == nil:
+		return nil
+	case hist == nil:
+		return read
+	case read == nil:
+		return hist
+	}
+	return func(txCtx context.Context, ch *crdt.Change, recordIds []string, res *crdt.ApplyResult) error {
+		if err := read(txCtx, ch, recordIds, res); err != nil {
+			return err
+		}
+		return hist(txCtx, ch, recordIds, res)
+	}
+}
+
+// historyApplyHook writes warm-path history-index rows in the apply tx
+// (proposal §4.4). Nil under DisableHistory (tech space): its objects
+// are internal bookkeeping with no history surface, and indexing them
+// would grow a permanent index nobody can query. Objects mid-cold-
+// restore are skipped — they're marked stale and lazily backfilled
+// instead. Index failures never fail the apply (history is best-effort
+// metadata; a genuine storage fault surfaces through the apply tx
+// itself) but they DO mark the object stale so the lazy backfill
+// closes the gap instead of it becoming permanent.
+func (s *Store) historyApplyHook() crdt.ApplyHook {
+	if s.disableHistory {
+		return nil
+	}
+	return func(txCtx context.Context, ch *crdt.Change, recordIds []string, _ *crdt.ApplyResult) error {
+		if ch.ChangeId == "" || !ch.IsSynced() {
+			return nil
+		}
+		if _, restoring := s.historySkipIndex.Load(ch.ObjectId); restoring {
+			return nil
+		}
+		// Atomic read only — never open the index from inside the
+		// apply tx (see HistoryIndex). Not open yet: defer to the
+		// stale/backfill path.
+		ix := s.historyIx.Load()
+		if ix == nil {
+			s.historyPendingStale.Store(ch.ObjectId, struct{}{})
+			return nil
+		}
+		if err := ix.IndexChange(txCtx, ch, recordIds); err != nil {
+			storeLog.Warn("history index row failed; marking object stale",
+				zap.String("changeId", ch.ChangeId), zap.Error(err))
+			// In-tx mark: atomic with the apply. If the tx is already
+			// poisoned this fails too — queue for the next flush (a
+			// poisoned tx also rolls back the apply, which re-replays
+			// and re-indexes the change anyway).
+			if mErr := ix.MarkStale(txCtx, ch.ObjectId); mErr != nil {
+				s.historyPendingStale.Store(ch.ObjectId, struct{}{})
+			}
+		}
+		return nil
+	}
+}

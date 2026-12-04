@@ -17,13 +17,13 @@ func TestMetaRow_KeyOrderWrittenToday(t *testing.T) {
 	ctrl := newMetaController(t, db, "obj1", "spaceA")
 	leaf := LocalLeaf{Dataset: testDS, RecordId: "r1", Path: []string{"pinned"}, Value: leafValue(t, "true")}
 	require.NoError(t, ctrl.ResetForReindex(ctx, []LocalLeaf{leaf}))
-	assert.Equal(t, []string{"id", "q", "as", "sp", "hv", "rl"}, metaRowKeys(t, coll, "obj1"))
+	assert.Equal(t, []string{"id", "q", "as", "sp", "hv", "rp", "rl"}, metaRowKeys(t, coll, "obj1"))
 	items := storedMetaRow(t, coll, "obj1").GetArray("rl")
 	require.Len(t, items, 1)
 	assert.Equal(t, []string{"d", "r", "p", "v"}, objectKeys(t, items[0]))
 
 	require.NoError(t, PersistDeletionMark(ctx, coll, DeletionMark{ObjectId: "obj1", SpaceId: "spaceA", ApplySeq: 10}))
-	assert.Equal(t, []string{"id", "q", "as", "sp", "hv", "rl", "del"}, metaRowKeys(t, coll, "obj1"))
+	assert.Equal(t, []string{"id", "q", "as", "sp", "hv", "rp", "rl", "del"}, metaRowKeys(t, coll, "obj1"))
 
 	require.NoError(t, ctrl.PersistVersions(ctx))
 	assert.Equal(t, []string{"id", "q", "as", "sp", "hv", "del"}, metaRowKeys(t, coll, "obj1"))

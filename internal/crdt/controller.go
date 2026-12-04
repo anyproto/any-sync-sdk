@@ -155,9 +155,10 @@ type Controller struct {
 	// ResetForReindex. See reindex.go.
 	staleDatasets []string
 
-	// reindexPending is set while an interrupted rebuild has captured local
-	// leaves on the _meta row (metaReindexLocalKey) awaiting PersistVersions.
+	// reindexPending is set while an interrupted rebuild awaits PersistVersions;
+	// reindexWiped records that wipeMaterialized finished on this rebuild.
 	reindexPending bool
+	reindexWiped   bool
 	reindexLeaves  []LocalLeaf
 
 	// collMu guards collections. Per-object collections are opened
@@ -195,9 +196,10 @@ type Controller struct {
 	// synced change on any other dataset (see applyObjectStamps).
 	objectStampers []objectStamper
 
-	metaColl    anystore.Collection // _meta — persisted maxAddSeq/maxApplySeq + handler versions
-	maxAddSeq   uint64
-	maxApplySeq uint64
+	metaColl     anystore.Collection // _meta — persisted maxAddSeq/maxApplySeq + handler versions
+	maxAddSeq    uint64
+	maxApplySeq  uint64
+	replayWindow *ReplayWindow
 	// applySeqs mints the per-space apply sequence (shared across the
 	// space's Controllers). nil disables applySeq stamping (unit
 	// tests, callers without a consumer feed).
@@ -278,6 +280,55 @@ func NewControllerWithShared(ctx context.Context, objectId string, db anystore.D
 
 func (c *Controller) ObjectId() string  { return c.objectId }
 func (c *Controller) MaxAddSeq() uint64 { return c.maxAddSeq }
+
+// ReplayWindow returns a copy of the active canonical-order replay window, or nil.
+func (c *Controller) ReplayWindow() *ReplayWindow {
+	if c == nil {
+		return nil
+	}
+	return cloneReplayWindow(c.replayWindow)
+}
+
+// ReplayReady reports whether background tree listener callbacks may replay into materialized collections.
+func (c *Controller) ReplayReady() bool {
+	if c == nil {
+		return true
+	}
+	return len(c.staleDatasets) == 0 && (!c.reindexPending || c.reindexWiped)
+}
+
+// AdvanceCursor persists pos on _meta (running inTx inside the same WriteTx when non-nil) and updates the controller's cursor.
+func (c *Controller) AdvanceCursor(ctx context.Context, pos CursorPos, inTx func(txCtx context.Context) error) error {
+	tx, err := c.db.WriteTx(ctx)
+	if err != nil {
+		return fmt.Errorf("crdt: begin cursor tx: %w", err)
+	}
+	txCtx := tx.Context()
+	if inTx != nil {
+		if err := inTx(txCtx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if c.metaColl != nil {
+		if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
+			ObjectId:    c.objectId,
+			SpaceId:     c.spaceId,
+			MaxAddSeq:   pos.MaxAddSeq,
+			MaxApplySeq: c.maxApplySeq,
+			Window:      pos.Window,
+		}); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("crdt: persist cursor: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("crdt: commit cursor: %w", err)
+	}
+	c.maxAddSeq = pos.MaxAddSeq
+	c.replayWindow = cloneReplayWindow(pos.Window)
+	return nil
+}
 
 // SetSpaceId scopes this controller's persisted _meta row to a space.
 // Call once right after construction, before the first apply, so the
@@ -553,29 +604,31 @@ func (c *Controller) ApplyChange(ctx context.Context, ch Change) error {
 	return err
 }
 
-// ApplyChangeWithResult applies a single change per spec §7 and
-// returns the list of per-op rejections. The change still commits
-// when ops are rejected; the rejections let the writer detect
-// "committed with a hole" without scanning post-state.
-//
-// Wraps all mutations in a WriteTx for atomicity. When the ctx
-// already carries a WriteTx (batch mode), a savepoint is used
-// instead — lightweight and correct.
-//
-// Content validation (op-path syntax, field class) and handler
-// validation drop only the offending op or key, recorded into
-// ApplyResult.Rejections. Local writers fail fast in ValidateChange
-// before the change enters the DAG.
+// ApplyOptions customizes replay cursor updates and in-transaction hooks for one apply.
+type ApplyOptions struct {
+	Cursor         *CursorPos
+	PreserveCursor bool
+	ClaimInTx      func(txCtx context.Context) (bool, error)
+	BeforeMetaTx   func(txCtx context.Context) error
+}
+
+// ApplyChangeWithResult applies a single change per spec §7 and returns per-op rejections.
 func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res ApplyResult, err error) {
+	res, _, err = c.ApplyChangeWithOptions(ctx, ch, ApplyOptions{})
+	return res, err
+}
+
+// ApplyChangeWithOptions applies ch inside a WriteTx, honoring opts for replay cursor advancement and _detached claiming.
+func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts ApplyOptions) (res ApplyResult, applied bool, err error) {
 	if ch.DataVersion == "" {
-		return res, fmt.Errorf("%w: %w", ErrInvalidChange, ErrMissingDataVersion)
+		return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, ErrMissingDataVersion)
 	}
 	if ch.ObjectId != "" && c.objectId != "" && ch.ObjectId != c.objectId {
-		return res, fmt.Errorf("%w: change for object %q applied to controller for %q", ErrInvalidChange, ch.ObjectId, c.objectId)
+		return res, false, fmt.Errorf("%w: change for object %q applied to controller for %q", ErrInvalidChange, ch.ObjectId, c.objectId)
 	}
 	handler, ok := c.handlers[ch.Dataset]
 	if !ok {
-		return res, ErrUnknownDataset
+		return res, false, ErrUnknownDataset
 	}
 	// A change on a shared dataset may create its row: forget that it
 	// was absent (see objectStamper.absent).
@@ -588,7 +641,7 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 	// tolerant of "not yet materialised" — see collectionForRead.
 	coll, err := c.collectionForWrite(ctx, ch.Dataset)
 	if err != nil {
-		return res, err
+		return res, false, err
 	}
 
 	// Resolve empty ids from ChangeId. For shared (per-space) datasets,
@@ -596,7 +649,7 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 	// change's ObjectId — collapse all resolved ids onto that.
 	resolvedIds, err := resolveRecordIds(ch)
 	if err != nil {
-		return res, fmt.Errorf("%w: %w", ErrInvalidChange, err)
+		return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, err)
 	}
 	if c.IsShared(ch.Dataset) && ch.ObjectId != "" {
 		for i := range resolvedIds {
@@ -617,7 +670,7 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 	// version never competes with a synced field's any-sync OrderId.
 	route, err := ch.ResolveRoute()
 	if err != nil {
-		return res, fmt.Errorf("%w: %w", ErrInvalidChange, err)
+		return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, err)
 	}
 	ch.Route = route
 	// Invalid ops are recorded in Rejections and dropped (salvaging valid
@@ -669,9 +722,21 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 	// Apply inside a WriteTx (or savepoint if one is already active).
 	tx, err := c.db.WriteTx(ctx)
 	if err != nil {
-		return res, fmt.Errorf("crdt: begin tx: %w", err)
+		return res, false, fmt.Errorf("crdt: begin tx: %w", err)
 	}
 	txCtx := tx.Context()
+
+	if opts.ClaimInTx != nil {
+		claimed, cerr := opts.ClaimInTx(txCtx)
+		if cerr != nil {
+			_ = tx.Rollback()
+			return res, false, cerr
+		}
+		if !claimed {
+			_ = tx.Rollback()
+			return ApplyResult{}, false, nil
+		}
+	}
 
 	// Allocate the apply sequence AFTER the WriteTx is held: any-store's
 	// single writer then serializes allocation order = commit order, so
@@ -684,7 +749,7 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 		ch.ApplySeq, err = c.applySeqs.Next(txCtx)
 		if err != nil {
 			_ = tx.Rollback()
-			return res, fmt.Errorf("crdt: allocate applySeq: %w", err)
+			return res, false, fmt.Errorf("crdt: allocate applySeq: %w", err)
 		}
 	}
 
@@ -708,7 +773,7 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 		})
 		if err != nil {
 			_ = tx.Rollback()
-			return res, err
+			return res, false, err
 		}
 		landed = landed || recOut.wrote
 		for j := range recOut.rejections {
@@ -727,28 +792,37 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 	if landed {
 		if err := c.applyObjectStamps(txCtx, &ch, getter, &res); err != nil {
 			_ = tx.Rollback()
-			return res, err
+			return res, false, err
 		}
 	}
 
 	if c.applyHook != nil {
 		if err := c.applyHook(txCtx, &ch, resolvedIds, &res); err != nil {
 			_ = tx.Rollback()
-			return res, fmt.Errorf("crdt: apply hook: %w", err)
+			return res, false, fmt.Errorf("crdt: apply hook: %w", err)
 		}
 	}
 
-	// Persist the watermarks in the same WriteTx as the record
-	// mutations: maxAddSeq/maxApplySeq + record state move atomically.
-	// Without this, a crash between commit and a separate persist would
-	// re-replay the change on next boot and (with the halt-on-error
-	// iter) potentially get stuck if anything errored mid-iter. The
-	// in-tx persist is also what makes the applySeq allocator
-	// crash-safe without a counter row of its own — re-seeding reads
-	// the max persisted stamp.
+	if opts.BeforeMetaTx != nil {
+		if err := opts.BeforeMetaTx(txCtx); err != nil {
+			_ = tx.Rollback()
+			return res, false, err
+		}
+	}
+
 	newMaxAddSeq := c.maxAddSeq
-	if ch.AddSeq > newMaxAddSeq {
-		newMaxAddSeq = ch.AddSeq
+	nextWin := c.replayWindow
+	switch {
+	case opts.Cursor != nil:
+		newMaxAddSeq = opts.Cursor.MaxAddSeq
+		nextWin = opts.Cursor.Window
+	case opts.PreserveCursor || !route.IsSynced():
+		// Drained, local, and injected applies leave {MaxAddSeq, ReplayWindow} untouched.
+	default:
+		if ch.AddSeq > newMaxAddSeq {
+			newMaxAddSeq = ch.AddSeq
+		}
+		nextWin = nil
 	}
 	newMaxApplySeq := c.maxApplySeq
 	if ch.ApplySeq > newMaxApplySeq {
@@ -760,23 +834,25 @@ func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res 
 			SpaceId:         c.spaceId,
 			MaxAddSeq:       newMaxAddSeq,
 			MaxApplySeq:     newMaxApplySeq,
+			Window:          nextWin,
 			HandlerVersions: c.versions,
 		})
 		if err != nil {
 			_ = tx.Rollback()
-			return res, fmt.Errorf("crdt: persist meta: %w", err)
+			return res, false, fmt.Errorf("crdt: persist meta: %w", err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return res, fmt.Errorf("crdt: commit: %w", err)
+		return res, false, fmt.Errorf("crdt: commit: %w", err)
 	}
 
 	// Commit succeeded — advance the in-memory mirrors.
 	c.maxAddSeq = newMaxAddSeq
+	c.replayWindow = cloneReplayWindow(nextWin)
 	c.maxApplySeq = newMaxApplySeq
 	res.ApplySeq = ch.ApplySeq
-	return res, nil
+	return res, true, nil
 }
 
 type fieldScopeRules struct {

@@ -381,18 +381,19 @@ func TestGate_ParksUnknownDatasetChange(t *testing.T) {
 	gate := store.gateFor("obj-X", ctrl)
 	ch := gateChange("legacy-version-string")
 	ch.Dataset = "notes"
-	ok, err := gate(ctx, ch, []byte("payload"))
+	verdict, err := gate(ctx, ch, []byte("payload"))
 	require.NoError(t, err)
-	assert.False(t, ok, "unknown-dataset change must park, not stall")
+	assert.True(t, verdict.Park, "unknown-dataset change must park, not stall")
+	require.NoError(t, verdict.ParkInTx(ctx))
 	rows := countDetached(t, ctx, store)
 	require.Len(t, rows, 1)
 
 	// A change for a registered dataset still passes.
 	ch2 := gateChange("legacy-version-string2")
 	ch2.Dataset = "known"
-	ok, err = gate(ctx, ch2, []byte("payload"))
+	verdict, err = gate(ctx, ch2, []byte("payload"))
 	require.NoError(t, err)
-	assert.True(t, ok)
+	assert.False(t, verdict.Park)
 }
 
 // blocksHandler is a stateless module handler whose identity the tests

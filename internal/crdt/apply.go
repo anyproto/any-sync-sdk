@@ -218,7 +218,7 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 		nobj, _ := newVal.Object()
 		nobj.Visit(func(kb []byte, nv *anyenc.Value) {
 			k := string(kb)
-			if ver.child(k).kind() != verEmpty {
+			if k != defaultKey && ver.child(k).kind() != verEmpty {
 				return
 			}
 			outVal.Set(k, cloneInto(arena, nv))

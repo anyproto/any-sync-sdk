@@ -89,3 +89,61 @@ func TestReplay_ApplyErrorOutranksCursorError(t *testing.T) {
 	assert.Nil(t, o.ctrl.Get(context.Background(), "blocks", "rec-1"))
 	assert.True(t, o.applyGap)
 }
+
+func TestReplay_IncompleteScanNeverSkipsLowerAddSeqTail(t *testing.T) {
+	t.Run("fresh window", func(t *testing.T) {
+		o, tree := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+		addChange := func(id, ord string, seq uint64, recId, val string) {
+			payload, err := o.codec.Encode(new(setRecord(t, recId, "name", val)))
+			require.NoError(t, err)
+			tree.stored = append(tree.stored, &objecttree.Change{
+				Id: id, OrderId: ord, AddSeq: seq, Data: payload, Identity: tree.root.Identity,
+			})
+		}
+		addChange("ch-a", "0001", 5, "rec-a", "va")
+		addChange("ch-b", "0002", 10, "rec-b", "vb")
+		addChange("ch-c", "0003", 2, "rec-c", "vc")
+
+		tree.cursorErr = errors.New("no read key")
+		tree.cursorErrAtId = "ch-c"
+		require.ErrorContains(t, o.Update(tree), "no read key")
+		requireRecords(t, o, map[string]string{"rec-a": "va", "rec-b": "vb"})
+		assert.Zero(t, o.ctrl.MaxAddSeq(), "incomplete scan must not advance completed MaxAddSeq past unscanned tail")
+
+		tree.cursorErr = nil
+		tree.cursorErrAtId = ""
+		require.NoError(t, o.Update(tree))
+		requireRecords(t, o, map[string]string{"rec-a": "va", "rec-b": "vb", "rec-c": "vc"})
+		assert.Equal(t, uint64(10), o.ctrl.MaxAddSeq())
+		assert.Nil(t, o.ctrl.ReplayWindow())
+	})
+
+	t.Run("active window with afterWin", func(t *testing.T) {
+		o, tree := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+		addChange := func(id, ord string, seq uint64, recId, val string) {
+			payload, err := o.codec.Encode(new(setRecord(t, recId, "name", val)))
+			require.NoError(t, err)
+			tree.stored = append(tree.stored, &objecttree.Change{
+				Id: id, OrderId: ord, AddSeq: seq, Data: payload, Identity: tree.root.Identity,
+			})
+		}
+		require.NoError(t, o.ctrl.AdvanceCursor(context.Background(), crdt.CursorPos{
+			MaxAddSeq: 0,
+			Window:    &crdt.ReplayWindow{Target: 10, OrderId: "0003"},
+		}, nil))
+		addChange("ch-b", "0005", 12, "rec-b", "vb")
+		addChange("ch-c", "0006", 8, "rec-c", "vc")
+
+		tree.cursorErr = errors.New("no read key")
+		tree.cursorErrAtId = "ch-c"
+		require.ErrorContains(t, o.Update(tree), "no read key")
+		assert.Zero(t, o.ctrl.MaxAddSeq(), "incomplete scan must not close active window")
+
+		tree.cursorErr = nil
+		tree.cursorErrAtId = ""
+		require.NoError(t, o.Update(tree))
+		requireRecords(t, o, map[string]string{"rec-b": "vb", "rec-c": "vc"})
+		assert.Equal(t, uint64(12), o.ctrl.MaxAddSeq())
+		assert.Nil(t, o.ctrl.ReplayWindow())
+	})
+}

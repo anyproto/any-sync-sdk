@@ -273,6 +273,9 @@ type Space interface {
 	// change set for the tree. Used by the filenode-v2 broker's GC
 	// gate (CheckRefs).
 	TreeHeads(ctx context.Context) ([]TreeHeads, error)
+
+	// Reindex forces a whole-object rebuild of objectId from its DAG while preserving local-scope values.
+	Reindex(ctx context.Context, objectId string) error
 }
 
 // TreeHeads is one tree's current heads as reported by

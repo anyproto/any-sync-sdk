@@ -243,6 +243,9 @@ func (t *techSpace) SyncHeads(ctx context.Context) error { return t.inner.SyncHe
 func (t *techSpace) TreeHeads(ctx context.Context) ([]space.TreeHeads, error) {
 	return t.inner.TreeHeads(ctx)
 }
+func (t *techSpace) Reindex(ctx context.Context, objectId string) error {
+	return t.inner.Reindex(ctx, objectId)
+}
 
 // isBundleRoot reports whether objectId is a bundle root: its row
 // carries a definition marker in `any.type` (a tech bundle root is

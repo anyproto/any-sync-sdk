@@ -44,8 +44,9 @@ type fakeLocalWriteTree struct {
 	storeThenErr error
 	// cursorOpen is true while IterateAfterAddSeq runs; cursorErr ends
 	// it after the stored changes.
-	cursorOpen bool
-	cursorErr  error
+	cursorOpen    bool
+	cursorErr     error
+	cursorErrAtId string
 }
 
 // Heads is the last stored change, the root when none is.
@@ -119,6 +120,9 @@ func (f *fakeLocalWriteTree) IterateAfterAddSeq(_ context.Context, addSeq uint64
 	for _, c := range f.stored {
 		if c.AddSeq <= addSeq {
 			continue
+		}
+		if f.cursorErrAtId != "" && c.Id == f.cursorErrAtId {
+			return f.cursorErr
 		}
 		buf = append(buf[:0], c.Data...)
 		model, err := convert(c, buf)

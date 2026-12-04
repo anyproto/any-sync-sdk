@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
+	"github.com/anyproto/any-sync-sdk/internal/types"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -204,6 +205,7 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 		s.purgeHistoryRows(ctx, objectId)
 	}
 	s.unparkObject(ctx, objectId)
+	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectId)
 	_ = s.unmarkSkipped(ctx, objectId)
 	// A deleted TYPE object must leave the runtime catalog, or its
 	// dataset names stay occupied forever (blocking e.g. a bundle
@@ -215,6 +217,9 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 		s.refreshType(ctx, objectId)
 	}
 	s.fireDeletionEvents(objectId, res)
+	if det, _ := s.detachedIfExists(ctx); det != nil {
+		s.drainer.Notify(types.DataVersionPair{TypeId: objectId})
+	}
 	return nil
 }
 
@@ -410,12 +415,16 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		}
 		s.fireDeletionEvents(id, p)
 	}
+	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectIds...)
 	if s.SelectiveMode() {
 		// Skip markers exist for ids that never materialized, so sweep
 		// the full input list, not just the purged rows.
 		for _, id := range objectIds {
 			_ = s.unmarkSkipped(ctx, id)
 		}
+	}
+	if len(parked) > 0 || perr != nil {
+		s.drainer.Notify(types.DataVersionPair{})
 	}
 	return nil
 }

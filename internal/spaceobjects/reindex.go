@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/cheggaaa/mb/v3"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // Re-index — rebuilding an object's materialized rows from its DAG.
@@ -37,38 +41,19 @@ import (
 // axis at zero, does.
 //
 // What a replay cannot reproduce is local-scope state: it never entered
-// the DAG. Those leaves are captured before the wipe, persisted on the
-// object's _meta row in the same upsert as the watermark rewind, and
+// the DAG. Those leaves are captured before the wipe, persisted in chunked
+// _reindex_local rows in the same WriteTx as the watermark rewind, and
 // re-applied after the replay. A rebuild interrupted anywhere in between
 // — a crash, or the sweep cancelled at shutdown mid-replay — resumes on
 // the next load: the replay continues from the persisted watermark and
-// the leaves come back from the row (crdt.Controller.ReindexPending).
+// the leaves come back from _reindex_local (crdt.Controller.ReindexPending).
 // Account-scope values need no capture — the mirror replays its carrier
 // records when the row re-materializes. Read-tracking flags need none
 // either: the materializer recomputes them from unread entries and
 // self-heals.
-const (
-	// reindexLocalLeafCap bounds the local-scope capture. Past it the
-	// rebuild proceeds and the excess leaves are lost — a bounded,
-	// logged loss beats an unbounded read on a boot path.
-	reindexLocalLeafCap = 20000
-)
+var reindexSweepStartDelay = 2 * time.Second
 
-// Sweep pacing. Vars, not consts, so tests don't wait on them.
-var (
-	// reindexSweepStartDelay keeps the sweep off the boot path's back:
-	// the first seconds after a space store appears belong to catch-up
-	// and the caller's own first reads.
-	reindexSweepStartDelay = 2 * time.Second
-	// reindexSweepPace spaces out the loads. A rebuild is a full tree
-	// replay, so the sweep is deliberately unhurried — nothing waits on
-	// it, and the lazy path still rebuilds on demand whatever it has not
-	// reached yet.
-	reindexSweepPace = 50 * time.Millisecond
-)
-
-// localLeaf is one captured local-scope value; the persisted form lives
-// with the controller, which owns the _meta row it rides on.
+// localLeaf is one captured local-scope value persisted in _reindex_local during a rebuild.
 type localLeaf = crdt.LocalLeaf
 
 // reindexPrepare captures local-scope state, rewinds the controller and
@@ -94,27 +79,35 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	} else {
 		leaves = s.captureLocalLeaves(ctx, objectId, ctrl)
 	}
-	if err := ctrl.ResetForReindex(ctx, leaves); err != nil {
+	detColl, derr := s.detachedIfExists(ctx)
+	if derr != nil {
+		return nil, fmt.Errorf("spaceobjects: reindex check detached %s: %w", objectId, derr)
+	}
+	var unparkInTx func(context.Context) error
+	if detColl != nil {
+		unparkInTx = func(txCtx context.Context) error {
+			return unparkObjectInColl(txCtx, detColl, objectId)
+		}
+	}
+	if err := ctrl.ResetForReindexWith(ctx, leaves, unparkInTx); err != nil {
 		return nil, fmt.Errorf("spaceobjects: reindex rewind %s: %w", objectId, err)
 	}
 	if err := s.wipeMaterialized(ctx, objectId, ctrl); err != nil {
 		return nil, err
 	}
+	if err := ctrl.MarkReindexWiped(ctx); err != nil {
+		return nil, fmt.Errorf("spaceobjects: reindex mark wiped %s: %w", objectId, err)
+	}
 	return leaves, nil
 }
 
-// reindexFinish re-applies the captured local leaves, then stamps the
-// current handler versions and clears the in-flight mark. The stamp
-// matters for an object whose replay re-applied nothing — without it the
-// object would be found stale on every load, rebuilding forever. The
-// mark is cleared last: a crash before it costs one redundant restore on
-// the next load, never the leaves.
-func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crdt.Controller, leaves []localLeaf) {
+// reindexFinish re-applies captured local leaves, then stamps current handler versions and clears the in-flight rebuild state.
+func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crdt.Controller, leaves []localLeaf) error {
 	s.restoreLocalLeaves(ctx, obj, leaves)
 	if err := ctrl.PersistVersions(ctx); err != nil {
-		storeLog.Warn("reindex: persist handler versions",
-			zap.String("objectId", ctrl.ObjectId()), zap.Error(err))
+		return fmt.Errorf("spaceobjects: reindex persist versions %s: %w", ctrl.ObjectId(), err)
 	}
+	return nil
 }
 
 // captureLocalLeaves reads the object's local-scope values. Best-effort:
@@ -176,11 +169,6 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 		if err != nil {
 			storeLog.Warn("reindex: capture local values",
 				zap.String("objectId", objectId), zap.String("dataset", dataset), zap.Error(err))
-		}
-		if len(out) >= reindexLocalLeafCap {
-			storeLog.Warn("reindex: local-value capture truncated; excess device-local values are lost",
-				zap.String("objectId", objectId), zap.Int("cap", reindexLocalLeafCap))
-			return out
 		}
 	}
 	return out
@@ -250,7 +238,7 @@ type recordCaptureIn struct {
 	rows    query.Filter
 }
 
-// captureRecordFields captures declared local-scope fields across matching records up to reindexLocalLeafCap.
+// captureRecordFields captures declared local-scope fields across matching records, marking pure local-only rows for upsert.
 func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLeaf) (leaves []localLeaf, err error) {
 	coll, dataset, fields, rows := in.coll, in.dataset, in.fields, in.rows
 	for _, field := range fields {
@@ -269,20 +257,20 @@ func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLea
 				return out, derr
 			}
 			v := doc.Value()
+			if v.Get(crdt.DeletedAtField) != nil {
+				continue
+			}
 			leaf := v.Get(field)
 			if leaf == nil {
 				continue
 			}
 			out = append(out, localLeaf{
 				Dataset:  dataset,
-				RecordId: string(v.GetStringBytes("id")),
+				RecordId: string(v.GetStringBytes(crdt.IdField)),
 				Path:     []string{field},
 				Value:    leaf.MarshalTo(nil),
+				Upsert:   isLocalOnlyDoc(v, fields),
 			})
-			if len(out) >= reindexLocalLeafCap {
-				_ = iter.Close()
-				return out, nil // hard cap: no further field starts a scan
-			}
 		}
 		err = iter.Err()
 		_ = iter.Close()
@@ -291,6 +279,37 @@ func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLea
 		}
 	}
 	return out, nil
+}
+
+func isLocalOnlyDoc(v *anyenc.Value, localFields []string) bool {
+	if v == nil || v.Get(crdt.DeletedAtField) != nil {
+		return false
+	}
+	obj, err := v.Object()
+	if err != nil {
+		return false
+	}
+	onlyLocal := true
+	obj.Visit(func(kb []byte, _ *anyenc.Value) {
+		if !onlyLocal {
+			return
+		}
+		k := string(kb)
+		if isSystemDocKey(k) || slices.Contains(localFields, k) {
+			return
+		}
+		onlyLocal = false
+	})
+	return onlyLocal
+}
+
+func isSystemDocKey(k string) bool {
+	switch k {
+	case crdt.IdField, crdt.VersionsKey, crdt.ApplySeqField, crdt.ObjectIdField:
+		return true
+	default:
+		return false
+	}
 }
 
 // wipeMaterialized removes everything the replay will rebuild: the
@@ -417,12 +436,18 @@ func (s *Store) restoreLocalLeaves(ctx context.Context, obj *object.Object, leav
 			index[leaf.Dataset] = recs
 		}
 		if i, ok := recs[leaf.RecordId]; ok {
-			byDataset[leaf.Dataset][i].Ops = append(byDataset[leaf.Dataset][i].Ops, op)
+			rc := &byDataset[leaf.Dataset][i]
+			rc.Ops = append(rc.Ops, op)
+			if leaf.Upsert {
+				rc.Upsert = true
+			}
 			continue
 		}
 		recs[leaf.RecordId] = len(byDataset[leaf.Dataset])
 		byDataset[leaf.Dataset] = append(byDataset[leaf.Dataset], crdt.RecordChange{
-			Id: leaf.RecordId, Ops: []crdt.Op{op},
+			Id:     leaf.RecordId,
+			Upsert: leaf.Upsert,
+			Ops:    []crdt.Op{op},
 		})
 	}
 	for dataset, records := range byDataset {
@@ -458,69 +483,161 @@ func (s *Store) restoreLocalLeaves(ctx context.Context, obj *object.Object, leav
 	}
 }
 
-// StartReindexSweep rebuilds, in the background, every object this store
-// materialized with a stale handler version, instead of waiting for each
-// one to be opened.
-//
-// The lazy path alone would leave the per-space `objects` collection
-// mixing rows built by the old handler with rows built by the new one for
-// as long as some object stays unopened — and a sort or filter over a
-// rebuilt field reads both shapes. The sweep closes that window.
-//
-// Idempotent, one sweep per store. A store with nothing stale pays one
-// _meta scan and stops. Errors are logged, never fatal: whatever the
-// sweep misses, the lazy path still rebuilds on first touch.
+type reindexTask struct {
+	store    *Store
+	objectId string
+}
+
+// ReindexSweeper runs background stale-object rebuilds sequentially across spaces over an mb queue.
+type ReindexSweeper struct {
+	queue  *mb.MB[reindexTask]
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	once   sync.Once
+}
+
+// NewReindexSweeper constructs a ReindexSweeper; its worker goroutine starts on first use.
+func NewReindexSweeper() *ReindexSweeper {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &ReindexSweeper{
+		queue:  mb.New[reindexTask](0),
+		ctx:    ctx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+}
+
+// Run starts the sweeper worker goroutine once.
+func (w *ReindexSweeper) Run() {
+	if w == nil {
+		return
+	}
+	w.once.Do(func() { go w.loop() })
+}
+
+func (w *ReindexSweeper) enqueue(task reindexTask) {
+	if w == nil {
+		return
+	}
+	w.Run()
+	_ = w.queue.Add(w.ctx, task)
+}
+
+func (w *ReindexSweeper) loop() {
+	defer close(w.done)
+	for {
+		task, err := w.queue.WaitOne(w.ctx)
+		if err != nil {
+			return
+		}
+		if task.store != nil {
+			task.store.runSweepTask(task.objectId)
+		}
+	}
+}
+
+// Close stops the sweeper worker and waits for it to exit.
+func (w *ReindexSweeper) Close() error {
+	if w == nil {
+		return nil
+	}
+	w.once.Do(func() { close(w.done) })
+	w.cancel()
+	err := w.queue.Close()
+	if errors.Is(err, mb.ErrClosed) {
+		err = nil
+	}
+	<-w.done
+	return err
+}
+
+// Reindex forces a whole-object rebuild of objectId from its DAG while preserving local-scope values.
+func (s *Store) Reindex(ctx context.Context, objectId string) error {
+	if objectId == "" {
+		return errors.New("spaceobjects: Reindex: empty objectId")
+	}
+	for retries := 0; retries <= maxForeignRetries; retries++ {
+		obj, err := s.Get(ctx, objectId)
+		if err != nil {
+			return err
+		}
+		detColl, derr := s.detachedIfExists(ctx)
+		if derr != nil {
+			return fmt.Errorf("spaceobjects: reindex check detached %s: %w", objectId, derr)
+		}
+		var unparkInTx func(context.Context) error
+		if detColl != nil {
+			unparkInTx = func(txCtx context.Context) error {
+				return unparkObjectInColl(txCtx, detColl, objectId)
+			}
+		}
+		err = obj.RetireForRebuild(func() error {
+			ctrl := obj.Controller()
+			var leaves []localLeaf
+			if ctrl.ReindexPending() {
+				leaves = ctrl.ReindexLocalLeaves()
+			} else {
+				leaves = s.captureLocalLeaves(ctx, objectId, ctrl)
+			}
+			return ctrl.ResetForReindexWith(ctx, leaves, unparkInTx)
+		})
+		if errors.Is(err, object.ErrClosed) {
+			s.Drop(objectId)
+			continue
+		}
+		if errors.Is(err, object.ErrDeleted) {
+			return fmt.Errorf("spaceobjects: reindex %s: %w: %w", objectId, space.ErrObjectNotFound, err)
+		}
+		if err != nil {
+			return err
+		}
+		s.Drop(objectId)
+		_, err = s.Get(ctx, objectId)
+		return err
+	}
+	return object.ErrClosed
+}
+
+// StartReindexSweep schedules background rebuilds for stale objects in this store via the mb sweeper.
 func (s *Store) StartReindexSweep() {
 	if s == nil {
 		return
 	}
-	s.sweepOnce.Do(func() {
-		if s.sweepStop == nil {
-			s.sweepStop = make(chan struct{})
-		}
-		s.sweepDone = make(chan struct{})
-		go func() {
-			defer close(s.sweepDone)
-			s.reindexSweep()
-		}()
-	})
-}
-
-// stopSweep signals the sweep and waits for it to leave the store alone.
-// Close must not return early: an offload drops the space's collections
-// right after, and a rebuild still in flight would re-create them behind
-// it. Safe to call more than once, and on a store whose sweep never
-// started — the Once here also fences a later StartReindexSweep out.
-func (s *Store) stopSweep() {
-	if s.sweepStop != nil {
-		s.sweepClose.Do(func() { close(s.sweepStop) })
-	}
-	s.sweepOnce.Do(func() {})
-	if s.sweepDone != nil {
-		<-s.sweepDone
-	}
-}
-
-func (s *Store) reindexSweep() {
-	select {
-	case <-s.sweepStop:
+	s.sweepMu.Lock()
+	if s.sweepStarted || s.sweepClosed {
+		s.sweepMu.Unlock()
 		return
-	case <-time.After(reindexSweepStartDelay):
 	}
-	// Loads inherit the sweep's cancellation: a rebuild is a full tree
-	// replay, and at shutdown it has to stop mid-object rather than hold
-	// the DB open past Close.
+	s.sweepStarted = true
+	if s.sweeper == nil {
+		s.sweeper = NewReindexSweeper()
+		s.ownsSweeper = true
+	}
+	s.sweeper.Run()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stopped := make(chan struct{})
-	defer close(stopped)
-	go func() {
+	s.sweepCtx = ctx
+	s.sweepCancel = cancel
+	delay := reindexSweepStartDelay
+	s.sweepActive.Add(1)
+	s.sweepMu.Unlock()
+
+	go s.enqueueStaleForSweep(ctx, delay)
+}
+
+func (s *Store) enqueueStaleForSweep(ctx context.Context, delay time.Duration) {
+	defer s.sweepActive.Done()
+	if delay > 0 {
+		timer := time.NewTimer(delay)
 		select {
-		case <-s.sweepStop:
-			cancel()
-		case <-stopped:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
-	}()
+	} else if ctx.Err() != nil {
+		return
+	}
 	registered, err := s.handlerVersions()
 	if err != nil {
 		storeLog.Warn("reindex sweep: build regs", zap.String("spaceId", s.spaceId), zap.Error(err))
@@ -528,12 +645,16 @@ func (s *Store) reindexSweep() {
 	}
 	metaColl, err := s.metaCollection(ctx)
 	if err != nil {
-		storeLog.Warn("reindex sweep: open _meta", zap.String("spaceId", s.spaceId), zap.Error(err))
+		if ctx.Err() == nil {
+			storeLog.Warn("reindex sweep: open _meta", zap.String("spaceId", s.spaceId), zap.Error(err))
+		}
 		return
 	}
 	ids, err := crdt.StaleObjects(ctx, metaColl, s.spaceId, registered)
 	if err != nil {
-		storeLog.Warn("reindex sweep: scan", zap.String("spaceId", s.spaceId), zap.Error(err))
+		if ctx.Err() == nil {
+			storeLog.Warn("reindex sweep: scan", zap.String("spaceId", s.spaceId), zap.Error(err))
+		}
 		return
 	}
 	if len(ids) == 0 {
@@ -541,27 +662,47 @@ func (s *Store) reindexSweep() {
 	}
 	storeLog.Info("reindex sweep: rebuilding objects",
 		zap.String("spaceId", s.spaceId), zap.Int("objects", len(ids)))
-	done := 0
 	for _, id := range ids {
-		select {
-		case <-s.sweepStop:
-			storeLog.Info("reindex sweep: stopped early",
-				zap.String("spaceId", s.spaceId), zap.Int("done", done), zap.Int("total", len(ids)))
+		if ctx.Err() != nil {
 			return
-		case <-time.After(reindexSweepPace):
 		}
-		// Loading is the rebuild: loadObject wipes and replays whatever
-		// the version compare found stale, and finishes whatever an
-		// earlier attempt left in flight.
-		if _, err := s.Get(ctx, id); err != nil {
-			storeLog.Warn("reindex sweep: load object",
-				zap.String("objectId", id), zap.Error(err))
-			continue
-		}
-		done++
+		s.sweeper.enqueue(reindexTask{store: s, objectId: id})
 	}
-	storeLog.Info("reindex sweep: done",
-		zap.String("spaceId", s.spaceId), zap.Int("rebuilt", done), zap.Int("total", len(ids)))
+}
+
+func (s *Store) runSweepTask(objectId string) {
+	s.sweepMu.Lock()
+	if s.sweepClosed || s.sweepCtx == nil || s.sweepCtx.Err() != nil {
+		s.sweepMu.Unlock()
+		return
+	}
+	ctx := s.sweepCtx
+	s.sweepActive.Add(1)
+	s.sweepMu.Unlock()
+	defer s.sweepActive.Done()
+
+	if _, err := s.Get(ctx, objectId); err != nil && ctx.Err() == nil {
+		storeLog.Warn("reindex sweep: load object",
+			zap.String("objectId", objectId), zap.Error(err))
+	}
+}
+
+// stopSweep cancels this store's queued/in-flight sweep work and waits for any active load to finish.
+func (s *Store) stopSweep() {
+	s.sweepMu.Lock()
+	s.sweepClosed = true
+	cancel := s.sweepCancel
+	sweeper := s.sweeper
+	owns := s.ownsSweeper
+	s.sweepMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	s.sweepActive.Wait()
+	if owns && sweeper != nil {
+		_ = sweeper.Close()
+	}
 }
 
 // handlerVersions is the dataset→handler version map the stale check

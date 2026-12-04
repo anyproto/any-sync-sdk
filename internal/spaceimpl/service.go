@@ -1849,21 +1849,19 @@ func deriveOneToOneId(mySignKey crypto.PrivKey, peerPub crypto.PubKey) (string, 
 	return payload.SpaceHeaderWithId.Id, nil
 }
 
-// ErrJoinPending is returned by Join after a RequestToJoin invite was
-// successfully posted but the owner has not yet accepted. Wraps the
-// public space.ErrJoinPending for errors.Is.
+// ErrJoinPending wraps the public space.ErrJoinPending for errors.Is.
 var ErrJoinPending = fmt.Errorf("spaceimpl: %w", space.ErrJoinPending)
 
-// Join sends a join request via the invite. v1 only supports
-// RequestToJoin invites — AnyoneCanJoin is deferred until any-sync
-// ships v2 of that invite type.
-//
-// Behavior: decode invite, send RequestJoin RPC to the network, write
-// a tech-space record with LocalStatus=Joining. Returns
-// (nil, ErrJoinPending) on success — the joiner doesn't yet have
-// local space storage; that lands after the owner accepts and the
-// space syncs down. Callers poll Service.List for the status flip
-// to StatusActive.
+// goneInviteRow reports a row whose gone invite is settled on the network
+// ACL: active (a member asking again) or joining (accepted elsewhere).
+func goneInviteRow(rec techspace.SpaceIndexRecord) bool {
+	st := mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus)
+	return st == space.StatusActive || st == space.StatusJoining
+}
+
+// Join implements space.Service.Join. v1 only supports RequestToJoin
+// invites — AnyoneCanJoin is deferred until any-sync ships v2 of that
+// invite type.
 func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space, error) {
 	if req.Invite == "" {
 		return nil, errors.New("spaceimpl: Join: Invite required")
@@ -1913,23 +1911,51 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 	})
 	if err != nil {
 		// The record builder refuses a request from an identity the ACL
-		// already grants permissions: the account became a member by
-		// another route — accepted after a join from another device, or
-		// added directly — while this device's row still reads ended or
-		// pending. Nothing watches the ACL of an unloaded space, so this
-		// is the moment to notice: the account is a member, so the space
-		// loads now and the row flips to active after the load — no
-		// request, no waiter, and no synced "joining" that would briefly
-		// misreport a member on the account's other devices. An active
-		// row keeps the error — it is a member asking to join again.
-		if !errors.Is(err, list.ErrInsufficientPermissions) || !exists ||
-			mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+		// already grants permissions, but checks the invite first: for a
+		// gone invite one more snapshot says whether the account is a
+		// member. Decided by the network ACL, never the device's mirror
+		// (stale for a member removed offline). Only active and joining rows
+		// take it: the ACL also grants a direct add, a 1-1, and an ended join
+		// the owner later added directly, which a gone invite never accepts.
+		member := errors.Is(err, list.ErrInsufficientPermissions)
+		if !member && exists && goneInviteRow(rec) && errors.Is(err, list.ErrNoSuchInvite) {
+			res := s.resolveJoin(ctx, inv.SpaceId)
+			if res.err != nil {
+				return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+			}
+			member = res.granted
+		}
+		if !member || !exists {
 			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
 		}
+		// An active row is a member asking again.
+		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
+		// Any other row: the account became a member by another route —
+		// accepted after a join from another device, or added directly —
+		// while this device's row still reads ended or pending. Nothing
+		// watches the ACL of an unloaded space, so this is the moment to
+		// notice: the space loads now and the row flips to active after the
+		// load — no request, no waiter, and no synced "joining" that would
+		// briefly misreport a member on the account's other devices.
 		s.clearLegacyJoinMarker(ctx, rec)
 		s.stopJoinWaiter(inv.SpaceId)
 		s.startJoinLoad(inv.SpaceId)
 		return nil, ErrJoinPending
+	}
+	// Nothing posted for an active row: the node that answered lists our
+	// request. A member (the node is behind the accept) is not demoted to
+	// joining; otherwise the request stands and the row records it below.
+	if aclHeadId == "" && exists && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+		res := s.resolveJoin(ctx, inv.SpaceId)
+		if res.err != nil {
+			return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+		}
+		if res.granted {
+			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
+		aclHeadId = res.head
 	}
 	// Record the pending join in the tech space — SYNCED, so every
 	// device of the account reads the row as joining: List shows
@@ -2168,10 +2194,16 @@ func (s *Service) JoinGuest(ctx context.Context, invite string) (space.Space, er
 		rejoin := rec.GuestKey != "" && rec.RemoteStatus == techspace.GuestDeletedRemoteStatus &&
 			rec.LocalStatus != techspace.StatusDeleted
 		if rec.IsDeleted() && !rejoin {
-			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q was deleted on this account (tombstones are sticky)", inv.SpaceId)
+			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q was deleted on this account (tombstones are sticky): %w",
+				inv.SpaceId, space.ErrSpaceDeleted)
 		}
 		if rec.GuestKey == "" {
-			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q is already tracked by this account — guest access would demote it", inv.SpaceId)
+			if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusJoining {
+				return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q has a member join request pending on this account: %w",
+					inv.SpaceId, space.ErrJoinPending)
+			}
+			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q is already tracked by this account — guest access would demote it: %w",
+				inv.SpaceId, space.ErrAlreadyMember)
 		}
 		// Guest row already exists (another device joined, a prior
 		// attempt, or a guestDeleted row being re-added) — refresh the

@@ -117,16 +117,28 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		storeLog.Info("reindex: resuming interrupted rebuild", zap.String("objectId", objectId))
 		reindexLeaves = ctrl.ReindexLocalLeaves()
 	}
-	// Cold restore from 0 (or resumed rebuild) skips per-change history writes and marks stale after.
-	firstRestore := ctrl.MaxAddSeq() == 0 || resume
+	// Cold restore from 0 (or resumed window/rebuild) skips per-change history writes and marks stale in the first apply tx.
+	firstRestore := ctrl.MaxAddSeq() == 0 || ctrl.ReplayWindow() != nil || resume
 	if firstRestore {
 		ls.addFlags(loadFlagSkipHistory)
+		if !s.disableHistory {
+			_, _ = s.HistoryIndex(ctx)
+		}
 	}
 	if err := obj.ColdRestore(ctx); err != nil {
 		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, err)
 	}
+	if rebuilding {
+		if err := s.reindexFinish(ctx, obj, ctrl, reindexLeaves); err != nil {
+			return nil, err
+		}
+		ls.clearFlags(loadFlagRebuilding)
+		if s.engine != nil {
+			s.engine.Resync(objectId, obj)
+		}
+	}
 	closeOnErr = false
-	if firstRestore && ctrl.MaxAddSeq() > 0 {
+	if firstRestore && ctrl.MaxAddSeq() > 0 && !s.hasLoadFlag(objectId, loadFlagMarkedStale) {
 		if ix, ixErr := s.HistoryIndex(ctx); ixErr == nil {
 			if mErr := ix.MarkStale(ctx, objectId); mErr != nil {
 				storeLog.Warn("history: mark stale failed", zap.String("objectId", objectId), zap.Error(mErr))
@@ -134,13 +146,6 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			}
 		} else if !errors.Is(ixErr, ErrHistoryUnavailable) {
 			s.historyPendingStale.Store(objectId, struct{}{})
-		}
-	}
-	if rebuilding {
-		s.reindexFinish(ctx, obj, ctrl, reindexLeaves)
-		ls.clearFlags(loadFlagRebuilding)
-		if s.engine != nil {
-			s.engine.Resync(objectId, obj)
 		}
 	}
 	if seedPending {
@@ -606,6 +611,17 @@ func (s *Store) historyApplyHook() crdt.ApplyHook {
 			return nil
 		}
 		if s.hasLoadFlag(ch.ObjectId, loadFlagSkipHistory) {
+			if !s.hasLoadFlag(ch.ObjectId, loadFlagMarkedStale) {
+				if ix := s.historyIx.Load(); ix != nil {
+					if mErr := ix.MarkStale(txCtx, ch.ObjectId); mErr != nil {
+						s.historyPendingStale.Store(ch.ObjectId, struct{}{})
+					} else if v, ok := s.loads.Load(ch.ObjectId); ok {
+						v.(*loadState).addFlags(loadFlagMarkedStale)
+					}
+				} else {
+					s.historyPendingStale.Store(ch.ObjectId, struct{}{})
+				}
+			}
 			return nil
 		}
 		// Atomic read only — never open the index from inside the

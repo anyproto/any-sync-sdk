@@ -642,4 +642,9 @@ func TestCatalog_DatasetVersionsOverridesBundleAndXKey(t *testing.T) {
 	stale, err := crdt.StaleObjects(ctx, metaColl, "spaceA", versV2)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"fav-obj"}, stale, "only objects touching favorites/v1 rebuild")
+
+	require.NoError(t, ValidateDatasetVersions(map[string]int{"favorites/v1": 2, "items": MaxDatasetVersion}))
+	require.Error(t, ValidateDatasetVersions(map[string]int{"": 2}))
+	require.Error(t, ValidateDatasetVersions(map[string]int{"favorites/v1": 0}))
+	require.Error(t, ValidateDatasetVersions(map[string]int{"favorites/v1": MaxDatasetVersion + 1}))
 }

@@ -41,21 +41,19 @@ import (
 // axis at zero, does.
 //
 // What a replay cannot reproduce is local-scope state: it never entered
-// the DAG. Those leaves are captured before the wipe, persisted on the
-// object's _meta row in the same upsert as the watermark rewind, and
+// the DAG. Those leaves are captured before the wipe, persisted in chunked
+// _reindex_local rows in the same WriteTx as the watermark rewind, and
 // re-applied after the replay. A rebuild interrupted anywhere in between
 // — a crash, or the sweep cancelled at shutdown mid-replay — resumes on
 // the next load: the replay continues from the persisted watermark and
-// the leaves come back from the row (crdt.Controller.ReindexPending).
+// the leaves come back from _reindex_local (crdt.Controller.ReindexPending).
 // Account-scope values need no capture — the mirror replays its carrier
 // records when the row re-materializes. Read-tracking flags need none
 // either: the materializer recomputes them from unread entries and
 // self-heals.
-// Sweep start delay. Var, not const, so tests don't wait on it.
 var reindexSweepStartDelay = 2 * time.Second
 
-// localLeaf is one captured local-scope value; the persisted form lives
-// with the controller, which owns the _meta row it rides on.
+// localLeaf is one captured local-scope value persisted in _reindex_local during a rebuild.
 type localLeaf = crdt.LocalLeaf
 
 // reindexPrepare captures local-scope state, rewinds the controller and
@@ -103,18 +101,13 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	return leaves, nil
 }
 
-// reindexFinish re-applies the captured local leaves, then stamps the
-// current handler versions and clears the in-flight mark. The stamp
-// matters for an object whose replay re-applied nothing — without it the
-// object would be found stale on every load, rebuilding forever. The
-// mark is cleared last: a crash before it costs one redundant restore on
-// the next load, never the leaves.
-func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crdt.Controller, leaves []localLeaf) {
+// reindexFinish re-applies captured local leaves, then stamps current handler versions and clears the in-flight rebuild state.
+func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crdt.Controller, leaves []localLeaf) error {
 	s.restoreLocalLeaves(ctx, obj, leaves)
 	if err := ctrl.PersistVersions(ctx); err != nil {
-		storeLog.Warn("reindex: persist handler versions",
-			zap.String("objectId", ctrl.ObjectId()), zap.Error(err))
+		return fmt.Errorf("spaceobjects: reindex persist versions %s: %w", ctrl.ObjectId(), err)
 	}
+	return nil
 }
 
 // captureLocalLeaves reads the object's local-scope values. Best-effort:
@@ -590,6 +583,7 @@ func (s *Store) Reindex(ctx context.Context, objectId string) error {
 			return ctrl.ResetForReindexWith(ctx, leaves, unparkInTx)
 		})
 		if errors.Is(err, object.ErrClosed) {
+			s.Drop(objectId)
 			continue
 		}
 		if errors.Is(err, object.ErrDeleted) {

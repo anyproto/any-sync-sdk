@@ -77,8 +77,10 @@ const versionSpan = 1_000_000
 // halves legible (2_000_003 = SDK 2, consumer 3) and, unlike a sum,
 // cannot let one side's bump cancel the other's.
 func ComposeVersion(sdkVersion, consumerVersion int) int {
-	if consumerVersion < 0 || consumerVersion >= versionSpan {
-		consumerVersion = consumerVersion % versionSpan
+	if consumerVersion < 0 {
+		consumerVersion = 0
+	} else if consumerVersion >= versionSpan {
+		consumerVersion = versionSpan - 1
 	}
 	return sdkVersion*versionSpan + consumerVersion
 }
@@ -212,11 +214,11 @@ func openReindexLocalForWrite(ctx context.Context, db anystore.DB, create bool) 
 	return coll, nil
 }
 
-func writeReindexLocalInTx(txCtx context.Context, coll anystore.Collection, objectId, spaceId string, leaves []LocalLeaf) error {
+func (c *Controller) writeReindexLocalInTx(txCtx context.Context, coll anystore.Collection, leaves []LocalLeaf) error {
 	if coll == nil {
 		return nil
 	}
-	if _, err := coll.Find(reindexLocalObjectFilter(objectId)).Delete(txCtx); err != nil {
+	if _, err := coll.Find(reindexLocalObjectFilter(c.objectId)).Delete(txCtx); err != nil {
 		return err
 	}
 	for start, chunk := 0, 0; start < len(leaves); start, chunk = start+reindexLocalChunkSize, chunk+1 {
@@ -226,9 +228,9 @@ func writeReindexLocalInTx(txCtx context.Context, coll anystore.Collection, obje
 		}
 		a := &anyenc.Arena{}
 		doc := a.NewObject()
-		doc.Set(IdField, a.NewString(fmt.Sprintf("%s %08d", objectId, chunk)))
-		if spaceId != "" {
-			doc.Set(metaSpaceIdKey, a.NewString(spaceId))
+		doc.Set(IdField, a.NewString(fmt.Sprintf("%s %08d", c.objectId, chunk)))
+		if c.spaceId != "" {
+			doc.Set(metaSpaceIdKey, a.NewString(c.spaceId))
 		}
 		doc.Set(leafItemsKey, encodeLocalLeaves(a, leaves[start:end]))
 		if err := coll.UpsertOne(txCtx, doc); err != nil {
@@ -260,7 +262,9 @@ func ReadReindexLocalLeaves(ctx context.Context, db anystore.DB, objectId string
 	return out, iter.Err()
 }
 
-// PurgeObjectReindexLocal deletes all _reindex_local chunk rows for the given objectIds.
+const reindexLocalPurgeChunk = 256
+
+// PurgeObjectReindexLocal deletes all _reindex_local chunk rows for the given objectIds in bounded transactions.
 func PurgeObjectReindexLocal(ctx context.Context, db anystore.DB, objectIds ...string) error {
 	if len(objectIds) == 0 {
 		return nil
@@ -269,16 +273,30 @@ func PurgeObjectReindexLocal(ctx context.Context, db anystore.DB, objectIds ...s
 	if err != nil || coll == nil {
 		return err
 	}
-	var firstErr error
-	for _, id := range objectIds {
-		if id == "" {
-			continue
+	for start := 0; start < len(objectIds); start += reindexLocalPurgeChunk {
+		end := start + reindexLocalPurgeChunk
+		if end > len(objectIds) {
+			end = len(objectIds)
 		}
-		if _, derr := coll.Find(reindexLocalObjectFilter(id)).Delete(ctx); derr != nil && firstErr == nil {
-			firstErr = derr
+		tx, txErr := db.WriteTx(ctx)
+		if txErr != nil {
+			return txErr
+		}
+		txCtx := tx.Context()
+		for _, id := range objectIds[start:end] {
+			if id == "" {
+				continue
+			}
+			if _, derr := coll.Find(reindexLocalObjectFilter(id)).Delete(txCtx); derr != nil {
+				_ = tx.Rollback()
+				return derr
+			}
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			return cErr
 		}
 	}
-	return firstErr
+	return nil
 }
 
 // PurgeSpaceReindexLocal deletes all _reindex_local rows scoped to spaceId plus any listed objectIds.
@@ -353,7 +371,7 @@ func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf
 			return err
 		}
 	}
-	if err := writeReindexLocalInTx(txCtx, localColl, c.objectId, c.spaceId, clean); err != nil {
+	if err := c.writeReindexLocalInTx(txCtx, localColl, clean); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("crdt: write reindex local: %w", err)
 	}

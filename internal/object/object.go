@@ -1105,7 +1105,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 				nextPos = crdt.CursorPos{MaxAddSeq: spec.targetSeq}
 			case i < len(items)-1:
 				completed := spec.baseSeq
-				if sufMin[i+1]-1 > completed {
+				if !spec.incomplete && sufMin[i+1]-1 > completed {
 					completed = sufMin[i+1] - 1
 				}
 				if maxDone <= completed && !spec.incomplete {
@@ -1154,13 +1154,13 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 					baseSeq:    from,
 					targetSeq:  win.Target,
 					resumed:    true,
-					incomplete: incomplete && len(afterWin) == 0,
+					incomplete: incomplete,
 				})
 				if fatalErr != nil {
 					return fatalErr
 				}
 			}
-			if incomplete && len(afterWin) == 0 {
+			if incomplete {
 				return scanErr
 			}
 			from = win.Target

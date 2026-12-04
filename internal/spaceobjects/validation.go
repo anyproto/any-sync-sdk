@@ -1,6 +1,7 @@
 package spaceobjects
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -420,6 +421,22 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 				return fmt.Errorf("spaceobjects: type[%d] (%q) part %q: collection %q is already registered", i, t.Id, md.partKey, md.collection)
 			}
 			datasets[md.collection] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// MaxDatasetVersion caps Config.DatasetVersions entries so shifted consumer bits fit cleanly inside ComposeVersion.
+const MaxDatasetVersion = 60_000
+
+// ValidateDatasetVersions rejects empty keys and out-of-range version overrides at SDK open.
+func ValidateDatasetVersions(versions map[string]int) error {
+	for k, v := range versions {
+		if k == "" {
+			return errors.New("spaceobjects: datasetVersions: empty key")
+		}
+		if v < 1 || v > MaxDatasetVersion {
+			return fmt.Errorf("spaceobjects: datasetVersions[%q]: version %d out of range [1, %d]", k, v, MaxDatasetVersion)
 		}
 	}
 	return nil

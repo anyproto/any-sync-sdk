@@ -82,8 +82,7 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 }
 
 // applySiblings runs each Sibling as its own UpsertId on the matching collection and returns the registered datasets touched.
-func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling) ([]string, error) {
-	var touched []string
+func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling) (touched []string, err error) {
 	for i := range siblings {
 		sib := &siblings[i]
 		if _, ok := c.handlers[sib.Dataset]; !ok {

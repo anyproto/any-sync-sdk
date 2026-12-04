@@ -513,7 +513,10 @@ func (s *Store) definitionSatisfied(ctx context.Context, p types.DataVersionPair
 	if err != nil || known {
 		return known, err
 	}
-	return s.isDefinitionDeleted(ctx, p.TypeId), nil
+	if s.isDefinitionDeleted(ctx, p.TypeId) {
+		return true, nil
+	}
+	return false, ctx.Err()
 }
 
 func (s *Store) isDefinitionDeleted(ctx context.Context, typeId string) bool {

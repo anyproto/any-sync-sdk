@@ -11,15 +11,6 @@ import (
 	"github.com/anyproto/any-store/v2/query"
 )
 
-// applyRecordChange applies one RecordChange via UpsertId or UpdateId,
-// drains the handler's sink, and applies any sibling writes. Returns
-// the per-op rejections recorded by the handler — the apply path
-// keeps going past per-op failures, but surfaces them so callers
-// know the change committed with a hole — plus the extra ops the
-// modifier stamped beyond rc.Ops (handler-emitted derived ops,
-// _ver.id creation marker), which the dispatcher merges into the
-// EventRecord, and wrote: whether the record materialized, applied
-// at least one op, or was tombstoned (recordModifier.wrote).
 type recordApplyIn struct {
 	coll    anystore.Collection
 	handler Handler
@@ -35,6 +26,7 @@ type recordApplyOut struct {
 	wrote      bool
 }
 
+// applyRecordChange applies one RecordChange, drains Sink.Derive, and commits Sink.Project siblings (dropping queued siblings if the record handler rejects the record).
 func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (out recordApplyOut, err error) {
 	sink := c.sinkPool.Get().(*Sink)
 	mod := c.modifierPool.Get().(*recordModifier)
@@ -297,6 +289,7 @@ type recordModifier struct {
 	// stale one).
 	wrote bool
 	took  []bool
+	doc   *anyenc.Value
 }
 
 func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
@@ -315,6 +308,7 @@ func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.appliedDerivedArena = nil
 	m.wrote = false
 	m.took = m.took[:0]
+	m.doc = nil
 }
 
 // stampObject records the owning object on a row of a keyed dataset.
@@ -340,6 +334,7 @@ func (m *recordModifier) setSibling(ch *Change, sib *Sibling) {
 	m.appliedDerivedArena = nil
 	m.wrote = false
 	m.took = m.took[:0]
+	m.doc = nil
 }
 
 func (m *recordModifier) clear() {
@@ -357,6 +352,7 @@ func (m *recordModifier) clear() {
 	m.appliedDerivedArena = nil
 	m.wrote = false
 	m.took = m.took[:0]
+	m.doc = nil
 }
 
 func (m *recordModifier) recordErr() error { return m.recordedErr }
@@ -427,6 +423,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 			}
 			return existing, false, nil
 		}
+		m.doc = existing
 		ctx := &ChangeCtx{Change: ch, Before: existing, Get: m.getter}
 		if err := m.handler.BeforeDelete(ctx, rc, m.sink); err != nil {
 			m.recordedErr = err
@@ -497,6 +494,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		if rc.Upsert {
 			lowerCreationMarker(a, existing, ch.VersionId)
 		}
+		m.doc = existing
 		ctx := &ChangeCtx{Change: ch, Before: existing, Get: m.getter}
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
@@ -519,7 +517,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 
 // beforeModifyApply runs BeforeModify and salvages multi-field ops per-key on rejection.
 func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *Op, opIndex int) {
-	existing := ctx.Before
+	existing := m.doc
 	isMultiField := (op.Type == OpSet || op.Type == OpUnset) && len(op.Path) == 0 &&
 		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject
 

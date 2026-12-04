@@ -7,7 +7,7 @@ import (
 )
 
 // localVersionGen mints monotonic lexids for device-local fields (see
-// Change.Local / Object.LocalSet). Same parameters as any-sync's tree
+// RouteLocal / Object.LocalSet). Same parameters as any-sync's tree
 // allocator and internal/object's VersionAllocator so the values share
 // one comparable order space with any-sync's OrderIds — a local field's
 // version is always taken as NextVersion of that field's own current

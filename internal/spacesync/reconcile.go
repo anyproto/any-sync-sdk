@@ -41,7 +41,8 @@ const reconcileVersion = 1
 // any deletion logic, and the two gates ("q" watermark vs "dh"/"dv") fire
 // independently. Best-effort, same contract as Run — a returned error means
 // the gate stays stale and the next boot retries.
-func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store, spaceId string) error {
+func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
+	spaceId := store.SpaceId()
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {
 		return fmt.Errorf("spacesync: reconcile open _meta: %w", err)

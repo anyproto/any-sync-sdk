@@ -275,7 +275,7 @@ func IsCollapsible(node *anyenc.Value) (VersionId, bool) {
 	return wrapVer(node).collapsible()
 }
 
-// compactVersions applies lossless bottom-up compaction to rec._ver (skipping tombstones).
+// compactVersions applies lossless bottom-up compaction to rec._ver (skipping tombstones), preserving _ver.id, the root map, and the set of referenced version IDs.
 func compactVersions(rec *anyenc.Value) {
 	if rec == nil || rec.Get(DeletedAtField) != nil {
 		return

@@ -161,7 +161,7 @@ func (c *Controller) ReindexPending() bool {
 
 // ReindexLocalLeaves returns a deep copy of the leaves persisted by an in-flight rebuild, or nil.
 func (c *Controller) ReindexLocalLeaves() []LocalLeaf {
-	if c == nil || len(c.reindexLeaves) == 0 {
+	if c == nil || c.reindexLeaves == nil {
 		return nil
 	}
 	out := make([]LocalLeaf, len(c.reindexLeaves))

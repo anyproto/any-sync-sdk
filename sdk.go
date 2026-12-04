@@ -673,7 +673,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// that we have never opened). Best-effort: a failure here
 		// shouldn't block boot for the rest of the spaces — the
 		// per-object lazy ColdRestore on first user touch still works.
-		if err := spacesync.Run(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id), rec.Id); err != nil {
+		if err := spacesync.Run(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)); err != nil {
 			warn("space catch-up", err, zap.String("spaceId", rec.Id))
 		} else {
 			// Caught up: from here every head-store advance for this
@@ -685,7 +685,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// an object any-sync has flipped to Deleted (and stamp the consumer
 		// deletion feed). Best-effort; runs after Run so it also cleans
 		// anything the forward catch-up or a lazy Get re-materialized.
-		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id), rec.Id),
+		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)),
 			zap.String("spaceId", rec.Id))
 	}
 

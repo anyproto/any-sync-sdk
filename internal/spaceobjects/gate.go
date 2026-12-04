@@ -149,6 +149,13 @@ func (s *Store) afterApplyFor() object.AfterApply {
 		if ch == nil {
 			return
 		}
+		if s.hasLoadFlag(ch.ObjectId, loadFlagStaleInTx) {
+			if v, ok := s.loads.Load(ch.ObjectId); ok {
+				ls := v.(*loadState)
+				ls.clearFlags(loadFlagStaleInTx)
+				ls.addFlags(loadFlagMarkedStale)
+			}
+		}
 		// Resolve record ids once — both the event build (for the
 		// $set/$unset projection) and the drainer (for shortId-keyed
 		// wakeups) want them. Resolution can fail on malformed input;

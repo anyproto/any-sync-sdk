@@ -616,7 +616,7 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 			todo = append(todo, id)
 		}
 	}
-	if len(todo) == 0 && e.allFrontierSwept(objectId, changeIds) {
+	if len(todo) == 0 && e.allFrontierSwept(objectId, st.frontier, changeIds) {
 		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
 	}
 	entries, err := e.loadEntries(ctx, objectId, "")
@@ -624,7 +624,7 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 		return MarkResult{}, err
 	}
 	if len(todo) == 0 && len(entries) == 0 {
-		e.markFrontierSwept(objectId, changeIds)
+		e.markFrontierSwept(objectId, st.frontier, changeIds)
 		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
 	}
 	if len(entries) == 0 {
@@ -648,6 +648,7 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 		pending      []string
 		visited      = map[string]struct{}{}
 		resolvedPrev = map[string][]string{}
+		sweptIds     []string
 		stack        []string
 		newHeads     []string // marked ids that exist locally
 	)
@@ -657,7 +658,7 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 				stack = append(stack, id)
 				continue
 			}
-			if e.isFrontierSwept(objectId, id) {
+			if e.isFrontierSwept(objectId, st.frontier, id) {
 				continue
 			}
 			prevs, v, ok, rerr := e.resolveGap(ctx, objectId, id)
@@ -668,7 +669,7 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 				resolvedPrev[id] = prevs
 				stack = append(stack, id)
 			} else if ok {
-				e.sweptFrontier.Store(objectId+"\x00"+id, struct{}{})
+				sweptIds = append(sweptIds, id)
 			}
 			continue
 		}
@@ -724,7 +725,9 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 
 	if len(covered) == 0 && len(pending) == 0 && len(newHeads) == 0 {
 		if len(todo) == 0 {
-			e.markFrontierSwept(objectId, changeIds)
+			e.markFrontierSwept(objectId, st.frontier, changeIds)
+		} else if len(sweptIds) > 0 {
+			e.markFrontierSwept(objectId, st.frontier, sweptIds)
 		}
 		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
 	}
@@ -786,24 +789,57 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 
 // markNoEntries is markLocked's fully-read fast path: no unread rows
 // exist, so marking only updates the frontier and pending sets.
-func (e *Engine) isFrontierSwept(objectId, changeId string) bool {
-	_, ok := e.sweptFrontier.Load(objectId + "\x00" + changeId)
-	return ok
+func (e *Engine) isFrontierSwept(objectId string, frontier map[string]struct{}, changeId string) bool {
+	if _, ok := frontier[changeId]; !ok {
+		return false
+	}
+	v, ok := e.sweptFrontier.Load(objectId)
+	if !ok {
+		return false
+	}
+	_, swept := v.(map[string]struct{})[changeId]
+	return swept
 }
 
-func (e *Engine) allFrontierSwept(objectId string, changeIds []string) bool {
+func (e *Engine) allFrontierSwept(objectId string, frontier map[string]struct{}, changeIds []string) bool {
+	if len(changeIds) == 0 {
+		return true
+	}
+	v, ok := e.sweptFrontier.Load(objectId)
+	if !ok {
+		return false
+	}
+	swept := v.(map[string]struct{})
 	for _, id := range changeIds {
-		if !e.isFrontierSwept(objectId, id) {
+		if _, inF := frontier[id]; !inF {
+			return false
+		}
+		if _, ok := swept[id]; !ok {
 			return false
 		}
 	}
 	return true
 }
 
-func (e *Engine) markFrontierSwept(objectId string, changeIds []string) {
-	for _, id := range changeIds {
-		e.sweptFrontier.Store(objectId+"\x00"+id, struct{}{})
+func (e *Engine) markFrontierSwept(objectId string, frontier map[string]struct{}, changeIds []string) {
+	next := make(map[string]struct{}, len(frontier))
+	if v, ok := e.sweptFrontier.Load(objectId); ok {
+		for id := range v.(map[string]struct{}) {
+			if _, inF := frontier[id]; inF {
+				next[id] = struct{}{}
+			}
+		}
 	}
+	for _, id := range changeIds {
+		if _, inF := frontier[id]; inF {
+			next[id] = struct{}{}
+		}
+	}
+	if len(next) == 0 {
+		e.sweptFrontier.Delete(objectId)
+		return
+	}
+	e.sweptFrontier.Store(objectId, next)
 }
 
 func (e *Engine) markNoEntries(ctx context.Context, objectId string, st *objState, changeIds []string, stateSeq uint64) (MarkResult, error) {

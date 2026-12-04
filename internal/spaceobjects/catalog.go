@@ -354,8 +354,12 @@ func (s *Store) instanceRegWithMeta(ds types.CompiledDataset, meta typeVersionMe
 	}
 	if override := s.runtimeDatasetVersion(ds, meta); override >= 2 {
 		base := crdt.NormalizedVersion(m.HandlerVersion)
-		consumer := ((override - 1) << runtimeConsumerShift) | (base & ((1 << runtimeConsumerShift) - 1))
-		reg.Version = crdt.ComposeVersion(base, consumer)
+		if _, schemaBacked := reg.Handler.(*crdt.SchemaHandler); schemaBacked {
+			consumer := ((override - 1) << runtimeConsumerShift) | (base & ((1 << runtimeConsumerShift) - 1))
+			reg.Version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, consumer)
+		} else {
+			reg.Version = crdt.ComposeVersion(base, (override-1)<<runtimeConsumerShift)
+		}
 	}
 	reg.SchemaRev = ds.SchemaRev
 	return reg, nil

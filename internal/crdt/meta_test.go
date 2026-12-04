@@ -24,57 +24,57 @@ func TestMeta_RoundTrip(t *testing.T) {
 	_, coll := openMetaColl(t)
 
 	hv := map[string]int{"blocks": 1, "chat": 2}
-	require.NoError(t, PersistMeta(ctx, coll, "obj1", 42, 42, hv, ""))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "obj1", MaxAddSeq: 42, MaxApplySeq: 42, HandlerVersions: hv}))
 
-	seq, _, hvOut, err := LoadMeta(ctx, coll, "obj1")
+	row, ok, err := ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(42), seq)
-	assert.Equal(t, hv, hvOut)
+	assert.True(t, ok)
+	assert.Equal(t, uint64(42), row.MaxAddSeq)
+	assert.Equal(t, hv, row.HandlerVersions)
 }
 
 func TestMeta_MissingReturnsZero(t *testing.T) {
 	_, coll := openMetaColl(t)
 
-	seq, _, hv, err := LoadMeta(ctx, coll, "nonexistent")
+	row, ok, err := ReadMetaRow(ctx, coll, "nonexistent")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(0), seq)
-	assert.Nil(t, hv)
+	assert.False(t, ok)
+	assert.Equal(t, uint64(0), row.MaxAddSeq)
+	assert.Nil(t, row.HandlerVersions)
 }
 
 func TestMeta_UpdateOverwrites(t *testing.T) {
 	_, coll := openMetaColl(t)
 
-	require.NoError(t, PersistMeta(ctx, coll, "obj1", 10, 10, map[string]int{"blocks": 1}, ""))
-	require.NoError(t, PersistMeta(ctx, coll, "obj1", 20, 20, map[string]int{"blocks": 2, "chat": 1}, ""))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "obj1", MaxAddSeq: 10, MaxApplySeq: 10, HandlerVersions: map[string]int{"blocks": 1}}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "obj1", MaxAddSeq: 20, MaxApplySeq: 20, HandlerVersions: map[string]int{"blocks": 2, "chat": 1}}))
 
-	seq, _, hv, err := LoadMeta(ctx, coll, "obj1")
+	row, _, err := ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(20), seq)
-	assert.Equal(t, map[string]int{"blocks": 2, "chat": 1}, hv)
+	assert.Equal(t, uint64(20), row.MaxAddSeq)
+	assert.Equal(t, map[string]int{"blocks": 2, "chat": 1}, row.HandlerVersions)
 }
 
 func TestMeta_InsideSameTx(t *testing.T) {
 	db, coll := openMetaColl(t)
 
-	// PersistMeta inside a WriteTx alongside other writes.
 	tx, err := db.WriteTx(ctx)
 	require.NoError(t, err)
 	txCtx := tx.Context()
 
-	require.NoError(t, PersistMeta(txCtx, coll, "obj1", 99, 99, map[string]int{"blocks": 3}, ""))
+	require.NoError(t, WriteMetaRow(txCtx, coll, MetaWrite{ObjectId: "obj1", MaxAddSeq: 99, MaxApplySeq: 99, HandlerVersions: map[string]int{"blocks": 3}}))
 	require.NoError(t, tx.Commit())
 
-	seq, _, hv, err := LoadMeta(ctx, coll, "obj1")
+	row, _, err := ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(99), seq)
-	assert.Equal(t, 3, hv["blocks"])
+	assert.Equal(t, uint64(99), row.MaxAddSeq)
+	assert.Equal(t, 3, row.HandlerVersions["blocks"])
 }
 
 func TestMeta_ControllerLoadAndSeed(t *testing.T) {
 	db, coll := openMetaColl(t)
 
-	// Persist some metadata.
-	require.NoError(t, PersistMeta(ctx, coll, "obj1", 55, 55, map[string]int{"blocks": 2}, ""))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "obj1", MaxAddSeq: 55, MaxApplySeq: 55, HandlerVersions: map[string]int{"blocks": 2}}))
 
 	// Create a Controller and load.
 	ctrl, err := NewController(ctx, "obj1", db, HandlerReg{Name: "blocks", Version: 3, Handler: DefaultHandler{}, Schema: dynSchema})
@@ -124,13 +124,13 @@ func TestMeta_SpaceMaxAddSeq_Overwrite(t *testing.T) {
 func TestMeta_SpaceMaxAddSeq_DoesNotCollideWithObjectRows(t *testing.T) {
 	_, coll := openMetaColl(t)
 
-	require.NoError(t, PersistMeta(ctx, coll, "objA", 7, 7, map[string]int{"blocks": 1}, ""))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "objA", MaxAddSeq: 7, MaxApplySeq: 7, HandlerVersions: map[string]int{"blocks": 1}}))
 	require.NoError(t, PersistSpaceMaxAddSeq(ctx, coll, "objA", 999))
 
-	objSeq, _, hv, err := LoadMeta(ctx, coll, "objA")
+	row, _, err := ReadMetaRow(ctx, coll, "objA")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(7), objSeq, "object row untouched by space write")
-	assert.Equal(t, 1, hv["blocks"])
+	assert.Equal(t, uint64(7), row.MaxAddSeq, "object row untouched by space write")
+	assert.Equal(t, 1, row.HandlerVersions["blocks"])
 
 	spaceSeq, err := LoadSpaceMaxAddSeq(ctx, coll, "objA")
 	require.NoError(t, err)
@@ -153,7 +153,7 @@ func TestMeta_ControllerPersistMeta(t *testing.T) {
 
 	// Persist and re-load.
 	require.NoError(t, ctrl.PersistMeta(ctx, coll))
-	seq, _, _, err := LoadMeta(ctx, coll, "obj1")
+	row, _, err := ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(7), seq)
+	assert.Equal(t, uint64(7), row.MaxAddSeq)
 }

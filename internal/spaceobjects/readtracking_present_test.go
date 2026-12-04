@@ -19,7 +19,7 @@ func TestUnreadSince_PresentSurvivesUnstampedPurge(t *testing.T) {
 	s.applySeqs = crdt.NewApplySeqAllocator(s.seedApplySeq)
 	metaColl, err := s.metaCollection(ctx)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "live", 5, 5, nil, s.spaceId))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "live", SpaceId: s.spaceId, MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, s.EnsureApplySeq(ctx))
 	notArrived := func(context.Context, string, string) ([]string, string, bool, error) { return nil, "", false, nil }
 	s.readState = readstate.New(s.db, s.spaceId, s.applySeqs.Next, notArrived, nil)
@@ -41,7 +41,7 @@ func TestUnreadSince_PresentSurvivesUnstampedPurge(t *testing.T) {
 	next, err := s.applySeqs.Next(ctx)
 	require.NoError(t, err)
 	// The next apply: its seq on the object's _meta row and its entry.
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "live", 9, next, nil, s.spaceId))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "live", SpaceId: s.spaceId, MaxAddSeq: 9, MaxApplySeq: next}))
 	require.NoError(t, s.readState.TrackChange(ctx, readstate.Track{
 		ObjectId: "live", ChangeId: "c9", VersionId: "v9", AddSeq: 9, ApplySeq: next,
 		RecordIds: []string{"r9"}, Tags: []string{"message"}, Tracked: true,

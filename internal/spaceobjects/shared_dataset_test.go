@@ -325,7 +325,7 @@ func TestSharedDataset_PurgeInChunks(t *testing.T) {
 	// Every apply persists the object's _meta row with its rows.
 	metaColl, err := store.metaCollection(ctx)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(tx.Context(), metaColl, "obj1", 1, 1, nil, store.spaceId))
+	require.NoError(t, crdt.WriteMetaRow(tx.Context(), metaColl, crdt.MetaWrite{ObjectId: "obj1", SpaceId: store.spaceId, MaxAddSeq: 1, MaxApplySeq: 1}))
 	require.NoError(t, tx.Commit())
 
 	all := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
@@ -448,10 +448,18 @@ func TestSharedDataset_RegistrationVersion(t *testing.T) {
 
 	meta, err := store.db.Collection(ctx, crdt.MetaCollectionName)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(ctx, meta, "obj1", 1, 0,
-		map[string]int{samples: crdt.SchemaHandlerVersion, notes: crdt.SchemaHandlerVersion}, "spaceA"))
-	require.NoError(t, crdt.PersistMeta(ctx, meta, "obj2", 1, 0,
-		map[string]int{samples: regs[samples].Version, notes: crdt.SchemaHandlerVersion}, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, meta, crdt.MetaWrite{
+		ObjectId:        "obj1",
+		SpaceId:         "spaceA",
+		MaxAddSeq:       1,
+		HandlerVersions: map[string]int{samples: crdt.SchemaHandlerVersion, notes: crdt.SchemaHandlerVersion},
+	}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, meta, crdt.MetaWrite{
+		ObjectId:        "obj2",
+		SpaceId:         "spaceA",
+		MaxAddSeq:       1,
+		HandlerVersions: map[string]int{samples: regs[samples].Version, notes: crdt.SchemaHandlerVersion},
+	}))
 
 	c1, err := store.newController(ctx, "obj1")
 	require.NoError(t, err)

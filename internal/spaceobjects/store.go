@@ -2098,7 +2098,11 @@ func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Coll
 		if res.seq, err = s.applySeqs.Next(txCtx); err != nil {
 			return res, fmt.Errorf("spaceobjects: purge alloc applySeq %s: %w", objectId, err)
 		}
-		if err = crdt.PersistDeletionMark(txCtx, metaColl, objectId, s.spaceId, res.seq); err != nil {
+		if err = crdt.PersistDeletionMark(txCtx, metaColl, crdt.DeletionMark{
+			ObjectId: objectId,
+			SpaceId:  s.spaceId,
+			ApplySeq: res.seq,
+		}); err != nil {
 			return res, fmt.Errorf("spaceobjects: purge stamp del %s: %w", objectId, err)
 		}
 		res.stamped = true

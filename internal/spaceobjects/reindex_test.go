@@ -247,10 +247,10 @@ func TestReindex_SweepLoadsStaleObjectsOnly(t *testing.T) {
 
 	metaColl, err := s.metaCollection(ctx)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "stale-1", 1, 1, map[string]int{reindexNotes: 1}, "spaceA"))
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "stale-2", 1, 1, map[string]int{reindexNotes: 1}, "spaceA"))
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "current", 1, 1, map[string]int{reindexNotes: 2}, "spaceA"))
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "elsewhere", 1, 1, map[string]int{reindexNotes: 1}, "spaceB"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "stale-1", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{reindexNotes: 1}}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "stale-2", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{reindexNotes: 1}}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "current", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{reindexNotes: 2}}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "elsewhere", SpaceId: "spaceB", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{reindexNotes: 1}}))
 
 	// The store's registered version for the dataset; the sweep
 	// compares the stored version against this system reg.
@@ -318,7 +318,7 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 
 	metaColl, err := s.metaCollection(ctx)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "stale-1", 1, 1, map[string]int{reindexNotes: 1}, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "stale-1", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{reindexNotes: 1}}))
 	s.systemRegs = []crdt.HandlerReg{{
 		Name: reindexNotes, Version: 2, Handler: crdt.DefaultHandler{},
 		Schema: schema.Dataset{Dynamic: true},

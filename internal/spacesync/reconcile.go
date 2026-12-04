@@ -99,7 +99,10 @@ func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, 
 	// Persist the START-of-pass head only after a fully successful sweep; a
 	// deletion landing mid-pass advances the live head so the next boot
 	// re-runs.
-	if err := crdt.PersistSpaceDeletedGate(ctx, metaColl, spaceId, cur, reconcileVersion); err != nil {
+	if err := crdt.PersistSpaceDeletedGate(ctx, metaColl, spaceId, crdt.SpaceDeletedGate{
+		Head:    cur,
+		Version: reconcileVersion,
+	}); err != nil {
 		return fmt.Errorf("spacesync: persist deleted gate: %w", err)
 	}
 	return nil

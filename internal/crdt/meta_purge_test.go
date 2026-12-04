@@ -203,7 +203,12 @@ func seedUnrelatedMetaRows(tb testing.TB, db anystore.DB, coll anystore.Collecti
 	require.NoError(tb, err)
 	defer func() { _ = tx.Rollback() }()
 	for i := range count {
-		require.NoError(tb, PersistMeta(tx.Context(), coll, fmt.Sprintf("live-%d", i), uint64(i+1), uint64(i+1), nil, "live-space"))
+		require.NoError(tb, WriteMetaRow(tx.Context(), coll, MetaWrite{
+			ObjectId:    fmt.Sprintf("live-%d", i),
+			SpaceId:     "live-space",
+			MaxAddSeq:   uint64(i + 1),
+			MaxApplySeq: uint64(i + 1),
+		}))
 	}
 	require.NoError(tb, tx.Commit())
 }

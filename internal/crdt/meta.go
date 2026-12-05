@@ -358,7 +358,7 @@ type ChangedObjectsQuery struct {
 
 // QueryChangedObjects returns objects in q.SpaceId with applySeq > q.Since in ascending order.
 // Page with the last ApplySeq; space: rows are excluded.
-func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q ChangedObjectsQuery) ([]ObjectSeq, error) {
+func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q ChangedObjectsQuery) (out []ObjectSeq, err error) {
 	if q.Since >= uint64(math.MaxInt) {
 		return nil, nil
 	}
@@ -375,7 +375,6 @@ func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q Change
 		return nil, fmt.Errorf("crdt: changed-objects iter: %w", err)
 	}
 	defer iter.Close()
-	var out []ObjectSeq
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
@@ -638,6 +637,18 @@ func MetaStatus(ctx context.Context, coll anystore.Collection, objectId, spaceId
 		return false, false, nil
 	}
 	return true, v.GetBool(metaDeletedKey), nil
+}
+
+// ReadGeneration reads the persisted per-space rebuild epoch without minting a row when absent.
+func ReadGeneration(ctx context.Context, coll anystore.Collection, spaceId string) (string, error) {
+	doc, err := coll.FindId(ctx, SpaceMetaKey(spaceId))
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return doc.Value().GetString(metaGenerationKey), nil
 }
 
 // LoadOrInitGeneration returns the per-space rebuild epoch on the

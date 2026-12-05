@@ -104,7 +104,8 @@ type Track struct {
 	ChangeId  string
 	VersionId string
 	AddSeq    uint64
-	ApplySeq  uint64 // stateSeq for the unread transition
+	ApplySeq  uint64        // stateSeq for the unread transition
+	AllocSeq  func() uint64 // optional lazy allocator when ApplySeq is 0 and state mutates
 	RecordIds []string
 	Tags      []string
 	Key       string // supersede key; "" = none
@@ -458,7 +459,14 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 		}
 	}
 
+	ensureSeq := func() {
+		if t.ApplySeq == 0 && t.AllocSeq != nil {
+			t.ApplySeq = t.AllocSeq()
+		}
+	}
+
 	if t.Tracked && !t.SelfAuthored && !covered && !wasPending {
+		ensureSeq()
 		if err = e.insertEntry(ctx, t); err != nil {
 			return err
 		}
@@ -493,6 +501,7 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 	if !dirty && !wasPending {
 		return nil
 	}
+	ensureSeq()
 	if dirty {
 		if t.ApplySeq > st.stateSeq {
 			st.stateSeq = t.ApplySeq
@@ -516,6 +525,9 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 		// A previously-marked head arrived: another device read up to
 		// here. Cover it and its ancestry now.
 		delete(st.pending, t.ChangeId)
+		if t.ApplySeq > st.stateSeq {
+			st.stateSeq = t.ApplySeq
+		}
 		if err = e.persistState(ctx, t.ObjectId, st); err != nil {
 			return err
 		}

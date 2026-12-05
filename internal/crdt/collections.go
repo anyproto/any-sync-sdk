@@ -153,6 +153,11 @@ func (c *Controller) collectionForWrite(ctx context.Context, dataset string) (an
 		return coll, nil
 	}
 	c.collMu.Unlock()
+	if c.inBatch {
+		if coll, ok := c.batchColls[dataset]; ok {
+			return coll, nil
+		}
+	}
 	collName := c.objectId + "_" + dataset
 	coll, err := c.db.Collection(ctx, collName)
 	if err != nil {
@@ -160,6 +165,14 @@ func (c *Controller) collectionForWrite(ctx context.Context, dataset string) (an
 	}
 	if err := c.reconcileIndexes(ctx, dataset, coll); err != nil {
 		return nil, fmt.Errorf("crdt: indexes for %q: %w", dataset, err)
+	}
+	if c.inBatch {
+		if c.batchColls == nil {
+			c.batchColls = make(map[string]anystore.Collection, 2)
+		}
+		c.batchColls[dataset] = coll
+		c.batchOpened = append(c.batchOpened, dataset)
+		return coll, nil
 	}
 	c.collMu.Lock()
 	if existing, ok := c.collections[dataset]; ok {
@@ -197,6 +210,12 @@ func (c *Controller) openForRead(ctx context.Context, dataset string) (anystore.
 		return coll, nil
 	}
 	c.collMu.Unlock()
+	inBatchTx := isBatchTxCtx(ctx)
+	if inBatchTx && c.inBatch {
+		if coll, ok := c.batchColls[dataset]; ok {
+			return coll, nil
+		}
+	}
 	if _, ok := c.handlers[dataset]; !ok {
 		return nil, nil
 	}
@@ -206,6 +225,9 @@ func (c *Controller) openForRead(ctx context.Context, dataset string) (anystore.
 	}
 	if err != nil {
 		return nil, err
+	}
+	if inBatchTx {
+		return coll, nil
 	}
 	if err := c.reconcileIndexes(ctx, dataset, coll); err != nil {
 		return nil, err
@@ -544,7 +566,7 @@ func (c *Controller) Records(ctx context.Context, dataset string) []*anyenc.Valu
 // registries read through here (devices, spaces) are only safe when
 // complete, so an incomplete list must not pass as the whole. A
 // dataset without a collection is (nil, nil).
-func (c *Controller) ListRecords(ctx context.Context, dataset string) ([]*anyenc.Value, error) {
+func (c *Controller) ListRecords(ctx context.Context, dataset string) (out []*anyenc.Value, err error) {
 	coll, err := c.openForRead(ctx, dataset)
 	if err != nil {
 		return nil, err
@@ -552,7 +574,7 @@ func (c *Controller) ListRecords(ctx context.Context, dataset string) ([]*anyenc
 	if coll == nil {
 		return nil, nil
 	}
-	var filter any
+	var filter query.Filter
 	if c.IsKeyed(dataset) {
 		filter = c.objectRows()
 	}
@@ -561,11 +583,10 @@ func (c *Controller) ListRecords(ctx context.Context, dataset string) ([]*anyenc
 		return nil, fmt.Errorf("crdt: records iter: %w", err)
 	}
 	defer iter.Close()
-	var out []*anyenc.Value
 	for iter.Next() {
-		doc, err := iter.Doc()
-		if err != nil {
-			return nil, fmt.Errorf("crdt: records doc: %w", err)
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, fmt.Errorf("crdt: records doc: %w", derr)
 		}
 		v := doc.Value()
 		if isTombstone(v) {
@@ -575,7 +596,7 @@ func (c *Controller) ListRecords(ctx context.Context, dataset string) ([]*anyenc
 			out = append(out, cloned)
 		}
 	}
-	if err := iter.Err(); err != nil {
+	if err = iter.Err(); err != nil {
 		return nil, fmt.Errorf("crdt: records iter: %w", err)
 	}
 	return out, nil

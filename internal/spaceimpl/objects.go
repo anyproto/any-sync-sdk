@@ -498,5 +498,5 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 	if err != nil {
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}
-	return modifyResultFromWrite(res), nil
+	return o.parent.modifyResult(ctx, res), nil
 }

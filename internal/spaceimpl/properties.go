@@ -200,7 +200,7 @@ func (p *propertiesAPI) setSynced(ctx context.Context, objectId, typeId string, 
 	if err != nil {
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}
-	return modifyResultFromWrite(res), nil
+	return p.parent.modifyResult(ctx, res), nil
 }
 
 // setLocal is the local (device-only) route: a strict-mode LocalSet on
@@ -246,7 +246,7 @@ func (p *propertiesAPI) setLocal(ctx context.Context, objectId, typeId string, p
 			return space.ModifyResult{}, fmt.Errorf("propertiesAPI: object %s has no property record (not created in this space?)", objectId)
 		}
 	}
-	return modifyResultFromWrite(res), nil
+	return p.parent.modifyResult(ctx, res), nil
 }
 
 // setAccount is the account route: the patch is written to the
@@ -296,10 +296,15 @@ func (p *propertiesAPI) setAccount(ctx context.Context, objectId, typeId string,
 		m.reconcileObject(ctx, objectId)
 	}
 
+	epoch := p.parent.store.CachedStoreEpoch()
+	if epoch == "" {
+		epoch, _ = p.parent.store.Generation(ctx)
+	}
 	return space.ModifyResult{
-		VersionId: res.VersionId,
-		ChangeId:  res.ChangeId,
-		RecordIds: []string{objectId},
+		VersionId:  res.VersionId,
+		ChangeId:   res.ChangeId,
+		RecordIds:  []string{objectId},
+		StoreEpoch: epoch,
 	}, nil
 }
 
@@ -384,7 +389,7 @@ func (p *propertiesAPI) membershipWrite(ctx context.Context, objectId string, op
 	if err != nil {
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}
-	return modifyResultFromWrite(res), nil
+	return p.parent.modifyResult(ctx, res), nil
 }
 
 // wrapSlotErr maps the handler's membership rejections onto the public

@@ -99,14 +99,15 @@ func rowIs(id string) query.Filter {
 // filter, the filter of every row stored in the window's scope (for a
 // lookup by id), and final, false for a row whose object is rebuilding.
 type refillTarget struct {
-	coll   anystore.Collection
-	filter query.Filter
-	stored query.Filter
-	final  func(id string) bool
+	coll       anystore.Collection
+	filter     query.Filter
+	stored     query.Filter
+	final      func(id string) bool
+	rebuilding func() bool
 }
 
-// refillSource resolves a refill's target from the apply's Event.Source.
-type refillSource func(source any) (refillTarget, error)
+// refillSource resolves a refill's target within txCtx from the apply's Event.Source.
+type refillSource func(txCtx context.Context, source any) (refillTarget, error)
 
 // errRefillRebuilding defers a refill or lookup of rows an object is
 // rebuilding.
@@ -115,7 +116,7 @@ var errRefillRebuilding = fmt.Errorf("%w: the object is rebuilding its rows", su
 // sharedSource reads the shared collection; a lookup of a rebuilding
 // object's row is deferred.
 func sharedSource(store *spaceobjects.Store, coll anystore.Collection, filter query.Filter) refillSource {
-	return func(any) (refillTarget, error) {
+	return func(context.Context, any) (refillTarget, error) {
 		return refillTarget{
 			coll:   coll,
 			filter: filter,
@@ -129,8 +130,8 @@ func sharedSource(store *spaceobjects.Store, coll anystore.Collection, filter qu
 // ran on (source) or the loaded instance, without loading, waiting or
 // keeping either. No instance, or one without the dataset: the refill
 // fails. A rebuilding object: the refill is deferred.
-func objectSource(ctx context.Context, store *spaceobjects.Store, objectId, dataset string, filter query.Filter) refillSource {
-	return func(source any) (refillTarget, error) {
+func objectSource(store *spaceobjects.Store, objectId, dataset string, filter query.Filter) refillSource {
+	return func(txCtx context.Context, source any) (refillTarget, error) {
 		if store.Rebuilding(objectId) {
 			return refillTarget{}, errRefillRebuilding
 		}
@@ -145,50 +146,84 @@ func objectSource(ctx context.Context, store *spaceobjects.Store, objectId, data
 		if !ctrl.HasDataset(dataset) {
 			return refillTarget{}, errRefillNoObject
 		}
-		coll, err := ctrl.PeekCollection(ctx, dataset)
+		coll, err := ctrl.PeekCollection(txCtx, dataset)
 		if err != nil {
 			return refillTarget{}, err
 		}
 		rows := objectRows(ctrl, objectId, dataset)
 		return refillTarget{
-			coll:   coll,
-			filter: withoutTombstones(scopedFilter(rows, filter)),
-			stored: withoutTombstones(rows),
+			coll:       coll,
+			filter:     withoutTombstones(scopedFilter(rows, filter)),
+			stored:     withoutTombstones(rows),
+			rebuilding: func() bool { return store.Rebuilding(objectId) },
 		}, nil
 	}
 }
 
-// newRefill returns a window's refill: one read transaction per call
-// over the body captured here.
-func newRefill(ctx context.Context, source refillSource, sort query.Sort, limit, offset uint) subscribe.RefillFn {
+type refillSpec struct {
+	ctx    context.Context
+	store  *spaceobjects.Store
+	source refillSource
+	sort   query.Sort
+	limit  uint
+	offset uint
+}
+
+// newRefill returns a window's refill: one read transaction per call over spec.
+func newRefill(spec refillSpec) subscribe.RefillFn {
 	return func(src any) (subscribe.RefillRead, error) {
-		t, err := source(src)
+		tx, err := spec.store.ReadTx(spec.ctx)
 		if err != nil {
 			return subscribe.RefillRead{}, err
+		}
+		txCtx := tx.Context()
+		t, err := spec.source(txCtx, src)
+		if err != nil {
+			_ = tx.Commit()
+			return subscribe.RefillRead{}, err
+		}
+		epoch, seq, werr := spec.store.CommittedWatermark(txCtx)
+		if werr != nil {
+			_ = tx.Commit()
+			return subscribe.RefillRead{}, werr
 		}
 		if t.coll == nil {
-			// Nothing materialised: no rows, and no held row is stored.
+			_ = tx.Commit()
 			return subscribe.RefillRead{
-				Rows:   func(func(id string, doc *anyenc.Value)) error { return nil },
-				Lookup: func(string) (*anyenc.Value, error) { return nil, nil },
-				Close:  func() {},
+				Rows:       func(func(id string, doc *anyenc.Value)) error { return nil },
+				Lookup:     func(string) (*anyenc.Value, error) { return nil, nil },
+				Close:      func() {},
+				ApplySeq:   seq,
+				StoreEpoch: epoch,
 			}, nil
-		}
-		tx, err := t.coll.ReadTx(ctx)
-		if err != nil {
-			return subscribe.RefillRead{}, err
 		}
 		return subscribe.RefillRead{
 			Rows: func(yield func(id string, doc *anyenc.Value)) error {
-				return readWindow(tx.Context(), t.coll, t.filter, sort, limit, offset, yield)
+				err := readWindow(txCtx, t.coll, t.filter, spec.sort, spec.limit, spec.offset, yield)
+				if errors.Is(err, anystore.ErrCollectionNotFound) {
+					if t.rebuilding != nil && t.rebuilding() {
+						return errRefillRebuilding
+					}
+					return nil
+				}
+				return err
 			},
 			Lookup: func(id string) (*anyenc.Value, error) {
 				if t.final != nil && !t.final(id) {
 					return nil, errRefillRebuilding
 				}
-				return lookupStored(tx.Context(), t.coll, t.stored, id)
+				v, err := lookupStored(txCtx, t.coll, t.stored, id)
+				if errors.Is(err, anystore.ErrCollectionNotFound) {
+					if t.rebuilding != nil && t.rebuilding() {
+						return nil, errRefillRebuilding
+					}
+					return nil, nil
+				}
+				return v, err
 			},
-			Close: func() { _ = tx.Commit() },
+			Close:      func() { _ = tx.Commit() },
+			ApplySeq:   seq,
+			StoreEpoch: epoch,
 		}, nil
 	}
 }
@@ -197,7 +232,12 @@ func newRefill(ctx context.Context, source refillSource, sort query.Sort, limit,
 // to one object's dataset, for watchers that read engine events alone.
 func ObjectRefill(store *spaceobjects.Store, objectId, dataset string) subscribe.RefillFn {
 	ctx := context.Background()
-	return newRefill(ctx, objectSource(ctx, store, objectId, dataset, nil), nil, 0, 0)
+	store.WarmWatermark(ctx)
+	return newRefill(refillSpec{
+		ctx:    ctx,
+		store:  store,
+		source: objectSource(store, objectId, dataset, nil),
+	})
 }
 
 // lookupStored reads one row by id: nil when absent or outside stored.
@@ -369,28 +409,45 @@ func (q *queryImpl) Snapshot(ctx context.Context, opts space.QueryOpts) (*space.
 	if q.parseErr != nil {
 		return nil, q.parseErr
 	}
-	coll, err := q.collection(ctx)
+	q.store.WarmWatermark(ctx)
+	coll, ctrl, err := q.resolveTarget(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := q.store.ReadTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Commit() }()
+
+	if coll == nil && ctrl != nil {
+		coll, err = ctrl.PeekCollection(tx.Context(), q.dataset)
+		if err != nil {
+			return nil, err
+		}
+	}
+	epoch, seq, err := q.store.CommittedWatermark(tx.Context())
 	if err != nil {
 		return nil, err
 	}
 	if coll == nil {
-		// Dataset not materialised yet → empty page, zero total.
 		total := -1
 		if opts.IncludeTotal {
 			total = 0
 		}
-		return &space.QueryResult{Initial: nil, Total: total}, nil
+		return &space.QueryResult{Initial: nil, Total: total, ApplySeq: seq, StoreEpoch: epoch}, nil
 	}
 
 	combined := withoutTombstones(q.scoped())
-
-	tx, err := coll.ReadTx(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Commit() }() // release the read tx
-
 	initial, err := q.page(tx.Context(), coll, combined)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		total := -1
+		if opts.IncludeTotal {
+			total = 0
+		}
+		return &space.QueryResult{Initial: nil, Total: total, ApplySeq: seq, StoreEpoch: epoch}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -405,7 +462,13 @@ func (q *queryImpl) Snapshot(ctx context.Context, opts space.QueryOpts) (*space.
 		hasNext = int(q.offset)+len(initial) < total
 	}
 
-	return &space.QueryResult{Initial: initial, Total: total, HasNext: hasNext}, nil
+	return &space.QueryResult{
+		Initial:    initial,
+		Total:      total,
+		HasNext:    hasNext,
+		ApplySeq:   seq,
+		StoreEpoch: epoch,
+	}, nil
 }
 
 // page materializes the limit/offset window of `combined` within the
@@ -542,26 +605,24 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 	// every apply in the space waits: a collection that appeared since
 	// the warm-up is opened without the write transaction that ensures
 	// its indexes. No object load and no DAG apply there either.
-	collection := func(ctx context.Context, peek bool) (anystore.Collection, error) {
+	peekCollection := func(txCtx context.Context) (anystore.Collection, error) {
 		if scope.Shared || scope.AllObjects {
 			return sharedColl, nil
 		}
 		if obj == nil {
 			return nil, nil
 		}
-		if peek {
-			return obj.Controller().PeekCollection(ctx, q.dataset)
-		}
-		return obj.Controller().Collection(ctx, q.dataset), nil
+		return obj.Controller().PeekCollection(txCtx, q.dataset)
 	}
 
-	// One iteration feeds both the engine's initial population and the
-	// user-visible Initial slice. It runs in snapshotTx, a read
-	// transaction left open past the fence for the count.
+	q.store.WarmWatermark(ctx)
+
 	var (
 		snapshotRows []*anyenc.Value
 		snapshotColl anystore.Collection
 		snapshotTx   anystore.ReadTx
+		snapSeq      uint64
+		snapEpoch    string
 		yielded      int
 	)
 	defer func() {
@@ -578,7 +639,7 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 	if scope.Shared || scope.AllObjects {
 		source = sharedSource(q.store, sharedColl, combined)
 	} else {
-		source = objectSource(refillCtx, q.store, q.objectId, q.dataset, q.filter)
+		source = objectSource(q.store, q.objectId, q.dataset, q.filter)
 	}
 	cfg := subscribe.SubConfig{
 		Scope:       scope,
@@ -588,23 +649,35 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 		Offset:      int(q.offset),
 		MailboxCap:  opts.MailboxCapacity,
 		DriftBudget: opts.DriftBudgetPercent,
-		Refill:      newRefill(refillCtx, source, q.sort, q.limit, q.offset),
+		Refill: newRefill(refillSpec{
+			ctx:    refillCtx,
+			store:  q.store,
+			source: source,
+			sort:   q.sort,
+			limit:  q.limit,
+			offset: q.offset,
+		}),
 	}
 
 	sub, err := q.store.SubEngine().Subscribe(cfg, func(yield func(id string, doc *anyenc.Value)) error {
-		coll, err := collection(ctx, true)
+		tx, err := q.store.ReadTx(ctx)
+		if err != nil {
+			return err
+		}
+		snapshotTx = tx
+		txCtx := tx.Context()
+		if snapEpoch, snapSeq, err = q.store.CommittedWatermark(txCtx); err != nil {
+			return err
+		}
+		coll, err := peekCollection(txCtx)
 		if err != nil {
 			return err
 		}
 		if coll == nil {
-			return nil // dataset has no materialised collection yet → empty
+			return nil
 		}
-		tx, err := coll.ReadTx(ctx)
-		if err != nil {
-			return err
-		}
-		snapshotColl, snapshotTx = coll, tx
-		return readWindow(tx.Context(), coll, combined, q.sort, q.limit, q.offset, func(id string, v *anyenc.Value) {
+		snapshotColl = coll
+		rerr := readWindow(txCtx, coll, combined, q.sort, q.limit, q.offset, func(id string, v *anyenc.Value) {
 			// Every row the read returned counts toward the cap,
 			// including one skipped below.
 			yielded++
@@ -616,6 +689,13 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 			}
 			yield(id, v)
 		})
+		if errors.Is(rerr, anystore.ErrCollectionNotFound) {
+			snapshotColl = nil
+			snapshotRows = nil
+			yielded = 0
+			return nil
+		}
+		return rerr
 	})
 	if err != nil {
 		return nil, err
@@ -625,7 +705,7 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 	var countErr error
 	if opts.IncludeTotal {
 		totalCount = 0
-		if snapshotTx != nil {
+		if snapshotTx != nil && snapshotColl != nil {
 			// Counted in the snapshot's read after the fence: the total
 			// describes exactly the rows the snapshot saw, and applies
 			// run on meanwhile. The snapshot asked for limit+1 rows.
@@ -670,7 +750,14 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 	if opts.IncludeTotal {
 		hasNext = int(q.offset)+len(snapshotRows) < totalCount
 	}
-	return &space.QueryResult{Initial: snapshotRows, Total: totalCount, HasNext: hasNext, Sub: sub}, nil
+	return &space.QueryResult{
+		Initial:    snapshotRows,
+		Total:      totalCount,
+		HasNext:    hasNext,
+		ApplySeq:   snapSeq,
+		StoreEpoch: snapEpoch,
+		Sub:        sub,
+	}, nil
 }
 
 // readWindow runs the window's read — limit+1 rows past the offset in
@@ -775,15 +862,21 @@ func (q *queryImpl) Iter(ctx context.Context) (space.Iterator, error) {
 // dataset the object's controller and the space do not have is
 // space.ErrDatasetUnknown.
 func (q *queryImpl) collection(ctx context.Context) (anystore.Collection, error) {
+	coll, _, err := q.resolveTarget(ctx)
+	return coll, err
+}
+
+func (q *queryImpl) resolveTarget(ctx context.Context) (coll anystore.Collection, ctrl *crdt.Controller, err error) {
 	if q.allObjects {
-		return resolveDatasetCollection(ctx, q.store, q.dataset)
+		coll, err = resolveDatasetCollection(ctx, q.store, q.dataset)
+		return coll, nil, err
 	}
-	coll, ctrl, err := resolveCollection(ctx, q.store, q.objectId, q.dataset)
+	coll, ctrl, err = resolveCollection(ctx, q.store, q.objectId, q.dataset)
 	q.rows = nil
 	if ctrl != nil {
 		q.rows = objectRows(ctrl, q.objectId, q.dataset)
 	}
-	return coll, err
+	return coll, ctrl, err
 }
 
 // resolveCollection is the dataset → any-store collection lookup

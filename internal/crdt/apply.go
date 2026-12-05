@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"math"
 	"strings"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -27,62 +28,82 @@ func opFieldHeads(op Op) []string {
 	return heads
 }
 
-// applyOp dispatches one op to its arena-parameterized handler. All
-// allocation goes through the provided arena (which comes from any-store's
-// DocBuffer pool when running inside a modifier, or from the Controller's
-// own arena in unit-test mode).
-func applyOp(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) {
+// applyOp dispatches one op to its arena-parameterized handler and returns
+// the landed paths (when changed is true).
+func applyOp(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp, bool) {
 	switch op.Type {
 	case OpSet:
-		applySet(arena, rec, ch, op)
+		return applySet(arena, rec, ch, op)
 	case OpUnset:
-		applyUnset(arena, rec, ch, op)
+		return applyUnset(arena, rec, ch, op)
 	case OpAddToSet:
-		applyAddToSet(arena, rec, ch, op)
+		if applyAddToSet(arena, rec, ch, op) {
+			return LandedOp{Type: OpAddToSet, Path: op.Path}, true
+		}
 	case OpPull:
-		applyPull(arena, rec, ch, op)
+		if applyPull(arena, rec, ch, op) {
+			return LandedOp{Type: OpPull, Path: op.Path}, true
+		}
 	case OpInc:
-		applyInc(arena, rec, ch, op)
+		if applyInc(arena, rec, ch, op) {
+			return LandedOp{Type: OpInc, Path: op.Path}, true
+		}
 	case OpIncGated:
-		applyIncGated(arena, rec, ch, op)
+		if applyIncGated(arena, rec, ch, op) {
+			return LandedOp{Type: OpIncGated, Path: op.Path}, true
+		}
 	case OpDelete:
 		// delete is handled at a higher level (buildModifier / applyDelete)
 		// because it replaces the whole record rather than mutating it.
 	}
+	return LandedOp{}, false
 }
 
 // ----------------------------------------------------------------------------
 // $set / $unset
 // ----------------------------------------------------------------------------
 
-func applySet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) {
+func applySet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp, bool) {
 	if len(op.Path) == 0 {
 		if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
-			return
+			return LandedOp{}, false
 		}
 		obj, _ := op.Payload.Object()
+		var keys []string
 		obj.Visit(func(k []byte, v *anyenc.Value) {
-			path := strings.Split(string(k), ".")
-			gatedSet(arena, rec, ch.VersionId, Op{Path: path, Payload: v})
+			key := string(k)
+			path := strings.Split(key, ".")
+			if gatedSet(arena, rec, ch.VersionId, Op{Path: path, Payload: v}) {
+				if keys == nil {
+					keys = make([]string, 0, obj.Len())
+				}
+				keys = append(keys, key)
+			}
 		})
-		return
+		if len(keys) == 0 {
+			return LandedOp{}, false
+		}
+		return LandedOp{Type: OpSet, MultiKeys: keys}, true
 	}
 	if op.Payload == nil {
-		return
+		return LandedOp{}, false
 	}
-	gatedSet(arena, rec, ch.VersionId, op)
+	if !gatedSet(arena, rec, ch.VersionId, op) {
+		return LandedOp{}, false
+	}
+	return LandedOp{Type: OpSet, Path: op.Path}, true
 }
 
-func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) {
+func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) bool {
 	path, value := op.Path, op.Payload
 	gate, subtree := gateVersion(rec, path)
 	if subtree == nil {
 		if gate >= version {
-			return
+			return false
 		}
 		setNested(arena, rec, path, cloneInto(arena, value))
 		SetRecordVersion(arena, rec, version, path...)
-		return
+		return true
 	}
 	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
 		oldVal: rec.Get(path...),
@@ -91,7 +112,7 @@ func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) 
 		ver:    version,
 	})
 	if !changed {
-		return
+		return false
 	}
 	if merged == nil {
 		unsetNested(arena, rec, path)
@@ -99,32 +120,46 @@ func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) 
 		setNested(arena, rec, path, merged)
 	}
 	setVersionNodeAt(arena, rec, mergedVer, path)
+	return true
 }
 
-func applyUnset(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) {
+func applyUnset(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp, bool) {
 	if len(op.Path) == 0 {
 		if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
-			return
+			return LandedOp{}, false
 		}
 		obj, _ := op.Payload.Object()
+		var keys []string
 		obj.Visit(func(k []byte, _ *anyenc.Value) {
-			path := strings.Split(string(k), ".")
-			gatedUnset(arena, rec, ch.VersionId, path)
+			key := string(k)
+			path := strings.Split(key, ".")
+			if gatedUnset(arena, rec, ch.VersionId, path) {
+				if keys == nil {
+					keys = make([]string, 0, obj.Len())
+				}
+				keys = append(keys, key)
+			}
 		})
-		return
+		if len(keys) == 0 {
+			return LandedOp{}, false
+		}
+		return LandedOp{Type: OpUnset, MultiKeys: keys}, true
 	}
-	gatedUnset(arena, rec, ch.VersionId, op.Path)
+	if !gatedUnset(arena, rec, ch.VersionId, op.Path) {
+		return LandedOp{}, false
+	}
+	return LandedOp{Type: OpUnset, Path: op.Path}, true
 }
 
-func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path []string) {
+func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path []string) bool {
 	gate, subtree := gateVersion(rec, path)
 	if subtree == nil {
 		if gate >= version {
-			return
+			return false
 		}
 		unsetNested(arena, rec, path)
 		SetRecordVersion(arena, rec, version, path...)
-		return
+		return true
 	}
 	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
 		oldVal: rec.Get(path...),
@@ -132,7 +167,7 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 		ver:    version,
 	})
 	if !changed {
-		return
+		return false
 	}
 	if merged == nil {
 		unsetNested(arena, rec, path)
@@ -140,6 +175,7 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 		setNested(arena, rec, path, merged)
 	}
 	setVersionNodeAt(arena, rec, mergedVer, path)
+	return true
 }
 
 type mergeInput struct {
@@ -245,65 +281,72 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 // $addToSet / $pull (commutative, _ver NOT updated)
 // ----------------------------------------------------------------------------
 
-func applyAddToSet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) {
+func applyAddToSet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) bool {
 	if len(op.Path) == 0 || op.Payload == nil {
-		return
+		return false
 	}
 	if GetRecordVersion(rec, op.Path...) >= ch.VersionId {
-		return
+		return false
 	}
 	if existing := rec.Get(op.Path...); existing != nil && existing.Type() != anyenc.TypeArray {
-		return
+		return false
 	}
-	addToSet(arena, rec, op.Path, cloneInto(arena, op.Payload))
+	return addToSet(arena, rec, op.Path, cloneInto(arena, op.Payload))
 }
 
-func applyPull(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) {
+func applyPull(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) bool {
 	if len(op.Path) == 0 || op.Payload == nil {
-		return
+		return false
 	}
 	if GetRecordVersion(rec, op.Path...) >= ch.VersionId {
-		return
+		return false
 	}
 	if existing := rec.Get(op.Path...); existing != nil && existing.Type() != anyenc.TypeArray {
-		return
+		return false
 	}
-	pullFromSet(arena, rec, op.Path, op.Payload)
+	return pullFromSet(arena, rec, op.Path, op.Payload)
 }
 
 // ----------------------------------------------------------------------------
 // $inc / $incGated
 // ----------------------------------------------------------------------------
 
-func applyInc(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) {
+func applyInc(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) bool {
 	if len(op.Path) == 0 || op.Payload == nil || op.Payload.Type() != anyenc.TypeNumber {
-		return
+		return false
 	}
 	if GetRecordVersion(rec, op.Path...) >= ch.VersionId {
-		return
+		return false
 	}
-	if existing := rec.Get(op.Path...); existing != nil && existing.Type() != anyenc.TypeNumber {
-		return
+	existing := rec.Get(op.Path...)
+	if existing != nil && existing.Type() != anyenc.TypeNumber {
+		return false
 	}
 	delta := op.Payload.GetFloat64()
 	cur := getNumber(rec, op.Path)
-	setNested(arena, rec, op.Path, arena.NewNumberFloat64(cur+delta))
+	next := cur + delta
+	if existing != nil && next == cur && math.Signbit(next) == math.Signbit(cur) {
+		return false
+	}
+	setNested(arena, rec, op.Path, arena.NewNumberFloat64(next))
+	return true
 }
 
-func applyIncGated(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) {
+func applyIncGated(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) bool {
 	if len(op.Path) == 0 || op.Payload == nil || op.Payload.Type() != anyenc.TypeNumber {
-		return
+		return false
 	}
 	if GetRecordVersion(rec, op.Path...) >= ch.VersionId {
-		return
+		return false
 	}
 	if existing := rec.Get(op.Path...); existing != nil && existing.Type() != anyenc.TypeNumber {
-		return
+		return false
 	}
 	delta := op.Payload.GetFloat64()
 	cur := getNumber(rec, op.Path)
 	setNested(arena, rec, op.Path, arena.NewNumberFloat64(cur+delta))
 	SetRecordVersion(arena, rec, ch.VersionId, op.Path...)
+	return true
 }
 
 // ----------------------------------------------------------------------------
@@ -482,35 +525,36 @@ func unsetNested(arena *anyenc.Arena, record *anyenc.Value, path []string) {
 	parent.Del(leaf)
 }
 
-func addToSet(arena *anyenc.Arena, record *anyenc.Value, path []string, value *anyenc.Value) {
+func addToSet(arena *anyenc.Arena, record *anyenc.Value, path []string, value *anyenc.Value) bool {
 	parent, leaf := walkParent(arena, record, path)
 	arr := parent.Get(leaf)
 	if arr == nil || arr.Type() != anyenc.TypeArray {
 		fresh := arena.NewArray()
 		fresh.SetArrayItem(0, value)
 		parent.Set(leaf, fresh)
-		return
+		return true
 	}
 	items, _ := arr.Array()
 	for _, it := range items {
 		if anyencutil.Equal(it, value) {
-			return
+			return false
 		}
 	}
 	arr.SetArrayItem(len(items), value)
+	return true
 }
 
-func pullFromSet(arena *anyenc.Arena, record *anyenc.Value, path []string, value *anyenc.Value) {
+func pullFromSet(arena *anyenc.Arena, record *anyenc.Value, path []string, value *anyenc.Value) bool {
 	if len(path) == 0 {
-		return
+		return false
 	}
 	parent, leaf := walkParentReadOnly(record, path)
 	if parent == nil {
-		return
+		return false
 	}
 	arr := parent.Get(leaf)
 	if arr == nil || arr.Type() != anyenc.TypeArray {
-		return
+		return false
 	}
 	items, _ := arr.Array()
 	kept := make([]*anyenc.Value, 0, len(items))
@@ -520,13 +564,14 @@ func pullFromSet(arena *anyenc.Arena, record *anyenc.Value, path []string, value
 		}
 	}
 	if len(kept) == len(items) {
-		return
+		return false
 	}
 	fresh := arena.NewArray()
 	for i, it := range kept {
 		fresh.SetArrayItem(i, it)
 	}
 	parent.Set(leaf, fresh)
+	return true
 }
 
 func walkParentReadOnly(record *anyenc.Value, path []string) (*anyenc.Value, string) {

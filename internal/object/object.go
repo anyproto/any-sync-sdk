@@ -1397,9 +1397,14 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 		for start := 0; start < len(items) && fatalErr == nil; {
 			end := min(start+ReplayBatchChunk, len(items))
 			prepared := make([]preparedItem, 0, end-start)
+			chunkCodecs := make([]*Codec, 0, end-start)
+			chunkRawLens := make([]int, 0, end-start)
 			for k := start; k < end; k++ {
-				p := prepareReplayItem(NewCodec(), items[k], positions[k])
+				c := AcquireCodec()
+				p := prepareReplayItem(c, items[k], positions[k])
 				prepared = append(prepared, p)
+				chunkCodecs = append(chunkCodecs, c)
+				chunkRawLens = append(chunkRawLens, len(items[k].raw))
 				if p.decodeErr == nil && o.isCatalogChange(p.decoded.Dataset) {
 					break
 				}
@@ -1408,6 +1413,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 			if len(prepared) == 1 {
 				items[start] = nil
 				applyPreparedSingle(prepared[0])
+				ReleaseCodec(chunkCodecs[0], chunkRawLens[0])
 				start = actualEnd
 				continue
 			}
@@ -1519,6 +1525,9 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 				for i := range deferredApplies {
 					o.afterApply(notifyCtx, o, &deferredApplies[i].ch, &deferredApplies[i].res)
 				}
+			}
+			for i, c := range chunkCodecs {
+				ReleaseCodec(c, chunkRawLens[i])
 			}
 			if batchErr != nil {
 				fatalErr = batchErr

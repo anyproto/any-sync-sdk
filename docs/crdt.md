@@ -85,10 +85,11 @@ the given value — the highest `_applySeq` the caller read. The check runs
 under the object's write lock, which every local write and every synced
 apply takes, so nothing lands between it and the write. A dataset that
 changed is `ErrPreconditionFailed` with nothing written. When non-zero,
-`ModifyResult.ApplySeq` is the `_applySeq` the write stamped — the value for
+`ModifyResult.ApplySeq` is the `_applySeq` the write allocated — the value for
 the next conditional write against its result; when `ModifyResult.ApplySeq == 0`
-(nothing landed, so the dataset's `_applySeq` did not advance), keep the
-previous `ApplySeq` token rather than passing `0`. Otherwise take the value
+(nothing mutated in storage, including on any shared `objects` row, so the
+dataset's `_applySeq` did not advance), keep the previous `ApplySeq` token
+rather than passing `0`. Otherwise take the value
 from a read that includes
 tombstones (`ProjectionOpts{IncludeDeleted: true}`): `Snapshot` and
 `Subscribe` skip them, so a value read there stays below a later delete's

@@ -16,10 +16,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/handler"
+	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/subscribe"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // sharedDatasetStore boots a store whose catalog holds one shared
@@ -508,4 +511,161 @@ func TestGeneration_RefreshesAfterPurgeSpaceMeta(t *testing.T) {
 	require.NotEmpty(t, gen2)
 	assert.NotEqual(t, gen1, gen2, "Generation must mint a new epoch after PurgeSpaceMeta")
 	assert.Equal(t, gen2, store.CachedStoreEpoch())
+}
+
+func TestSharedDataset_PurgeAndReconcileKeyedRemovalAboveSnapshotWatermark(t *testing.T) {
+	snapshotObj1 := func(t *testing.T, ctx context.Context, store *Store, dataset string) (uint64, int) {
+		t.Helper()
+		coll, err := store.keyedCollection(ctx, dataset)
+		require.NoError(t, err)
+		tx, err := store.ReadTx(ctx)
+		require.NoError(t, err)
+		defer func() { _ = tx.Commit() }()
+		_, w, err := store.CommittedWatermark(tx.Context())
+		require.NoError(t, err)
+		rows, err := coll.Find(crdt.KeyedRows("obj1")).Count(tx.Context())
+		require.NoError(t, err)
+		return w, rows
+	}
+
+	waitEv := func(t *testing.T, sub *subscribe.Sub) space.SubscriptionEvent {
+		t.Helper()
+		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ev, werr := sub.Events().WaitOne(wctx)
+		require.NoError(t, werr)
+		return ev
+	}
+
+	t.Run("purge_window", func(t *testing.T) {
+		ctx, store, samples, _ := sharedDatasetStore(t)
+		require.NoError(t, store.EnsureApplySeq(ctx))
+		c1, err := store.newController(ctx, "obj1")
+		require.NoError(t, err)
+		writeTitle(t, ctx, c1, "obj1", samples, "r1", "v1", "one")
+
+		coll, err := store.keyedCollection(ctx, samples)
+		require.NoError(t, err)
+		sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+
+		var snapW uint64
+		var snapRows int
+		store.SetPurgeHook(func(hctx context.Context, objectId string) {
+			if objectId == "obj1" && snapRows == 0 {
+				snapW, snapRows = snapshotObj1(t, hctx, store, samples)
+			}
+		})
+		require.NoError(t, store.purgeObject(ctx, "obj1"))
+		require.Equal(t, 1, snapRows)
+
+		ev := waitEv(t, sub)
+		require.Len(t, ev.Removed, 1)
+		assert.Greater(t, ev.ApplySeq, snapW, "keyed removal must carry ApplySeq strictly above mid-purge snapshot watermark")
+		assert.NotEmpty(t, ev.StoreEpoch)
+	})
+
+	t.Run("reconcile_after_interrupted_reclaim", func(t *testing.T) {
+		ctx, store, samples, _ := sharedDatasetStore(t)
+		require.NoError(t, store.EnsureApplySeq(ctx))
+		c1, err := store.newController(ctx, "obj1")
+		require.NoError(t, err)
+		writeTitle(t, ctx, c1, "obj1", samples, "r1", "v1", "one")
+
+		shared, err := store.SharedObjects(ctx)
+		require.NoError(t, err)
+		metaColl, err := store.metaCollection(ctx)
+		require.NoError(t, err)
+		tx, err := store.db.WriteTx(ctx)
+		require.NoError(t, err)
+		_, err = store.purgeRowInTx(tx.Context(), shared, metaColl, "obj1")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+
+		snapW, snapRows := snapshotObj1(t, ctx, store, samples)
+		require.Equal(t, 1, snapRows)
+		coll, err := store.keyedCollection(ctx, samples)
+		require.NoError(t, err)
+		sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+
+		require.NoError(t, store.PurgeObjects(ctx, []string{"obj1"}))
+		ev := waitEv(t, sub)
+		require.Len(t, ev.Removed, 1)
+		assert.Greater(t, ev.ApplySeq, snapW, "reconcile keyed removal must carry ApplySeq strictly above snapshot watermark")
+		assert.NotEmpty(t, ev.StoreEpoch)
+	})
+
+	t.Run("reindex_wipe", func(t *testing.T) {
+		ctx, store, samples, _ := sharedDatasetStore(t)
+		require.NoError(t, store.EnsureApplySeq(ctx))
+		c1, err := store.newController(ctx, "obj1")
+		require.NoError(t, err)
+		writeTitle(t, ctx, c1, "obj1", samples, "r1", "v1", "one")
+
+		snapW, snapRows := snapshotObj1(t, ctx, store, samples)
+		require.Equal(t, 1, snapRows)
+		coll, err := store.keyedCollection(ctx, samples)
+		require.NoError(t, err)
+		sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+
+		_, err = store.wipeMaterializedForReindex(ctx, "obj1", c1)
+		require.NoError(t, err)
+		ev := waitEv(t, sub)
+		require.Len(t, ev.Removed, 1)
+		assert.Greater(t, ev.ApplySeq, snapW, "reindex wipe keyed removal must carry non-zero ApplySeq above snapshot watermark")
+		assert.NotEmpty(t, ev.StoreEpoch)
+	})
+}
+
+func TestReadTracking_ZeroLandedSelfFrontierAdvancesStateSeq(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, t.TempDir()+"/readseq.db", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	tracked := []handler.Type{{Id: "t", Name: "T", Datasets: []handler.Dataset{{
+		Name: "msgs", DataVersion: "msgs-v1", Handler: handler.DefaultHandler{}, Schema: handler.Schema{Dynamic: true},
+		ReadTracking: &handler.ReadTracking{
+			Classify: func(*handler.ChangeCtx, *handler.RecordChange) handler.ReadClassification {
+				return handler.ReadClassification{Track: true, Tags: []string{"m"}}
+			},
+		},
+	}}}}
+	s := NewStore(StoreConfig{App: &anysyncx.App{}, DB: db, SpaceId: "spaceA", ExtTypes: tracked})
+	t.Cleanup(func() { _ = s.Close() })
+	s.selfIdentity = "self"
+	require.NoError(t, s.EnsureApplySeq(ctx))
+	ctrl, err := s.newController(ctx, "obj")
+	require.NoError(t, err)
+
+	a := &anyenc.Arena{}
+	apply := func(changeId, creator string, ver crdt.VersionId, prev ...string) crdt.ApplyResult {
+		res, aerr := ctrl.ApplyChangeWithResult(ctx, crdt.Change{
+			ObjectId: "obj", Dataset: "msgs", ChangeId: changeId, VersionId: ver, Creator: creator, DataVersion: "msgs-v1",
+			PrevIds: prev, Route: crdt.RouteSynced,
+			Records: []crdt.RecordChange{{Id: "r1", Upsert: len(prev) == 0, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"text"}, Payload: a.NewString(changeId)}}}},
+		})
+		require.NoError(t, aerr)
+		return res
+	}
+
+	res1 := apply("c1", "self", "v5")
+	require.NotZero(t, res1.ApplySeq)
+	rows, err := s.ReadState().ChangedSince(ctx, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	seq1 := rows[0].StateSeq
+
+	// Zero-landed self change advances the frontier and allocates a fresh StateSeq.
+	res2 := apply("c2", "self", "v2", "c1")
+	assert.Zero(t, res2.ApplySeq)
+	rows, err = s.ReadState().ChangedSince(ctx, seq1, 0)
+	require.NoError(t, err)
+	assert.Len(t, rows, 1)
+
+	// Zero-landed remote change creates no unread entry.
+	res3 := apply("c3", "peer", "v1", "c2")
+	assert.Zero(t, res3.ApplySeq)
+	entries, _, err := s.ReadState().UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries)
 }

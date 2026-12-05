@@ -222,10 +222,10 @@ type TombstoneAbsorber interface {
 // ObjectStamper is an optional interface for the handler of a SHARED
 // dataset (row id = ObjectId, see SharedCollections). StampObject runs
 // once per applied synced change on any OTHER dataset of the same
-// object — inside the apply tx, after the change's records landed, and
-// only when the change wrote something: a record materialized, an op
-// applied, or a tombstone was written (a fully rejected change stamps
-// nothing, matching the handler's own BeforeModify gate). Ops queued
+// object — inside the apply tx, after the change's records ran, and
+// whenever at least one record created, deleted, or had an op accepted
+// by BeforeModify (or on a synced route that skips hooks; a fully
+// rejected change stamps nothing). Ops queued
 // on sink via Derive/DeriveOnce are applied to the object's row in the
 // stamper's dataset with the triggering change's VersionId, so the row
 // carries the "object changed" marks (modifiedAt / modifiedBy) that

@@ -475,7 +475,7 @@ func (s *Store) wipeMaterializedForReindex(ctx context.Context, objectId string,
 		// Told to live queries: a reader across objects holds these
 		// rows without having loaded the object, and the replay re-adds
 		// the ones it rebuilds.
-		if err := s.deleteKeyedRows(ctx, dataset, objectId); err != nil {
+		if err := s.deleteKeyedRowsForCtrl(ctx, dataset, objectId, ctrl); err != nil {
 			return nil, fmt.Errorf("spaceobjects: reindex clear %s rows of %s: %w", dataset, objectId, err)
 		}
 	}

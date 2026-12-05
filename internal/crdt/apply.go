@@ -28,8 +28,7 @@ func opFieldHeads(op Op) []string {
 	return heads
 }
 
-// applyOp dispatches one op to its arena-parameterized handler and returns
-// the landed paths (when changed is true).
+// applyOp dispatches one op to its arena-parameterized handler and reports whether it landed.
 func applyOp(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp, bool) {
 	switch op.Type {
 	case OpSet:

@@ -866,6 +866,7 @@ func (q *queryImpl) collection(ctx context.Context) (anystore.Collection, error)
 	return coll, err
 }
 
+// resolveTarget resolves the underlying collection, controller, and per-object row filter for q.
 func (q *queryImpl) resolveTarget(ctx context.Context) (coll anystore.Collection, ctrl *crdt.Controller, err error) {
 	if q.allObjects {
 		coll, err = resolveDatasetCollection(ctx, q.store, q.dataset)

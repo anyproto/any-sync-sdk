@@ -650,7 +650,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
 			if !ch.Route.runsCreateModify() {
-				if ch.IsSynced() && !isZeroIncOp(*op) {
+				if ch.IsSynced() {
 					m.stampEligible = true
 				}
 				if lop, ok := applyOp(a, existing, *ch, *op); ok {
@@ -697,7 +697,7 @@ func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *
 
 	err := m.handler.BeforeModify(ctx, m.rec, op, m.sink)
 	if err == nil {
-		if m.ch.IsSynced() && !isZeroIncOp(*op) {
+		if m.ch.IsSynced() {
 			m.stampEligible = true
 		}
 		if lop, ok := applyOp(a, existing, *m.ch, *op); ok {
@@ -733,13 +733,6 @@ func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *
 		m.landedOps = append(m.landedOps, lop)
 		m.wrote = true
 	}
-}
-
-func isZeroIncOp(op Op) bool {
-	if op.Type != OpInc {
-		return false
-	}
-	return op.Payload == nil || op.Payload.Type() != anyenc.TypeNumber || op.Payload.GetFloat64() == 0
 }
 
 // absorbTombstone runs the optional TombstoneAbsorber hook on synced routes.

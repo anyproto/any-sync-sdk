@@ -623,6 +623,24 @@ func PersistDeletionMark(ctx context.Context, coll anystore.Collection, mark Del
 	return err
 }
 
+// BumpMetaApplySeq advances mark.ObjectId's persisted applySeq watermark monotonically without altering deletion or cursor fields.
+func BumpMetaApplySeq(ctx context.Context, coll anystore.Collection, mark DeletionMark) error {
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		changed := false
+		if mark.ApplySeq > uint64(v.GetInt(metaApplySeqKey)) {
+			v.Set(metaApplySeqKey, a.NewNumberInt(int(mark.ApplySeq)))
+			changed = true
+		}
+		if mark.SpaceId != "" && v.GetString(metaSpaceIdKey) == "" {
+			v.Set(metaSpaceIdKey, a.NewString(mark.SpaceId))
+			changed = true
+		}
+		return v, changed, nil
+	})
+	_, err := coll.UpsertId(ctx, mark.ObjectId, mod)
+	return err
+}
+
 // MetaStatus reports whether a space-scoped per-object _meta row exists and carries the deletion mark.
 func MetaStatus(ctx context.Context, coll anystore.Collection, objectId, spaceId string) (exists, deleted bool, err error) {
 	doc, err := coll.FindId(ctx, objectId)

@@ -20,22 +20,6 @@ import (
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
-// gateFor returns the apply-time DataVersion gate for objectId. The
-// gate parses the change's DataVersion, asks the registry whether
-// each (typeId, shortId) is known, and parks the change when any is
-// missing. The legacy hardcoded handler-version strings (e.g.
-// "systemPropertyHandler-v1") parse-fail and are treated as
-// unconstrained — the gate lets them through.
-//
-// The gate also parks a change whose DATASET this controller has no
-// handler for (spec §8.2 persist-but-skip): either the schema hasn't
-// arrived yet (dataset unknown everywhere) or it arrived after this
-// controller was built (stale reg set). Both drain the same way — the
-// defs apply refreshes the catalog and notifies the drainer, which
-// evicts the stale controller before replay. Without the park, one
-// unknown-dataset change would stall the object's replay at its
-// AddSeq. Cost on the accept path: one immutable-map lookup + one
-// atomic snapshot load.
 // catalogChangeFor reports whether dataset changes on objectId can mutate type/bundle catalogs in afterApply.
 func (s *Store) catalogChangeFor(objectId string) func(dataset string) bool {
 	return func(dataset string) bool {
@@ -77,6 +61,7 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 	}
 }
 
+// gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied.
 func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate {
 	return func(ctx context.Context, ch *crdt.Change, raw []byte) (object.GateVerdict, error) {
 		allowSpaceRead := ctrl == nil || !ctrl.InBatch()
@@ -243,6 +228,7 @@ func (s *Store) afterApplyFor() object.AfterApply {
 		}
 
 		if s.engine != nil && s.engine.HasSubscribers() {
+			epoch := s.eventStoreEpoch(ctx)
 			if res != nil && len(res.Records) > 0 {
 				if hasAppliedWrites(res.Records) {
 					s.flushObjectStampsDataset(ctx, obj, ch.ObjectId, ch.Dataset)
@@ -251,7 +237,7 @@ func (s *Store) afterApplyFor() object.AfterApply {
 						postValue := s.appliedPostValueFor(ctx, obj, ch, res.Records)
 						ev := subscribe.BuildAppliedEvent(ch, res.Records, postValue)
 						ev.ApplySeq = applySeqOf(res)
-						ev.StoreEpoch = s.CachedStoreEpoch()
+						ev.StoreEpoch = epoch
 						if obj != nil {
 							ev.Source = obj
 						}
@@ -264,7 +250,7 @@ func (s *Store) afterApplyFor() object.AfterApply {
 				s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
 					rowIds, postValue := s.postValueFor(ctx, obj, ch, ids)
 					ev := subscribe.BuildEvent(ch, rowIds, nil, nil, postValue)
-					ev.StoreEpoch = s.CachedStoreEpoch()
+					ev.StoreEpoch = epoch
 					if obj != nil {
 						ev.Source = obj
 					}
@@ -396,6 +382,7 @@ func (s *Store) dispatchObjectStamps(ctx context.Context, d stampDispatch) {
 		return
 	}
 	traceIds := slices.Clone(d.ch.TraceIds)
+	epoch := s.eventStoreEpoch(ctx)
 	for _, st := range d.stamps {
 		s.emitObjectStamp(ctx, d.ctrl, stampEvent{
 			source:     d.source,
@@ -405,7 +392,7 @@ func (s *Store) dispatchObjectStamps(ctx context.Context, d stampDispatch) {
 			changeId:   d.ch.ChangeId,
 			traceIds:   traceIds,
 			applySeq:   d.applySeq,
-			storeEpoch: s.CachedStoreEpoch(),
+			storeEpoch: epoch,
 			stamp:      st,
 		})
 	}
@@ -527,6 +514,7 @@ func (s *Store) flushObjectStamps(ctx context.Context, ctrl *crdt.Controller, so
 }
 
 func (s *Store) emitCoalescedStampEntries(ctx context.Context, b coalescedStampBatch) {
+	epoch := s.eventStoreEpoch(ctx)
 	for _, entry := range b.entries {
 		entry := entry
 		st := entry.stamp
@@ -545,7 +533,7 @@ func (s *Store) emitCoalescedStampEntries(ctx context.Context, b coalescedStampB
 					objectId:   b.objectId,
 					versionId:  entry.versionId,
 					applySeq:   entry.applySeq,
-					storeEpoch: s.CachedStoreEpoch(),
+					storeEpoch: epoch,
 					stamp:      st,
 				}, pv), pv
 			}
@@ -578,7 +566,7 @@ func (s *Store) emitCoalescedStampEntries(ctx context.Context, b coalescedStampB
 				objectId:   b.objectId,
 				versionId:  entry.versionId,
 				applySeq:   entry.applySeq,
-				storeEpoch: s.CachedStoreEpoch(),
+				storeEpoch: epoch,
 				stamp:      crdt.ObjectStamp{Dataset: st.Dataset, RowId: st.RowId, Ops: ops},
 			}, pv), pv
 		})
@@ -933,7 +921,8 @@ func (s *Store) isRuntimeDatasetOwnerDeletedMode(ctx context.Context, dataset st
 // the row, and applies through the source object — bypassing the
 // gate so we don't immediately re-park.
 func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
-	codec := object.NewCodec()
+	codec := object.AcquireCodec()
+	defer object.ReleaseCodec(codec, len(row.Payload))
 	decoded, err := codec.Decode(row.Payload)
 	if err != nil {
 		return fmt.Errorf("drain: decode %s: %w", row.ChangeId, err)
@@ -985,9 +974,19 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 		return false
 	}
 	claimed := make([]object.ClaimedChange, 0, len(group))
+	codecs := make([]*object.Codec, 0, len(group))
+	rawLens := make([]int, 0, len(group))
+	defer func() {
+		for i, c := range codecs {
+			object.ReleaseCodec(c, rawLens[i])
+		}
+	}()
 	decodeFailed := false
 	for _, row := range group {
-		decoded, derr := object.NewCodec().Decode(row.Payload)
+		c := object.AcquireCodec()
+		codecs = append(codecs, c)
+		rawLens = append(rawLens, len(row.Payload))
+		decoded, derr := c.Decode(row.Payload)
 		if derr != nil {
 			decodeFailed = true
 			break
@@ -1079,11 +1078,19 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 						for _, row := range group[subStart:] {
 							_ = s.Unpark(ctx, row.ChangeId)
 						}
+						if totalCommitted > 0 {
+							s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+						}
+						return totalCommitted > 0
 					}
-					if totalCommitted > 0 {
-						s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+					if ctx.Err() != nil {
+						if totalCommitted > 0 {
+							s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+						}
+						return totalCommitted > 0
 					}
-					return totalCommitted > 0
+					doneSub = true
+					break
 				}
 				doneSub = true
 				break

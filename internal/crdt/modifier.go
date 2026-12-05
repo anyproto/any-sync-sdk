@@ -11,13 +11,19 @@ import (
 	"github.com/anyproto/any-store/v2/query"
 )
 
+type siblingKey struct {
+	dataset  string
+	recordId string
+}
+
 type recordApplyIn struct {
-	coll    anystore.Collection
-	handler Handler
-	ch      *Change
-	id      string
-	rc      *RecordChange
-	getter  func(dataset, id string) *anyenc.Value
+	coll          anystore.Collection
+	handler       Handler
+	ch            *Change
+	id            string
+	rc            *RecordChange
+	getter        func(dataset, id string) *anyenc.Value
+	projectedOnce map[siblingKey]struct{}
 }
 
 type recordApplyOut struct {
@@ -72,7 +78,7 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 		return out, nil
 	}
 	if len(sink.sibling) > 0 {
-		sibs, err := c.applySiblings(ctx, in.ch, sink.sibling)
+		sibs, err := c.applySiblings(ctx, in.ch, sink.sibling, in.projectedOnce)
 		if err != nil {
 			return out, err
 		}
@@ -82,13 +88,21 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 }
 
 // applySiblings runs each Sibling as its own UpsertId on the matching collection and returns the registered datasets touched.
-func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling) (touched []string, err error) {
+func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling, projectedOnce map[siblingKey]struct{}) (touched []string, err error) {
 	for i := range siblings {
 		sib := &siblings[i]
 		if _, ok := c.handlers[sib.Dataset]; !ok {
 			// Unknown dataset for this controller: silent skip
 			// (Sibling.Dataset wasn't registered).
 			continue
+		}
+		id := c.StoreId(sib.Dataset, sib.Record.Id)
+		if sib.Once && projectedOnce != nil {
+			key := siblingKey{dataset: sib.Dataset, recordId: id}
+			if _, dup := projectedOnce[key]; dup {
+				continue
+			}
+			projectedOnce[key] = struct{}{}
 		}
 		coll, err := c.collectionForWrite(ctx, sib.Dataset)
 		if err != nil {
@@ -97,7 +111,6 @@ func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []S
 		touched = append(touched, sib.Dataset)
 		mod := c.modifierPool.Get().(*recordModifier)
 		mod.setSibling(ch, sib)
-		id := c.StoreId(sib.Dataset, sib.Record.Id)
 		mod.id = id
 		mod.keyedObject = c.keyedObject(sib.Dataset)
 		op := sib.Record
@@ -416,6 +429,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 
 	if hasDelete(rc.Ops) {
 		if isTombstone(existing) {
+			m.absorbTombstone(existing)
 			if rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId) {
 				stampAddSeq(a, existing, ch.AddSeq)
 				stampApplySeq(a, existing, ch.ApplySeq)
@@ -480,6 +494,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		}
 		m.drainDerivedTo(a, existing, ch)
 	} else if isTombstone(existing) {
+		m.absorbTombstone(existing)
 		// Delete-wins: none of the ops land — the tombstone is sticky.
 		// Report the absorption so a local caller can tell it from a
 		// successful create; remote replays discard rejections. The
@@ -553,6 +568,17 @@ func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *
 	}
 	applyOp(a, existing, *m.ch, Op{Type: op.Type, Payload: kept})
 	m.wrote = true
+}
+
+// absorbTombstone runs the optional TombstoneAbsorber hook on synced routes.
+func (m *recordModifier) absorbTombstone(existing *anyenc.Value) {
+	if !m.ch.Route.runsCreateModify() {
+		return
+	}
+	if absorber, ok := m.handler.(TombstoneAbsorber); ok {
+		ctx := &ChangeCtx{Change: m.ch, Before: existing, Get: m.getter}
+		absorber.OnTombstoneAbsorbed(ctx, m.rec, m.sink)
+	}
 }
 
 // applySibling is the modifier path for a Sibling write — no handler, no

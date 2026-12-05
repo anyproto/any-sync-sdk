@@ -472,33 +472,16 @@ func (s *Store) postValueFor(ctx context.Context, obj *object.Object, ch *crdt.C
 func (s *Store) Drain(ctx context.Context) error {
 	s.drainMu.Lock()
 	defer s.drainMu.Unlock()
-	// Pointers: a row is too wide to sort by value.
-	var ready []*DetachedRow
+	var allRows []*DetachedRow
 	if err := s.IterDetached(ctx, func(row DetachedRow) bool {
-		all, err := s.allPendingKnown(ctx, row.Pending)
-		if err != nil || !all {
-			return true
-		}
-		// A row parked for a dataset that is STILL not registered
-		// anywhere (removed, or its schema never arrived) can't replay
-		// yet — skip before paying the payload decode. Retried when a
-		// later defs apply refreshes the catalog. Rows from older SDKs
-		// carry no dataset and take the decode path as before.
-		if row.Dataset != "" && !s.DatasetRegistered(row.Dataset) {
-			if s.isRuntimeDatasetOwnerDeleted(ctx, row.Dataset, row.Pending) {
-				_ = s.Unpark(ctx, row.ChangeId)
-			}
-			return true
-		}
-		ready = append(ready, &row)
+		allRows = append(allRows, &row)
 		return true
 	}); err != nil {
 		return err
 	}
-	// The collection iterates in change-id order, which is unrelated to
-	// the tree; the order id is the change's place in it. The change id
-	// breaks a tie, so the order is total.
-	slices.SortFunc(ready, func(a, b *DetachedRow) int {
+	// Sort in canonical per-object tree order before evaluating pending pairs
+	// so rows sharing a dependency see one consistent readiness verdict.
+	slices.SortFunc(allRows, func(a, b *DetachedRow) int {
 		if c := strings.Compare(a.ObjectId, b.ObjectId); c != 0 {
 			return c
 		}
@@ -507,6 +490,29 @@ func (s *Store) Drain(ctx context.Context) error {
 		}
 		return strings.Compare(a.ChangeId, b.ChangeId)
 	})
+	satMemo := make(map[types.DataVersionPair]bool, len(allRows))
+	dsMemo := make(map[string]bool)
+	var ready []*DetachedRow
+	for _, row := range allRows {
+		all, err := s.allPendingKnownMemo(ctx, row.Pending, satMemo)
+		if err != nil || !all {
+			continue
+		}
+		if row.Dataset != "" {
+			reg, cached := dsMemo[row.Dataset]
+			if !cached {
+				reg = s.DatasetRegistered(row.Dataset)
+				dsMemo[row.Dataset] = reg
+			}
+			if !reg {
+				if s.isRuntimeDatasetOwnerDeleted(ctx, row.Dataset, row.Pending) {
+					_ = s.Unpark(ctx, row.ChangeId)
+				}
+				continue
+			}
+		}
+		ready = append(ready, row)
+	}
 	drained := make(map[string]struct{}, len(ready))
 	for _, row := range ready {
 		if err := s.replayParked(ctx, *row); err != nil {
@@ -525,10 +531,25 @@ func (s *Store) Drain(ctx context.Context) error {
 // is in the registry or belongs to a deleted definition (peers seeing
 // a deletion in different orders converge once rebuilt). Empty pending -> true.
 func (s *Store) allPendingKnown(ctx context.Context, pending []types.DataVersionPair) (bool, error) {
+	return s.allPendingKnownMemo(ctx, pending, nil)
+}
+
+func (s *Store) allPendingKnownMemo(ctx context.Context, pending []types.DataVersionPair, memo map[types.DataVersionPair]bool) (bool, error) {
 	for _, p := range pending {
+		if memo != nil {
+			if ok, cached := memo[p]; cached {
+				if !ok {
+					return false, nil
+				}
+				continue
+			}
+		}
 		ok, err := s.definitionSatisfied(ctx, p)
 		if err != nil {
 			return false, err
+		}
+		if memo != nil {
+			memo[p] = ok
 		}
 		if !ok {
 			return false, nil
@@ -638,7 +659,14 @@ func (s *Store) restoreCachedDeferredOwners(ctx context.Context, skip map[string
 		return
 	}
 	owners, err := crdt.ReindexLocalOwners(ctx, s.db)
-	if err != nil || len(owners) == 0 {
+	if err != nil {
+		if ctx.Err() == nil {
+			storeLog.Warn("drain: list deferred local owners",
+				zap.String("spaceId", s.spaceId), zap.Error(err))
+		}
+		return
+	}
+	if len(owners) == 0 {
 		return
 	}
 	for _, owner := range owners {
@@ -663,6 +691,17 @@ func (s *Store) restoreDeferredIfPresent(ctx context.Context, obj *object.Object
 
 func (s *Store) restoreDeferredAfterDrain(ctx context.Context, obj *object.Object, objectId string) {
 	if s.db == nil || obj == nil {
+		return
+	}
+	probe, perr := crdt.ReadReindexLocalLeaves(ctx, s.db, objectId)
+	if perr != nil {
+		if ctx.Err() == nil {
+			storeLog.Warn("drain: read deferred local values",
+				zap.String("objectId", objectId), zap.Error(perr))
+		}
+		return
+	}
+	if len(probe) == 0 {
 		return
 	}
 	metaColl, merr := s.metaCollection(ctx)

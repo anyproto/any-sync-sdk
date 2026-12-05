@@ -104,6 +104,7 @@ type ChangeCtx struct {
 type Sibling struct {
 	Dataset string
 	Record  RecordChange
+	Once    bool
 }
 
 // Sink collects same-record derived ops and cross-dataset sibling writes
@@ -142,6 +143,16 @@ func (s *Sink) Project(dataset string, rec RecordChange) {
 	s.sibling = append(s.sibling, Sibling{Dataset: dataset, Record: rec})
 }
 
+// ProjectOnce queues rec unless a sibling for the same dataset and record id was already queued in this Change.
+func (s *Sink) ProjectOnce(dataset string, rec RecordChange) {
+	for i := range s.sibling {
+		if s.sibling[i].Dataset == dataset && s.sibling[i].Record.Id == rec.Id {
+			return
+		}
+	}
+	s.sibling = append(s.sibling, Sibling{Dataset: dataset, Record: rec, Once: true})
+}
+
 // reset clears both slices for pool reuse without releasing capacity.
 func (s *Sink) reset() {
 	for i := range s.derived {
@@ -178,6 +189,13 @@ type Handler interface {
 	// BeforeModify may run more than once for a multi-field op (combined probe, then per-key salvage on rejection), so implementations must be pure or write sink idempotently.
 	BeforeModify(ctx *ChangeCtx, rec *RecordChange, op *Op, sink *Sink) error
 	BeforeDelete(ctx *ChangeCtx, rec *RecordChange, sink *Sink) error
+}
+
+// TombstoneAbsorber is an optional Handler hook invoked when a synced RecordChange
+// is absorbed by an existing tombstone. Only Sink.Project / Sink.ProjectOnce is
+// honored; the tombstone itself stays immutable.
+type TombstoneAbsorber interface {
+	OnTombstoneAbsorbed(ctx *ChangeCtx, rec *RecordChange, sink *Sink)
 }
 
 // ObjectStamper is an optional interface for the handler of a SHARED

@@ -783,15 +783,20 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	landed := false
 	touched := make([]string, 1, 3)
 	touched[0] = ch.Dataset
+	var projectedOnce map[siblingKey]struct{}
+	if len(ch.Records) > 1 {
+		projectedOnce = make(map[siblingKey]struct{}, 2)
+	}
 	for i := range ch.Records {
 		id := resolvedIds[i]
 		recOut, err := c.applyRecordChange(txCtx, recordApplyIn{
-			coll:    coll,
-			handler: handler,
-			ch:      &ch,
-			id:      id,
-			rc:      &ch.Records[i],
-			getter:  getter,
+			coll:          coll,
+			handler:       handler,
+			ch:            &ch,
+			id:            id,
+			rc:            &ch.Records[i],
+			getter:        getter,
+			projectedOnce: projectedOnce,
 		})
 		if err != nil {
 			_ = tx.Rollback()

@@ -862,7 +862,7 @@ func TestReadState_RawTxRollbackInvalidatesCachedSweptHeads(t *testing.T) {
 	assert.Empty(t, entries, "replayed pending head after raw tx rollback must still sweep r1")
 }
 
-func TestReadState_WarmClosureSurvivesConcurrentReaderAndSupersede(t *testing.T) {
+func TestReadState_WarmCacheSurvivesConcurrentReaderSupersedeAndSelfAdvance(t *testing.T) {
 	f := newFixture(t)
 	const n = 2_000
 	id := func(i int) string { return fmt.Sprintf("c%05d", i) }
@@ -874,11 +874,16 @@ func TestReadState_WarmClosureSurvivesConcurrentReaderAndSupersede(t *testing.T)
 		}
 		f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
 	}
-	_, err := f.SeedFrontier(ctx, "obj", []string{id(n - 1)})
+	head := id(n - 1)
+	_, err := f.SeedFrontier(ctx, "obj", []string{head})
+	require.NoError(t, err)
+	f.changes["old"] = fakeChange{prev: []string{id(10)}, v: ver(10) + "5"}
+	f.track(t, mkTrack("obj", "old", ver(10)+"5", []string{id(10)}, "message"))
+	_, err = f.MarkRead(ctx, "obj", []string{head})
 	require.NoError(t, err)
 	f.track(t, mkTrack("obj", id(1), ver(1), []string{id(0)}, "message"))
 
-	// Concurrent committed-state reader during an open WriteTx keeps the warm closure.
+	// Concurrent committed-state reader during an open WriteTx keeps both closure and swept heads.
 	f.resolves = 0
 	f.changes["m0"] = fakeChange{prev: []string{id(n - 2)}, v: ver(n-2) + "5"}
 	require.NoError(t, f.WriteTx(ctx, func(txCtx context.Context) error {
@@ -888,10 +893,12 @@ func TestReadState_WarmClosureSurvivesConcurrentReaderAndSupersede(t *testing.T)
 		_, _, err := f.UnreadEntries(ctx, "obj")
 		return err
 	}))
+	_, err = f.MarkRead(ctx, "obj", []string{head})
+	require.NoError(t, err)
 	f.track(t, mkTrack("obj", id(2), ver(2), []string{id(1)}, "message"))
 	assert.Zero(t, f.resolves)
 
-	// Keyed supersede keeps the warm closure intact.
+	// Keyed supersede keeps the warm closure and swept heads intact.
 	f.changes["k1"] = fakeChange{prev: []string{id(n - 2)}, v: ver(n-2) + "6"}
 	f.changes["k2"] = fakeChange{prev: []string{"k1"}, v: ver(n-2) + "7"}
 	tk1 := mkTrack("obj", "k1", ver(n-2)+"6", []string{id(n - 2)}, "message")
@@ -903,15 +910,36 @@ func TestReadState_WarmClosureSurvivesConcurrentReaderAndSupersede(t *testing.T)
 	f.resolves = 0
 	f.track(t, mkTrack("obj", id(3), ver(3), []string{id(2)}, "message"))
 	assert.Zero(t, f.resolves)
+
+	// Self-authored advances expand in place when their parents are known, so a concurrent incoming change costs 0 lookups.
+	f.resolves = 0
+	curHead := head
+	for r := 0; r < 5; r++ {
+		for k := 0; k < 3; k++ {
+			sid := fmt.Sprintf("self-%d-%d", r, k)
+			sv := fmt.Sprintf("v%05d0", n+r*10+k)
+			f.changes[sid] = fakeChange{prev: []string{curHead}, v: sv}
+			self := mkTrack("obj", sid, sv, []string{curHead}, "message")
+			self.SelfAuthored = true
+			f.track(t, self)
+			curHead = sid
+		}
+		incId := fmt.Sprintf("inc-%d", r)
+		incV := fmt.Sprintf("v%05d0", n+r*10+5)
+		f.changes[incId] = fakeChange{prev: []string{head}, v: incV}
+		f.track(t, mkTrack("obj", incId, incV, []string{head}, "message"))
+	}
+	assert.Zero(t, f.resolves)
 }
 
-func TestReadState_ClosureTrimsAboveCapAndTwoCappedObjectsCoexist(t *testing.T) {
+func TestReadState_ClosureSlackAndRebuildAboveCap(t *testing.T) {
 	f := newFixture(t)
 	const n = 130_000
+	rounds := maxObjectClosureSlack + 16
 	id := func(p string, i int) string { return fmt.Sprintf("%s%07d", p, i) }
 	ver := func(i int) string { return fmt.Sprintf("v%07d0", i) }
 	for _, p := range []string{"a", "b"} {
-		for i := 0; i < n+5; i++ {
+		for i := 0; i < n+rounds+5; i++ {
 			var prev []string
 			if i > 0 {
 				prev = []string{id(p, i-1)}
@@ -932,39 +960,55 @@ func TestReadState_ClosureTrimsAboveCapAndTwoCappedObjectsCoexist(t *testing.T) 
 	}
 	assert.Zero(t, f.resolves)
 
-	// Above maxObjectClosureNodes, MarkRead trims from the bottom instead of dropping the 128k closure.
+	// Fill closure "a" to maxObjectClosureNodes, then advance past maxObjectClosureSlack to exercise slack carry and rebuild.
 	f.track(t, mkTrack("a", id("a", 1), ver(1), []string{id("a", 0)}, "message"))
 	f.resolves = 0
-	for j := 0; j < 3; j++ {
+	for j := 0; j < 20; j++ {
 		hd := id("a", n+j)
 		f.track(t, mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message"))
 		_, err := f.MarkRead(ctx, "a", []string{hd})
 		require.NoError(t, err)
 		f.track(t, mkTrack("a", id("a", 2+j), ver(2+j), []string{id("a", 1+j)}, "message"))
-		assert.LessOrEqual(t, len(f.closures["a"].ancestors), maxObjectClosureNodes)
+		require.LessOrEqual(t, len(f.closures["a"].ancestors), maxObjectClosureNodes+maxObjectClosureSlack)
 	}
-	assert.Less(t, f.resolves, 10_000, "trimmed closure walks only the tail below 128k, not the full 130k chain")
+	assert.Less(t, f.resolves, 50_000, "marks within slack reuse the 128k closure without rebuilding")
 
-	// Self-authored advances at the cap keep closure bounded without O(K) re-resolves or fringe bloat.
-	f.resolves = 0
-	for j := 3; j < 23; j++ {
+	for j := 20; j < rounds; j++ {
 		hd := id("a", n+j)
-		f.changes[hd] = fakeChange{prev: []string{id("a", n+j-1)}, v: ver(n + j)}
-		self := mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message")
-		self.SelfAuthored = true
-		f.track(t, self)
-		// Late ancestor inside the top 128k window costs only 1 resolve for hd (no O(K) re-resolve).
-		f.track(t, mkTrack("a", id("a", n-100+j), ver(n-100+j), []string{id("a", n-101+j)}, "message"))
-		assert.LessOrEqual(t, len(f.closures["a"].ancestors), maxObjectClosureNodes)
+		f.track(t, mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message"))
+		_, err := f.MarkRead(ctx, "a", []string{hd})
+		require.NoError(t, err)
+		f.track(t, mkTrack("a", id("a", 2+j), ver(2+j), []string{id("a", 1+j)}, "message"))
+		require.LessOrEqual(t, len(f.closures["a"].ancestors), maxObjectClosureNodes+maxObjectClosureSlack)
 	}
-	assert.LessOrEqual(t, f.resolves, 25, "each interleaved self-advance at cap resolves only the new head")
 
-	for j := 23; j < 523; j++ {
-		hd := id("a", n+j)
-		f.changes[hd] = fakeChange{prev: []string{id("a", n+j-1)}, v: ver(n + j)}
-		self := mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message")
-		self.SelfAuthored = true
-		f.track(t, self)
+	// Verify exact answers after the post-slack rebuild: ancestors inside and below the closure are read, concurrent branches are unread.
+	f.track(t, mkTrack("a", id("a", n-500), ver(n-500), []string{id("a", n-501)}, "message"))
+	f.track(t, mkTrack("a", id("a", 500), ver(500), []string{id("a", 499)}, "message"))
+	f.changes["branch-top"] = fakeChange{prev: []string{id("a", n-500)}, v: ver(n-500) + "x"}
+	f.changes["branch-deep"] = fakeChange{prev: []string{id("a", 500)}, v: ver(500) + "x"}
+	f.track(t, mkTrack("a", "branch-top", ver(n-500)+"x", []string{id("a", n-500)}, "message"))
+	f.track(t, mkTrack("a", "branch-deep", ver(500)+"x", []string{id("a", 500)}, "message"))
+
+	entries, _, err := f.UnreadEntries(ctx, "a")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"branch-deep", "branch-top"}, entryIds(entries))
+	assert.LessOrEqual(t, f.cachedNodes, maxCachedNodes)
+
+	// An unexpanded frontier head whose parents exceed slack must set floorV to its resolved version, never "\xff".
+	f.ClearCache()
+	f.track(t, mkTrack("b", id("b", n-maxObjectClosureNodes+1), ver(n-maxObjectClosureNodes+1), []string{id("b", n-maxObjectClosureNodes)}, "message"))
+	require.Empty(t, f.closures["b"].floorV)
+	wideParents := make([]string, 0, maxObjectClosureSlack+2)
+	for k := 0; k < maxObjectClosureSlack+2; k++ {
+		pid := fmt.Sprintf("wp-%03d", k)
+		f.changes[pid] = fakeChange{prev: []string{id("b", 0)}, v: ver(1)}
+		wideParents = append(wideParents, pid)
 	}
-	assert.LessOrEqual(t, len(f.closures["a"].inFringe), 4, "superseded unexpanded heads are evicted as orphans")
+	f.changes["wide-head"] = fakeChange{prev: wideParents, v: ver(n + 100)}
+	_, err = f.MarkRead(ctx, "b", []string{id("b", n-1), "wide-head"})
+	require.NoError(t, err)
+	f.track(t, mkTrack("b", id("b", 1), ver(1), []string{id("b", 0)}, "message"))
+	require.NotNil(t, f.closures["b"])
+	assert.Equal(t, ver(n+100), f.closures["b"].floorV)
 }

@@ -27,10 +27,11 @@ type recordApplyIn struct {
 }
 
 type recordApplyOut struct {
-	rejections []OpRejection
-	derived    []Op
-	siblings   []string
-	wrote      bool
+	rejections    []OpRejection
+	derived       []Op
+	siblings      []string
+	projectedOnce map[siblingKey]struct{}
+	wrote         bool
 }
 
 // applyRecordChange applies one RecordChange, drains Sink.Derive, and commits Sink.Project siblings (dropping queued siblings if the record handler rejects the record).
@@ -54,7 +55,8 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 		_, err = in.coll.UpdateId(ctx, in.id, mod)
 		if errors.Is(err, anystore.ErrDocNotFound) {
 			return recordApplyOut{
-				rejections: []OpRejection{{OpIndex: -1, RecordId: in.id, Err: ErrStrictSkipAbsent}},
+				rejections:    []OpRejection{{OpIndex: -1, RecordId: in.id, Err: ErrStrictSkipAbsent}},
+				projectedOnce: in.projectedOnce,
 			}, nil
 		}
 	}
@@ -70,25 +72,28 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 	}
 
 	out = recordApplyOut{
-		rejections: mod.takeRejections(),
-		derived:    mod.takeDerived(),
-		wrote:      mod.wrote,
+		rejections:    mod.takeRejections(),
+		derived:       mod.takeDerived(),
+		projectedOnce: in.projectedOnce,
+		wrote:         mod.wrote,
 	}
 	if mod.recordErr() != nil {
 		return out, nil
 	}
 	if len(sink.sibling) > 0 {
-		sibs, err := c.applySiblings(ctx, in.ch, sink.sibling, in.projectedOnce)
+		sibs, nextOnce, err := c.applySiblings(ctx, in.ch, sink.sibling, in.projectedOnce)
 		if err != nil {
 			return out, err
 		}
 		out.siblings = sibs
+		out.projectedOnce = nextOnce
 	}
 	return out, nil
 }
 
 // applySiblings runs each Sibling as its own UpsertId on the matching collection and returns the registered datasets touched.
-func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling, projectedOnce map[siblingKey]struct{}) (touched []string, err error) {
+func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling, projectedOnce map[siblingKey]struct{}) (touched []string, nextOnce map[siblingKey]struct{}, err error) {
+	nextOnce = projectedOnce
 	for i := range siblings {
 		sib := &siblings[i]
 		if _, ok := c.handlers[sib.Dataset]; !ok {
@@ -97,16 +102,19 @@ func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []S
 			continue
 		}
 		id := c.StoreId(sib.Dataset, sib.Record.Id)
-		if sib.Once && projectedOnce != nil {
+		if sib.Once {
+			if nextOnce == nil {
+				nextOnce = make(map[siblingKey]struct{}, 2)
+			}
 			key := siblingKey{dataset: sib.Dataset, recordId: id}
-			if _, dup := projectedOnce[key]; dup {
+			if _, dup := nextOnce[key]; dup {
 				continue
 			}
-			projectedOnce[key] = struct{}{}
+			nextOnce[key] = struct{}{}
 		}
 		coll, err := c.collectionForWrite(ctx, sib.Dataset)
 		if err != nil {
-			return nil, err
+			return nil, nextOnce, err
 		}
 		touched = append(touched, sib.Dataset)
 		mod := c.modifierPool.Get().(*recordModifier)
@@ -125,10 +133,10 @@ func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []S
 		mod.clear()
 		c.modifierPool.Put(mod)
 		if err != nil {
-			return nil, err
+			return nil, nextOnce, err
 		}
 	}
-	return touched, nil
+	return touched, nextOnce, nil
 }
 
 // objectStamper pairs a shared dataset with its ObjectStamper handler.

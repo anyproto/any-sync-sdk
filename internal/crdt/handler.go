@@ -104,7 +104,8 @@ type ChangeCtx struct {
 type Sibling struct {
 	Dataset string
 	Record  RecordChange
-	Once    bool
+	// Once deduplicates this sibling by (Dataset, Record.Id) across the whole Change.
+	Once bool
 }
 
 // Sink collects same-record derived ops and cross-dataset sibling writes
@@ -151,6 +152,16 @@ func (s *Sink) ProjectOnce(dataset string, rec RecordChange) {
 		}
 	}
 	s.sibling = append(s.sibling, Sibling{Dataset: dataset, Record: rec, Once: true})
+}
+
+// HasProjectedOnce reports whether a Once sibling for dataset is already queued in this Sink.
+func (s *Sink) HasProjectedOnce(dataset string) bool {
+	for i := range s.sibling {
+		if s.sibling[i].Once && s.sibling[i].Dataset == dataset {
+			return true
+		}
+	}
+	return false
 }
 
 // reset clears both slices for pool reuse without releasing capacity.

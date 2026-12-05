@@ -279,7 +279,6 @@ func (e *Engine) loadState(ctx context.Context, objectId string) (*objState, err
 	doc, err := e.state.FindId(ctx, objectId)
 	if err != nil {
 		if errors.Is(err, anystore.ErrDocNotFound) {
-			e.validateCacheOnLoad(objectId, st)
 			return st, nil
 		}
 		return nil, err
@@ -299,7 +298,6 @@ func (e *Engine) loadState(ctx context.Context, objectId string) (*objState, err
 	}
 	st.stateSeq = uint64(v.GetInt(fStateSeq))
 	st.seeded = v.GetBool(fSeeded)
-	e.validateCacheOnLoad(objectId, st)
 	return st, nil
 }
 

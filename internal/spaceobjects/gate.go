@@ -232,7 +232,7 @@ func (s *Store) afterApplyFor() object.AfterApply {
 		if ch.Dataset == properties.Dataset && s.rowEvents.HasSubscribers() {
 			for i, rc := range ch.Records {
 				rid := ch.ObjectId // shared collection: row id = objectId
-				if hasDeleteOp(rc.Ops) {
+				if crdt.HasDelete(rc.Ops) {
 					s.rowEvents.Dispatch(RowEvent{ObjectId: rid, Deleted: true})
 					continue
 				}
@@ -472,32 +472,23 @@ func (s *Store) postValueFor(ctx context.Context, obj *object.Object, ch *crdt.C
 func (s *Store) Drain(ctx context.Context) error {
 	s.drainMu.Lock()
 	defer s.drainMu.Unlock()
-	var allRows []*DetachedRow
-	if err := s.IterDetached(ctx, func(row DetachedRow) bool {
-		allRows = append(allRows, &row)
-		return true
-	}); err != nil {
-		return err
-	}
-	// Sort in canonical per-object tree order before evaluating pending pairs
-	// so rows sharing a dependency see one consistent readiness verdict.
-	slices.SortFunc(allRows, func(a, b *DetachedRow) int {
-		if c := strings.Compare(a.ObjectId, b.ObjectId); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.OrderId, b.OrderId); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ChangeId, b.ChangeId)
-	})
-	satMemo := make(map[types.DataVersionPair]bool, len(allRows))
+	satMemo := make(map[types.DataVersionPair]bool)
 	dsMemo := make(map[string]bool)
-	var ready []*DetachedRow
-	for _, row := range allRows {
+	var (
+		ready    []DetachedRow
+		purgeIds []string
+	)
+	if err := s.iterDetachedValues(ctx, func(v *anyenc.Value) bool {
+		row := decodeDetachedHeader(v)
+		if row.ChangeId == "" {
+			return true
+		}
 		all, err := s.allPendingKnownMemo(ctx, row.Pending, satMemo)
 		if err != nil || !all {
-			continue
+			return true
 		}
+		// Skip rows whose runtime dataset is still unregistered before decoding
+		// payloads; collect deleted-owner rows for unparking once iteration closes.
 		if row.Dataset != "" {
 			reg, cached := dsMemo[row.Dataset]
 			if !cached {
@@ -506,16 +497,32 @@ func (s *Store) Drain(ctx context.Context) error {
 			}
 			if !reg {
 				if s.isRuntimeDatasetOwnerDeleted(ctx, row.Dataset, row.Pending) {
-					_ = s.Unpark(ctx, row.ChangeId)
+					purgeIds = append(purgeIds, row.ChangeId)
 				}
-				continue
+				return true
 			}
 		}
+		row.Payload = append([]byte(nil), v.GetBytes("payload")...)
 		ready = append(ready, row)
+		return true
+	}); err != nil {
+		return err
 	}
+	for _, id := range purgeIds {
+		_ = s.Unpark(ctx, id)
+	}
+	slices.SortFunc(ready, func(a, b DetachedRow) int {
+		if c := strings.Compare(a.ObjectId, b.ObjectId); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.OrderId, b.OrderId); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ChangeId, b.ChangeId)
+	})
 	drained := make(map[string]struct{}, len(ready))
 	for _, row := range ready {
-		if err := s.replayParked(ctx, *row); err != nil {
+		if err := s.replayParked(ctx, row); err != nil {
 			if treeDeleted(err) || errors.Is(err, crdt.ErrInvalidChange) {
 				_ = s.Unpark(ctx, row.ChangeId)
 			}
@@ -527,13 +534,9 @@ func (s *Store) Drain(ctx context.Context) error {
 	return nil
 }
 
-// allPendingKnown reports whether every (typeId, shortId) in pending
-// is in the registry or belongs to a deleted definition (peers seeing
-// a deletion in different orders converge once rebuilt). Empty pending -> true.
-func (s *Store) allPendingKnown(ctx context.Context, pending []types.DataVersionPair) (bool, error) {
-	return s.allPendingKnownMemo(ctx, pending, nil)
-}
-
+// allPendingKnownMemo reports whether every (typeId, shortId) in pending
+// is in the registry or belongs to a deleted definition, memoizing per-pair
+// verdicts across one Drain pass so rows sharing a pair agree.
 func (s *Store) allPendingKnownMemo(ctx context.Context, pending []types.DataVersionPair, memo map[types.DataVersionPair]bool) (bool, error) {
 	for _, p := range pending {
 		if memo != nil {
@@ -742,16 +745,6 @@ func (s *Store) restoreDeferredAfterDrain(ctx context.Context, obj *object.Objec
 		storeLog.Warn("drain: update deferred local values",
 			zap.String("objectId", objectId), zap.Error(werr))
 	}
-}
-
-// hasDeleteOp reports whether ops contains a record-level delete.
-func hasDeleteOp(ops []crdt.Op) bool {
-	for _, op := range ops {
-		if op.Type == crdt.OpDelete {
-			return true
-		}
-	}
-	return false
 }
 
 // hasCreationMarker reports whether the apply emitted the one-shot

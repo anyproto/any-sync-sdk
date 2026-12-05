@@ -784,9 +784,6 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	touched := make([]string, 1, 3)
 	touched[0] = ch.Dataset
 	var projectedOnce map[siblingKey]struct{}
-	if len(ch.Records) > 1 {
-		projectedOnce = make(map[siblingKey]struct{}, 2)
-	}
 	for i := range ch.Records {
 		id := resolvedIds[i]
 		recOut, err := c.applyRecordChange(txCtx, recordApplyIn{
@@ -801,6 +798,9 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		if err != nil {
 			_ = tx.Rollback()
 			return res, false, err
+		}
+		if recOut.projectedOnce != nil {
+			projectedOnce = recOut.projectedOnce
 		}
 		if !recOut.wrote && i < len(localLeafIds) {
 			localLeafIds[i] = ""

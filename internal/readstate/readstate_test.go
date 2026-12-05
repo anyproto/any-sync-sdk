@@ -861,3 +861,110 @@ func TestReadState_RawTxRollbackInvalidatesCachedSweptHeads(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries, "replayed pending head after raw tx rollback must still sweep r1")
 }
+
+func TestReadState_WarmClosureSurvivesConcurrentReaderAndSupersede(t *testing.T) {
+	f := newFixture(t)
+	const n = 2_000
+	id := func(i int) string { return fmt.Sprintf("c%05d", i) }
+	ver := func(i int) string { return fmt.Sprintf("v%05d0", i) }
+	for i := 0; i < n; i++ {
+		var prev []string
+		if i > 0 {
+			prev = []string{id(i - 1)}
+		}
+		f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+	}
+	_, err := f.SeedFrontier(ctx, "obj", []string{id(n - 1)})
+	require.NoError(t, err)
+	f.track(t, mkTrack("obj", id(1), ver(1), []string{id(0)}, "message"))
+
+	// Concurrent committed-state reader during an open WriteTx keeps the warm closure.
+	f.resolves = 0
+	f.changes["m0"] = fakeChange{prev: []string{id(n - 2)}, v: ver(n-2) + "5"}
+	require.NoError(t, f.WriteTx(ctx, func(txCtx context.Context) error {
+		if err := f.TrackChange(txCtx, mkTrack("obj", "m0", ver(n-2)+"5", []string{id(n - 2)}, "message")); err != nil {
+			return err
+		}
+		_, _, err := f.UnreadEntries(ctx, "obj")
+		return err
+	}))
+	f.track(t, mkTrack("obj", id(2), ver(2), []string{id(1)}, "message"))
+	assert.Zero(t, f.resolves)
+
+	// Keyed supersede keeps the warm closure intact.
+	f.changes["k1"] = fakeChange{prev: []string{id(n - 2)}, v: ver(n-2) + "6"}
+	f.changes["k2"] = fakeChange{prev: []string{"k1"}, v: ver(n-2) + "7"}
+	tk1 := mkTrack("obj", "k1", ver(n-2)+"6", []string{id(n - 2)}, "message")
+	tk1.Key = "edit:1"
+	tk2 := mkTrack("obj", "k2", ver(n-2)+"7", []string{"k1"}, "message")
+	tk2.Key = "edit:1"
+	f.track(t, tk1)
+	f.track(t, tk2)
+	f.resolves = 0
+	f.track(t, mkTrack("obj", id(3), ver(3), []string{id(2)}, "message"))
+	assert.Zero(t, f.resolves)
+}
+
+func TestReadState_ClosureTrimsAboveCapAndTwoCappedObjectsCoexist(t *testing.T) {
+	f := newFixture(t)
+	const n = 130_000
+	id := func(p string, i int) string { return fmt.Sprintf("%s%07d", p, i) }
+	ver := func(i int) string { return fmt.Sprintf("v%07d0", i) }
+	for _, p := range []string{"a", "b"} {
+		for i := 0; i < n+5; i++ {
+			var prev []string
+			if i > 0 {
+				prev = []string{id(p, i-1)}
+			}
+			f.changes[id(p, i)] = fakeChange{prev: prev, v: ver(i)}
+		}
+		_, err := f.SeedFrontier(ctx, p, []string{id(p, n-1)})
+		require.NoError(t, err)
+	}
+
+	// Two objects near maxObjectClosureNodes coexist without evicting each other.
+	f.track(t, mkTrack("a", id("a", n-127_000), ver(n-127_000), []string{id("a", n-127_001)}, "message"))
+	f.track(t, mkTrack("b", id("b", n-127_000), ver(n-127_000), []string{id("b", n-127_001)}, "message"))
+	f.resolves = 0
+	for i := 1; i <= 3; i++ {
+		f.track(t, mkTrack("a", id("a", n-127_000+i), ver(n-127_000+i), []string{id("a", n-127_000+i-1)}, "message"))
+		f.track(t, mkTrack("b", id("b", n-127_000+i), ver(n-127_000+i), []string{id("b", n-127_000+i-1)}, "message"))
+	}
+	assert.Zero(t, f.resolves)
+
+	// Above maxObjectClosureNodes, MarkRead trims from the bottom instead of dropping the 128k closure.
+	f.track(t, mkTrack("a", id("a", 1), ver(1), []string{id("a", 0)}, "message"))
+	f.resolves = 0
+	for j := 0; j < 3; j++ {
+		hd := id("a", n+j)
+		f.track(t, mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message"))
+		_, err := f.MarkRead(ctx, "a", []string{hd})
+		require.NoError(t, err)
+		f.track(t, mkTrack("a", id("a", 2+j), ver(2+j), []string{id("a", 1+j)}, "message"))
+		assert.LessOrEqual(t, len(f.closures["a"].ancestors), maxObjectClosureNodes)
+	}
+	assert.Less(t, f.resolves, 10_000, "trimmed closure walks only the tail below 128k, not the full 130k chain")
+
+	// Self-authored advances at the cap keep closure bounded without O(K) re-resolves or fringe bloat.
+	f.resolves = 0
+	for j := 3; j < 23; j++ {
+		hd := id("a", n+j)
+		f.changes[hd] = fakeChange{prev: []string{id("a", n+j-1)}, v: ver(n + j)}
+		self := mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message")
+		self.SelfAuthored = true
+		f.track(t, self)
+		// Late ancestor inside the top 128k window costs only 1 resolve for hd (no O(K) re-resolve).
+		f.track(t, mkTrack("a", id("a", n-100+j), ver(n-100+j), []string{id("a", n-101+j)}, "message"))
+		assert.LessOrEqual(t, len(f.closures["a"].ancestors), maxObjectClosureNodes)
+	}
+	assert.LessOrEqual(t, f.resolves, 25, "each interleaved self-advance at cap resolves only the new head")
+
+	for j := 23; j < 523; j++ {
+		hd := id("a", n+j)
+		f.changes[hd] = fakeChange{prev: []string{id("a", n+j-1)}, v: ver(n + j)}
+		self := mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message")
+		self.SelfAuthored = true
+		f.track(t, self)
+	}
+	assert.LessOrEqual(t, len(f.closures["a"].inFringe), 4, "superseded unexpanded heads are evicted as orphans")
+}

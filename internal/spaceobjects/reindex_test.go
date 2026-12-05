@@ -639,3 +639,144 @@ func TestReindexSweep_ReleasesRebuiltObject(t *testing.T) {
 		return slices.Contains(releasedIds(s), "stale-rel")
 	}, 5*time.Second, 10*time.Millisecond, "sweep must mark rebuilt objects for fast Release eviction")
 }
+
+func TestReindexSweep_SkipsReleaseForAlreadyResidentObject(t *testing.T) {
+	ctx, s, _ := reindexStore(t)
+
+	_ = s.cache.Close()
+	s.cache = ocache.New(func(_ context.Context, _ string) (ocache.Object, error) {
+		return &object.Object{}, nil
+	})
+	_, err := s.Get(ctx, "resident-obj")
+	require.NoError(t, err)
+	require.Empty(t, releasedIds(s))
+
+	sweeper := NewReindexSweeperWithWorkers(1)
+	defer func() { _ = sweeper.Close() }()
+	s.sweeper = sweeper
+	s.enqueueObjectForSweep("resident-obj")
+
+	require.Eventually(t, func() bool {
+		sweeper.mu.Lock()
+		defer sweeper.mu.Unlock()
+		return sweeper.stores[s] == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Empty(t, releasedIds(s), "sweep visit on an already-resident object must not mark it for Release")
+}
+
+func TestReindex_InterruptedRebuildPreservesUnregisteredDatasetLocalLeaves(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "reindex-preserved.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	sp := newScriptSpace()
+	a := &anyenc.Arena{}
+	const (
+		runtimeDs = "typeT_items"
+		sysDs     = "sys_notes"
+		objId     = "obj-preserved"
+	)
+
+	runtimeSchema := schema.Dataset{
+		IdRule: schema.IdUser,
+		Fields: []schema.Field{
+			{Id: "title", Schema: schema.Leaf(schema.KindString)},
+			{Id: "pin", Schema: schema.Leaf(schema.KindNumber), Scope: schema.ScopeLocal},
+		},
+	}
+	sysSchema := schema.Dataset{
+		IdRule: schema.IdUser,
+		Fields: []schema.Field{
+			{Id: "note", Schema: schema.Leaf(schema.KindString)},
+		},
+	}
+
+	tree := sp.tree(objId)
+	itemPayload := a.NewObject()
+	itemPayload.Set("title", a.NewString("hello"))
+	tree.add(t, crdt.Change{
+		ChangeId: "c-item", Dataset: runtimeDs, DataVersion: "items-v1",
+		Records: []crdt.RecordChange{{Id: "r1", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: itemPayload}}}},
+	})
+	notePayload := a.NewObject()
+	notePayload.Set("note", a.NewString("n1"))
+	tree.add(t, crdt.Change{
+		ChangeId: "c-note", Dataset: sysDs, DataVersion: "sys-v1",
+		Records: []crdt.RecordChange{{Id: "n1", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: notePayload}}}},
+	})
+
+	openStore := func(sysVer int, withRuntime bool, beforeSysApply func()) *Store {
+		shSys, err := crdt.NewSchemaHandler(sysSchema)
+		require.NoError(t, err)
+		var sysHandler crdt.Handler = shSys
+		if beforeSysApply != nil {
+			sysHandler = hookBeforeCreateHandler{Handler: shSys, fn: beforeSysApply}
+		}
+		datasets := []SystemDataset{{
+			DataVersion: "sys-v1",
+			Reg:         crdt.HandlerReg{Name: sysDs, Version: sysVer, Handler: sysHandler, Schema: sysSchema},
+		}}
+		if withRuntime {
+			shRt, err := crdt.NewSchemaHandler(runtimeSchema)
+			require.NoError(t, err)
+			datasets = append(datasets, SystemDataset{
+				DataVersion: "items-v1",
+				Reg:         crdt.HandlerReg{Name: runtimeDs, Version: 1, Handler: shRt, Schema: runtimeSchema},
+			})
+		}
+		closedSweeper := NewReindexSweeperWithWorkers(1)
+		_ = closedSweeper.Close()
+		st := NewStore(StoreConfig{
+			DB: db, SpaceId: "spaceA",
+			SystemDatasets: datasets,
+			Sweeper:        closedSweeper,
+		})
+		sp.serve(t, st)
+		return st
+	}
+
+	// Boot 1: materialize both datasets and write a local value on runtimeDs.
+	st1 := openStore(1, true, nil)
+	obj1, err := st1.Get(ctx, objId)
+	require.NoError(t, err)
+	_, err = obj1.LocalSet(ctx, crdt.Change{
+		Dataset: runtimeDs, DataVersion: "items-v1",
+		Records: []crdt.RecordChange{{
+			Id:  "r1",
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"pin"}, Payload: a.NewNumberInt(5)}},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, st1.Close())
+
+	// Boot 2: runtimeDs temporarily unregistered while sysDs bumps 1 -> 2; cancel mid-replay after wipe.
+	cctx, cancel := context.WithCancel(ctx)
+	st2 := openStore(2, false, cancel)
+	_, err = st2.Get(cctx, objId)
+	require.ErrorIs(t, err, context.Canceled)
+	cancel()
+	require.NoError(t, st2.Close())
+
+	// Boot 3: runtimeDs registered again; resuming the interrupted rebuild must capture and restore pin=5.
+	st3 := openStore(2, true, nil)
+	t.Cleanup(func() { _ = st3.Close() })
+	obj3, err := st3.Get(ctx, objId)
+	require.NoError(t, err)
+	rec := obj3.Controller().Get(ctx, runtimeDs, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "hello", rec.GetString("title"))
+	assert.Equal(t, 5, rec.GetInt("pin"))
+}
+
+type hookBeforeCreateHandler struct {
+	crdt.Handler
+	fn func()
+}
+
+func (h hookBeforeCreateHandler) BeforeCreate(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
+	if h.fn != nil {
+		h.fn()
+	}
+	return h.Handler.BeforeCreate(ctx, rec, sink)
+}

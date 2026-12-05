@@ -312,7 +312,7 @@ func (p *propertiesAPI) setAccount(ctx context.Context, objectId, typeId string,
 // that skip the dataset handler (local / account): every key must be a
 // declared property of the route's scope, and non-nil values must
 // match the declared kind (nil = unset, no kind to check).
-func validateRoutedPatch(typeId string, patch map[string]any, props []types.PropInfo, route schema.Scope) error {
+func validateRoutedPatch(typeId string, patch map[string]any, props []types.PropInfo, route schema.Scope) (err error) {
 	byId := make(map[string]types.PropInfo, len(props))
 	for _, pi := range props {
 		byId[pi.Id] = pi
@@ -342,6 +342,14 @@ func validateRoutedPatch(typeId string, patch map[string]any, props []types.Prop
 			return &properties.ValidationError{
 				Reason: properties.ReasonKindMismatch, TypeId: typeId, PropId: propId, PropName: info.Name,
 				Expected: info.Kind, Got: got,
+			}
+		}
+		if info.Kind == schema.KindArray {
+			if err := crdt.ValidateSetArray(v); err != nil {
+				return &properties.ValidationError{
+					Reason: properties.ReasonInvalidValue, TypeId: typeId, PropId: propId, PropName: info.Name,
+					Detail: err.Error(),
+				}
 			}
 		}
 	}

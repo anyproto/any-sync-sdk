@@ -80,6 +80,19 @@ func (n verNode) defaultVer() VersionId {
 	return ver
 }
 
+// isSet reports whether n is a set _ver node carrying setBaseKey (".").
+func (n verNode) isSet() bool {
+	return n.kind() == verMap && wrapVer(n.v.Get(setBaseKey)).kind() == verScalar
+}
+
+// setBase returns the baseline "." version on a set _ver node, or "".
+func (n verNode) setBase() VersionId {
+	if n.kind() != verMap {
+		return ""
+	}
+	return wrapVer(n.v.Get(setBaseKey)).scalar()
+}
+
 // child returns the child node at key on a map node, or an empty verNode.
 func (n verNode) child(key string) verNode {
 	if n.kind() != verMap {
@@ -115,6 +128,9 @@ func (n verNode) get(path []string) VersionId {
 		case verScalar:
 			return cur.scalar()
 		case verMap:
+			if cur.isSet() {
+				return cur.max()
+			}
 			next := cur.child(key)
 			if next.kind() != verEmpty {
 				cur = next
@@ -136,6 +152,9 @@ func (n verNode) gate(path []string) (VersionId, verNode) {
 		case verScalar:
 			return cur.scalar(), verNode{}
 		case verMap:
+			if cur.isSet() {
+				return cur.max(), verNode{}
+			}
 			next := cur.child(key)
 			if next.kind() != verEmpty {
 				cur = next
@@ -161,6 +180,14 @@ func (n verNode) descendForWrite(arena *anyenc.Arena, key string) verNode {
 	ch := n.child(key)
 	switch ch.kind() {
 	case verMap:
+		if ch.isSet() {
+			expanded := arena.NewObject()
+			if base := ch.setBase(); base != "" {
+				expanded.Set(defaultKey, arena.NewString(string(base)))
+			}
+			n.v.Set(key, expanded)
+			return wrapVer(expanded)
+		}
 		return ch
 	case verScalar:
 		expanded := arena.NewObject()
@@ -243,10 +270,10 @@ func HasExplicitRecordVersion(record *anyenc.Value, path ...string) bool {
 	}
 	cur := wrapVer(record.Get(VersionsKey))
 	for i, key := range path {
-		if i > 0 && cur.kind() == verScalar {
-			return cur.scalar() != ""
+		if i > 0 && (cur.kind() == verScalar || cur.isSet()) {
+			return cur.max() != ""
 		}
-		if cur.kind() != verMap {
+		if cur.kind() != verMap || cur.isSet() {
 			return false
 		}
 		cur = cur.child(key)
@@ -329,10 +356,19 @@ func compactVersions(rec *anyenc.Value) {
 
 // compactSubtree collapses uniform inner maps and drops entries equal to node's "*" bottom-up.
 func compactSubtree(node verNode, isRoot bool) {
+	if node.isSet() {
+		return
+	}
 	obj, _ := node.v.Object()
 	obj.Visit(func(k []byte, v *anyenc.Value) {
 		cv := wrapVer(v)
 		if cv.kind() != verMap {
+			return
+		}
+		if cv.isSet() {
+			if cobj, _ := cv.v.Object(); cobj.Len() == 1 && cv.setBase() != "" {
+				node.v.Set(string(k), cv.v.Get(setBaseKey))
+			}
 			return
 		}
 		compactSubtree(cv, false)

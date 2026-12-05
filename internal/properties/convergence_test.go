@@ -2,6 +2,7 @@ package properties_test
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -161,4 +162,97 @@ func TestProperties_RetypeConcurrentWrite_Converges(t *testing.T) {
 	require.NoError(t, peerB.ApplyChange(ctx, back))
 	assertState(peerA, "peerA after retype back", oldT)
 	assertState(peerB, "peerB after retype back", oldT)
+}
+
+func TestProperties_ConcurrentCollectionsAddPullAndParentUnset_Converges(t *testing.T) {
+	ctx := context.Background()
+	reg := membershipRegistry("userC")
+
+	next := lexIds()
+	vCreate := next()
+	vPull := next()
+	vAdd := next()
+	vUnsetAny := next()
+	vAddLate := next()
+
+	a := &anyenc.Arena{}
+	collArr := a.NewArray()
+	collArr.SetArrayItem(0, a.NewString("colA"))
+
+	create := makeChange(vCreate, testObjectId, true,
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldType}, Payload: a.NewString("userC")},
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldCollections}, Payload: collArr},
+	)
+	pullCol := makeChange(vPull, testObjectId, false,
+		crdt.Op{Type: crdt.OpPull, Path: []string{typeAny, anytype.FieldCollections}, Payload: a.NewString("colA")},
+	)
+	addCol := makeChange(vAdd, testObjectId, false,
+		crdt.Op{Type: crdt.OpAddToSet, Path: []string{typeAny, anytype.FieldCollections}, Payload: a.NewString("colA")},
+	)
+
+	// Concurrent pull@vPull vs add@vAdd converges to ["colA"] in both arrival orders.
+	peerA := newPropsController(t, reg)
+	for _, ch := range []crdt.Change{create, pullCol, addCol} {
+		require.NoError(t, peerA.ApplyChange(ctx, ch))
+	}
+	peerB := newPropsController(t, reg)
+	for _, ch := range []crdt.Change{create, addCol, pullCol} {
+		require.NoError(t, peerB.ApplyChange(ctx, ch))
+	}
+	assert.Equal(t, `["colA"]`, peerA.Get(ctx, properties.Dataset, testObjectId).Get(typeAny, anytype.FieldCollections).String())
+	assert.Equal(t, `["colA"]`, peerB.Get(ctx, properties.Dataset, testObjectId).Get(typeAny, anytype.FieldCollections).String())
+
+	// Inbound parent OpUnset(["any"])@vUnsetAny racing $addToSet(["any","collections"],"colB")@vAddLate converges.
+	unsetAny := makeChange(vUnsetAny, testObjectId, false,
+		crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny}},
+	)
+	addLate := makeChange(vAddLate, testObjectId, false,
+		crdt.Op{Type: crdt.OpAddToSet, Path: []string{typeAny, anytype.FieldCollections}, Payload: a.NewString("colB")},
+	)
+	require.NoError(t, peerA.ApplyChange(ctx, unsetAny))
+	require.NoError(t, peerA.ApplyChange(ctx, addLate))
+
+	require.NoError(t, peerB.ApplyChange(ctx, addLate))
+	require.NoError(t, peerB.ApplyChange(ctx, unsetAny))
+
+	assert.Equal(t, `["colB"]`, peerA.Get(ctx, properties.Dataset, testObjectId).Get(typeAny, anytype.FieldCollections).String())
+	assert.Equal(t, `["colB"]`, peerB.Get(ctx, properties.Dataset, testObjectId).Get(typeAny, anytype.FieldCollections).String())
+	assert.Nil(t, peerA.Get(ctx, properties.Dataset, testObjectId).Get(typeAny, anytype.FieldType))
+	assert.Nil(t, peerB.Get(ctx, properties.Dataset, testObjectId).Get(typeAny, anytype.FieldType))
+
+	// Higher parent OpUnset(["any"])@vUnsetWin beats older $addToSet@vAddLate in both arrival orders.
+	vUnsetWin := next()
+	unsetWin := makeChange(vUnsetWin, testObjectId, false,
+		crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny}},
+	)
+	require.NoError(t, peerA.ApplyChange(ctx, unsetWin))
+	require.NoError(t, peerB.ApplyChange(ctx, unsetWin))
+	require.NoError(t, peerB.ApplyChange(ctx, addLate))
+	assert.Nil(t, peerA.Get(ctx, properties.Dataset, testObjectId).Get(typeAny))
+	assert.Nil(t, peerB.Get(ctx, properties.Dataset, testObjectId).Get(typeAny))
+
+	// Restore any.type so validation checks property values rather than membership.
+	require.NoError(t, peerA.ApplyChange(ctx, makeChange(next(), testObjectId, false,
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldType}, Payload: a.NewString("userC")},
+	)))
+
+	// Invalid NaN element on declared array property is rejected across OpAddToSet, OpPull, OpSet, and ancestor OpSet.
+	nanArr := a.NewArray()
+	nanArr.SetArrayItem(0, a.NewNumberFloat64(math.NaN()))
+	for _, badOp := range []crdt.Op{
+		{Type: crdt.OpAddToSet, Path: []string{typeAny, anytype.FieldCollections}, Payload: a.NewNumberFloat64(math.NaN())},
+		{Type: crdt.OpPull, Path: []string{typeAny, anytype.FieldCollections}, Payload: a.NewNumberFloat64(math.NaN())},
+		{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldCollections}, Payload: nanArr},
+	} {
+		badCh := makeChange(next(), testObjectId, false, badOp)
+		assert.ErrorIs(t, peerA.PreValidateLocal(ctx, &badCh), properties.ErrInvalidValue)
+		res, err := peerA.ApplyChangeWithResult(ctx, badCh)
+		require.NoError(t, err)
+		require.Len(t, res.Rejections, 1)
+		assert.ErrorIs(t, res.Rejections[0].Err, properties.ErrInvalidValue)
+	}
+	ancObj := a.NewObject()
+	ancObj.Set(anytype.FieldCollections, nanArr)
+	sysH := &properties.SystemPropertiesHandler{Registry: reg}
+	assert.ErrorIs(t, sysH.ValidateAncestorSetPayload([]string{typeAny}, ancObj), properties.ErrInvalidValue)
 }

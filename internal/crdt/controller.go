@@ -55,19 +55,6 @@ type OpRejection struct {
 	Err         error
 }
 
-// ApplyResult is the auxiliary return from ApplyChangeWithResult —
-// the change still committed (with a fresh VersionId), but specific
-// ops or records were dropped. Empty Rejections means everything
-// landed.
-//
-// DerivedOps surfaces, per ch.Records index, the extra ops the apply
-// path stamped onto the record beyond the input ops: handler-emitted
-// sink.derived ops (author, createdAt, …) and the modifier's own
-// auto-stamped fields (_ver.id on create). The dispatcher merges
-// these into the EventRecord so a viewer can reconstruct a fresh
-// record without having to know which fields are "auto" vs "user".
-// Nil when no record had extras (the common update path); per-record
-// entry is nil when that record had none.
 // LandedOp records one op (or multi-field key subset) that mutated a record during apply.
 type LandedOp struct {
 	Type      OpType
@@ -85,6 +72,9 @@ type AppliedRecord struct {
 	PostDoc   *anyenc.Value
 }
 
+// ApplyResult is the auxiliary return from ApplyChangeWithResult: per-op rejections,
+// handler/auto-stamped DerivedOps, per-record AppliedRecord summaries, ApplySeq/StateSeq,
+// and shared-row ObjectStamps.
 type ApplyResult struct {
 	Rejections []OpRejection
 	DerivedOps [][]Op
@@ -545,6 +535,17 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 		clear(c.batchColls)
 	}
 	startSnap := c.takeBatchSnap()
+	txDone := false
+	defer func() {
+		if !txDone {
+			_ = tx.Rollback()
+			c.inBatch = false
+			c.batchMetaDirty = false
+			c.batchTouchedHV = false
+			c.restoreBatchSnap(startSnap)
+			c.batchHVUndo = c.batchHVUndo[:0]
+		}
+	}()
 
 	stepsDone := 0
 	step := func(stepFn BatchStepFn) error {
@@ -584,6 +585,7 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 	c.batchTouchedHV = false
 
 	if fnErr != nil && stepsDone == 0 {
+		txDone = true
 		_ = tx.Rollback()
 		c.restoreBatchSnap(startSnap)
 		c.batchHVUndo = c.batchHVUndo[:0]
@@ -603,12 +605,14 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 			Window:          c.replayWindow,
 			HandlerVersions: hv,
 		}); mErr != nil {
+			txDone = true
 			_ = tx.Rollback()
 			c.restoreBatchSnap(startSnap)
 			c.batchHVUndo = c.batchHVUndo[:0]
 			return 0, fmt.Errorf("crdt: persist batch meta: %w", mErr)
 		}
 	}
+	txDone = true
 	if cErr := tx.Commit(); cErr != nil {
 		c.restoreBatchSnap(startSnap)
 		c.batchHVUndo = c.batchHVUndo[:0]
@@ -632,6 +636,13 @@ func (c *Controller) SetSpaceId(spaceId string) {
 
 // SetMaxAddSeq seeds the watermark from persisted storage on restore.
 func (c *Controller) SetMaxAddSeq(seq uint64) { c.maxAddSeq = seq }
+
+// RaiseMaxApplySeq advances the in-memory maxApplySeq watermark monotonically.
+func (c *Controller) RaiseMaxApplySeq(seq uint64) {
+	if c != nil && seq > c.maxApplySeq {
+		c.maxApplySeq = seq
+	}
+}
 
 // SetApplySeqAllocator wires the per-space apply-sequence allocator.
 // Call once right after construction, before the first apply. No-op on

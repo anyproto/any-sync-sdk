@@ -8,6 +8,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
+// modifyResult converts w into space.ModifyResult and attaches the space's StoreEpoch.
 func (s *spaceImpl) modifyResult(ctx context.Context, w object.WriteResult) space.ModifyResult {
 	var epoch string
 	if s != nil && s.store != nil {
@@ -21,6 +22,7 @@ func (s *spaceImpl) modifyResult(ctx context.Context, w object.WriteResult) spac
 	return res
 }
 
+// modifyResultFromWrite copies an object.WriteResult's fields and rejections into space.ModifyResult.
 func modifyResultFromWrite(w object.WriteResult) space.ModifyResult {
 	return space.ModifyResult{
 		VersionId:  w.VersionId,

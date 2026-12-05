@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/stretchr/testify/assert"
@@ -723,4 +725,122 @@ func TestApplyClaimedBatch_CancelledStepEmitsNoEvent(t *testing.T) {
 	assert.Equal(t, []string{ids[0], ids[1]}, h.appliedIds(0), "cancelled step and remaining steps emit no AfterApply event")
 	requireBlocks(t, o, 1, 2)
 	requireNoBlocks(t, o, 3, 4)
+}
+
+var errInjectedTopCommit = errors.New("object: injected top-level commit failure")
+
+type failCommitDB struct {
+	anystore.DB
+	mu    sync.Mutex
+	depth int
+	armed bool
+}
+
+func (d *failCommitDB) setArmed(v bool) {
+	d.mu.Lock()
+	d.armed = v
+	d.mu.Unlock()
+}
+
+type failCommitTx struct {
+	anystore.WriteTx
+	db   *failCommitDB
+	fail bool
+	done bool
+}
+
+func (d *failCommitDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
+	tx, err := d.DB.WriteTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	top := d.depth == 0
+	d.depth++
+	fail := top && d.armed
+	if fail {
+		d.armed = false
+	}
+	d.mu.Unlock()
+	return &failCommitTx{WriteTx: tx, db: d, fail: fail}, nil
+}
+
+func (t *failCommitTx) finishOnce() {
+	if !t.done {
+		t.done = true
+		t.db.mu.Lock()
+		t.db.depth--
+		t.db.mu.Unlock()
+	}
+}
+
+func (t *failCommitTx) Commit() error {
+	t.finishOnce()
+	if t.fail {
+		_ = t.WriteTx.Rollback()
+		return errInjectedTopCommit
+	}
+	return t.WriteTx.Commit()
+}
+
+func (t *failCommitTx) Rollback() error {
+	t.finishOnce()
+	return t.WriteTx.Rollback()
+}
+
+func TestReplayAndClaimedBatch_FailedCommitNotifiesNothing(t *testing.T) {
+	f := newRealFixture(t)
+	fdb := &failCommitDB{DB: f.sdkDB}
+	f.sdkDB = fdb
+	ids := f.authorN(4)
+	f.store(ids...)
+
+	h := newHooks()
+	h.hold[ids[1]] = true
+	var parkedIds []string
+	cfg := h.config(f.controller())
+	baseGate := cfg.Gate
+	cfg.Gate = func(ctx context.Context, ch *crdt.Change, raw []byte) (GateVerdict, error) {
+		v, err := baseGate(ctx, ch, raw)
+		if v.Park {
+			cid := ch.ChangeId
+			v.OnParked = func(context.Context) { parkedIds = append(parkedIds, cid) }
+		}
+		return v, err
+	}
+	o := f.open(cfg)
+
+	fdb.setArmed(true)
+	require.ErrorIs(t, o.ColdRestore(f.ctx), errInjectedTopCommit)
+	assert.Empty(t, h.appliedIds(0))
+	assert.Empty(t, parkedIds)
+	assert.Equal(t, uint64(0), o.Controller().MaxAddSeq())
+	requireNoBlocks(t, o, 1, 2, 3, 4)
+
+	h.parked = nil
+	require.NoError(t, o.ColdRestore(f.ctx))
+	assert.Equal(t, []string{ids[0], ids[2], ids[3]}, h.appliedIds(0))
+	assert.Equal(t, []string{ids[1]}, parkedIds)
+	requireBlocks(t, o, 1, 3, 4)
+
+	// ApplyClaimedBatch also withholds AfterApply and rolls back state on top-level commit failure.
+	require.Len(t, h.parked, 1)
+	p := h.parked[0]
+	ch, err := NewCodec().Decode(p.raw)
+	require.NoError(t, err)
+	ch.SpaceId, ch.ObjectId, ch.ChangeId = p.env.SpaceId, p.env.ObjectId, p.env.ChangeId
+	ch.AddSeq, ch.VersionId, ch.Timestamp = p.env.AddSeq, p.env.VersionId, p.env.Timestamp
+	claimed := []ClaimedChange{{Change: ch}}
+	fdb.setArmed(true)
+	n, err := o.ApplyClaimedBatch(f.ctx, claimed)
+	require.Error(t, err)
+	assert.Equal(t, 0, n)
+	assert.Equal(t, []string{ids[0], ids[2], ids[3]}, h.appliedIds(0))
+	requireNoBlocks(t, o, 2)
+
+	n, err = o.ApplyClaimedBatch(f.ctx, claimed)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, []string{ids[0], ids[2], ids[3], ids[1]}, h.appliedIds(0))
+	requireBlocks(t, o, 1, 2, 3, 4)
 }

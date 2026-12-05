@@ -95,7 +95,15 @@ type RemovedRecord struct {
 }
 
 // SubscriptionEvent is one batch of windowed transitions delivered to a
-// QuerySubscription after commit.
+// QuerySubscription after commit: records entering the window (Added), records
+// in the window whose state changed (Updated), and records leaving the window
+// (Removed). Branch on RemovedRecord.Reason: RemoveDeleted means the row is
+// gone from the database, whereas RemoveFilteredOut and RemoveDisplaced mean it
+// left this window but still exists in storage (see RemoveReason). Total is
+// intentionally absent; call Snapshot for a refreshed count.
+//
+// An event with an empty VersionId is a storage window refill or a purge/rebuild
+// removal, never an own write: its records carry Doc and no Ops.
 //
 // Client reconciliation rules (never drop whole events by VersionId <= lastSeen,
 // because concurrent peers and out-of-order replays legitimately land older
@@ -111,9 +119,14 @@ type RemovedRecord struct {
 // Non-standard event shapes to account for:
 //   - Account-scope writes return carrier IDs with ApplySeq == 0 until mirrored;
 //     mirrored InjectedSet events carry no ChangeId or TraceIds.
-//   - Object purges emit Removed{Reason: RemoveDeleted} with empty VersionId.
-//   - Writes where zero ops land leave _applySeq unchanged (ApplySeq == 0 on
-//     ModifyResult) and emit no Updated event.
+//   - Object purges and shared-dataset rebuild wipes emit Removed{Reason:
+//     RemoveDeleted} with empty VersionId and the deletion transaction's
+//     committed ApplySeq.
+//   - Writes where zero ops land leave the target dataset's _applySeq untouched
+//     and emit no Updated event on that dataset; ModifyResult.ApplySeq is 0
+//     unless a synced write on another dataset advanced the object's shared
+//     `objects` row (modifiedAt/modifiedBy), which allocates an ApplySeq and
+//     emits an `objects` Updated event.
 //   - Events across distinct objects may arrive out of ApplySeq order.
 //   - Transport retries of $inc / $addToSet / $pull are not idempotent unless
 //     deduplicated by the caller.

@@ -1938,13 +1938,14 @@ seed 16
 #18 synced blocks v=!!=N cid=ch18 add=9 by=acct-A traces=tr18 ts=1700000126
   r0 "r1" upsert: $inc a "s1"
   validate: ok
-  apply ok seq=0 ids=["r1"]
+  apply ok seq=14 ids=["r1"]
+  stamp objects/obj1: $set modifiedAt 1700000126; $set modifiedBy "acct-A"
 #19 synced objects v=!!;< cid=ch19 add=9 by=acct-B ts=1700000133
   r0 "r1": $inc a 0.5
   validate: ok
   apply ok seq=0 ids=["r1"]
 rows _meta
-  "obj1" {"as":13,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":9,"sp":"space1"}
+  "obj1" {"as":14,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":9,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":3,"_applySeq":6,"_ver":{"id":"!!,~"},"creates":1,"id":"idx"}
   "r1" {"_applySeq":1,"_ver":{"id":"!!$5"},"id":"r1"}
@@ -1958,7 +1959,7 @@ rows obj1_objs
   "r2" {"_applySeq":4,"_ver":{"e":{"d":"!!*l"},"id":"!!*l"},"e":{},"id":"r2"}
   "r3" {"_applySeq":12,"_ver":{"id":"!!=N"},"id":"r3","x":{"b":{"c":[["s1"]]}}}
 rows space_objects
-  "obj1" {"_addSeq":8,"_applySeq":13,"_traces":{"!!4b":["tr16"]},"_ver":{"a":{"*":"!!3X","b":{"*":"!!3X","c":"!!4b"}},"e":{"b":"!!/4"},"id":"!!/4","modifiedAt":"!!4b","modifiedBy":"!!4b"},"a":{"b":{"c":0.5}},"e":{},"id":"obj1","modifiedAt":1700000098,"modifiedBy":"acct-A"}
+  "obj1" {"_addSeq":9,"_applySeq":14,"_traces":{"!!4b":["tr16"]},"_ver":{"a":{"*":"!!3X","b":{"*":"!!3X","c":"!!4b"}},"e":{"b":"!!/4"},"id":"!!/4","modifiedAt":"!!=N","modifiedBy":"!!=N"},"a":{"b":{"c":0.5}},"e":{},"id":"obj1","modifiedAt":1700000126,"modifiedBy":"acct-A"}
 
 seed 17
 #0 synced objs v=!!&G cid=ch00 add=1 by=acct-A traces=tr0 ts=1700000000
@@ -2291,9 +2292,10 @@ seed 19
 #18 synced blocks v=!!9* cid=ch18 add=9 by=acct-A ts=1700000126
   r0 "r2" upsert: $inc g.d
   validate: ok
-  apply ok seq=0 ids=["r2"]
+  apply ok seq=14 ids=["r2"]
+  stamp objects/obj1: $set modifiedAt 1700000126; $set modifiedBy "acct-A"
 rows _meta
-  "obj1" {"as":13,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":9,"sp":"space1"}
+  "obj1" {"as":14,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":9,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":6,"_applySeq":11,"_traces":{"!!5k":["tr14"]},"_ver":{"id":"!!5k"},"creates":1,"id":"idx"}
   "r1" {"_addSeq":7,"_applySeq":12,"_ver":{"a":{"d":"!!7}"},"id":"!!#,"},"a":{"d":-1},"id":"r1"}
@@ -2305,7 +2307,7 @@ rows obj1_notes
 rows obj1_objs
   "r2" {"_applySeq":10,"_ver":{"e":{"b":"!!+u"},"id":"!!+u"},"e":{"b":2.25},"id":"r2"}
 rows space_objects
-  "obj1" {"_addSeq":8,"_applySeq":13,"_traces":{"!!9*":["tr17"]},"_ver":{"a":"!!9*","id":"!!'P","modifiedAt":"!!7}","modifiedBy":"!!7}"},"a":["s2","s1"],"id":"obj1","modifiedAt":1700000112,"modifiedBy":"acct-B"}
+  "obj1" {"_addSeq":9,"_applySeq":14,"_ver":{"a":"!!9*","id":"!!'P","modifiedAt":"!!9*","modifiedBy":"!!9*"},"a":["s2","s1"],"id":"obj1","modifiedAt":1700000126,"modifiedBy":"acct-A"}
 
 seed 20
 #0 synced notes v=!!&G cid=ch00 add=1 by=acct-B ts=1700000000

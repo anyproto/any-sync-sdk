@@ -544,7 +544,7 @@ Any hook may be a no-op; `DefaultHandler` is the embeddable no-op base. Errors f
 
 Fields a schema declares `derived` are writable only through `Sink`: the content gate rejects input ops on them.
 
-**ObjectStamper** is the reverse direction, for the handler of a shared dataset (the per-space `objects` row). `StampObject(ctx, sink)` runs once per applied synced change on any other dataset of the object, after its records landed and only if the change wrote something. The derived ops apply to the object's row with the change's versionId as a strict update; an absent or tombstoned row is left alone. This is how `modifiedAt` / `modifiedBy` track writes to editor blocks, chat messages and runtime datasets. Local and account-route changes never trigger it, because their versions belong to other domains. It is SDK-internal; consumer datasets can't declare one.
+**ObjectStamper** is the reverse direction, for the handler of a shared dataset (the per-space `objects` row). `StampObject(ctx, sink)` runs once per applied synced change on any other dataset of the object, after its records ran and whenever at least one record created, deleted, or had an op accepted by `BeforeModify` (a fully rejected change stamps nothing). The derived ops apply to the object's row with the change's versionId as a strict update; an absent or tombstoned row is left alone. This is how `modifiedAt` / `modifiedBy` track writes to editor blocks, chat messages and runtime datasets. Local and account-route changes never trigger it, because their versions belong to other domains. It is SDK-internal; consumer datasets can't declare one.
 
 ### 8.1 Registration
 
@@ -685,7 +685,7 @@ type ModifyResult struct {
     ChangeId   string        // DAG change id, stable across peers ("" on local/injected)
     RecordIds  []string      // resolved ids, input order
     Rejections []OpRejection // ops and records that didn't land (§7.2)
-    ApplySeq   uint64        // per-space applySeq stamped on mutated records (0 if none landed)
+    ApplySeq   uint64        // per-space applySeq stamped on mutated records or shared `objects` row (0 if none mutated)
     StoreEpoch string        // per-space rebuild epoch scoping ApplySeq
     TraceIds   []string      // echoed caller correlation tokens
 }
@@ -791,8 +791,8 @@ Callers receive their own writes on subscriptions; the SDK does not suppress the
 
 Five non-standard cases to handle explicitly:
 1. **Account-scope writes (`Properties().Set` on `ScopeAccount`):** Return the carrier tree's `VersionId` and `ChangeId` with `ApplySeq == 0` until the account mirror runs `InjectedSet`; mirrored events carry the space's `ApplySeq` and `StoreEpoch`, with empty `ChangeId` and `TraceIds`.
-2. **Settings-tree object deletes:** Emit synthetic `Removed{Reason: RemoveDeleted}` events with empty `VersionId`.
-3. **Zero-landed writes:** When all ops in a write are rejected, lose their `_ver` gate, or leave the record unchanged, the stored row and `_applySeq` remain untouched, `ModifyResult.ApplySeq == 0`, and no `Updated` event is emitted. Callers chaining `IfUnchangedSince` across writes keep their previous `ApplySeq` token when a write returns `ApplySeq == 0`.
+2. **Settings-tree object deletes and shared-dataset rebuild wipes:** Emit synthetic `Removed{Reason: RemoveDeleted}` events with empty `VersionId` and the committed `ApplySeq` of the purge transaction (or each keyed-row deletion chunk transaction on shared datasets).
+3. **Zero-landed writes:** When all ops in a write are rejected, lose their `_ver` gate, or leave target records unchanged, the target dataset's rows and `_applySeq` remain untouched and no `Updated` event is emitted on that dataset. `ModifyResult.ApplySeq` is `0` unless a synced write on a non-`objects` dataset advanced the object's shared `objects` row (`modifiedAt` / `modifiedBy`), which allocates an `ApplySeq` and emits one `Updated` event on `objects`. Callers chaining `IfUnchangedSince` across writes keep their previous `ApplySeq` token when a write returns `ApplySeq == 0`.
 4. **Cross-object stream ordering:** Concurrent commits on distinct objects may arrive at `QuerySubscription` out of `ApplySeq` order.
 5. **Transport retries on non-idempotent ops:** Retrying a lost response on `$inc`, `$addToSet`, or `$pull` submits a distinct change unless deduplicated by the caller.
 

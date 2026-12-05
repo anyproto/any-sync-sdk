@@ -193,12 +193,13 @@ type DeleteBatch struct {
 //     change still committed with a fresh VersionId, but those ops
 //     did not land. HTTP layers can surface this as a partial
 //     success or a hard error per their policy.
-//   - ApplySeq is the per-space apply sequence stamped on records mutated
-//     by this write (0 when nothing landed or on account-scope carrier
-//     writes before local mirror apply). When non-zero, pass it as
-//     ModifyBatch.IfUnchangedSince to write conditionally against the state
-//     this write produced; when 0 (nothing landed), retain the previous
-//     non-zero ApplySeq token instead of passing 0.
+//   - ApplySeq is the per-space apply sequence stamped on records or shared
+//     `objects` rows mutated by this write (0 when nothing mutated in
+//     storage — e.g. zero-landed writes when no `objects` row stamp advanced,
+//     or account-scope carrier writes before local mirror apply). When
+//     non-zero, pass it as ModifyBatch.IfUnchangedSince to write
+//     conditionally against the state this write produced; when 0, retain
+//     the previous non-zero ApplySeq token instead of passing 0.
 //   - StoreEpoch is the per-space rebuild generation of the local store
 //     that assigned ApplySeq; compare ApplySeq only within the same StoreEpoch.
 //   - TraceIds echoes caller-supplied correlation tokens from the batch.

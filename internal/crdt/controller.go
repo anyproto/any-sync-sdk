@@ -278,7 +278,7 @@ func NewControllerWithShared(ctx context.Context, objectId string, db anystore.D
 	}
 	if !c.reindexPending || c.reindexWiped {
 		for name, ver := range stored {
-			if _, ok := c.versions[name]; ok {
+			if _, ok := c.versions[name]; ok || ver == 0 {
 				c.touchedVersions[name] = ver
 			}
 		}
@@ -319,6 +319,7 @@ func (c *Controller) AdvanceCursor(ctx context.Context, pos CursorPos, inTx func
 			return err
 		}
 	}
+	// Persist _meta in the same WriteTx as record mutations so watermarks and rows never diverge on crash.
 	if c.metaColl != nil {
 		if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 			ObjectId:    c.objectId,
@@ -479,6 +480,11 @@ func (c *Controller) DatasetSchemaRev(dataset string) string {
 	return c.schemaRevs[dataset]
 }
 
+// DatasetVersion returns the normalized version the dataset registered with (0 if unknown).
+func (c *Controller) DatasetVersion(dataset string) int {
+	return c.versions[dataset]
+}
+
 // NextLocalVersion returns the VersionId to stamp on a device-local
 // (RouteLocal) write: one version for the whole change, strictly
 // greater than every targeted field's current version on its record.
@@ -613,12 +619,13 @@ func (c *Controller) ApplyChange(ctx context.Context, ch Change) error {
 	return err
 }
 
-// ApplyOptions customizes replay cursor updates and in-transaction hooks for one apply.
+// ApplyOptions customizes replay cursor updates and in-transaction callbacks (ClaimInTx and BeforeMetaTx run inside the apply WriteTx).
 type ApplyOptions struct {
-	Cursor         *CursorPos
-	PreserveCursor bool
-	ClaimInTx      func(txCtx context.Context) (bool, error)
-	BeforeMetaTx   func(txCtx context.Context) error
+	Cursor           *CursorPos
+	PreserveCursor   bool
+	KeepReindexLocal bool
+	ClaimInTx        func(txCtx context.Context) (bool, error)
+	BeforeMetaTx     func(txCtx context.Context) error
 }
 
 // ApplyChangeWithResult applies a single change per spec §7 and returns per-op rejections.
@@ -664,6 +671,10 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		for i := range resolvedIds {
 			resolvedIds[i] = ch.ObjectId
 		}
+	}
+	var localLeafIds []string
+	if ch.Route == RouteLocal && !opts.KeepReindexLocal {
+		localLeafIds = append([]string(nil), resolvedIds...)
 	}
 	// A keyed dataset stores each record under the object's prefix;
 	// handlers keep seeing the record id the change carries.
@@ -786,6 +797,9 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 			_ = tx.Rollback()
 			return res, false, err
 		}
+		if !recOut.wrote && i < len(localLeafIds) {
+			localLeafIds[i] = ""
+		}
 		landed = landed || recOut.wrote
 		touched = append(touched, recOut.siblings...)
 		for j := range recOut.rejections {
@@ -818,6 +832,13 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		}
 	}
 
+	if landed && ch.Route == RouteLocal && !opts.KeepReindexLocal {
+		if err := c.pruneReindexLocalInTx(txCtx, ch, localLeafIds); err != nil {
+			_ = tx.Rollback()
+			return res, false, fmt.Errorf("crdt: prune reindex local: %w", err)
+		}
+	}
+
 	if opts.BeforeMetaTx != nil {
 		if err := opts.BeforeMetaTx(txCtx); err != nil {
 			_ = tx.Rollback()
@@ -834,6 +855,10 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	case opts.PreserveCursor || !route.IsSynced():
 		// Drained, local, and injected applies leave {MaxAddSeq, ReplayWindow} untouched.
 	default:
+		if c.replayWindow != nil {
+			_ = tx.Rollback()
+			return res, false, errors.New("crdt: active replay window requires explicit cursor or PreserveCursor")
+		}
 		if ch.AddSeq > newMaxAddSeq {
 			newMaxAddSeq = ch.AddSeq
 		}
@@ -852,6 +877,7 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 			nextHV[ds] = ver
 		}
 	}
+	// Persist _meta in the same WriteTx as record mutations so watermarks and rows never diverge on crash.
 	if c.metaColl != nil {
 		err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 			ObjectId:        c.objectId,

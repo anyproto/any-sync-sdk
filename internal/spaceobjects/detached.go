@@ -183,6 +183,21 @@ func unparkObjectInColl(ctx context.Context, coll anystore.Collection, objectId 
 	return err
 }
 
+func (s *Store) hasDetachedForObject(ctx context.Context, objectId string) (bool, error) {
+	coll, err := s.detachedIfExists(ctx)
+	if err != nil || coll == nil {
+		return false, err
+	}
+	filter := query.Key{Path: []string{"objectId"}, Filter: query.NewComp(query.CompOpEq, objectId)}
+	iter, err := coll.Find(filter).Limit(1).Iter(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer iter.Close()
+	has := iter.Next()
+	return has, iter.Err()
+}
+
 // ParkedObjects returns the ids of the objects with a parked change —
 // one scan, for a batch purge to unpark only where there is something
 // to unpark. Empty when nothing is parked.

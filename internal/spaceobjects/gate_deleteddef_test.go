@@ -331,3 +331,46 @@ func TestGateDeletedDefinition_DeletedObjectTakesItsParkedRows(t *testing.T) {
 	assert.Empty(t, f.parked())
 	assert.Nil(t, f.memberRow(), "the deleted object stays deleted")
 }
+
+func TestGateDeletedDefinition_UnregisteredDatasetOfDeletedTypeUnparksOnDrain(t *testing.T) {
+	f := newDefFixture(t)
+	f.materializeCollection()
+	require.NoError(t, f.store.Park(f.ctx, DetachedRow{
+		ChangeId:  "c-dead-runtime",
+		SpaceId:   defSpace,
+		ObjectId:  memberObj,
+		Dataset:   types.CollectionName(goneColl, "notes"),
+		AddSeq:    1,
+		OrderId:   "0001",
+		Timestamp: 100,
+		Payload:   []byte("opaque"),
+		Pending:   []types.DataVersionPair{{TypeId: goneColl, ShortId: "short-later"}},
+	}))
+	require.Len(t, f.parked(), 1)
+
+	f.deleteCollection()
+	require.NoError(t, f.store.Drain(f.ctx))
+	assert.Empty(t, f.parked(), "unregistered runtime dataset of a deleted definition must unpark on Drain")
+}
+
+func TestGateDeletedDefinition_UnregisteredDatasetOfDeletedTypeSkipsOnReplay(t *testing.T) {
+	f := newDefFixture(t)
+	f.materializeCollection()
+	f.deleteCollection()
+
+	a := &anyenc.Arena{}
+	f.space.tree(memberObj).add(t, crdt.Change{
+		ChangeId:    "c-dead-runtime-replay",
+		Dataset:     types.CollectionName(goneColl, "notes"),
+		DataVersion: goneColl + ":" + crdt.DeriveRecordId(collPropChange),
+		Records: []crdt.RecordChange{{
+			Id: "rec-1", Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"title"}, Payload: a.NewString("stale")}},
+		}},
+	})
+	f.space.tree(memberObj).add(t, memberChange(crdt.DeriveRecordId(collPropChange), nil))
+
+	f.loadMember()
+	assert.Empty(t, f.parked(), "deleted owner runtime dataset skips cleanly without parking or wedging replay")
+	require.NotNil(t, f.memberRow())
+}

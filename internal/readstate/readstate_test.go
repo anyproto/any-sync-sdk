@@ -712,3 +712,152 @@ func TestMarkRead_ClearsUnreadAncestorBehindFrontierHead(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, map[string]int{"message": 1}, counts)
 }
+
+func TestMarkRead_SweptFrontierCacheAndChangedSinceOverflow(t *testing.T) {
+	f := newFixture(t)
+	f.changes["c1"] = fakeChange{prev: nil, v: "v01"}
+	f.changes["c2"] = fakeChange{prev: []string{"c1"}, v: "v02"}
+	f.changes["c3"] = fakeChange{prev: []string{"c2"}, v: "v03"}
+	f.changes["c4"] = fakeChange{prev: []string{"c3"}, v: "v04"}
+	f.track(t, mkTrack("obj", "c1", "v01", nil, "message"))
+	f.track(t, mkTrack("obj", "b1", "v015", nil, "message"))
+	require.NoError(t, f.persistState(ctx, "obj", &objState{
+		frontier: map[string]struct{}{"c3": {}},
+		pending:  map[string]struct{}{},
+		counters: map[string]int{"message": 2},
+		stateSeq: 10,
+	}))
+
+	before := f.resolves
+	_, err := f.MarkRead(ctx, "obj", []string{"c3"})
+	require.NoError(t, err)
+	assert.Greater(t, f.resolves, before, "first sweep walks c3 ancestors")
+
+	afterFirst := f.resolves
+	_, err = f.MarkRead(ctx, "obj", []string{"c3"})
+	require.NoError(t, err)
+	assert.Equal(t, afterFirst, f.resolves, "sweptFrontier cache skips repeat walk of c3")
+
+	f.track(t, mkTrack("obj", "c4", "v04", []string{"c3"}, "message"))
+	_, err = f.MarkRead(ctx, "obj", []string{"c4"})
+	require.NoError(t, err)
+	assert.False(t, f.isFrontierSwept("obj", map[string]struct{}{"c3": {}, "c4": {}}, "c3"), "superseded head c3 pruned from swept cache")
+	assert.True(t, f.isFrontierSwept("obj", map[string]struct{}{"c4": {}}, "c4"), "new head c4 cached in swept cache")
+
+	f.EvictCache("obj")
+	assert.False(t, f.isFrontierSwept("obj", map[string]struct{}{"c4": {}}, "c4"), "EvictCache drops cached object state")
+
+	dirty, err := f.ChangedSince(ctx, math.MaxUint64, 10)
+	require.NoError(t, err)
+	assert.Empty(t, dirty, "ChangedSince at MaxUint64 returns empty without int overflow")
+}
+
+func TestTrackAndMarkRead_LinearCostOnDeepHistoryAndOldUnreadBranch(t *testing.T) {
+	const n = 2000
+	f := newFixture(t)
+	id := func(i int) string { return fmt.Sprintf("c%06d", i) }
+	ver := func(i int) string { return fmt.Sprintf("v%06d", i) }
+	for i := 0; i < n; i++ {
+		var prev []string
+		if i > 0 {
+			prev = []string{id(i - 1)}
+		}
+		f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+	}
+	_, err := f.MarkRead(ctx, "obj", []string{id(n - 1)})
+	require.NoError(t, err)
+
+	// Late ancestor near head resolves only down to its depth, not to root.
+	f.resolves = 0
+	f.track(t, mkTrack("obj", id(n-5), ver(n-5), []string{id(n - 6)}, "message"))
+	assert.LessOrEqual(t, f.resolves, 10, "near-head ancestor expands only down to its version")
+
+	// Draining 100 oldest ancestors walks the chain once, not 100x.
+	f.resolves = 0
+	for k := 1; k <= 100; k++ {
+		f.track(t, mkTrack("obj", id(k), ver(k), []string{id(k - 1)}, "message"))
+	}
+	assert.LessOrEqual(t, f.resolves, n, "100 drained oldest ancestors reuse progressive frontier closure")
+
+	// Subsequent drained ancestors and low-version concurrent branches cost 0 resolves.
+	f.resolves = 0
+	f.track(t, mkTrack("obj", id(105), ver(105), []string{id(104)}, "message"))
+	f.changes["branch"] = fakeChange{prev: []string{id(10)}, v: ver(10) + "x"}
+	f.track(t, mkTrack("obj", "branch", ver(10)+"x", []string{id(10)}, "message"))
+	assert.Zero(t, f.resolves, "expanded frontier closure answers both covered and concurrent changes in O(1)")
+
+	// Reading new head messages while an old unread branch row sits far below stops at swept frontier.
+	for j := 0; j < 3; j++ {
+		cur := n + j
+		f.resolves = 0
+		f.track(t, mkTrack("obj", id(cur), ver(cur), []string{id(cur - 1)}, "message"))
+		_, err := f.MarkRead(ctx, "obj", []string{id(cur)})
+		require.NoError(t, err)
+		assert.Zero(t, f.resolves, "MarkRead stops immediately at swept frontier head")
+	}
+}
+
+func TestReadState_NotFoundGapAndIncompleteSweepDoNotStickInCache(t *testing.T) {
+	f := newFixture(t)
+	f.changes["c0"] = fakeChange{v: "v01"}
+	f.changes["c1"] = fakeChange{prev: []string{"c0"}, v: "v02"}
+	f.changes["c2"] = fakeChange{prev: []string{"c1"}, v: "v03"}
+	f.changes["c4"] = fakeChange{prev: []string{"c3"}, v: "v05"} // c3 missing initially
+
+	_, err := f.MarkRead(ctx, "obj", []string{"c4"})
+	require.NoError(t, err)
+
+	// c3 missing: c2 tracks unread, and c3 must not be permanently marked expanded.
+	f.track(t, mkTrack("obj", "c2", "v03", []string{"c1"}, "message"))
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	// Once c3 arrives, c1 is recognized as covered by frontier head c4 and MarkRead(c4) sweeps c2.
+	f.changes["c3"] = fakeChange{prev: []string{"c2"}, v: "v04"}
+	f.track(t, mkTrack("obj", "c1", "v02", []string{"c0"}, "message"))
+	_, err = f.MarkRead(ctx, "obj", []string{"c4"})
+	require.NoError(t, err)
+
+	entries, _, err = f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestReadState_RawTxRollbackInvalidatesCachedSweptHeads(t *testing.T) {
+	f := newFixture(t)
+	f.changes["r0"] = fakeChange{v: "v01"}
+	f.changes["r1"] = fakeChange{prev: []string{"r0"}, v: "v02"}
+	f.changes["a"] = fakeChange{prev: []string{"r1"}, v: "v03"}
+
+	_, err := f.MarkRead(ctx, "obj", []string{"a"})
+	require.NoError(t, err)
+
+	// Simulate a legacy unread row below frontier head "a" and a pending remote head "p".
+	require.NoError(t, f.insertEntry(ctx, mkTrack("obj", "r1", "v02", []string{"r0"}, "message")))
+	st, err := f.loadState(ctx, "obj")
+	require.NoError(t, err)
+	st.counters["message"] = 1
+	st.stateSeq = 2000
+	require.NoError(t, f.persistState(ctx, "obj", st))
+	f.ClearCache()
+
+	_, err = f.MergeHeads(ctx, "obj", []string{"p"})
+	require.NoError(t, err)
+	f.changes["p"] = fakeChange{prev: []string{"a"}, v: "v04"}
+
+	selfP := mkTrack("obj", "p", "v04", []string{"a"}, "message")
+	selfP.SelfAuthored = true
+	selfP.ApplySeq = 2001
+
+	tx, err := f.db.WriteTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, f.TrackChange(tx.Context(), selfP))
+	require.NoError(t, tx.Rollback())
+
+	selfP.ApplySeq = 2002
+	require.NoError(t, f.TrackChange(ctx, selfP))
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries, "replayed pending head after raw tx rollback must still sweep r1")
+}

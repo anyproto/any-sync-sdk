@@ -18,6 +18,7 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
+	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/types"
@@ -59,7 +60,10 @@ func reindexStore(t *testing.T) (context.Context, *Store, *crdt.Controller) {
 	s.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
 		return nil, fmt.Errorf("unexpected load %s", id)
 	})
-	t.Cleanup(func() { _ = s.cache.Close() })
+	t.Cleanup(func() {
+		s.stopSweep()
+		_ = s.cache.Close()
+	})
 
 	shared, err := s.SharedObjects(ctx)
 	require.NoError(t, err)
@@ -268,7 +272,10 @@ func TestReindex_SweepLoadsStaleObjectsOnly(t *testing.T) {
 		mu.Unlock()
 		return nil, fmt.Errorf("load stub %s", id)
 	})
-	t.Cleanup(func() { _ = s.cache.Close() })
+	t.Cleanup(func() {
+		s.stopSweep()
+		_ = s.cache.Close()
+	})
 
 	defer swapSweepPacing(time.Millisecond)()
 	s.StartReindexSweep()
@@ -333,7 +340,10 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 		<-release
 		return nil, fmt.Errorf("load stub %s", id)
 	})
-	t.Cleanup(func() { _ = s.cache.Close() })
+	t.Cleanup(func() {
+		s.stopSweep()
+		_ = s.cache.Close()
+	})
 
 	defer swapSweepPacing(time.Millisecond)()
 	s.StartReindexSweep()
@@ -423,4 +433,209 @@ func TestReindex_PropertiesVersionBumpRebuildsRow(t *testing.T) {
 	require.NotNil(t, row)
 	assert.Equal(t, "acct-a", row.GetString("modifiedBy"), "the replay lands the stamp")
 	assert.Empty(t, open(properties.LocalVersion).StaleDatasets(), "the replay re-stamps the handler version")
+}
+
+func TestReindex_SharedSweeperSurvivesSingleStoreClose(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "shared_sweeper.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	sweeper := NewReindexSweeperWithWorkers(4)
+	t.Cleanup(func() { _ = sweeper.Close() })
+
+	sys := func(ver int) []SystemDataset {
+		return []SystemDataset{{
+			DataVersion: "notes-v1",
+			Reg: crdt.HandlerReg{
+				Name: reindexNotes, Version: ver, Handler: crdt.DefaultHandler{},
+				Schema: schema.Dataset{Dynamic: true},
+			},
+		}}
+	}
+	storeA := NewStore(StoreConfig{DB: db, SpaceId: "spaceA", Sweeper: sweeper, SystemDatasets: sys(2)})
+	storeB := NewStore(StoreConfig{DB: db, SpaceId: "spaceB", Sweeper: sweeper, SystemDatasets: sys(2)})
+	t.Cleanup(func() { _ = storeB.Close() })
+
+	require.NoError(t, storeA.Close(), "closing one store must not shut down a shared sweeper")
+
+	metaColl, err := storeB.metaCollection(ctx)
+	require.NoError(t, err)
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "stale-b", SpaceId: "spaceB", MaxAddSeq: 1, MaxApplySeq: 1,
+		HandlerVersions: map[string]int{reindexNotes: 1},
+	}))
+
+	loaded := make(chan string, 1)
+	_ = storeB.cache.Close()
+	storeB.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+		loaded <- id
+		return nil, fmt.Errorf("load stub %s", id)
+	})
+
+	defer swapSweepPacing(time.Millisecond)()
+	storeB.StartReindexSweep()
+
+	select {
+	case id := <-loaded:
+		assert.Equal(t, "stale-b", id)
+	case <-time.After(5 * time.Second):
+		t.Fatal("shared sweeper stopped dispatching after storeA closed")
+	}
+}
+
+func TestReindex_StaleObjectsIncludesActiveReplayWindow(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "win_stale.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "win-obj", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 2,
+		Window:          &crdt.ReplayWindow{Target: 10, OrderId: "0002"},
+		HandlerVersions: map[string]int{reindexNotes: 2},
+	}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "clean-obj", SpaceId: "spaceA", MaxAddSeq: 10, MaxApplySeq: 2,
+		HandlerVersions: map[string]int{reindexNotes: 2},
+	}))
+
+	stale, err := crdt.StaleObjects(ctx, metaColl, "spaceA", map[string]int{reindexNotes: 2})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"win-obj"}, stale, "active replay window must stay sweep-eligible")
+}
+
+func TestReindex_DeferredLocalLeafSurvivesParkedRecordCreateAndSecondRebuild(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "deferred_local.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	shortIdsColl, err := db.Collection(ctx, "typeT_shortIds")
+	require.NoError(t, err)
+	putShortId := func() {
+		a := &anyenc.Arena{}
+		doc := a.NewObject()
+		doc.Set("id", a.NewString("shortS"))
+		require.NoError(t, shortIdsColl.UpsertOne(ctx, doc))
+	}
+	putShortId()
+
+	sp := newScriptSpace()
+	a := &anyenc.Arena{}
+	sp.tree("obj1").add(t, crdt.Change{
+		ChangeId: "c-create", Dataset: reindexNotes, DataVersion: "typeT:shortS",
+		Records: []crdt.RecordChange{{
+			Id: "rec-1", Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"title"}, Payload: a.NewString("hello")}},
+		}},
+	})
+
+	openStore := func(ver int, gaps *GapSet) *Store {
+		dsSchema := schema.Dataset{
+			IdRule: schema.IdUser,
+			Fields: []schema.Field{
+				{Id: "title", Schema: schema.Leaf(schema.KindString)},
+				{Id: "localPin", Scope: schema.ScopeLocal, Schema: schema.Leaf(schema.KindString)},
+			},
+		}
+		sh, shErr := crdt.NewSchemaHandler(dsSchema)
+		require.NoError(t, shErr)
+		st := NewStore(StoreConfig{
+			DB: db, SpaceId: "spaceA",
+			SystemDatasets: []SystemDataset{{
+				DataVersion: "notes-v1",
+				Reg: crdt.HandlerReg{
+					Name: reindexNotes, Version: ver,
+					Handler: sh,
+					Schema:  dsSchema,
+				},
+			}},
+		})
+		st.SetGapSet(gaps)
+		sp.serve(t, st)
+		return st
+	}
+
+	stV1 := openStore(1, NewGapSet())
+	objV1, err := stV1.Get(ctx, "obj1")
+	require.NoError(t, err)
+	_, err = objV1.LocalSet(ctx, crdt.Change{
+		Dataset: reindexNotes, DataVersion: "notes-v1",
+		Records: []crdt.RecordChange{{
+			Id:  "rec-1",
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"localPin"}, Payload: a.NewString("pinned")}},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, stV1.Close())
+
+	// Simulate typeT wiping its shortIds concurrently while obj1 rebuilds under v2:
+	// c-create parks in _detached, so rec-1's local leaf must stay deferred in _reindex_local.
+	require.NoError(t, shortIdsColl.DeleteId(ctx, "shortS"))
+
+	gapsV2 := NewGapSet()
+	stV2 := openStore(2, gapsV2)
+	objV2, err := stV2.Get(ctx, "obj1")
+	require.NoError(t, err)
+	assert.False(t, objV2.Controller().ReindexPending())
+	assert.Zero(t, gapsV2.Count(), "completed load-path rebuild must clear GapSet")
+	assert.Nil(t, objV2.Controller().Get(ctx, reindexNotes, "rec-1"))
+
+	// A second rebuild (both Store.Reindex and version bump to v3) before Drain must preserve deferred leaves.
+	require.NoError(t, stV2.Reindex(ctx, "obj1"))
+	require.NoError(t, stV2.Close())
+
+	gapsV3 := NewGapSet()
+	stV3 := openStore(3, gapsV3)
+	t.Cleanup(func() { _ = stV3.Close() })
+	objV3, err := stV3.Get(ctx, "obj1")
+	require.NoError(t, err)
+	assert.Zero(t, gapsV3.Count())
+
+	deferred, err := crdt.ReadReindexLocalLeaves(ctx, db, "obj1")
+	require.NoError(t, err)
+	require.Len(t, deferred, 1, "deferred leaf preserved across Store.Reindex and version-bump rebuilds")
+
+	// Once shortS is restored and Drain replays c-create, deferred localPin lands automatically.
+	putShortId()
+	require.NoError(t, stV3.Drain(ctx))
+
+	rec := objV3.Controller().Get(ctx, reindexNotes, "rec-1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "hello", rec.GetString("title"))
+	assert.Equal(t, "pinned", rec.GetString("localPin"))
+
+	remaining, err := crdt.ReadReindexLocalLeaves(ctx, db, "obj1")
+	require.NoError(t, err)
+	assert.Empty(t, remaining, "_reindex_local cleared after Drain restores deferred leaf")
+}
+
+func TestReindexSweep_ReleasesRebuiltObject(t *testing.T) {
+	ctx, s, _ := reindexStore(t)
+
+	metaColl, err := s.metaCollection(ctx)
+	require.NoError(t, err)
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "stale-rel", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1,
+		HandlerVersions: map[string]int{reindexNotes: 1},
+	}))
+	s.systemRegs = []crdt.HandlerReg{{
+		Name: reindexNotes, Version: 2, Handler: crdt.DefaultHandler{},
+		Schema: schema.Dataset{Dynamic: true},
+	}}
+
+	_ = s.cache.Close()
+	s.cache = ocache.New(func(_ context.Context, _ string) (ocache.Object, error) {
+		return &object.Object{}, nil
+	})
+
+	defer swapSweepPacing(time.Millisecond)()
+	s.StartReindexSweep()
+
+	require.Eventually(t, func() bool {
+		return slices.Contains(releasedIds(s), "stale-rel")
+	}, 5*time.Second, 10*time.Millisecond, "sweep must mark rebuilt objects for fast Release eviction")
 }

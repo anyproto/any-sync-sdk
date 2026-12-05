@@ -100,6 +100,9 @@ func (s *Store) purgeAndDrop(ctx context.Context, objectId string) error {
 	if err := s.purgeObject(ctx, objectId); err != nil {
 		return err
 	}
+	if s.gaps != nil {
+		s.gaps.Set(objectId, false)
+	}
 	s.Drop(objectId)
 	return nil
 }
@@ -253,6 +256,9 @@ func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Coll
 	if rerr := readstate.PurgeObject(txCtx, s.db, objectId); rerr != nil {
 		return res, fmt.Errorf("spaceobjects: purge read state %s: %w", objectId, rerr)
 	}
+	if lerr := crdt.PurgeObjectReindexLocalInTx(txCtx, s.db, objectId); lerr != nil {
+		return res, fmt.Errorf("spaceobjects: purge reindex local %s: %w", objectId, lerr)
+	}
 	if _, ferr := coll.FindId(txCtx, objectId); ferr == nil {
 		if derr := coll.DeleteId(txCtx, objectId); derr != nil {
 			return res, fmt.Errorf("spaceobjects: purge remove row %s: %w", objectId, derr)
@@ -290,6 +296,9 @@ func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Coll
 
 // fireDeletionEvents emits post-purge notifications; subscribers observe Removed before CloseObject(ErrObjectDeleted).
 func (s *Store) fireDeletionEvents(objectId string, res purgeResult) {
+	if s.readState != nil {
+		s.readState.EvictCache(objectId)
+	}
 	if res.removed {
 		if s.engine != nil {
 			s.engine.NotifyDeleted(s.spaceId, properties.Dataset, objectId)
@@ -337,6 +346,8 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 	if len(objectIds) == 0 {
 		return nil
 	}
+	s.purgeMu.Lock()
+	defer s.purgeMu.Unlock()
 	// One pass per object: a repeated id would find what its first
 	// occurrence removed and stamped, and announce nothing.
 	seen := make(map[string]struct{}, len(objectIds))
@@ -358,6 +369,9 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 	}
 
 	for _, id := range objectIds {
+		if s.gaps != nil {
+			s.gaps.Set(id, false)
+		}
 		s.markCachedDeleted(ctx, id)
 	}
 	tx, err := s.db.WriteTx(ctx)

@@ -560,6 +560,9 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 // store handle without going through Get / Create / Derive.
 func (s *Service) StoreFor(spaceId string) *spaceobjects.Store { return s.storeFor(spaceId) }
 
+// Sweeper returns the shared background ReindexSweeper across stores.
+func (s *Service) Sweeper() *spaceobjects.ReindexSweeper { return s.sweeper }
+
 // ApplyGapCount is the number of spaceId's objects with a stored
 // change that may be unapplied (spaceobjects.GapSet), 0 for a space
 // never loaded this session.
@@ -969,7 +972,7 @@ func (s *Service) Get(ctx context.Context, spaceId string) (space.Space, error) 
 	// synced in, the storage did not. Build it from the seed — a bare
 	// load would wait for a node to pull it from.
 	if req, ok := s.derivation(spaceId); ok && !s.app.SpaceExists(spaceId) {
-		if _, err := s.loadDerived(ctx, req); err != nil {
+		if _, _, err := s.loadDerived(ctx, req); err != nil {
 			return nil, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err)
 		}
 	}
@@ -1477,7 +1480,7 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	// Load (creating storage on first derive) BEFORE writing the active
 	// row — an active row without storage is a state Get heals only
 	// while this process knows the seed (see activateOneToOne).
-	spaceId, err := s.loadDerived(ctx, req)
+	spaceId, created, err := s.loadDerived(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1508,32 +1511,33 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	}
 	sp := newSpace(spaceId, s.app, s.tsp, store, s)
 	s.goSeed(sp)
-	s.spaceBorn(spaceId)
+	if created {
+		s.spaceBorn(spaceId)
+	}
 	return sp, nil
 }
 
-// loadDerived loads the space req derives and returns its id. A device
-// with no storage for it builds the storage from the seed; no node is
-// asked.
-func (s *Service) loadDerived(ctx context.Context, req space.DeriveRequest) (string, error) {
+// loadDerived loads the space req derives and returns its id and whether storage was newly created.
+func (s *Service) loadDerived(ctx context.Context, req space.DeriveRequest) (spaceId string, created bool, err error) {
 	keys := s.app.AccountKeys()
 	if keys == nil {
-		return "", errors.New("spaceimpl: anysyncx app has no account keys")
+		return "", false, errors.New("spaceimpl: anysyncx app has no account keys")
 	}
 	storageCreate, err := spacepayloads.StoragePayloadForSpaceDeriveV1(s.derivePayload(keys, req))
 	if err != nil {
-		return "", fmt.Errorf("spaceimpl: derive: %w", err)
+		return "", false, fmt.Errorf("spaceimpl: derive: %w", err)
 	}
-	spaceId := storageCreate.SpaceHeaderWithId.Id
+	spaceId = storageCreate.SpaceHeaderWithId.Id
+	existed := s.app.SpaceExists(spaceId)
 	s.rememberDerivation(spaceId, req)
 	// Storage creation rides the GetSpace cache load (see
 	// ctxWithCreatePayload): derived ids are deterministic, so an
 	// out-of-band exists-check + create here would let two concurrent
 	// loads of the same seed race the storage create.
 	if _, err := s.app.GetSpaceCreating(ctxWithCreatePayload(ctx, storageCreate), spaceId); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return spaceId, nil
+	return spaceId, !existed, nil
 }
 
 // rememberDerivation records the request spaceId derives from.

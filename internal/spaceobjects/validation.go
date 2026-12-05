@@ -338,6 +338,9 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 		if m.New == nil {
 			return fmt.Errorf("spaceobjects: module[%d] (%q): New is required", i, m.Name)
 		}
+		if m.HandlerVersion < 0 || m.HandlerVersion > MaxModuleHandlerVersion {
+			return fmt.Errorf("spaceobjects: module[%d] (%q): HandlerVersion %d out of range [0, %d]", i, m.Name, m.HandlerVersion, MaxModuleHandlerVersion)
+		}
 		if m.CanonicalOnly && m.Canonical == "" {
 			return fmt.Errorf("spaceobjects: module[%d] (%q): CanonicalOnly requires Canonical", i, m.Name)
 		}
@@ -426,8 +429,11 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 	return nil
 }
 
-// MaxDatasetVersion caps Config.DatasetVersions entries so shifted consumer bits fit cleanly inside ComposeVersion.
-const MaxDatasetVersion = 60_000
+// MaxDatasetVersion caps Config.DatasetVersions entries so decimal-composed consumer versions stay below ComposeVersion's span.
+const MaxDatasetVersion = 1_000
+
+// MaxModuleHandlerVersion caps handler.Module.HandlerVersion so schema-backed modules compose losslessly with MaxDatasetVersion.
+const MaxModuleHandlerVersion = 999
 
 // ValidateDatasetVersions rejects empty keys and out-of-range version overrides at SDK open.
 func ValidateDatasetVersions(versions map[string]int) error {

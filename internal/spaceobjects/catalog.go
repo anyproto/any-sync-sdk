@@ -355,7 +355,7 @@ func (s *Store) instanceRegWithMeta(ds types.CompiledDataset, meta typeVersionMe
 	if override := s.runtimeDatasetVersion(ds, meta); override >= 2 {
 		base := crdt.NormalizedVersion(m.HandlerVersion)
 		if _, schemaBacked := reg.Handler.(*crdt.SchemaHandler); schemaBacked {
-			consumer := ((override - 1) << runtimeConsumerShift) | (base & ((1 << runtimeConsumerShift) - 1))
+			consumer := (override-1)*runtimeModuleSpan + base
 			reg.Version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, consumer)
 		} else {
 			reg.Version = crdt.ComposeVersion(base, (override-1)<<runtimeConsumerShift)
@@ -365,18 +365,18 @@ func (s *Store) instanceRegWithMeta(ds types.CompiledDataset, meta typeVersionMe
 	return reg, nil
 }
 
-// The consumer half of a runtime records dataset's registration
-// version, composed with the generic handler's version. Each bit names
-// a change in how the dataset's rows are materialized; an object whose
-// stored version lacks it is stale and rebuilds. Compiled-in and module
-// datasets carry neither: a shared one never had a per-object layout,
-// and a static declaration has no additive fields.
 const (
-	sharedLayoutVersion    = 1
+	// sharedLayoutVersion marks a runtime dataset stored in a per-space keyed collection.
+	sharedLayoutVersion = 1
+	// dynamicAdditiveVersion marks a runtime dataset whose additive fields pass through free keyspace.
 	dynamicAdditiveVersion = 2
-	runtimeConsumerShift   = 4
+	// runtimeConsumerShift shifts Config.DatasetVersions overrides above the 4-bit layout mask.
+	runtimeConsumerShift = 4
+	// runtimeModuleSpan packs a module's HandlerVersion (1..999) below DatasetVersions overrides in decimal.
+	runtimeModuleSpan = 1_000
 )
 
+// runtimeDatasetVersion resolves the highest-precedence Config.DatasetVersions override for ds.
 func (s *Store) runtimeDatasetVersion(ds types.CompiledDataset, meta typeVersionMeta) int {
 	if len(s.datasetVersions) == 0 {
 		return 0

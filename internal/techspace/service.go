@@ -63,6 +63,7 @@ type Service struct {
 	// History indexing is off: the tech space has no history surface.
 	store           *spaceobjects.Store
 	datasetVersions map[string]int
+	sweeper         *spaceobjects.ReindexSweeper
 
 	// crdtVersionSeen is the highest CRDT version mark this replica has
 	// applied (crdtversion.go); above space.CRDTVersion the account is
@@ -107,6 +108,11 @@ func (s *Service) SetDatasetVersions(v map[string]int) {
 	for k, ver := range v {
 		s.datasetVersions[k] = ver
 	}
+}
+
+// SetSweeper shares an external ReindexSweeper with the tech-space store before Open.
+func (s *Service) SetSweeper(w *spaceobjects.ReindexSweeper) {
+	s.sweeper = w
 }
 
 // SyncHeads forces an immediate head-sync round on the tech space, so
@@ -178,6 +184,7 @@ func (s *Service) Open(ctx context.Context) error {
 		DisableHistory:  true,
 		DatasetVersions: s.datasetVersions,
 		BundleIndexId:   bundleIndexId,
+		Sweeper:         s.sweeper,
 	})
 	s.store.StartReindexSweep()
 	// The CRDT version mark gates every user-authored synced write on

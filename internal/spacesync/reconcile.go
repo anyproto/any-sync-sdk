@@ -23,8 +23,9 @@ import (
 const reconcileVersion = 1
 
 // ReconcileDeletions purges surviving local projections for objects any-sync
-// marked DeletedStatusDeleted, gated on the settings-tree head checksum on
-// space:<id> (two point reads on an unchanged head; errors leave the gate stale so next boot retries).
+// marked DeletedStatusDeleted — independent of Run, which skips deleted trees,
+// and needed after an sdk.db rebuild since any-sync only re-fires Queued ids.
+// Gated on the sorted settings-tree heads on space:<id> (two point reads when unchanged).
 func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
 	if store == nil {
 		return errors.New("spacesync: nil store")

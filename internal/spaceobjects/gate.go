@@ -46,9 +46,6 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 					if ctx.Err() != nil {
 						return object.GateVerdict{}, fmt.Errorf("gate: KnownShortId %s/%s: %w", p.TypeId, p.ShortId, kerr)
 					}
-					if s.isDefinitionDeleted(ctx, p.TypeId) {
-						continue
-					}
 					storeLog.Warn("gate: definition lookup failed; change parked",
 						zap.String("objectId", objectId), zap.String("typeId", p.TypeId),
 						zap.String("shortId", p.ShortId), zap.Error(kerr))
@@ -59,7 +56,25 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 				}
 			}
 		}
-		if len(missing) == 0 && !s.controllerStaleFor(ctrl, ch.Dataset) {
+		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
+		if len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeleted(ctx, ch.Dataset, pairs) {
+			detColl, derr := s.detachedIfExists(ctx)
+			if derr != nil {
+				return object.GateVerdict{}, fmt.Errorf("gate: check detached: %w", derr)
+			}
+			var beforeTx func(context.Context) error
+			if detColl != nil && ch.ChangeId != "" {
+				changeId := ch.ChangeId
+				beforeTx = func(txCtx context.Context) error {
+					return unparkInColl(txCtx, detColl, changeId)
+				}
+			}
+			return object.GateVerdict{
+				Skip:          true,
+				BeforeApplyTx: beforeTx,
+			}, nil
+		}
+		if len(missing) == 0 && !staleDataset {
 			detColl, derr := s.detachedIfExists(ctx)
 			if derr != nil {
 				return object.GateVerdict{}, fmt.Errorf("gate: check detached: %w", derr)
@@ -470,6 +485,9 @@ func (s *Store) Drain(ctx context.Context) error {
 		// later defs apply refreshes the catalog. Rows from older SDKs
 		// carry no dataset and take the decode path as before.
 		if row.Dataset != "" && !s.DatasetRegistered(row.Dataset) {
+			if s.isRuntimeDatasetOwnerDeleted(ctx, row.Dataset, row.Pending) {
+				_ = s.Unpark(ctx, row.ChangeId)
+			}
 			return true
 		}
 		ready = append(ready, &row)
@@ -489,6 +507,7 @@ func (s *Store) Drain(ctx context.Context) error {
 		}
 		return strings.Compare(a.ChangeId, b.ChangeId)
 	})
+	drained := make(map[string]struct{}, len(ready))
 	for _, row := range ready {
 		if err := s.replayParked(ctx, *row); err != nil {
 			if treeDeleted(err) || errors.Is(err, crdt.ErrInvalidChange) {
@@ -496,12 +515,15 @@ func (s *Store) Drain(ctx context.Context) error {
 			}
 			continue
 		}
+		drained[row.ObjectId] = struct{}{}
 	}
+	s.restoreCachedDeferredOwners(ctx, drained)
 	return nil
 }
 
 // allPendingKnown reports whether every (typeId, shortId) in pending
-// is in the registry or belongs to a deleted definition. Empty pending -> true.
+// is in the registry or belongs to a deleted definition (peers seeing
+// a deletion in different orders converge once rebuilt). Empty pending -> true.
 func (s *Store) allPendingKnown(ctx context.Context, pending []types.DataVersionPair) (bool, error) {
 	for _, p := range pending {
 		ok, err := s.definitionSatisfied(ctx, p)
@@ -517,8 +539,17 @@ func (s *Store) allPendingKnown(ctx context.Context, pending []types.DataVersion
 
 func (s *Store) definitionSatisfied(ctx context.Context, p types.DataVersionPair) (bool, error) {
 	known, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
-	if err != nil || known {
-		return known, err
+	if known {
+		return true, nil
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, err
+		}
+		if s.isDefinitionDeleted(ctx, p.TypeId) {
+			return true, nil
+		}
+		return false, err
 	}
 	if s.isDefinitionDeleted(ctx, p.TypeId) {
 		return true, nil
@@ -540,6 +571,18 @@ func (s *Store) isDefinitionDeleted(ctx context.Context, typeId string) bool {
 	return false
 }
 
+func (s *Store) isRuntimeDatasetOwnerDeleted(ctx context.Context, dataset string, pairs []types.DataVersionPair) bool {
+	for _, p := range pairs {
+		if p.TypeId != "" && strings.HasPrefix(dataset, p.TypeId+"_") && s.isDefinitionDeleted(ctx, p.TypeId) {
+			return true
+		}
+	}
+	if i := strings.IndexByte(dataset, '_'); i > 0 {
+		return s.isDefinitionDeleted(ctx, dataset[:i])
+	}
+	return false
+}
+
 // replayParked decodes the parked payload, fills the envelope from
 // the row, and applies through the source object — bypassing the
 // gate so we don't immediately re-park.
@@ -556,31 +599,110 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 	decoded.Timestamp = row.Timestamp
 	decoded.VersionId = crdt.VersionId(row.OrderId)
 
-	obj, err := s.Get(ctx, row.ObjectId)
-	if err != nil {
-		return fmt.Errorf("drain: get %s: %w", row.ObjectId, err)
-	}
-	// A row parked for a then-unknown (or since-evolved) dataset may
-	// target a controller built before the schema arrived. Evict and
-	// reload so the rebuild picks the current catalog snapshot up
-	// through buildRegs. Runs on the drainer goroutine, off apply
-	// locks — eviction is safe here.
-	if s.controllerStaleFor(obj.Controller(), decoded.Dataset) {
-		if _, known := s.catalog.lookup(decoded.Dataset); !known && !obj.Controller().HasDataset(decoded.Dataset) {
-			return fmt.Errorf("drain: dataset %q still unknown for %s", decoded.Dataset, row.ChangeId)
-		}
-		s.Drop(row.ObjectId)
-		if obj, err = s.Get(ctx, row.ObjectId); err != nil {
-			return fmt.Errorf("drain: reload %s: %w", row.ObjectId, err)
-		}
-	}
 	detColl, err := s.Detached(ctx)
 	if err != nil {
 		return fmt.Errorf("drain: open detached %s: %w", row.ChangeId, err)
 	}
-	return obj.ApplyClaimed(ctx, decoded, func(txCtx context.Context) (bool, error) {
-		return claimDetachedInColl(txCtx, detColl, row.ChangeId)
-	})
+	for retries := 0; retries <= maxForeignRetries; retries++ {
+		obj, err := s.Get(ctx, row.ObjectId)
+		if err != nil {
+			return fmt.Errorf("drain: get %s: %w", row.ObjectId, err)
+		}
+		if s.controllerStaleFor(obj.Controller(), decoded.Dataset) {
+			if _, known := s.catalog.lookup(decoded.Dataset); !known && !obj.Controller().HasDataset(decoded.Dataset) {
+				return fmt.Errorf("drain: dataset %q still unknown for %s", decoded.Dataset, row.ChangeId)
+			}
+			_, _ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
+			if obj, err = s.Get(ctx, row.ObjectId); err != nil {
+				return fmt.Errorf("drain: reload %s: %w", row.ObjectId, err)
+			}
+		}
+		err = obj.ApplyClaimed(ctx, decoded, func(txCtx context.Context) (bool, error) {
+			return claimDetachedInColl(txCtx, detColl, row.ChangeId)
+		})
+		if errors.Is(err, object.ErrClosed) {
+			_, _ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		s.restoreDeferredAfterDrain(ctx, obj, row.ObjectId)
+		return nil
+	}
+	return fmt.Errorf("drain: replay %s on %s: concurrent contention retry limit exceeded", row.ChangeId, row.ObjectId)
+}
+
+func (s *Store) restoreCachedDeferredOwners(ctx context.Context, skip map[string]struct{}) {
+	if s.db == nil || s.cache == nil {
+		return
+	}
+	owners, err := crdt.ReindexLocalOwners(ctx, s.db)
+	if err != nil || len(owners) == 0 {
+		return
+	}
+	for _, owner := range owners {
+		if _, done := skip[owner]; done {
+			continue
+		}
+		v, perr := s.cache.Pick(ctx, owner)
+		if perr != nil {
+			continue
+		}
+		obj, ok := v.(*object.Object)
+		if !ok || obj == nil {
+			continue
+		}
+		s.restoreDeferredAfterDrain(ctx, obj, owner)
+	}
+}
+
+func (s *Store) restoreDeferredIfPresent(ctx context.Context, obj *object.Object, objectId string) {
+	s.restoreDeferredAfterDrain(ctx, obj, objectId)
+}
+
+func (s *Store) restoreDeferredAfterDrain(ctx context.Context, obj *object.Object, objectId string) {
+	if s.db == nil || obj == nil {
+		return
+	}
+	metaColl, merr := s.metaCollection(ctx)
+	if merr != nil {
+		storeLog.Warn("drain: open _meta for deferred local values",
+			zap.String("objectId", objectId), zap.Error(merr))
+		return
+	}
+	if _, werr := obj.IfIdleForDrainWithLocalSet(func(localSet object.LocalSetFn) error {
+		deferred, err := crdt.ReadReindexLocalLeaves(ctx, s.db, objectId)
+		if err != nil {
+			storeLog.Warn("drain: read deferred local values",
+				zap.String("objectId", objectId), zap.Error(err))
+			return nil
+		}
+		if len(deferred) == 0 {
+			return nil
+		}
+		deferred = filterSupersededLeaves(ctx, obj.Controller(), deferred)
+		absent, retryable := s.restoreLocalLeavesWith(ctx, obj, deferred, localSet)
+		if len(absent) > 0 {
+			hasDet, derr := s.hasDetachedForObject(ctx, objectId)
+			if derr != nil {
+				storeLog.Warn("drain: check detached for deferred local values",
+					zap.String("objectId", objectId), zap.Error(derr))
+			} else if !hasDet {
+				absent = nil
+			}
+		}
+		rem := crdt.MergeLocalLeaves(absent, retryable)
+		_, err = crdt.WriteReindexLocalIfIdle(ctx, s.db, metaColl, crdt.ReindexLocalBatch{
+			ObjectId: objectId,
+			SpaceId:  s.spaceId,
+			Leaves:   rem,
+		})
+		return err
+	}); werr != nil {
+		storeLog.Warn("drain: update deferred local values",
+			zap.String("objectId", objectId), zap.Error(werr))
+	}
 }
 
 // hasDeleteOp reports whether ops contains a record-level delete.

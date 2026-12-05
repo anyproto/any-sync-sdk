@@ -648,3 +648,65 @@ func TestCatalog_DatasetVersionsOverridesBundleAndXKey(t *testing.T) {
 	require.Error(t, ValidateDatasetVersions(map[string]int{"favorites/v1": 0}))
 	require.Error(t, ValidateDatasetVersions(map[string]int{"favorites/v1": MaxDatasetVersion + 1}))
 }
+
+func TestCatalog_DatasetVersionsPrecedenceAndCustomModuleShift(t *testing.T) {
+	ds := types.CompiledDataset{
+		Key: "items", Name: "fav-root_items", Module: "custom.mod", TypeId: "fav-root",
+		Schema: schema.Dataset{Fields: []schema.Field{{Id: "f", Schema: schema.Leaf(schema.KindString)}}},
+	}
+	meta := typeVersionMeta{xkey: "favorites", bundleId: "favorites/v1"}
+
+	check := func(overrides map[string]int) int {
+		s := &Store{datasetVersions: overrides}
+		return s.runtimeDatasetVersion(ds, meta)
+	}
+	assert.Equal(t, 6, check(map[string]int{
+		"fav-root_items":     6,
+		"favorites/v1:items": 5,
+		"favorites/v1":       4,
+		"favorites:items":    3,
+		"favorites":          2,
+		"items":              1,
+	}))
+	assert.Equal(t, 5, check(map[string]int{
+		"favorites/v1:items": 5,
+		"favorites/v1":       4,
+		"favorites:items":    3,
+		"favorites":          2,
+		"items":              1,
+	}))
+	assert.Equal(t, 4, check(map[string]int{"favorites/v1": 4, "favorites:items": 3, "favorites": 2, "items": 1}))
+	assert.Equal(t, 3, check(map[string]int{"favorites:items": 3, "favorites": 2, "items": 1}))
+	assert.Equal(t, 2, check(map[string]int{"favorites": 2, "items": 1}))
+	assert.Equal(t, 1, check(map[string]int{"items": 1}))
+
+	buildCustom := func(modVer, dsOverride int) int {
+		s := &Store{
+			modules: map[string]handler.Module{
+				"custom.mod": {
+					Name:           "custom.mod",
+					HandlerVersion: modVer,
+					New:            func(handler.ModuleInstance) handler.Dataset { return handler.Dataset{} },
+				},
+			},
+			datasetVersions: map[string]int{"favorites/v1": dsOverride},
+		}
+		reg, err := s.instanceRegWithMeta(ds, meta)
+		require.NoError(t, err)
+		return reg.Version
+	}
+	assert.NotEqual(t, buildCustom(16, 2), buildCustom(17, 2))
+	assert.NotEqual(t, buildCustom(1, 2), buildCustom(257, 2), "decimal module slot avoids 8-bit wrap across 1..999")
+	assert.NotEqual(t, buildCustom(16, 2), buildCustom(16, 3))
+
+	require.NoError(t, ValidateExternalModules(nil, []handler.Module{{
+		Name: "custom_ok", Canonical: "custom_ok", CanonicalOnly: true, DataVersion: "v1",
+		HandlerVersion: MaxModuleHandlerVersion,
+		New:            func(handler.ModuleInstance) handler.Dataset { return handler.Dataset{} },
+	}}))
+	require.Error(t, ValidateExternalModules(nil, []handler.Module{{
+		Name: "custom_bad", Canonical: "custom_bad", CanonicalOnly: true, DataVersion: "v1",
+		HandlerVersion: MaxModuleHandlerVersion + 1,
+		New:            func(handler.ModuleInstance) handler.Dataset { return handler.Dataset{} },
+	}}))
+}

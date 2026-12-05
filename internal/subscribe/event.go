@@ -1,7 +1,11 @@
 package subscribe
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/anyenc/anyencutil"
 
 	"github.com/anyproto/any-sync-sdk/internal/anyencx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -31,20 +35,24 @@ const ObjectsDataset = properties.Dataset
 // engine to classify each record (filter + sort + window membership)
 // without re-querying:
 //
-//   - VersionId — per-change DAG order. Forwarded on the wire as
-//     SubscriptionEvent.VersionId so fence-and-replay consumers can
-//     dedupe across snapshots.
+//   - VersionId — per-change order stamped onto _ver; forwarded on
+//     SubscriptionEvent.VersionId alongside ChangeId, TraceIds, ApplySeq,
+//     and StoreEpoch.
 //
 //   - Records — the post-apply effect of the change, projected to a
 //     flat list of $set / $unset ops per record. Ops payloads are
 //     deep-cloned off the controller's storage onto event-owned
 //     arenas, so an Event is safe to retain past the build call.
 type Event struct {
-	SpaceId   string
-	ObjectId  string
-	Dataset   string
-	VersionId crdt.VersionId
-	Records   []EventRecord
+	SpaceId    string
+	ObjectId   string
+	Dataset    string
+	VersionId  crdt.VersionId
+	ChangeId   string
+	TraceIds   []string
+	ApplySeq   uint64
+	StoreEpoch string
+	Records    []EventRecord
 	// Source is the object the apply ran on, handed to a refill as is;
 	// nil for a notification.
 	Source any
@@ -104,8 +112,118 @@ func BuildEvent(ch *crdt.Change, recordIds []string, derivedOps [][]crdt.Op, rej
 		ObjectId:  ch.ObjectId,
 		Dataset:   ch.Dataset,
 		VersionId: ch.VersionId,
+		ChangeId:  ch.ChangeId,
+		TraceIds:  slices.Clone(ch.TraceIds),
 		Records:   projectRecords(ch, recordIds, derivedOps, rejections, postValue),
 	}
+}
+
+// BuildAppliedEvent projects AppliedRecord outcomes directly from LandedOps and post-apply documents.
+func BuildAppliedEvent(ch *crdt.Change, records []crdt.AppliedRecord, postValue PostValueFn) Event {
+	if ch == nil {
+		return Event{}
+	}
+	return Event{
+		SpaceId:   ch.SpaceId,
+		ObjectId:  ch.ObjectId,
+		Dataset:   ch.Dataset,
+		VersionId: ch.VersionId,
+		ChangeId:  ch.ChangeId,
+		TraceIds:  slices.Clone(ch.TraceIds),
+		Records:   projectAppliedRecords(records, postValue),
+	}
+}
+
+func projectAppliedRecords(records []crdt.AppliedRecord, postValue PostValueFn) []EventRecord {
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]EventRecord, len(records))
+	for i := range records {
+		ar := &records[i]
+		if !ar.Wrote || ar.Id == "" {
+			continue
+		}
+		if ar.Deleted {
+			out[i] = EventRecord{Id: ar.Id, Deleted: true}
+			continue
+		}
+		post := ar.PostDoc
+		if post == nil && postValue != nil {
+			var err error
+			if post, err = postValue(i); err != nil {
+				out[i] = EventRecord{Id: ar.Id, Created: ar.Created, Unreadable: true}
+				continue
+			}
+		}
+		er := EventRecord{Id: ar.Id, Created: ar.Created}
+		for _, lop := range ar.LandedOps {
+			er.Ops = appendLandedOp(er.Ops, lop, post)
+		}
+		out[i] = er
+	}
+	return out
+}
+
+func appendLandedOp(dst []space.EventOp, lop crdt.LandedOp, post *anyenc.Value) []space.EventOp {
+	if len(lop.MultiKeys) == 0 {
+		path := clonePath(lop.Path)
+		val := lookupPath(post, path)
+		if val == nil {
+			return append(dst, space.EventOp{Type: crdt.OpUnset, Path: path})
+		}
+		return append(dst, space.EventOp{
+			Type:    crdt.OpSet,
+			Path:    path,
+			Payload: anyencx.Clone(val),
+		})
+	}
+	arena := &anyenc.Arena{}
+	switch lop.Type {
+	case crdt.OpSet:
+		obj := arena.NewObject()
+		count := 0
+		var unsetPaths [][]string
+		for _, k := range lop.MultiKeys {
+			seg := strings.Split(k, ".")
+			val := lookupPath(post, seg)
+			if val == nil {
+				unsetPaths = append(unsetPaths, seg)
+				continue
+			}
+			obj.Set(k, anyencutil.Copy(arena, val))
+			count++
+		}
+		if count > 0 {
+			dst = append(dst, space.EventOp{Type: crdt.OpSet, Payload: obj})
+		}
+		for _, seg := range unsetPaths {
+			dst = append(dst, space.EventOp{Type: crdt.OpUnset, Path: seg})
+		}
+	case crdt.OpUnset:
+		obj := arena.NewObject()
+		count := 0
+		var partialSets []space.EventOp
+		for _, k := range lop.MultiKeys {
+			seg := strings.Split(k, ".")
+			val := lookupPath(post, seg)
+			if val == nil {
+				obj.Set(k, arena.NewString(""))
+				count++
+				continue
+			}
+			partialSets = append(partialSets, space.EventOp{
+				Type:    crdt.OpSet,
+				Path:    seg,
+				Payload: anyencutil.Copy(arena, val),
+			})
+		}
+		if count > 0 {
+			dst = append(dst, space.EventOp{Type: crdt.OpUnset, Payload: obj})
+		}
+		dst = append(dst, partialSets...)
+	}
+	return dst
 }
 
 // projectRecords walks ch.Records and produces the EventRecord slice

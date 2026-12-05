@@ -167,13 +167,15 @@ func (sp *scriptSpace) load(ctx context.Context, s *Store, id string) (ocache.Ob
 		onGap = func(gap bool) { s.gaps.Set(id, gap) }
 	}
 	obj, err := object.New(object.Config{
-		SpaceId:     s.spaceId,
-		Controller:  ctrl,
-		Gate:        s.gateFor(id, ctrl),
-		AfterApply:  s.afterApplyFor(),
-		AfterReplay: s.afterReplayFor(),
-		ApplyGap:    wasGapped,
-		OnGap:       onGap,
+		SpaceId:       s.spaceId,
+		Controller:    ctrl,
+		Gate:          s.gateFor(id, ctrl),
+		WarmGate:      s.warmGateFor(ctrl),
+		CatalogChange: s.catalogChangeFor(id),
+		AfterApply:    s.afterApplyFor(),
+		AfterReplay:   s.afterReplayFor(),
+		ApplyGap:      wasGapped,
+		OnGap:         onGap,
 	}, func(updatelistener.UpdateListener) (objecttree.ObjectTree, error) { return tree, nil })
 	if err != nil {
 		if s.gaps != nil && !wasGapped && !ctrl.ReindexPending() {

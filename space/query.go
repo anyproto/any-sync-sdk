@@ -107,17 +107,15 @@ type QueryOpts struct {
 	DriftBudgetPercent int
 }
 
-// QueryResult is what Snapshot and Subscribe return. Sub is nil for
-// Snapshot, non-nil for Subscribe. Initial is always the materialised
-// point-in-time view bounded by the chained limit/offset. It belongs
-// to the caller: Sub keeps no reference to it, so a consumer that holds
-// the result for the subscription's lifetime drops Initial once it is
-// rendered — with limit 0 it is the whole result set.
+// QueryResult is returned by Snapshot and Subscribe (Sub is nil for Snapshot).
+// ApplySeq and StoreEpoch report the committed space watermark at the snapshot read.
 type QueryResult struct {
-	Initial []*anyenc.Value
-	Total   int               // -1 unless QueryOpts.IncludeTotal=true
-	HasNext bool              // true when more matches exist past this page (offset+len(Initial) < Total); always false when Total is unknown
-	Sub     QuerySubscription // nil for Snapshot
+	Initial    []*anyenc.Value
+	Total      int               // -1 unless QueryOpts.IncludeTotal=true
+	HasNext    bool              // true when offset+len(Initial) < Total
+	ApplySeq   uint64            // committed space applySeq watermark of Initial
+	StoreEpoch string            // per-space rebuild epoch for ApplySeq
+	Sub        QuerySubscription // nil for Snapshot
 }
 
 // Iterator streams query results. Usage:

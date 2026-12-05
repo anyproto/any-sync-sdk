@@ -422,7 +422,7 @@ func (s *spaceImpl) Modify(ctx context.Context, batch space.ModifyBatch) (space.
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
-	return modifyResultFromWrite(res), nil
+	return s.modifyResult(ctx, res), nil
 }
 
 // modifyLocal is the ScopeLocal route of Modify: the batch is
@@ -450,9 +450,6 @@ func (s *spaceImpl) modifyLocal(ctx context.Context, batch space.ModifyBatch) (s
 	// and write synced property paths into the local version domain.
 	if batch.Dataset == properties.Dataset {
 		return space.ModifyResult{}, fmt.Errorf("spaceimpl: Modify: local-scope writes to the %s dataset go through Properties().Set (per-property scope enforcement)", properties.Dataset)
-	}
-	if len(batch.TraceIds) > 0 {
-		return space.ModifyResult{}, errors.New("spaceimpl: Modify: TraceIds ride the any-sync change and are not supported on the local scope")
 	}
 	if batch.IfUnchangedSince != nil {
 		return space.ModifyResult{}, errors.Join(crdt.ErrValidation, errors.New("spaceimpl: Modify: IfUnchangedSince is supported on the synced scope only"))
@@ -494,7 +491,7 @@ func (s *spaceImpl) modifyLocal(ctx context.Context, batch space.ModifyBatch) (s
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
-	return modifyResultFromWrite(res), nil
+	return s.modifyResult(ctx, res), nil
 }
 
 // ModifyMany pre-validates every batch up-front (against the
@@ -590,7 +587,7 @@ func (s *spaceImpl) ModifyMany(ctx context.Context, batches []space.ModifyBatch)
 		if err != nil {
 			return nil, fmt.Errorf("spaceimpl: ModifyMany: batch %d write: %w", i, err)
 		}
-		out = append(out, modifyResultFromWrite(res))
+		out = append(out, s.modifyResult(ctx, res))
 	}
 	return out, nil
 }
@@ -634,7 +631,7 @@ func (s *spaceImpl) Delete(ctx context.Context, batch space.DeleteBatch) (space.
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
-	return modifyResultFromWrite(res), nil
+	return s.modifyResult(ctx, res), nil
 }
 
 // changeRecordIds puts the record ids of a write to a shared dataset

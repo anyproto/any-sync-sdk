@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
+	"github.com/anyproto/any-sync-sdk/internal/subscribe"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -204,7 +205,7 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 	if reclaim {
 		s.runPurgeHook(ctx, objectId)
 		s.dropObjectCollections(ctx, objectId)
-		s.purgeKeyedRows(ctx, objectId)
+		s.purgeKeyedRows(ctx, objectId, res.seq)
 		s.purgeHistoryRows(ctx, objectId)
 	}
 	s.unparkObject(ctx, objectId)
@@ -299,9 +300,16 @@ func (s *Store) fireDeletionEvents(objectId string, res purgeResult) {
 	if s.readState != nil {
 		s.readState.EvictCache(objectId)
 	}
+	s.deletedDefs.Store(objectId, true)
 	if res.removed {
 		if s.engine != nil {
-			s.engine.NotifyDeleted(s.spaceId, properties.Dataset, objectId)
+			s.engine.NotifyDelete(subscribe.DeleteNotice{
+				SpaceId:    s.spaceId,
+				Dataset:    properties.Dataset,
+				ObjectId:   objectId,
+				ApplySeq:   res.seq,
+				StoreEpoch: s.CachedStoreEpoch(),
+			})
 		}
 		if s.rowEvents != nil && s.rowEvents.HasSubscribers() {
 			s.rowEvents.Dispatch(RowEvent{ObjectId: objectId, Deleted: true})
@@ -416,7 +424,7 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 				// refresh below would re-add the deleted type's names.
 				s.dropObjectCollections(ctx, id)
 			}
-			s.purgeKeyedRows(ctx, id)
+			s.purgeKeyedRows(ctx, id, p.seq)
 			s.purgeHistoryRows(ctx, id)
 		}
 		if _, ok := parked[id]; ok || perr != nil {
@@ -464,9 +472,9 @@ func (s *Store) keyedDatasets() []string {
 // of every shared dataset and tells live queries which rows went.
 // Best-effort like the rest of the purge: a failure is logged and the
 // rows stay until a later reconcile purges the object again.
-func (s *Store) purgeKeyedRows(ctx context.Context, objectId string) {
+func (s *Store) purgeKeyedRows(ctx context.Context, objectId string, applySeq uint64) {
 	for _, dataset := range s.purgeDatasets() {
-		if err := s.deleteKeyedRows(ctx, dataset, objectId); err != nil {
+		if err := s.deleteKeyedRowsAt(ctx, dataset, objectId, applySeq); err != nil {
 			storeLog.Warn("purge: shared dataset rows",
 				zap.String("treeId", objectId), zap.String("dataset", dataset), zap.Error(err))
 		}
@@ -531,6 +539,10 @@ func (s *Store) KeyedCollection(ctx context.Context, dataset string) (coll anyst
 // while a delete runs saw the rows. An object with no rows costs one
 // read and no write.
 func (s *Store) deleteKeyedRows(ctx context.Context, dataset, objectId string) error {
+	return s.deleteKeyedRowsAt(ctx, dataset, objectId, 0)
+}
+
+func (s *Store) deleteKeyedRowsAt(ctx context.Context, dataset, objectId string, applySeq uint64) error {
 	coll, err := s.keyedCollection(ctx, dataset)
 	if err != nil {
 		return err
@@ -549,7 +561,14 @@ func (s *Store) deleteKeyedRows(ctx context.Context, dataset, objectId string) e
 			return err
 		}
 		if s.engine != nil {
-			s.engine.NotifyRecordsDeleted(s.spaceId, dataset, objectId, ids)
+			s.engine.NotifyDelete(subscribe.DeleteNotice{
+				SpaceId:    s.spaceId,
+				Dataset:    dataset,
+				ObjectId:   objectId,
+				Ids:        ids,
+				ApplySeq:   applySeq,
+				StoreEpoch: s.CachedStoreEpoch(),
+			})
 		}
 		if res.Matched == 0 && res.Modified == 0 {
 			return nil

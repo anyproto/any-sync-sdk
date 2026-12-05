@@ -46,9 +46,10 @@ type ModifyBatch struct {
 	// route. Records must already exist: explicit ids, no Upsert —
 	// local fields annotate synced records, they don't create them
 	// (a strict-mode miss surfaces as an ErrStrictSkipAbsent
-	// rejection). TraceIds are rejected (they ride the any-sync
-	// change). The shared `objects` dataset is rejected too: its
-	// per-property scopes are enforced by the writer, so local
+	// rejection). TraceIds are carried in memory on ModifyResult and
+	// SubscriptionEvent for caller correlation without writing _traces
+	// to storage or the DAG. The shared `objects` dataset is rejected
+	// too: its per-property scopes are enforced by the writer, so local
 	// property values go through PropertiesAPI.Set.
 	//
 	// ScopeAccount and ScopeDerived are rejected: derived is
@@ -68,7 +69,9 @@ type ModifyBatch struct {
 	//
 	// Take the value from a read that includes tombstones — a Query with
 	// ProjectionOpts{IncludeDeleted: true}, keeping _applySeq — or from
-	// the ModifyResult.ApplySeq of the caller's own previous write.
+	// the non-zero ModifyResult.ApplySeq of a previous write that mutated
+	// the dataset (when ModifyResult.ApplySeq == 0 because zero ops landed,
+	// retain the previous ApplySeq token rather than passing 0).
 	// Snapshot and Subscribe skip tombstones, so a value taken from them
 	// stays below a later delete's stamp and every write is refused. Any
 	// apply that stamps a record counts as a change: device-local writes
@@ -190,16 +193,23 @@ type DeleteBatch struct {
 //     change still committed with a fresh VersionId, but those ops
 //     did not land. HTTP layers can surface this as a partial
 //     success or a hard error per their policy.
-//   - ApplySeq is the per-space apply sequence the change stamped on
-//     the records it wrote (their _applySeq): peer-local, monotonic.
-//     Pass it as ModifyBatch.IfUnchangedSince to write conditionally
-//     against the state this write produced.
+//   - ApplySeq is the per-space apply sequence stamped on records mutated
+//     by this write (0 when nothing landed or on account-scope carrier
+//     writes before local mirror apply). When non-zero, pass it as
+//     ModifyBatch.IfUnchangedSince to write conditionally against the state
+//     this write produced; when 0 (nothing landed), retain the previous
+//     non-zero ApplySeq token instead of passing 0.
+//   - StoreEpoch is the per-space rebuild generation of the local store
+//     that assigned ApplySeq; compare ApplySeq only within the same StoreEpoch.
+//   - TraceIds echoes caller-supplied correlation tokens from the batch.
 type ModifyResult struct {
 	VersionId  VersionId
 	ChangeId   string
 	RecordIds  []string
 	Rejections []OpRejection
 	ApplySeq   uint64
+	StoreEpoch string
+	TraceIds   []string
 }
 
 // OpRejection describes one op the handler refused to apply. The

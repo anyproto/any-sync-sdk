@@ -89,6 +89,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		Controller:     ctrl,
 		Allocator:      s.alloc,
 		Gate:           gate,
+		WarmGate:       s.warmGateFor(ctrl),
+		CatalogChange:  s.catalogChangeFor(objectId),
 		AfterApply:     s.afterApplyFor(),
 		AfterReplay:    s.afterReplayFor(),
 		WriteGate:      s.CheckWrite,
@@ -384,6 +386,9 @@ func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Contr
 	ctrl.SetSpaceId(s.spaceId)
 	ctrl.SetApplySeqAllocator(s.applySeqs)
 	ctrl.SetApplyHook(s.composedApplyHook(ctrl))
+	if s.engine != nil {
+		ctrl.SetPostDocFilter(s.engine.MayMatch)
+	}
 	return ctrl, nil
 }
 

@@ -9,6 +9,8 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+
+	"github.com/anyproto/any-sync-sdk/internal/anyencx"
 )
 
 type siblingKey struct {
@@ -22,16 +24,25 @@ type recordApplyIn struct {
 	ch            *Change
 	id            string
 	rc            *RecordChange
+	opIndices     []int
 	getter        func(dataset, id string) *anyenc.Value
+	ensureSeq     func() uint64
 	projectedOnce map[siblingKey]struct{}
+	captureDoc    bool
 }
 
 type recordApplyOut struct {
 	rejections    []OpRejection
 	derived       []Op
+	landedOps     []LandedOp
+	postDoc       *anyenc.Value
 	siblings      []string
 	projectedOnce map[siblingKey]struct{}
+	created       bool
+	deleted       bool
 	wrote         bool
+	stampEligible bool
+	storedChanged bool
 }
 
 // applyRecordChange applies one RecordChange, drains Sink.Derive, and commits Sink.Project siblings (dropping queued siblings if the record handler rejects the record).
@@ -74,28 +85,53 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 	out = recordApplyOut{
 		rejections:    mod.takeRejections(),
 		derived:       mod.takeDerived(),
+		landedOps:     mod.takeLandedOps(),
+		postDoc:       mod.postDoc,
 		projectedOnce: in.projectedOnce,
+		created:       mod.created,
+		deleted:       mod.deleted,
 		wrote:         mod.wrote,
+		stampEligible: mod.stampEligible,
+		storedChanged: mod.storedChanged,
 	}
 	if mod.recordErr() != nil {
 		return out, nil
 	}
 	if len(sink.sibling) > 0 {
-		sibs, nextOnce, err := c.applySiblings(ctx, in.ch, sink.sibling, in.projectedOnce)
+		sibOut, err := c.applySiblings(ctx, siblingApplyIn{
+			ch:            in.ch,
+			siblings:      sink.sibling,
+			ensureSeq:     in.ensureSeq,
+			projectedOnce: in.projectedOnce,
+		})
 		if err != nil {
 			return out, err
 		}
-		out.siblings = sibs
-		out.projectedOnce = nextOnce
+		out.siblings = sibOut.touched
+		out.projectedOnce = sibOut.nextOnce
+		out.storedChanged = out.storedChanged || sibOut.storedChanged
 	}
 	return out, nil
 }
 
+type siblingApplyIn struct {
+	ch            *Change
+	siblings      []Sibling
+	ensureSeq     func() uint64
+	projectedOnce map[siblingKey]struct{}
+}
+
+type siblingApplyOut struct {
+	touched       []string
+	nextOnce      map[siblingKey]struct{}
+	storedChanged bool
+}
+
 // applySiblings runs each Sibling as its own UpsertId on the matching collection and returns the registered datasets touched.
-func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []Sibling, projectedOnce map[siblingKey]struct{}) (touched []string, nextOnce map[siblingKey]struct{}, err error) {
-	nextOnce = projectedOnce
-	for i := range siblings {
-		sib := &siblings[i]
+func (c *Controller) applySiblings(ctx context.Context, in siblingApplyIn) (out siblingApplyOut, err error) {
+	out.nextOnce = in.projectedOnce
+	for i := range in.siblings {
+		sib := &in.siblings[i]
 		if _, ok := c.handlers[sib.Dataset]; !ok {
 			// Unknown dataset for this controller: silent skip
 			// (Sibling.Dataset wasn't registered).
@@ -103,22 +139,22 @@ func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []S
 		}
 		id := c.StoreId(sib.Dataset, sib.Record.Id)
 		if sib.Once {
-			if nextOnce == nil {
-				nextOnce = make(map[siblingKey]struct{}, 2)
+			if out.nextOnce == nil {
+				out.nextOnce = make(map[siblingKey]struct{}, 2)
 			}
 			key := siblingKey{dataset: sib.Dataset, recordId: id}
-			if _, dup := nextOnce[key]; dup {
+			if _, dup := out.nextOnce[key]; dup {
 				continue
 			}
-			nextOnce[key] = struct{}{}
+			out.nextOnce[key] = struct{}{}
 		}
 		coll, err := c.collectionForWrite(ctx, sib.Dataset)
 		if err != nil {
-			return nil, nextOnce, err
+			return siblingApplyOut{nextOnce: out.nextOnce}, err
 		}
-		touched = append(touched, sib.Dataset)
+		out.touched = append(out.touched, sib.Dataset)
 		mod := c.modifierPool.Get().(*recordModifier)
-		mod.setSibling(ch, sib)
+		mod.setSibling(in.ch, sib, in.ensureSeq)
 		mod.id = id
 		mod.keyedObject = c.keyedObject(sib.Dataset)
 		op := sib.Record
@@ -130,13 +166,14 @@ func (c *Controller) applySiblings(ctx context.Context, ch *Change, siblings []S
 				err = nil
 			}
 		}
+		out.storedChanged = out.storedChanged || mod.storedChanged
 		mod.clear()
 		c.modifierPool.Put(mod)
 		if err != nil {
-			return nil, nextOnce, err
+			return siblingApplyOut{nextOnce: out.nextOnce}, err
 		}
 	}
-	return touched, nextOnce, nil
+	return out, nil
 }
 
 // objectStamper pairs a shared dataset with its ObjectStamper handler.
@@ -164,9 +201,17 @@ type objectStamper struct {
 // without the change's TraceIds. Only the ops that took the LWW gate
 // are reported on res.ObjectStamps (a gated-out stamp must not reach
 // subscribers as a stale $set). Sink.Project from a stamper is ignored.
-func (c *Controller) applyObjectStamps(ctx context.Context, ch *Change, getter func(dataset, id string) *anyenc.Value, res *ApplyResult) error {
+type objectStampIn struct {
+	ch        *Change
+	getter    func(dataset, id string) *anyenc.Value
+	ensureSeq func() uint64
+	res       *ApplyResult
+}
+
+func (c *Controller) applyObjectStamps(ctx context.Context, in objectStampIn) (storedChanged bool, err error) {
+	ch := in.ch
 	if len(c.objectStampers) == 0 || !ch.Route.stampsObject() || ch.ObjectId == "" {
-		return nil
+		return false, nil
 	}
 	for i := range c.objectStampers {
 		st := &c.objectStampers[i]
@@ -174,7 +219,7 @@ func (c *Controller) applyObjectStamps(ctx context.Context, ch *Change, getter f
 			continue
 		}
 		sink := c.sinkPool.Get().(*Sink)
-		st.stamper.StampObject(&ChangeCtx{Change: ch, Get: getter}, sink)
+		st.stamper.StampObject(&ChangeCtx{Change: ch, Get: in.getter}, sink)
 		if len(sink.derived) == 0 {
 			sink.reset()
 			c.sinkPool.Put(sink)
@@ -186,24 +231,26 @@ func (c *Controller) applyObjectStamps(ctx context.Context, ch *Change, getter f
 
 		coll, err := c.collectionForWrite(ctx, st.dataset)
 		if err != nil {
-			return err
+			return storedChanged, err
 		}
 		stampCh := *ch
 		stampCh.TraceIds = nil
 		sib := Sibling{Dataset: st.dataset, Record: RecordChange{Id: ch.ObjectId, Ops: ops}}
 		mod := c.modifierPool.Get().(*recordModifier)
-		mod.setSibling(&stampCh, &sib)
-		_, err = coll.UpdateId(ctx, ch.ObjectId, mod)
-		// Keep only the ops that took the gate: stamps on a row whose
-		// leaves sit at different versions can land one and lose
-		// another, and the live dispatcher ships reported payloads
-		// verbatim.
-		taken := ops[:0]
-		for i, took := range mod.took {
-			if took {
-				taken = append(taken, ops[i])
+		mod.setSibling(&stampCh, &sib, func() uint64 {
+			if stampCh.ApplySeq == 0 && in.ensureSeq != nil {
+				stampCh.ApplySeq = in.ensureSeq()
 			}
-		}
+			if ch.ApplySeq == 0 {
+				ch.ApplySeq = stampCh.ApplySeq
+			}
+			return stampCh.ApplySeq
+		})
+		mod.captureDoc = c.postDocFilter != nil && c.postDocFilter(st.dataset, ch.ObjectId)
+		_, err = coll.UpdateId(ctx, ch.ObjectId, mod)
+		taken := mod.takeTakenOps()
+		postDoc := mod.postDoc
+		storedChanged = storedChanged || mod.storedChanged
 		mod.clear()
 		c.modifierPool.Put(mod)
 		if errors.Is(err, anystore.ErrDocNotFound) {
@@ -211,14 +258,19 @@ func (c *Controller) applyObjectStamps(ctx context.Context, ch *Change, getter f
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("crdt: object stamp %q: %w", st.dataset, err)
+			return storedChanged, fmt.Errorf("crdt: object stamp %q: %w", st.dataset, err)
 		}
 		if len(taken) == 0 {
 			continue
 		}
-		res.ObjectStamps = append(res.ObjectStamps, ObjectStamp{Dataset: st.dataset, RowId: ch.ObjectId, Ops: taken})
+		in.res.ObjectStamps = append(in.res.ObjectStamps, ObjectStamp{
+			Dataset: st.dataset,
+			RowId:   ch.ObjectId,
+			Ops:     taken,
+			PostDoc: postDoc,
+		})
 	}
-	return nil
+	return storedChanged, nil
 }
 
 func isTombstone(r *anyenc.Value) bool {
@@ -259,11 +311,14 @@ func droppedOnly(err error) bool {
 // via set or setSibling, used once, returned to the pool. All fields are
 // pointers; after clear() the struct is garbage-free.
 type recordModifier struct {
-	handler Handler
-	ch      *Change
-	id      string
-	rec     *RecordChange
-	sink    *Sink
+	handler   Handler
+	ch        *Change
+	id        string
+	recVal    RecordChange
+	rec       *RecordChange
+	opIndices []int
+	sink      *Sink
+	ensureSeq func() uint64
 
 	// keyedObject is the object a row of a keyed dataset is stamped
 	// with (ObjectIdField); empty for every other dataset.
@@ -282,45 +337,45 @@ type recordModifier struct {
 	// reads it after UpsertId returns.
 	recordedErr error
 
-	// rejections collects per-op handler errors during BeforeModify
-	// drops. Populated only when the handler rejects an op but the
-	// record itself still applies; whole-record drops use
-	// recordedErr instead and surface as an OpIndex=-1 rejection.
+	// rejections collects per-op handler errors during BeforeCreate /
+	// BeforeModify drops. Whole-record drops use recordedErr and
+	// surface as an OpIndex=-1 rejection.
 	rejections []OpRejection
 
 	// appliedDerived collects the extra ops that landed on the record
-	// outside of rc.Ops: handler-emitted sink.derived stamps (author,
-	// createdAt, …) and the modifier's own auto-stamped record fields
-	// (_ver.id on create). Surfaced through takeDerived so the
-	// dispatcher can project them onto the wire — without them, a
-	// viewer reconstructing a new record would miss every auto field.
-	// Buffer is pool-recycled; payloads live on appliedDerivedArena.
+	// outside of rc.Ops: handler-emitted sink.derived stamps and the
+	// modifier's own auto-stamped record fields (_ver.id on create).
 	appliedDerived      []Op
 	appliedDerivedArena *anyenc.Arena
+	landedOps           []LandedOp
 
-	// wrote reports that Modify changed the record: it materialized,
-	// at least one op reached applyOp, or a tombstone was written.
-	// Rejected ops, delete-wins absorption and an idempotent re-delete
-	// leave it false. In sibling mode it means at least one op took
-	// the LWW gate (the record's version at the op's path is this
-	// change's), and took records that per op — the object-stamp path
-	// reports only the ops that took. That reading is exact for
-	// $set/$unset/$incGated; $inc/$addToSet/$pull never write _ver and
-	// a broad $set merged over a newer subtree keeps the survivor's
-	// version, so those read as not taken (a missed report, never a
-	// stale one).
-	wrote bool
-	took  []bool
-	doc   *anyenc.Value
+	captureDoc    bool
+	postDoc       *anyenc.Value
+	created       bool
+	deleted       bool
+	wrote         bool
+	stampEligible bool
+	storedChanged bool
+	takenOps      []Op
+	doc           *anyenc.Value
 }
 
 func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.handler = in.handler
 	m.ch = in.ch
 	m.id = in.id
-	m.rec = in.rc
+	if in.rc != nil {
+		m.recVal = *in.rc
+		m.rec = &m.recVal
+	} else {
+		m.recVal = RecordChange{}
+		m.rec = nil
+	}
+	m.opIndices = in.opIndices
 	m.sink = sink
 	m.getter = in.getter
+	m.ensureSeq = in.ensureSeq
+	m.captureDoc = in.captureDoc
 	m.keyedObject = ""
 	m.siblingMode = false
 	m.siblingRec = nil
@@ -328,8 +383,14 @@ func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.rejections = m.rejections[:0]
 	m.appliedDerived = m.appliedDerived[:0]
 	m.appliedDerivedArena = nil
+	m.landedOps = m.landedOps[:0]
+	m.postDoc = nil
+	m.created = false
+	m.deleted = false
 	m.wrote = false
-	m.took = m.took[:0]
+	m.stampEligible = false
+	m.storedChanged = false
+	m.takenOps = m.takenOps[:0]
 	m.doc = nil
 }
 
@@ -340,13 +401,17 @@ func (m *recordModifier) stampObject(a *anyenc.Arena, doc *anyenc.Value) {
 	}
 }
 
-func (m *recordModifier) setSibling(ch *Change, sib *Sibling) {
+func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() uint64) {
 	m.handler = nil
 	m.ch = ch
 	m.id = sib.Record.Id
+	m.recVal = RecordChange{}
 	m.rec = nil
+	m.opIndices = nil
 	m.sink = nil
 	m.getter = nil
+	m.ensureSeq = ensureSeq
+	m.captureDoc = false
 	m.keyedObject = ""
 	m.siblingMode = true
 	m.siblingRec = &sib.Record
@@ -354,8 +419,14 @@ func (m *recordModifier) setSibling(ch *Change, sib *Sibling) {
 	m.rejections = m.rejections[:0]
 	m.appliedDerived = m.appliedDerived[:0]
 	m.appliedDerivedArena = nil
+	m.landedOps = m.landedOps[:0]
+	m.postDoc = nil
+	m.created = false
+	m.deleted = false
 	m.wrote = false
-	m.took = m.took[:0]
+	m.stampEligible = false
+	m.storedChanged = false
+	m.takenOps = m.takenOps[:0]
 	m.doc = nil
 }
 
@@ -363,18 +434,62 @@ func (m *recordModifier) clear() {
 	m.handler = nil
 	m.ch = nil
 	m.id = ""
+	m.recVal = RecordChange{}
 	m.rec = nil
+	m.opIndices = nil
 	m.sink = nil
 	m.getter = nil
+	m.ensureSeq = nil
+	m.captureDoc = false
 	m.keyedObject = ""
 	m.siblingRec = nil
 	m.recordedErr = nil
 	m.rejections = m.rejections[:0]
 	m.appliedDerived = m.appliedDerived[:0]
 	m.appliedDerivedArena = nil
+	m.landedOps = m.landedOps[:0]
+	m.postDoc = nil
+	m.created = false
+	m.deleted = false
 	m.wrote = false
-	m.took = m.took[:0]
+	m.stampEligible = false
+	m.storedChanged = false
+	m.takenOps = m.takenOps[:0]
 	m.doc = nil
+}
+
+func (m *recordModifier) origOpIndex(idx int) int {
+	if idx >= 0 && idx < len(m.opIndices) {
+		return m.opIndices[idx]
+	}
+	return idx
+}
+
+func (m *recordModifier) resolveSeq() uint64 {
+	if m.ch.ApplySeq == 0 && m.ensureSeq != nil {
+		m.ch.ApplySeq = m.ensureSeq()
+	}
+	return m.ch.ApplySeq
+}
+
+func (m *recordModifier) takeLandedOps() []LandedOp {
+	if len(m.landedOps) == 0 {
+		return nil
+	}
+	out := make([]LandedOp, len(m.landedOps))
+	copy(out, m.landedOps)
+	m.landedOps = m.landedOps[:0]
+	return out
+}
+
+func (m *recordModifier) takeTakenOps() []Op {
+	if len(m.takenOps) == 0 {
+		return nil
+	}
+	out := make([]Op, len(m.takenOps))
+	copy(out, m.takenOps)
+	m.takenOps = m.takenOps[:0]
+	return out
 }
 
 func (m *recordModifier) recordErr() error { return m.recordedErr }
@@ -440,8 +555,15 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 			m.absorbTombstone(existing)
 			if rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId) {
 				stampAddSeq(a, existing, ch.AddSeq)
-				stampApplySeq(a, existing, ch.ApplySeq)
+				stampApplySeq(a, existing, m.resolveSeq())
 				updateTraces(a, existing, *ch)
+				m.storedChanged = true
+				return existing, true, nil
+			}
+			if updateTracesNoVerChange(a, existing, *ch) {
+				stampAddSeq(a, existing, ch.AddSeq)
+				stampApplySeq(a, existing, m.resolveSeq())
+				m.storedChanged = true
 				return existing, true, nil
 			}
 			return existing, false, nil
@@ -451,12 +573,16 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		if err := m.handler.BeforeDelete(ctx, rc, m.sink); err != nil {
 			m.recordedErr = err
 			m.rejections = append(m.rejections, OpRejection{OpIndex: -1, Err: err})
-			return nil, false, errRecordDropped // batch keeps going
+			return nil, false, errRecordDropped
 		}
+		m.resolveSeq()
 		tomb := newTombstone(a, m.id, *ch, existing)
 		m.stampObject(a, tomb)
 		updateTraces(a, tomb, *ch)
 		m.wrote = true
+		m.deleted = true
+		m.stampEligible = true
+		m.storedChanged = true
 		return tomb, true, nil
 	}
 
@@ -464,28 +590,23 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 	creating := existing.Get(VersionsKey) == nil
 
 	if creating {
-		// Stamp creation marker before BeforeCreate so handlers reading
-		// existing see _ver.id already in place.
 		ver := a.NewObject()
 		ver.Set(IdField, a.NewString(string(ch.VersionId)))
 		existing.Set(VersionsKey, ver)
 		m.stampObject(a, existing)
-		// Mirror the stamp as a synthetic derived op so the dispatcher
-		// includes _ver.id in the create event. Allocates on the
-		// modifier's own arena — a's lifetime ends with this Modify
-		// call (any-store resets its DocBuffer), so we can't reuse
-		// `ver` for the wire payload.
 		m.appliedDerived = append(m.appliedDerived, Op{
 			Type:    OpSet,
 			Path:    []string{VersionsKey, IdField},
 			Payload: m.derivedArena().NewString(string(ch.VersionId)),
 		})
 		if m.keyedObject != "" {
+			objPath := []string{ObjectIdField}
 			m.appliedDerived = append(m.appliedDerived, Op{
 				Type:    OpSet,
-				Path:    []string{ObjectIdField},
+				Path:    objPath,
 				Payload: m.derivedArena().NewString(m.keyedObject),
 			})
+			m.landedOps = append(m.landedOps, LandedOp{Type: OpSet, Path: objPath})
 		}
 
 		if ch.Route.runsCreateModify() {
@@ -495,47 +616,76 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 				m.rejections = append(m.rejections, OpRejection{OpIndex: -1, Err: err})
 				return nil, false, errRecordDropped
 			}
+			for _, rej := range m.sink.rejected {
+				rej.OpIndex = m.origOpIndex(rej.OpIndex)
+				m.rejections = append(m.rejections, rej)
+			}
+			m.sink.rejected = m.sink.rejected[:0]
 		}
+		m.created = true
 		m.wrote = true
+		m.stampEligible = true
+		m.storedChanged = true
 		for i := range rc.Ops {
-			applyOp(a, existing, *ch, rc.Ops[i])
+			if lop, ok := applyOp(a, existing, *ch, rc.Ops[i]); ok {
+				m.landedOps = append(m.landedOps, lop)
+			}
 		}
 		m.drainDerivedTo(a, existing, ch)
 	} else if isTombstone(existing) {
 		m.absorbTombstone(existing)
-		// Delete-wins: none of the ops land — the tombstone is sticky.
-		// Report the absorption so a local caller can tell it from a
-		// successful create; remote replays discard rejections. The
-		// convergence bookkeeping below is unchanged.
 		m.rejections = append(m.rejections, OpRejection{OpIndex: -1, Err: ErrRecordDeleted})
 		if rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId) {
 			stampAddSeq(a, existing, ch.AddSeq)
+			stampApplySeq(a, existing, m.resolveSeq())
 			updateTraces(a, existing, *ch)
+			m.storedChanged = true
 			return existing, true, nil
 		}
 		return existing, false, nil
 	} else {
-		if rc.Upsert {
-			lowerCreationMarker(a, existing, ch.VersionId)
-		}
+		markerLowered := rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId)
 		m.doc = existing
 		ctx := &ChangeCtx{Change: ch, Before: existing, Get: m.getter}
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
 			if !ch.Route.runsCreateModify() {
-				applyOp(a, existing, *ch, *op)
-				m.wrote = true
+				if ch.IsSynced() && !isZeroIncOp(*op) {
+					m.stampEligible = true
+				}
+				if lop, ok := applyOp(a, existing, *ch, *op); ok {
+					m.landedOps = append(m.landedOps, lop)
+					m.wrote = true
+				}
 				continue
 			}
-			m.beforeModifyApply(a, ctx, op, i)
+			m.beforeModifyApply(a, ctx, op, m.origOpIndex(i))
 		}
-		m.drainDerivedTo(a, existing, ch)
+		if m.drainDerivedTo(a, existing, ch) {
+			m.wrote = true
+		}
+		if markerLowered {
+			m.wrote = true
+		}
+		if !m.wrote {
+			if updateTracesNoVerChange(a, existing, *ch) {
+				stampAddSeq(a, existing, ch.AddSeq)
+				stampApplySeq(a, existing, m.resolveSeq())
+				m.storedChanged = true
+				return existing, true, nil
+			}
+			return existing, false, nil
+		}
+		m.storedChanged = true
 	}
 
 	stampAddSeq(a, existing, ch.AddSeq)
-	stampApplySeq(a, existing, ch.ApplySeq)
-	updateTraces(a, existing, *ch)
+	stampApplySeq(a, existing, m.resolveSeq())
 	compactVersions(existing)
+	updateTraces(a, existing, *ch)
+	if m.wrote && m.captureDoc {
+		m.postDoc = anyencx.Clone(existing)
+	}
 	return existing, true, nil
 }
 
@@ -547,18 +697,20 @@ func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *
 
 	err := m.handler.BeforeModify(ctx, m.rec, op, m.sink)
 	if err == nil {
-		applyOp(a, existing, *m.ch, *op)
-		m.wrote = true
+		if m.ch.IsSynced() && !isZeroIncOp(*op) {
+			m.stampEligible = true
+		}
+		if lop, ok := applyOp(a, existing, *m.ch, *op); ok {
+			m.landedOps = append(m.landedOps, lop)
+			m.wrote = true
+		}
 		return
 	}
 	if !isMultiField {
-		// Single-path op (or malformed payload): nothing to salvage.
 		m.rejections = append(m.rejections, OpRejection{OpIndex: opIndex, Err: err})
 		return
 	}
 
-	// Combined op rejected: find the offending keys by probing each
-	// independently and apply the survivors as a trimmed multi-field op.
 	kept := a.NewObject()
 	survivors := 0
 	obj, _ := op.Payload.Object()
@@ -574,8 +726,20 @@ func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *
 	if survivors == 0 {
 		return
 	}
-	applyOp(a, existing, *m.ch, Op{Type: op.Type, Payload: kept})
-	m.wrote = true
+	if m.ch.IsSynced() {
+		m.stampEligible = true
+	}
+	if lop, ok := applyOp(a, existing, *m.ch, Op{Type: op.Type, Payload: kept}); ok {
+		m.landedOps = append(m.landedOps, lop)
+		m.wrote = true
+	}
+}
+
+func isZeroIncOp(op Op) bool {
+	if op.Type != OpInc {
+		return false
+	}
+	return op.Payload == nil || op.Payload.Type() != anyenc.TypeNumber || op.Payload.GetFloat64() == 0
 }
 
 // absorbTombstone runs the optional TombstoneAbsorber hook on synced routes.
@@ -600,20 +764,33 @@ func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (
 		if isTombstone(existing) {
 			if rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId) {
 				stampAddSeq(a, existing, ch.AddSeq)
-				stampApplySeq(a, existing, ch.ApplySeq)
+				stampApplySeq(a, existing, m.resolveSeq())
 				updateTraces(a, existing, *ch)
+				m.storedChanged = true
+				return existing, true, nil
+			}
+			if updateTracesNoVerChange(a, existing, *ch) {
+				stampAddSeq(a, existing, ch.AddSeq)
+				stampApplySeq(a, existing, m.resolveSeq())
+				m.storedChanged = true
 				return existing, true, nil
 			}
 			return existing, false, nil
 		}
+		m.resolveSeq()
 		tomb := newTombstone(a, m.id, *ch, existing)
 		m.stampObject(a, tomb)
 		updateTraces(a, tomb, *ch)
 		m.wrote = true
+		m.deleted = true
+		m.stampEligible = true
+		m.storedChanged = true
 		return tomb, true, nil
 	}
 
-	if existing.Get(VersionsKey) == nil {
+	creating := existing.Get(VersionsKey) == nil
+	markerLowered := false
+	if creating {
 		ver := a.NewObject()
 		ver.Set(IdField, a.NewString(string(ch.VersionId)))
 		existing.Set(VersionsKey, ver)
@@ -621,67 +798,76 @@ func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (
 	} else if isTombstone(existing) {
 		if rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId) {
 			stampAddSeq(a, existing, ch.AddSeq)
+			stampApplySeq(a, existing, m.resolveSeq())
 			updateTraces(a, existing, *ch)
+			m.storedChanged = true
 			return existing, true, nil
 		}
 		return existing, false, nil
 	} else if rc.Upsert {
-		lowerCreationMarker(a, existing, ch.VersionId)
+		markerLowered = lowerCreationMarker(a, existing, ch.VersionId)
 	}
 
 	for i := range rc.Ops {
-		applyOp(a, existing, *ch, rc.Ops[i])
-		took := opTook(existing, ch.VersionId, rc.Ops[i])
-		m.took = append(m.took, took)
-		m.wrote = m.wrote || took
+		lop, took := applyOp(a, existing, *ch, rc.Ops[i])
+		if took {
+			m.wrote = true
+			m.takenOps = append(m.takenOps, trimSiblingOp(m, rc.Ops[i], lop))
+		}
+	}
+	if !creating && !markerLowered && !m.wrote {
+		if updateTracesNoVerChange(a, existing, *ch) {
+			stampAddSeq(a, existing, ch.AddSeq)
+			stampApplySeq(a, existing, m.resolveSeq())
+			m.storedChanged = true
+			return existing, true, nil
+		}
+		return existing, false, nil
 	}
 	stampAddSeq(a, existing, ch.AddSeq)
-	stampApplySeq(a, existing, ch.ApplySeq)
-	updateTraces(a, existing, *ch)
+	stampApplySeq(a, existing, m.resolveSeq())
 	compactVersions(existing)
+	updateTraces(a, existing, *ch)
+	if m.wrote && m.captureDoc {
+		m.postDoc = anyencx.Clone(existing)
+	}
+	m.storedChanged = true
 	return existing, true, nil
 }
 
-// opTook reports whether op's write took the LWW gate: the record's
-// version at the op's path (any key of a multi-field payload) is the
-// change's own. Read before compactVersions, while the leaf is
-// explicit. A replay of the same change reads as took — its stamp is
-// the value already there.
-func opTook(rec *anyenc.Value, version VersionId, op Op) bool {
-	if len(op.Path) > 0 {
-		return GetRecordVersion(rec, op.Path...) == version
-	}
-	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+// drainDerivedTo applies and clears Sink.derived against target, keeping only derived ops that landed.
+func (m *recordModifier) drainDerivedTo(a *anyenc.Arena, target *anyenc.Value, ch *Change) bool {
+	if m.sink == nil || len(m.sink.derived) == 0 {
 		return false
 	}
-	took := false
-	obj, _ := op.Payload.Object()
-	obj.Visit(func(k []byte, _ *anyenc.Value) {
-		if !took && GetRecordVersion(rec, strings.Split(string(k), ".")...) == version {
-			took = true
+	landedAny := false
+	for i := range m.sink.derived {
+		if lop, ok := applyOp(a, target, *ch, m.sink.derived[i]); ok {
+			m.appliedDerived = append(m.appliedDerived, m.sink.derived[i])
+			m.landedOps = append(m.landedOps, lop)
+			landedAny = true
 		}
-	})
-	return took
+	}
+	m.sink.derived = m.sink.derived[:0]
+	return landedAny
 }
 
-// drainDerivedTo applies and clears Sink.derived against target (the
-// record root). No-op when no handler is wired (sibling path) or when
-// nothing was emitted.
-//
-// Captures the drained ops onto m.appliedDerived so the dispatcher can
-// project them onto the wire. Payloads live on the handler's own arena
-// (stamping handlers — stampAutoFields, SpaceIndexHandler.BeforeCreate —
-// allocate a fresh &anyenc.Arena{} per call) — the Op references hold
-// that arena alive past the apply call.
-func (m *recordModifier) drainDerivedTo(a *anyenc.Arena, target *anyenc.Value, ch *Change) {
-	if m.sink == nil || len(m.sink.derived) == 0 {
-		return
+func trimSiblingOp(m *recordModifier, op Op, lop LandedOp) Op {
+	if len(op.Path) > 0 || op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+		return op
 	}
-	for i := range m.sink.derived {
-		applyOp(a, target, *ch, m.sink.derived[i])
+	obj, _ := op.Payload.Object()
+	if len(lop.MultiKeys) == obj.Len() {
+		return op
 	}
-	m.appliedDerived = append(m.appliedDerived, m.sink.derived...)
-	m.sink.derived = m.sink.derived[:0]
+	da := m.derivedArena()
+	trimmed := da.NewObject()
+	for _, k := range lop.MultiKeys {
+		if v := op.Payload.Get(k); v != nil {
+			trimmed.Set(k, v)
+		}
+	}
+	return Op{Type: op.Type, Payload: trimmed}
 }
 
 // Compile-time check that recordModifier satisfies query.Modifier.

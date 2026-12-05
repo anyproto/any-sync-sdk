@@ -682,9 +682,12 @@ type ModifyBatch struct {
 
 type ModifyResult struct {
     VersionId  VersionId     // this peer's version of the change (§4)
-    ChangeId   string        // DAG change id, stable across peers
+    ChangeId   string        // DAG change id, stable across peers ("" on local/injected)
     RecordIds  []string      // resolved ids, input order
     Rejections []OpRejection // ops and records that didn't land (§7.2)
+    ApplySeq   uint64        // per-space applySeq stamped on mutated records (0 if none landed)
+    StoreEpoch string        // per-space rebuild epoch scoping ApplySeq
+    TraceIds   []string      // echoed caller correlation tokens
 }
 ```
 
@@ -721,7 +724,7 @@ QueryObjects().Filter(...).Sort(...).Limit(n).Subscribe(ctx, opts)
 QueryDataset(dataset).Filter(...).Sort(...).Limit(n).Subscribe(ctx, opts)
 ```
 
-`Subscribe` returns `*QueryResult{Initial, Total, HasNext, Sub}`, where `Sub` is the live `QuerySubscription`. `Snapshot(ctx, opts)` returns the same shape without `Sub`. `QueryOpts.IncludeTotal` requests a one-time count.
+`Subscribe` returns `*QueryResult{Initial, Total, HasNext, ApplySeq, StoreEpoch, Sub}`, where `Sub` is the live `QuerySubscription`. `Snapshot(ctx, opts)` returns the same shape without `Sub`. `QueryOpts.IncludeTotal` requests a one-time count.
 
 ### 13.1 Event Shape
 
@@ -729,10 +732,14 @@ A change that touches the subscription's scope produces one `SubscriptionEvent`,
 
 ```
 SubscriptionEvent {
-  versionId: string             // version of the change that produced the event
-  added:   [SubRecord, ...]     // records that entered the visible window
-  updated: [SubRecord, ...]     // records in the window that changed
-  removed: [RemovedRecord, ...] // records that left the visible window, with the reason
+  versionId:  string            // version of the change that produced the event ("" on refills/purges)
+  changeId:   string            // DAG change id on synced own events ("" on local/injected/refill/purge)
+  traceIds:   [string, ...]     // caller correlation tokens (synced and local own events)
+  applySeq:   uint64            // committed space applySeq stamped by the change or read by the refill
+  storeEpoch: string            // per-space rebuild generation scoping applySeq
+  added:      [SubRecord, ...]  // records that entered the visible window
+  updated:    [SubRecord, ...]  // records in the window that changed
+  removed:    [RemovedRecord, ...] // records that left the visible window, with the reason
 }
 
 SubRecord {
@@ -774,8 +781,20 @@ Account- and local-scope writes produce events like synced ones: one own event p
 - All record transitions of one change arrive in one event. What a re-read of storage found arrives in the event after it, with no `versionId`.
 - There is no ordering across objects.
 
-### 13.6 Own-write events
-Callers receive their own writes and recognize them by matching `ModifyResult.VersionId` with `SubscriptionEvent.VersionId`. The SDK doesn't suppress them. An own write's event also carries the rows the change moved into or out of view (the row promoted into the window when the write deleted one above it), so apply every event; within it, the records that carry `ops` are the write's own, and a record without `ops` is a row the write moved or one of its own whose row could not be read, with `doc` as the state. An event with an empty `versionId` is never an own write (§13.1).
+### 13.6 Own-write events & client reconciliation
+
+Callers receive their own writes on subscriptions; the SDK does not suppress them. Never discard whole events by `event.VersionId <= lastSeenVersionId`: concurrent peers and out-of-order DAG deliveries legitimately apply older `VersionId`s on paths with lower `_ver`. Reconcile client state using three rules:
+
+1. **Trace echo match (`traceIds` / `changeId`):** Match optimistic writes via `TraceIds` (available on both synced and local writes; `ScopeLocal` carries `TraceIds` in memory without persisting `_traces` on disk) or `ChangeId` on synced writes. Even on an own-write match, apply window transitions (`added` / `removed` for promoted or displaced rows).
+2. **Snapshot / refill ordering (`storeEpoch`, `applySeq`):** `QueryResult` (`Snapshot` and `Subscribe`) and refill `SubscriptionEvent`s report the committed `(StoreEpoch, ApplySeq)` of the read transaction. Compare `ApplySeq` only when `StoreEpoch` matches; if `StoreEpoch` differs, the local store was rebuilt and the client must resubscribe.
+3. **Per-path optimistic rebase (`_ver`):** Gate optimistic field overlays per path against `record._ver`, never by whole-event `VersionId`.
+
+Five non-standard cases to handle explicitly:
+1. **Account-scope writes (`Properties().Set` on `ScopeAccount`):** Return the carrier tree's `VersionId` and `ChangeId` with `ApplySeq == 0` until the account mirror runs `InjectedSet`; mirrored events carry the space's `ApplySeq` and `StoreEpoch`, with empty `ChangeId` and `TraceIds`.
+2. **Settings-tree object deletes:** Emit synthetic `Removed{Reason: RemoveDeleted}` events with empty `VersionId`.
+3. **Zero-landed writes:** When all ops in a write are rejected, lose their `_ver` gate, or leave the record unchanged, the stored row and `_applySeq` remain untouched, `ModifyResult.ApplySeq == 0`, and no `Updated` event is emitted. Callers chaining `IfUnchangedSince` across writes keep their previous `ApplySeq` token when a write returns `ApplySeq == 0`.
+4. **Cross-object stream ordering:** Concurrent commits on distinct objects may arrive at `QuerySubscription` out of `ApplySeq` order.
+5. **Transport retries on non-idempotent ops:** Retrying a lost response on `$inc`, `$addToSet`, or `$pull` submits a distinct change unless deduplicated by the caller.
 
 ### 13.7 Backpressure + Recovery
 

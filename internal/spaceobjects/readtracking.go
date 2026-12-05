@@ -183,6 +183,9 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 			// so self-relative use of post-apply state is sound.
 			Get: ctrl.RecordGetter(txCtx)}
 		for i := range ch.Records {
+			if res != nil && i < len(res.Records) && !res.Records[i].Wrote {
+				continue
+			}
 			// Classify only what actually LANDED: a handler-rejected op
 			// never mutated the record, so it must not create, clear, or
 			// supersede unread state — otherwise a rejected delete wipes
@@ -232,7 +235,7 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 			}
 		}
 		if len(deletedIds) > 0 {
-			if err := s.readState.ClearRecords(txCtx, ch.ObjectId, deletedIds, ch.ApplySeq); err != nil {
+			if err := s.readState.ClearRecords(txCtx, ch.ObjectId, deletedIds, res.EnsureStateSeq()); err != nil {
 				return err
 			}
 		}
@@ -240,19 +243,18 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 		// no-ops cheaply, but must see the change to resolve a pending
 		// head another device marked before this change synced here.
 		return s.readState.TrackChange(txCtx, readstate.Track{
-			ObjectId:  ch.ObjectId,
-			Dataset:   ch.Dataset,
-			ChangeId:  ch.ChangeId,
-			VersionId: string(ch.VersionId),
-			AddSeq:    ch.AddSeq,
-			ApplySeq:  ch.ApplySeq,
-			RecordIds: trackedIds,
-			Tags:      tags,
-			Key:       key,
-			PrevIds:   ch.PrevIds,
-			Tracked:   tracked,
-			// A tracked verdict may opt the signer's own change out of
-			// born-read (an agent writing under the owner's key).
+			ObjectId:     ch.ObjectId,
+			Dataset:      ch.Dataset,
+			ChangeId:     ch.ChangeId,
+			VersionId:    string(ch.VersionId),
+			AddSeq:       ch.AddSeq,
+			ApplySeq:     ch.ApplySeq,
+			AllocSeq:     res.EnsureStateSeq,
+			RecordIds:    trackedIds,
+			Tags:         tags,
+			Key:          key,
+			PrevIds:      ch.PrevIds,
+			Tracked:      tracked,
 			SelfAuthored: selfAuthored && !trackSelf,
 		})
 	}

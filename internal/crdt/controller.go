@@ -68,13 +68,33 @@ type OpRejection struct {
 // record without having to know which fields are "auto" vs "user".
 // Nil when no record had extras (the common update path); per-record
 // entry is nil when that record had none.
+// LandedOp records one op (or multi-field key subset) that mutated a record during apply.
+type LandedOp struct {
+	Type      OpType
+	Path      []string
+	MultiKeys []string
+}
+
+// AppliedRecord summarizes the post-apply outcome of one RecordChange in Change.Records.
+type AppliedRecord struct {
+	Id        string
+	Created   bool
+	Deleted   bool
+	Wrote     bool
+	LandedOps []LandedOp
+	PostDoc   *anyenc.Value
+}
+
 type ApplyResult struct {
 	Rejections []OpRejection
 	DerivedOps [][]Op
-	// ApplySeq is the per-space apply sequence allocated for this
-	// change (0 when the Controller has no allocator — unit tests).
-	// Forwarded to the change-index feed so consumers cursor on it.
+	Records    []AppliedRecord
+	// ApplySeq is the per-space apply sequence stamped on records modified by
+	// this change (0 when no record or sibling mutated, or when no allocator is wired).
 	ApplySeq uint64
+	// StateSeq is the apply sequence visible to in-tx hooks such as read-state tracking.
+	StateSeq    uint64
+	ensureState func() uint64
 	// ObjectStamps are the writes ObjectStampers landed on the
 	// object's rows in shared datasets alongside this change (see
 	// ObjectStamper). Empty when the change targets the shared dataset
@@ -86,6 +106,17 @@ type ApplyResult struct {
 	ObjectStamps []ObjectStamp
 }
 
+// EnsureStateSeq returns StateSeq, lazily allocating one if wired and still zero.
+func (r *ApplyResult) EnsureStateSeq() uint64 {
+	if r == nil {
+		return 0
+	}
+	if r.StateSeq == 0 && r.ensureState != nil {
+		r.StateSeq = r.ensureState()
+	}
+	return r.StateSeq
+}
+
 // ObjectStamp is one ObjectStamper write that landed: the shared
 // dataset, the row (the change's ObjectId) and the derived ops applied
 // to it with the change's VersionId.
@@ -93,6 +124,7 @@ type ObjectStamp struct {
 	Dataset string
 	RowId   string
 	Ops     []Op
+	PostDoc *anyenc.Value
 }
 
 // Reserved field names.
@@ -201,6 +233,13 @@ type Controller struct {
 	maxAddSeq    uint64
 	maxApplySeq  uint64
 	replayWindow *ReplayWindow
+	// Batch transaction state guarded by caller's tree.Lock.
+	inBatch        bool
+	batchMetaDirty bool
+	batchTouchedHV bool
+	batchColls     map[string]anystore.Collection
+	batchOpened    []string
+	batchHVUndo    []hvUndoEntry
 	// applySeqs mints the per-space apply sequence (shared across the
 	// space's Controllers). nil disables applySeq stamping (unit
 	// tests, callers without a consumer feed).
@@ -209,6 +248,10 @@ type Controller struct {
 	// applyHook runs inside the apply WriteTx after the record loop —
 	// the read-tracking classification seam. nil disables it.
 	applyHook ApplyHook
+
+	// postDocFilter reports whether ApplyChangeWithOptions should clone
+	// post-apply documents onto AppliedRecord.PostDoc for live subscribers.
+	postDocFilter func(dataset, objectId string) bool
 
 	// Pools for the per-RecordChange hot path. Both are scoped to this
 	// Controller to keep contention bounded; the apply loop is single-
@@ -236,7 +279,7 @@ func NewController(ctx context.Context, objectId string, db anystore.DB, regs ..
 // shared overrides for specific datasets (typically the per-space
 // `objects` values collection). Datasets not in `shared` get the
 // usual per-object collection.
-func NewControllerWithShared(ctx context.Context, objectId string, db anystore.DB, shared SharedCollections, regs ...HandlerReg) (*Controller, error) {
+func NewControllerWithShared(ctx context.Context, objectId string, db anystore.DB, shared SharedCollections, regs ...HandlerReg) (ctrl *Controller, err error) {
 	c := &Controller{
 		objectId:        objectId,
 		db:              db,
@@ -308,6 +351,17 @@ func (c *Controller) ReplayReady() bool {
 
 // AdvanceCursor persists pos on _meta (running inTx inside the same WriteTx when non-nil) and updates the controller's cursor.
 func (c *Controller) AdvanceCursor(ctx context.Context, pos CursorPos, inTx func(txCtx context.Context) error) error {
+	if c.inBatch {
+		if inTx != nil {
+			if err := inTx(ctx); err != nil {
+				return err
+			}
+		}
+		c.maxAddSeq = pos.MaxAddSeq
+		c.replayWindow = cloneReplayWindow(pos.Window)
+		c.batchMetaDirty = true
+		return nil
+	}
 	tx, err := c.db.WriteTx(ctx)
 	if err != nil {
 		return fmt.Errorf("crdt: begin cursor tx: %w", err)
@@ -338,6 +392,231 @@ func (c *Controller) AdvanceCursor(ctx context.Context, pos CursorPos, inTx func
 	c.maxAddSeq = pos.MaxAddSeq
 	c.replayWindow = cloneReplayWindow(pos.Window)
 	return nil
+}
+
+type hvUndoEntry struct {
+	ds   string
+	prev int
+	had  bool
+}
+
+type batchSnap struct {
+	maxAddSeq   uint64
+	hasWin      bool
+	winTarget   uint64
+	winOrderId  string
+	maxApplySeq uint64
+	metaDirty   bool
+	touchedHV   bool
+	openedLen   int
+	hvUndoLen   int
+	absentMask  uint64
+	absentExtra []bool
+}
+
+// BatchStepFn runs one savepoint-isolated step inside Controller.RunBatch.
+type BatchStepFn func(stepCtx context.Context) error
+
+// InBatch reports whether the Controller is currently executing inside RunBatch; caller must hold tree.Lock.
+func (c *Controller) InBatch() bool {
+	return c != nil && c.inBatch
+}
+
+type batchTxCtxKey struct{}
+
+func isBatchTxCtx(ctx context.Context) bool {
+	v, _ := ctx.Value(batchTxCtxKey{}).(bool)
+	return v
+}
+
+func (c *Controller) takeBatchSnap() batchSnap {
+	s := batchSnap{
+		maxAddSeq:   c.maxAddSeq,
+		maxApplySeq: c.maxApplySeq,
+		metaDirty:   c.batchMetaDirty,
+		touchedHV:   c.batchTouchedHV,
+		openedLen:   len(c.batchOpened),
+		hvUndoLen:   len(c.batchHVUndo),
+	}
+	if c.replayWindow != nil {
+		s.hasWin = true
+		s.winTarget = c.replayWindow.Target
+		s.winOrderId = c.replayWindow.OrderId
+	}
+	for i := range c.objectStampers {
+		if i < 64 {
+			if c.objectStampers[i].absent {
+				s.absentMask |= 1 << i
+			}
+			continue
+		}
+		if s.absentExtra == nil {
+			s.absentExtra = make([]bool, len(c.objectStampers)-64)
+		}
+		s.absentExtra[i-64] = c.objectStampers[i].absent
+	}
+	return s
+}
+
+func (c *Controller) restoreBatchSnap(s batchSnap) {
+	c.maxAddSeq = s.maxAddSeq
+	if s.hasWin {
+		c.replayWindow = &ReplayWindow{Target: s.winTarget, OrderId: s.winOrderId}
+	} else {
+		c.replayWindow = nil
+	}
+	c.maxApplySeq = s.maxApplySeq
+	c.batchMetaDirty = s.metaDirty
+	c.batchTouchedHV = s.touchedHV
+	for i := len(c.batchHVUndo) - 1; i >= s.hvUndoLen; i-- {
+		u := c.batchHVUndo[i]
+		if u.had {
+			c.touchedVersions[u.ds] = u.prev
+		} else {
+			delete(c.touchedVersions, u.ds)
+		}
+	}
+	c.batchHVUndo = c.batchHVUndo[:s.hvUndoLen]
+	for i := range c.objectStampers {
+		if i < 64 {
+			c.objectStampers[i].absent = (s.absentMask & (1 << i)) != 0
+		} else if i-64 < len(s.absentExtra) {
+			c.objectStampers[i].absent = s.absentExtra[i-64]
+		}
+	}
+	if len(c.batchOpened) > s.openedLen {
+		for _, ds := range c.batchOpened[s.openedLen:] {
+			delete(c.batchColls, ds)
+		}
+		c.batchOpened = c.batchOpened[:s.openedLen]
+	}
+}
+
+func (c *Controller) publishBatchColls() {
+	if len(c.batchColls) == 0 {
+		c.batchOpened = c.batchOpened[:0]
+		return
+	}
+	var released []anystore.Collection
+	c.collMu.Lock()
+	for ds, coll := range c.batchColls {
+		if _, existing := c.collections[ds]; existing {
+			continue
+		}
+		if c.collsReleased.Load() {
+			if _, isShared := c.shared[ds]; !isShared {
+				released = append(released, coll)
+			}
+			continue
+		}
+		c.collections[ds] = coll
+		c.lazyOpens.Add(1)
+	}
+	c.collMu.Unlock()
+	clear(c.batchColls)
+	c.batchOpened = c.batchOpened[:0]
+	for _, coll := range released {
+		_ = coll.Close()
+	}
+}
+
+// RunBatch executes steps inside a single WriteTx with per-step savepoint isolation and one coalesced _meta write.
+// If a step fails after earlier steps succeeded, the failed step's savepoint rolls back while the succeeded prefix commits.
+func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn) error) error) (committed int, err error) {
+	if c.inBatch {
+		return 0, errors.New("crdt: nested RunBatch is not supported")
+	}
+	if c.applySeqs != nil {
+		if err := c.applySeqs.Seed(ctx); err != nil {
+			return 0, fmt.Errorf("crdt: seed applySeq: %w", err)
+		}
+	}
+	tx, err := c.db.WriteTx(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("crdt: begin batch tx: %w", err)
+	}
+	txCtx := context.WithValue(tx.Context(), batchTxCtxKey{}, true)
+	c.inBatch = true
+	c.batchMetaDirty = false
+	c.batchTouchedHV = false
+	c.batchOpened = c.batchOpened[:0]
+	c.batchHVUndo = c.batchHVUndo[:0]
+	if len(c.batchColls) > 0 {
+		clear(c.batchColls)
+	}
+	startSnap := c.takeBatchSnap()
+
+	stepsDone := 0
+	step := func(stepFn BatchStepFn) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		snap := c.takeBatchSnap()
+		sp, spErr := c.db.WriteTx(txCtx)
+		if spErr != nil {
+			return spErr
+		}
+		spCtx := context.WithValue(sp.Context(), batchTxCtxKey{}, true)
+		if sErr := stepFn(spCtx); sErr != nil {
+			_ = sp.Rollback()
+			c.restoreBatchSnap(snap)
+			return sErr
+		}
+		if cerr := sp.Context().Err(); cerr != nil {
+			_ = sp.Rollback()
+			c.restoreBatchSnap(snap)
+			return cerr
+		}
+		if cErr := sp.Commit(); cErr != nil {
+			_ = sp.Rollback()
+			c.restoreBatchSnap(snap)
+			return cErr
+		}
+		stepsDone++
+		return nil
+	}
+
+	fnErr := fn(step)
+	metaDirty := c.batchMetaDirty
+	touchedHV := c.batchTouchedHV
+	c.inBatch = false
+	c.batchMetaDirty = false
+	c.batchTouchedHV = false
+
+	if fnErr != nil && stepsDone == 0 {
+		_ = tx.Rollback()
+		c.restoreBatchSnap(startSnap)
+		c.batchHVUndo = c.batchHVUndo[:0]
+		return 0, fnErr
+	}
+	if metaDirty && c.metaColl != nil {
+		var hv map[string]int
+		if touchedHV {
+			hv = c.touchedVersions
+		}
+		metaCtx := context.WithoutCancel(txCtx)
+		if mErr := WriteMetaRow(metaCtx, c.metaColl, MetaWrite{
+			ObjectId:        c.objectId,
+			SpaceId:         c.spaceId,
+			MaxAddSeq:       c.maxAddSeq,
+			MaxApplySeq:     c.maxApplySeq,
+			Window:          c.replayWindow,
+			HandlerVersions: hv,
+		}); mErr != nil {
+			_ = tx.Rollback()
+			c.restoreBatchSnap(startSnap)
+			c.batchHVUndo = c.batchHVUndo[:0]
+			return 0, fmt.Errorf("crdt: persist batch meta: %w", mErr)
+		}
+	}
+	if cErr := tx.Commit(); cErr != nil {
+		c.restoreBatchSnap(startSnap)
+		c.batchHVUndo = c.batchHVUndo[:0]
+		return 0, fmt.Errorf("crdt: commit batch: %w", cErr)
+	}
+	c.publishBatchColls()
+	c.batchHVUndo = c.batchHVUndo[:0]
+	return stepsDone, fnErr
 }
 
 // SetSpaceId scopes this controller's persisted _meta row to a space.
@@ -379,6 +658,14 @@ func (c *Controller) SetApplyHook(h ApplyHook) {
 		return
 	}
 	c.applyHook = h
+}
+
+// SetPostDocFilter wires the lock-free predicate reporting whether post-apply documents should be cloned for subscribers.
+func (c *Controller) SetPostDocFilter(fn func(dataset, objectId string) bool) {
+	if c == nil {
+		return
+	}
+	c.postDocFilter = fn
 }
 
 // RegisterHandler adds a handler at runtime (for late-bound datasets).
@@ -693,6 +980,7 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, err)
 	}
 	ch.Route = route
+	origCh := ch
 	// Invalid ops are recorded in Rejections and dropped (salvaging valid
 	// multi-field keys) so a bad historical change never halts replay.
 	rules := fieldScopeRules{
@@ -701,10 +989,14 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		scopeByKey: c.scopeByKey[ch.Dataset],
 	}
 	recordsCopied := false
-	var filterArena anyenc.Arena // backs rewritten multi-field payloads; lives through apply
+	var (
+		filterArena anyenc.Arena // backs rewritten multi-field payloads; lives through apply
+		opIndices   [][]int
+	)
 	for i := range ch.Records {
 		ops := ch.Records[i].Ops
 		kept := ops
+		var keptIdx []int
 		filtered := false
 		for j, op := range ops {
 			outOp, rejErrs, drop := rules.filterOp(&filterArena, op)
@@ -717,9 +1009,11 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 				})
 			}
 			if (drop || len(rejErrs) > 0) && !filtered {
-				// A dropped or rewritten op forces a copy of the caller's
-				// ops slice so we never mutate it in place.
 				kept = append([]Op(nil), ops[:j]...)
+				keptIdx = make([]int, j, len(ops))
+				for k := range j {
+					keptIdx[k] = k
+				}
 				filtered = true
 			}
 			if drop {
@@ -727,76 +1021,94 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 			}
 			if filtered {
 				kept = append(kept, outOp)
+				keptIdx = append(keptIdx, j)
 			}
 		}
 		if filtered {
-			// Copy the records slice on first change, then swap in the trimmed ops.
 			if !recordsCopied {
 				ch.Records = append([]RecordChange(nil), ch.Records...)
 				recordsCopied = true
 			}
 			ch.Records[i].Ops = kept
+			if opIndices == nil {
+				opIndices = make([][]int, len(ch.Records))
+			}
+			opIndices[i] = keptIdx
 		}
 	}
 
-	// Apply inside a WriteTx (or savepoint if one is already active).
-	tx, err := c.db.WriteTx(ctx)
-	if err != nil {
-		return res, false, fmt.Errorf("crdt: begin tx: %w", err)
+	var (
+		tx    anystore.WriteTx
+		txCtx = ctx
+	)
+	if !c.inBatch {
+		tx, err = c.db.WriteTx(ctx)
+		if err != nil {
+			return res, false, fmt.Errorf("crdt: begin tx: %w", err)
+		}
+		txCtx = tx.Context()
 	}
-	txCtx := tx.Context()
+	rollback := func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}
 
 	if opts.ClaimInTx != nil {
 		claimed, cerr := opts.ClaimInTx(txCtx)
 		if cerr != nil {
-			_ = tx.Rollback()
+			rollback()
 			return res, false, cerr
 		}
 		if !claimed {
-			_ = tx.Rollback()
+			rollback()
 			return ApplyResult{}, false, nil
 		}
 	}
 
-	// Allocate the apply sequence AFTER the WriteTx is held: any-store's
-	// single writer then serializes allocation order = commit order, so
-	// an ascending-cursor consumer can't observe seq N+1 before N
-	// committed. A rolled-back tx just skips its seq (gaps are fine).
-	// Replays of already-applied changes re-stamp (the modifier can't
-	// see whether ops gated to no-ops) — a spurious bump costs a
-	// consumer one idempotent re-chunk, never a miss.
 	if c.applySeqs != nil {
-		ch.ApplySeq, err = c.applySeqs.Next(txCtx)
-		if err != nil {
-			_ = tx.Rollback()
-			return res, false, fmt.Errorf("crdt: allocate applySeq: %w", err)
+		if err := c.applySeqs.Seed(txCtx); err != nil {
+			rollback()
+			return res, false, fmt.Errorf("crdt: seed applySeq: %w", err)
 		}
 	}
+	ensureSeq := func() uint64 {
+		if ch.ApplySeq == 0 && c.applySeqs != nil {
+			ch.ApplySeq = c.applySeqs.nextSeeded()
+		}
+		return ch.ApplySeq
+	}
 
-	// One getter for the whole change — backs ChangeCtx.Get in every
-	// record's handler hooks (in-tx reads; see RecordGetter).
+	captureDocs := c.postDocFilter != nil && c.postDocFilter(ch.Dataset, ch.ObjectId)
 	getter := c.RecordGetter(txCtx)
-	// landed: some record materialized, applied an op past every gate,
-	// or was tombstoned. Gates the object stamp below the same way
-	// BeforeModify gates the shared row's own stamp — a change that
-	// wrote nothing is not a modification.
-	landed := false
+	stampEligible := false
+	anyStoredWrite := false
 	touched := make([]string, 1, 3)
 	touched[0] = ch.Dataset
 	var projectedOnce map[siblingKey]struct{}
+	if len(ch.Records) > 0 {
+		res.Records = make([]AppliedRecord, len(ch.Records))
+	}
 	for i := range ch.Records {
 		id := resolvedIds[i]
+		var recIdx []int
+		if i < len(opIndices) {
+			recIdx = opIndices[i]
+		}
 		recOut, err := c.applyRecordChange(txCtx, recordApplyIn{
 			coll:          coll,
 			handler:       handler,
 			ch:            &ch,
 			id:            id,
 			rc:            &ch.Records[i],
+			opIndices:     recIdx,
 			getter:        getter,
+			ensureSeq:     ensureSeq,
 			projectedOnce: projectedOnce,
+			captureDoc:    captureDocs,
 		})
 		if err != nil {
-			_ = tx.Rollback()
+			rollback()
 			return res, false, err
 		}
 		if recOut.projectedOnce != nil {
@@ -805,8 +1117,19 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		if !recOut.wrote && i < len(localLeafIds) {
 			localLeafIds[i] = ""
 		}
-		landed = landed || recOut.wrote
+		stampEligible = stampEligible || recOut.stampEligible
+		anyStoredWrite = anyStoredWrite || recOut.storedChanged
 		touched = append(touched, recOut.siblings...)
+		if recOut.wrote {
+			res.Records[i] = AppliedRecord{
+				Id:        id,
+				Created:   recOut.created,
+				Deleted:   recOut.deleted,
+				Wrote:     true,
+				LandedOps: recOut.landedOps,
+				PostDoc:   recOut.postDoc,
+			}
+		}
 		for j := range recOut.rejections {
 			recOut.rejections[j].RecordIndex = i
 			recOut.rejections[j].RecordId = id
@@ -820,33 +1143,49 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		}
 	}
 
-	if landed {
-		if err := c.applyObjectStamps(txCtx, &ch, getter, &res); err != nil {
-			_ = tx.Rollback()
+	if stampEligible {
+		stampChanged, err := c.applyObjectStamps(txCtx, objectStampIn{
+			ch:        &ch,
+			getter:    getter,
+			ensureSeq: ensureSeq,
+			res:       &res,
+		})
+		if err != nil {
+			rollback()
 			return res, false, err
 		}
+		anyStoredWrite = anyStoredWrite || stampChanged
 		for i := range res.ObjectStamps {
 			touched = append(touched, res.ObjectStamps[i].Dataset)
 		}
 	}
 
 	if c.applyHook != nil {
-		if err := c.applyHook(txCtx, &ch, resolvedIds, &res); err != nil {
-			_ = tx.Rollback()
+		res.StateSeq = ch.ApplySeq
+		origCh.ApplySeq = ch.ApplySeq
+		res.ensureState = func() uint64 {
+			seq := ensureSeq()
+			origCh.ApplySeq = seq
+			return seq
+		}
+		err := c.applyHook(txCtx, &origCh, resolvedIds, &res)
+		res.ensureState = nil
+		if err != nil {
+			rollback()
 			return res, false, fmt.Errorf("crdt: apply hook: %w", err)
 		}
 	}
 
-	if landed && ch.Route == RouteLocal && !opts.KeepReindexLocal {
+	if anyStoredWrite && ch.Route == RouteLocal && !opts.KeepReindexLocal {
 		if err := c.pruneReindexLocalInTx(txCtx, ch, localLeafIds); err != nil {
-			_ = tx.Rollback()
+			rollback()
 			return res, false, fmt.Errorf("crdt: prune reindex local: %w", err)
 		}
 	}
 
 	if opts.BeforeMetaTx != nil {
 		if err := opts.BeforeMetaTx(txCtx); err != nil {
-			_ = tx.Rollback()
+			rollback()
 			return res, false, err
 		}
 	}
@@ -861,7 +1200,7 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		// Drained, local, and injected applies leave {MaxAddSeq, ReplayWindow} untouched.
 	default:
 		if c.replayWindow != nil {
-			_ = tx.Rollback()
+			rollback()
 			return res, false, errors.New("crdt: active replay window requires explicit cursor or PreserveCursor")
 		}
 		if ch.AddSeq > newMaxAddSeq {
@@ -870,44 +1209,59 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		nextWin = nil
 	}
 	newMaxApplySeq := c.maxApplySeq
-	if ch.ApplySeq > newMaxApplySeq {
+	if anyStoredWrite && ch.ApplySeq > newMaxApplySeq {
 		newMaxApplySeq = ch.ApplySeq
 	}
-	nextHV := make(map[string]int, len(c.touchedVersions)+len(touched))
-	for k, v := range c.touchedVersions {
-		nextHV[k] = v
-	}
-	for _, ds := range touched {
-		if ver, ok := c.versions[ds]; ok {
-			nextHV[ds] = ver
+	if !c.inBatch {
+		nextHV := make(map[string]int, len(c.touchedVersions)+len(touched))
+		for k, v := range c.touchedVersions {
+			nextHV[k] = v
 		}
-	}
-	// Persist _meta in the same WriteTx as record mutations so watermarks and rows never diverge on crash.
-	if c.metaColl != nil {
-		err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
-			ObjectId:        c.objectId,
-			SpaceId:         c.spaceId,
-			MaxAddSeq:       newMaxAddSeq,
-			MaxApplySeq:     newMaxApplySeq,
-			Window:          nextWin,
-			HandlerVersions: nextHV,
-		})
-		if err != nil {
-			_ = tx.Rollback()
-			return res, false, fmt.Errorf("crdt: persist meta: %w", err)
+		for _, ds := range touched {
+			if ver, ok := c.versions[ds]; ok {
+				nextHV[ds] = ver
+			}
 		}
+		if c.metaColl != nil {
+			err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
+				ObjectId:        c.objectId,
+				SpaceId:         c.spaceId,
+				MaxAddSeq:       newMaxAddSeq,
+				MaxApplySeq:     newMaxApplySeq,
+				Window:          nextWin,
+				HandlerVersions: nextHV,
+			})
+			if err != nil {
+				rollback()
+				return res, false, fmt.Errorf("crdt: persist meta: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return res, false, fmt.Errorf("crdt: commit: %w", err)
+		}
+		c.touchedVersions = nextHV
+	} else {
+		for _, ds := range touched {
+			if ver, ok := c.versions[ds]; ok {
+				if prev, had := c.touchedVersions[ds]; !had || prev != ver {
+					c.batchHVUndo = append(c.batchHVUndo, hvUndoEntry{ds: ds, prev: prev, had: had})
+					c.touchedVersions[ds] = ver
+				}
+			}
+		}
+		c.batchMetaDirty = true
+		c.batchTouchedHV = true
 	}
 
-	if err := tx.Commit(); err != nil {
-		return res, false, fmt.Errorf("crdt: commit: %w", err)
-	}
-
-	// Commit succeeded — advance the in-memory mirrors.
 	c.maxAddSeq = newMaxAddSeq
 	c.replayWindow = cloneReplayWindow(nextWin)
 	c.maxApplySeq = newMaxApplySeq
-	c.touchedVersions = nextHV
-	res.ApplySeq = ch.ApplySeq
+	if anyStoredWrite {
+		res.ApplySeq = ch.ApplySeq
+		if res.StateSeq == 0 {
+			res.StateSeq = ch.ApplySeq
+		}
+	}
 	return res, true, nil
 }
 

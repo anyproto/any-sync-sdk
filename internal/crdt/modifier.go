@@ -650,9 +650,6 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
 			if !ch.Route.runsCreateModify() {
-				if ch.IsSynced() {
-					m.stampEligible = true
-				}
 				if lop, ok := applyOp(a, existing, *ch, *op); ok {
 					m.landedOps = append(m.landedOps, lop)
 					m.wrote = true

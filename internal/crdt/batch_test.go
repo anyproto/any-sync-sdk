@@ -300,13 +300,28 @@ func TestRunBatch_RetainsPostDocsRestoresAbsentAndCleansUpOnPanic(t *testing.T) 
 	})
 	assert.False(t, c.objectStampers[0].absent, "rolled-back step must restore objectStamper.absent")
 
-	// Panic inside RunBatch cleans up c.inBatch and rolls back the tx.
+	// Panic after a succeeded step inside RunBatch rolls back writes and restores watermarks/batch state.
+	seqBeforePanic := c.maxApplySeq
+	addBeforePanic := c.MaxAddSeq()
 	assert.Panics(t, func() {
-		_, _ = c.RunBatch(ctx, func(func(BatchStepFn) error) error {
+		_, _ = c.RunBatch(ctx, func(step func(BatchStepFn) error) error {
+			require.NoError(t, step(func(stepCtx context.Context) error {
+				pos := CursorPos{MaxAddSeq: 42}
+				_, _, aerr := c.ApplyChangeWithOptions(stepCtx, Change{
+					ObjectId: "obj1", Dataset: testDS, VersionId: "vp1", Timestamp: 110, Creator: "a1", DataVersion: testDataVersion,
+					Records: []RecordChange{{Id: "r_panic", Upsert: true, Ops: []Op{{Type: OpSet, Path: []string{"k"}, Payload: a.NewString("gone")}}}},
+				}, ApplyOptions{Cursor: &pos})
+				return aerr
+			}))
 			panic("boom")
 		})
 	})
 	assert.False(t, c.InBatch())
+	assert.Equal(t, seqBeforePanic, c.maxApplySeq)
+	assert.Equal(t, addBeforePanic, c.MaxAddSeq())
+	assert.Empty(t, c.batchColls)
+	assert.Empty(t, c.batchOpened)
+	assert.Nil(t, c.Get(ctx, testDS, "r_panic"))
 
 	// Seed objects row, then verify PostDoc clones and lazy EnsureStateSeq inside RunBatch survive pool reuse.
 	require.NoError(t, c.ApplyChange(ctx, Change{

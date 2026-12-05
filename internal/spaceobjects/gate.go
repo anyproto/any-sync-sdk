@@ -1078,19 +1078,11 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 						for _, row := range group[subStart:] {
 							_ = s.Unpark(ctx, row.ChangeId)
 						}
-						if totalCommitted > 0 {
-							s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
-						}
-						return totalCommitted > 0
 					}
-					if ctx.Err() != nil {
-						if totalCommitted > 0 {
-							s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
-						}
-						return totalCommitted > 0
+					if totalCommitted > 0 {
+						s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
 					}
-					doneSub = true
-					break
+					return totalCommitted > 0
 				}
 				doneSub = true
 				break
@@ -1113,12 +1105,23 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 			return totalCommitted > 0
 		}
 		anyDrained = totalCommitted > 0
-		for _, row := range group[fallbackStart:] {
+		for i := fallbackStart; i < len(group); i++ {
+			row := group[i]
 			if err := s.replayParked(ctx, row); err != nil {
-				if treeDeleted(err) || errors.Is(err, crdt.ErrInvalidChange) {
-					_ = s.Unpark(ctx, row.ChangeId)
+				if treeDeleted(err) {
+					for _, rem := range group[i:] {
+						_ = s.Unpark(ctx, rem.ChangeId)
+					}
+					break
 				}
-				continue
+				if errors.Is(err, crdt.ErrInvalidChange) {
+					_ = s.Unpark(ctx, row.ChangeId)
+					continue
+				}
+				if errors.Is(err, crdt.ErrUnknownDataset) {
+					continue
+				}
+				break
 			}
 			anyDrained = true
 		}
@@ -1128,12 +1131,22 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 		return anyDrained
 	}
 
-	for _, row := range group {
+	for i, row := range group {
 		if err := s.replayParked(ctx, row); err != nil {
-			if treeDeleted(err) || errors.Is(err, crdt.ErrInvalidChange) {
-				_ = s.Unpark(ctx, row.ChangeId)
+			if treeDeleted(err) {
+				for _, rem := range group[i:] {
+					_ = s.Unpark(ctx, rem.ChangeId)
+				}
+				break
 			}
-			continue
+			if errors.Is(err, crdt.ErrInvalidChange) {
+				_ = s.Unpark(ctx, row.ChangeId)
+				continue
+			}
+			if errors.Is(err, crdt.ErrUnknownDataset) {
+				continue
+			}
+			break
 		}
 		anyDrained = true
 	}

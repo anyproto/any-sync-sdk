@@ -2,6 +2,7 @@ package spaceobjects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/stretchr/testify/assert"
@@ -20,8 +22,10 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
+	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/subscribe"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -547,6 +551,12 @@ func TestSharedDataset_PurgeAndReconcileKeyedRemovalAboveSnapshotWatermark(t *te
 		coll, err := store.keyedCollection(ctx, samples)
 		require.NoError(t, err)
 		sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+		// Clear cached StoreEpoch so eventStoreEpoch exercises its Generation(ctx) fallback.
+		store.storeEpoch.Store("")
+
+		var liveFeed []ObjectChange
+		cancelFeed := store.SubscribeChanges(func(oc ObjectChange) { liveFeed = append(liveFeed, oc) })
+		defer cancelFeed()
 
 		var snapW uint64
 		var snapRows int
@@ -562,6 +572,18 @@ func TestSharedDataset_PurgeAndReconcileKeyedRemovalAboveSnapshotWatermark(t *te
 		require.Len(t, ev.Removed, 1)
 		assert.Greater(t, ev.ApplySeq, snapW, "keyed removal must carry ApplySeq strictly above mid-purge snapshot watermark")
 		assert.NotEmpty(t, ev.StoreEpoch)
+
+		metaColl, err := store.metaCollection(ctx)
+		require.NoError(t, err)
+		metaRow, ok, err := crdt.ReadMetaRow(ctx, metaColl, "obj1")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, ev.ApplySeq, metaRow.MaxApplySeq, "_meta.as must match final keyed removal sequence")
+		require.Len(t, liveFeed, 1)
+		assert.Equal(t, ev.ApplySeq, liveFeed[0].ApplySeq)
+		pulled, err := store.ChangedObjects(ctx, liveFeed[0].ApplySeq, 0)
+		require.NoError(t, err)
+		assert.Empty(t, pulled, "consumer at live deletion sequence must not pull a duplicate deletion")
 	})
 
 	t.Run("reconcile_after_interrupted_reclaim", func(t *testing.T) {
@@ -668,4 +690,73 @@ func TestReadTracking_ZeroLandedSelfFrontierAdvancesStateSeq(t *testing.T) {
 	entries, _, err := s.ReadState().UnreadEntries(ctx, "obj")
 	require.NoError(t, err)
 	assert.Empty(t, entries)
+}
+
+func TestDrain_FailedStepPreservesStrictUpdateOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		midDS string
+	}{
+		{"catalog_split_subgroups", typetype.DatasetDefs},
+		{"single_subgroup", "blocks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "drain.db"), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+
+			store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+			t.Cleanup(func() { _ = store.Close() })
+			ctrl, err := crdt.NewController(ctx, "obj1", db,
+				crdt.HandlerReg{Name: "blocks", Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}},
+				crdt.HandlerReg{Name: typetype.DatasetDefs, Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}},
+			)
+			require.NoError(t, err)
+			failed := false
+			ctrl.SetApplyHook(func(_ context.Context, ch *crdt.Change, _ []string, _ *crdt.ApplyResult) error {
+				if ch.ChangeId == "c0" && !failed {
+					failed = true
+					return errors.New("injected transient error")
+				}
+				return nil
+			})
+			_ = store.cache.Close()
+			store.cache = ocache.New(func(_ context.Context, objectId string) (ocache.Object, error) {
+				return object.New(object.Config{SpaceId: "spaceA", Controller: ctrl},
+					func(updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
+						return &closableStubTree{stubTree{id: objectId}}, nil
+					})
+			})
+
+			type parkedSpec struct {
+				cid, ord, ds, recId string
+				upsert              bool
+				val                 string
+			}
+			a := &anyenc.Arena{}
+			parkOne := func(p parkedSpec) {
+				ch := crdt.Change{Dataset: p.ds, DataVersion: "v1", Records: []crdt.RecordChange{{
+					Id: p.recId, Upsert: p.upsert, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"name"}, Payload: a.NewString(p.val)}},
+				}}}
+				raw, eerr := object.NewCodec().Encode(&ch)
+				require.NoError(t, eerr)
+				require.NoError(t, store.Park(ctx, DetachedRow{
+					ChangeId: p.cid, SpaceId: "spaceA", ObjectId: "obj1", AddSeq: 1, OrderId: p.ord, Payload: raw,
+				}))
+			}
+			parkOne(parkedSpec{"c0", "!!00001", "blocks", "r1", true, "x"})
+			parkOne(parkedSpec{"c1", "!!00002", tc.midDS, "r9", true, "z"})
+			parkOne(parkedSpec{"c2", "!!00003", "blocks", "r1", false, "y"})
+
+			require.NoError(t, store.Drain(ctx))
+			require.NoError(t, store.Drain(ctx))
+
+			coll, err := db.OpenCollection(ctx, "obj1_blocks")
+			require.NoError(t, err)
+			doc, err := coll.FindId(ctx, "r1")
+			require.NoError(t, err)
+			assert.Equal(t, "y", doc.Value().GetString("name"))
+		})
+	}
 }

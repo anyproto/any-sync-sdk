@@ -210,7 +210,9 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 	if reclaim {
 		s.runPurgeHook(ctx, objectId)
 		s.dropObjectCollections(ctx, objectId)
-		s.purgeKeyedRows(ctx, objectId)
+		if kseq := s.purgeKeyedRows(ctx, objectId); res.stamped && kseq > res.seq {
+			res.seq = kseq
+		}
 		s.purgeHistoryRows(ctx, objectId)
 	}
 	s.unparkObject(ctx, objectId)
@@ -446,7 +448,9 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 				// refresh below would re-add the deleted type's names.
 				s.dropObjectCollections(ctx, id)
 			}
-			s.purgeKeyedRows(ctx, id)
+			if kseq := s.purgeKeyedRows(ctx, id); p.stamped && kseq > p.seq {
+				p.seq = kseq
+			}
 			s.purgeHistoryRows(ctx, id)
 		}
 		if _, ok := parked[id]; ok || perr != nil {
@@ -491,16 +495,20 @@ func (s *Store) keyedDatasets() []string {
 }
 
 // purgeKeyedRows deletes objectId's rows from the per-space collection
-// of every shared dataset and tells live queries which rows went.
-// Best-effort like the rest of the purge: a failure is logged and the
-// rows stay until a later reconcile purges the object again.
-func (s *Store) purgeKeyedRows(ctx context.Context, objectId string) {
+// of every shared dataset, tells live queries which rows went, and returns
+// the highest applySeq allocated across chunks.
+func (s *Store) purgeKeyedRows(ctx context.Context, objectId string) (maxSeq uint64) {
 	for _, dataset := range s.purgeDatasets() {
-		if err := s.deleteKeyedRows(ctx, dataset, objectId); err != nil {
+		seq, err := s.deleteKeyedRowsForCtrl(ctx, dataset, objectId, nil)
+		if err != nil {
 			storeLog.Warn("purge: shared dataset rows",
 				zap.String("treeId", objectId), zap.String("dataset", dataset), zap.Error(err))
 		}
+		if seq > maxSeq {
+			maxSeq = seq
+		}
 	}
+	return maxSeq
 }
 
 // purgeDatasets lists the shared datasets a purge clears: the
@@ -554,76 +562,91 @@ func (s *Store) KeyedCollection(ctx context.Context, dataset string) (coll anyst
 	return coll, err == nil, err
 }
 
+// hasAnyKeyedRow reports whether coll holds at least one row matching rows.
+func hasAnyKeyedRow(ctx context.Context, coll anystore.Collection, rows query.Filter) (bool, error) {
+	iter, err := coll.Find(rows).Limit(1).Iter(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer iter.Close()
+	has := iter.Next()
+	return has, iter.Err()
+}
+
 // deleteKeyedRows removes objectId's rows from one shared dataset's
-// collection in bounded WriteTx chunks, advancing _meta's applySeq in-tx
-// so concurrent snapshots and live subscribers order removals consistently.
+// collection in bounded WriteTx chunks, allocating a per-chunk applySeq in-tx
+// and keeping _meta's persisted watermark at or above it.
 func (s *Store) deleteKeyedRows(ctx context.Context, dataset, objectId string) error {
-	return s.deleteKeyedRowsForCtrl(ctx, dataset, objectId, nil)
+	_, err := s.deleteKeyedRowsForCtrl(ctx, dataset, objectId, nil)
+	return err
 }
 
 // deleteKeyedRowsForCtrl removes objectId's keyed rows in chunks, bumping _meta and optional ctrl watermarks per committed chunk.
-func (s *Store) deleteKeyedRowsForCtrl(ctx context.Context, dataset, objectId string, ctrl *crdt.Controller) error {
+func (s *Store) deleteKeyedRowsForCtrl(ctx context.Context, dataset, objectId string, ctrl *crdt.Controller) (maxSeq uint64, err error) {
 	coll, err := s.keyedCollection(ctx, dataset)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	filter := crdt.KeyedRows(objectId)
-	probeIds, err := keyedChunkIds(ctx, coll, filter)
-	if err != nil || len(probeIds) == 0 {
-		return err
+	hasRows, err := hasAnyKeyedRow(ctx, coll, filter)
+	if err != nil || !hasRows {
+		return 0, err
 	}
 	var metaColl anystore.Collection
 	if s.applySeqs != nil {
-		if err := s.applySeqs.Seed(ctx); err != nil {
-			return err
+		if err = s.applySeqs.Seed(ctx); err != nil {
+			return 0, err
 		}
 		metaColl, err = s.metaCollection(ctx)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 	epoch := s.eventStoreEpoch(ctx)
 	for {
 		tx, err := s.db.WriteTx(ctx)
 		if err != nil {
-			return err
+			return maxSeq, err
 		}
 		txCtx := tx.Context()
 		ids, err := keyedChunkIds(txCtx, coll, filter)
 		if err != nil {
 			_ = tx.Rollback()
-			return err
+			return maxSeq, err
 		}
 		if len(ids) == 0 {
 			_ = tx.Rollback()
-			return nil
+			return maxSeq, nil
 		}
 		res, err := coll.Find(filter).Limit(keyedPurgeChunk).Delete(txCtx)
 		if err != nil {
 			_ = tx.Rollback()
-			return err
+			return maxSeq, err
 		}
 		if res.Matched == 0 && res.Modified == 0 {
 			_ = tx.Rollback()
-			return nil
+			return maxSeq, nil
 		}
 		var chunkSeq uint64
 		if s.applySeqs != nil {
 			if chunkSeq, err = s.applySeqs.Next(txCtx); err != nil {
 				_ = tx.Rollback()
-				return err
+				return maxSeq, err
 			}
-			if err = crdt.BumpMetaApplySeq(txCtx, metaColl, crdt.DeletionMark{
+			if err = crdt.BumpMetaApplySeq(txCtx, metaColl, crdt.ApplySeqBump{
 				ObjectId: objectId,
 				SpaceId:  s.spaceId,
 				ApplySeq: chunkSeq,
 			}); err != nil {
 				_ = tx.Rollback()
-				return err
+				return maxSeq, err
 			}
 		}
 		if err := tx.Commit(); err != nil {
-			return err
+			return maxSeq, err
+		}
+		if chunkSeq > maxSeq {
+			maxSeq = chunkSeq
 		}
 		if chunkSeq > 0 && ctrl != nil {
 			ctrl.RaiseMaxApplySeq(chunkSeq)
@@ -637,6 +660,9 @@ func (s *Store) deleteKeyedRowsForCtrl(ctx context.Context, dataset, objectId st
 				ApplySeq:   chunkSeq,
 				StoreEpoch: epoch,
 			})
+		}
+		if len(ids) < keyedPurgeChunk {
+			return maxSeq, nil
 		}
 	}
 }

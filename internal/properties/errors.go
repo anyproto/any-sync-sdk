@@ -26,6 +26,7 @@ const (
 	ReasonWrongSlot          = "wrong_slot"
 	ReasonTypeRequired       = "type_required"
 	ReasonMetaType           = "meta_type"
+	ReasonInvalidValue       = "invalid_value"
 )
 
 // OwnerKind classifies a definition id for the slot rule: a type
@@ -56,6 +57,7 @@ var (
 	ErrWrongSlot          = errors.New("property write rejected: a type goes in any.type, a collection in any.collections")
 	ErrTypeRequired       = errors.New("property write rejected: an object needs a type — any.type cannot be cleared")
 	ErrMetaType           = errors.New("property write rejected: any, type, collection and spaceIndex are not an object's type")
+	ErrInvalidValue       = errors.New("property write rejected: invalid property value")
 )
 
 // reasonErr maps a Reason discriminant to its sentinel. Unknown reasons
@@ -82,6 +84,8 @@ func reasonErr(reason string) error {
 		return ErrTypeRequired
 	case ReasonMetaType:
 		return ErrMetaType
+	case ReasonInvalidValue:
+		return ErrInvalidValue
 	}
 	return nil
 }
@@ -124,10 +128,13 @@ type ValidationError struct {
 	// ObjectId is the row the write targets (reserved_carrier,
 	// type_required, meta_type).
 	ObjectId string
+
+	// Detail holds value-validation details when Reason is ReasonInvalidValue.
+	Detail string
 }
 
 // Error renders an agent-readable, single-line rejection message.
-func (e *ValidationError) Error() string {
+func (e *ValidationError) Error() (msg string) {
 	switch e.Reason {
 	case ReasonInvalidPath:
 		return fmt.Sprintf("property write rejected: path must be {typeId}.{propId} (or deeper under an object property); got %q",
@@ -158,6 +165,9 @@ func (e *ValidationError) Error() string {
 	case ReasonReservedCarrier:
 		return fmt.Sprintf("property write rejected: type %s declares a reserved module and is carried only by its own root, not by object %s",
 			e.typeLabel(), e.ObjectId)
+	case ReasonInvalidValue:
+		return fmt.Sprintf("property write rejected: property %s on type %s has invalid value: %s",
+			e.propLabel(), e.typeLabel(), e.Detail)
 	}
 	return fmt.Sprintf("property write rejected: %s.%s", e.TypeId, e.PropId)
 }

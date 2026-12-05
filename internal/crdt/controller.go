@@ -166,7 +166,8 @@ type Controller struct {
 	prunePrefixes map[string]string
 	// schemas is the per-dataset field declaration (field classes +
 	// Dynamic). Source of truth for synced/derived/local enforcement.
-	schemas map[string]schema.Dataset
+	schemas  map[string]schema.Dataset
+	setRules map[string]setPathRules
 	// schemaRevs holds each runtime dataset's registered SchemaRev
 	// fingerprint (nil/absent for static regs). Immutable after
 	// construction, read lock-free by the store's staleness checks.
@@ -278,6 +279,7 @@ func NewControllerWithShared(ctx context.Context, objectId string, db anystore.D
 		touchedVersions: make(map[string]int),
 		indexes:         make(map[string][]anystore.IndexInfo, len(regs)),
 		schemas:         make(map[string]schema.Dataset, len(regs)),
+		setRules:        make(map[string]setPathRules, len(regs)),
 		collections:     make(map[string]anystore.Collection, len(regs)),
 		shared:          make(map[string]struct{}, len(shared)),
 	}
@@ -684,7 +686,7 @@ func (c *Controller) RegisterHandler(ctx context.Context, reg HandlerReg) error 
 	return c.registerHandler(ctx, reg)
 }
 
-func (c *Controller) registerHandler(ctx context.Context, reg HandlerReg) error {
+func (c *Controller) registerHandler(ctx context.Context, reg HandlerReg) (err error) {
 	name := reg.Name
 	if name == "" {
 		return fmt.Errorf("crdt: handler registration with empty dataset name")
@@ -717,6 +719,7 @@ func (c *Controller) registerHandler(ctx context.Context, reg HandlerReg) error 
 	// Zero-value scopes are resolved once here (stamps → derived, rest →
 	// synced) so field-class enforcement never sees an unset scope.
 	c.schemas[name] = reg.Schema.Normalized()
+	c.setRules[name] = newSetPathRules(c.schemas[name], reg.Handler, !c.schemas[name].Dynamic)
 	if reg.SchemaRev != "" {
 		if c.schemaRevs == nil {
 			c.schemaRevs = make(map[string]string)
@@ -872,7 +875,7 @@ func (c *Controller) ValidateChange(ch Change) error {
 // ch.ChangeId is not yet known here, so empty record ids can't be
 // resolved; for the shared `objects` dataset the row id is the
 // controller's own objectId, which is always known.
-func (c *Controller) PreValidateLocal(ctx context.Context, ch *Change) error {
+func (c *Controller) PreValidateLocal(ctx context.Context, ch *Change) (err error) {
 	if c == nil || ch == nil {
 		return nil
 	}
@@ -884,28 +887,66 @@ func (c *Controller) PreValidateLocal(ctx context.Context, ch *Change) error {
 	// getter — the batch-friendly path (a change carrying N explicit-id
 	// records gets each one's current value, not just the first's).
 	if pvm, ok := h.(LocalPreValidatorMulti); ok {
-		return pvm.PreValidateMulti(ch, func(id string) *anyenc.Value {
+		if err := pvm.PreValidateMulti(ch, func(id string) *anyenc.Value {
 			if id == "" {
 				return nil
 			}
 			return c.Get(ctx, ch.Dataset, id)
-		})
+		}); err != nil {
+			return err
+		}
+		return preValidateSetOps(ch, newSetPathRules(c.schemas[ch.Dataset], h, true))
 	}
-	pv, ok := h.(LocalPreValidator)
-	if !ok {
+	if pv, ok := h.(LocalPreValidator); ok {
+		var before *anyenc.Value
+		if c.IsShared(ch.Dataset) {
+			// The row of a shared dataset is the controller's object,
+			// whatever record id the caller wrote; the pipeline stamps the
+			// same value on the change later, the validator needs it now.
+			ch.ObjectId = c.objectId
+			before = c.Get(ctx, ch.Dataset, c.objectId)
+		} else if ids, err := ResolveRecordIds(*ch); err == nil && len(ids) > 0 {
+			before = c.Get(ctx, ch.Dataset, ids[0])
+		}
+		if err := pv.PreValidate(ch, before); err != nil {
+			return err
+		}
+	}
+	return preValidateSetOps(ch, newSetPathRules(c.schemas[ch.Dataset], h, true))
+}
+
+func preValidateSetOps(ch *Change, rules setPathRules) error {
+	if !rules.active() {
 		return nil
 	}
-	var before *anyenc.Value
-	if c.IsShared(ch.Dataset) {
-		// The row of a shared dataset is the controller's object,
-		// whatever record id the caller wrote; the pipeline stamps the
-		// same value on the change later, the validator needs it now.
-		ch.ObjectId = c.objectId
-		before = c.Get(ctx, ch.Dataset, c.objectId)
-	} else if ids, err := ResolveRecordIds(*ch); err == nil && len(ids) > 0 {
-		before = c.Get(ctx, ch.Dataset, ids[0])
+	for i := range ch.Records {
+		rc := &ch.Records[i]
+		if hasDelete(rc.Ops) {
+			continue
+		}
+		for j := range rc.Ops {
+			op := &rc.Ops[j]
+			if len(op.Path) > 0 {
+				if err := rules.validatePathOp(op.Type, op.Path, op.Payload); err != nil {
+					return fmt.Errorf("record %q: %w", rc.Id, err)
+				}
+				continue
+			}
+			if (op.Type == OpSet || op.Type == OpUnset) && op.Payload != nil && op.Payload.Type() == anyenc.TypeObject {
+				obj, _ := op.Payload.Object()
+				var firstErr error
+				obj.Visit(func(k []byte, v *anyenc.Value) {
+					if firstErr == nil {
+						firstErr = rules.validatePathOp(op.Type, strings.Split(string(k), "."), v)
+					}
+				})
+				if firstErr != nil {
+					return fmt.Errorf("record %q: %w", rc.Id, firstErr)
+				}
+			}
+		}
 	}
-	return pv.PreValidate(ch, before)
+	return nil
 }
 
 // ApplyChange is the simple entry point — wraps ApplyChangeWithResult
@@ -1092,6 +1133,8 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 
 	captureDocs := c.postDocFilter != nil && c.postDocFilter(ch.Dataset, ch.ObjectId)
 	getter := c.RecordGetter(txCtx)
+	setRules := c.setRules[ch.Dataset]
+	var pvc preVerCache
 	stampEligible := false
 	anyStoredWrite := false
 	touched := make([]string, 1, 3)
@@ -1109,6 +1152,8 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		recOut, err := c.applyRecordChange(txCtx, recordApplyIn{
 			coll:          coll,
 			handler:       handler,
+			setRules:      setRules,
+			pvc:           &pvc,
 			ch:            &ch,
 			id:            id,
 			rc:            &ch.Records[i],

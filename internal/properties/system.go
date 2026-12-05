@@ -137,6 +137,70 @@ func NewWithGrants(reg types.Registry, grants func(members map[string]struct{}) 
 
 func (*SystemPropertiesHandler) Init(_ context.Context) error { return nil }
 
+// ClassifySetPath reports how path relates to array properties declared in h.Registry.
+func (h *SystemPropertiesHandler) ClassifySetPath(path []string) crdt.SetPathRelation {
+	if h == nil || h.Registry == nil || len(path) == 0 {
+		return crdt.SetPathNone
+	}
+	props, ok := h.Registry.PropsOf(path[0])
+	if !ok {
+		return crdt.SetPathNone
+	}
+	if len(path) == 1 {
+		for _, p := range props {
+			if p.Kind == schema.KindArray {
+				return crdt.SetPathAbove
+			}
+		}
+		return crdt.SetPathNone
+	}
+	for _, p := range props {
+		if p.Id == path[1] {
+			if p.Kind != schema.KindArray {
+				return crdt.SetPathNone
+			}
+			if len(path) == 2 {
+				return crdt.SetPathSelf
+			}
+			return crdt.SetPathBelow
+		}
+	}
+	return crdt.SetPathNone
+}
+
+// ValidateAncestorSetPayload checks array properties inside an ancestor object $set payload.
+func (h *SystemPropertiesHandler) ValidateAncestorSetPayload(path []string, payload *anyenc.Value) error {
+	if h == nil || h.Registry == nil || len(path) != 1 || payload == nil || payload.Type() != anyenc.TypeObject {
+		return nil
+	}
+	props, ok := h.Registry.PropsOf(path[0])
+	if !ok {
+		return nil
+	}
+	for _, p := range props {
+		if p.Kind != schema.KindArray {
+			continue
+		}
+		v := payload.Get(p.Id)
+		if v == nil {
+			continue
+		}
+		if got := schema.KindOf(v); got != schema.KindArray {
+			return &ValidationError{
+				Reason: ReasonKindMismatch, TypeId: path[0], PropId: p.Id, PropName: p.Name,
+				Expected: schema.KindArray, Got: got,
+			}
+		}
+		if err := crdt.ValidateSetArray(v); err != nil {
+			return &ValidationError{
+				Reason: ReasonInvalidValue, TypeId: path[0], PropId: p.Id, PropName: p.Name,
+				Detail: err.Error(),
+			}
+		}
+	}
+	return nil
+}
+
 // BeforeCreate validates every op in the creation payload, then
 // auto-stamps the `any`-scope auto fields (author, createdAt,
 // spaceId, modifiedAt, modifiedBy) via sink.Derive so every newly
@@ -797,7 +861,7 @@ var nestedProbe = func() *anyenc.Value {
 	return a.NewObject()
 }()
 
-func (h *SystemPropertiesHandler) validateField(in fieldCheckIn) *ValidationError {
+func (h *SystemPropertiesHandler) validateField(in fieldCheckIn) (verr *ValidationError) {
 	if in.pf != nil {
 		if _, ok := in.pf.members[in.typeId]; !ok {
 			return &ValidationError{Reason: ReasonTypeNotImplemented, TypeId: in.typeId, Members: in.pf.list}
@@ -829,6 +893,21 @@ func (h *SystemPropertiesHandler) validateField(in fieldCheckIn) *ValidationErro
 		return &ValidationError{
 			Reason: ReasonKindMismatch, TypeId: in.typeId, PropId: in.propId, PropName: info.Name,
 			Expected: expected, Got: got,
+		}
+	}
+	if !in.nested && info.Kind == schema.KindArray {
+		var err error
+		switch in.opType {
+		case crdt.OpSet:
+			err = crdt.ValidateSetArray(in.payload)
+		case crdt.OpAddToSet, crdt.OpPull:
+			err = crdt.ValidateSetElement(in.payload)
+		}
+		if err != nil {
+			return &ValidationError{
+				Reason: ReasonInvalidValue, TypeId: in.typeId, PropId: in.propId, PropName: info.Name,
+				Detail: err.Error(),
+			}
 		}
 	}
 	return nil

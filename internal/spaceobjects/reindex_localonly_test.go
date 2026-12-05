@@ -295,8 +295,8 @@ func TestRebuildLocalOnly_RowWithLostCreateStaysAbsent(t *testing.T) {
 
 // Characterization of the `_ver` entries of restored local fields: a
 // field the handler re-derives in the replay (firstSeen) and one only
-// a local $addToSet writes (spaceIds) both carry the restore's version
-// after a rebuild; before it, the $addToSet field had no entry.
+// a local $addToSet writes (spaceIds, carrying a per-element set _ver node
+// before the rebuild) both carry the restore's collapsed scalar version after a rebuild.
 func TestRebuildLocalOnly_VerOfRestoredLocalFields(t *testing.T) {
 	f := newRebuildFixture(t)
 	f.synced(crdt.Change{ChangeId: "c-alice", Records: []crdt.RecordChange{{Id: "alice", Upsert: true, Ops: []crdt.Op{setOp("symKey", "k-alice")}}}})
@@ -307,7 +307,7 @@ func TestRebuildLocalOnly_VerOfRestoredLocalFields(t *testing.T) {
 
 	before := f.row("alice")
 	require.Equal(t, created, before.GetString(crdt.VersionsKey, "firstSeen"), "%s", before)
-	require.Nil(t, before.Get(crdt.VersionsKey, "spaceIds"), "%s", before)
+	require.NotEmpty(t, crdt.GetRecordVersion(before, "spaceIds"), "%s", before)
 
 	regs.auxVersion = 2
 	f.reopen(regs)

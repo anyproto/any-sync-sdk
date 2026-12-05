@@ -163,17 +163,92 @@ func (*SystemPropertiesHandler) Init(_ context.Context) error { return nil }
 // No membership check (out-of-order tolerance).
 func (h *SystemPropertiesHandler) BeforeCreate(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
 	if h.Registry != nil && len(rec.Ops) > 0 {
-		kept := rec.Ops[:0]
+		var kept []crdt.Op
+		copied := false
 		for i := range rec.Ops {
-			if verr := h.validateOp(&rec.Ops[i], nil, true); verr != nil {
-				continue // per-op drop
+			op := rec.Ops[i]
+			ok := h.validateCreateOp(&op, i, sink)
+			if !ok {
+				if !copied {
+					kept = make([]crdt.Op, 0, len(rec.Ops))
+					kept = append(kept, rec.Ops[:i]...)
+					copied = true
+				}
+				continue
 			}
-			kept = append(kept, rec.Ops[i])
+			if op.Payload != rec.Ops[i].Payload && !copied {
+				kept = make([]crdt.Op, 0, len(rec.Ops))
+				kept = append(kept, rec.Ops[:i]...)
+				copied = true
+			}
+			if copied {
+				kept = append(kept, op)
+			}
 		}
-		rec.Ops = kept
+		if copied {
+			rec.Ops = kept
+		}
 	}
 	stampAutoFields(ctx, sink)
 	return nil
+}
+
+func (h *SystemPropertiesHandler) validateCreateOp(op *crdt.Op, opIndex int, sink *crdt.Sink) bool {
+	if op.Type == crdt.OpDelete {
+		return true
+	}
+	if len(op.Path) == 0 {
+		return h.shedCreateMultiField(op, opIndex, sink)
+	}
+	if op.Type == crdt.OpUnset && len(op.Path) <= 2 {
+		return true
+	}
+	if verr := h.validateSinglePath(op.Path, op.Payload, op.Type, nil); verr != nil {
+		if sink != nil {
+			sink.RejectOp(opIndex, verr)
+		}
+		return false
+	}
+	return true
+}
+
+func (h *SystemPropertiesHandler) shedCreateMultiField(op *crdt.Op, opIndex int, sink *crdt.Sink) bool {
+	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+		return true
+	}
+	obj, _ := op.Payload.Object()
+	var (
+		failed []int
+		pos    int
+	)
+	obj.Visit(func(k []byte, v *anyenc.Value) {
+		idx := pos
+		pos++
+		verr := h.validateMultiFieldKey(string(k), v, op.Type, nil)
+		if verr == nil {
+			return
+		}
+		if sink != nil {
+			sink.RejectOp(opIndex, verr)
+		}
+		failed = append(failed, idx)
+	})
+	if len(failed) == 0 {
+		return true
+	}
+	if len(failed) == obj.Len() {
+		return false
+	}
+	kept := (&anyenc.Arena{}).NewObject()
+	pos = 0
+	obj.Visit(func(k []byte, v *anyenc.Value) {
+		if !slices.Contains(failed, pos) {
+			kept.Set(string(k), v)
+		}
+		pos++
+	})
+	op.Payload = kept
+	return true
 }
 
 // stampAutoFields queues derived ops for the row-root auto fields
@@ -297,7 +372,7 @@ func stampModified(ctx *crdt.ChangeCtx, sink *crdt.Sink) {
 // and reads as "latest valid write attempt".
 func (h *SystemPropertiesHandler) BeforeModify(ctx *crdt.ChangeCtx, _ *crdt.RecordChange, op *crdt.Op, sink *crdt.Sink) error {
 	if h.Registry != nil {
-		if verr := h.validateOp(op, nil, false); verr != nil {
+		if verr := h.validateOp(op, nil); verr != nil {
 			return verr
 		}
 	}
@@ -354,7 +429,7 @@ func (h *SystemPropertiesHandler) PreValidate(ch *crdt.Change, before *anyenc.Va
 	for ri := range ch.Records {
 		rc := &ch.Records[ri]
 		for oi := range rc.Ops {
-			if verr := h.validateOp(&rc.Ops[oi], pf, false); verr != nil {
+			if verr := h.validateOp(&rc.Ops[oi], pf); verr != nil {
 				return verr
 			}
 		}
@@ -623,19 +698,13 @@ func (h *SystemPropertiesHandler) buildPreflight(ch *crdt.Change, before *anyenc
 	return &preflight{members: members, list: list}
 }
 
-// validateOp routes by op shape. pf != nil enables the local pre-flight
-// membership check; nil is apply-time mode. shed lets an apply-time
-// multi-field op keep its passing keys (see validateMultiField).
-// $delete, and a $unset of a property or a container, touch no value
-// and are always valid (no `required` keyword in v1). A nested $unset
-// leaves an object at the property, so it follows the nested-write
-// rule (validateFieldPath).
-func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight, shed bool) *ValidationError {
+// validateOp routes by op shape; pf != nil enables the local pre-flight membership check.
+func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight) *ValidationError {
 	if op.Type == crdt.OpDelete {
 		return nil
 	}
 	if len(op.Path) == 0 {
-		return h.validateMultiField(op, pf, shed && pf == nil)
+		return h.validateMultiField(op, pf)
 	}
 	if op.Type == crdt.OpUnset && len(op.Path) <= 2 {
 		return nil
@@ -643,62 +712,45 @@ func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight, shed bo
 	return h.validateSinglePath(op.Path, op.Payload, op.Type, pf)
 }
 
+type fieldCheckIn struct {
+	typeId  string
+	propId  string
+	nested  bool
+	payload *anyenc.Value
+	opType  crdt.OpType
+	pf      *preflight
+}
+
 func (h *SystemPropertiesHandler) validateSinglePath(path []string, payload *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
 	if len(path) < 2 {
 		return &ValidationError{Reason: ReasonInvalidPath, Path: path}
 	}
-	return h.validateFieldPath(path[0], path[1], len(path) > 2, payload, opType, pf)
+	return h.validateFieldPath(fieldCheckIn{
+		typeId:  path[0],
+		propId:  path[1],
+		nested:  len(path) > 2,
+		payload: payload,
+		opType:  opType,
+		pf:      pf,
+	})
 }
 
-// validateMultiField walks a multi-field $set payload. Every top-level
-// key is a dotted "typeId.propId" pair, or "typeId.propId.sub…" for a
-// leaf under an object-kind property. The first failing key rejects
-// the whole op, unless shed is set: then every failing key is removed
-// from the payload and the surviving keys apply, and the op is
-// rejected only when no key survives (spec §"Validation atomicity").
-// BeforeCreate sheds; BeforeModify and the pre-flight report the whole
-// op (the controller re-probes a rejected modify op per key, the
-// pre-flight refuses the write).
-func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight, shed bool) *ValidationError {
+// validateMultiField validates a multi-field op payload and returns the first failing key's error.
+func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight) *ValidationError {
 	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
 		return nil
 	}
 	obj, _ := op.Payload.Object()
-	var (
-		firstErr *ValidationError
-		failed   []int // positions in the payload; a key may repeat
-		pos      int
-	)
+	var firstErr *ValidationError
 	obj.Visit(func(k []byte, v *anyenc.Value) {
-		pos++
-		if !shed && firstErr != nil {
+		if firstErr != nil {
 			return
 		}
-		verr := h.validateMultiFieldKey(string(k), v, op.Type, pf)
-		if verr == nil {
-			return
-		}
-		if firstErr == nil {
+		if verr := h.validateMultiFieldKey(string(k), v, op.Type, pf); verr != nil {
 			firstErr = verr
 		}
-		failed = append(failed, pos-1)
 	})
-	if firstErr == nil || !shed || len(failed) == obj.Len() {
-		return firstErr
-	}
-	// The op takes a new payload holding the survivors; the decoded
-	// payload itself is left as the codec produced it, and the kept
-	// values are referenced, not copied, as in crdt.filterOpFields.
-	kept := (&anyenc.Arena{}).NewObject()
-	pos = 0
-	obj.Visit(func(k []byte, v *anyenc.Value) {
-		if !slices.Contains(failed, pos) {
-			kept.Set(string(k), v)
-		}
-		pos++
-	})
-	op.Payload = kept
-	return nil
+	return firstErr
 }
 
 // validateMultiFieldKey checks one dotted key of a multi-field op.
@@ -718,85 +770,64 @@ func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Va
 		}
 		propId, nested = rest[:sub], true
 	}
-	return h.validateFieldPath(typeId, propId, nested, v, opType, pf)
+	return h.validateFieldPath(fieldCheckIn{
+		typeId:  typeId,
+		propId:  propId,
+		nested:  nested,
+		payload: v,
+		opType:  opType,
+		pf:      pf,
+	})
 }
 
-// validateFieldPath is validateField for a path that may descend below
-// the property: a nested write is admitted only under an object-kind
-// property (the value shape below it is the writer's — a free-form
-// object such as the meta-type's `meta` bag), and every op type on it
-// must be a $set or a $unset (the container ops address the property
-// itself).
-func (h *SystemPropertiesHandler) validateFieldPath(typeId, propId string, nested bool, payload *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
-	if !nested {
-		return h.validateField(typeId, propId, payload, opType, pf)
+func (h *SystemPropertiesHandler) validateFieldPath(in fieldCheckIn) *ValidationError {
+	if !in.nested {
+		return h.validateField(in)
 	}
-	if opType != crdt.OpSet && opType != crdt.OpUnset {
-		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{typeId, propId}}
+	if in.opType != crdt.OpSet && in.opType != crdt.OpUnset {
+		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{in.typeId, in.propId}}
 	}
-	// Resolve and scope-check the property as a whole, then require an
-	// object kind instead of checking the leaf's kind: a kindCheck
-	// against a synthetic object payload would pass exactly when the
-	// declared kind is object.
-	if verr := h.validateField(typeId, propId, nestedProbe, crdt.OpSet, pf); verr != nil {
-		return verr
-	}
-	return nil
+	in.payload = nestedProbe
+	in.opType = crdt.OpSet
+	return h.validateField(in)
 }
 
-// nestedProbe is the payload validateFieldPath checks a nested write's
-// property with: an empty object, so the kind rule reads "declared
-// kind must be object".
 var nestedProbe = func() *anyenc.Value {
 	a := &anyenc.Arena{}
 	return a.NewObject()
 }()
 
-// validateField is the shared per-(typeId, propId) check. Order:
-// membership (pre-flight only) → type resolvable → property declared →
-// scope → kind. Returns the first violation as a *ValidationError, or
-// nil.
-//
-// The scope check is the convergent guard that keeps version domains
-// path-disjoint: this handler only ever runs on the synced (DAG)
-// route, so any op targeting a property whose declared scope is not
-// ScopeSynced is dropped — account values arrive via the tech-space
-// mirror's injected applies and local values via LocalSet, neither of
-// which runs this handler. A malicious or buggy peer addressing an
-// account/local propId through the DAG is rejected identically on
-// every peer (the DataVersion gate parks changes whose schema hasn't
-// synced, so the registry lookup is never racing the definition).
-func (h *SystemPropertiesHandler) validateField(typeId, propId string, payload *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
-	if pf != nil {
-		if _, ok := pf.members[typeId]; !ok {
-			return &ValidationError{Reason: ReasonTypeNotImplemented, TypeId: typeId, Members: pf.list}
+func (h *SystemPropertiesHandler) validateField(in fieldCheckIn) *ValidationError {
+	if in.pf != nil {
+		if _, ok := in.pf.members[in.typeId]; !ok {
+			return &ValidationError{Reason: ReasonTypeNotImplemented, TypeId: in.typeId, Members: in.pf.list}
 		}
 	}
-	props, ok := h.Registry.PropsOf(typeId)
+	props, ok := h.Registry.PropsOf(in.typeId)
 	if !ok {
-		return &ValidationError{Reason: ReasonTypeUnknown, TypeId: typeId, PropId: propId}
+		return &ValidationError{Reason: ReasonTypeUnknown, TypeId: in.typeId, PropId: in.propId}
 	}
 	var info types.PropInfo
 	found := false
 	for _, p := range props {
-		if p.Id == propId {
+		if p.Id == in.propId {
 			info, found = p, true
 			break
 		}
 	}
 	if !found {
-		return &ValidationError{Reason: ReasonUnknownProperty, TypeId: typeId, PropId: propId, Known: props}
+		return &ValidationError{Reason: ReasonUnknownProperty, TypeId: in.typeId, PropId: in.propId, Known: props}
 	}
 	if sc := info.EffectiveScope(); sc != schema.ScopeSynced {
 		return &ValidationError{
-			Reason: ReasonScopeMismatch, TypeId: typeId, PropId: propId, PropName: info.Name,
+			Reason: ReasonScopeMismatch, TypeId: in.typeId, PropId: in.propId, PropName: info.Name,
 			DeclaredScope: sc, WriteRoute: schema.ScopeSynced,
 		}
 	}
-	expected, got, ok := kindCheck(opType, info.Kind, payload)
+	expected, got, ok := kindCheck(in.opType, info.Kind, in.payload)
 	if !ok {
 		return &ValidationError{
-			Reason: ReasonKindMismatch, TypeId: typeId, PropId: propId, PropName: info.Name,
+			Reason: ReasonKindMismatch, TypeId: in.typeId, PropId: in.propId, PropName: info.Name,
 			Expected: expected, Got: got,
 		}
 	}

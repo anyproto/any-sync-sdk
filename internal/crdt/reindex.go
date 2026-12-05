@@ -407,7 +407,7 @@ func WriteReindexLocalLeaves(ctx context.Context, db anystore.DB, batch ReindexL
 }
 
 // WriteReindexLocalIfIdle updates batch.ObjectId's _reindex_local chunks only if _meta does not mark the object deleted or mid-rebuild.
-func WriteReindexLocalIfIdle(ctx context.Context, db anystore.DB, metaColl anystore.Collection, batch ReindexLocalBatch) (bool, error) {
+func WriteReindexLocalIfIdle(ctx context.Context, db anystore.DB, metaColl anystore.Collection, batch ReindexLocalBatch) (wrote bool, err error) {
 	clean := filterReadableLeaves(batch.Leaves)
 	coll, err := openReindexLocalForWrite(ctx, db, len(clean) > 0)
 	if err != nil || coll == nil {

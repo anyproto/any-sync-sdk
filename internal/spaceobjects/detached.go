@@ -90,6 +90,22 @@ func (s *Store) Park(ctx context.Context, row DetachedRow) error {
 	return parkInColl(ctx, coll, row)
 }
 
+// parkInBatchTx writes row into _detached inside an active batch savepoint without caching an uncommitted handle on Store.
+func (s *Store) parkInBatchTx(txCtx context.Context, row DetachedRow) error {
+	s.mu.Lock()
+	coll := s.detached
+	s.mu.Unlock()
+	if coll != nil {
+		return parkInColl(txCtx, coll, row)
+	}
+	collName := s.spaceId + "_" + DetachedCollection
+	opened, err := s.db.Collection(txCtx, collName)
+	if err != nil {
+		return fmt.Errorf("spaceobjects: open %s: %w", collName, err)
+	}
+	return parkInColl(txCtx, opened, row)
+}
+
 func parkInColl(ctx context.Context, coll anystore.Collection, row DetachedRow) error {
 	a := &anyenc.Arena{}
 	doc := a.NewObject()
@@ -141,18 +157,37 @@ func claimDetachedInColl(ctx context.Context, coll anystore.Collection, changeId
 // never parked a change. The purge paths use it so a purge creates no
 // collection (an offload may be dropping it at the same time).
 func (s *Store) detachedIfExists(ctx context.Context) (anystore.Collection, error) {
+	coll, _, err := s.detachedIfExistsWithCache(ctx, true)
+	return coll, err
+}
+
+func (s *Store) unparkIfExistsInTx(txCtx context.Context, changeId string, cache bool) error {
+	if changeId == "" {
+		return nil
+	}
+	detColl, _, err := s.detachedIfExistsWithCache(txCtx, cache)
+	if err != nil || detColl == nil {
+		return err
+	}
+	return unparkInColl(txCtx, detColl, changeId)
+}
+
+func (s *Store) detachedIfExistsWithCache(ctx context.Context, cache bool) (coll anystore.Collection, cached bool, err error) {
 	s.mu.Lock()
-	coll := s.detached
+	coll = s.detached
 	s.mu.Unlock()
 	if coll != nil {
-		return coll, nil
+		return coll, true, nil
 	}
-	coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+DetachedCollection)
+	coll, err = s.db.OpenCollection(ctx, s.spaceId+"_"+DetachedCollection)
 	if err != nil {
 		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, err
+		return nil, false, err
+	}
+	if !cache {
+		return coll, false, nil
 	}
 	s.mu.Lock()
 	if s.detached == nil {
@@ -161,7 +196,7 @@ func (s *Store) detachedIfExists(ctx context.Context) (anystore.Collection, erro
 		coll = s.detached
 	}
 	s.mu.Unlock()
-	return coll, nil
+	return coll, true, nil
 }
 
 // UnparkObject removes every parked change of objectId. A purge calls

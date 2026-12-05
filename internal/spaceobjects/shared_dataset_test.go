@@ -468,3 +468,44 @@ func TestSharedDataset_RegistrationVersion(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, c2.StaleDatasets())
 }
+
+func TestSharedDataset_PurgeDeleteEventCarriesApplySeq(t *testing.T) {
+	ctx, store, samples, _ := sharedDatasetStore(t)
+	require.NoError(t, store.EnsureApplySeq(ctx))
+	epoch, err := store.Generation(ctx)
+	require.NoError(t, err)
+
+	c1, err := store.newController(ctx, "obj1")
+	require.NoError(t, err)
+	writeTitle(t, ctx, c1, "obj1", samples, "r1", "v1", "one")
+
+	coll, err := store.keyedCollection(ctx, samples)
+	require.NoError(t, err)
+	sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+
+	require.NoError(t, store.purgeObject(ctx, "obj1"))
+	ev, err := sub.Events().WaitOne(ctx)
+	require.NoError(t, err)
+	require.Len(t, ev.Removed, 1)
+	assert.Equal(t, "obj1/r1", ev.Removed[0].Id)
+	assert.Greater(t, ev.ApplySeq, uint64(0), "keyed shared-dataset purge notice must carry non-zero ApplySeq")
+	assert.Equal(t, epoch, ev.StoreEpoch)
+}
+
+func TestGeneration_RefreshesAfterPurgeSpaceMeta(t *testing.T) {
+	ctx, store, _, _ := sharedDatasetStore(t)
+	gen1, err := store.Generation(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, gen1)
+	assert.Equal(t, gen1, store.CachedStoreEpoch())
+
+	metaColl, err := store.metaCollection(ctx)
+	require.NoError(t, err)
+	require.NoError(t, crdt.PurgeSpaceMeta(ctx, metaColl, store.spaceId, nil))
+
+	gen2, err := store.Generation(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, gen2)
+	assert.NotEqual(t, gen1, gen2, "Generation must mint a new epoch after PurgeSpaceMeta")
+	assert.Equal(t, gen2, store.CachedStoreEpoch())
+}

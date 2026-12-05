@@ -2,6 +2,7 @@ package properties_test
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 
@@ -255,4 +256,37 @@ func TestProperties_ConcurrentCollectionsAddPullAndParentUnset_Converges(t *test
 	ancObj.Set(anytype.FieldCollections, nanArr)
 	sysH := &properties.SystemPropertiesHandler{Registry: reg}
 	assert.ErrorIs(t, sysH.ValidateAncestorSetPayload([]string{typeAny}, ancObj), properties.ErrInvalidValue)
+}
+
+func TestProperties_ClassifySetPath_AndNoPropsOfAllocOnLeaf(t *testing.T) {
+	reg := &types.StubRegistry{}
+	reg.Set(typeAny, anytype.FieldType, schema.KindString)
+	reg.Set(typeAny, anytype.FieldCollections, schema.KindArray)
+	for i := 0; i < 200; i++ {
+		reg.Set("typeA", fmt.Sprintf("p%03d", i), schema.KindString)
+	}
+	reg.Set("typeA", "obj", schema.KindObject)
+
+	var nilH *properties.SystemPropertiesHandler
+	assert.Equal(t, crdt.SetPathNone, nilH.ClassifySetPath([]string{typeAny}))
+	assert.Equal(t, crdt.SetPathNone, (&properties.SystemPropertiesHandler{}).ClassifySetPath([]string{typeAny}))
+
+	sysH := &properties.SystemPropertiesHandler{Registry: reg}
+	assert.Equal(t, crdt.SetPathNone, sysH.ClassifySetPath(nil))
+	assert.Equal(t, crdt.SetPathNone, sysH.ClassifySetPath([]string{"unknown"}))
+	assert.Equal(t, crdt.SetPathNone, sysH.ClassifySetPath([]string{"unknown", "x"}))
+	assert.Equal(t, crdt.SetPathNone, sysH.ClassifySetPath([]string{"typeA"}))
+	assert.Equal(t, crdt.SetPathNone, sysH.ClassifySetPath([]string{"typeA", "p100"}))
+	assert.Equal(t, crdt.SetPathNone, sysH.ClassifySetPath([]string{"typeA", "obj", "sub"}))
+	assert.Equal(t, crdt.SetPathAbove, sysH.ClassifySetPath([]string{typeAny}))
+	assert.Equal(t, crdt.SetPathSelf, sysH.ClassifySetPath([]string{typeAny, anytype.FieldCollections}))
+	assert.Equal(t, crdt.SetPathBelow, sysH.ClassifySetPath([]string{typeAny, anytype.FieldCollections, "0"}))
+
+	path := []string{"typeA", "p100"}
+	allocs := testing.AllocsPerRun(100, func() {
+		if sysH.ClassifySetPath(path) != crdt.SetPathNone {
+			t.Fatal("expected SetPathNone")
+		}
+	})
+	assert.Equal(t, 0.0, allocs)
 }

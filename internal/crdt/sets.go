@@ -642,7 +642,7 @@ func applySetReplace(ac *applyCtx, path []string, newArr *anyenc.Value) bool {
 	merged, mergedVer, changed := mergeSetAt(ac.arena, setMergeIn{
 		oldVal:    ac.rec.Get(path...),
 		curVer:    wrapVer(rawSub),
-		preVer:    ac.preVer,
+		preVer:    ac.preVerFor(path),
 		hasPreVer: ac.hasPreVer,
 		newVal:    newArr,
 		path:      path,
@@ -669,7 +669,7 @@ func applySetElemOp(ac *applyCtx, path []string, elem *anyenc.Value, isAdd bool)
 		return false
 	}
 	v := ac.ch.VersionId
-	entryBase, entryElem := setEntryVersions(ac.preVer, path, h)
+	entryBase, entryElem := setEntryVersions(ac.preVerFor(path), path, h)
 	if entryBase >= v || entryElem >= v {
 		return false
 	}

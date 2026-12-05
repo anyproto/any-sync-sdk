@@ -44,15 +44,25 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		return nil, err
 	}
 	stale := ctrl.StaleDatasets()
-	resume := len(stale) == 0 && ctrl.ReindexPending()
-	rebuilding := len(stale) > 0 || resume
+	pending := ctrl.ReindexPending()
+	needWipe := len(stale) > 0 || (pending && !ctrl.ReindexWiped())
+	resume := !needWipe && pending
+	rebuilding := needWipe || resume
+	wasGapped := s.gaps != nil && s.gaps.Has(objectId)
+	if rebuilding && s.gaps != nil {
+		s.gaps.Set(objectId, true)
+	}
 	// Rebuilds skip read tracking (readState survives the wipe and re-projects after);
-	// resumed rebuilds also mark rebuilding up front before any seed probe.
+	// in-flight rebuilds also mark rebuilding up front before any seed probe.
+	firstRestore := ctrl.MaxAddSeq() == 0 || rebuilding
 	var initFlags uint32
-	if resume {
+	if pending {
 		initFlags |= loadFlagRebuilding | loadFlagSkipReadTrack
 	} else if len(stale) > 0 {
 		initFlags |= loadFlagSkipReadTrack
+	}
+	if firstRestore {
+		initFlags |= loadFlagSkipHistory
 	}
 	ls := s.beginLoad(objectId, initFlags)
 	defer s.endLoad(objectId)
@@ -66,6 +76,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			if len(publishedSets) == 0 {
 				// First-sight seed covers everything restored; skip per-change tracking.
 				ls.addFlags(loadFlagSkipReadTrack)
+			} else {
+				ls.clearFlags(loadFlagSkipReadTrack)
 			}
 		}
 	}
@@ -85,8 +97,16 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			s.releaseHistoryHandle(objectId)
 			s.stampPending.Delete(objectId)
 		},
-		ApplyGap: s.gaps.Has(objectId),
-		OnGap:    func(gap bool) { s.gaps.Set(objectId, gap) },
+		ApplyGap: wasGapped,
+		OnGap: func(gap bool) {
+			if s.gaps == nil {
+				return
+			}
+			if !gap && s.hasLoadFlag(objectId, loadFlagRebuilding) {
+				return
+			}
+			s.gaps.Set(objectId, gap)
+		},
 	}, func(listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
 		return s.openTree(ctx, openTreeParams{
 			handle:   handle,
@@ -96,11 +116,27 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		})
 	})
 	if err != nil {
+		if s.gaps != nil && ((!wasGapped && !ctrl.ReindexPending()) || treeDeleted(err) || errors.Is(err, space.ErrObjectNotFound)) {
+			s.gaps.Set(objectId, false)
+		}
 		return nil, err
 	}
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			hasGap := obj.HasApplyGap()
+			_ = obj.Close()
+			if rebuilding && !wasGapped && !ctrl.ReindexPending() && !hasGap && s.gaps != nil {
+				s.gaps.Set(objectId, false)
+			}
+			if ctrl.ReindexPending() && ctx.Err() != nil {
+				s.enqueueObjectForSweep(objectId)
+			}
+		}
+	}()
 	// Wipe only after the tree is open so a failed open never drops materialized rows.
 	var reindexLeaves []localLeaf
-	if len(stale) > 0 {
+	if needWipe {
 		ls.addFlags(loadFlagRebuilding)
 		if reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale); err != nil {
 			return nil, err
@@ -109,15 +145,29 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		storeLog.Info("reindex: resuming interrupted rebuild", zap.String("objectId", objectId))
 		reindexLeaves = ctrl.ReindexLocalLeaves()
 	}
-	// Cold restore from 0 (or resumed rebuild) skips per-change history writes and marks stale after.
-	firstRestore := ctrl.MaxAddSeq() == 0 || resume
-	if firstRestore {
-		ls.addFlags(loadFlagSkipHistory)
+	// Cold restore from 0 (or resumed window/rebuild) skips per-change history writes and marks stale in the first apply tx.
+	if firstRestore && !s.disableHistory {
+		_, _ = s.HistoryIndex(ctx)
 	}
 	if err := obj.ColdRestore(ctx); err != nil {
 		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, err)
 	}
-	if firstRestore && ctrl.MaxAddSeq() > 0 {
+	if rebuilding {
+		if err := s.reindexFinish(ctx, obj, ctrl, reindexLeaves); err != nil {
+			return nil, err
+		}
+		ls.clearFlags(loadFlagRebuilding)
+		if s.gaps != nil && !obj.HasApplyGap() {
+			s.gaps.Set(objectId, false)
+		}
+		if s.engine != nil {
+			s.engine.Resync(objectId, obj)
+		}
+	} else {
+		s.restoreDeferredIfPresent(ctx, obj, objectId)
+	}
+	closeOnErr = false
+	if firstRestore && ctrl.MaxAddSeq() > 0 && !s.hasLoadFlag(objectId, loadFlagMarkedStale) {
 		if ix, ixErr := s.HistoryIndex(ctx); ixErr == nil {
 			if mErr := ix.MarkStale(ctx, objectId); mErr != nil {
 				storeLog.Warn("history: mark stale failed", zap.String("objectId", objectId), zap.Error(mErr))
@@ -125,13 +175,6 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			}
 		} else if !errors.Is(ixErr, ErrHistoryUnavailable) {
 			s.historyPendingStale.Store(objectId, struct{}{})
-		}
-	}
-	if rebuilding {
-		s.reindexFinish(ctx, obj, ctrl, reindexLeaves)
-		ls.clearFlags(loadFlagRebuilding)
-		if s.engine != nil {
-			s.engine.Resync(objectId, obj)
 		}
 	}
 	if seedPending {
@@ -597,6 +640,20 @@ func (s *Store) historyApplyHook() crdt.ApplyHook {
 			return nil
 		}
 		if s.hasLoadFlag(ch.ObjectId, loadFlagSkipHistory) {
+			if !s.hasLoadFlag(ch.ObjectId, loadFlagMarkedStale) {
+				if v, ok := s.loads.Load(ch.ObjectId); ok {
+					v.(*loadState).clearFlags(loadFlagStaleInTx)
+				}
+				if ix := s.historyIx.Load(); ix != nil {
+					if mErr := ix.MarkStale(txCtx, ch.ObjectId); mErr != nil {
+						s.historyPendingStale.Store(ch.ObjectId, struct{}{})
+					} else if v, ok := s.loads.Load(ch.ObjectId); ok {
+						v.(*loadState).addFlags(loadFlagStaleInTx)
+					}
+				} else {
+					s.historyPendingStale.Store(ch.ObjectId, struct{}{})
+				}
+			}
 			return nil
 		}
 		// Atomic read only — never open the index from inside the

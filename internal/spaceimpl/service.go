@@ -106,9 +106,11 @@ type Service struct {
 	// extTypes and modules carry through to every per-space Store
 	// created by storeFor — each type's handlers and each module's
 	// canonical collection are applied alongside the built-in catalog.
-	extTypes       []handler.Type
-	extCollections []handler.Collection
-	modules        []handler.Module
+	extTypes        []handler.Type
+	extCollections  []handler.Collection
+	modules         []handler.Module
+	datasetVersions map[string]int
+	sweeper         *spaceobjects.ReindexSweeper
 
 	// files/fetch/fstore/fqueue are the SDK-level byte-layer services
 	// behind every space's Files() surface. Set once by SetFiles right
@@ -273,6 +275,7 @@ func New(app *anysyncx.App, tsp *techspace.Service, indexer space.Indexer, db an
 		extTypes:            extTypes,
 		extCollections:      extCollections,
 		modules:             modules,
+		sweeper:             spaceobjects.NewReindexSweeper(),
 		stores:              make(map[string]*spaceobjects.Store),
 		allocs:              make(map[string]*object.VersionAllocator),
 		gapSets:             make(map[string]*spaceobjects.GapSet),
@@ -335,6 +338,20 @@ func (s *Service) hasLiveTree(spaceId, treeId string) bool {
 // from sdk.Open before any Space handle is handed out.
 func (s *Service) SetFiles(up *upload.Service, fe *fetch.Service, st *filestore.Store, q *status.Queue) {
 	s.files, s.fetch, s.fstore, s.fqueue = up, fe, st, q
+}
+
+// SetDatasetVersions configures runtime dataset version overrides before spaces load.
+func (s *Service) SetDatasetVersions(v map[string]int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(v) == 0 {
+		s.datasetVersions = nil
+		return
+	}
+	s.datasetVersions = make(map[string]int, len(v))
+	for k, ver := range v {
+		s.datasetVersions[k] = ver
+	}
 }
 
 // filesStore returns the local payload store (nil-safe accessor for
@@ -466,6 +483,7 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	alloc := object.NewVersionAllocator("")
 	s.mu.Lock()
 	s.allocs[spaceId] = alloc
+	dsVersions := s.datasetVersions
 	s.mu.Unlock()
 	var (
 		selectiveTypes []string
@@ -478,15 +496,17 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 		}
 	}
 	st := spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:            s.app,
-		DB:             s.db,
-		SignKey:        signKey,
-		SpaceId:        spaceId,
-		Alloc:          alloc,
-		ExtTypes:       s.extTypes,
-		ExtCollections: s.extCollections,
-		Modules:        s.modules,
-		SelectiveTypes: selectiveTypes,
+		App:             s.app,
+		DB:              s.db,
+		SignKey:         signKey,
+		SpaceId:         spaceId,
+		Alloc:           alloc,
+		ExtTypes:        s.extTypes,
+		ExtCollections:  s.extCollections,
+		Modules:         s.modules,
+		SelectiveTypes:  selectiveTypes,
+		Sweeper:         s.sweeper,
+		DatasetVersions: dsVersions,
 	})
 	st.SetGapSet(s.gapSetFor(spaceId))
 	// Account-wide gate: once the tech space carries a CRDT version
@@ -539,6 +559,9 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 // spacesync catch-up driver invoked from SDK.Open) that need the
 // store handle without going through Get / Create / Derive.
 func (s *Service) StoreFor(spaceId string) *spaceobjects.Store { return s.storeFor(spaceId) }
+
+// Sweeper returns the shared background ReindexSweeper across stores.
+func (s *Service) Sweeper() *spaceobjects.ReindexSweeper { return s.sweeper }
 
 // ApplyGapCount is the number of spaceId's objects with a stored
 // change that may be unapplied (spaceobjects.GapSet), 0 for a space
@@ -949,7 +972,7 @@ func (s *Service) Get(ctx context.Context, spaceId string) (space.Space, error) 
 	// synced in, the storage did not. Build it from the seed — a bare
 	// load would wait for a node to pull it from.
 	if req, ok := s.derivation(spaceId); ok && !s.app.SpaceExists(spaceId) {
-		if _, err := s.loadDerived(ctx, req); err != nil {
+		if _, _, err := s.loadDerived(ctx, req); err != nil {
 			return nil, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err)
 		}
 	}
@@ -1457,7 +1480,7 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	// Load (creating storage on first derive) BEFORE writing the active
 	// row — an active row without storage is a state Get heals only
 	// while this process knows the seed (see activateOneToOne).
-	spaceId, err := s.loadDerived(ctx, req)
+	spaceId, created, err := s.loadDerived(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1488,32 +1511,33 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	}
 	sp := newSpace(spaceId, s.app, s.tsp, store, s)
 	s.goSeed(sp)
-	s.spaceBorn(spaceId)
+	if created {
+		s.spaceBorn(spaceId)
+	}
 	return sp, nil
 }
 
-// loadDerived loads the space req derives and returns its id. A device
-// with no storage for it builds the storage from the seed; no node is
-// asked.
-func (s *Service) loadDerived(ctx context.Context, req space.DeriveRequest) (string, error) {
+// loadDerived loads the space req derives and returns its id and whether storage was newly created.
+func (s *Service) loadDerived(ctx context.Context, req space.DeriveRequest) (spaceId string, created bool, err error) {
 	keys := s.app.AccountKeys()
 	if keys == nil {
-		return "", errors.New("spaceimpl: anysyncx app has no account keys")
+		return "", false, errors.New("spaceimpl: anysyncx app has no account keys")
 	}
 	storageCreate, err := spacepayloads.StoragePayloadForSpaceDeriveV1(s.derivePayload(keys, req))
 	if err != nil {
-		return "", fmt.Errorf("spaceimpl: derive: %w", err)
+		return "", false, fmt.Errorf("spaceimpl: derive: %w", err)
 	}
-	spaceId := storageCreate.SpaceHeaderWithId.Id
+	spaceId = storageCreate.SpaceHeaderWithId.Id
+	existed := s.app.SpaceExists(spaceId)
 	s.rememberDerivation(spaceId, req)
 	// Storage creation rides the GetSpace cache load (see
 	// ctxWithCreatePayload): derived ids are deterministic, so an
 	// out-of-band exists-check + create here would let two concurrent
 	// loads of the same seed race the storage create.
 	if _, err := s.app.GetSpaceCreating(ctxWithCreatePayload(ctx, storageCreate), spaceId); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return spaceId, nil
+	return spaceId, !existed, nil
 }
 
 // rememberDerivation records the request spaceId derives from.
@@ -2424,6 +2448,7 @@ func (s *Service) Close(_ context.Context) error {
 	s.stopJoinWaiters()
 	s.watchers.stopAll()
 	s.closeStores()
+	_ = s.sweeper.Close()
 	return nil
 }
 

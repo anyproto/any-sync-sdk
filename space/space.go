@@ -273,6 +273,12 @@ type Space interface {
 	// change set for the tree. Used by the filenode-v2 broker's GC
 	// gate (CheckRefs).
 	TreeHeads(ctx context.Context) ([]TreeHeads, error)
+
+	// Reindex blocks while rebuilding objectId's materialized rows from its DAG,
+	// preserving local-scope fields (account-scope mirror values re-project
+	// asynchronously; returns ErrSpaceClosed, ErrObjectNotFound, or ctx errors,
+	// with cancelled in-flight rebuilds finished in the background).
+	Reindex(ctx context.Context, objectId string) error
 }
 
 // TreeHeads is one tree's current heads as reported by

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/assert"
@@ -228,4 +229,48 @@ func BenchmarkSweepOrphans(b *testing.B) {
 	for b.Loop() {
 		require.NoError(b, s.sweepOrphans(ctx, live, map[string]struct{}{}))
 	}
+}
+
+func TestSweepOrphans_ReclaimsOrphanReindexLocalChunks(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	live := testCid(t, "live-space") + ".1"
+	dead := testCid(t, "dead-space") + ".2"
+	pendingWiped := testCid(t, "pending-wiped")
+	pendingPartial := testCid(t, "pending-partial")
+	orphan := testCid(t, "orphan")
+	purged := testCid(t, "purged")
+	purgedNoColl := testCid(t, "purged-nocoll")
+	deadObj := testCid(t, "dead-obj")
+
+	seedDoc(t, ctx, mustColl(t, ctx, db, live+"_objects"), testCid(t, "someone"))
+	seedDoc(t, ctx, mustColl(t, ctx, db, pendingPartial+"_zz"), "r1")
+	seedDoc(t, ctx, mustColl(t, ctx, db, orphan+"_zz"), "r1")
+	seedDoc(t, ctx, mustColl(t, ctx, db, purged+"_zz"), "r1")
+	seedDoc(t, ctx, mustColl(t, ctx, db, deadObj+"_zz"), "r1")
+
+	meta := mustColl(t, ctx, db, crdt.MetaCollectionName)
+	for _, id := range []string{pendingWiped, pendingPartial} {
+		require.NoError(t, crdt.WriteMetaRow(ctx, meta, crdt.MetaWrite{ObjectId: id, SpaceId: live, ReindexState: crdt.ReindexMetaWiped}))
+	}
+	require.NoError(t, crdt.PersistDeletionMark(ctx, meta, crdt.DeletionMark{ObjectId: purged, SpaceId: live, ApplySeq: 3}))
+	require.NoError(t, crdt.PersistDeletionMark(ctx, meta, crdt.DeletionMark{ObjectId: purgedNoColl, SpaceId: live, ApplySeq: 4}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, meta, crdt.MetaWrite{ObjectId: deadObj, SpaceId: dead, MaxAddSeq: 1}))
+
+	a := &anyenc.Arena{}
+	leaves := []crdt.LocalLeaf{{Dataset: "zz", RecordId: "r1", Path: []string{"p"}, Value: a.NewString("v").MarshalTo(nil)}}
+	for _, id := range []string{pendingWiped, pendingPartial, orphan, purged, purgedNoColl} {
+		require.NoError(t, crdt.WriteReindexLocalLeaves(ctx, db, crdt.ReindexLocalBatch{ObjectId: id, SpaceId: live, Leaves: leaves}))
+	}
+	require.NoError(t, crdt.WriteReindexLocalLeaves(ctx, db, crdt.ReindexLocalBatch{ObjectId: deadObj, SpaceId: dead, Leaves: leaves}))
+
+	s := &Service{db: db}
+	require.NoError(t, s.sweepOrphans(ctx, map[string]struct{}{live: {}}, map[string]struct{}{dead: {}}))
+
+	owners, err := crdt.ReindexLocalOwners(ctx, db)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{pendingWiped, pendingPartial}, owners)
 }

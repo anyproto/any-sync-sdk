@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -22,7 +23,12 @@ const MetaCollectionName = "_meta"
 const (
 	metaAddSeqKey          = "q"
 	metaApplySeqKey        = "as"
+	metaReplayWindowKey    = "w"
+	metaWindowTargetKey    = "t"
+	metaWindowOrderKey     = "ord"
 	metaHandlerVersionsKey = "hv"
+	metaReindexPendingKey  = "rp"
+	metaReindexWipedKey    = "rw"
 	// metaSpaceIdKey scopes a per-object row to its space. The SDK DB is
 	// shared across spaces by default and AddSeq is per-space, so the
 	// change-index query filters on this field. Absent on the
@@ -52,11 +58,7 @@ const (
 	// consumer uses to detect a renumbered applySeq axis and full-reindex.
 	metaGenerationKey = "gen"
 
-	// metaReindexLocalKey holds the local-scope leaves captured for a
-	// re-index that has not finished restoring them (reindex.go). Written
-	// in the same upsert as the watermark rewind, cleared by
-	// PersistVersions once the leaves are back — while it is present the
-	// object's rebuild is in flight and the next load resumes it.
+	// metaReindexLocalKey is the legacy inline local-leaf array on _meta (read for pre-chunk upgrade safety and cleared on PersistVersions; new writes store chunks in _reindex_local).
 	metaReindexLocalKey = "rl"
 
 	// spaceMetaKeyPrefix namespaces space-scoped rows inside the same
@@ -94,6 +96,26 @@ func EnsureMetaIndexes(ctx context.Context, coll anystore.Collection) error {
 // SpaceMetaKey returns the _meta document id for a space's row.
 func SpaceMetaKey(spaceId string) string { return spaceMetaKeyPrefix + spaceId }
 
+// ReplayWindow tracks an in-flight canonical-order replay batch above MaxAddSeq.
+type ReplayWindow struct {
+	Target  uint64
+	OrderId string
+}
+
+// CursorPos represents an object's replay cursor (completed MaxAddSeq plus optional active window).
+type CursorPos struct {
+	MaxAddSeq uint64
+	Window    *ReplayWindow
+}
+
+func cloneReplayWindow(w *ReplayWindow) *ReplayWindow {
+	if w == nil || w.Target == 0 {
+		return nil
+	}
+	cp := *w
+	return &cp
+}
+
 // ReindexLocalAction controls how WriteMetaRow updates the rl field.
 type ReindexLocalAction uint8
 
@@ -106,27 +128,46 @@ const (
 	ReindexLocalClear
 )
 
+// ReindexMetaState controls how WriteMetaRow updates the rp and rw flags.
+type ReindexMetaState uint8
+
+const (
+	// ReindexMetaKeep leaves rp and rw untouched.
+	ReindexMetaKeep ReindexMetaState = iota
+	// ReindexMetaReset sets rp=true and clears rw.
+	ReindexMetaReset
+	// ReindexMetaWiped sets rp=true and rw=true.
+	ReindexMetaWiped
+	// ReindexMetaClear removes both rp and rw.
+	ReindexMetaClear
+)
+
 // MetaRow represents the decoded state of a per-object document in _meta.
 type MetaRow struct {
 	ObjectId        string
 	SpaceId         string
 	MaxAddSeq       uint64
 	MaxApplySeq     uint64
+	Window          *ReplayWindow
 	Deleted         bool
 	ReindexPending  bool
+	ReindexWiped    bool
 	HandlerVersions map[string]int
 	ReindexLeaves   []LocalLeaf
 }
 
-// MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched.
+// MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched unless ReplaceVersions is set.
 type MetaWrite struct {
 	ObjectId        string
 	SpaceId         string
 	MaxAddSeq       uint64
 	MaxApplySeq     uint64
+	Window          *ReplayWindow
 	HandlerVersions map[string]int
+	ReplaceVersions bool
 	ReindexLeaves   []LocalLeaf
 	LocalAction     ReindexLocalAction
+	ReindexState    ReindexMetaState
 }
 
 // ReadMetaRow loads and decodes one per-object _meta row.
@@ -159,7 +200,17 @@ func DecodeMetaRow(v *anyenc.Value) (row MetaRow) {
 func decodeMetaCore(v *anyenc.Value, row *MetaRow) {
 	row.MaxAddSeq = uint64(v.GetInt(metaAddSeqKey))
 	row.MaxApplySeq = uint64(v.GetInt(metaApplySeqKey))
+	if w := v.Get(metaReplayWindowKey); w != nil && w.Type() == anyenc.TypeObject {
+		if target := uint64(w.GetInt(metaWindowTargetKey)); target > 0 {
+			row.Window = &ReplayWindow{
+				Target:  target,
+				OrderId: w.GetString(metaWindowOrderKey),
+			}
+		}
+	}
 	row.Deleted = v.GetBool(metaDeletedKey)
+	row.ReindexPending = v.GetBool(metaReindexPendingKey)
+	row.ReindexWiped = v.GetBool(metaReindexWipedKey)
 	if hv := v.Get(metaHandlerVersionsKey); hv != nil && hv.Type() == anyenc.TypeObject {
 		row.HandlerVersions = make(map[string]int)
 		decodeHandlerVersionsInto(hv, row.HandlerVersions)
@@ -183,14 +234,18 @@ func decodeHandlerVersionsInto(hv *anyenc.Value, dst map[string]int) {
 }
 
 type metaCoreStamp struct {
-	maxAdd   int
-	maxApply uint64
-	spaceId  string
-	hv       map[string]int
+	maxAdd     int
+	maxApply   uint64
+	spaceId    string
+	hv         map[string]int
+	replaceVer bool
 }
 
 func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
 	v.Set(metaAddSeqKey, a.NewNumberInt(s.maxAdd))
+	if v.Get(metaReplayWindowKey) != nil {
+		v.Del(metaReplayWindowKey)
+	}
 	// Monotonic: a purge stamps applySeq via PersistDeletionMark and a rebuild must not regress it.
 	if s.maxApply > uint64(v.GetInt(metaApplySeqKey)) {
 		v.Set(metaApplySeqKey, a.NewNumberInt(int(s.maxApply)))
@@ -204,6 +259,35 @@ func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
 			hv.Set(name, a.NewNumberInt(ver))
 		}
 		v.Set(metaHandlerVersionsKey, hv)
+	} else if s.replaceVer {
+		v.Del(metaHandlerVersionsKey)
+	}
+}
+
+func applyReplayWindow(a *anyenc.Arena, v *anyenc.Value, win *ReplayWindow) {
+	if win == nil || win.Target == 0 {
+		if v.Get(metaReplayWindowKey) != nil {
+			v.Del(metaReplayWindowKey)
+		}
+		return
+	}
+	w := a.NewObject()
+	w.Set(metaWindowTargetKey, a.NewNumberInt(int(win.Target)))
+	w.Set(metaWindowOrderKey, a.NewString(win.OrderId))
+	v.Set(metaReplayWindowKey, w)
+}
+
+func applyReindexMetaState(a *anyenc.Arena, v *anyenc.Value, state ReindexMetaState) {
+	switch state {
+	case ReindexMetaReset:
+		v.Set(metaReindexPendingKey, a.NewTrue())
+		v.Del(metaReindexWipedKey)
+	case ReindexMetaWiped:
+		v.Set(metaReindexPendingKey, a.NewTrue())
+		v.Set(metaReindexWipedKey, a.NewTrue())
+	case ReindexMetaClear:
+		v.Del(metaReindexPendingKey)
+		v.Del(metaReindexWipedKey)
 	}
 }
 
@@ -211,12 +295,13 @@ func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
 // Empty SpaceId leaves sp unset, Deleted is untouched, and MaxApplySeq is monotonic.
 func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) error {
 	core := metaCoreStamp{
-		maxAdd:   int(w.MaxAddSeq),
-		maxApply: w.MaxApplySeq,
-		spaceId:  w.SpaceId,
-		hv:       w.HandlerVersions,
+		maxAdd:     int(w.MaxAddSeq),
+		maxApply:   w.MaxApplySeq,
+		spaceId:    w.SpaceId,
+		hv:         w.HandlerVersions,
+		replaceVer: w.ReplaceVersions,
 	}
-	if w.LocalAction == ReindexLocalKeep {
+	if w.LocalAction == ReindexLocalKeep && w.ReindexState == ReindexMetaKeep && (w.Window == nil || w.Window.Target == 0) {
 		mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 			core.apply(a, v)
 			return v, true, nil
@@ -225,9 +310,13 @@ func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) er
 		return err
 	}
 	action := w.LocalAction
+	state := w.ReindexState
 	leaves := w.ReindexLeaves
+	win := cloneReplayWindow(w.Window)
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		core.apply(a, v)
+		applyReplayWindow(a, v, win)
+		applyReindexMetaState(a, v, state)
 		switch action {
 		case ReindexLocalSet:
 			v.Set(metaReindexLocalKey, encodeLocalLeaves(a, leaves))
@@ -270,6 +359,9 @@ type ChangedObjectsQuery struct {
 // QueryChangedObjects returns objects in q.SpaceId with applySeq > q.Since in ascending order.
 // Page with the last ApplySeq; space: rows are excluded.
 func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q ChangedObjectsQuery) ([]ObjectSeq, error) {
+	if q.Since >= uint64(math.MaxInt) {
+		return nil, nil
+	}
 	filter := query.And{
 		query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, q.SpaceId)},
 		query.Key{Path: []string{metaApplySeqKey}, Filter: query.NewComp(query.CompOpGt, int(q.Since))},
@@ -408,18 +500,19 @@ func (c *Controller) HandlerVersions() map[string]int {
 	return hv
 }
 
-// PersistMeta writes the Controller's watermarks and handler versions inside the caller's WriteTx; empty spaceId leaves sp unset.
+// PersistMeta writes the Controller's watermarks and touched handler versions inside the caller's WriteTx; empty spaceId leaves sp unset.
 func (c *Controller) PersistMeta(ctx context.Context, metaColl anystore.Collection) error {
 	return WriteMetaRow(ctx, metaColl, MetaWrite{
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
 		MaxApplySeq:     c.maxApplySeq,
-		HandlerVersions: c.versions,
+		Window:          c.replayWindow,
+		HandlerVersions: c.touchedVersions,
 	})
 }
 
-// LoadAndSeedMeta reads _meta, seeds watermarks (and pending rebuild state when rl is present), and returns stored handler versions.
+// LoadAndSeedMeta reads _meta, seeds watermarks (and pending rebuild state when present), and returns stored handler versions.
 func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Collection) (handlerVersions map[string]int, err error) {
 	doc, err := metaColl.FindId(ctx, c.objectId)
 	if err != nil {
@@ -432,9 +525,19 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	decodeMetaCore(doc.Value(), &row)
 	c.maxAddSeq = row.MaxAddSeq
 	c.maxApplySeq = row.MaxApplySeq
-	if row.ReindexPending {
+	c.replayWindow = cloneReplayWindow(row.Window)
+	if !row.Deleted && (row.ReindexPending || len(row.ReindexLeaves) > 0) {
 		c.reindexPending = true
-		c.reindexLeaves = row.ReindexLeaves
+		c.reindexWiped = row.ReindexWiped
+		var chunkLeaves []LocalLeaf
+		if c.db != nil {
+			var lerr error
+			chunkLeaves, lerr = ReadReindexLocalLeaves(ctx, c.db, c.objectId)
+			if lerr != nil {
+				return nil, lerr
+			}
+		}
+		c.reindexLeaves = MergeLocalLeaves(row.ReindexLeaves, chunkLeaves)
 	}
 	return row.HandlerVersions, nil
 }

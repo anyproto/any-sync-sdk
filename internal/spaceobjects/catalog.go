@@ -36,6 +36,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
 	collectiontype "github.com/anyproto/any-sync-sdk/internal/types/collection"
+	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
@@ -78,6 +79,9 @@ type catalogSnapshot struct {
 	moduleOwners    map[string]map[string]struct{}
 	// moduleOf maps a namespaced collection to its module.
 	moduleOf map[string]string
+	// xkeyByType and bundleByType cache type handles for runtime version overrides.
+	xkeyByType   map[string]string
+	bundleByType map[string]string
 }
 
 var emptyCatalogSnapshot = &catalogSnapshot{}
@@ -126,7 +130,7 @@ func (s *Store) initCatalog(ctx context.Context) {
 	if s.db == nil {
 		return
 	}
-	typeIds, err := s.catalogTypeIds(ctx)
+	typeIds, xkeys, err := s.catalogTypes(ctx)
 	if err != nil {
 		storeLog.Warn("catalog: initial type scan failed", zap.Error(err))
 		return
@@ -142,9 +146,10 @@ func (s *Store) initCatalog(ctx context.Context) {
 			byType[typeId] = compiled
 		}
 	}
+	bundles := s.readBundleTypes(ctx)
 	s.catalog.mu.Lock()
 	defer s.catalog.mu.Unlock()
-	s.catalog.snap.Store(s.resolveCatalog(byType))
+	s.catalog.snap.Store(s.resolveCatalogWithMeta(byType, xkeys, bundles))
 }
 
 // catalogHasType reports whether the runtime catalog currently carries
@@ -176,18 +181,30 @@ func (s *Store) refreshType(ctx context.Context, typeId string) {
 		storeLog.Warn("catalog: refresh compile failed", zap.String("typeId", typeId), zap.Error(err))
 		return
 	}
+	xkey := s.readTypeXKey(ctx, typeId)
+	bundles := s.readBundleTypes(ctx)
 	s.catalog.mu.Lock()
 	prev := s.catalog.snap.Load()
 	byType := make(map[string]*types.CompiledType, len(prev.byType)+1)
 	for k, v := range prev.byType {
 		byType[k] = v
 	}
+	xkeys := make(map[string]string, len(prev.xkeyByType)+1)
+	for k, v := range prev.xkeyByType {
+		xkeys[k] = v
+	}
 	if compiled == nil || len(compiled.Datasets) == 0 {
 		delete(byType, typeId)
+		delete(xkeys, typeId)
 	} else {
 		byType[typeId] = compiled
+		if xkey != "" {
+			xkeys[typeId] = xkey
+		} else {
+			delete(xkeys, typeId)
+		}
 	}
-	s.catalog.snap.Store(s.resolveCatalog(byType))
+	s.catalog.snap.Store(s.resolveCatalogWithMeta(byType, xkeys, bundles))
 	s.catalog.mu.Unlock()
 	// A shared dataset's declared indexes follow the catalog. A no-op
 	// for a type whose replay holds the worker (holdIndexSync).
@@ -200,6 +217,10 @@ func (s *Store) refreshType(ctx context.Context, typeId string) {
 // gets its registration built from the module (or the generic schema
 // handler for records).
 func (s *Store) resolveCatalog(byType map[string]*types.CompiledType) *catalogSnapshot {
+	return s.resolveCatalogWithMeta(byType, nil, nil)
+}
+
+func (s *Store) resolveCatalogWithMeta(byType map[string]*types.CompiledType, xkeyByType, bundleByType map[string]string) *catalogSnapshot {
 	snap := &catalogSnapshot{
 		byName:          map[string]types.CompiledDataset{},
 		byType:          byType,
@@ -207,6 +228,8 @@ func (s *Store) resolveCatalog(byType map[string]*types.CompiledType) *catalogSn
 		canonicalOwners: map[string]map[string]struct{}{},
 		moduleOwners:    map[string]map[string]struct{}{},
 		moduleOf:        map[string]string{},
+		xkeyByType:      xkeyByType,
+		bundleByType:    bundleByType,
 	}
 	own := func(set map[string]map[string]struct{}, key, typeId string) {
 		m := set[key]
@@ -251,7 +274,10 @@ func (s *Store) resolveCatalog(byType map[string]*types.CompiledType) *catalogSn
 					zap.String("name", ds.Name), zap.String("typeId", ds.TypeId))
 				continue
 			}
-			reg, err := s.instanceReg(ds)
+			reg, err := s.instanceRegWithMeta(ds, typeVersionMeta{
+				xkey:     xkeyByType[ds.TypeId],
+				bundleId: bundleByType[ds.TypeId],
+			})
 			if err != nil {
 				// A compiled (valid) declaration is also constructible;
 				// failure means catalog-layer drift — drop the dataset
@@ -269,41 +295,48 @@ func (s *Store) resolveCatalog(byType map[string]*types.CompiledType) *catalogSn
 	return snap
 }
 
+type typeVersionMeta struct {
+	xkey     string
+	bundleId string
+}
+
 // instanceReg builds the registration for one namespaced dataset: the
 // generic schema handler over the compiled declaration for records, the
 // module's factory output for a module instance.
 func (s *Store) instanceReg(ds types.CompiledDataset) (crdt.HandlerReg, error) {
+	return s.instanceRegWithMeta(ds, typeVersionMeta{})
+}
+
+func (s *Store) instanceRegWithMeta(ds types.CompiledDataset, meta typeVersionMeta) (reg crdt.HandlerReg, err error) {
 	if ds.Module == types.RecordsModule {
-		sh, err := crdt.NewSchemaHandler(ds.Schema)
-		if err != nil {
-			return crdt.HandlerReg{}, err
+		sh, shErr := crdt.NewSchemaHandler(ds.Schema)
+		if shErr != nil {
+			return crdt.HandlerReg{}, shErr
 		}
-		reg := crdt.HandlerReg{
+		reg = crdt.HandlerReg{
 			Name:        ds.Name,
 			Handler:     sh,
 			Schema:      ds.Schema,
 			SchemaRev:   ds.SchemaRev,
 			SkipHistory: ds.SkipHistory,
 			Version:     crdt.SchemaHandlerVersion,
-			// A shared dataset's records live in one collection per
-			// space (Store.keyedCollection).
-			Keyed: ds.Shared,
+			Keyed:       ds.Shared,
 		}
 		layout := 0
 		if ds.Shared {
-			// Rows materialized per object are in the wrong
-			// collection; the re-index moves them.
 			layout |= sharedLayoutVersion
 		}
 		if ds.Schema.Dynamic {
 			layout |= dynamicAdditiveVersion
 		}
-		if layout != 0 {
-			reg.Version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, layout)
+		consumer := layout
+		if override := s.runtimeDatasetVersion(ds, meta); override >= 2 {
+			consumer |= (override - 1) << runtimeConsumerShift
+		}
+		if consumer != 0 {
+			reg.Version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, consumer)
 		}
 		if !ds.Shared {
-			// A per-object collection carries the declared indexes
-			// from its open; the store indexes a shared one.
 			reg.Indexes = ds.StoreIndexes()
 			reg.PruneIndexPrefix = schema.IndexStorePrefix
 		}
@@ -313,33 +346,57 @@ func (s *Store) instanceReg(ds types.CompiledDataset) (crdt.HandlerReg, error) {
 	if !ok {
 		return crdt.HandlerReg{}, errors.New("module not registered: " + ds.Module)
 	}
-	reg, err := moduleReg(m, handler.ModuleInstance{
+	reg, err = moduleReg(m, handler.ModuleInstance{
 		TypeId: ds.TypeId, Key: ds.Key, Collection: ds.Name,
 	})
 	if err != nil {
 		return crdt.HandlerReg{}, err
 	}
+	if override := s.runtimeDatasetVersion(ds, meta); override >= 2 {
+		base := crdt.NormalizedVersion(m.HandlerVersion)
+		if _, schemaBacked := reg.Handler.(*crdt.SchemaHandler); schemaBacked {
+			consumer := (override-1)*runtimeModuleSpan + base
+			reg.Version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, consumer)
+		} else {
+			reg.Version = crdt.ComposeVersion(base, (override-1)<<runtimeConsumerShift)
+		}
+	}
 	reg.SchemaRev = ds.SchemaRev
 	return reg, nil
 }
 
-// The consumer half of a runtime records dataset's registration
-// version, composed with the generic handler's version. Each bit names
-// a change in how the dataset's rows are materialized; an object whose
-// stored version lacks it is stale and rebuilds. Compiled-in and module
-// datasets carry neither: a shared one never had a per-object layout,
-// and a static declaration has no additive fields.
 const (
-	// sharedLayoutVersion tells rows in the per-space collection from
-	// rows the same schema handler materialized per object (an SDK that
-	// predates shared datasets ignored the marker).
+	// sharedLayoutVersion marks a runtime dataset stored in a per-space keyed collection.
 	sharedLayoutVersion = 1
-	// dynamicAdditiveVersion tells rows built with a Dynamic dataset's
-	// additive fields as free keyspace (schema.Field.Additive) from rows
-	// built by the verdicts before it, which dropped records and ops on
-	// such keys and stamped modifyTime on them.
+	// dynamicAdditiveVersion marks a runtime dataset whose additive fields pass through free keyspace.
 	dynamicAdditiveVersion = 2
+	// runtimeConsumerShift shifts Config.DatasetVersions overrides above the 4-bit layout mask.
+	runtimeConsumerShift = 4
+	// runtimeModuleSpan packs a module's HandlerVersion (1..999) below DatasetVersions overrides in decimal.
+	runtimeModuleSpan = 1_000
 )
+
+// runtimeDatasetVersion resolves the highest-precedence Config.DatasetVersions override for ds.
+func (s *Store) runtimeDatasetVersion(ds types.CompiledDataset, meta typeVersionMeta) int {
+	if len(s.datasetVersions) == 0 {
+		return 0
+	}
+	if v, ok := s.datasetVersions[ds.Name]; ok {
+		return v
+	}
+	for _, handle := range [2]string{meta.bundleId, meta.xkey} {
+		if handle == "" {
+			continue
+		}
+		if v, ok := s.datasetVersions[handle+":"+ds.Key]; ok {
+			return v
+		}
+		if v, ok := s.datasetVersions[handle]; ok {
+			return v
+		}
+	}
+	return s.datasetVersions[ds.Key]
+}
 
 // moduleReg instantiates a module for one collection and turns the
 // returned dataset into a controller registration. A nil Handler gets
@@ -399,29 +456,104 @@ func sortedOwners(set map[string]struct{}) []string {
 // catalogTypeIds scans the shared objects collection for live type
 // objects. Missing collection (fresh space) → no types.
 func (s *Store) catalogTypeIds(ctx context.Context) ([]string, error) {
+	ids, _, err := s.catalogTypes(ctx)
+	return ids, err
+}
+
+func (s *Store) catalogTypes(ctx context.Context) (ids []string, xkeys map[string]string, err error) {
 	coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+SpaceObjectsCollection)
 	if err != nil {
 		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	iter, err := coll.Find(LiveTypeRowsFilter).Iter(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer iter.Close()
-	var out []string
+	xkeys = make(map[string]string)
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
-			return nil, derr
+			return nil, nil, derr
 		}
 		if v := doc.Value(); v != nil {
 			if id := v.GetString("id"); id != "" {
-				out = append(out, id)
+				ids = append(ids, id)
+				if xk := v.GetString(typetype.TypeId, typetype.FieldXKeyProp); xk != "" {
+					xkeys[id] = xk
+				}
 			}
 		}
 	}
-	return out, iter.Err()
+	return ids, xkeys, iter.Err()
+}
+
+func (s *Store) readTypeXKey(ctx context.Context, typeId string) string {
+	if s.db == nil || typeId == "" {
+		return ""
+	}
+	coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+SpaceObjectsCollection)
+	if err != nil {
+		return ""
+	}
+	doc, err := coll.FindId(ctx, typeId)
+	if err != nil {
+		return ""
+	}
+	return doc.Value().GetString(typetype.TypeId, typetype.FieldXKeyProp)
+}
+
+func (s *Store) readBundleTypes(ctx context.Context) map[string]string {
+	if len(s.datasetVersions) == 0 || s.db == nil || s.bundleIndexId == "" {
+		return nil
+	}
+	coll, err := s.db.OpenCollection(ctx, s.bundleIndexId+"_"+spaceindex.BundlesDataset)
+	if err != nil {
+		return nil
+	}
+	iter, err := coll.Find(nil).Iter(ctx)
+	if err != nil {
+		return nil
+	}
+	defer iter.Close()
+	out := make(map[string]string)
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return out
+		}
+		v := doc.Value()
+		if v == nil {
+			continue
+		}
+		bundleId := v.GetString(crdt.IdField)
+		if bundleId == "" {
+			continue
+		}
+		if rootId := v.GetString(spaceindex.FieldBundleRootId); rootId != "" {
+			out[rootId] = bundleId
+		}
+		for _, r := range v.GetArray(spaceindex.FieldBundleRoots) {
+			if rid := r.GetString(); rid != "" {
+				if _, exists := out[rid]; !exists {
+					out[rid] = bundleId
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (s *Store) refreshBundleCatalog(ctx context.Context) {
+	if s.catalog == nil || len(s.datasetVersions) == 0 {
+		return
+	}
+	bundles := s.readBundleTypes(ctx)
+	s.catalog.mu.Lock()
+	prev := s.catalog.snap.Load()
+	s.catalog.snap.Store(s.resolveCatalogWithMeta(prev.byType, prev.xkeyByType, bundles))
+	s.catalog.mu.Unlock()
 }

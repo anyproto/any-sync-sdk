@@ -95,6 +95,9 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	}
 
 	for _, id := range toLoad {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		// Selective mode: skip-marked trees exist only as heads-only
 		// stubs — there is nothing to restore, and Get would fire a
 		// pointless remote probe.
@@ -117,6 +120,7 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 		// concurrently with user reads. Holders must tolerate a
 		// closed handle and re-Get, as they already must for GC.
 		if _, err := store.Get(ctx, id); err == nil {
+			store.Release(id)
 			store.Drop(id)
 		}
 	}

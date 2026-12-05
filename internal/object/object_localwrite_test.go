@@ -44,8 +44,9 @@ type fakeLocalWriteTree struct {
 	storeThenErr error
 	// cursorOpen is true while IterateAfterAddSeq runs; cursorErr ends
 	// it after the stored changes.
-	cursorOpen bool
-	cursorErr  error
+	cursorOpen    bool
+	cursorErr     error
+	cursorErrAtId string
 }
 
 // Heads is the last stored change, the root when none is.
@@ -119,6 +120,9 @@ func (f *fakeLocalWriteTree) IterateAfterAddSeq(_ context.Context, addSeq uint64
 	for _, c := range f.stored {
 		if c.AddSeq <= addSeq {
 			continue
+		}
+		if f.cursorErrAtId != "" && c.Id == f.cursorErrAtId {
+			return f.cursorErr
 		}
 		buf = append(buf[:0], c.Data...)
 		model, err := convert(c, buf)
@@ -259,4 +263,33 @@ func TestLocalWrite_PreservesCallerTimestamp(t *testing.T) {
 	require.Len(t, h.observed, 1)
 	assert.Equal(t, wanted, h.observed[0], "caller-supplied Timestamp must reach the handler unchanged")
 	assert.Equal(t, wanted, tree.captured, "caller-supplied Timestamp must reach AddContent unchanged")
+}
+
+func TestLocalWrite_RejectsNonSyncedRoute(t *testing.T) {
+	o, _ := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+	for _, route := range []crdt.WriteRoute{crdt.RouteLocal, crdt.RouteInjected} {
+		_, err := o.LocalWrite(context.Background(), crdt.Change{
+			Route:       route,
+			Dataset:     "blocks",
+			DataVersion: "test-v1",
+			Records:     []crdt.RecordChange{{Id: "rec-1", Upsert: true, Ops: []crdt.Op{recordOp(t, "name", "v")}}},
+		})
+		require.ErrorIs(t, err, crdt.ErrInvalidChange)
+	}
+}
+
+func TestController_ActiveReplayWindowRejectsUnguardedApply(t *testing.T) {
+	ctx := context.Background()
+	o, _ := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+	win := crdt.ReplayWindow{Target: 10, OrderId: "0003"}
+	require.NoError(t, o.ctrl.AdvanceCursor(ctx, crdt.CursorPos{MaxAddSeq: 2, Window: &win}, nil))
+
+	err := o.ctrl.ApplyChange(ctx, crdt.Change{
+		SpaceId: "space-lw", ObjectId: "obj-lw", Dataset: "blocks", DataVersion: "test-v1",
+		ChangeId: "c-unguarded", VersionId: "0009", AddSeq: 9,
+		Records: []crdt.RecordChange{{Id: "rec-1", Upsert: true, Ops: []crdt.Op{recordOp(t, "name", "v")}}},
+	})
+	require.ErrorContains(t, err, "active replay window")
+	require.NotNil(t, o.ctrl.ReplayWindow())
+	assert.Equal(t, win, *o.ctrl.ReplayWindow())
 }

@@ -1,6 +1,7 @@
 package spaceobjects
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -337,6 +338,9 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 		if m.New == nil {
 			return fmt.Errorf("spaceobjects: module[%d] (%q): New is required", i, m.Name)
 		}
+		if m.HandlerVersion < 0 || m.HandlerVersion > MaxModuleHandlerVersion {
+			return fmt.Errorf("spaceobjects: module[%d] (%q): HandlerVersion %d out of range [0, %d]", i, m.Name, m.HandlerVersion, MaxModuleHandlerVersion)
+		}
 		if m.CanonicalOnly && m.Canonical == "" {
 			return fmt.Errorf("spaceobjects: module[%d] (%q): CanonicalOnly requires Canonical", i, m.Name)
 		}
@@ -420,6 +424,25 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 				return fmt.Errorf("spaceobjects: type[%d] (%q) part %q: collection %q is already registered", i, t.Id, md.partKey, md.collection)
 			}
 			datasets[md.collection] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// MaxDatasetVersion caps Config.DatasetVersions entries so decimal-composed consumer versions stay below ComposeVersion's span.
+const MaxDatasetVersion = 1_000
+
+// MaxModuleHandlerVersion caps handler.Module.HandlerVersion so schema-backed modules compose losslessly with MaxDatasetVersion.
+const MaxModuleHandlerVersion = 999
+
+// ValidateDatasetVersions rejects empty keys and out-of-range version overrides at SDK open.
+func ValidateDatasetVersions(versions map[string]int) error {
+	for k, v := range versions {
+		if k == "" {
+			return errors.New("spaceobjects: datasetVersions: empty key")
+		}
+		if v < 1 || v > MaxDatasetVersion {
+			return fmt.Errorf("spaceobjects: datasetVersions[%q]: version %d out of range [1, %d]", k, v, MaxDatasetVersion)
 		}
 	}
 	return nil

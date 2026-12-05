@@ -35,34 +35,17 @@ var ErrClosed = errors.New("object: closed")
 // the public sentinel.
 var ErrDeleted = fmt.Errorf("object: %w", space.ErrObjectDeleted)
 
-// Object binds one any-sync object tree to one crdt.Controller.
-//
-// Constructed via object.New, which builds the Object, runs the
-// caller-supplied TreeFunc with the new Object as the synctree's
-// update listener, and returns a fully-initialised Object with its
-// tree bound. There is no intermediate state where an Object is
-// returned without a tree — the listener wiring chicken/egg is
-// resolved entirely inside New.
-//
-// After construction the Object is live: LocalWrite produces new
-// changes, and inbound sync calls fire Update/Rebuild which re-run
-// the same replay path. Run ColdRestore once before publishing the
-// Object to readers to drain any tree-changes the controller's
-// MaxAddSeq watermark hasn't caught up to yet.
-//
-// Not safe for concurrent LocalWrite — the apply path is serialised
-// through a per-Object mutex.
-// ApplyGate is the optional pre-apply hook the space layer wires to
-// implement DataVersion-based deferral (the schema gate from
-// docs/types-properties-proposal.md § "Detached-changes collection"). Called
-// before each ApplyChange in the replay path; rawPayload is the
-// decoded wire bytes (for parking).
-//
-//   - return (true, nil)  → proceed with controller.ApplyChange.
-//   - return (false, nil) → skip apply; the gate has parked the
-//     change for later drain.
-//   - return (_, err)     → the apply path logs and skips this row.
-type ApplyGate func(ctx context.Context, ch *crdt.Change, rawPayload []byte) (proceed bool, err error)
+// GateVerdict describes how replay handles one inbound change at the schema gate; ParkInTx and BeforeApplyTx run inside the WriteTx, OnParked runs post-commit.
+type GateVerdict struct {
+	Park          bool
+	Skip          bool
+	ParkInTx      func(txCtx context.Context) error
+	OnParked      func(ctx context.Context)
+	BeforeApplyTx func(txCtx context.Context) error
+}
+
+// ApplyGate inspects an inbound change before replay applies it and returns a GateVerdict.
+type ApplyGate func(ctx context.Context, ch *crdt.Change, rawPayload []byte) (GateVerdict, error)
 
 // AfterApply fires after a successful ApplyChange — both the replay
 // path and LocalWrite. Used by the space layer to drain parked
@@ -106,6 +89,7 @@ type PlaintextSpec struct {
 	Datasets map[string]struct{}
 }
 
+// Object binds one any-sync object tree to one crdt.Controller; all apply and write paths serialize under tree.Lock.
 type Object struct {
 	signKey     crypto.PrivKey
 	codec       *Codec
@@ -296,6 +280,51 @@ func (o *Object) Close() error {
 	return o.tree.Close()
 }
 
+// IsIdleForDrain reports under tree.Lock whether o is open, non-deleted, and not mid-rebuild.
+func (o *Object) IsIdleForDrain() bool {
+	if o == nil || o.tree == nil {
+		return false
+	}
+	o.tree.Lock()
+	defer o.tree.Unlock()
+	return !o.closed && !o.deleted && o.ctrl.ReplayReady() && !o.ctrl.ReindexPending()
+}
+
+// LocalSetFn applies a device-local change while tree.Lock is already held by IfIdleForDrainWithLocalSet.
+type LocalSetFn func(ctx context.Context, ch crdt.Change) (WriteResult, error)
+
+// IfIdleForDrain runs fn while holding tree.Lock when o is open, non-deleted, and not mid-rebuild.
+func (o *Object) IfIdleForDrain(fn func() error) (bool, error) {
+	return o.IfIdleForDrainWithLocalSet(func(LocalSetFn) error {
+		return fn()
+	})
+}
+
+// IfIdleForDrainWithLocalSet runs fn under tree.Lock when o is idle, providing a lock-reusing LocalSet callback for deferred leaf restoration.
+func (o *Object) IfIdleForDrainWithLocalSet(fn func(localSet LocalSetFn) error) (bool, error) {
+	if o == nil || o.tree == nil {
+		return false, nil
+	}
+	o.tree.Lock()
+	defer o.tree.Unlock()
+	if o.closed || o.deleted || !o.ctrl.ReplayReady() || o.ctrl.ReindexPending() {
+		return false, nil
+	}
+	return true, fn(func(ctx context.Context, ch crdt.Change) (WriteResult, error) {
+		return o.localSetLocked(ctx, ch, true)
+	})
+}
+
+// HasApplyGap reports under tree.Lock whether o currently has an unapplied-change gap.
+func (o *Object) HasApplyGap() bool {
+	if o == nil || o.tree == nil {
+		return false
+	}
+	o.tree.Lock()
+	defer o.tree.Unlock()
+	return o.applyGap
+}
+
 // TryClose is the non-blocking variant ocache GC uses. Returns
 // (false, nil) when the tree is locked by an in-flight handler
 // (LocalWrite, inbound synchandler, drain). ocache retries on the
@@ -305,6 +334,9 @@ func (o *Object) Close() error {
 func (o *Object) TryClose(_ time.Duration) (bool, error) {
 	if o.tree == nil {
 		if !o.closed {
+			if o.ctrl != nil && o.ctrl.ReindexPending() {
+				return false, nil
+			}
 			o.closed = true
 			o.releaseResources()
 		}
@@ -317,11 +349,40 @@ func (o *Object) TryClose(_ time.Duration) (bool, error) {
 		o.tree.Unlock()
 		return true, nil
 	}
+	if o.ctrl != nil && o.ctrl.ReindexPending() {
+		o.tree.Unlock()
+		return false, nil
+	}
 	o.setListenerNilLocked()
 	o.closed = true
 	o.tree.Unlock()
 	o.releaseResources()
 	return true, o.tree.Close()
+}
+
+// RetireForRebuild runs prepare under tree.Lock, then closes and detaches this Object so no further writes can land before eviction.
+func (o *Object) RetireForRebuild(prepare func() error) error {
+	if o.tree == nil {
+		return ErrTreeNotSet
+	}
+	o.tree.Lock()
+	if o.closed {
+		o.tree.Unlock()
+		return ErrClosed
+	}
+	if o.deleted {
+		o.tree.Unlock()
+		return ErrDeleted
+	}
+	if err := prepare(); err != nil {
+		o.tree.Unlock()
+		return err
+	}
+	o.setListenerNilLocked()
+	o.closed = true
+	o.tree.Unlock()
+	o.releaseResources()
+	return o.tree.Close()
 }
 
 // MarkDeleted flags the Object as deleted. Taken under tree.Lock, so
@@ -365,21 +426,13 @@ func (o *Object) setListenerNilLocked() {
 	}
 }
 
-// ApplyDecoded applies a pre-stamped Change to the controller —
-// bypasses the gate, used by the drain path when re-applying a
-// previously-parked change whose dependencies have now landed.
-// Takes tree.Lock (the apply-serializing mutex) and runs
-// applyDecodedLocked. Drain operations may wait briefly on inbound
-// sync — that's fine, drain is off the critical path.
-//
-// Rejects a closed Object like every other write entry point:
-// post-close the controller's handles are released and
-// collectionForWrite's open-by-name CREATES the collection if absent,
-// so a drain landing on a just-closed (worse: just-purged) object
-// would resurrect its `<objectId>_<dataset>` collection on disk. The
-// drainer resolves objects via a fresh Store.Get per pass, so the
-// retry lands on a live replacement.
+// ApplyDecoded applies a pre-stamped Change to the controller without advancing the replay cursor.
 func (o *Object) ApplyDecoded(ctx context.Context, ch crdt.Change) error {
+	return o.ApplyClaimed(ctx, ch, nil)
+}
+
+// ApplyClaimed applies a parked Change inside a WriteTx gated by claimInTx; if claimInTx returns false, the apply is skipped.
+func (o *Object) ApplyClaimed(ctx context.Context, ch crdt.Change, claimInTx func(txCtx context.Context) (bool, error)) error {
 	o.tree.Lock()
 	defer o.tree.Unlock()
 	if o.closed {
@@ -388,14 +441,13 @@ func (o *Object) ApplyDecoded(ctx context.Context, ch crdt.Change) error {
 	if o.deleted {
 		return ErrDeleted
 	}
-	// Defense-in-depth for the drain path: replayLocked already skips
-	// non-allowlisted datasets on plaintext objects before parking, so
-	// a parked change violating the allowlist shouldn't exist — but a
-	// drain must never be the hole that materializes one.
 	if err := checkPlaintextDataset(o.plaintextSpecFor(o.tree), ch.Dataset); err != nil {
 		return err
 	}
-	_, err := o.applyDecodedLocked(ctx, ch)
+	_, _, err := o.applyWithOptionsLocked(ctx, ch, crdt.ApplyOptions{
+		PreserveCursor: true,
+		ClaimInTx:      claimInTx,
+	})
 	return err
 }
 
@@ -406,13 +458,18 @@ func (o *Object) ApplyDecoded(ctx context.Context, ch crdt.Change) error {
 // docs). Caller must hold tree.Lock — that's the single mutex
 // guarding every write into the Controller.
 func (o *Object) applyDecodedLocked(ctx context.Context, ch crdt.Change) (crdt.ApplyResult, error) {
+	res, _, err := o.applyWithOptionsLocked(ctx, ch, crdt.ApplyOptions{})
+	return res, err
+}
+
+func (o *Object) applyWithOptionsLocked(ctx context.Context, ch crdt.Change, opts crdt.ApplyOptions) (res crdt.ApplyResult, applied bool, err error) {
 	if ch.VersionId == "" {
-		return crdt.ApplyResult{}, errors.New("object: applyDecodedLocked requires pre-stamped VersionId (any-sync OrderId)")
+		return crdt.ApplyResult{}, false, errors.New("object: applyDecodedLocked requires pre-stamped VersionId (any-sync OrderId)")
 	}
 	o.stampObjectMeta(&ch)
-	res, err := o.ctrl.ApplyChangeWithResult(ctx, ch)
-	if err != nil {
-		return res, err
+	res, applied, err = o.ctrl.ApplyChangeWithOptions(ctx, ch, opts)
+	if err != nil || !applied {
+		return res, applied, err
 	}
 	// The change is committed: the dispatch that follows (live
 	// windows, the type catalog, read state) runs on a context the
@@ -420,7 +477,7 @@ func (o *Object) applyDecodedLocked(ctx context.Context, ch crdt.Change) (crdt.A
 	if o.afterApply != nil {
 		o.afterApply(context.WithoutCancel(ctx), o, &ch, &res)
 	}
-	return res, nil
+	return res, true, nil
 }
 
 // setApplyGap flips the gap mark and reports the flip. Caller holds
@@ -600,6 +657,9 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 			return WriteResult{}, err
 		}
 	}
+	if ch.Route != crdt.RouteSynced {
+		return WriteResult{}, fmt.Errorf("object: validate: %w: LocalWrite requires synced route", crdt.ErrInvalidChange)
+	}
 
 	// Pre-validate against the controller's structural rules
 	// (DataVersion non-empty, dataset known, path syntax legal,
@@ -620,6 +680,9 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 	if o.deleted {
 		return WriteResult{}, ErrDeleted
 	}
+	if !o.ctrl.ReplayReady() {
+		return WriteResult{}, errors.New("object: rebuild pending")
+	}
 
 	// Plaintext-class objects ship their changes UNencrypted, so only
 	// the class's allowlisted datasets may enter the DAG — a write to
@@ -637,7 +700,7 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 	// hiding it from every later replay. Nothing is in the DAG yet, so
 	// a failure here, the caller's cancellation included, fails only
 	// this write and leaves the gap marked.
-	if o.applyGap {
+	if o.applyGap || o.ctrl.ReplayWindow() != nil {
 		if err := o.replayLocked(ctx, o.tree); err != nil {
 			return WriteResult{}, fmt.Errorf("object: catch up: %w", err)
 		}
@@ -730,6 +793,7 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 	// apply itself produces no extra side effects.
 	recordIds, idErr := crdt.ResolveRecordIds(ch)
 	if idErr != nil {
+		o.setApplyGap(true)
 		return WriteResult{}, fmt.Errorf("object: resolve record ids: %w", idErr)
 	}
 	// The caller reads records back by the id they are stored under.
@@ -786,11 +850,18 @@ func (o *Object) LocalSet(ctx context.Context, ch crdt.Change) (WriteResult, err
 	}
 	o.tree.Lock()
 	defer o.tree.Unlock()
+	return o.localSetLocked(ctx, ch, false)
+}
+
+func (o *Object) localSetLocked(ctx context.Context, ch crdt.Change, keepReindexLocal bool) (WriteResult, error) {
 	if o.closed {
 		return WriteResult{}, ErrClosed
 	}
 	if o.deleted {
 		return WriteResult{}, ErrDeleted
+	}
+	if !o.ctrl.ReplayReady() {
+		return WriteResult{}, errors.New("object: rebuild pending")
 	}
 	ch.Route = crdt.RouteLocal
 	ch.SpaceId = o.spaceId
@@ -798,7 +869,7 @@ func (o *Object) LocalSet(ctx context.Context, ch crdt.Change) (WriteResult, err
 	ch.Timestamp = ts(ch.Timestamp)
 	ch.VersionId = o.ctrl.NextLocalVersion(ctx, &ch)
 
-	res, err := o.applyDecodedLocked(ctx, ch)
+	res, _, err := o.applyWithOptionsLocked(ctx, ch, crdt.ApplyOptions{KeepReindexLocal: keepReindexLocal})
 	if err != nil {
 		return WriteResult{}, fmt.Errorf("object: local set: %w", err)
 	}
@@ -841,6 +912,9 @@ func (o *Object) InjectedSet(ctx context.Context, ch crdt.Change) (WriteResult, 
 	if o.deleted {
 		return WriteResult{}, ErrDeleted
 	}
+	if !o.ctrl.ReplayReady() {
+		return WriteResult{}, errors.New("object: rebuild pending")
+	}
 	ch.Route = crdt.RouteInjected
 	ch.SpaceId = o.spaceId
 	ch.ObjectId = o.tree.Id()
@@ -871,12 +945,26 @@ func (o *Object) InjectedSet(ctx context.Context, ch crdt.Change) (WriteResult, 
 // nothing new in storage and silently no-ops; tree heads advance
 // while the controller stays out of sync.
 func (o *Object) Update(tree objecttree.ObjectTree) error {
+	if o.tree == nil {
+		return nil
+	}
+	if !o.ctrl.ReplayReady() {
+		o.setApplyGap(true)
+		return nil
+	}
 	return o.replayLocked(context.Background(), tree)
 }
 
 // Rebuild fires when synctree had to rescan from a snapshot, also
 // with the tree lock held by the caller.
 func (o *Object) Rebuild(tree objecttree.ObjectTree) error {
+	if o.tree == nil {
+		return nil
+	}
+	if !o.ctrl.ReplayReady() {
+		o.setApplyGap(true)
+		return nil
+	}
 	return o.replayLocked(context.Background(), tree)
 }
 
@@ -966,15 +1054,13 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 		return true
 	}
 
-	// apply sets fatalErr when the replay must halt.
-	apply := func(item *replayItem) {
-		// Op payloads alias the codec arena until the next Decode, so
-		// each change is decoded right before its apply.
+	// applyItem processes one item inside a canonical-order window, advancing the cursor to nextPos on apply, park, or permanent skip.
+	applyItem := func(item *replayItem, nextPos crdt.CursorPos) {
 		decoded, decodeErr := o.codec.Decode(item.raw)
 		if decodeErr != nil {
-			// Non-CRDT payload (settings-tree change, foreign data
-			// type, etc.) — skip silently, so one bad row does not
-			// poison the rest.
+			if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
+				fatalErr = fmt.Errorf("object: skip decode %s: %w", item.changeId, err)
+			}
 			return
 		}
 		decoded.SpaceId = o.spaceId
@@ -988,55 +1074,52 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 				zap.String("objectId", rootId),
 				zap.String("changeId", item.changeId),
 				zap.String("dataset", decoded.Dataset))
+			if cerr := o.ctrl.AdvanceCursor(ctx, nextPos, nil); cerr != nil {
+				fatalErr = fmt.Errorf("object: skip plaintext %s: %w", item.changeId, cerr)
+			}
 			return
 		}
-		// Stamp ObjectAuthor / ObjectCreatedAt / Creator from the tree
-		// we're iterating — applyDecodedLocked's o.stampObjectMeta
-		// reads o.tree, which is nil when this replay fires from the
-		// synctree's Update listener before SetTree has run (initial
-		// build path on a fresh joiner). The decoded change here is
-		// fully formed, so stamp it directly off the local `tree` and
-		// the inner stampObjectMeta call no-ops on the already-filled
-		// fields.
 		o.stampObjectMetaFromTree(&decoded, tree)
 
-		// Schema gate: a DataVersion referencing unknown shortIds
-		// parks the change (proceed=false) — intentional skip, don't
-		// advance our visibility of the watermark for this row but
-		// keep iterating; the row goes into `_detached` and the
-		// drainer picks it up later.
-		//
-		// gateErr means Park itself failed (disk, etc.) — abort the
-		// replay so the watermark doesn't leapfrog this AddSeq. The
-		// next replay (Update / Rebuild / boot) re-tries the whole
-		// remainder.
+		var verdict GateVerdict
 		if o.gate != nil {
-			proceed, gateErr := o.gate(ctx, &decoded, item.raw)
+			var gateErr error
+			verdict, gateErr = o.gate(ctx, &decoded, item.raw)
 			if gateErr != nil {
 				fatalErr = fmt.Errorf("object: gate %s: %w", item.changeId, gateErr)
 				return
 			}
-			if !proceed {
+			if verdict.Park {
+				if err := o.ctrl.AdvanceCursor(ctx, nextPos, verdict.ParkInTx); err != nil {
+					fatalErr = fmt.Errorf("object: park %s: %w", item.changeId, err)
+					return
+				}
+				if verdict.OnParked != nil {
+					verdict.OnParked(ctx)
+				}
+				return
+			}
+			if verdict.Skip {
+				if err := o.ctrl.AdvanceCursor(ctx, nextPos, verdict.BeforeApplyTx); err != nil {
+					fatalErr = fmt.Errorf("object: skip %s: %w", item.changeId, err)
+				}
 				return
 			}
 		}
 
-		// Same per-change primitive as LocalWrite and the drain path.
-		// A malformed change (crdt.ErrInvalidChange) can never apply:
-		// it is skipped, as a halt would freeze the object on every
-		// device the peer reaches. Any other apply error is
-		// infrastructure-level (any-store / disk) — abort the replay
-		// so maxAddSeq doesn't leapfrog the failed change. Per-op
-		// handler rejections (kind mismatch, etc.) are surfaced inside
-		// ApplyResult.Rejections, NOT through err, and don't halt the
-		// replay.
-		if _, applyErr := o.applyDecodedLocked(ctx, decoded); applyErr != nil {
+		if _, _, applyErr := o.applyWithOptionsLocked(ctx, decoded, crdt.ApplyOptions{
+			Cursor:       &nextPos,
+			BeforeMetaTx: verdict.BeforeApplyTx,
+		}); applyErr != nil {
 			if errors.Is(applyErr, crdt.ErrInvalidChange) {
 				log.Warn("skipping invalid inbound change",
 					zap.String("objectId", rootId),
 					zap.String("changeId", item.changeId),
 					zap.String("dataset", decoded.Dataset),
 					zap.Error(applyErr))
+				if cerr := o.ctrl.AdvanceCursor(ctx, nextPos, nil); cerr != nil {
+					fatalErr = fmt.Errorf("object: skip invalid %s: %w", item.changeId, cerr)
+				}
 				return
 			}
 			fatalErr = fmt.Errorf("object: apply %s: %w", item.changeId, applyErr)
@@ -1045,19 +1128,119 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 		applied++
 	}
 
+	type windowSpec struct {
+		baseSeq    uint64
+		targetSeq  uint64
+		resumed    bool
+		incomplete bool
+	}
+
+	applyWindow := func(items []*replayItem, spec windowSpec) {
+		if len(items) == 0 {
+			return
+		}
+		sufMin := make([]uint64, len(items))
+		sufMin[len(items)-1] = items[len(items)-1].addSeq
+		for i := len(items) - 2; i >= 0; i-- {
+			if items[i].addSeq < sufMin[i+1] {
+				sufMin[i] = items[i].addSeq
+			} else {
+				sufMin[i] = sufMin[i+1]
+			}
+		}
+		maxDone := spec.baseSeq
+		if spec.resumed {
+			maxDone = spec.targetSeq
+		}
+		for i, item := range items {
+			if fatalErr != nil {
+				return
+			}
+			items[i] = nil
+			if item.addSeq > maxDone {
+				maxDone = item.addSeq
+			}
+			var nextPos crdt.CursorPos
+			switch {
+			case i == len(items)-1 && !spec.incomplete:
+				nextPos = crdt.CursorPos{MaxAddSeq: spec.targetSeq}
+			case i < len(items)-1:
+				completed := spec.baseSeq
+				if !spec.incomplete && sufMin[i+1] > 0 && sufMin[i+1]-1 > completed {
+					completed = sufMin[i+1] - 1
+				}
+				if maxDone <= completed && !spec.incomplete {
+					nextPos = crdt.CursorPos{MaxAddSeq: completed}
+				} else {
+					nextPos = crdt.CursorPos{
+						MaxAddSeq: completed,
+						Window:    &crdt.ReplayWindow{Target: spec.targetSeq, OrderId: item.orderId},
+					}
+				}
+			default:
+				nextPos = crdt.CursorPos{
+					MaxAddSeq: spec.baseSeq,
+					Window:    &crdt.ReplayWindow{Target: spec.targetSeq, OrderId: item.orderId},
+				}
+			}
+			applyItem(item, nextPos)
+		}
+	}
+
 	o.replaying = true
 	iterErr := func() error {
 		defer func() { o.replaying = false }()
-		// Changes buffered before a cursor error are applied too.
-		err := tree.IterateAfterAddSeq(ctx, from, convert, collect)
-		for i, item := range batch {
-			if fatalErr != nil {
-				break
-			}
-			batch[i] = nil
-			apply(item)
+		scanErr := tree.IterateAfterAddSeq(ctx, from, convert, collect)
+		if fatalErr != nil {
+			return fatalErr
 		}
-		return err
+		incomplete := scanErr != nil
+		if win := o.ctrl.ReplayWindow(); win != nil {
+			var inWin, afterWin []*replayItem
+			for _, item := range batch {
+				switch {
+				case item.addSeq <= win.Target && item.orderId > win.OrderId:
+					inWin = append(inWin, item)
+				case item.addSeq > win.Target:
+					afterWin = append(afterWin, item)
+				}
+			}
+			if len(inWin) == 0 && !incomplete {
+				if err := o.ctrl.AdvanceCursor(ctx, crdt.CursorPos{MaxAddSeq: win.Target}, nil); err != nil {
+					fatalErr = fmt.Errorf("object: close window: %w", err)
+					return fatalErr
+				}
+			} else if len(inWin) > 0 {
+				applyWindow(inWin, windowSpec{
+					baseSeq:    from,
+					targetSeq:  win.Target,
+					resumed:    true,
+					incomplete: incomplete,
+				})
+				if fatalErr != nil {
+					return fatalErr
+				}
+			}
+			if incomplete {
+				return scanErr
+			}
+			from = win.Target
+			batch = afterWin
+		}
+		if len(batch) > 0 {
+			var target uint64
+			for _, item := range batch {
+				if item.addSeq > target {
+					target = item.addSeq
+				}
+			}
+			applyWindow(batch, windowSpec{
+				baseSeq:    from,
+				targetSeq:  target,
+				incomplete: incomplete,
+			})
+		}
+		return scanErr
 	}()
 	// Applied changes are committed whatever ended the iteration, so
 	// the batch hook runs on the error paths too, on a context the

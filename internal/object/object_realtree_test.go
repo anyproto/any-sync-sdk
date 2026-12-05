@@ -346,16 +346,22 @@ func newHooks() *hooks { return &hooks{hold: map[string]bool{}} }
 func (h *hooks) config(ctrl *crdt.Controller) Config {
 	return Config{
 		Controller: ctrl,
-		Gate: func(_ context.Context, ch *crdt.Change, raw []byte) (bool, error) {
+		Gate: func(_ context.Context, ch *crdt.Change, raw []byte) (GateVerdict, error) {
 			h.offered = append(h.offered, ch.ChangeId)
 			if !h.hold[ch.ChangeId] {
-				return true, nil
+				return GateVerdict{}, nil
 			}
-			h.parked = append(h.parked, parkedChange{raw: append([]byte(nil), raw...), env: crdt.Change{
+			p := parkedChange{raw: append([]byte(nil), raw...), env: crdt.Change{
 				SpaceId: ch.SpaceId, ObjectId: ch.ObjectId, ChangeId: ch.ChangeId,
 				AddSeq: ch.AddSeq, VersionId: ch.VersionId, Timestamp: ch.Timestamp,
-			}})
-			return false, nil
+			}}
+			return GateVerdict{
+				Park: true,
+				ParkInTx: func(context.Context) error {
+					h.parked = append(h.parked, p)
+					return nil
+				},
+			}, nil
 		},
 		AfterApply: func(_ context.Context, o *Object, ch *crdt.Change, res *crdt.ApplyResult) {
 			h.applies = append(h.applies, applyEvent{

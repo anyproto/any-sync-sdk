@@ -299,6 +299,17 @@ func (c *Controller) Collection(ctx context.Context, dataset string) anystore.Co
 	return c.collectionForRead(ctx, dataset)
 }
 
+// HasCachedCollection reports whether dataset currently has a cached collection handle on c.
+func (c *Controller) HasCachedCollection(dataset string) bool {
+	if c == nil {
+		return false
+	}
+	c.collMu.Lock()
+	_, ok := c.collections[dataset]
+	c.collMu.Unlock()
+	return ok
+}
+
 // PeekCollection returns the dataset's collection for a read that must
 // not wait on any-store's writer: the resident handle, else the handle
 // opened by name with no index reconciliation and nothing cached. A

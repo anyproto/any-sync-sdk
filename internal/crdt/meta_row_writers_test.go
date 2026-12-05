@@ -51,7 +51,7 @@ func TestMetaRow_ValueKinds(t *testing.T) {
 	require.NoError(t, PersistDeletionMark(ctx, coll, DeletionMark{ObjectId: "obj1", SpaceId: "spaceA", ApplySeq: 10}))
 	assert.Equal(t, map[string]string{
 		"id": "string", "q": "number", "as": "number", "sp": "string",
-		"hv": "object", "rl": "array", "del": "bool",
+		"hv": "object", "rp": "bool", "del": "bool",
 	}, metaRowKinds(t, coll, "obj1"))
 
 	require.NoError(t, PersistSpaceMaxAddSeq(ctx, coll, "spaceA", 100))
@@ -169,14 +169,13 @@ func TestMetaRow_DeletionMark(t *testing.T) {
 	})
 }
 
-// ResetForReindex rewinds q and adds rl, a replayed apply stamps current versions and keeps rl, PersistVersions drops rl.
+// ResetForReindex rewinds q, marks rp, and writes _reindex_local; a replayed apply stamps touched versions and keeps rp; PersistVersions clears rp and _reindex_local.
 func TestMetaRow_ReindexSequence(t *testing.T) {
 	arena := &anyenc.Arena{}
 	leaves := []LocalLeaf{
 		{Dataset: testDS, RecordId: "r1", Path: []string{"pinned"}, Value: leafValue(t, "true")},
 		{Dataset: "objects", RecordId: "obj1", Path: []string{"typeA", "pLocal"}, Value: leafValue(t, "7")},
 	}
-	const rl = `[{"d":"blocks","r":"r1","p":["pinned"],"v":true},{"d":"objects","r":"obj1","p":["typeA","pLocal"],"v":7}]`
 
 	t.Run("stale row", func(t *testing.T) {
 		db, coll := openMetaColl(t)
@@ -185,25 +184,33 @@ func TestMetaRow_ReindexSequence(t *testing.T) {
 		ctrl.SetApplySeqAllocator(seedFromMeta(coll, "spaceA"))
 
 		require.NoError(t, ctrl.ResetForReindex(ctx, leaves))
-		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"as":55,"sp":"spaceA","hv":{"blocks":1,"gone":3},"rl":`+rl+`}`)
+		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"as":55,"sp":"spaceA","hv":{"blocks":1,"gone":3},"rp":true}`)
+		gotLeaves, err := ReadReindexLocalLeaves(ctx, db, "obj1")
+		require.NoError(t, err)
+		assert.Equal(t, leaves, gotLeaves)
 
 		ch := makeUpsert("v1", "r1", Op{Type: OpSet, Payload: recordPayload(arena, map[string]any{"name": "hi"})})
 		ch.AddSeq = 3
 		require.NoError(t, ctrl.ApplyChange(ctx, ch))
-		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":3,"as":56,"sp":"spaceA","hv":{"blocks":2},"rl":`+rl+`}`)
+		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":3,"as":56,"sp":"spaceA","hv":{"blocks":2},"rp":true}`)
 
 		require.NoError(t, ctrl.PersistVersions(ctx))
 		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":3,"as":56,"sp":"spaceA","hv":{"blocks":2}}`)
+		gotLeaves, err = ReadReindexLocalLeaves(ctx, db, "obj1")
+		require.NoError(t, err)
+		assert.Empty(t, gotLeaves)
 	})
 
 	t.Run("no row, no space, no leaves", func(t *testing.T) {
 		db, coll := openMetaColl(t)
 		ctrl := newMetaController(t, db, "obj1", "")
 		require.NoError(t, ctrl.ResetForReindex(ctx, nil))
-		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"rl":[]}`)
+		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"rp":true}`)
+		_, err := db.OpenCollection(ctx, ReindexLocalCollectionName)
+		assert.ErrorIs(t, err, anystore.ErrCollectionNotFound)
 
 		require.NoError(t, ctrl.PersistVersions(ctx))
-		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0,"hv":{"blocks":2}}`)
+		assertMetaRow(t, coll, "obj1", `{"id":"obj1","q":0}`)
 	})
 }
 
@@ -360,7 +367,7 @@ func TestMetaRow_WritersKeepOtherKeys(t *testing.T) {
 			seed:  `{"id":"obj1","q":1,"as":2,"sp":"spaceA","hv":{"blocks":1},` + extra + `}`,
 			write: reset,
 			id:    "obj1",
-			want:  `{"id":"obj1","q":0,"as":2,"sp":"spaceA","hv":{"blocks":1},"rl":[],` + extra + `}`,
+			want:  `{"id":"obj1","q":0,"as":2,"sp":"spaceA","hv":{"blocks":1},"rp":true,` + extra + `}`,
 		},
 		{
 			name: "PersistVersions",
@@ -370,7 +377,7 @@ func TestMetaRow_WritersKeepOtherKeys(t *testing.T) {
 				require.NoError(t, newMetaController(t, f.db, "obj1", "spaceA").PersistVersions(ctx))
 			},
 			id:   "obj1",
-			want: `{"id":"obj1","q":0,"as":2,"sp":"spaceA","hv":{"blocks":2},` + extra + `}`,
+			want: `{"id":"obj1","q":0,"as":2,"sp":"spaceA",` + extra + `}`,
 		},
 		{
 			name: "ApplyChange",

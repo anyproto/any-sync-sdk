@@ -4,31 +4,33 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/cheggaaa/mb/v3"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // Re-index — rebuilding an object's materialized rows from its DAG.
 //
-// Every apply stamps dataset→handler version onto the object's _meta row.
-// A handler whose compiled-in logic changes bumps its HandlerReg.Version;
-// the Controller reports the dataset stale at construction
-// (crdt/reindex.go) and the load path rebuilds the object before anything
-// reads it: wipe the materialized rows, rewind the watermark, and let the
-// existing cold restore replay the whole tree through the current
-// handlers.
-//
-// Lazy, per object, on load — not an eager account-wide sweep. The work is
-// the cold-restore work, paid on first touch, on a path that opens the
-// tree anyway.
+// Each apply stamps touched dataset→handler versions onto the object's _meta.hv.
+// When a handler's compiled-in or configured version changes, the Controller
+// reports touched datasets stale at construction (crdt/reindex.go): loadObject
+// rebuilds on first touch, and StartReindexSweep drains remaining stale objects
+// in the background through the shared SDK-wide mb/v3 ReindexSweeper.
 //
 // applySeq keeps climbing across a rebuild (the allocator seeds past the
 // space's high-water mark), so consumer cursors stay valid: a re-applied
@@ -37,38 +39,19 @@ import (
 // axis at zero, does.
 //
 // What a replay cannot reproduce is local-scope state: it never entered
-// the DAG. Those leaves are captured before the wipe, persisted on the
-// object's _meta row in the same upsert as the watermark rewind, and
+// the DAG. Those leaves are captured before the wipe, persisted in chunked
+// _reindex_local rows in the same WriteTx as the watermark rewind, and
 // re-applied after the replay. A rebuild interrupted anywhere in between
 // — a crash, or the sweep cancelled at shutdown mid-replay — resumes on
 // the next load: the replay continues from the persisted watermark and
-// the leaves come back from the row (crdt.Controller.ReindexPending).
+// the leaves come back from _reindex_local (crdt.Controller.ReindexPending).
 // Account-scope values need no capture — the mirror replays its carrier
 // records when the row re-materializes. Read-tracking flags need none
 // either: the materializer recomputes them from unread entries and
 // self-heals.
-const (
-	// reindexLocalLeafCap bounds the local-scope capture. Past it the
-	// rebuild proceeds and the excess leaves are lost — a bounded,
-	// logged loss beats an unbounded read on a boot path.
-	reindexLocalLeafCap = 20000
-)
+var reindexSweepStartDelay = 2 * time.Second
 
-// Sweep pacing. Vars, not consts, so tests don't wait on them.
-var (
-	// reindexSweepStartDelay keeps the sweep off the boot path's back:
-	// the first seconds after a space store appears belong to catch-up
-	// and the caller's own first reads.
-	reindexSweepStartDelay = 2 * time.Second
-	// reindexSweepPace spaces out the loads. A rebuild is a full tree
-	// replay, so the sweep is deliberately unhurried — nothing waits on
-	// it, and the lazy path still rebuilds on demand whatever it has not
-	// reached yet.
-	reindexSweepPace = 50 * time.Millisecond
-)
-
-// localLeaf is one captured local-scope value; the persisted form lives
-// with the controller, which owns the _meta row it rides on.
+// localLeaf is one captured local-scope value persisted in _reindex_local during a rebuild.
 type localLeaf = crdt.LocalLeaf
 
 // reindexPrepare captures local-scope state, rewinds the controller and
@@ -88,38 +71,82 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	storeLog.Info("reindex: rebuilding object",
 		zap.String("objectId", objectId),
 		zap.Strings("datasets", stale))
-	var leaves []localLeaf
-	if ctrl.ReindexPending() {
-		leaves = ctrl.ReindexLocalLeaves()
-	} else {
-		leaves = s.captureLocalLeaves(ctx, objectId, ctrl)
+	leaves := s.reindexLeavesForPrepare(ctx, objectId, ctrl)
+	detColl, derr := s.detachedIfExists(ctx)
+	if derr != nil {
+		return nil, fmt.Errorf("spaceobjects: reindex check detached %s: %w", objectId, derr)
 	}
-	if err := ctrl.ResetForReindex(ctx, leaves); err != nil {
+	var unparkInTx func(context.Context) error
+	if detColl != nil {
+		unparkInTx = func(txCtx context.Context) error {
+			return unparkObjectInColl(txCtx, detColl, objectId)
+		}
+	}
+	if err := ctrl.ResetForReindexWith(ctx, leaves, unparkInTx); err != nil {
 		return nil, fmt.Errorf("spaceobjects: reindex rewind %s: %w", objectId, err)
 	}
-	if err := s.wipeMaterialized(ctx, objectId, ctrl); err != nil {
+	if s.gaps != nil {
+		s.gaps.Set(objectId, true)
+	}
+	preserved, err := s.wipeMaterializedForReindex(ctx, objectId, ctrl)
+	if err != nil {
 		return nil, err
+	}
+	if err := ctrl.MarkReindexWipedWithPreserved(ctx, preserved); err != nil {
+		return nil, fmt.Errorf("spaceobjects: reindex mark wiped %s: %w", objectId, err)
 	}
 	return leaves, nil
 }
 
-// reindexFinish re-applies the captured local leaves, then stamps the
-// current handler versions and clears the in-flight mark. The stamp
-// matters for an object whose replay re-applied nothing — without it the
-// object would be found stale on every load, rebuilding forever. The
-// mark is cleared last: a crash before it costs one redundant restore on
-// the next load, never the leaves.
-func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crdt.Controller, leaves []localLeaf) {
-	s.restoreLocalLeaves(ctx, obj, leaves)
-	if err := ctrl.PersistVersions(ctx); err != nil {
-		storeLog.Warn("reindex: persist handler versions",
-			zap.String("objectId", ctrl.ObjectId()), zap.Error(err))
+// reindexFinish re-applies captured local leaves, then stamps current handler versions and clears the in-flight rebuild state.
+func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crdt.Controller, leaves []localLeaf) error {
+	absent, retryable := s.restoreLocalLeaves(ctx, obj, leaves)
+	if len(absent) > 0 {
+		hasDet, derr := s.hasDetachedForObject(ctx, ctrl.ObjectId())
+		if derr != nil {
+			storeLog.Warn("reindex: check detached for deferred local values",
+				zap.String("objectId", ctrl.ObjectId()), zap.Error(derr))
+		} else if !hasDet {
+			absent = nil
+		}
 	}
+	deferred := crdt.MergeLocalLeaves(absent, retryable)
+	if err := ctrl.PersistVersionsWithDeferred(ctx, deferred); err != nil {
+		if s.gaps != nil {
+			s.gaps.Set(ctrl.ObjectId(), true)
+		}
+		return fmt.Errorf("spaceobjects: reindex persist versions %s: %w", ctrl.ObjectId(), err)
+	}
+	return nil
 }
 
-// captureLocalLeaves reads the object's local-scope values. Best-effort:
-// a read failure costs those leaves, not the rebuild.
+func (s *Store) reindexLeavesForPrepare(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
+	if ctrl.ReindexPending() {
+		return crdt.MergeLocalLeaves(
+			ctrl.ReindexLocalLeaves(),
+			s.captureMaterializedLocalLeaves(ctx, objectId, ctrl),
+		)
+	}
+	return s.captureLocalLeaves(ctx, objectId, ctrl)
+}
+
+// captureLocalLeaves reads the object's local-scope values and merges any pre-existing deferred leaves from _reindex_local.
 func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
+	var deferred []localLeaf
+	if s.db != nil {
+		var derr error
+		deferred, derr = crdt.ReadReindexLocalLeaves(ctx, s.db, objectId)
+		if derr != nil {
+			storeLog.Warn("reindex: read deferred local values",
+				zap.String("objectId", objectId), zap.Error(derr))
+		}
+	}
+	out := s.captureMaterializedLocalLeaves(ctx, objectId, ctrl)
+	deferred = filterSupersededLeaves(ctx, ctrl, deferred)
+	return crdt.MergeLocalLeaves(deferred, out)
+}
+
+func (s *Store) captureMaterializedLocalLeaves(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
 	var out []localLeaf
 	for _, dataset := range ctrl.RegisteredDatasets() {
 		var err error
@@ -163,6 +190,7 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 				continue
 			}
 			// Open via OpenObjectCollection (not ctrl.Collection, which caches a handle the wipe drops).
+			hadCached := ctrl.HasCachedCollection(dataset)
 			coll, oerr := s.OpenObjectCollection(ctx, objectId, dataset)
 			if oerr != nil {
 				continue
@@ -172,16 +200,73 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 				dataset: dataset,
 				fields:  fields,
 			}, out)
+			if !hadCached {
+				_ = coll.Close()
+			}
 		}
 		if err != nil {
 			storeLog.Warn("reindex: capture local values",
 				zap.String("objectId", objectId), zap.String("dataset", dataset), zap.Error(err))
 		}
-		if len(out) >= reindexLocalLeafCap {
-			storeLog.Warn("reindex: local-value capture truncated; excess device-local values are lost",
-				zap.String("objectId", objectId), zap.Int("cap", reindexLocalLeafCap))
-			return out
+	}
+	return out
+}
+
+func filterSupersededLeaves(ctx context.Context, ctrl *crdt.Controller, leaves []localLeaf) []localLeaf {
+	if len(leaves) == 0 || ctrl == nil {
+		return leaves
+	}
+	type collEntry struct {
+		coll      anystore.Collection
+		needClose bool
+		checked   bool
+	}
+	colls := make(map[string]collEntry)
+	defer func() {
+		for _, ce := range colls {
+			if ce.needClose && ce.coll != nil {
+				_ = ce.coll.Close()
+			}
 		}
+	}()
+	out := make([]localLeaf, 0, len(leaves))
+	for _, leaf := range leaves {
+		if !ctrl.HasDataset(leaf.Dataset) {
+			out = append(out, leaf)
+			continue
+		}
+		ce, seen := colls[leaf.Dataset]
+		if !seen {
+			hadCached := ctrl.HasCachedCollection(leaf.Dataset)
+			coll, cerr := ctrl.PeekCollection(ctx, leaf.Dataset)
+			ce = collEntry{
+				coll:      coll,
+				needClose: cerr == nil && coll != nil && !hadCached,
+				checked:   cerr == nil,
+			}
+			colls[leaf.Dataset] = ce
+		}
+		if !ce.checked || ce.coll == nil {
+			out = append(out, leaf)
+			continue
+		}
+		rowId := ctrl.StoreId(leaf.Dataset, leaf.RecordId)
+		if ctrl.IsShared(leaf.Dataset) {
+			rowId = ctrl.ObjectId()
+		}
+		doc, derr := ce.coll.FindId(ctx, rowId)
+		if derr != nil {
+			out = append(out, leaf)
+			continue
+		}
+		v := doc.Value()
+		if v.Get(crdt.DeletedAtField) == nil && crdt.HasExplicitRecordVersion(v, leaf.Path...) {
+			curVer := crdt.GetRecordVersion(v, leaf.Path...)
+			if leaf.Version == "" || curVer >= crdt.VersionId(leaf.Version) {
+				continue
+			}
+		}
+		out = append(out, leaf)
 	}
 	return out
 }
@@ -206,8 +291,13 @@ func (s *Store) captureSharedRow(ctx context.Context, in sharedCaptureIn, out []
 	v := doc.Value()
 	for _, field := range ctrl.LocalFields(dataset) {
 		if leaf := v.Get(field); leaf != nil {
-			out = append(out, localLeaf{Dataset: dataset, RecordId: objectId,
-				Path: []string{field}, Value: leaf.MarshalTo(nil)})
+			out = append(out, localLeaf{
+				Dataset:  dataset,
+				RecordId: objectId,
+				Path:     []string{field},
+				Value:    leaf.MarshalTo(nil),
+				Version:  string(crdt.GetRecordVersion(v, field)),
+			})
 		}
 	}
 	if s.reg == nil {
@@ -236,8 +326,13 @@ func (s *Store) captureSharedRow(ctx context.Context, in sharedCaptureIn, out []
 			if leaf == nil {
 				continue
 			}
-			out = append(out, localLeaf{Dataset: dataset, RecordId: objectId,
-				Path: []string{typeId, p.Id}, Value: leaf.MarshalTo(nil)})
+			out = append(out, localLeaf{
+				Dataset:  dataset,
+				RecordId: objectId,
+				Path:     []string{typeId, p.Id},
+				Value:    leaf.MarshalTo(nil),
+				Version:  string(crdt.GetRecordVersion(v, typeId, p.Id)),
+			})
 		}
 	}
 	return out, nil
@@ -250,7 +345,7 @@ type recordCaptureIn struct {
 	rows    query.Filter
 }
 
-// captureRecordFields captures declared local-scope fields across matching records up to reindexLocalLeafCap.
+// captureRecordFields captures declared local-scope fields across matching records, marking pure local-only rows for upsert.
 func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLeaf) (leaves []localLeaf, err error) {
 	coll, dataset, fields, rows := in.coll, in.dataset, in.fields, in.rows
 	for _, field := range fields {
@@ -269,20 +364,21 @@ func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLea
 				return out, derr
 			}
 			v := doc.Value()
+			if v.Get(crdt.DeletedAtField) != nil {
+				continue
+			}
 			leaf := v.Get(field)
 			if leaf == nil {
 				continue
 			}
 			out = append(out, localLeaf{
 				Dataset:  dataset,
-				RecordId: string(v.GetStringBytes("id")),
+				RecordId: string(v.GetStringBytes(crdt.IdField)),
 				Path:     []string{field},
 				Value:    leaf.MarshalTo(nil),
+				Version:  string(crdt.GetRecordVersion(v, field)),
+				Upsert:   isLocalOnlyDoc(v, fields),
 			})
-			if len(out) >= reindexLocalLeafCap {
-				_ = iter.Close()
-				return out, nil // hard cap: no further field starts a scan
-			}
 		}
 		err = iter.Err()
 		_ = iter.Close()
@@ -291,6 +387,37 @@ func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLea
 		}
 	}
 	return out, nil
+}
+
+func isLocalOnlyDoc(v *anyenc.Value, localFields []string) bool {
+	if v == nil || v.Get(crdt.DeletedAtField) != nil {
+		return false
+	}
+	obj, err := v.Object()
+	if err != nil {
+		return false
+	}
+	onlyLocal := true
+	obj.Visit(func(kb []byte, _ *anyenc.Value) {
+		if !onlyLocal {
+			return
+		}
+		k := string(kb)
+		if isSystemDocKey(k) || slices.Contains(localFields, k) {
+			return
+		}
+		onlyLocal = false
+	})
+	return onlyLocal
+}
+
+func isSystemDocKey(k string) bool {
+	switch k {
+	case crdt.IdField, crdt.VersionsKey, crdt.ApplySeqField, crdt.ObjectIdField:
+		return true
+	default:
+		return false
+	}
 }
 
 // wipeMaterialized removes everything the replay will rebuild: the
@@ -323,6 +450,11 @@ func captureRecordFields(ctx context.Context, in recordCaptureIn, out []localLea
 // them without having loaded the object, so it is told they left, and
 // the replay adds back the ones it rebuilds.
 func (s *Store) wipeMaterialized(ctx context.Context, objectId string, ctrl *crdt.Controller) error {
+	_, err := s.wipeMaterializedForReindex(ctx, objectId, ctrl)
+	return err
+}
+
+func (s *Store) wipeMaterializedForReindex(ctx context.Context, objectId string, ctrl *crdt.Controller) ([]string, error) {
 	for _, dataset := range ctrl.RegisteredDatasets() {
 		if !ctrl.IsShared(dataset) {
 			continue
@@ -332,7 +464,7 @@ func (s *Store) wipeMaterialized(ctx context.Context, objectId string, ctrl *crd
 			continue
 		}
 		if err := coll.DeleteId(ctx, objectId); err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
-			return fmt.Errorf("spaceobjects: reindex clear %s row %s: %w", dataset, objectId, err)
+			return nil, fmt.Errorf("spaceobjects: reindex clear %s row %s: %w", dataset, objectId, err)
 		}
 	}
 	// The object's rows in each shared dataset's per-space collection.
@@ -344,28 +476,40 @@ func (s *Store) wipeMaterialized(ctx context.Context, objectId string, ctrl *crd
 		// rows without having loaded the object, and the replay re-adds
 		// the ones it rebuilds.
 		if err := s.deleteKeyedRows(ctx, dataset, objectId); err != nil {
-			return fmt.Errorf("spaceobjects: reindex clear %s rows of %s: %w", dataset, objectId, err)
+			return nil, fmt.Errorf("spaceobjects: reindex clear %s rows of %s: %w", dataset, objectId, err)
 		}
 	}
-	if err := s.dropObjectCollectionsChecked(ctx, objectId); err != nil {
-		return err
+	preserved, err := s.dropObjectCollectionsForReindex(ctx, objectId, ctrl)
+	if err != nil {
+		return nil, err
 	}
 	s.purgeHistoryForReindex(ctx, objectId)
-	return nil
+	return preserved, nil
 }
 
-// dropObjectCollectionsChecked drops the object's per-object collections
-// and reports whether the sweep could even be enumerated. The drops
-// themselves stay best-effort (dropCollectionByName resolves the
-// closed-handle races and logs what it cannot); a failed LISTING is the
-// case that must not pass for a rebuild, since it silently drops nothing.
-func (s *Store) dropObjectCollectionsChecked(ctx context.Context, objectId string) error {
+// dropObjectCollectionsForReindex drops registered and deleted-owner per-object collections while preserving unregistered live datasets until their schema arrives.
+func (s *Store) dropObjectCollectionsForReindex(ctx context.Context, objectId string, ctrl *crdt.Controller) ([]string, error) {
 	names, err := s.db.GetCollectionNames(ctx)
 	if err != nil {
-		return fmt.Errorf("spaceobjects: reindex list collections %s: %w", objectId, err)
+		return nil, fmt.Errorf("spaceobjects: reindex list collections %s: %w", objectId, err)
 	}
-	s.dropObjectCollectionsNamed(ctx, objectId, names)
-	return nil
+	prefix := objectId + "_"
+	var preserved []string
+	for _, name := range names {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		ds := name[len(prefix):]
+		if ds == "" {
+			continue
+		}
+		if !strings.HasPrefix(ds, "_") && !ctrl.HasDataset(ds) && !s.isRuntimeDatasetOwnerDeleted(ctx, ds, nil) {
+			preserved = append(preserved, ds)
+			continue
+		}
+		s.dropCollectionByName(ctx, name)
+	}
+	return preserved, nil
 }
 
 // purgeHistoryForReindex clears the object's space-level history rows
@@ -392,16 +536,19 @@ func (s *Store) purgeHistoryForReindex(ctx context.Context, objectId string) {
 	}
 }
 
-// restoreLocalLeaves re-applies captured local values through the normal
-// LocalSet route, one change per dataset. Best-effort: a failure costs
-// device-local state that no peer can restore, so it is logged loudly and
-// never fails the load.
-func (s *Store) restoreLocalLeaves(ctx context.Context, obj *object.Object, leaves []localLeaf) {
+// restoreLocalLeaves re-applies captured local values through LocalSet and partitions unapplied leaves into absent-record vs retryable failures.
+func (s *Store) restoreLocalLeaves(ctx context.Context, obj *object.Object, leaves []localLeaf) (absent, retryable []localLeaf) {
+	return s.restoreLocalLeavesWith(ctx, obj, leaves, obj.LocalSet)
+}
+
+func (s *Store) restoreLocalLeavesWith(ctx context.Context, obj *object.Object, leaves []localLeaf, localSet object.LocalSetFn) (absent, retryable []localLeaf) {
 	if len(leaves) == 0 {
-		return
+		return nil, nil
 	}
-	// dataset → recordId → ops, preserving first-seen record order.
+	ctrl := obj.Controller()
 	byDataset := map[string][]crdt.RecordChange{}
+	byDatasetLeaves := map[string]map[string][]localLeaf{}
+	allDatasetLeaves := map[string][]localLeaf{}
 	index := map[string]map[string]int{}
 	for _, leaf := range leaves {
 		val, err := anyenc.Parse(leaf.Value)
@@ -415,112 +562,378 @@ func (s *Store) restoreLocalLeaves(ctx context.Context, obj *object.Object, leav
 		if recs == nil {
 			recs = map[string]int{}
 			index[leaf.Dataset] = recs
+			byDatasetLeaves[leaf.Dataset] = map[string][]localLeaf{}
 		}
+		byDatasetLeaves[leaf.Dataset][leaf.RecordId] = append(byDatasetLeaves[leaf.Dataset][leaf.RecordId], leaf)
+		allDatasetLeaves[leaf.Dataset] = append(allDatasetLeaves[leaf.Dataset], leaf)
 		if i, ok := recs[leaf.RecordId]; ok {
-			byDataset[leaf.Dataset][i].Ops = append(byDataset[leaf.Dataset][i].Ops, op)
+			rc := &byDataset[leaf.Dataset][i]
+			rc.Ops = append(rc.Ops, op)
+			if leaf.Upsert {
+				rc.Upsert = true
+			}
 			continue
 		}
 		recs[leaf.RecordId] = len(byDataset[leaf.Dataset])
 		byDataset[leaf.Dataset] = append(byDataset[leaf.Dataset], crdt.RecordChange{
-			Id: leaf.RecordId, Ops: []crdt.Op{op},
+			Id:     leaf.RecordId,
+			Upsert: leaf.Upsert,
+			Ops:    []crdt.Op{op},
 		})
 	}
 	for dataset, records := range byDataset {
-		// DataVersionFor, not the static map: runtime datasets (whose
-		// declarations live in the space, not in config) resolve theirs
-		// from the owning type's latest shortId, and a local write with
-		// an empty DataVersion is refused outright.
+		if ctrl == nil || !ctrl.HasDataset(dataset) {
+			if !s.DatasetRegistered(dataset) && s.isRuntimeDatasetOwnerDeleted(ctx, dataset, nil) {
+				continue
+			}
+			retryable = append(retryable, allDatasetLeaves[dataset]...)
+			continue
+		}
 		dataVersion, err := s.DataVersionFor(ctx, dataset)
 		if err != nil {
+			retryable = append(retryable, allDatasetLeaves[dataset]...)
 			storeLog.Warn("reindex: resolve data version",
 				zap.String("objectId", obj.Id()), zap.String("dataset", dataset), zap.Error(err))
 			continue
 		}
-		res, err := obj.LocalSet(ctx, crdt.Change{
+		res, err := localSet(ctx, crdt.Change{
 			Dataset:     dataset,
 			DataVersion: dataVersion,
 			Records:     records,
 		})
 		if err != nil {
+			retryable = append(retryable, allDatasetLeaves[dataset]...)
 			storeLog.Warn("reindex: restore local values",
 				zap.String("objectId", obj.Id()), zap.String("dataset", dataset), zap.Error(err))
 			continue
 		}
-		// Per-op refusals don't surface as an error — a path whose scope
-		// no longer resolves local, a record the replay didn't recreate.
-		// They are device-local values no peer can hand back, so they get
-		// a line rather than silence.
+		seenAbsent := map[string]struct{}{}
 		for _, rej := range res.Rejections {
+			if errors.Is(rej.Err, crdt.ErrStrictSkipAbsent) {
+				recId := rej.RecordId
+				if rej.RecordIndex >= 0 && rej.RecordIndex < len(records) {
+					recId = records[rej.RecordIndex].Id
+				}
+				if _, dup := seenAbsent[recId]; !dup {
+					seenAbsent[recId] = struct{}{}
+					absent = append(absent, byDatasetLeaves[dataset][recId]...)
+				}
+			}
 			storeLog.Warn("reindex: local value rejected",
 				zap.String("objectId", obj.Id()), zap.String("dataset", dataset),
 				zap.String("recordId", rej.RecordId), zap.Error(rej.Err))
 		}
 	}
+	return absent, retryable
 }
 
-// StartReindexSweep rebuilds, in the background, every object this store
-// materialized with a stale handler version, instead of waiting for each
-// one to be opened.
-//
-// The lazy path alone would leave the per-space `objects` collection
-// mixing rows built by the old handler with rows built by the new one for
-// as long as some object stays unopened — and a sort or filter over a
-// rebuilt field reads both shapes. The sweep closes that window.
-//
-// Idempotent, one sweep per store. A store with nothing stale pays one
-// _meta scan and stops. Errors are logged, never fatal: whatever the
-// sweep misses, the lazy path still rebuilds on first touch.
+type reindexTask struct {
+	store    *Store
+	objectId string
+	onDone   func()
+}
+
+type storeSweepQueue struct {
+	order     []string
+	callbacks map[string][]func()
+	activeId  string
+	activeCbs []func()
+	running   bool
+}
+
+// ReindexSweeper runs background stale-object rebuilds across spaces over an mb queue, serialized per Store.
+type ReindexSweeper struct {
+	ready   *mb.MB[*Store]
+	ctx     context.Context
+	cancel  context.CancelFunc
+	workers int
+	wg      sync.WaitGroup
+	once    sync.Once
+	mu      sync.Mutex
+	stores  map[*Store]*storeSweepQueue
+}
+
+func defaultSweepWorkers() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 1 {
+		return 1
+	}
+	if n > 4 {
+		return 4
+	}
+	return n
+}
+
+// NewReindexSweeper constructs a ReindexSweeper whose worker pool starts on first use.
+func NewReindexSweeper() *ReindexSweeper {
+	return NewReindexSweeperWithWorkers(defaultSweepWorkers())
+}
+
+// NewReindexSweeperWithWorkers constructs a ReindexSweeper with n worker goroutines (clamped to >= 1).
+func NewReindexSweeperWithWorkers(n int) *ReindexSweeper {
+	if n < 1 {
+		n = 1
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &ReindexSweeper{
+		ready:   mb.New[*Store](0),
+		ctx:     ctx,
+		cancel:  cancel,
+		workers: n,
+		stores:  make(map[*Store]*storeSweepQueue),
+	}
+}
+
+// Run starts the sweeper worker pool once.
+func (w *ReindexSweeper) Run() {
+	if w == nil {
+		return
+	}
+	w.once.Do(func() {
+		for i := 0; i < w.workers; i++ {
+			w.wg.Add(1)
+			go w.loop()
+		}
+	})
+}
+
+func (w *ReindexSweeper) enqueue(task reindexTask) bool {
+	if w == nil || task.store == nil || task.objectId == "" {
+		return false
+	}
+	w.mu.Lock()
+	if w.ctx.Err() != nil {
+		w.mu.Unlock()
+		return false
+	}
+	sq := w.stores[task.store]
+	if sq == nil {
+		sq = &storeSweepQueue{callbacks: make(map[string][]func())}
+		w.stores[task.store] = sq
+	}
+	if sq.activeId == task.objectId {
+		if task.onDone != nil {
+			sq.activeCbs = append(sq.activeCbs, task.onDone)
+		}
+		w.mu.Unlock()
+		return true
+	}
+	if cbs, dup := sq.callbacks[task.objectId]; dup {
+		if task.onDone != nil {
+			sq.callbacks[task.objectId] = append(cbs, task.onDone)
+		}
+		w.mu.Unlock()
+		return true
+	}
+	var cbs []func()
+	if task.onDone != nil {
+		cbs = []func(){task.onDone}
+	}
+	sq.callbacks[task.objectId] = cbs
+	sq.order = append(sq.order, task.objectId)
+	needSchedule := !sq.running
+	if needSchedule {
+		sq.running = true
+	}
+	w.mu.Unlock()
+
+	w.Run()
+	if needSchedule {
+		if err := w.ready.Add(w.ctx, task.store); err != nil {
+			w.mu.Lock()
+			sq.running = false
+			delete(w.stores, task.store)
+			w.mu.Unlock()
+			return false
+		}
+	}
+	return true
+}
+
+func (w *ReindexSweeper) loop() {
+	defer w.wg.Done()
+	for {
+		st, err := w.ready.WaitOne(w.ctx)
+		if err != nil {
+			return
+		}
+		w.mu.Lock()
+		sq := w.stores[st]
+		if sq == nil || w.ctx.Err() != nil || len(sq.order) == 0 {
+			if sq != nil {
+				sq.running = false
+				if len(sq.order) == 0 {
+					delete(w.stores, st)
+				}
+			}
+			w.mu.Unlock()
+			if w.ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		objectId := sq.order[0]
+		sq.order = sq.order[1:]
+		sq.activeId = objectId
+		sq.activeCbs = sq.callbacks[objectId]
+		delete(sq.callbacks, objectId)
+		w.mu.Unlock()
+
+		st.runSweepTask(w.ctx, objectId)
+
+		w.mu.Lock()
+		cbs := sq.activeCbs
+		sq.activeId = ""
+		sq.activeCbs = nil
+		reschedule := w.ctx.Err() == nil && len(sq.order) > 0
+		if !reschedule {
+			sq.running = false
+			if len(sq.order) == 0 {
+				delete(w.stores, st)
+			}
+		}
+		w.mu.Unlock()
+
+		for _, cb := range cbs {
+			cb()
+		}
+		if reschedule {
+			if err := w.ready.Add(w.ctx, st); err != nil {
+				w.mu.Lock()
+				sq.running = false
+				w.mu.Unlock()
+			}
+		}
+	}
+}
+
+// Close stops the sweeper workers and waits for them to exit.
+func (w *ReindexSweeper) Close() error {
+	if w == nil {
+		return nil
+	}
+	w.once.Do(func() {})
+	w.cancel()
+	err := w.ready.Close()
+	if errors.Is(err, mb.ErrClosed) {
+		err = nil
+	}
+	w.wg.Wait()
+	return err
+}
+
+// Reindex forces a whole-object rebuild of objectId from its DAG while preserving local-scope values.
+func (s *Store) Reindex(ctx context.Context, objectId string) error {
+	if objectId == "" {
+		return errors.New("spaceobjects: Reindex: empty objectId")
+	}
+	for retries := 0; retries <= maxForeignRetries; retries++ {
+		obj, err := s.Get(ctx, objectId)
+		if err != nil {
+			return err
+		}
+		detColl, derr := s.detachedIfExists(ctx)
+		if derr != nil {
+			return fmt.Errorf("spaceobjects: reindex check detached %s: %w", objectId, derr)
+		}
+		var unparkInTx func(context.Context) error
+		if detColl != nil {
+			unparkInTx = func(txCtx context.Context) error {
+				return unparkObjectInColl(txCtx, detColl, objectId)
+			}
+		}
+		err = obj.RetireForRebuild(func() error {
+			ctrl := obj.Controller()
+			leaves := s.reindexLeavesForPrepare(ctx, objectId, ctrl)
+			if err := ctrl.ResetForReindexWith(ctx, leaves, unparkInTx); err != nil {
+				return err
+			}
+			if s.gaps != nil {
+				s.gaps.Set(objectId, true)
+			}
+			return nil
+		})
+		if errors.Is(err, object.ErrClosed) {
+			_, _ = s.cache.RemoveSame(context.Background(), objectId, obj)
+			continue
+		}
+		if errors.Is(err, object.ErrDeleted) {
+			return fmt.Errorf("spaceobjects: reindex %s: %w: %w", objectId, space.ErrObjectNotFound, err)
+		}
+		if err != nil {
+			return err
+		}
+		_, _ = s.cache.RemoveSame(context.Background(), objectId, obj)
+		if _, err = s.Get(ctx, objectId); err != nil {
+			s.enqueueObjectForSweep(objectId)
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("spaceobjects: reindex %s: concurrent contention retry limit exceeded", objectId)
+}
+
+func (s *Store) ensureSweepContextLocked() bool {
+	if s.sweepClosed {
+		return false
+	}
+	if s.sweeper == nil {
+		s.sweeper = NewReindexSweeper()
+		s.ownsSweeper = true
+	}
+	s.sweeper.Run()
+	if s.sweepCtx == nil {
+		s.sweepCtx, s.sweepCancel = context.WithCancel(context.Background())
+	}
+	return true
+}
+
+func (s *Store) enqueueObjectForSweep(objectId string) {
+	if s == nil || objectId == "" {
+		return
+	}
+	s.sweepMu.Lock()
+	if !s.ensureSweepContextLocked() {
+		s.sweepMu.Unlock()
+		return
+	}
+	sweeper := s.sweeper
+	s.sweepMu.Unlock()
+	sweeper.enqueue(reindexTask{store: s, objectId: objectId})
+}
+
+// StartReindexSweep schedules background rebuilds for stale objects in this store via the mb sweeper.
 func (s *Store) StartReindexSweep() {
 	if s == nil {
 		return
 	}
-	s.sweepOnce.Do(func() {
-		if s.sweepStop == nil {
-			s.sweepStop = make(chan struct{})
-		}
-		s.sweepDone = make(chan struct{})
-		go func() {
-			defer close(s.sweepDone)
-			s.reindexSweep()
-		}()
-	})
-}
-
-// stopSweep signals the sweep and waits for it to leave the store alone.
-// Close must not return early: an offload drops the space's collections
-// right after, and a rebuild still in flight would re-create them behind
-// it. Safe to call more than once, and on a store whose sweep never
-// started — the Once here also fences a later StartReindexSweep out.
-func (s *Store) stopSweep() {
-	if s.sweepStop != nil {
-		s.sweepClose.Do(func() { close(s.sweepStop) })
-	}
-	s.sweepOnce.Do(func() {})
-	if s.sweepDone != nil {
-		<-s.sweepDone
-	}
-}
-
-func (s *Store) reindexSweep() {
-	select {
-	case <-s.sweepStop:
+	s.sweepMu.Lock()
+	if s.sweepStarted || !s.ensureSweepContextLocked() {
+		s.sweepMu.Unlock()
 		return
-	case <-time.After(reindexSweepStartDelay):
 	}
-	// Loads inherit the sweep's cancellation: a rebuild is a full tree
-	// replay, and at shutdown it has to stop mid-object rather than hold
-	// the DB open past Close.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	stopped := make(chan struct{})
-	defer close(stopped)
-	go func() {
+	s.sweepStarted = true
+	ctx := s.sweepCtx
+	delay := reindexSweepStartDelay
+	s.sweepActive.Add(1)
+	s.sweepMu.Unlock()
+
+	go s.enqueueStaleForSweep(ctx, delay)
+}
+
+func (s *Store) enqueueStaleForSweep(ctx context.Context, delay time.Duration) {
+	defer s.sweepActive.Done()
+	if delay > 0 {
+		timer := time.NewTimer(delay)
 		select {
-		case <-s.sweepStop:
-			cancel()
-		case <-stopped:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
-	}()
+	} else if ctx.Err() != nil {
+		return
+	}
 	registered, err := s.handlerVersions()
 	if err != nil {
 		storeLog.Warn("reindex sweep: build regs", zap.String("spaceId", s.spaceId), zap.Error(err))
@@ -528,40 +941,166 @@ func (s *Store) reindexSweep() {
 	}
 	metaColl, err := s.metaCollection(ctx)
 	if err != nil {
-		storeLog.Warn("reindex sweep: open _meta", zap.String("spaceId", s.spaceId), zap.Error(err))
+		if ctx.Err() == nil {
+			storeLog.Warn("reindex sweep: open _meta", zap.String("spaceId", s.spaceId), zap.Error(err))
+		}
 		return
 	}
 	ids, err := crdt.StaleObjects(ctx, metaColl, s.spaceId, registered)
 	if err != nil {
-		storeLog.Warn("reindex sweep: scan", zap.String("spaceId", s.spaceId), zap.Error(err))
+		if ctx.Err() == nil {
+			storeLog.Warn("reindex sweep: scan", zap.String("spaceId", s.spaceId), zap.Error(err))
+		}
 		return
 	}
 	if len(ids) == 0 {
 		return
 	}
+	ids = s.orderDefinitionsFirst(ctx, ids)
+	total := len(ids)
 	storeLog.Info("reindex sweep: rebuilding objects",
-		zap.String("spaceId", s.spaceId), zap.Int("objects", len(ids)))
-	done := 0
-	for _, id := range ids {
-		select {
-		case <-s.sweepStop:
-			storeLog.Info("reindex sweep: stopped early",
-				zap.String("spaceId", s.spaceId), zap.Int("done", done), zap.Int("total", len(ids)))
-			return
-		case <-time.After(reindexSweepPace):
+		zap.String("spaceId", s.spaceId), zap.Int("objects", total))
+	var remaining atomic.Int64
+	remaining.Store(int64(total))
+	sweeper := s.sweeper
+	onDone := func() {
+		if remaining.Add(-1) == 0 && ctx.Err() == nil && sweeper.ctx.Err() == nil {
+			storeLog.Info("reindex sweep: done",
+				zap.String("spaceId", s.spaceId), zap.Int("objects", total))
 		}
-		// Loading is the rebuild: loadObject wipes and replays whatever
-		// the version compare found stale, and finishes whatever an
-		// earlier attempt left in flight.
-		if _, err := s.Get(ctx, id); err != nil {
-			storeLog.Warn("reindex sweep: load object",
-				zap.String("objectId", id), zap.Error(err))
-			continue
-		}
-		done++
 	}
-	storeLog.Info("reindex sweep: done",
-		zap.String("spaceId", s.spaceId), zap.Int("rebuilt", done), zap.Int("total", len(ids)))
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if !sweeper.enqueue(reindexTask{store: s, objectId: id, onDone: onDone}) {
+			return
+		}
+	}
+}
+
+func (s *Store) orderDefinitionsFirst(ctx context.Context, ids []string) []string {
+	if len(ids) <= 1 {
+		return ids
+	}
+	defs := make(map[string]struct{})
+	if s.bundleIndexId != "" {
+		defs[s.bundleIndexId] = struct{}{}
+	}
+	for typeId := range s.catalog.snapshot().byType {
+		defs[typeId] = struct{}{}
+	}
+	if s.db != nil {
+		coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+SpaceObjectsCollection)
+		if err != nil {
+			if !errors.Is(err, anystore.ErrCollectionNotFound) && ctx.Err() == nil {
+				storeLog.Warn("reindex sweep: open objects collection",
+					zap.String("spaceId", s.spaceId), zap.Error(err))
+			}
+		} else if coll != nil {
+			collectMatchingIds(ctx, coll, LiveTypeRowsFilter, defs)
+			collectMatchingIds(ctx, coll, LiveCollectionRowsFilter, defs)
+		}
+	}
+	if len(defs) == 0 {
+		return ids
+	}
+	first := make([]string, 0, len(defs))
+	rest := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, isDef := defs[id]; isDef {
+			first = append(first, id)
+		} else {
+			rest = append(rest, id)
+		}
+	}
+	if len(first) == 0 {
+		return ids
+	}
+	return append(first, rest...)
+}
+
+func collectMatchingIds(ctx context.Context, coll anystore.Collection, filter query.Filter, dst map[string]struct{}) {
+	iter, err := coll.Find(filter).Iter(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			storeLog.Warn("reindex sweep: scan definitions", zap.Error(err))
+		}
+		return
+	}
+	defer iter.Close()
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			if ctx.Err() == nil {
+				storeLog.Warn("reindex sweep: read definition doc", zap.Error(derr))
+			}
+			return
+		}
+		if id := doc.Value().GetString(crdt.IdField); id != "" {
+			dst[id] = struct{}{}
+		}
+	}
+	if ierr := iter.Err(); ierr != nil && ctx.Err() == nil {
+		storeLog.Warn("reindex sweep: iterate definitions", zap.Error(ierr))
+	}
+}
+
+func mergeCancelCtx(a, b context.Context) (context.Context, context.CancelFunc) {
+	if b == nil {
+		return context.WithCancel(a)
+	}
+	ctx, cancel := context.WithCancel(a)
+	stop := context.AfterFunc(b, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (s *Store) runSweepTask(sweeperCtx context.Context, objectId string) {
+	s.sweepMu.Lock()
+	if s.sweepClosed || s.sweepCtx == nil || s.sweepCtx.Err() != nil || (sweeperCtx != nil && sweeperCtx.Err() != nil) {
+		s.sweepMu.Unlock()
+		return
+	}
+	storeCtx := s.sweepCtx
+	s.sweepActive.Add(1)
+	s.sweepMu.Unlock()
+	defer s.sweepActive.Done()
+
+	ctx, cancel := mergeCancelCtx(storeCtx, sweeperCtx)
+	defer cancel()
+
+	if _, perr := s.cache.Pick(ctx, objectId); perr == nil || errors.Is(perr, ocache.ErrClosed) || ctx.Err() != nil {
+		return
+	}
+	if _, err := s.Get(ctx, objectId); err != nil {
+		if ctx.Err() == nil && !treeDeleted(err) {
+			storeLog.Warn("reindex sweep: load object",
+				zap.String("objectId", objectId), zap.Error(err))
+		}
+		return
+	}
+	s.Release(objectId)
+}
+
+// stopSweep cancels this store's queued/in-flight sweep work and waits for any active load to finish.
+func (s *Store) stopSweep() {
+	s.sweepMu.Lock()
+	s.sweepClosed = true
+	cancel := s.sweepCancel
+	sweeper := s.sweeper
+	owns := s.ownsSweeper
+	s.sweepMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	s.sweepActive.Wait()
+	if owns && sweeper != nil {
+		_ = sweeper.Close()
+	}
 }
 
 // handlerVersions is the dataset→handler version map the stale check

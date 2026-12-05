@@ -330,9 +330,7 @@ func (s *loadSession) state(objectId string) ltState {
 		row, _, err := crdt.ReadMetaRow(ctx, meta, objectId)
 		require.NoError(s.t, err)
 		out.addSeq, out.versions = row.MaxAddSeq, row.HandlerVersions
-		if doc, err := meta.FindId(ctx, objectId); err == nil {
-			out.pendingLeaves = doc.Value().Get("rl") != nil
-		}
+		out.pendingLeaves = row.ReindexPending
 	}
 	if coll, err := s.db.OpenCollection(ctx, objectId+history.HistoryCollectionSuffix); err == nil {
 		out.historyColl = true

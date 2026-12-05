@@ -18,10 +18,9 @@
 // calls Track inside the same WriteTx as the record mutations, so an
 // unread entry is atomic with its change; marks and merges open their
 // own tx at the service layer. Open creates the collections once,
-// before the store is published; after that the engine holds no locks
-// and no in-memory state — callers serialize per object (the apply
+// before the store is published; callers serialize per object (the apply
 // path via the tree lock, merges/marks via the service's per-object
-// mutex).
+// mutex), while Engine maintains bounded in-memory frontier caches.
 //
 // Read marking is forward-only: MarkRead covers the given changes and
 // their causal ancestry. The ancestor walk runs over unread rows
@@ -168,10 +167,16 @@ type Engine struct {
 	// collection-backed method gates on it through ready() and none
 	// opens the collections itself: the DDL takes any-store's write
 	// lock, and most callers already hold a write tx.
-	openMu sync.Mutex
-	opened atomic.Pointer[openResult]
-	unread anystore.Collection
-	state  anystore.Collection
+	openMu      sync.Mutex
+	opened      atomic.Pointer[openResult]
+	unread      anystore.Collection
+	state       anystore.Collection
+	cacheMu     sync.Mutex
+	swept       map[string]map[string]struct{}
+	sweptStamps map[string]stateStamp
+	closures    map[string]*frontierClosure
+	cacheOrder  []string
+	cachedNodes int
 }
 
 type openResult struct{ err error }
@@ -423,6 +428,7 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 	if err != nil {
 		return err
 	}
+	beforeStamp := makeStateStamp(st)
 	dirty := false
 
 	// Supersede: a new entry (or an untracked change) with a key
@@ -436,12 +442,21 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 			if err = e.removeEntries(ctx, st, []Entry{*old}); err != nil {
 				return err
 			}
+			e.syncStateStamp(t.ObjectId, beforeStamp, st)
+			beforeStamp = makeStateStamp(st)
 			dirty = true
 		}
 	}
 
 	_, covered := st.frontier[t.ChangeId]
 	_, wasPending := st.pending[t.ChangeId]
+	if !covered && !wasPending && len(st.frontier) > 0 {
+		if (!t.SelfAuthored && t.Tracked) || (t.SelfAuthored && len(t.PrevIds) == 0) {
+			if covered, err = e.isCoveredByFrontier(ctx, t, st); err != nil {
+				return err
+			}
+		}
+	}
 
 	if t.Tracked && !t.SelfAuthored && !covered && !wasPending {
 		if err = e.insertEntry(ctx, t); err != nil {
@@ -453,7 +468,8 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 		dirty = true
 	}
 
-	if t.SelfAuthored {
+	selfAdvanced := false
+	if t.SelfAuthored && !covered {
 		// Advance the frontier in place when the change's whole causal
 		// past is already covered — keeps the published frontier fresh
 		// without a mark.
@@ -470,6 +486,7 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 			}
 			st.frontier[t.ChangeId] = struct{}{}
 			dirty = true
+			selfAdvanced = true
 		}
 	}
 
@@ -483,6 +500,16 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 		if err = e.persistState(ctx, t.ObjectId, st); err != nil {
 			return err
 		}
+		if selfAdvanced {
+			e.advanceSelfFrontierCache(frontierCacheTransition{
+				objectId: t.ObjectId,
+				before:   beforeStamp,
+				after:    st,
+			}, t.ChangeId, t.PrevIds)
+		} else {
+			e.syncStateStamp(t.ObjectId, beforeStamp, st)
+		}
+		beforeStamp = makeStateStamp(st)
 	}
 
 	if wasPending {
@@ -492,6 +519,7 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 		if err = e.persistState(ctx, t.ObjectId, st); err != nil {
 			return err
 		}
+		e.syncStateStamp(t.ObjectId, beforeStamp, st)
 		if _, err = e.markLocked(ctx, t.ObjectId, []string{t.ChangeId}, t.ApplySeq); err != nil {
 			return err
 		}
@@ -554,29 +582,30 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 	if err != nil {
 		return MarkResult{}, err
 	}
-	// Fast path for idempotent re-merges (startup reconcile replays
-	// every published frontier): all ids already covered → one state
-	// read, no row scan, no writes.
-	todo := changeIds[:0:0]
+	beforeStamp := makeStateStamp(st)
+	todo := make([]string, 0, len(changeIds))
 	for _, id := range changeIds {
 		if _, ok := st.frontier[id]; !ok {
 			todo = append(todo, id)
 		}
 	}
-	if len(todo) == 0 {
+	if len(todo) == 0 && e.allStateFrontierSwept(objectId, st, changeIds) {
 		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
 	}
-	changeIds = todo
 	entries, err := e.loadEntries(ctx, objectId, "")
 	if err != nil {
 		return MarkResult{}, err
+	}
+	if len(todo) == 0 && len(entries) == 0 {
+		e.recordFrontierAdvance(frontierCacheTransition{objectId: objectId, before: beforeStamp, after: st}, setToSlice(st.frontier), true)
+		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
 	}
 	if len(entries) == 0 {
 		// Nothing to cover — never walk (with no unread rows the
 		// versionId prune has no floor and a walk would chase prevIds
 		// to the root). Known ids join the frontier, unknown ids park
 		// as pending.
-		return e.markNoEntries(ctx, objectId, st, changeIds, stateSeq)
+		return e.markNoEntries(ctx, objectId, st, todo, stateSeq)
 	}
 	byId := make(map[string]*Entry, len(entries))
 	minUnreadV := ""
@@ -588,29 +617,58 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 	}
 
 	var (
-		covered  []Entry
-		pending  []string
-		visited  = map[string]struct{}{}
-		stack    []string
-		newHeads []string // marked ids that exist locally
+		covered      []Entry
+		pending      []string
+		visited      = map[string]struct{}{}
+		resolvedPrev = map[string][]string{}
+		sweptHeads   = make([]string, 0, len(changeIds))
+		completeWalk = true
+		stack        []string
+		newHeads     []string // marked ids that exist locally
 	)
 	for _, id := range changeIds {
-		if _, ok := st.frontier[id]; ok {
+		if _, inFrontier := st.frontier[id]; inFrontier {
+			if _, ok := byId[id]; ok {
+				sweptHeads = append(sweptHeads, id)
+				stack = append(stack, id)
+				continue
+			}
+			if e.isStateFrontierSwept(objectId, st, id) {
+				continue
+			}
+			prevs, v, ok, rerr := e.resolveGap(ctx, objectId, id)
+			if rerr != nil {
+				return MarkResult{}, rerr
+			}
+			if !ok {
+				completeWalk = false
+				continue
+			}
+			sweptHeads = append(sweptHeads, id)
+			if minUnreadV == "" || v >= minUnreadV {
+				resolvedPrev[id] = prevs
+				stack = append(stack, id)
+			}
 			continue
 		}
 		if _, ok := byId[id]; ok {
 			stack = append(stack, id)
 			newHeads = append(newHeads, id)
+			sweptHeads = append(sweptHeads, id)
 			continue
 		}
 		// Not an unread row: already read here, or not yet synced.
-		if _, _, ok, rerr := e.resolveGap(ctx, objectId, id); rerr != nil {
+		if prevs, v, ok, rerr := e.resolveGap(ctx, objectId, id); rerr != nil {
 			return MarkResult{}, rerr
 		} else if ok {
 			// Exists locally and already read — still a frontier
 			// candidate (another device may be behind).
 			newHeads = append(newHeads, id)
-			stack = append(stack, id)
+			sweptHeads = append(sweptHeads, id)
+			if minUnreadV == "" || v >= minUnreadV {
+				resolvedPrev[id] = prevs
+				stack = append(stack, id)
+			}
 		} else {
 			pending = append(pending, id)
 		}
@@ -623,13 +681,14 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 			continue
 		}
 		visited[id] = struct{}{}
-		if _, ok := st.frontier[id]; ok {
-			continue
-		}
 		var prevIds []string
 		if en, ok := byId[id]; ok {
 			covered = append(covered, *en)
 			prevIds = en.PrevIds
+		} else if e.isStateFrontierSwept(objectId, st, id) {
+			continue
+		} else if cached, ok := resolvedPrev[id]; ok {
+			prevIds = cached
 		} else {
 			// Gap: read/untracked change between unread ones. Resolve
 			// its prevIds from change storage; prune when nothing
@@ -638,7 +697,11 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 			if rerr != nil {
 				return MarkResult{}, rerr
 			}
-			if !ok || (minUnreadV != "" && v < minUnreadV) {
+			if !ok {
+				completeWalk = false
+				continue
+			}
+			if minUnreadV != "" && v < minUnreadV {
 				continue
 			}
 			prevIds = p
@@ -647,6 +710,7 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 	}
 
 	if len(covered) == 0 && len(pending) == 0 && len(newHeads) == 0 {
+		e.recordFrontierAdvance(frontierCacheTransition{objectId: objectId, before: beforeStamp, after: st}, sweptHeads, completeWalk)
 		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
 	}
 
@@ -691,12 +755,19 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 	if stateSeq > st.stateSeq {
 		st.stateSeq = stateSeq
 	}
+	compacted := len(st.frontier) > maxFrontierSize
 	if err = e.compactFrontier(ctx, objectId, st); err != nil {
 		return MarkResult{}, err
 	}
 	if err = e.persistState(ctx, objectId, st); err != nil {
 		return MarkResult{}, err
 	}
+	e.recordFrontierAdvance(frontierCacheTransition{
+		objectId:  objectId,
+		before:    beforeStamp,
+		after:     st,
+		compacted: compacted,
+	}, sweptHeads, completeWalk)
 	return MarkResult{
 		Removed:  covered,
 		Frontier: setToSlice(st.frontier),
@@ -708,6 +779,7 @@ func (e *Engine) markLocked(ctx context.Context, objectId string, changeIds []st
 // markNoEntries is markLocked's fully-read fast path: no unread rows
 // exist, so marking only updates the frontier and pending sets.
 func (e *Engine) markNoEntries(ctx context.Context, objectId string, st *objState, changeIds []string, stateSeq uint64) (MarkResult, error) {
+	beforeStamp := makeStateStamp(st)
 	changed := false
 	var pending []string
 	for _, id := range changeIds {
@@ -727,6 +799,7 @@ func (e *Engine) markNoEntries(ctx context.Context, objectId string, st *objStat
 		}
 	}
 	if !changed {
+		e.recordFrontierAdvance(frontierCacheTransition{objectId: objectId, before: beforeStamp, after: st}, setToSlice(st.frontier), true)
 		return MarkResult{Frontier: setToSlice(st.frontier)}, nil
 	}
 	if stateSeq == 0 {
@@ -741,12 +814,19 @@ func (e *Engine) markNoEntries(ctx context.Context, objectId string, st *objStat
 	if stateSeq > st.stateSeq {
 		st.stateSeq = stateSeq
 	}
+	compacted := len(st.frontier) > maxFrontierSize
 	if err := e.compactFrontier(ctx, objectId, st); err != nil {
 		return MarkResult{}, err
 	}
 	if err := e.persistState(ctx, objectId, st); err != nil {
 		return MarkResult{}, err
 	}
+	e.recordFrontierAdvance(frontierCacheTransition{
+		objectId:  objectId,
+		before:    beforeStamp,
+		after:     st,
+		compacted: compacted,
+	}, setToSlice(st.frontier), true)
 	return MarkResult{Frontier: setToSlice(st.frontier), Pending: pending, StateSeq: st.stateSeq}, nil
 }
 
@@ -816,6 +896,7 @@ func (e *Engine) MarkReadUpToChunk(ctx context.Context, objectId, upTo string, m
 	if err != nil {
 		return MarkResult{}, true, err
 	}
+	beforeStamp := makeStateStamp(st)
 	covered, err := e.loadEntries(ctx, objectId, upTo)
 	if err != nil {
 		return MarkResult{}, true, err
@@ -858,12 +939,23 @@ func (e *Engine) MarkReadUpToChunk(ctx context.Context, objectId, upTo string, m
 	if stateSeq > st.stateSeq {
 		st.stateSeq = stateSeq
 	}
+	compacted := len(st.frontier) > maxFrontierSize
 	if err = e.compactFrontier(ctx, objectId, st); err != nil {
 		return MarkResult{}, done, err
 	}
 	if err = e.persistState(ctx, objectId, st); err != nil {
 		return MarkResult{}, done, err
 	}
+	var sweptHeads []string
+	if done && upTo == "" {
+		sweptHeads = setToSlice(st.frontier)
+	}
+	e.recordFrontierAdvance(frontierCacheTransition{
+		objectId:  objectId,
+		before:    beforeStamp,
+		after:     st,
+		compacted: compacted,
+	}, sweptHeads, done && upTo == "")
 	return MarkResult{Removed: covered, Frontier: setToSlice(st.frontier), StateSeq: st.stateSeq}, done, nil
 }
 
@@ -894,6 +986,7 @@ func (e *Engine) ClearRecords(ctx context.Context, objectId string, recordIds []
 	if err != nil {
 		return err
 	}
+	beforeClear := makeStateStamp(st)
 	dirty := false
 	for _, en := range entries {
 		var kept []string
@@ -935,11 +1028,14 @@ func (e *Engine) ClearRecords(ctx context.Context, objectId string, recordIds []
 	if stateSeq > st.stateSeq {
 		st.stateSeq = stateSeq
 	}
-	return e.persistState(ctx, objectId, st)
+	if err = e.persistState(ctx, objectId, st); err != nil {
+		return err
+	}
+	e.syncStateStamp(objectId, beforeClear, st)
+	return nil
 }
 
-// UnreadEntries returns the object's current unread set, ascending by
-// versionId ("" upTo = all).
+// UnreadEntries returns the object's current unread set, ascending by versionId.
 func (e *Engine) UnreadEntries(ctx context.Context, objectId string) ([]Entry, uint64, error) {
 	if err := e.ready(); err != nil {
 		return nil, 0, err
@@ -989,6 +1085,9 @@ func (e *Engine) ChangedSince(ctx context.Context, since uint64, limit int) ([]O
 	if err := e.ready(); err != nil {
 		return nil, err
 	}
+	if since >= uint64(math.MaxInt) {
+		return nil, nil
+	}
 	filter := query.And{
 		query.Key{Path: []string{fSpace}, Filter: query.NewComp(query.CompOpEq, e.spaceId)},
 		query.Key{Path: []string{fStateSeq}, Filter: query.NewComp(query.CompOpGt, int(since))},
@@ -1027,7 +1126,7 @@ func (e *Engine) UnreadSince(ctx context.Context, since uint64, limit int) ([]En
 	if err := e.ready(); err != nil {
 		return nil, err
 	}
-	if since > math.MaxInt64 {
+	if since >= uint64(math.MaxInt) {
 		return nil, nil
 	}
 	it, err := e.unreadSinceQuery(since, limit).Iter(ctx)
@@ -1143,8 +1242,13 @@ func (e *Engine) MarkSeeded(ctx context.Context, objectId string) error {
 	if st.seeded {
 		return nil
 	}
+	beforeStamp := makeStateStamp(st)
 	st.seeded = true
-	return e.persistState(ctx, objectId, st)
+	if err := e.persistState(ctx, objectId, st); err != nil {
+		return err
+	}
+	e.syncStateStamp(objectId, beforeStamp, st)
+	return nil
 }
 
 // SeedFrontier performs first-sight seeding: sets the frontier to the
@@ -1165,6 +1269,7 @@ func (e *Engine) SeedFrontier(ctx context.Context, objectId string, heads []stri
 	if st.seeded {
 		return false, nil
 	}
+	beforeSeed := makeStateStamp(st)
 	entries, err := e.loadEntries(ctx, objectId, "")
 	if err != nil {
 		return false, err
@@ -1194,6 +1299,12 @@ func (e *Engine) SeedFrontier(ctx context.Context, objectId string, heads []stri
 	if err = e.persistState(ctx, objectId, st); err != nil {
 		return false, err
 	}
+	e.recordFrontierAdvance(frontierCacheTransition{
+		objectId:  objectId,
+		before:    beforeSeed,
+		after:     st,
+		compacted: true,
+	}, setToSlice(st.frontier), true)
 	return true, nil
 }
 
@@ -1222,10 +1333,15 @@ func (e *Engine) writeTx(ctx context.Context, fn func(txCtx context.Context) err
 		return err
 	}
 	if err = fn(tx.Context()); err != nil {
+		e.ClearCache()
 		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		e.ClearCache()
+		return err
+	}
+	return nil
 }
 
 func setToSlice(set map[string]struct{}) []string {

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 )
 
@@ -60,13 +61,32 @@ func gateChange(dataVersion string) *crdt.Change {
 	}
 }
 
+func runGate(ctx context.Context, gate object.ApplyGate, ch *crdt.Change, raw []byte) (bool, error) {
+	v, err := gate(ctx, ch, raw)
+	if err != nil {
+		return false, err
+	}
+	if v.Park {
+		if v.ParkInTx != nil {
+			if err := v.ParkInTx(ctx); err != nil {
+				return false, err
+			}
+		}
+		if v.OnParked != nil {
+			v.OnParked(ctx)
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
 // TestGate_Decision drives gateFor directly — the park-vs-pass logic
 // that TestGate_ParkAndDrain bypasses by calling Park/Drain by hand.
 func TestGate_Decision(t *testing.T) {
 	t.Run("unknown shortId parks the change", func(t *testing.T) {
 		ctx, store := gateStore(t)
 		gate := store.gateFor("obj-X", nil)
-		ok, err := gate(ctx, gateChange("typeT:sMissing"), []byte("payload"))
+		ok, err := runGate(ctx, gate, gateChange("typeT:sMissing"), []byte("payload"))
 		require.NoError(t, err)
 		assert.False(t, ok, "gate must not pass an unknown-version change")
 
@@ -81,7 +101,7 @@ func TestGate_Decision(t *testing.T) {
 		ctx, store := gateStore(t)
 		landShortId(t, ctx, store, "typeT", "sA")
 		gate := store.gateFor("obj-X", nil)
-		ok, err := gate(ctx, gateChange("typeT:sA"), []byte("payload"))
+		ok, err := runGate(ctx, gate, gateChange("typeT:sA"), []byte("payload"))
 		require.NoError(t, err)
 		assert.True(t, ok)
 		assert.Empty(t, countDetached(t, ctx, store))
@@ -91,7 +111,7 @@ func TestGate_Decision(t *testing.T) {
 		ctx, store := gateStore(t)
 		gate := store.gateFor("obj-X", nil)
 		// Handler-version strings (no colon) parse-fail → fail-open.
-		ok, err := gate(ctx, gateChange("systemPropertyHandler-v1"), []byte("payload"))
+		ok, err := runGate(ctx, gate, gateChange("systemPropertyHandler-v1"), []byte("payload"))
 		require.NoError(t, err)
 		assert.True(t, ok)
 		assert.Empty(t, countDetached(t, ctx, store))
@@ -102,7 +122,7 @@ func TestGate_Decision(t *testing.T) {
 		// the gate sees zero pairs and lets it through.
 		ctx, store := gateStore(t)
 		gate := store.gateFor("obj-X", nil)
-		ok, err := gate(ctx, gateChange(""), []byte("payload"))
+		ok, err := runGate(ctx, gate, gateChange(""), []byte("payload"))
 		require.NoError(t, err)
 		assert.True(t, ok)
 		assert.Empty(t, countDetached(t, ctx, store))
@@ -112,7 +132,7 @@ func TestGate_Decision(t *testing.T) {
 		ctx, store := gateStore(t)
 		landShortId(t, ctx, store, "typeT", "sA") // known
 		gate := store.gateFor("obj-X", nil)
-		ok, err := gate(ctx, gateChange("typeT:sA;typeU:sMissing"), []byte("payload"))
+		ok, err := runGate(ctx, gate, gateChange("typeT:sA;typeU:sMissing"), []byte("payload"))
 		require.NoError(t, err)
 		assert.False(t, ok)
 
@@ -209,7 +229,7 @@ func TestGate_FailedLookupParksTheChange(t *testing.T) {
 		ctx, store := gateStore(t)
 		failingLookups(t, ctx, store)
 		gate := store.gateFor("obj-X", nil)
-		ok, err := gate(ctx, gateChange("typeT:sA"), []byte("payload"))
+		ok, err := runGate(ctx, gate, gateChange("typeT:sA"), []byte("payload"))
 		require.NoError(t, err)
 		assert.False(t, ok)
 		rows := countDetached(t, ctx, store)
@@ -223,7 +243,7 @@ func TestGate_FailedLookupParksTheChange(t *testing.T) {
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
 		gate := store.gateFor("obj-X", nil)
-		ok, err := gate(cancelled, gateChange("typeT:sA"), []byte("payload"))
+		ok, err := runGate(cancelled, gate, gateChange("typeT:sA"), []byte("payload"))
 		require.Error(t, err)
 		assert.False(t, ok)
 		assert.Empty(t, countDetached(t, ctx, store))

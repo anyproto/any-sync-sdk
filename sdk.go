@@ -196,6 +196,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	if err := spaceobjects.ValidateExternalModules(cfg.Types, cfg.Modules); err != nil {
 		return nil, fmt.Errorf("anysyncsdk: %w", err)
 	}
+	if err := spaceobjects.ValidateDatasetVersions(cfg.DatasetVersions); err != nil {
+		return nil, fmt.Errorf("anysyncsdk: %w", err)
+	}
 
 	// any-sync stores its per-space state under <DataDir>/anysync (v1
 	// DB, owned by any-sync). The SDK's CRDT state lives at
@@ -233,7 +236,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 
 	tsp := techspace.New(app, db)
+	tsp.SetDatasetVersions(cfg.DatasetVersions)
 	spaces := spaceimpl.New(app, tsp, tsp, db, cfg.Types, cfg.Collections, cfg.Modules)
+	spaces.SetDatasetVersions(cfg.DatasetVersions)
 	// Per-space p2p advertising: the tech-space row's switch, on unless
 	// set off; the tech space itself never carries a device row (own
 	// devices come from the account record). Wired before tsp.Open loads
@@ -323,6 +328,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// route to the per-space Store. spaceimpl internally delegates
 	// the tech-space's own indexId back to techspace.
 	app.SetSpaceRegistry(spaces)
+	tsp.SetSweeper(spaces.Sweeper())
 
 	// A failed Open stops the space service's background loops, then
 	// any-sync, whose callbacks write sdk.db, and closes the db last.

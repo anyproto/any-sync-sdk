@@ -97,7 +97,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			s.releaseHistoryHandle(objectId)
 			s.stampPending.Delete(objectId)
 		},
-		ApplyGap: s.gaps != nil && s.gaps.Has(objectId),
+		ApplyGap: wasGapped,
 		OnGap: func(gap bool) {
 			if s.gaps == nil {
 				return

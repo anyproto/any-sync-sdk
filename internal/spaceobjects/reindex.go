@@ -610,9 +610,13 @@ func (s *Store) restoreLocalLeavesWith(ctx context.Context, obj *object.Object, 
 		seenAbsent := map[string]struct{}{}
 		for _, rej := range res.Rejections {
 			if errors.Is(rej.Err, crdt.ErrStrictSkipAbsent) {
-				if _, dup := seenAbsent[rej.RecordId]; !dup {
-					seenAbsent[rej.RecordId] = struct{}{}
-					absent = append(absent, byDatasetLeaves[dataset][rej.RecordId]...)
+				recId := rej.RecordId
+				if rej.RecordIndex >= 0 && rej.RecordIndex < len(records) {
+					recId = records[rej.RecordIndex].Id
+				}
+				if _, dup := seenAbsent[recId]; !dup {
+					seenAbsent[recId] = struct{}{}
+					absent = append(absent, byDatasetLeaves[dataset][recId]...)
 				}
 			}
 			storeLog.Warn("reindex: local value rejected",

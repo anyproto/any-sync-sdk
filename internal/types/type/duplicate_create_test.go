@@ -139,6 +139,7 @@ func TestPropertyHandler_ShortIdConvergenceAcrossTombstones(t *testing.T) {
 			DataVersion: typetype.HandlerVersion,
 			Records: []crdt.RecordChange{
 				{Id: "prop-new", Upsert: true, Ops: []crdt.Op{createOp()}},
+				{Id: "prop-absent", Ops: []crdt.Op{setMulti(arena, map[string]any{typetype.FieldName: "Ghost"})}},
 				{Id: "prop-old", Ops: []crdt.Op{{Type: crdt.OpDelete}}},
 			},
 		}

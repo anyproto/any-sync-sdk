@@ -278,7 +278,7 @@ func validateDatasetDefCreate(ops []crdt.Op) (string, error) {
 }
 
 func projectDatasetDefUpsertShortId(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) {
-	if !rec.Upsert {
+	if !rec.Upsert || sink.HasProjectedOnce(ShortIdsDataset) {
 		return
 	}
 	if defKind, err := validateDatasetDefCreate(rec.Ops); err == nil && defKind != DefKindIndex {

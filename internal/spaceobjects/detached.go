@@ -232,6 +232,16 @@ func (s *Store) ParkedObjects(ctx context.Context) (map[string]struct{}, error) 
 // skipped with the rest still visited). Stops early on fn returning
 // false.
 func (s *Store) IterDetached(ctx context.Context, fn func(row DetachedRow) bool) error {
+	return s.iterDetachedValues(ctx, func(v *anyenc.Value) bool {
+		row := decodeDetachedRow(v)
+		if row.ChangeId == "" {
+			return true
+		}
+		return fn(row)
+	})
+}
+
+func (s *Store) iterDetachedValues(ctx context.Context, fn func(v *anyenc.Value) bool) error {
 	coll, err := s.Detached(ctx)
 	if err != nil {
 		return err
@@ -246,11 +256,7 @@ func (s *Store) IterDetached(ctx context.Context, fn func(row DetachedRow) bool)
 		if err != nil {
 			continue
 		}
-		row := decodeDetachedRow(doc.Value())
-		if row.ChangeId == "" {
-			continue
-		}
-		if !fn(row) {
+		if !fn(doc.Value()) {
 			return nil
 		}
 	}
@@ -260,17 +266,29 @@ func (s *Store) IterDetached(ctx context.Context, fn func(row DetachedRow) bool)
 // decodeDetachedRow extracts a DetachedRow from the on-disk anyenc
 // value. Returns the zero value if the row is malformed.
 func decodeDetachedRow(v *anyenc.Value) DetachedRow {
+	row := decodeDetachedHeader(v)
+	if row.ChangeId == "" {
+		return DetachedRow{}
+	}
+	row.Payload = append([]byte(nil), v.GetBytes("payload")...)
+	return row
+}
+
+func decodeDetachedHeader(v *anyenc.Value) DetachedRow {
 	if v == nil {
 		return DetachedRow{}
 	}
+	id := v.GetString("id")
+	if id == "" {
+		return DetachedRow{}
+	}
 	row := DetachedRow{
-		ChangeId:  v.GetString("id"),
+		ChangeId:  id,
 		SpaceId:   v.GetString("spaceId"),
 		ObjectId:  v.GetString("objectId"),
 		AddSeq:    uint64(v.GetInt("addSeq")),
 		OrderId:   v.GetString("orderId"),
 		Timestamp: int64(v.GetInt("timestamp")),
-		Payload:   append([]byte(nil), v.GetBytes("payload")...),
 		Dataset:   v.GetString("dataset"),
 	}
 	if pending := v.GetArray("pending"); len(pending) > 0 {

@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
 const reindexNotes = "notes"
@@ -779,4 +780,136 @@ func (h hookBeforeCreateHandler) BeforeCreate(ctx *crdt.ChangeCtx, rec *crdt.Rec
 		h.fn()
 	}
 	return h.Handler.BeforeCreate(ctx, rec, sink)
+}
+
+func TestReindex_KeyedDatasetPreservesDeferredLocalLeafWhileCreateParked(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "keyed-local.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	sp := newScriptSpace()
+	const (
+		objId   = "obj-keyed-local"
+		typeId  = "type-keyed-local"
+		keyedDs = "keyed_notes"
+		shortId = "s-keyed"
+	)
+
+	keyedSchema := schema.Dataset{
+		IdRule: schema.IdUser,
+		Fields: []schema.Field{
+			{Id: "title", Schema: schema.Leaf(schema.KindString)},
+			{Id: "pin", Schema: schema.Leaf(schema.KindNumber), Scope: schema.ScopeLocal},
+		},
+	}
+	sh, err := crdt.NewSchemaHandler(keyedSchema)
+	require.NoError(t, err)
+
+	gaps := NewGapSet()
+	st := NewStore(StoreConfig{
+		DB:      db,
+		SpaceId: "spaceA",
+		SystemDatasets: []SystemDataset{{
+			DataVersion: "keyed-v1",
+			Reg:         crdt.HandlerReg{Name: keyedDs, Version: 1, Handler: sh, Schema: keyedSchema, Keyed: true},
+		}},
+	})
+	st.SetGapSet(gaps)
+	sp.serve(t, st)
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Materialize r1 via a known DataVersion, write local pin=9, then replace the DAG change's DataVersion so Reindex parks the create.
+	a := &anyenc.Arena{}
+	p := a.NewObject()
+	p.Set("title", a.NewString("note-1"))
+	dv := types.EncodeDataVersion([]types.DataVersionPair{{TypeId: typeId, ShortId: shortId}})
+	shortColl, err := db.Collection(ctx, typeId+"_"+typetype.ShortIdsDataset)
+	require.NoError(t, err)
+	require.NoError(t, shortColl.UpsertOne(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%q,"_ver":{"id":"v1"}}`, shortId))))
+
+	tree := sp.tree(objId)
+	tree.add(t, crdt.Change{
+		ChangeId: "c-keyed-1", Dataset: keyedDs, DataVersion: dv,
+		Records: []crdt.RecordChange{{Id: "r1", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: p}}}},
+	})
+
+	obj, err := st.Get(ctx, objId)
+	require.NoError(t, err)
+	_, err = obj.LocalSet(ctx, crdt.Change{
+		Dataset: keyedDs, DataVersion: "keyed-v1",
+		Records: []crdt.RecordChange{{
+			Id:  "r1",
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"pin"}, Payload: a.NewNumberInt(9)}},
+		}},
+	})
+	require.NoError(t, err)
+
+	// Drop shortId so Reindex parks c-keyed-1 and defers pin=9 as ErrStrictSkipAbsent.
+	require.NoError(t, shortColl.DeleteId(ctx, shortId))
+	require.NoError(t, st.Reindex(ctx, objId))
+	require.Len(t, countDetached(t, ctx, st), 1)
+	deferred, err := crdt.ReadReindexLocalLeaves(ctx, db, objId)
+	require.NoError(t, err)
+	require.Len(t, deferred, 1, "keyed dataset local leaf must stay deferred while create is parked")
+	assert.Equal(t, "r1", deferred[0].RecordId)
+
+	// Restore shortId and Drain: both the parked create and deferred local pin=9 land.
+	require.NoError(t, shortColl.UpsertOne(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%q,"_ver":{"id":"v1"}}`, shortId))))
+	require.NoError(t, st.Drain(ctx))
+
+	objAfter, err := st.Get(ctx, objId)
+	require.NoError(t, err)
+	rec := objAfter.Controller().Get(ctx, keyedDs, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "note-1", rec.GetString("title"))
+	assert.Equal(t, 9, rec.GetInt("pin"))
+	deferred, err = crdt.ReadReindexLocalLeaves(ctx, db, objId)
+	require.NoError(t, err)
+	assert.Empty(t, deferred)
+}
+
+type failOnceWriteTxDB struct {
+	anystore.DB
+	failErr error
+}
+
+func (f *failOnceWriteTxDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
+	if f.failErr != nil {
+		err := f.failErr
+		f.failErr = nil
+		return nil, err
+	}
+	return f.DB.WriteTx(ctx)
+}
+
+func TestReindex_FailedPrepareDoesNotStickApplyGap(t *testing.T) {
+	env := newLoadEnv(t, "devA")
+	s1 := env.open(t, "sdk", 1)
+	objectId, _ := s1.createWithHistory(1)
+	require.False(t, s1.st.gaps.Has(objectId))
+	s1.close()
+
+	rawDB, err := anystore.Open(env.ctx, filepath.Join(env.dir, "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	fdb := &failOnceWriteTxDB{DB: rawDB}
+	closedSweeper := NewReindexSweeperWithWorkers(1)
+	_ = closedSweeper.Close()
+	st := NewStore(StoreConfig{
+		App: env.app, DB: fdb, SignKey: env.signKey, SpaceId: env.spaceId,
+		Alloc: object.NewVersionAllocator(""), ExtTypes: ltTypes(2, env.probe),
+		Sweeper: closedSweeper,
+	})
+	t.Cleanup(func() { _ = st.Close() })
+	require.NoError(t, st.EnsureApplySeq(env.ctx))
+
+	gaps := NewGapSet()
+	st.SetGapSet(gaps)
+	fdb.failErr = fmt.Errorf("simulated ResetForReindexWith write tx failure")
+
+	_, err = st.Get(env.ctx, objectId)
+	require.Error(t, err)
+	assert.False(t, gaps.Has(objectId), "failed pre-rewind loadObject must restore clean GapSet state")
 }

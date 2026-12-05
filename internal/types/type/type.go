@@ -271,7 +271,7 @@ func validatePropertyCreate(ops []crdt.Op) (string, error) {
 }
 
 func projectPropertyUpsertShortId(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) {
-	if !rec.Upsert {
+	if !rec.Upsert || sink.HasProjectedOnce(ShortIdsDataset) {
 		return
 	}
 	if kindLabel, err := validatePropertyCreate(rec.Ops); err == nil {

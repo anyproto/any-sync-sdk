@@ -236,6 +236,27 @@ func GetRecordVersion(record *anyenc.Value, path ...string) VersionId {
 	return wrapVer(record.Get(VersionsKey)).get(path)
 }
 
+// HasExplicitRecordVersion reports whether record._ver carries an explicit entry for path without inheriting from root "*".
+func HasExplicitRecordVersion(record *anyenc.Value, path ...string) bool {
+	if record == nil || len(path) == 0 {
+		return false
+	}
+	cur := wrapVer(record.Get(VersionsKey))
+	for i, key := range path {
+		if i > 0 && cur.kind() == verScalar {
+			return cur.scalar() != ""
+		}
+		if cur.kind() != verMap {
+			return false
+		}
+		cur = cur.child(key)
+		if cur.kind() == verEmpty {
+			return false
+		}
+	}
+	return cur.max() != ""
+}
+
 // getVersion resolves path under node to the max subtree version or nearest defaultKey.
 func getVersion(node *anyenc.Value, path []string) VersionId {
 	return wrapVer(node).get(path)

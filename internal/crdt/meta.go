@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -57,11 +58,7 @@ const (
 	// consumer uses to detect a renumbered applySeq axis and full-reindex.
 	metaGenerationKey = "gen"
 
-	// metaReindexLocalKey holds the local-scope leaves captured for a
-	// re-index that has not finished restoring them (reindex.go). Written
-	// in the same upsert as the watermark rewind, cleared by
-	// PersistVersions once the leaves are back — while it is present the
-	// object's rebuild is in flight and the next load resumes it.
+	// metaReindexLocalKey is the legacy inline local-leaf array on _meta (read for pre-chunk upgrade safety and cleared on PersistVersions; new writes store chunks in _reindex_local).
 	metaReindexLocalKey = "rl"
 
 	// spaceMetaKeyPrefix namespaces space-scoped rows inside the same
@@ -362,6 +359,9 @@ type ChangedObjectsQuery struct {
 // QueryChangedObjects returns objects in q.SpaceId with applySeq > q.Since in ascending order.
 // Page with the last ApplySeq; space: rows are excluded.
 func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q ChangedObjectsQuery) ([]ObjectSeq, error) {
+	if q.Since >= uint64(math.MaxInt) {
+		return nil, nil
+	}
 	filter := query.And{
 		query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, q.SpaceId)},
 		query.Key{Path: []string{metaApplySeqKey}, Filter: query.NewComp(query.CompOpGt, int(q.Since))},
@@ -526,18 +526,18 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	c.maxAddSeq = row.MaxAddSeq
 	c.maxApplySeq = row.MaxApplySeq
 	c.replayWindow = cloneReplayWindow(row.Window)
-	if row.ReindexPending {
+	if !row.Deleted && (row.ReindexPending || len(row.ReindexLeaves) > 0) {
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
-		if len(row.ReindexLeaves) > 0 {
-			c.reindexLeaves = row.ReindexLeaves
-		} else if c.db != nil {
-			leaves, lerr := ReadReindexLocalLeaves(ctx, c.db, c.objectId)
+		var chunkLeaves []LocalLeaf
+		if c.db != nil {
+			var lerr error
+			chunkLeaves, lerr = ReadReindexLocalLeaves(ctx, c.db, c.objectId)
 			if lerr != nil {
 				return nil, lerr
 			}
-			c.reindexLeaves = leaves
 		}
+		c.reindexLeaves = MergeLocalLeaves(row.ReindexLeaves, chunkLeaves)
 	}
 	return row.HandlerVersions, nil
 }

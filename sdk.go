@@ -328,6 +328,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// route to the per-space Store. spaceimpl internally delegates
 	// the tech-space's own indexId back to techspace.
 	app.SetSpaceRegistry(spaces)
+	tsp.SetSweeper(spaces.Sweeper())
 
 	// A failed Open stops the space service's background loops, then
 	// any-sync, whose callbacks write sdk.db, and closes the db last.

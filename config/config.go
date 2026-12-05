@@ -69,7 +69,10 @@ type Config struct {
 	// module only.
 	Modules []handler.Module
 
-	// DatasetVersions overrides consumer handler versions for named runtime datasets, bundle ids, or type xkeys.
+	// DatasetVersions overrides consumer handler versions (1..1000) for runtime
+	// catalog datasets across regular and tech spaces, matched in precedence
+	// order: "<typeId>_<key>", "<bundleId>:<key>", "<bundleId>", "<xkey>:<key>",
+	// "<xkey>", then bare "<key>" (which matches that dataset key on every type).
 	DatasetVersions map[string]int
 }
 

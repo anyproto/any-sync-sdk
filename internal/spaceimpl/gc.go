@@ -221,7 +221,38 @@ func (s *Service) sweepOrphans(ctx context.Context, liveSpaces, deadSpaces map[s
 			zap.Int("spaces", len(sweptSpaces)),
 			zap.Int("objects", len(sweptObjects)))
 	}
+	s.sweepOrphanReindexLocal(ctx, metaColl, keptSpaces)
 	return nil
+}
+
+func (s *Service) sweepOrphanReindexLocal(ctx context.Context, metaColl anystore.Collection, keptSpaces map[string]struct{}) {
+	owners, err := crdt.ReindexLocalOwners(ctx, s.db)
+	if err != nil {
+		gcLog.Warn("scan orphan reindex local", zap.Error(err))
+		return
+	}
+	if len(owners) == 0 {
+		return
+	}
+	tx, err := s.db.ReadTx(ctx)
+	if err != nil {
+		gcLog.Warn("orphan reindex local read tx", zap.Error(err))
+		return
+	}
+	rosters := newRosterCache(s.db, keptSpaces)
+	parser := &anyenc.Parser{}
+	var dead []string
+	for _, owner := range owners {
+		if isDead, _ := objectDead(tx.Context(), parser, metaColl, rosters, owner, keptSpaces); isDead {
+			dead = append(dead, owner)
+		}
+	}
+	_ = tx.Commit()
+	if len(dead) > 0 {
+		if perr := crdt.PurgeObjectReindexLocal(ctx, s.db, dead...); perr != nil {
+			gcLog.Warn("purge orphan reindex local", zap.Error(perr))
+		}
+	}
 }
 
 // deadObjects decides every object owner's fate in one read

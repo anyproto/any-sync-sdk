@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -24,12 +25,11 @@ var reindexLocalIndexes = []anystore.IndexInfo{
 
 // Re-index detection.
 //
-// Every apply persists dataset→handler version onto the object's _meta
-// row (PersistMeta). A handler whose compiled-in logic changes bumps its
-// HandlerReg.Version; the next construction sees the stored version
-// differ and reports the dataset stale, which is the store's cue to wipe
-// the object's materialized rows and replay its tree (see
-// spaceobjects/reindex.go).
+// Each apply stamps the touched datasets' registered versions onto the
+// object's _meta.hv map (datasets the object never touched are omitted).
+// When a handler's compiled-in or configured version changes, the next
+// construction reports touched datasets stale so the store captures local
+// leaves into _reindex_local, wipes materialized rows, and replays the tree.
 //
 // The wire DataVersion peers gate against is a different counter and must
 // NOT be used for this: bumping it parks the dataset's changes on every
@@ -95,12 +95,13 @@ func (c *Controller) StaleDatasets() []string {
 	return c.staleDatasets
 }
 
-// LocalLeaf is one local-scope value captured before a rebuild's wipe.
+// LocalLeaf is one local-scope value captured before a rebuild's wipe; Upsert is set when the pre-wipe row held only local and system fields.
 type LocalLeaf struct {
 	Dataset  string
 	RecordId string
 	Path     []string
 	Value    []byte
+	Version  string
 	Upsert   bool
 }
 
@@ -110,6 +111,7 @@ const (
 	leafRecordIdKey = "r"
 	leafPathKey     = "p"
 	leafValueKey    = "v"
+	leafVersionKey  = "ver"
 	leafUpsertKey   = "u"
 	leafItemsKey    = "l"
 )
@@ -131,6 +133,9 @@ func encodeLocalLeaves(a *anyenc.Arena, leaves []LocalLeaf) *anyenc.Value {
 		}
 		item.Set(leafPathKey, path)
 		item.Set(leafValueKey, val)
+		if leaf.Version != "" {
+			item.Set(leafVersionKey, a.NewString(leaf.Version))
+		}
 		if leaf.Upsert {
 			item.Set(leafUpsertKey, a.NewTrue())
 		}
@@ -155,6 +160,7 @@ func decodeLocalLeaves(v *anyenc.Value) []LocalLeaf {
 			Dataset:  item.GetString(leafDatasetKey),
 			RecordId: item.GetString(leafRecordIdKey),
 			Value:    val.MarshalTo(nil),
+			Version:  item.GetString(leafVersionKey),
 			Upsert:   item.GetBool(leafUpsertKey),
 		}
 		for _, seg := range item.GetArray(leafPathKey) {
@@ -180,6 +186,7 @@ func filterReadableLeaves(leaves []LocalLeaf) []LocalLeaf {
 				Dataset:  leaf.Dataset,
 				RecordId: leaf.RecordId,
 				Value:    append([]byte(nil), leaf.Value...),
+				Version:  leaf.Version,
 				Upsert:   leaf.Upsert,
 			}
 			if len(leaf.Path) > 0 {
@@ -215,29 +222,225 @@ func openReindexLocalForWrite(ctx context.Context, db anystore.DB, create bool) 
 }
 
 func (c *Controller) writeReindexLocalInTx(txCtx context.Context, coll anystore.Collection, leaves []LocalLeaf) error {
+	return writeReindexLocalRowsInTx(txCtx, coll, reindexLocalWrite{
+		objectId: c.objectId,
+		spaceId:  c.spaceId,
+		leaves:   leaves,
+	})
+}
+
+func (c *Controller) pruneReindexLocalInTx(txCtx context.Context, ch Change, recordIds []string) error {
+	if c == nil || c.db == nil || c.objectId == "" || len(ch.Records) == 0 {
+		return nil
+	}
+	coll, err := openReindexLocalForWrite(txCtx, c.db, false)
+	if err != nil || coll == nil {
+		return err
+	}
+	existing, err := readReindexLocalInColl(txCtx, coll, c.objectId)
+	if err != nil || len(existing) == 0 {
+		return err
+	}
+	type touchedPath struct {
+		recordId string
+		path     []string
+	}
+	var touched []touchedPath
+	for i, rc := range ch.Records {
+		if i >= len(recordIds) {
+			break
+		}
+		if recordIds[i] == "" {
+			continue
+		}
+		recId := recordIds[i]
+		if c.IsShared(ch.Dataset) {
+			recId = c.objectId
+		}
+		for _, op := range rc.Ops {
+			if op.Type == OpDelete {
+				touched = append(touched, touchedPath{recordId: recId})
+				continue
+			}
+			if len(op.Path) > 0 {
+				touched = append(touched, touchedPath{recordId: recId, path: op.Path})
+				continue
+			}
+			if op.Payload != nil && op.Payload.Type() == anyenc.TypeObject {
+				obj, _ := op.Payload.Object()
+				obj.Visit(func(k []byte, _ *anyenc.Value) {
+					touched = append(touched, touchedPath{recordId: recId, path: strings.Split(string(k), ".")})
+				})
+			}
+		}
+	}
+	if len(touched) == 0 {
+		return nil
+	}
+	kept := make([]LocalLeaf, 0, len(existing))
+	for _, leaf := range existing {
+		if leaf.Dataset != ch.Dataset {
+			kept = append(kept, leaf)
+			continue
+		}
+		drop := false
+		for _, tp := range touched {
+			if tp.recordId == leaf.RecordId && (len(tp.path) == 0 || pathsOverlap(leaf.Path, tp.path)) {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			kept = append(kept, leaf)
+		}
+	}
+	if len(kept) == len(existing) {
+		return nil
+	}
+	return c.writeReindexLocalInTx(txCtx, coll, kept)
+}
+
+func pathsOverlap(a, b []string) bool {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type reindexLocalWrite struct {
+	objectId string
+	spaceId  string
+	leaves   []LocalLeaf
+}
+
+func writeReindexLocalRowsInTx(txCtx context.Context, coll anystore.Collection, w reindexLocalWrite) error {
 	if coll == nil {
 		return nil
 	}
-	if _, err := coll.Find(reindexLocalObjectFilter(c.objectId)).Delete(txCtx); err != nil {
+	if _, err := coll.Find(reindexLocalObjectFilter(w.objectId)).Delete(txCtx); err != nil {
 		return err
 	}
-	for start, chunk := 0, 0; start < len(leaves); start, chunk = start+reindexLocalChunkSize, chunk+1 {
+	for start, chunk := 0, 0; start < len(w.leaves); start, chunk = start+reindexLocalChunkSize, chunk+1 {
 		end := start + reindexLocalChunkSize
-		if end > len(leaves) {
-			end = len(leaves)
+		if end > len(w.leaves) {
+			end = len(w.leaves)
 		}
 		a := &anyenc.Arena{}
 		doc := a.NewObject()
-		doc.Set(IdField, a.NewString(fmt.Sprintf("%s %08d", c.objectId, chunk)))
-		if c.spaceId != "" {
-			doc.Set(metaSpaceIdKey, a.NewString(c.spaceId))
+		doc.Set(IdField, a.NewString(fmt.Sprintf("%s %08d", w.objectId, chunk)))
+		if w.spaceId != "" {
+			doc.Set(metaSpaceIdKey, a.NewString(w.spaceId))
 		}
-		doc.Set(leafItemsKey, encodeLocalLeaves(a, leaves[start:end]))
+		doc.Set(leafItemsKey, encodeLocalLeaves(a, w.leaves[start:end]))
 		if err := coll.UpsertOne(txCtx, doc); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// MergeLocalLeaves combines earlier deferred leaves with freshly captured leaves; fresh values win on matching (Dataset, RecordId, Path).
+func MergeLocalLeaves(base, fresh []LocalLeaf) []LocalLeaf {
+	if len(base) == 0 && len(fresh) == 0 {
+		return nil
+	}
+	cleanBase := filterReadableLeaves(base)
+	cleanFresh := filterReadableLeaves(fresh)
+	if len(cleanBase) == 0 && len(cleanFresh) == 0 {
+		return nil
+	}
+	keyOf := func(l LocalLeaf) string {
+		return l.Dataset + "\x00" + l.RecordId + "\x00" + strings.Join(l.Path, "\x00")
+	}
+	out := make([]LocalLeaf, 0, len(cleanBase)+len(cleanFresh))
+	pos := make(map[string]int, len(cleanBase)+len(cleanFresh))
+	appendDedup := func(list []LocalLeaf) {
+		for _, l := range list {
+			k := keyOf(l)
+			if i, ok := pos[k]; ok {
+				l.Upsert = l.Upsert || out[i].Upsert
+				out[i] = l
+				continue
+			}
+			pos[k] = len(out)
+			out = append(out, l)
+		}
+	}
+	appendDedup(cleanBase)
+	appendDedup(cleanFresh)
+	return out
+}
+
+// ReindexLocalBatch groups an object's local leaves for WriteReindexLocalLeaves.
+type ReindexLocalBatch struct {
+	ObjectId string
+	SpaceId  string
+	Leaves   []LocalLeaf
+}
+
+// WriteReindexLocalLeaves replaces batch.ObjectId's _reindex_local chunks with batch.Leaves (deleting all chunks when empty).
+func WriteReindexLocalLeaves(ctx context.Context, db anystore.DB, batch ReindexLocalBatch) error {
+	clean := filterReadableLeaves(batch.Leaves)
+	coll, err := openReindexLocalForWrite(ctx, db, len(clean) > 0)
+	if err != nil || coll == nil {
+		return err
+	}
+	tx, err := db.WriteTx(ctx)
+	if err != nil {
+		return err
+	}
+	if err := writeReindexLocalRowsInTx(tx.Context(), coll, reindexLocalWrite{
+		objectId: batch.ObjectId,
+		spaceId:  batch.SpaceId,
+		leaves:   clean,
+	}); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// WriteReindexLocalIfIdle updates batch.ObjectId's _reindex_local chunks only if _meta does not mark the object deleted or mid-rebuild.
+func WriteReindexLocalIfIdle(ctx context.Context, db anystore.DB, metaColl anystore.Collection, batch ReindexLocalBatch) (bool, error) {
+	clean := filterReadableLeaves(batch.Leaves)
+	coll, err := openReindexLocalForWrite(ctx, db, len(clean) > 0)
+	if err != nil || coll == nil {
+		return coll != nil, err
+	}
+	tx, err := db.WriteTx(ctx)
+	if err != nil {
+		return false, err
+	}
+	txCtx := tx.Context()
+	if metaColl != nil {
+		row, ok, merr := ReadMetaRow(txCtx, metaColl, batch.ObjectId)
+		if merr != nil {
+			_ = tx.Rollback()
+			return false, merr
+		}
+		if ok && (row.ReindexPending || row.Deleted || len(row.ReindexLeaves) > 0) {
+			_ = tx.Rollback()
+			return false, nil
+		}
+	}
+	if err := writeReindexLocalRowsInTx(txCtx, coll, reindexLocalWrite{
+		objectId: batch.ObjectId,
+		spaceId:  batch.SpaceId,
+		leaves:   clean,
+	}); err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ReadReindexLocalLeaves reads all captured local-leaf chunks for objectId from _reindex_local.
@@ -246,6 +449,10 @@ func ReadReindexLocalLeaves(ctx context.Context, db anystore.DB, objectId string
 	if err != nil || coll == nil {
 		return nil, err
 	}
+	return readReindexLocalInColl(ctx, coll, objectId)
+}
+
+func readReindexLocalInColl(ctx context.Context, coll anystore.Collection, objectId string) ([]LocalLeaf, error) {
 	iter, err := coll.Find(reindexLocalObjectFilter(objectId)).Sort(IdField).Iter(ctx)
 	if err != nil {
 		return nil, err
@@ -263,6 +470,51 @@ func ReadReindexLocalLeaves(ctx context.Context, db anystore.DB, objectId string
 }
 
 const reindexLocalPurgeChunk = 256
+
+// PurgeObjectReindexLocalInTx deletes objectId's _reindex_local chunk rows inside the caller's WriteTx.
+func PurgeObjectReindexLocalInTx(txCtx context.Context, db anystore.DB, objectId string) error {
+	if objectId == "" {
+		return nil
+	}
+	coll, err := openReindexLocalForWrite(txCtx, db, false)
+	if err != nil || coll == nil {
+		return err
+	}
+	_, err = coll.Find(reindexLocalObjectFilter(objectId)).Delete(txCtx)
+	return err
+}
+
+// ReindexLocalOwners returns distinct objectIds that currently have rows in _reindex_local.
+func ReindexLocalOwners(ctx context.Context, db anystore.DB) ([]string, error) {
+	coll, err := openReindexLocalForWrite(ctx, db, false)
+	if err != nil || coll == nil {
+		return nil, err
+	}
+	iter, err := coll.Find(nil).Sort(IdField).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var owners []string
+	var last string
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, derr
+		}
+		id := doc.Value().GetString(IdField)
+		sep := strings.LastIndexByte(id, ' ')
+		if sep <= 0 {
+			continue
+		}
+		owner := id[:sep]
+		if owner != last {
+			owners = append(owners, owner)
+			last = owner
+		}
+	}
+	return owners, iter.Err()
+}
 
 // PurgeObjectReindexLocal deletes all _reindex_local chunk rows for the given objectIds in bounded transactions.
 func PurgeObjectReindexLocal(ctx context.Context, db anystore.DB, objectIds ...string) error {
@@ -308,14 +560,59 @@ func PurgeSpaceReindexLocal(ctx context.Context, db anystore.DB, spaceId string,
 	var firstErr error
 	if spaceId != "" {
 		filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
-		if _, derr := coll.Find(filter).Delete(ctx); derr != nil {
-			firstErr = derr
+		for {
+			ids, ierr := reindexLocalChunkIds(ctx, coll, filter)
+			if ierr != nil {
+				firstErr = ierr
+				break
+			}
+			if len(ids) == 0 {
+				break
+			}
+			if derr := deleteReindexLocalDocIds(ctx, db, coll, ids); derr != nil {
+				firstErr = derr
+				break
+			}
 		}
 	}
 	if perr := PurgeObjectReindexLocal(ctx, db, objectIds...); perr != nil && firstErr == nil {
 		firstErr = perr
 	}
 	return firstErr
+}
+
+func reindexLocalChunkIds(ctx context.Context, coll anystore.Collection, filter query.Filter) ([]string, error) {
+	iter, err := coll.Find(filter).Limit(reindexLocalPurgeChunk).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var ids []string
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, derr
+		}
+		if id := doc.Value().GetString(IdField); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids, iter.Err()
+}
+
+func deleteReindexLocalDocIds(ctx context.Context, db anystore.DB, coll anystore.Collection, ids []string) error {
+	tx, err := db.WriteTx(ctx)
+	if err != nil {
+		return err
+	}
+	txCtx := tx.Context()
+	for _, id := range ids {
+		if derr := coll.DeleteId(txCtx, id); derr != nil && !errors.Is(derr, anystore.ErrDocNotFound) {
+			_ = tx.Rollback()
+			return derr
+		}
+	}
+	return tx.Commit()
 }
 
 // ReindexPending reports whether a rebuild of this object was started and awaits PersistVersions.
@@ -339,6 +636,7 @@ func (c *Controller) ReindexLocalLeaves() []LocalLeaf {
 			Dataset:  l.Dataset,
 			RecordId: l.RecordId,
 			Value:    append([]byte(nil), l.Value...),
+			Version:  l.Version,
 			Upsert:   l.Upsert,
 		}
 		if len(l.Path) > 0 {
@@ -401,18 +699,30 @@ func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf
 
 // MarkReindexWiped records that wipeMaterialized completed and clears pre-wipe handler versions.
 func (c *Controller) MarkReindexWiped(ctx context.Context) error {
+	return c.MarkReindexWipedWithPreserved(ctx, nil)
+}
+
+// MarkReindexWipedWithPreserved records wipe completion while marking preserved unregistered datasets at version 0 so they rebuild once registered.
+func (c *Controller) MarkReindexWipedWithPreserved(ctx context.Context, preserved []string) error {
+	nextHV := make(map[string]int, len(preserved))
+	for _, ds := range preserved {
+		if ds != "" {
+			nextHV[ds] = 0
+		}
+	}
 	if err := WriteMetaRow(ctx, c.metaColl, MetaWrite{
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
 		MaxApplySeq:     c.maxApplySeq,
 		Window:          c.replayWindow,
+		HandlerVersions: nextHV,
 		ReplaceVersions: true,
 		ReindexState:    ReindexMetaWiped,
 	}); err != nil {
 		return err
 	}
-	c.touchedVersions = make(map[string]int)
+	c.touchedVersions = nextHV
 	c.reindexPending = true
 	c.reindexWiped = true
 	return nil
@@ -420,7 +730,13 @@ func (c *Controller) MarkReindexWiped(ctx context.Context) error {
 
 // PersistVersions stamps current watermarks and touched handler versions and clears the in-flight rebuild state.
 func (c *Controller) PersistVersions(ctx context.Context) error {
-	localColl, err := openReindexLocalForWrite(ctx, c.db, false)
+	return c.PersistVersionsWithDeferred(ctx, nil)
+}
+
+// PersistVersionsWithDeferred stamps watermarks and touched handler versions, clears rp/rw, and retains only deferred local leaves.
+func (c *Controller) PersistVersionsWithDeferred(ctx context.Context, deferred []LocalLeaf) error {
+	clean := filterReadableLeaves(deferred)
+	localColl, err := openReindexLocalForWrite(ctx, c.db, len(clean) > 0)
 	if err != nil {
 		return fmt.Errorf("crdt: open reindex local: %w", err)
 	}
@@ -429,11 +745,9 @@ func (c *Controller) PersistVersions(ctx context.Context) error {
 		return fmt.Errorf("crdt: begin persist versions tx: %w", err)
 	}
 	txCtx := tx.Context()
-	if localColl != nil {
-		if _, err := localColl.Find(reindexLocalObjectFilter(c.objectId)).Delete(txCtx); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("crdt: clear reindex local: %w", err)
-		}
+	if err := c.writeReindexLocalInTx(txCtx, localColl, clean); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("crdt: update reindex local: %w", err)
 	}
 	if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 		ObjectId:        c.objectId,
@@ -515,7 +829,7 @@ func StaleObjects(ctx context.Context, coll anystore.Collection, spaceId string,
 		if v.GetBool(metaDeletedKey) {
 			continue
 		}
-		if v.GetBool(metaReindexPendingKey) || v.Get(metaReindexLocalKey) != nil {
+		if v.GetBool(metaReindexPendingKey) || v.Get(metaReindexLocalKey) != nil || v.Get(metaReplayWindowKey) != nil {
 			out = append(out, v.GetString(IdField))
 			continue
 		}

@@ -398,6 +398,12 @@ func TestLoad_InterruptedBatchReplaysTheRest(t *testing.T) {
 
 		env = env.killedLoad(t, ltKill{DB: "subject", ObjectId: id, Version: 1, At: ltBatchK + 1})
 		s := env.open(t, "subject", 1)
+		mid := s.state(id)
+		assert.Equal(t, ltGroupRecords(0, ltBatchK), ltRowIds(mid.rows))
+		assert.Zero(t, mid.addSeq)
+		assert.Zero(t, mid.historyRows)
+		assert.True(t, mid.stale)
+
 		s.get(id)
 		applies, _ := env.probe.snapshot()
 		assert.Equal(t, ltOnce(g.changeIds[ltBatchK:]), applies)

@@ -274,7 +274,10 @@ type Space interface {
 	// gate (CheckRefs).
 	TreeHeads(ctx context.Context) ([]TreeHeads, error)
 
-	// Reindex forces a whole-object rebuild of objectId from its DAG while preserving local-scope values.
+	// Reindex blocks while rebuilding objectId's materialized rows from its DAG,
+	// preserving local-scope fields (account-scope mirror values re-project
+	// asynchronously; returns ErrSpaceClosed, ErrObjectNotFound, or ctx errors,
+	// with cancelled in-flight rebuilds finished in the background).
 	Reindex(ctx context.Context, objectId string) error
 }
 

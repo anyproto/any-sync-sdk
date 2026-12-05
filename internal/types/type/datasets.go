@@ -55,12 +55,10 @@ const DatasetDefsHandlerVersion = "typeDatasetHandler-v1"
 // is gone — the collection is computed at compile.
 //
 // Index records (`def: index`) moved no version: a build that predates
-// them drops them at apply, and recovering them on such a device after
-// its upgrade would cost a rebuild of every object on every device — the
-// `datasets` handler is registered on every controller, so its version
-// is stored on every object's _meta row. Such a device holds no index
-// until its type object is next rebuilt; an index changes no apply
-// verdict, so nothing else differs.
+// them drops them at apply, and recovering them on upgrade rebuilds every
+// type object touching `datasets` (where `hv["datasets"]` is stored).
+// Such a device holds no index until its type object is next rebuilt;
+// an index changes no apply verdict, so nothing else differs.
 const DatasetDefsLocalVersion = 4
 
 // Discriminator values of the pinned `def` field.

@@ -1388,8 +1388,15 @@ func (s *Store) controllerStaleFor(ctrl *crdt.Controller, dataset string) bool {
 		return true
 	}
 	rev := ctrl.DatasetSchemaRev(dataset)
-	if ds, ok := s.catalog.lookup(dataset); ok {
-		return rev != ds.SchemaRev
+	snap := s.catalog.snapshot()
+	if ds, ok := snap.byName[dataset]; ok {
+		if rev != ds.SchemaRev {
+			return true
+		}
+		if reg, rok := snap.regs[dataset]; rok {
+			return ctrl.DatasetVersion(dataset) != crdt.NormalizedVersion(reg.Version)
+		}
+		return false
 	}
 	// Rev-tracked (runtime-registered) but absent from the catalog:
 	// the definition was removed since this controller was built.

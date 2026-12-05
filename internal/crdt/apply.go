@@ -431,6 +431,11 @@ func cloneInto(arena *anyenc.Arena, v *anyenc.Value) *anyenc.Value {
 	return anyencutil.Copy(arena, v)
 }
 
+// HasDelete reports whether any op in ops is OpDelete.
+func HasDelete(ops []Op) bool {
+	return hasDelete(ops)
+}
+
 // hasDelete returns true if any op in the list is OpDelete.
 func hasDelete(ops []Op) bool {
 	for _, op := range ops {

@@ -142,7 +142,9 @@ const HandlerVersion = "typePropertyHandler-v1"
 // v2: `datetime` is a kind, and the date formats accept it.
 // v3: the typed `format` object is gone (no format→kind coupling, no
 // pinned `format.type`); `x-format` must be an object, created whole.
-const PropertyHandlerLocalVersion = 3
+// v4: tombstoned records project shortIds for absorbed deletes and
+// duplicate creates so shortIds converge across replay orders.
+const PropertyHandlerLocalVersion = 4
 
 // Property-record field names. The shape is hardcoded in Go (no JSON
 // Schema applies on this dataset — see
@@ -240,24 +242,41 @@ func (PropertyHandler) Init(_ context.Context) error { return nil }
 // change's VersionId — same versionId as the property record itself,
 // so the gate is consistent.
 func (PropertyHandler) BeforeCreate(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
-	kindLabel, ok := extractKind(rec.Ops)
-	if !ok {
-		return fmt.Errorf("%w: %w", crdt.ErrValidation, ErrMissingKind)
-	}
-	if _, ok := schema.ParseKind(kindLabel); !ok {
-		return fmt.Errorf("%w: unsupported kind %q", crdt.ErrValidation, kindLabel)
-	}
-	if scopeLabel, present := extractField(rec.Ops, FieldScope); present {
-		sc, known := schema.ParseScope(scopeLabel)
-		if !known || sc == schema.ScopeDerived {
-			return fmt.Errorf("%w: %w (got %q)", crdt.ErrValidation, ErrBadScope, scopeLabel)
-		}
-	}
-	if err := validateXFormatCreate(rec.Ops); err != nil {
+	kindLabel, err := validatePropertyCreate(rec.Ops)
+	if err != nil {
 		return err
 	}
-	sink.Project(ShortIdsDataset, shortIdRow(ctx.Change.ChangeId, rec.Id, kindLabel))
+	sink.ProjectOnce(ShortIdsDataset, shortIdRow(ctx.Change.ChangeId, rec.Id, kindLabel))
 	return nil
+}
+
+func validatePropertyCreate(ops []crdt.Op) (string, error) {
+	kindLabel, ok := extractKind(ops)
+	if !ok {
+		return "", fmt.Errorf("%w: %w", crdt.ErrValidation, ErrMissingKind)
+	}
+	if _, ok := schema.ParseKind(kindLabel); !ok {
+		return "", fmt.Errorf("%w: unsupported kind %q", crdt.ErrValidation, kindLabel)
+	}
+	if scopeLabel, present := extractField(ops, FieldScope); present {
+		sc, known := schema.ParseScope(scopeLabel)
+		if !known || sc == schema.ScopeDerived {
+			return "", fmt.Errorf("%w: %w (got %q)", crdt.ErrValidation, ErrBadScope, scopeLabel)
+		}
+	}
+	if err := validateXFormatCreate(ops); err != nil {
+		return "", err
+	}
+	return kindLabel, nil
+}
+
+func projectPropertyUpsertShortId(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) {
+	if !rec.Upsert {
+		return
+	}
+	if kindLabel, err := validatePropertyCreate(rec.Ops); err == nil {
+		sink.ProjectOnce(ShortIdsDataset, shortIdRow(ctx.Change.ChangeId, rec.Id, kindLabel))
+	}
 }
 
 // validateXFormatCreate checks the one structural rule on `x-format` in
@@ -340,12 +359,8 @@ func extractObjectField(ops []crdt.Op, field string) (*anyenc.Value, error) {
 // row id on every replica — and the record itself merges as any
 // modify does (the pinned keys are shed, the rest is identical).
 func (PropertyHandler) BeforeModify(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, op *crdt.Op, sink *crdt.Sink) error {
+	projectPropertyUpsertShortId(ctx, rec, sink)
 	if len(op.Path) == 0 {
-		if rec.Upsert && op.Type == crdt.OpSet {
-			if kindLabel, ok := extractKind([]crdt.Op{*op}); ok {
-				sink.Project(ShortIdsDataset, shortIdRow(ctx.Change.ChangeId, rec.Id, kindLabel))
-			}
-		}
 		// Multi-field $set/$unset — guard each key.
 		return rejectIfMultiFieldTouchesPinned(op)
 	}
@@ -374,8 +389,17 @@ func checkXFormatWholeSet(opType crdt.OpType, path []string, payload *anyenc.Val
 // per-object stores isn't cleaned up — subsequent writes touching
 // the removed property drop op-by-op via the unknown-property rule.
 func (PropertyHandler) BeforeDelete(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
-	sink.Project(ShortIdsDataset, removalShortIdRow(ctx.Change.ChangeId, rec.Id))
+	sink.ProjectOnce(ShortIdsDataset, removalShortIdRow(ctx.Change.ChangeId, rec.Id))
 	return nil
+}
+
+// OnTombstoneAbsorbed projects shortId rows for absorbed deletes and creation-shaped upserts.
+func (PropertyHandler) OnTombstoneAbsorbed(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) {
+	if crdt.HasDelete(rec.Ops) {
+		sink.ProjectOnce(ShortIdsDataset, removalShortIdRow(ctx.Change.ChangeId, rec.Id))
+		return
+	}
+	projectPropertyUpsertShortId(ctx, rec, sink)
 }
 
 // extractKind walks rec.Ops looking for a creation-shape op that

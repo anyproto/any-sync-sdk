@@ -32,9 +32,39 @@ type applyCtx struct {
 	arena     *anyenc.Arena
 	rec       *anyenc.Value
 	preVer    *anyenc.Value
+	preVerMod *recordModifier
 	hasPreVer bool
 	rules     setPathRules
 	ch        Change
+}
+
+func (ac *applyCtx) preVerFor(path []string) *anyenc.Value {
+	if ac.preVerMod == nil {
+		return ac.preVer
+	}
+	var head string
+	if len(path) > 0 {
+		head = path[0]
+	}
+	return ac.preVerMod.resolvePreVerHead(head)
+}
+
+func hasSetVerNode(rawVer *anyenc.Value) bool {
+	vn := wrapVer(rawVer)
+	if vn.kind() != verMap {
+		return false
+	}
+	if vn.isSet() {
+		return true
+	}
+	obj, _ := rawVer.Object()
+	found := false
+	obj.Visit(func(_ []byte, v *anyenc.Value) {
+		if !found && hasSetVerNode(v) {
+			found = true
+		}
+	})
+	return found
 }
 
 // applyOp dispatches one op to its arena-parameterized handler and reports whether it landed.
@@ -126,7 +156,8 @@ func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) 
 
 func gatedSetCtx(ac *applyCtx, op Op) (landed bool) {
 	path, value := op.Path, op.Payload
-	if ac.rules.isSet(path) {
+	rel := ac.rules.classify(path)
+	if rel == SetPathSelf {
 		return applySetReplace(ac, path, value)
 	}
 	arena, rec, version := ac.arena, ac.rec, ac.ch.VersionId
@@ -135,15 +166,23 @@ func gatedSetCtx(ac *applyCtx, op Op) (landed bool) {
 		if gate >= version {
 			return false
 		}
+		if rel == SetPathAbove {
+			// Snapshot pre-change _ver[head] before SetRecordVersion overwrites it.
+			ac.preVerFor(path)
+		}
 		setNested(arena, rec, path, cloneInto(arena, value))
 		SetRecordVersion(arena, rec, version, path...)
 		return true
+	}
+	var preVer *anyenc.Value
+	if ac.preVerMod == nil || rel == SetPathAbove || hasSetVerNode(subtree) {
+		preVer = ac.preVerFor(path)
 	}
 	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
 		oldVal:    rec.Get(path...),
 		rawVer:    subtree,
 		newVal:    value,
-		preVer:    ac.preVer,
+		preVer:    preVer,
 		hasPreVer: ac.hasPreVer,
 		rules:     ac.rules,
 		path:      path,
@@ -198,7 +237,8 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 }
 
 func gatedUnsetCtx(ac *applyCtx, path []string) (landed bool) {
-	if ac.rules.isSet(path) {
+	rel := ac.rules.classify(path)
+	if rel == SetPathSelf {
 		return applySetReplace(ac, path, nil)
 	}
 	arena, rec, version := ac.arena, ac.rec, ac.ch.VersionId
@@ -207,14 +247,22 @@ func gatedUnsetCtx(ac *applyCtx, path []string) (landed bool) {
 		if gate >= version {
 			return false
 		}
+		if rel == SetPathAbove {
+			// Snapshot pre-change _ver[head] before SetRecordVersion overwrites it.
+			ac.preVerFor(path)
+		}
 		unsetNested(arena, rec, path)
 		SetRecordVersion(arena, rec, version, path...)
 		return true
 	}
+	var preVer *anyenc.Value
+	if ac.preVerMod == nil || rel == SetPathAbove || hasSetVerNode(subtree) {
+		preVer = ac.preVerFor(path)
+	}
 	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
 		oldVal:    rec.Get(path...),
 		rawVer:    subtree,
-		preVer:    ac.preVer,
+		preVer:    preVer,
 		hasPreVer: ac.hasPreVer,
 		rules:     ac.rules,
 		path:      path,

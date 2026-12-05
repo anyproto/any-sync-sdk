@@ -19,35 +19,105 @@ type siblingKey struct {
 	recordId string
 }
 
-type preVerCache struct {
-	byKey map[siblingKey]*anyenc.Value
-	arena *anyenc.Arena
+type preVerHeadKey struct {
+	dataset  string
+	recordId string
+	head     string
 }
 
-func (p *preVerCache) resolve(ds, id string, creating bool, existing *anyenc.Value) *anyenc.Value {
+type preVerCache struct {
+	createdOne siblingKey
+	hasCreated bool
+	created    map[siblingKey]struct{}
+	byHead     map[preVerHeadKey]*anyenc.Value
+	arena      *anyenc.Arena
+}
+
+func (p *preVerCache) markCreated(ds, id string) {
 	k := siblingKey{dataset: ds, recordId: id}
-	if p.byKey != nil {
-		if pv, seen := p.byKey[k]; seen {
-			return pv
-		}
-	} else {
-		p.byKey = make(map[siblingKey]*anyenc.Value, 4)
+	if !p.hasCreated {
+		p.createdOne = k
+		p.hasCreated = true
+		return
 	}
-	if creating {
-		p.byKey[k] = nil
-		return nil
+	if p.createdOne == k {
+		return
 	}
-	curVer := existing.Get(VersionsKey)
-	if curVer == nil {
-		p.byKey[k] = nil
-		return nil
+	if p.created == nil {
+		p.created = make(map[siblingKey]struct{}, 2)
 	}
+	p.created[k] = struct{}{}
+}
+
+func (p *preVerCache) isCreated(ds, id string) bool {
+	if !p.hasCreated {
+		return false
+	}
+	k := siblingKey{dataset: ds, recordId: id}
+	if p.createdOne == k {
+		return true
+	}
+	_, ok := p.created[k]
+	return ok
+}
+
+func (p *preVerCache) allocArena() *anyenc.Arena {
 	if p.arena == nil {
 		p.arena = &anyenc.Arena{}
 	}
-	cloned := cloneInto(p.arena, curVer)
-	p.byKey[k] = cloned
+	return p.arena
+}
+
+func (p *preVerCache) reset() {
+	p.createdOne = siblingKey{}
+	p.hasCreated = false
+	clear(p.created)
+	clear(p.byHead)
+	p.arena = nil
+}
+
+func (p *preVerCache) resolveHead(k preVerHeadKey, creating bool, existing *anyenc.Value) *anyenc.Value {
+	if creating || p.isCreated(k.dataset, k.recordId) {
+		p.markCreated(k.dataset, k.recordId)
+		return nil
+	}
+	if p.byHead != nil {
+		if pv, seen := p.byHead[k]; seen {
+			return pv
+		}
+	} else {
+		p.byHead = make(map[preVerHeadKey]*anyenc.Value, 4)
+	}
+	var curVer *anyenc.Value
+	if existing != nil {
+		curVer = existing.Get(VersionsKey)
+	}
+	cloned := cloneHeadVer(p.allocArena, curVer, k.head)
+	p.byHead[k] = cloned
 	return cloned
+}
+
+func cloneHeadVer(allocArena func() *anyenc.Arena, curVer *anyenc.Value, head string) *anyenc.Value {
+	if curVer == nil || curVer.Type() != anyenc.TypeObject {
+		return nil
+	}
+	if head == "" {
+		return cloneInto(allocArena(), curVer)
+	}
+	def := curVer.Get(defaultKey)
+	hv := curVer.Get(head)
+	if def == nil && hv == nil {
+		return nil
+	}
+	arena := allocArena()
+	out := arena.NewObject()
+	if def != nil {
+		out.Set(defaultKey, cloneInto(arena, def))
+	}
+	if hv != nil {
+		out.Set(head, cloneInto(arena, hv))
+	}
+	return out
 }
 
 type recordApplyIn struct {
@@ -230,6 +300,7 @@ type objectStamper struct {
 
 type objectStampIn struct {
 	ch        *Change
+	pvc       *preVerCache
 	getter    func(dataset, id string) *anyenc.Value
 	ensureSeq func() uint64
 	res       *ApplyResult
@@ -285,6 +356,7 @@ func (c *Controller) applyObjectStamps(ctx context.Context, in objectStampIn) (s
 			return stampCh.ApplySeq
 		})
 		mod.setRules = c.setRules[st.dataset]
+		mod.pvc = in.pvc
 		mod.captureDoc = c.postDocFilter != nil && c.postDocFilter(st.dataset, ch.ObjectId)
 		_, err = coll.UpdateId(ctx, ch.ObjectId, mod)
 		taken := mod.takeTakenOps()
@@ -399,9 +471,11 @@ type recordModifier struct {
 	wrote         bool
 	stampEligible bool
 	storedChanged bool
-	takenOps      []Op
-	doc           *anyenc.Value
-	preVer        *anyenc.Value
+	takenOps       []Op
+	doc            *anyenc.Value
+	preVerDoc      *anyenc.Value
+	preVerCreating bool
+	localPvc       preVerCache
 }
 
 func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
@@ -444,7 +518,9 @@ func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.storedChanged = false
 	m.takenOps = m.takenOps[:0]
 	m.doc = nil
-	m.preVer = nil
+	m.preVerDoc = nil
+	m.preVerCreating = false
+	m.localPvc = preVerCache{}
 }
 
 // stampObject records the owning object on a row of a keyed dataset.
@@ -485,7 +561,9 @@ func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() u
 	m.storedChanged = false
 	m.takenOps = m.takenOps[:0]
 	m.doc = nil
-	m.preVer = nil
+	m.preVerDoc = nil
+	m.preVerCreating = false
+	m.localPvc = preVerCache{}
 }
 
 func (m *recordModifier) clear() {
@@ -518,7 +596,9 @@ func (m *recordModifier) clear() {
 	m.storedChanged = false
 	m.takenOps = m.takenOps[:0]
 	m.doc = nil
-	m.preVer = nil
+	m.preVerDoc = nil
+	m.preVerCreating = false
+	m.localPvc = preVerCache{}
 }
 
 func (m *recordModifier) origOpIndex(idx int) int {
@@ -689,9 +769,13 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		m.wrote = true
 		m.stampEligible = true
 		m.storedChanged = true
-		m.preVer = m.resolvePreVer(true, existing)
+		m.preVerCreating = true
+		m.preVerDoc = nil
+		if m.pvc != nil {
+			m.pvc.markCreated(m.dataset, m.id)
+		}
 		m.markStamp = false
-		ac := applyCtx{arena: a, rec: existing, preVer: m.preVer, hasPreVer: true, rules: m.setRules, ch: *ch}
+		ac := applyCtx{arena: a, rec: existing, preVerMod: m, hasPreVer: true, rules: m.setRules, ch: *ch}
 		for i := range rc.Ops {
 			m.applyCheckedOp(&ac, rc.Ops[i], m.origOpIndex(i))
 		}
@@ -710,9 +794,10 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 	} else {
 		markerLowered := rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId)
 		m.doc = existing
-		m.preVer = m.resolvePreVer(false, existing)
+		m.preVerCreating = false
+		m.preVerDoc = existing
 		m.markStamp = true
-		ac := applyCtx{arena: a, rec: existing, preVer: m.preVer, hasPreVer: true, rules: m.setRules, ch: *ch}
+		ac := applyCtx{arena: a, rec: existing, preVerMod: m, hasPreVer: true, rules: m.setRules, ch: *ch}
 		ctx := &ChangeCtx{Change: ch, Before: existing, Get: m.getter}
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
@@ -750,21 +835,13 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 	return existing, true, nil
 }
 
-func (m *recordModifier) resolvePreVer(creating bool, existing *anyenc.Value) *anyenc.Value {
-	if !m.setRules.active() {
-		return nil
+func (m *recordModifier) resolvePreVerHead(head string) *anyenc.Value {
+	pvc := m.pvc
+	if pvc == nil {
+		pvc = &m.localPvc
 	}
-	if m.pvc != nil {
-		return m.pvc.resolve(m.dataset, m.id, creating, existing)
-	}
-	if creating {
-		return nil
-	}
-	curVer := existing.Get(VersionsKey)
-	if curVer == nil {
-		return nil
-	}
-	return cloneInto(m.derivedArena(), curVer)
+	k := preVerHeadKey{dataset: m.dataset, recordId: m.id, head: head}
+	return pvc.resolveHead(k, m.preVerCreating, m.preVerDoc)
 }
 
 func (m *recordModifier) applyCheckedOp(ac *applyCtx, op Op, opIndex int) {
@@ -942,8 +1019,16 @@ func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (
 		markerLowered = lowerCreationMarker(a, existing, ch.VersionId)
 	}
 
-	m.preVer = m.resolvePreVer(creating, existing)
-	ac := applyCtx{arena: a, rec: existing, preVer: m.preVer, hasPreVer: true, rules: m.setRules, ch: *ch}
+	m.preVerCreating = creating
+	if creating {
+		m.preVerDoc = nil
+		if m.pvc != nil {
+			m.pvc.markCreated(m.dataset, m.id)
+		}
+	} else {
+		m.preVerDoc = existing
+	}
+	ac := applyCtx{arena: a, rec: existing, preVerMod: m, hasPreVer: true, rules: m.setRules, ch: *ch}
 	for i := range rc.Ops {
 		filtered, ok := ac.rules.filterValidOp(m.derivedArena, rc.Ops[i])
 		if !ok {

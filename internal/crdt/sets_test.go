@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"fmt"
 	"math"
 	"path/filepath"
 	"regexp"
@@ -349,6 +350,136 @@ func TestSets_DuplicateRecordIdInSingleChange(t *testing.T) {
 	}
 	require.NoError(t, c.ApplyChange(ctx, chUpdate))
 	assert.Equal(t, `["x"]`, c.Get(ctx, testDS, "r1").Get("tags").String())
+
+	// Duplicate RecordChanges where multiple records are created with scalar ops only (overflowing createdOne into created map) and updated with set ops in the same Change.
+	chScalarThenSetCreate := Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v3",
+		Records: []RecordChange{
+			{Id: "r2", Upsert: true, Ops: []Op{{Type: OpSet, Path: []string{"note"}, Payload: a.NewString("n2")}}},
+			{Id: "r3", Upsert: true, Ops: []Op{{Type: OpSet, Path: []string{"note"}, Payload: a.NewString("n3")}}},
+			{Id: "r4", Upsert: true, Ops: []Op{{Type: OpSet, Path: []string{"note"}, Payload: a.NewString("n4")}}},
+			{Id: "r2", Ops: []Op{{Type: OpAddToSet, Path: []string{"tags"}, Payload: a.NewString("z2")}}},
+			{Id: "r3", Ops: []Op{{Type: OpAddToSet, Path: []string{"tags"}, Payload: a.NewString("z3")}}},
+			{Id: "r4", Ops: []Op{{Type: OpAddToSet, Path: []string{"tags"}, Payload: a.NewString("z4")}}},
+		},
+	}
+	require.NoError(t, c.ApplyChange(ctx, chScalarThenSetCreate))
+	assert.Equal(t, `["z2"]`, c.Get(ctx, testDS, "r2").Get("tags").String())
+	assert.Equal(t, `["z3"]`, c.Get(ctx, testDS, "r3").Get("tags").String())
+	assert.Equal(t, `["z4"]`, c.Get(ctx, testDS, "r4").Get("tags").String())
+
+	// Existing record with collapsed scalar _ver["meta"] receiving [OpSet(["meta"], ...), OpAddToSet(["meta","tags"], ...)]
+	// and [OpUnset(["meta"]), OpAddToSet(["meta","tags"], ...)] in single changes.
+	emptyMeta := a.NewObject()
+	require.NoError(t, c.ApplyChange(ctx, Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v4",
+		Records: []RecordChange{{Id: "r2", Ops: []Op{{Type: OpSet, Path: []string{"meta"}, Payload: emptyMeta}}}},
+	}))
+	metaWithA := a.NewObject()
+	metaWithA.Set("tags", makeStringSetArray(a, "a"))
+	require.NoError(t, c.ApplyChange(ctx, Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v5",
+		Records: []RecordChange{{Id: "r2", Ops: []Op{
+			{Type: OpSet, Path: []string{"meta"}, Payload: metaWithA},
+			{Type: OpAddToSet, Path: []string{"meta", "tags"}, Payload: a.NewString("b")},
+		}}},
+	}))
+	assert.Equal(t, `["a","b"]`, c.Get(ctx, testDS, "r2").Get("meta", "tags").String())
+
+	require.NoError(t, c.ApplyChange(ctx, Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v6",
+		Records: []RecordChange{{Id: "r2", Ops: []Op{{Type: OpSet, Path: []string{"meta"}, Payload: emptyMeta}}}},
+	}))
+	require.NoError(t, c.ApplyChange(ctx, Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v7",
+		Records: []RecordChange{{Id: "r2", Ops: []Op{
+			{Type: OpUnset, Path: []string{"meta"}},
+			{Type: OpAddToSet, Path: []string{"meta", "tags"}, Payload: a.NewString("c")},
+		}}},
+	}))
+	assert.Equal(t, `["c"]`, c.Get(ctx, testDS, "r2").Get("meta", "tags").String())
+}
+
+func TestSets_WideRowScalarWrite_AndPersistedSetSubtreeWithoutSchema(t *testing.T) {
+	a := &anyenc.Arena{}
+
+	// 1. Comparing identical width=200 scalar writes with Schema (setRules active) vs without Schema:
+	// lazy preVerFor must add zero per-property _ver clone allocations even under -race.
+	measure := func(ds schema.Dataset) float64 {
+		c := newSetTestController(t, ds, DefaultHandler{})
+		const width = 200
+		initOps := make([]Op, 0, width)
+		for i := 0; i < width; i++ {
+			initOps = append(initOps, Op{
+				Type:    OpSet,
+				Path:    []string{fmt.Sprintf("p%03d", i)},
+				Payload: a.NewString("v"),
+			})
+		}
+		require.NoError(t, c.ApplyChange(ctx, Change{
+			ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v00000",
+			Records: []RecordChange{{Id: "r1", Upsert: true, Ops: initOps}},
+		}))
+		for i := 0; i < width; i++ {
+			require.NoError(t, c.ApplyChange(ctx, Change{
+				ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: VersionId(fmt.Sprintf("v0%04d", i+1)),
+				Records: []RecordChange{{Id: "r1", Ops: []Op{{
+					Type: OpSet, Path: []string{fmt.Sprintf("p%03d", i)}, Payload: a.NewString("v2"),
+				}}}},
+			}))
+		}
+		seq := 0
+		return testing.AllocsPerRun(100, func() {
+			seq++
+			ch := Change{
+				ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: VersionId(fmt.Sprintf("w%05d", seq)),
+				Records: []RecordChange{{Id: "r1", Ops: []Op{{
+					Type: OpSet, Path: []string{fmt.Sprintf("p%03d", seq%width)}, Payload: a.NewString("w"),
+				}}}},
+			}
+			if err := c.ApplyChange(ctx, ch); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	noSchema := measure(schema.Dataset{Dynamic: true})
+	withSchema := measure(defaultSetSchema())
+	assert.LessOrEqual(t, withSchema-noSchema, 3.0, "noSchema=%.1f withSchema=%.1f", noSchema, withSchema)
+
+	// 2. Persisted hashed set node under subtree when controller has no SetPathAbove schema rule (exercises hasSetVerNode fallback).
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "persisted_set.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	cWith, err := NewController(ctx, "obj1", db, HandlerReg{
+		Name: testDS, Handler: DefaultHandler{}, Schema: defaultSetSchema(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, cWith.ApplyChange(ctx, Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v3",
+		Records: []RecordChange{{Id: "r1", Upsert: true, Ops: []Op{
+			{Type: OpSet, Path: []string{"meta", "tags"}, Payload: makeStringSetArray(a, "early")},
+		}}},
+	}))
+	require.NoError(t, cWith.ApplyChange(ctx, Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v4",
+		Records: []RecordChange{{Id: "r1", Ops: []Op{
+			{Type: OpAddToSet, Path: []string{"meta", "tags"}, Payload: a.NewString("late")},
+		}}},
+	}))
+
+	cRaw, err := NewController(ctx, "obj1", db, HandlerReg{
+		Name: testDS, Handler: DefaultHandler{}, Schema: schema.Dataset{Dynamic: true},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cRaw.ApplyChange(ctx, Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v2",
+		Records: []RecordChange{{Id: "r1", Ops: []Op{
+			{Type: OpUnset, Path: []string{"meta"}},
+		}}},
+	}))
+	assert.Equal(t, `["early","late"]`, cRaw.Get(ctx, testDS, "r1").Get("meta", "tags").String())
+	assert.Equal(t, "v3", cRaw.Get(ctx, testDS, "r1").GetString(VersionsKey, "meta", "tags", setBaseKey))
 }
 
 func TestSets_CrossKindAndInvalidElementValidation(t *testing.T) {

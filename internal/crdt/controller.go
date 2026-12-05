@@ -249,6 +249,7 @@ type Controller struct {
 	// threaded today, so contention should be effectively zero.
 	sinkPool     sync.Pool
 	modifierPool sync.Pool
+	pvcPool      sync.Pool
 }
 
 // SharedCollections lets callers supply pre-opened collections for
@@ -285,6 +286,7 @@ func NewControllerWithShared(ctx context.Context, objectId string, db anystore.D
 	}
 	c.sinkPool.New = func() any { return &Sink{} }
 	c.modifierPool.New = func() any { return &recordModifier{} }
+	c.pvcPool.New = func() any { return &preVerCache{} }
 	for name, coll := range shared {
 		c.collections[name] = coll
 		c.shared[name] = struct{}{}
@@ -1134,7 +1136,11 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	captureDocs := c.postDocFilter != nil && c.postDocFilter(ch.Dataset, ch.ObjectId)
 	getter := c.RecordGetter(txCtx)
 	setRules := c.setRules[ch.Dataset]
-	var pvc preVerCache
+	pvc := c.pvcPool.Get().(*preVerCache)
+	defer func() {
+		pvc.reset()
+		c.pvcPool.Put(pvc)
+	}()
 	stampEligible := false
 	anyStoredWrite := false
 	touched := make([]string, 1, 3)
@@ -1153,7 +1159,7 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 			coll:          coll,
 			handler:       handler,
 			setRules:      setRules,
-			pvc:           &pvc,
+			pvc:           pvc,
 			ch:            &ch,
 			id:            id,
 			rc:            &ch.Records[i],
@@ -1202,6 +1208,7 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	if stampEligible {
 		stampChanged, err := c.applyObjectStamps(txCtx, objectStampIn{
 			ch:        &ch,
+			pvc:       pvc,
 			getter:    getter,
 			ensureSeq: ensureSeq,
 			res:       &res,

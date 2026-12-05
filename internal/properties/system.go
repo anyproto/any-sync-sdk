@@ -142,27 +142,23 @@ func (h *SystemPropertiesHandler) ClassifySetPath(path []string) crdt.SetPathRel
 	if h == nil || h.Registry == nil || len(path) == 0 {
 		return crdt.SetPathNone
 	}
+	if len(path) >= 2 {
+		kind, ok := h.Registry.LookupKind(path[0], path[1])
+		if !ok || kind != schema.KindArray {
+			return crdt.SetPathNone
+		}
+		if len(path) == 2 {
+			return crdt.SetPathSelf
+		}
+		return crdt.SetPathBelow
+	}
 	props, ok := h.Registry.PropsOf(path[0])
 	if !ok {
 		return crdt.SetPathNone
 	}
-	if len(path) == 1 {
-		for _, p := range props {
-			if p.Kind == schema.KindArray {
-				return crdt.SetPathAbove
-			}
-		}
-		return crdt.SetPathNone
-	}
 	for _, p := range props {
-		if p.Id == path[1] {
-			if p.Kind != schema.KindArray {
-				return crdt.SetPathNone
-			}
-			if len(path) == 2 {
-				return crdt.SetPathSelf
-			}
-			return crdt.SetPathBelow
+		if p.Kind == schema.KindArray {
+			return crdt.SetPathAbove
 		}
 	}
 	return crdt.SetPathNone

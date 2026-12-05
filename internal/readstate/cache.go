@@ -216,23 +216,6 @@ func (e *Engine) validSweptLocked(objectId string, st *objState) map[string]stru
 	return swept
 }
 
-func (e *Engine) isFrontierSwept(objectId string, frontier map[string]struct{}, changeId string) bool {
-	if _, ok := frontier[changeId]; !ok {
-		return false
-	}
-	e.cacheMu.Lock()
-	defer e.cacheMu.Unlock()
-	swept, ok := e.swept[objectId]
-	if !ok {
-		return false
-	}
-	if stamp, hasStamp := e.sweptStamps[objectId]; !hasStamp || !sameStringSet(stamp.heads, frontier) {
-		return false
-	}
-	_, hit := swept[changeId]
-	return hit
-}
-
 func (e *Engine) isStateFrontierSwept(objectId string, st *objState, changeId string) bool {
 	if _, ok := st.frontier[changeId]; !ok {
 		return false
@@ -437,19 +420,8 @@ func (e *Engine) advanceSelfFrontierCache(tr frontierCacheTransition, newHead st
 			cl.ancestors[newHead] = struct{}{}
 			e.cachedNodes++
 		}
-		allPrevKnown := true
-		for _, p := range prevIds {
-			if _, known := cl.ancestors[p]; !known {
-				allPrevKnown = false
-				break
-			}
-		}
-		if allPrevKnown {
-			delete(cl.inFringe, newHead)
-			cl.expanded[newHead] = struct{}{}
-		} else {
-			cl.pushFringe(newHead, "\xff")
-		}
+		delete(cl.inFringe, newHead)
+		cl.expanded[newHead] = struct{}{}
 		e.touchCacheObjectLocked(tr.objectId)
 		e.enforceClosureCapLocked(tr.objectId)
 		return

@@ -741,11 +741,13 @@ func TestMarkRead_SweptFrontierCacheAndChangedSinceOverflow(t *testing.T) {
 	f.track(t, mkTrack("obj", "c4", "v04", []string{"c3"}, "message"))
 	_, err = f.MarkRead(ctx, "obj", []string{"c4"})
 	require.NoError(t, err)
-	assert.False(t, f.isFrontierSwept("obj", map[string]struct{}{"c3": {}, "c4": {}}, "c3"), "superseded head c3 pruned from swept cache")
-	assert.True(t, f.isFrontierSwept("obj", map[string]struct{}{"c4": {}}, "c4"), "new head c4 cached in swept cache")
+	st, err := f.loadState(ctx, "obj")
+	require.NoError(t, err)
+	assert.False(t, f.isStateFrontierSwept("obj", st, "c3"), "superseded head c3 pruned from swept cache")
+	assert.True(t, f.isStateFrontierSwept("obj", st, "c4"), "new head c4 cached in swept cache")
 
 	f.EvictCache("obj")
-	assert.False(t, f.isFrontierSwept("obj", map[string]struct{}{"c4": {}}, "c4"), "EvictCache drops cached object state")
+	assert.False(t, f.isStateFrontierSwept("obj", st, "c4"), "EvictCache drops cached object state")
 
 	dirty, err := f.ChangedSince(ctx, math.MaxUint64, 10)
 	require.NoError(t, err)
@@ -1011,4 +1013,124 @@ func TestReadState_ClosureSlackAndRebuildAboveCap(t *testing.T) {
 	f.track(t, mkTrack("b", id("b", 1), ver(1), []string{id("b", 0)}, "message"))
 	require.NotNil(t, f.closures["b"])
 	assert.Equal(t, ver(n+100), f.closures["b"].floorV)
+}
+
+func TestReadState_RawTxRollbackAndCommitStampValidation(t *testing.T) {
+	id := func(i int) string { return fmt.Sprintf("c%04d", i) }
+	ver := func(i int) string { return fmt.Sprintf("v%04d0", i) }
+
+	hasUnread := func(t *testing.T, f *fixture, txc context.Context, changeId string) bool {
+		t.Helper()
+		entries, _, err := f.UnreadEntries(txc, "obj")
+		require.NoError(t, err)
+		for _, en := range entries {
+			if en.ChangeId == changeId {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("rolled-back pending head arrival invalidates closure stamp", func(t *testing.T) {
+		f := newFixture(t)
+		for i := 0; i < 200; i++ {
+			var prev []string
+			if i > 0 {
+				prev = []string{id(i - 1)}
+			}
+			if i != 150 {
+				f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+			}
+		}
+		_, err := f.SeedFrontier(ctx, "obj", []string{id(50)})
+		require.NoError(t, err)
+		f.track(t, mkTrack("obj", id(10), ver(10), []string{id(9)}, "message"))
+		_, err = f.MarkRead(ctx, "obj", []string{id(150)})
+		require.NoError(t, err)
+		f.changes[id(150)] = fakeChange{prev: []string{id(149)}, v: ver(150)}
+
+		tx, err := f.db.WriteTx(ctx)
+		require.NoError(t, err)
+		arr := mkTrack("obj", id(150), ver(150), []string{id(149)})
+		arr.Tracked = false
+		arr.ApplySeq = 300
+		require.NoError(t, f.TrackChange(tx.Context(), arr))
+		t120 := mkTrack("obj", id(120), ver(120), []string{id(119)}, "message")
+		t120.ApplySeq = 301
+		require.NoError(t, f.TrackChange(tx.Context(), t120))
+		require.False(t, hasUnread(t, f, tx.Context(), id(120)))
+		require.NoError(t, tx.Rollback())
+
+		t120.ApplySeq = 302
+		require.NoError(t, f.TrackChange(ctx, t120))
+		assert.True(t, hasUnread(t, f, ctx, id(120)), "rolled-back closure must not classify c0120 as read")
+	})
+
+	t.Run("rolled-back merge invalidates swept stamp for tagged and untagged rows", func(t *testing.T) {
+		f := newFixture(t)
+		for i := 0; i < 20; i++ {
+			var prev []string
+			if i > 0 {
+				prev = []string{id(i - 1)}
+			}
+			f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+		}
+		_, err := f.SeedFrontier(ctx, "obj", []string{id(9)})
+		require.NoError(t, err)
+
+		for idx, tags := range [][]string{nil, {"message"}} {
+			target := id(5 - idx)
+			gap := f.changes[id(7)]
+			delete(f.changes, id(7))
+
+			tr := mkTrack("obj", target, ver(5-idx), []string{id(4 - idx)}, tags...)
+			tr.ApplySeq = uint64(10 + idx)
+			require.NoError(t, f.TrackChange(ctx, tr))
+			require.True(t, hasUnread(t, f, ctx, target))
+
+			f.changes[id(7)] = gap
+			tx, err := f.db.WriteTx(ctx)
+			require.NoError(t, err)
+			_, err = f.MergeHeads(tx.Context(), "obj", []string{id(9)})
+			require.NoError(t, err)
+			require.False(t, hasUnread(t, f, tx.Context(), target))
+			require.NoError(t, tx.Rollback())
+
+			_, err = f.MergeHeads(ctx, "obj", []string{id(9)})
+			require.NoError(t, err)
+			assert.False(t, hasUnread(t, f, ctx, target), "merge after rolled-back merge must sweep %s", target)
+		}
+	})
+
+	t.Run("committed raw tx reuses warm closure despite concurrent committed reader", func(t *testing.T) {
+		f := newFixture(t)
+		for i := 0; i < 200; i++ {
+			var prev []string
+			if i > 0 {
+				prev = []string{id(i - 1)}
+			}
+			f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+		}
+		_, err := f.SeedFrontier(ctx, "obj", []string{id(50)})
+		require.NoError(t, err)
+
+		tx, err := f.db.WriteTx(ctx)
+		require.NoError(t, err)
+		_, err = f.MarkRead(tx.Context(), "obj", []string{id(150)})
+		require.NoError(t, err)
+		t100 := mkTrack("obj", id(100), ver(100), []string{id(99)}, "message")
+		t100.ApplySeq = 10
+		require.NoError(t, f.TrackChange(tx.Context(), t100))
+		require.False(t, hasUnread(t, f, tx.Context(), id(100)))
+		_, _, err = f.Frontier(ctx, "obj")
+		require.NoError(t, err)
+		_, _, err = f.UnreadEntries(ctx, "obj")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+
+		f.resolves = 0
+		f.track(t, mkTrack("obj", id(120), ver(120), []string{id(119)}, "message"))
+		assert.False(t, hasUnread(t, f, ctx, id(120)))
+		assert.Zero(t, f.resolves)
+	})
 }

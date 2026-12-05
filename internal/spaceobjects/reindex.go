@@ -14,6 +14,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/cheggaaa/mb/v3"
 	"go.uber.org/zap"
 
@@ -70,12 +71,7 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	storeLog.Info("reindex: rebuilding object",
 		zap.String("objectId", objectId),
 		zap.Strings("datasets", stale))
-	var leaves []localLeaf
-	if ctrl.ReindexPending() {
-		leaves = ctrl.ReindexLocalLeaves()
-	} else {
-		leaves = s.captureLocalLeaves(ctx, objectId, ctrl)
-	}
+	leaves := s.reindexLeavesForPrepare(ctx, objectId, ctrl)
 	detColl, derr := s.detachedIfExists(ctx)
 	if derr != nil {
 		return nil, fmt.Errorf("spaceobjects: reindex check detached %s: %w", objectId, derr)
@@ -124,6 +120,16 @@ func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crd
 	return nil
 }
 
+func (s *Store) reindexLeavesForPrepare(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
+	if ctrl.ReindexPending() {
+		return crdt.MergeLocalLeaves(
+			ctrl.ReindexLocalLeaves(),
+			s.captureMaterializedLocalLeaves(ctx, objectId, ctrl),
+		)
+	}
+	return s.captureLocalLeaves(ctx, objectId, ctrl)
+}
+
 // captureLocalLeaves reads the object's local-scope values and merges any pre-existing deferred leaves from _reindex_local.
 func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
 	var deferred []localLeaf
@@ -135,6 +141,12 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 				zap.String("objectId", objectId), zap.Error(derr))
 		}
 	}
+	out := s.captureMaterializedLocalLeaves(ctx, objectId, ctrl)
+	deferred = filterSupersededLeaves(ctx, ctrl, deferred)
+	return crdt.MergeLocalLeaves(deferred, out)
+}
+
+func (s *Store) captureMaterializedLocalLeaves(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
 	var out []localLeaf
 	for _, dataset := range ctrl.RegisteredDatasets() {
 		var err error
@@ -197,8 +209,7 @@ func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *c
 				zap.String("objectId", objectId), zap.String("dataset", dataset), zap.Error(err))
 		}
 	}
-	deferred = filterSupersededLeaves(ctx, ctrl, deferred)
-	return crdt.MergeLocalLeaves(deferred, out)
+	return out
 }
 
 func filterSupersededLeaves(ctx context.Context, ctrl *crdt.Controller, leaves []localLeaf) []localLeaf {
@@ -829,12 +840,7 @@ func (s *Store) Reindex(ctx context.Context, objectId string) error {
 		}
 		err = obj.RetireForRebuild(func() error {
 			ctrl := obj.Controller()
-			var leaves []localLeaf
-			if ctrl.ReindexPending() {
-				leaves = ctrl.ReindexLocalLeaves()
-			} else {
-				leaves = s.captureLocalLeaves(ctx, objectId, ctrl)
-			}
+			leaves := s.reindexLeavesForPrepare(ctx, objectId, ctrl)
 			if err := ctrl.ResetForReindexWith(ctx, leaves, unparkInTx); err != nil {
 				return err
 			}
@@ -981,7 +987,13 @@ func (s *Store) orderDefinitionsFirst(ctx context.Context, ids []string) []strin
 		defs[typeId] = struct{}{}
 	}
 	if s.db != nil {
-		if coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+SpaceObjectsCollection); err == nil && coll != nil {
+		coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+SpaceObjectsCollection)
+		if err != nil {
+			if !errors.Is(err, anystore.ErrCollectionNotFound) && ctx.Err() == nil {
+				storeLog.Warn("reindex sweep: open objects collection",
+					zap.String("spaceId", s.spaceId), zap.Error(err))
+			}
+		} else if coll != nil {
 			collectMatchingIds(ctx, coll, LiveTypeRowsFilter, defs)
 			collectMatchingIds(ctx, coll, LiveCollectionRowsFilter, defs)
 		}
@@ -1007,17 +1019,26 @@ func (s *Store) orderDefinitionsFirst(ctx context.Context, ids []string) []strin
 func collectMatchingIds(ctx context.Context, coll anystore.Collection, filter query.Filter, dst map[string]struct{}) {
 	iter, err := coll.Find(filter).Iter(ctx)
 	if err != nil {
+		if ctx.Err() == nil {
+			storeLog.Warn("reindex sweep: scan definitions", zap.Error(err))
+		}
 		return
 	}
 	defer iter.Close()
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
+			if ctx.Err() == nil {
+				storeLog.Warn("reindex sweep: read definition doc", zap.Error(derr))
+			}
 			return
 		}
 		if id := doc.Value().GetString(crdt.IdField); id != "" {
 			dst[id] = struct{}{}
 		}
+	}
+	if ierr := iter.Err(); ierr != nil && ctx.Err() == nil {
+		storeLog.Warn("reindex sweep: iterate definitions", zap.Error(ierr))
 	}
 }
 
@@ -1047,6 +1068,9 @@ func (s *Store) runSweepTask(sweeperCtx context.Context, objectId string) {
 	ctx, cancel := mergeCancelCtx(storeCtx, sweeperCtx)
 	defer cancel()
 
+	if _, perr := s.cache.Pick(ctx, objectId); perr == nil || errors.Is(perr, ocache.ErrClosed) || ctx.Err() != nil {
+		return
+	}
 	if _, err := s.Get(ctx, objectId); err != nil {
 		if ctx.Err() == nil && !treeDeleted(err) {
 			storeLog.Warn("reindex sweep: load object",

@@ -444,6 +444,8 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 			if err = e.removeEntries(ctx, st, []Entry{*old}); err != nil {
 				return err
 			}
+			e.syncStateStamp(t.ObjectId, beforeStamp, st)
+			beforeStamp = makeStateStamp(st)
 			dirty = true
 		}
 	}

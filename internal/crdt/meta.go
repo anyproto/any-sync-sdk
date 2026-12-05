@@ -623,21 +623,28 @@ func PersistDeletionMark(ctx context.Context, coll anystore.Collection, mark Del
 	return err
 }
 
-// BumpMetaApplySeq advances mark.ObjectId's persisted applySeq watermark monotonically without altering deletion or cursor fields.
-func BumpMetaApplySeq(ctx context.Context, coll anystore.Collection, mark DeletionMark) error {
+// ApplySeqBump specifies an in-tx monotonic _meta.as advance for an object in a space.
+type ApplySeqBump struct {
+	ObjectId string
+	SpaceId  string
+	ApplySeq uint64
+}
+
+// BumpMetaApplySeq upserts b.ObjectId's _meta row, setting sp when absent and raising as monotonically without altering deletion or cursor fields.
+func BumpMetaApplySeq(ctx context.Context, coll anystore.Collection, b ApplySeqBump) error {
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		changed := false
-		if mark.ApplySeq > uint64(v.GetInt(metaApplySeqKey)) {
-			v.Set(metaApplySeqKey, a.NewNumberInt(int(mark.ApplySeq)))
+		if b.ApplySeq > uint64(v.GetInt(metaApplySeqKey)) {
+			v.Set(metaApplySeqKey, a.NewNumberInt(int(b.ApplySeq)))
 			changed = true
 		}
-		if mark.SpaceId != "" && v.GetString(metaSpaceIdKey) == "" {
-			v.Set(metaSpaceIdKey, a.NewString(mark.SpaceId))
+		if b.SpaceId != "" && v.GetString(metaSpaceIdKey) == "" {
+			v.Set(metaSpaceIdKey, a.NewString(b.SpaceId))
 			changed = true
 		}
 		return v, changed, nil
 	})
-	_, err := coll.UpsertId(ctx, mark.ObjectId, mod)
+	_, err := coll.UpsertId(ctx, b.ObjectId, mod)
 	return err
 }
 

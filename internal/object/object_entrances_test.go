@@ -665,24 +665,25 @@ func TestApplyClaimedBatch_SavepointIsolatesFailedItem(t *testing.T) {
 	failApplies(ctrl, map[string]int{ids[1]: 1})
 	committed, berr := o.ApplyClaimedBatch(f.ctx, buildBatch())
 	require.ErrorContains(t, berr, "disk")
-	assert.Equal(t, 2, committed)
-	assert.Equal(t, []string{ids[0], ids[2]}, h.appliedIds(0))
-	requireBlocks(t, o, 1, 3)
-	requireNoBlocks(t, o, 2)
+	assert.Equal(t, 1, committed)
+	assert.Equal(t, []string{ids[0]}, h.appliedIds(0))
+	requireBlocks(t, o, 1)
+	requireNoBlocks(t, o, 2, 3)
 
-	// Failed item's savepoint rolled back its _detached delete; succeeded items remain unparked.
+	// Failed item's savepoint rolled back its _detached delete and halted later items so strict updates cannot overtake it.
 	_, err = detColl.FindId(f.ctx, ids[0])
-	require.Error(t, err)
-	_, err = detColl.FindId(f.ctx, ids[2])
 	require.Error(t, err)
 	doc1, err := detColl.FindId(f.ctx, ids[1])
 	require.NoError(t, err)
 	require.NotNil(t, doc1)
+	doc2, err := detColl.FindId(f.ctx, ids[2])
+	require.NoError(t, err)
+	require.NotNil(t, doc2)
 
 	committed, berr = o.ApplyClaimedBatch(f.ctx, buildBatch())
 	require.NoError(t, berr)
-	assert.Equal(t, 1, committed)
-	assert.Equal(t, []string{ids[0], ids[2], ids[1]}, h.appliedIds(0))
+	assert.Equal(t, 2, committed)
+	assert.Equal(t, []string{ids[0], ids[1], ids[2]}, h.appliedIds(0))
 	requireBlocks(t, o, 1, 2, 3)
 }
 

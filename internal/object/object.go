@@ -527,18 +527,14 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 						if firstErr == nil {
 							firstErr = cerr
 						}
-						if ctx.Err() != nil {
-							return committedTotal, firstErr
-						}
+						return committedTotal, firstErr
 					}
 				}
 			default:
 				if firstErr == nil {
 					firstErr = cErr
 				}
-				if ctx.Err() != nil {
-					return committedTotal, firstErr
-				}
+				return committedTotal, firstErr
 			}
 			start = actualEnd
 			continue
@@ -590,10 +586,7 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 					if firstErr == nil {
 						firstErr = sErr
 					}
-					if ctx.Err() != nil {
-						return sErr
-					}
-					continue
+					return sErr
 				}
 				if didApplyIt {
 					chunkApplied++

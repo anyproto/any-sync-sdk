@@ -70,8 +70,8 @@ type ModifyBatch struct {
 	// Take the value from a read that includes tombstones — a Query with
 	// ProjectionOpts{IncludeDeleted: true}, keeping _applySeq — or from
 	// the non-zero ModifyResult.ApplySeq of a previous write that mutated
-	// the dataset (when ModifyResult.ApplySeq == 0 because zero ops landed,
-	// retain the previous ApplySeq token rather than passing 0).
+	// the dataset (when ModifyResult.ApplySeq == 0 because nothing mutated
+	// in storage, retain the previous ApplySeq token rather than passing 0).
 	// Snapshot and Subscribe skip tombstones, so a value taken from them
 	// stays below a later delete's stamp and every write is refused. Any
 	// apply that stamps a record counts as a change: device-local writes

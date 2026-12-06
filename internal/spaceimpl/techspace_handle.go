@@ -110,6 +110,12 @@ func (t *techSpace) Changes() space.ChangeIndexAPI   { return unsupportedChanges
 
 func (t *techSpace) SyncStatus() space.SyncStatusAPI { return t.inner.SyncStatus() }
 func (t *techSpace) Debug() space.DebugAPI           { return t.inner.Debug() }
+func (t *techSpace) Health(ctx context.Context) (space.SpaceHealth, error) {
+	return t.inner.Health(ctx)
+}
+func (t *techSpace) ObjectHealth(ctx context.Context, objectId string) (space.ObjectHealth, error) {
+	return t.inner.ObjectHealth(ctx, objectId)
+}
 
 func (t *techSpace) Query(objectId, dataset string) space.Query {
 	// The identities rows carry the synced symKey — the profile-

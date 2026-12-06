@@ -244,6 +244,12 @@ type ObjectStamper interface {
 	StampObject(ctx *ChangeCtx, sink *Sink)
 }
 
+// ChangeNormalizer rewrites a copy of ch when ch.OriginalFormatVersion < HandlerReg.FormatVersion.
+type ChangeNormalizer func(ch *Change) (Change, bool)
+
+// RecordFinalizer recomputes derived fields on a live record before _ver compaction and PostDoc capture.
+type RecordFinalizer func(a *anyenc.Arena, doc *anyenc.Value) []LandedOp
+
 // HandlerReg binds a dataset name to its handler behavior and the
 // metadata the Controller needs: the handler Version (persisted in _meta
 // for re-index decisions; defaults to 1) and any indexes to ensure on the
@@ -251,10 +257,15 @@ type ObjectStamper interface {
 // write-time concern owned by the caller (it stamps Change.DataVersion),
 // not the Controller — so it lives on the public handler.Dataset, not here.
 type HandlerReg struct {
-	Name    string
-	Version int
-	Handler Handler
-	Indexes []anystore.IndexInfo
+	Name          string
+	Version       int
+	FormatVersion int
+	Handler       Handler
+	Indexes       []anystore.IndexInfo
+	// NormalizeChange rewrites a copy of ch when ch.OriginalFormatVersion < FormatVersion.
+	NormalizeChange ChangeNormalizer
+	// FinalizeRecord updates derived fields on live rows before _ver compaction and PostDoc capture.
+	FinalizeRecord RecordFinalizer
 	// PruneIndexPrefix, when set, makes Indexes the whole set under
 	// that name prefix: opening the dataset's per-object collection
 	// drops any other index named under it. For a dataset whose indexes

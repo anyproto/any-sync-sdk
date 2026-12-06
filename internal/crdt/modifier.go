@@ -129,6 +129,7 @@ func cloneHeadVer(allocArena func() *anyenc.Arena, curVer *anyenc.Value, head st
 type recordApplyIn struct {
 	coll          anystore.Collection
 	handler       Handler
+	finalizer     func(*anyenc.Arena, *anyenc.Value) []LandedOp
 	setRules      setPathRules
 	pvc           *preVerCache
 	ch            *Change
@@ -429,6 +430,7 @@ func droppedOnly(err error) bool {
 // pointers; after clear() the struct is garbage-free.
 type recordModifier struct {
 	handler   Handler
+	finalizer func(*anyenc.Arena, *anyenc.Value) []LandedOp
 	setRules  setPathRules
 	pvc       *preVerCache
 	ch        *Change
@@ -485,6 +487,7 @@ type recordModifier struct {
 
 func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.handler = in.handler
+	m.finalizer = in.finalizer
 	m.setRules = in.setRules
 	m.pvc = in.pvc
 	m.ch = in.ch
@@ -536,6 +539,7 @@ func (m *recordModifier) stampObject(a *anyenc.Arena, doc *anyenc.Value) {
 
 func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() uint64) {
 	m.handler = nil
+	m.finalizer = nil
 	m.setRules = setPathRules{}
 	m.pvc = nil
 	m.ch = ch
@@ -571,6 +575,7 @@ func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() u
 
 func (m *recordModifier) clear() {
 	m.handler = nil
+	m.finalizer = nil
 	m.setRules = setPathRules{}
 	m.pvc = nil
 	m.ch = nil
@@ -827,6 +832,9 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		m.storedChanged = true
 	}
 
+	if m.finalizer != nil {
+		m.landedOps = append(m.landedOps, m.finalizer(a, existing)...)
+	}
 	stampAddSeq(a, existing, ch.AddSeq)
 	stampApplySeq(a, existing, m.resolveSeq())
 	compactVersions(existing)

@@ -934,7 +934,7 @@ func (s *Store) enqueueStaleForSweep(ctx context.Context, delay time.Duration) {
 	} else if ctx.Err() != nil {
 		return
 	}
-	registered, err := s.handlerVersions()
+	spec, err := s.staleSpec()
 	if err != nil {
 		storeLog.Warn("reindex sweep: build regs", zap.String("spaceId", s.spaceId), zap.Error(err))
 		return
@@ -946,7 +946,7 @@ func (s *Store) enqueueStaleForSweep(ctx context.Context, delay time.Duration) {
 		}
 		return
 	}
-	ids, err := crdt.StaleObjects(ctx, metaColl, s.spaceId, registered)
+	ids, err := crdt.StaleObjectsWithSpec(ctx, metaColl, s.spaceId, spec)
 	if err != nil {
 		if ctx.Err() == nil {
 			storeLog.Warn("reindex sweep: scan", zap.String("spaceId", s.spaceId), zap.Error(err))
@@ -1108,13 +1108,27 @@ func (s *Store) stopSweep() {
 // it — one owner for the "zero means 1" rule, so the sweep and the lazy
 // path can never disagree about which objects are stale.
 func (s *Store) handlerVersions() (map[string]int, error) {
-	regs, _, err := s.buildRegs()
+	spec, err := s.staleSpec()
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]int, len(regs))
-	for _, reg := range regs {
-		out[reg.Name] = crdt.NormalizedVersion(reg.Version)
+	return spec.HandlerVersions, nil
+}
+
+func (s *Store) staleSpec() (crdt.StaleSpec, error) {
+	regs, _, err := s.buildRegs()
+	if err != nil {
+		return crdt.StaleSpec{}, err
 	}
-	return out, nil
+	registered := make(map[string]int, len(regs))
+	formatVers := make(map[string]int, len(regs))
+	for _, reg := range regs {
+		registered[reg.Name] = crdt.NormalizedVersion(reg.Version)
+		formatVers[reg.Name] = crdt.NormalizedVersion(reg.FormatVersion)
+	}
+	return crdt.StaleSpec{
+		HandlerVersions: registered,
+		FormatVersions:  formatVers,
+		ProtoVersion:    crdt.SupportedProtoVersion,
+	}, nil
 }

@@ -96,6 +96,12 @@ func (d *debugAPI) Object(ctx context.Context, objectId string) (space.ObjectDeb
 	out.Pending = pending
 	out.LastSyncAt = lastApplied
 
+	if health, hErr := d.store.ObjectHealth(ctx, objectId); hErr == nil {
+		out.UpgradeMarks = health.UpgradeMarks
+		out.ParkedCount = health.ParkedCount
+		out.OldestParkedAt = health.OldestParkedAt
+	}
+
 	return out, nil
 }
 

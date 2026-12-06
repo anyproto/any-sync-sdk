@@ -80,16 +80,16 @@ func TestController_RegistrationIndexesFollowTheOpen(t *testing.T) {
 
 	c := open(anystore.IndexInfo{Name: "dx_v", Fields: []string{"v"}}, anystore.IndexInfo{Name: "dx_w", Fields: []string{"w"}})
 	write(c, "v1")
-	assert.Equal(t, []string{"dx_v", "dx_w", "idx__addSeq"}, collNames())
+	assert.Equal(t, []string{"dx_v", "dx_w", "idx__applySeq"}, collNames())
 	require.NoError(t, c.CloseOwnedCollections())
 
 	// The next registration names one of them and a new one.
 	c = open(anystore.IndexInfo{Name: "dx_w", Fields: []string{"w"}}, anystore.IndexInfo{Name: "dx_x", Fields: []string{"x"}})
 	require.NotNil(t, c.Get(ctx, stampNotes, "r-v1"), "a read opens the collection too")
-	assert.Equal(t, []string{"dx_w", "dx_x", "idx__addSeq"}, collNames())
+	assert.Equal(t, []string{"dx_w", "dx_x", "idx__applySeq"}, collNames())
 	require.NoError(t, c.CloseOwnedCollections())
 
 	c = open()
 	write(c, "v2")
-	assert.Equal(t, []string{"idx__addSeq"}, collNames())
+	assert.Equal(t, []string{"idx__applySeq"}, collNames())
 }

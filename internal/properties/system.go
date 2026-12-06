@@ -39,9 +39,7 @@ import (
 // `objects` collection model.
 const Dataset = "objects"
 
-// HandlerVersion is the DataVersion string stamped on every change
-// this handler emits when a write carries no schema pairs (see
-// docs/types-properties-proposal.md § "Change-level DataVersion").
+// HandlerVersion is a legacy opaque DataVersion label retained for test fixtures (stripped on LocalWrite; wire evolution uses FormatVersion).
 const HandlerVersion = "systemPropertyHandler-v1"
 
 // LocalVersion is the handler's LOCAL logic version (HandlerReg.Version)

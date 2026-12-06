@@ -51,15 +51,11 @@ func uniqueOwners(opts space.CreateObjectOpts) []string {
 
 // dataVersionForOwners encodes a multi-owner DataVersion using the
 // registry's latest shortId per owner (a type or a collection). Skips
-// owners with no important changes — their pair is omitted (an absent
-// owner contributes nothing to the gate).
-//
-// Empty result (no owner known to the registry) falls back to the
-// hardcoded handler version, which the gate treats as "no schema
-// constraint".
+// owners with no important changes — their pair is omitted; returns ""
+// when no owner has a shortId (no schema constraint).
 func dataVersionForOwners(ctx context.Context, reg *types.LiveRegistry, ownerIds []string) (string, error) {
 	if reg == nil || len(ownerIds) == 0 {
-		return properties.HandlerVersion, nil
+		return "", nil
 	}
 	pairs := make([]types.DataVersionPair, 0, len(ownerIds))
 	for _, t := range ownerIds {
@@ -72,11 +68,7 @@ func dataVersionForOwners(ctx context.Context, reg *types.LiveRegistry, ownerIds
 		}
 		pairs = append(pairs, types.DataVersionPair{TypeId: t, ShortId: shortId})
 	}
-	encoded := types.EncodeDataVersion(pairs)
-	if encoded == "" {
-		return properties.HandlerVersion, nil
-	}
-	return encoded, nil
+	return types.EncodeDataVersion(pairs), nil
 }
 
 var objectLog = logger.NewNamed("sdk.objects")
@@ -343,8 +335,7 @@ func (o *objectService) attachMembers(ctx context.Context, objectId, setType str
 		})
 	}
 	_, err = obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: properties.HandlerVersion,
+		Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{
 			Id:     objectId,
 			Upsert: true,

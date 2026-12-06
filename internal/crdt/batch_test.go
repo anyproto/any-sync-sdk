@@ -301,7 +301,7 @@ func TestRunBatch_RetainsPostDocsRestoresAbsentAndCleansUpOnPanic(t *testing.T) 
 	assert.False(t, c.objectStampers[0].absent, "rolled-back step must restore objectStamper.absent")
 
 	// Panic after a succeeded step inside RunBatch rolls back writes and restores watermarks/batch state.
-	seqBeforePanic := c.maxApplySeq
+	seqBeforePanic := c.maxApplySeq.Load()
 	addBeforePanic := c.MaxAddSeq()
 	assert.Panics(t, func() {
 		_, _ = c.RunBatch(ctx, func(step func(BatchStepFn) error) error {
@@ -317,7 +317,7 @@ func TestRunBatch_RetainsPostDocsRestoresAbsentAndCleansUpOnPanic(t *testing.T) 
 		})
 	})
 	assert.False(t, c.InBatch())
-	assert.Equal(t, seqBeforePanic, c.maxApplySeq)
+	assert.Equal(t, seqBeforePanic, c.maxApplySeq.Load())
 	assert.Equal(t, addBeforePanic, c.MaxAddSeq())
 	assert.Empty(t, c.batchColls)
 	assert.Empty(t, c.batchOpened)

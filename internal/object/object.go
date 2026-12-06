@@ -498,7 +498,6 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 		return 0, nil
 	}
 	spec := o.plaintextSpecFor(o.tree)
-	var firstErr error
 	for start := 0; start < len(items); {
 		end := min(start+ReplayBatchChunk, len(items))
 		actualEnd := start
@@ -524,17 +523,11 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 						_, cerr := items[start].ClaimInTx(txCtx)
 						return cerr
 					}); cerr != nil {
-						if firstErr == nil {
-							firstErr = cerr
-						}
-						return committedTotal, firstErr
+						return committedTotal, cerr
 					}
 				}
 			default:
-				if firstErr == nil {
-					firstErr = cErr
-				}
-				return committedTotal, firstErr
+				return committedTotal, cErr
 			}
 			start = actualEnd
 			continue
@@ -583,9 +576,6 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 					return nil
 				})
 				if sErr != nil {
-					if firstErr == nil {
-						firstErr = sErr
-					}
 					return sErr
 				}
 				if didApplyIt {
@@ -605,14 +595,11 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 			}
 		}
 		if batchErr != nil {
-			if firstErr == nil {
-				firstErr = batchErr
-			}
-			return committedTotal, firstErr
+			return committedTotal, batchErr
 		}
 		start = actualEnd
 	}
-	return committedTotal, firstErr
+	return committedTotal, nil
 }
 
 // applyDecodedLocked is the unified per-change apply primitive.

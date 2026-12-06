@@ -242,7 +242,7 @@ type purgeResult struct {
 	// here, so its per-object collections and rows are the caller's to
 	// reclaim.
 	materialized bool
-	// stamped: a deletion mark was written, at seq.
+	// stamped: a deletion mark was written; seq holds the final deletion applySeq after keyed-row reclaim.
 	stamped bool
 	seq     uint64
 }
@@ -461,7 +461,14 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		if materialized && s.catalogHasType(id) {
 			s.refreshType(ctx, id)
 		}
-		s.fireDeletionEvents(ctx, id, p)
+		purged[id] = p
+	}
+	ordered := append([]string(nil), objectIds...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return purged[ordered[i]].seq < purged[ordered[j]].seq
+	})
+	for _, id := range ordered {
+		s.fireDeletionEvents(ctx, id, purged[id])
 	}
 	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectIds...)
 	if s.SelectiveMode() {

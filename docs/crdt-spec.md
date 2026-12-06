@@ -63,9 +63,10 @@ Delivery order doesn't matter, and there is no multi-head or conflict state.
 - Reserved names are `id` and every top-level name starting with `_`: `_ver`, `_deletedAt`, `_traces`, `_addSeq`, `_applySeq`, `_objectId`. Input ops can't write them (§5.0).
 - All other fields belong to the dataset (schema and handler, §8).
 
-`_ver` is a tree. Each entry is either:
-- a **string** versionId: the path and everything below it share that version; or
-- an **object** of per-key entries plus an optional `*` default, the version of every key not listed. `*` can't be a field name (§5.0) and avoids anyenc's special empty-key encoding.
+`_ver` is a tree. Each entry is:
+- a **string** versionId: the path and everything below it share that version;
+- an **object** of per-key entries plus an optional `*` default, the version of every key not listed (`*` can't be a field name, §5.0); or
+- a **set node** `{ ".": baseVersion, "<14-char-hash>": elemVersion }` on declared array fields (§5.3–5.4), where `"."` holds the baseline `$set`/`$unset` version (`""` before any whole-field write; `.` can't appear in a field segment, §5.0) and each 14-char `base64url` key (`SHA-256(canon(elem))[:10]`) holds the latest `$addToSet`/`$pull` version strictly above `"."`. When a newer `$set` or `$unset` beats `"."` and every element entry, the set node collapses back to a plain string versionId.
 
 Lookup walks `_ver` along the path. If the walk leaves the enumerated keys, the `*` at the node where it left applies; with no `*`, the version is `""`, the "no version" sentinel that sorts below every real versionId. The node-local `*` is always enough because splitting a covered entry copies the inherited version onto every intermediate node it creates (§3.2).
 
@@ -177,7 +178,7 @@ Stamping runs in the same apply step, after the ops:
 
 The map stays bounded by the distinct versionIds live in `_ver`. When a later `$set` supersedes a field's version, that version's traces fall out unless another entry, typically `_ver.id`, still references it.
 
-`$addToSet`, `$pull` and `$inc` don't update `_ver`, so their traces are not kept on the record.
+`$inc` (and `$addToSet` / `$pull` on undeclared `Dynamic` fields) doesn't update `_ver`, so its traces are not kept on the record. On declared array fields, `$addToSet` and `$pull` stamp per-element versions in `_ver` and retain their `_traces` entries until superseded or collapsed.
 
 Delete copies `_traces` onto the tombstone; GC then keeps the entries for the creation marker and the delete itself, so history queries still find deleted records.
 
@@ -263,21 +264,19 @@ For each path: if `_ver[path] < versionId`, write the value and set `_ver[path] 
 ```
 Gated like `$set`. When newer, removes the field and sets `_ver[path] = versionId`. A nested `$unset` that lands leaves an object at every ancestor of its path (§3.2). The multi-field form takes an object whose keys are unset; values are ignored.
 
-### 5.3 `$addToSet` (commutative)
+### 5.3 `$addToSet`
 ```json
 { "$addToSet": { "tags": "urgent" } }
 ```
-- Skipped when `_ver[field] ≥ versionId`: a newer `$set`/`$unset` replaced the whole field.
-- Skipped when the field holds a non-array value.
-- Otherwise adds the element if absent. `_ver[field]` is not updated, so concurrent adds all land. The element is appended, so peers that received concurrent adds in different orders hold the same elements in different order.
+- **Declared array fields (LWW-Element-Set):** Canonicalizes the element (`-0.0` normalized to `+0.0`, object keys UTF-8 sorted; `NaN`, duplicate object keys, and unknown `anyenc` tags are rejected with `ErrValidation`) and hashes it to a 14-char `base64url` key (`SHA-256[:10]`). Gated against the pre-change baseline `"."` and element version (`base >= versionId || elemVer >= versionId`); within one change, ops on the set path share the pre-change gate so `[$pull(x), $addToSet(x)]` yields `[x]` (whereas two whole-object `$set`/`$unset` ops on an ancestor path follow standard scalar gating where the first op stamps `versionId` on `_ver[ancestor]`, or its `"*"` floor when newer element versions survive). When newer, removes any existing canon-equal copies, stamps the element's version to `versionId`, and places element-op survivors after the baseline slice in ascending element `versionId` order (tie-broken by intra-change op order). Running `$addToSet(x)` when `x` is already present bumps `x`'s element version and places `x` at its new version position among element-op survivors (collapsing duplicate copies of `x` from an earlier `$set`). Cross-kind ops (`$inc`, `$incGated`, nested `$set`/`$unset` below the array path, non-array `$set`) are rejected. For sets growing into thousands of members, prefer a keyed dataset (one record per member).
+- **Undeclared `Dynamic` fields:** Skipped when `_ver[field] ≥ versionId` or when the field holds a non-array value; otherwise appends the element if absent (by value equality) without updating `_ver[field]`.
 
-### 5.4 `$pull` (commutative)
+### 5.4 `$pull`
 ```json
 { "$pull": { "tags": "urgent" } }
 ```
-Same checks as `$addToSet`; removes matching elements; doesn't update `_ver[field]`.
-
-Concurrent `$addToSet` and `$pull` of the same element have no per-element ordering, so the result depends on delivery order.
+- **Declared array fields (LWW-Element-Set):** Same canonical validation and `(base, elemVer)` gate as `$addToSet`. When newer, removes all canon-equal copies (materializing `[]` if the field was absent) and stamps `<hash>: versionId` in `_ver[field]` so older `$addToSet(x)` and `$set` containing `x` are suppressed until collapsed by a newer whole-field `$set` or `$unset`.
+- **Undeclared `Dynamic` fields:** Skipped when `_ver[field] ≥ versionId` or when the field holds a non-array value; removes matching elements (by value equality) without updating `_ver[field]`, so concurrent `$addToSet` and `$pull` on undeclared fields depend on delivery order.
 
 ### 5.5 `$inc` (commutative counter)
 ```json
@@ -307,8 +306,8 @@ Tombstones are sticky (§3.4).
 |----|----------------------|----------------------|--------------|
 | `$set` | yes | yes | no (LWW) |
 | `$unset` | yes | yes | no (LWW) |
-| `$addToSet` | yes | no | yes (set merge) |
-| `$pull` | yes | no | yes (set merge) |
+| `$addToSet` | yes (`"."` + `<hash>` on declared arrays) | declared arrays: yes; dynamic: no | declared: LWW-Element-Set; dynamic: set merge |
+| `$pull` | yes (`"."` + `<hash>` on declared arrays) | declared arrays: yes; dynamic: no | declared: LWW-Element-Set; dynamic: set merge |
 | `$inc` | yes (against `$set`) | no | yes (counter) |
 | `$incGated` | yes | yes | no (LWW; not convergent, §15.6) |
 | `delete` | sticky tombstone | `_ver` becomes `{ "id": creation, "*": v }` | n/a, delete wins |
@@ -450,8 +449,11 @@ applyOp(rec, op, v):
             else:
                 gatedUnset(rec, v, op.path)
         case $addToSet, $pull:
-            if getOrder(rec, op.path) >= v or field is not an array: skip
-            add or remove the element                  // _ver NOT updated
+            if path is a declared array:
+                applySetElemOp(rec, preVer, v, op)     // hashed LWW-Element-Set (§5.3–5.4)
+            else:
+                if getOrder(rec, op.path) >= v or field is not an array: skip
+                add or remove the element              // _ver NOT updated
         case $inc:
             if getOrder(rec, op.path) >= v or field is not a number: skip
             rec[op.path] = (rec[op.path] or 0) + op.payload   // _ver NOT updated
@@ -661,7 +663,7 @@ Tombstones are excluded by default. `Projection(ProjectionOpts{IncludeDeleted: t
 The `_ver` shape (§3.1–3.2) is the client contract; there is no separate accessor.
 
 ### 11.2 Record-level versionId
-No record-level version is returned. The greatest version in `_ver` moves whenever a gated op lands, but it misses `$addToSet`, `$pull` and `$inc`, which don't touch `_ver`.
+No record-level version is returned. The greatest version in `_ver` moves whenever a gated op (including `$addToSet` / `$pull` on declared arrays) lands, but it misses `$inc` (and `$addToSet` / `$pull` on undeclared `Dynamic` fields), which don't touch `_ver`.
 
 ---
 
@@ -792,7 +794,7 @@ Callers receive their own writes on subscriptions; the SDK does not suppress the
 Five non-standard cases to handle explicitly:
 1. **Account-scope writes (`Properties().Set` on `ScopeAccount`):** Return the carrier tree's `VersionId` and `ChangeId` with `ApplySeq == 0` until the account mirror runs `InjectedSet`; mirrored events carry the space's `ApplySeq` and `StoreEpoch`, with empty `ChangeId` and `TraceIds`.
 2. **Settings-tree object deletes and shared-dataset rebuild wipes:** Emit synthetic `Removed{Reason: RemoveDeleted}` events with empty `VersionId` and the committed `ApplySeq` of the purge transaction (or each keyed-row deletion chunk transaction on shared datasets).
-3. **Zero-landed writes:** When all ops in a write are rejected, lose their `_ver` gate, or leave target records unchanged, the target dataset's rows and `_applySeq` remain untouched and no `Updated` event is emitted on that dataset. `ModifyResult.ApplySeq` is `0` unless a synced write on a non-`objects` dataset advanced the object's shared `objects` row (`modifiedAt` / `modifiedBy`), which allocates an `ApplySeq` and emits one `Updated` event on `objects`. Callers chaining `IfUnchangedSince` across writes keep their previous `ApplySeq` token when a write returns `ApplySeq == 0`.
+3. **Zero-landed writes:** When all ops in a write are rejected, lose their `_ver` gate, or leave target records unchanged, the target dataset's rows and `_applySeq` remain untouched and no `Updated` event is emitted on that dataset (note: on declared array/set fields, `$addToSet` of an already-present element or `$pull` of an absent element still writes an element `_ver` entry unless gated out by an equal or newer version, so it lands as a write, allocates an `ApplySeq`, and emits `Updated`). `ModifyResult.ApplySeq` is `0` unless a synced write on a non-`objects` dataset advanced the object's shared `objects` row (`modifiedAt` / `modifiedBy`), which allocates an `ApplySeq` and emits one `Updated` event on `objects`. Callers chaining `IfUnchangedSince` across writes keep their previous `ApplySeq` token when a write returns `ApplySeq == 0`.
 4. **Cross-object stream ordering:** Concurrent commits on distinct objects may arrive at `QuerySubscription` out of `ApplySeq` order.
 5. **Transport retries on non-idempotent ops:** Retrying a lost response on `$inc`, `$addToSet`, or `$pull` submits a distinct change unless deduplicated by the caller.
 
@@ -846,21 +848,12 @@ Device A creates `block_42` with a multi-field `$set`. Device B, not having seen
 Either way the delete wins, and `_ver.id` is the lower of the two versions (§3.5).
 
 ### 15.4 `$addToSet` racing `$set` on the same field
-Device A at v20: `$addToSet(tags, "urgent")`
-Device B at v21: `$set(tags, ["done"])`
-Device C receives them out of order.
+On **declared array fields** (`KindArray` in dataset schema or property registry), `$set`, `$unset`, `$addToSet`, and `$pull` converge in every delivery order:
+- Device A at `v20`: `$set(tags, ["done"])`
+- Device B at `v21`: `$addToSet(tags, "urgent")`
+- Both delivery orders converge to `tags = ["done", "urgent"]` and `_ver.tags = { ".": "v20", "<hash(urgent)>": "v21" }` (preserving caller `$set` order and any repeated `$set` elements not overridden above `"."`). If the versions are swapped (`$addToSet` at `v20`, `$set` at `v21`), both orders collapse to `tags = ["done"]` and `_ver.tags = "v21"`.
 
-- A first: `tags = ["urgent"]`, `_ver.tags` untracked (`""`). Then B at v21 applies: `tags = ["done"]`, `_ver.tags = "v21"`.
-- B first: `tags = ["done"]`, `_ver.tags = "v21"`. Then A at v20 ≤ v21 is skipped.
-
-Both orders converge to `["done"]`.
-
-That holds only while the `$set` has the higher version. With the versions swapped (`$set` at v20, `$addToSet` at v21) the orders diverge:
-
-- `$set` first: `tags = ["done"]`, `_ver.tags = "v20"`. Then the add at v21 lands: `["done", "urgent"]`.
-- `$addToSet` first: `tags = ["urgent"]`, `_ver.tags` untracked. Then the `$set` at v20 replaces it: `["done"]`.
-
-`$addToSet` doesn't stamp `_ver`, so the `$set` can't see that a newer add already landed. A field is either a set (`$addToSet`/`$pull`) or a settable value (`$set`), never both concurrently (§17).
+On **undeclared `Dynamic` fields**, `$addToSet` does not stamp `_ver`, so `$set` at `v20` racing `$addToSet` at `v21` diverges (`["done", "urgent"]` vs `["done"]`). Declare array fields in the schema whenever `$addToSet`/`$pull` may race `$set` or `$pull`.
 
 ### 15.5 Concurrent `$inc`
 ```
@@ -892,8 +885,8 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 ## 16. Out of Scope
 
 - **Text CRDT** — rich text with per-character merging.
-- **Per-element versions for sets** — concurrent `$addToSet` and `$pull` of one element depend on delivery order (§5.4), and so does a `$set` racing a newer `$addToSet` or `$pull` (§15.4).
-- **Ordered lists / CRDT arrays** — only commutative set operations exist.
+- **Per-element versions on undeclared `Dynamic` arrays** — per-element `_ver` nodes apply only to declared array fields (§5.3–5.4); undeclared `Dynamic` arrays remain unversioned.
+- **Ordered lists / positional CRDT arrays** — `$push` / index-insert operations do not exist.
 - **Atomic multi-dataset changes** (§6.3).
 - **Tombstone pruning** — record tombstones are kept.
 - **Own-write suppression** in events.
@@ -904,7 +897,7 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 
 1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
 
-2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. `$addToSet` and `$pull` follow the same rule against a concurrent `$set` (§15.4): a field is either a set or a settable value.
+2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. Declared array fields avoid this restriction via hashed LWW-Element-Set `_ver` nodes (§5.3–5.4); undeclared `Dynamic` arrays follow the same single-mode rule as `$inc` (§15.4).
 
 3. **`_ver.id` min-update is transactional.** `lowerCreationMarker` mutates the record even when every op is otherwise dropped (the sticky-tombstone case). It runs inside the change's `WriteTx`, so a crash can't persist the marker without the rest of the change.
 

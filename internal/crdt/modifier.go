@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -18,9 +19,118 @@ type siblingKey struct {
 	recordId string
 }
 
+type preVerHeadKey struct {
+	dataset  string
+	recordId string
+	head     string
+}
+
+type preVerCache struct {
+	createdOne siblingKey
+	hasCreated bool
+	created    map[siblingKey]struct{}
+	byHead     map[preVerHeadKey]*anyenc.Value
+	arena      *anyenc.Arena
+}
+
+// markCreated records that recordId in ds was newly created in the current change so later ops see empty pre-change versions.
+func (p *preVerCache) markCreated(ds, id string) {
+	k := siblingKey{dataset: ds, recordId: id}
+	if !p.hasCreated {
+		p.createdOne = k
+		p.hasCreated = true
+		return
+	}
+	if p.createdOne == k {
+		return
+	}
+	if p.created == nil {
+		p.created = make(map[siblingKey]struct{}, 2)
+	}
+	p.created[k] = struct{}{}
+}
+
+// isCreated reports whether recordId in ds was created earlier in the current change.
+func (p *preVerCache) isCreated(ds, id string) bool {
+	if !p.hasCreated {
+		return false
+	}
+	k := siblingKey{dataset: ds, recordId: id}
+	if p.createdOne == k {
+		return true
+	}
+	_, ok := p.created[k]
+	return ok
+}
+
+// allocArena lazily allocates the arena holding cloned pre-change _ver subtrees.
+func (p *preVerCache) allocArena() *anyenc.Arena {
+	if p.arena == nil {
+		p.arena = &anyenc.Arena{}
+	}
+	return p.arena
+}
+
+// reset clears cached pre-change snapshots before returning p to Controller.pvcPool.
+func (p *preVerCache) reset() {
+	p.createdOne = siblingKey{}
+	p.hasCreated = false
+	clear(p.created)
+	clear(p.byHead)
+	p.arena = nil
+}
+
+// resolveHead returns the cached pre-change _ver snapshot for k, cloning only {"*", head} on first access.
+func (p *preVerCache) resolveHead(k preVerHeadKey, creating bool, existing *anyenc.Value) *anyenc.Value {
+	if creating || p.isCreated(k.dataset, k.recordId) {
+		p.markCreated(k.dataset, k.recordId)
+		return nil
+	}
+	if p.byHead != nil {
+		if pv, seen := p.byHead[k]; seen {
+			return pv
+		}
+	} else {
+		p.byHead = make(map[preVerHeadKey]*anyenc.Value, 4)
+	}
+	var curVer *anyenc.Value
+	if existing != nil {
+		curVer = existing.Get(VersionsKey)
+	}
+	cloned := cloneHeadVer(p.allocArena, curVer, k.head)
+	p.byHead[k] = cloned
+	return cloned
+}
+
+// cloneHeadVer clones only root "*" and curVer[head] in linear time via Arena.Copy.
+func cloneHeadVer(allocArena func() *anyenc.Arena, curVer *anyenc.Value, head string) *anyenc.Value {
+	if curVer == nil || curVer.Type() != anyenc.TypeObject {
+		return nil
+	}
+	if head == "" {
+		return allocArena().Copy(curVer)
+	}
+	def := curVer.Get(defaultKey)
+	hv := curVer.Get(head)
+	if def == nil && hv == nil {
+		return nil
+	}
+	arena := allocArena()
+	out := arena.NewObject()
+	if def != nil {
+		out.Set(defaultKey, arena.Copy(def))
+	}
+	if hv != nil {
+		out.Set(head, arena.Copy(hv))
+	}
+	return out
+}
+
 type recordApplyIn struct {
 	coll          anystore.Collection
 	handler       Handler
+	setRules      setPathRules
+	pvc           *preVerCache
 	ch            *Change
 	id            string
 	rc            *RecordChange
@@ -101,6 +211,7 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 		sibOut, err := c.applySiblings(ctx, siblingApplyIn{
 			ch:            in.ch,
 			siblings:      sink.sibling,
+			pvc:           in.pvc,
 			ensureSeq:     in.ensureSeq,
 			projectedOnce: in.projectedOnce,
 		})
@@ -117,6 +228,7 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 type siblingApplyIn struct {
 	ch            *Change
 	siblings      []Sibling
+	pvc           *preVerCache
 	ensureSeq     func() uint64
 	projectedOnce map[siblingKey]struct{}
 }
@@ -155,6 +267,8 @@ func (c *Controller) applySiblings(ctx context.Context, in siblingApplyIn) (out 
 		out.touched = append(out.touched, sib.Dataset)
 		mod := c.modifierPool.Get().(*recordModifier)
 		mod.setSibling(in.ch, sib, in.ensureSeq)
+		mod.setRules = c.setRules[sib.Dataset]
+		mod.pvc = in.pvc
 		mod.id = id
 		mod.keyedObject = c.keyedObject(sib.Dataset)
 		op := sib.Record
@@ -190,6 +304,14 @@ type objectStamper struct {
 	absent bool
 }
 
+type objectStampIn struct {
+	ch        *Change
+	pvc       *preVerCache
+	getter    func(dataset, id string) *anyenc.Value
+	ensureSeq func() uint64
+	res       *ApplyResult
+}
+
 // applyObjectStamps runs every registered ObjectStamper for a synced
 // change on another dataset and applies what each queued to the
 // object's row in the stamper's dataset — the sibling path (no hooks,
@@ -201,13 +323,6 @@ type objectStamper struct {
 // without the change's TraceIds. Only the ops that took the LWW gate
 // are reported on res.ObjectStamps (a gated-out stamp must not reach
 // subscribers as a stale $set). Sink.Project from a stamper is ignored.
-type objectStampIn struct {
-	ch        *Change
-	getter    func(dataset, id string) *anyenc.Value
-	ensureSeq func() uint64
-	res       *ApplyResult
-}
-
 func (c *Controller) applyObjectStamps(ctx context.Context, in objectStampIn) (storedChanged bool, err error) {
 	ch := in.ch
 	if len(c.objectStampers) == 0 || !ch.Route.stampsObject() || ch.ObjectId == "" {
@@ -246,6 +361,8 @@ func (c *Controller) applyObjectStamps(ctx context.Context, in objectStampIn) (s
 			}
 			return stampCh.ApplySeq
 		})
+		mod.setRules = c.setRules[st.dataset]
+		mod.pvc = in.pvc
 		mod.captureDoc = c.postDocFilter != nil && c.postDocFilter(st.dataset, ch.ObjectId)
 		_, err = coll.UpdateId(ctx, ch.ObjectId, mod)
 		taken := mod.takeTakenOps()
@@ -312,7 +429,10 @@ func droppedOnly(err error) bool {
 // pointers; after clear() the struct is garbage-free.
 type recordModifier struct {
 	handler   Handler
+	setRules  setPathRules
+	pvc       *preVerCache
 	ch        *Change
+	dataset   string
 	id        string
 	recVal    RecordChange
 	rec       *RecordChange
@@ -349,20 +469,30 @@ type recordModifier struct {
 	appliedDerivedArena *anyenc.Arena
 	landedOps           []LandedOp
 
-	captureDoc    bool
-	postDoc       *anyenc.Value
-	created       bool
-	deleted       bool
-	wrote         bool
-	stampEligible bool
-	storedChanged bool
-	takenOps      []Op
-	doc           *anyenc.Value
+	captureDoc     bool
+	markStamp      bool
+	postDoc        *anyenc.Value
+	created        bool
+	deleted        bool
+	wrote          bool
+	stampEligible  bool
+	storedChanged  bool
+	takenOps       []Op
+	doc            *anyenc.Value
+	preVerDoc      *anyenc.Value
+	preVerCreating bool
 }
 
 func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.handler = in.handler
+	m.setRules = in.setRules
+	m.pvc = in.pvc
 	m.ch = in.ch
+	if in.ch != nil {
+		m.dataset = in.ch.Dataset
+	} else {
+		m.dataset = ""
+	}
 	m.id = in.id
 	if in.rc != nil {
 		m.recVal = *in.rc
@@ -376,6 +506,7 @@ func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.getter = in.getter
 	m.ensureSeq = in.ensureSeq
 	m.captureDoc = in.captureDoc
+	m.markStamp = false
 	m.keyedObject = ""
 	m.siblingMode = false
 	m.siblingRec = nil
@@ -392,6 +523,8 @@ func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.storedChanged = false
 	m.takenOps = m.takenOps[:0]
 	m.doc = nil
+	m.preVerDoc = nil
+	m.preVerCreating = false
 }
 
 // stampObject records the owning object on a row of a keyed dataset.
@@ -403,7 +536,10 @@ func (m *recordModifier) stampObject(a *anyenc.Arena, doc *anyenc.Value) {
 
 func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() uint64) {
 	m.handler = nil
+	m.setRules = setPathRules{}
+	m.pvc = nil
 	m.ch = ch
+	m.dataset = sib.Dataset
 	m.id = sib.Record.Id
 	m.recVal = RecordChange{}
 	m.rec = nil
@@ -412,6 +548,7 @@ func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() u
 	m.getter = nil
 	m.ensureSeq = ensureSeq
 	m.captureDoc = false
+	m.markStamp = false
 	m.keyedObject = ""
 	m.siblingMode = true
 	m.siblingRec = &sib.Record
@@ -428,11 +565,16 @@ func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() u
 	m.storedChanged = false
 	m.takenOps = m.takenOps[:0]
 	m.doc = nil
+	m.preVerDoc = nil
+	m.preVerCreating = false
 }
 
 func (m *recordModifier) clear() {
 	m.handler = nil
+	m.setRules = setPathRules{}
+	m.pvc = nil
 	m.ch = nil
+	m.dataset = ""
 	m.id = ""
 	m.recVal = RecordChange{}
 	m.rec = nil
@@ -441,6 +583,7 @@ func (m *recordModifier) clear() {
 	m.getter = nil
 	m.ensureSeq = nil
 	m.captureDoc = false
+	m.markStamp = false
 	m.keyedObject = ""
 	m.siblingRec = nil
 	m.recordedErr = nil
@@ -456,6 +599,8 @@ func (m *recordModifier) clear() {
 	m.storedChanged = false
 	m.takenOps = m.takenOps[:0]
 	m.doc = nil
+	m.preVerDoc = nil
+	m.preVerCreating = false
 }
 
 func (m *recordModifier) origOpIndex(idx int) int {
@@ -626,12 +771,17 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		m.wrote = true
 		m.stampEligible = true
 		m.storedChanged = true
-		for i := range rc.Ops {
-			if lop, ok := applyOp(a, existing, *ch, rc.Ops[i]); ok {
-				m.landedOps = append(m.landedOps, lop)
-			}
+		m.preVerCreating = true
+		m.preVerDoc = nil
+		if m.pvc != nil {
+			m.pvc.markCreated(m.dataset, m.id)
 		}
-		m.drainDerivedTo(a, existing, ch)
+		m.markStamp = false
+		ac := applyCtx{arena: a, rec: existing, preVerMod: m, rules: m.setRules, ch: *ch}
+		for i := range rc.Ops {
+			m.applyCheckedOp(&ac, rc.Ops[i], m.origOpIndex(i))
+		}
+		m.drainDerivedTo(&ac)
 	} else if isTombstone(existing) {
 		m.absorbTombstone(existing)
 		m.rejections = append(m.rejections, OpRejection{OpIndex: -1, Err: ErrRecordDeleted})
@@ -646,19 +796,20 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 	} else {
 		markerLowered := rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId)
 		m.doc = existing
+		m.preVerCreating = false
+		m.preVerDoc = existing
+		m.markStamp = true
+		ac := applyCtx{arena: a, rec: existing, preVerMod: m, rules: m.setRules, ch: *ch}
 		ctx := &ChangeCtx{Change: ch, Before: existing, Get: m.getter}
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
 			if !ch.Route.runsCreateModify() {
-				if lop, ok := applyOp(a, existing, *ch, *op); ok {
-					m.landedOps = append(m.landedOps, lop)
-					m.wrote = true
-				}
+				m.applyCheckedOp(&ac, *op, m.origOpIndex(i))
 				continue
 			}
-			m.beforeModifyApply(a, ctx, op, m.origOpIndex(i))
+			m.beforeModifyApply(&ac, ctx, op, m.origOpIndex(i))
 		}
-		if m.drainDerivedTo(a, existing, ch) {
+		if m.drainDerivedTo(&ac) {
 			m.wrote = true
 		}
 		if markerLowered {
@@ -686,21 +837,88 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 	return existing, true, nil
 }
 
+// resolvePreVerHead snapshots the pre-change _ver subtree for head on first use within the change.
+func (m *recordModifier) resolvePreVerHead(head string) *anyenc.Value {
+	if m.pvc == nil {
+		m.pvc = &preVerCache{}
+	}
+	k := preVerHeadKey{dataset: m.dataset, recordId: m.id, head: head}
+	return m.pvc.resolveHead(k, m.preVerCreating, m.preVerDoc)
+}
+
+func (m *recordModifier) applyCheckedOp(ac *applyCtx, op Op, opIndex int) {
+	if !ac.rules.active() {
+		if m.markStamp && ac.ch.IsSynced() {
+			m.stampEligible = true
+		}
+		if lop, ok := applyOpWithCtx(ac, op); ok {
+			m.landedOps = append(m.landedOps, lop)
+			m.wrote = true
+		}
+		return
+	}
+	isMultiField := (op.Type == OpSet || op.Type == OpUnset) && len(op.Path) == 0 &&
+		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject
+	if !isMultiField {
+		if err := ac.rules.validatePathOp(op.Type, op.Path, op.Payload); err != nil {
+			m.rejections = append(m.rejections, OpRejection{OpIndex: opIndex, Err: err})
+			return
+		}
+		if m.markStamp && ac.ch.IsSynced() {
+			m.stampEligible = true
+		}
+		if lop, ok := applyOpWithCtx(ac, op); ok {
+			m.landedOps = append(m.landedOps, lop)
+			m.wrote = true
+		}
+		return
+	}
+	obj, _ := op.Payload.Object()
+	var badKeys []string
+	obj.Visit(func(k []byte, v *anyenc.Value) {
+		key := string(k)
+		if err := ac.rules.validatePathOp(op.Type, strings.Split(key, "."), v); err != nil {
+			m.rejections = append(m.rejections, OpRejection{OpIndex: opIndex, Err: err})
+			badKeys = append(badKeys, key)
+		}
+	})
+	if len(badKeys) == 0 {
+		if m.markStamp && ac.ch.IsSynced() {
+			m.stampEligible = true
+		}
+		if lop, ok := applyOpWithCtx(ac, op); ok {
+			m.landedOps = append(m.landedOps, lop)
+			m.wrote = true
+		}
+		return
+	}
+	if len(badKeys) == obj.Len() {
+		return
+	}
+	kept := ac.arena.NewObject()
+	obj.Visit(func(k []byte, v *anyenc.Value) {
+		key := string(k)
+		if !slices.Contains(badKeys, key) {
+			kept.Set(key, v)
+		}
+	})
+	if m.markStamp && ac.ch.IsSynced() {
+		m.stampEligible = true
+	}
+	if lop, ok := applyOpWithCtx(ac, Op{Type: op.Type, Payload: kept}); ok {
+		m.landedOps = append(m.landedOps, lop)
+		m.wrote = true
+	}
+}
+
 // beforeModifyApply runs BeforeModify and salvages multi-field ops per-key on rejection.
-func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *Op, opIndex int) {
-	existing := m.doc
+func (m *recordModifier) beforeModifyApply(ac *applyCtx, ctx *ChangeCtx, op *Op, opIndex int) {
 	isMultiField := (op.Type == OpSet || op.Type == OpUnset) && len(op.Path) == 0 &&
 		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject
 
 	err := m.handler.BeforeModify(ctx, m.rec, op, m.sink)
 	if err == nil {
-		if m.ch.IsSynced() {
-			m.stampEligible = true
-		}
-		if lop, ok := applyOp(a, existing, *m.ch, *op); ok {
-			m.landedOps = append(m.landedOps, lop)
-			m.wrote = true
-		}
+		m.applyCheckedOp(ac, *op, opIndex)
 		return
 	}
 	if !isMultiField {
@@ -708,13 +926,18 @@ func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *
 		return
 	}
 
-	kept := a.NewObject()
+	kept := ac.arena.NewObject()
 	survivors := 0
 	obj, _ := op.Payload.Object()
 	obj.Visit(func(k []byte, v *anyenc.Value) {
-		probe := Op{Type: op.Type, Path: strings.Split(string(k), "."), Payload: v}
+		seg := strings.Split(string(k), ".")
+		probe := Op{Type: op.Type, Path: seg, Payload: v}
 		if perr := m.handler.BeforeModify(ctx, m.rec, &probe, m.sink); perr != nil {
 			m.rejections = append(m.rejections, OpRejection{OpIndex: opIndex, Err: perr})
+			return
+		}
+		if serr := ac.rules.validatePathOp(op.Type, seg, v); serr != nil {
+			m.rejections = append(m.rejections, OpRejection{OpIndex: opIndex, Err: serr})
 			return
 		}
 		kept.Set(string(k), v)
@@ -726,7 +949,7 @@ func (m *recordModifier) beforeModifyApply(a *anyenc.Arena, ctx *ChangeCtx, op *
 	if m.ch.IsSynced() {
 		m.stampEligible = true
 	}
-	if lop, ok := applyOp(a, existing, *m.ch, Op{Type: op.Type, Payload: kept}); ok {
+	if lop, ok := applyOpWithCtx(ac, Op{Type: op.Type, Payload: kept}); ok {
 		m.landedOps = append(m.landedOps, lop)
 		m.wrote = true
 	}
@@ -798,11 +1021,25 @@ func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (
 		markerLowered = lowerCreationMarker(a, existing, ch.VersionId)
 	}
 
+	m.preVerCreating = creating
+	if creating {
+		m.preVerDoc = nil
+		if m.pvc != nil {
+			m.pvc.markCreated(m.dataset, m.id)
+		}
+	} else {
+		m.preVerDoc = existing
+	}
+	ac := applyCtx{arena: a, rec: existing, preVerMod: m, rules: m.setRules, ch: *ch}
 	for i := range rc.Ops {
-		lop, took := applyOp(a, existing, *ch, rc.Ops[i])
+		filtered, ok := ac.rules.filterValidOp(m.derivedArena, rc.Ops[i])
+		if !ok {
+			continue
+		}
+		lop, took := applyOpWithCtx(&ac, filtered)
 		if took {
 			m.wrote = true
-			m.takenOps = append(m.takenOps, trimSiblingOp(m, rc.Ops[i], lop))
+			m.takenOps = append(m.takenOps, trimSiblingOp(m, filtered, lop))
 		}
 	}
 	if !creating && !markerLowered && !m.wrote {
@@ -825,15 +1062,19 @@ func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (
 	return existing, true, nil
 }
 
-// drainDerivedTo applies and clears Sink.derived against target, keeping only derived ops that landed.
-func (m *recordModifier) drainDerivedTo(a *anyenc.Arena, target *anyenc.Value, ch *Change) bool {
+// drainDerivedTo applies and clears Sink.derived against ac.rec, keeping only derived ops that landed.
+func (m *recordModifier) drainDerivedTo(ac *applyCtx) bool {
 	if m.sink == nil || len(m.sink.derived) == 0 {
 		return false
 	}
 	landedAny := false
 	for i := range m.sink.derived {
-		if lop, ok := applyOp(a, target, *ch, m.sink.derived[i]); ok {
-			m.appliedDerived = append(m.appliedDerived, m.sink.derived[i])
+		filtered, ok := ac.rules.filterValidOp(m.derivedArena, m.sink.derived[i])
+		if !ok {
+			continue
+		}
+		if lop, ok := applyOpWithCtx(ac, filtered); ok {
+			m.appliedDerived = append(m.appliedDerived, filtered)
 			m.landedOps = append(m.landedOps, lop)
 			landedAny = true
 		}

@@ -28,27 +28,80 @@ func opFieldHeads(op Op) []string {
 	return heads
 }
 
+type applyCtx struct {
+	arena     *anyenc.Arena
+	rec       *anyenc.Value
+	preVer    *anyenc.Value
+	preVerMod *recordModifier
+	rules     setPathRules
+	ch        Change
+}
+
+// preVerFor returns the pre-change _ver snapshot scoped to path's top-level field head.
+func (ac *applyCtx) preVerFor(path []string) *anyenc.Value {
+	if ac.preVerMod == nil {
+		return ac.preVer
+	}
+	var head string
+	if len(path) > 0 {
+		head = path[0]
+	}
+	return ac.preVerMod.resolvePreVerHead(head)
+}
+
+// hasSetVerNode reports whether rawVer or any descendant map in rawVer is a set _ver node.
+func hasSetVerNode(rawVer *anyenc.Value) bool {
+	vn := wrapVer(rawVer)
+	if vn.kind() != verMap {
+		return false
+	}
+	if vn.isSet() {
+		return true
+	}
+	obj, _ := rawVer.Object()
+	found := false
+	obj.Visit(func(_ []byte, v *anyenc.Value) {
+		if !found && hasSetVerNode(v) {
+			found = true
+		}
+	})
+	return found
+}
+
 // applyOp dispatches one op to its arena-parameterized handler and reports whether it landed.
 func applyOp(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp, bool) {
+	var preVer *anyenc.Value
+	if rec != nil {
+		preVer = rec.Get(VersionsKey)
+	}
+	return applyOpWithCtx(&applyCtx{
+		arena:  arena,
+		rec:    rec,
+		preVer: preVer,
+		ch:     ch,
+	}, op)
+}
+
+func applyOpWithCtx(ac *applyCtx, op Op) (LandedOp, bool) {
 	switch op.Type {
 	case OpSet:
-		return applySet(arena, rec, ch, op)
+		return applySet(ac, op)
 	case OpUnset:
-		return applyUnset(arena, rec, ch, op)
+		return applyUnset(ac, op)
 	case OpAddToSet:
-		if applyAddToSet(arena, rec, ch, op) {
+		if applyAddToSet(ac, op) {
 			return LandedOp{Type: OpAddToSet, Path: op.Path}, true
 		}
 	case OpPull:
-		if applyPull(arena, rec, ch, op) {
+		if applyPull(ac, op) {
 			return LandedOp{Type: OpPull, Path: op.Path}, true
 		}
 	case OpInc:
-		if applyInc(arena, rec, ch, op) {
+		if applyInc(ac.arena, ac.rec, ac.ch, op) {
 			return LandedOp{Type: OpInc, Path: op.Path}, true
 		}
 	case OpIncGated:
-		if applyIncGated(arena, rec, ch, op) {
+		if applyIncGated(ac.arena, ac.rec, ac.ch, op) {
 			return LandedOp{Type: OpIncGated, Path: op.Path}, true
 		}
 	case OpDelete:
@@ -62,7 +115,7 @@ func applyOp(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp
 // $set / $unset
 // ----------------------------------------------------------------------------
 
-func applySet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp, bool) {
+func applySet(ac *applyCtx, op Op) (LandedOp, bool) {
 	if len(op.Path) == 0 {
 		if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
 			return LandedOp{}, false
@@ -72,7 +125,7 @@ func applySet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedO
 		obj.Visit(func(k []byte, v *anyenc.Value) {
 			key := string(k)
 			path := strings.Split(key, ".")
-			if gatedSet(arena, rec, ch.VersionId, Op{Path: path, Payload: v}) {
+			if gatedSetCtx(ac, Op{Path: path, Payload: v}) {
 				if keys == nil {
 					keys = make([]string, 0, obj.Len())
 				}
@@ -87,27 +140,51 @@ func applySet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedO
 	if op.Payload == nil {
 		return LandedOp{}, false
 	}
-	if !gatedSet(arena, rec, ch.VersionId, op) {
+	if !gatedSetCtx(ac, op) {
 		return LandedOp{}, false
 	}
 	return LandedOp{Type: OpSet, Path: op.Path}, true
 }
 
 func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) bool {
+	var preVer *anyenc.Value
+	if rec != nil {
+		preVer = rec.Get(VersionsKey)
+	}
+	return gatedSetCtx(&applyCtx{arena: arena, rec: rec, preVer: preVer, ch: Change{VersionId: version}}, op)
+}
+
+func gatedSetCtx(ac *applyCtx, op Op) (landed bool) {
 	path, value := op.Path, op.Payload
+	rel := ac.rules.classify(path)
+	if rel == SetPathSelf {
+		return applySetReplace(ac, path, value)
+	}
+	arena, rec, version := ac.arena, ac.rec, ac.ch.VersionId
 	gate, subtree := gateVersion(rec, path)
 	if subtree == nil {
 		if gate >= version {
 			return false
 		}
+		if rel == SetPathAbove {
+			// Snapshot pre-change _ver[head] before SetRecordVersion overwrites it.
+			ac.preVerFor(path)
+		}
 		setNested(arena, rec, path, cloneInto(arena, value))
 		SetRecordVersion(arena, rec, version, path...)
 		return true
+	}
+	var preVer *anyenc.Value
+	if ac.preVerMod == nil || rel == SetPathAbove || hasSetVerNode(subtree) {
+		preVer = ac.preVerFor(path)
 	}
 	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
 		oldVal: rec.Get(path...),
 		rawVer: subtree,
 		newVal: value,
+		preVer: preVer,
+		rules:  ac.rules,
+		path:   path,
 		ver:    version,
 	})
 	if !changed {
@@ -122,7 +199,7 @@ func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) 
 	return true
 }
 
-func applyUnset(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp, bool) {
+func applyUnset(ac *applyCtx, op Op) (LandedOp, bool) {
 	if len(op.Path) == 0 {
 		if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
 			return LandedOp{}, false
@@ -132,7 +209,7 @@ func applyUnset(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (Lande
 		obj.Visit(func(k []byte, _ *anyenc.Value) {
 			key := string(k)
 			path := strings.Split(key, ".")
-			if gatedUnset(arena, rec, ch.VersionId, path) {
+			if gatedUnsetCtx(ac, path) {
 				if keys == nil {
 					keys = make([]string, 0, obj.Len())
 				}
@@ -144,25 +221,49 @@ func applyUnset(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (Lande
 		}
 		return LandedOp{Type: OpUnset, MultiKeys: keys}, true
 	}
-	if !gatedUnset(arena, rec, ch.VersionId, op.Path) {
+	if !gatedUnsetCtx(ac, op.Path) {
 		return LandedOp{}, false
 	}
 	return LandedOp{Type: OpUnset, Path: op.Path}, true
 }
 
 func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path []string) bool {
+	var preVer *anyenc.Value
+	if rec != nil {
+		preVer = rec.Get(VersionsKey)
+	}
+	return gatedUnsetCtx(&applyCtx{arena: arena, rec: rec, preVer: preVer, ch: Change{VersionId: version}}, path)
+}
+
+func gatedUnsetCtx(ac *applyCtx, path []string) (landed bool) {
+	rel := ac.rules.classify(path)
+	if rel == SetPathSelf {
+		return applySetReplace(ac, path, nil)
+	}
+	arena, rec, version := ac.arena, ac.rec, ac.ch.VersionId
 	gate, subtree := gateVersion(rec, path)
 	if subtree == nil {
 		if gate >= version {
 			return false
 		}
+		if rel == SetPathAbove {
+			// Snapshot pre-change _ver[head] before SetRecordVersion overwrites it.
+			ac.preVerFor(path)
+		}
 		unsetNested(arena, rec, path)
 		SetRecordVersion(arena, rec, version, path...)
 		return true
 	}
+	var preVer *anyenc.Value
+	if ac.preVerMod == nil || rel == SetPathAbove || hasSetVerNode(subtree) {
+		preVer = ac.preVerFor(path)
+	}
 	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
 		oldVal: rec.Get(path...),
 		rawVer: subtree,
+		preVer: preVer,
+		rules:  ac.rules,
+		path:   path,
 		ver:    version,
 	})
 	if !changed {
@@ -181,6 +282,9 @@ type mergeInput struct {
 	oldVal *anyenc.Value
 	rawVer *anyenc.Value
 	newVal *anyenc.Value
+	preVer *anyenc.Value
+	rules  setPathRules
+	path   []string
 	ver    VersionId
 }
 
@@ -189,6 +293,16 @@ type mergeInput struct {
 func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *anyenc.Value, changed bool) {
 	oldVal, rawVer, newVal, v := in.oldVal, in.rawVer, in.newVal, in.ver
 	ver := wrapVer(rawVer)
+	if ver.isSet() {
+		return mergeSetAt(arena, setMergeIn{
+			oldVal: oldVal,
+			curVer: ver,
+			preVer: in.preVer,
+			newVal: newVal,
+			path:   in.path,
+			ver:    v,
+		})
+	}
 	if def, ok := ver.defaultScalar(); ok && def >= v {
 		return oldVal, rawVer, false
 	}
@@ -212,7 +326,14 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 		ev := wrapVer(entry)
 		switch ev.kind() {
 		case verScalar:
-			if ev.scalar() >= v {
+			gate := ev.scalar()
+			if in.rules.active() {
+				childPath := append(in.path[:len(in.path):len(in.path)], k)
+				if in.rules.isSet(childPath) {
+					gate, _ = setEntryVersions(in.preVer, childPath, "")
+				}
+			}
+			if gate >= v {
 				if oldVal != nil {
 					if ov := oldVal.Get(k); ov != nil {
 						outVal.Set(k, ov)
@@ -230,10 +351,14 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 			if oldVal != nil {
 				childOld = oldVal.Get(k)
 			}
+			childPath := append(in.path[:len(in.path):len(in.path)], k)
 			cv, cver, _ := mergeReplace(arena, mergeInput{
 				oldVal: childOld,
 				rawVer: entry,
 				newVal: incoming,
+				preVer: in.preVer,
+				rules:  in.rules,
+				path:   childPath,
 				ver:    v,
 			})
 			if cv != nil {
@@ -277,33 +402,39 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 }
 
 // ----------------------------------------------------------------------------
-// $addToSet / $pull (commutative, _ver NOT updated)
+// $addToSet / $pull
 // ----------------------------------------------------------------------------
 
-func applyAddToSet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) bool {
+func applyAddToSet(ac *applyCtx, op Op) bool {
 	if len(op.Path) == 0 || op.Payload == nil {
 		return false
 	}
-	if GetRecordVersion(rec, op.Path...) >= ch.VersionId {
+	if ac.rules.isSet(op.Path) {
+		return applySetElemOp(ac, op.Path, op.Payload, true)
+	}
+	if GetRecordVersion(ac.rec, op.Path...) >= ac.ch.VersionId {
 		return false
 	}
-	if existing := rec.Get(op.Path...); existing != nil && existing.Type() != anyenc.TypeArray {
+	if existing := ac.rec.Get(op.Path...); existing != nil && existing.Type() != anyenc.TypeArray {
 		return false
 	}
-	return addToSet(arena, rec, op.Path, cloneInto(arena, op.Payload))
+	return addToSet(ac.arena, ac.rec, op.Path, cloneInto(ac.arena, op.Payload))
 }
 
-func applyPull(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) bool {
+func applyPull(ac *applyCtx, op Op) bool {
 	if len(op.Path) == 0 || op.Payload == nil {
 		return false
 	}
-	if GetRecordVersion(rec, op.Path...) >= ch.VersionId {
+	if ac.rules.isSet(op.Path) {
+		return applySetElemOp(ac, op.Path, op.Payload, false)
+	}
+	if GetRecordVersion(ac.rec, op.Path...) >= ac.ch.VersionId {
 		return false
 	}
-	if existing := rec.Get(op.Path...); existing != nil && existing.Type() != anyenc.TypeArray {
+	if existing := ac.rec.Get(op.Path...); existing != nil && existing.Type() != anyenc.TypeArray {
 		return false
 	}
-	return pullFromSet(arena, rec, op.Path, op.Payload)
+	return pullFromSet(ac.arena, ac.rec, op.Path, op.Payload)
 }
 
 // ----------------------------------------------------------------------------

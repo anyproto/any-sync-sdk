@@ -196,8 +196,8 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   gating and sticky tombstones.
 - **Per-record stamps.** The apply path stamps the change's AddSeq as `_addSeq`
   (unindexed) and its applySeq as `_applySeq` (sparse ascending `idx__applySeq`
-  on per-object and keyed collections) onto every record it writes; both are
-  peer-local storage metadata kept off the `Query.Subscribe` projection.
+  on per-object and keyed collections) onto every record it writes as
+  peer-local storage metadata.
 - **Per-object `_meta` row.** Written in the apply transaction: max AddSeq
   (`q`), max applySeq (`as`), handler/upgrade versions (`hv`, `uv`), and the
   space id (`sp`), indexed sparsely as `(sp)` and `(sp, as)` so change and

@@ -2,6 +2,7 @@ package object
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"path/filepath"
 	"testing"
@@ -270,4 +271,214 @@ func mustEncode(t *testing.T, c *Codec, ch crdt.Change) []byte {
 	b, err := c.Encode(&ch)
 	require.NoError(t, err)
 	return b
+}
+
+func TestObject_ProtoMarksDrainAndNormalizerPaths(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("local_write_strips_second_colon_labels", func(t *testing.T) {
+		for label, keep := range map[string]bool{"typeA:short1": true, "app:v1:beta": false, "typeA:s1;app:v1:beta": false} {
+			o, tree := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+			ch := setRecord(t, "r1", "name", "x")
+			ch.DataVersion = label
+			_, err := o.LocalWrite(t.Context(), ch)
+			require.NoError(t, err)
+			dec, err := NewCodec().Decode(tree.stored[len(tree.stored)-1].Data)
+			require.NoError(t, err)
+			if keep {
+				assert.Equal(t, label, dec.DataVersion)
+			} else {
+				assert.Empty(t, dec.DataVersion, "label %q", label)
+			}
+		}
+	})
+
+	t.Run("single_unparseable_and_batch_future_proto_with_bad_fv_mark", func(t *testing.T) {
+		o1, tree1 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+		tree1.stored = append(tree1.stored, &objecttree.Change{
+			Id: "ch-bad", OrderId: "a000000001", AddSeq: 1,
+			Data: []byte{0xfe, 0xff, 0x01, 0x02}, Identity: tree1.root.Identity,
+		})
+		require.NoError(t, o1.Update(tree1))
+		assert.Equal(t, uint64(1), o1.ctrl.MaxAddSeq())
+		assert.Equal(t, map[string]int{crdt.ProtoUpgradeKey: crdt.SupportedProtoVersion}, o1.ctrl.UpgradeVersions())
+
+		a := &anyenc.Arena{}
+		root := a.NewObject()
+		root.Set(keyProtoVersion, a.NewNumberInt(crdt.SupportedProtoVersion+1))
+		root.Set(keyDataset, a.NewString("blocks"))
+		root.Set(keyFormatVersion, a.NewString("2.0"))
+		rawFutureBadFV := root.MarshalTo(nil)
+		dec, err := NewCodec().Decode(rawFutureBadFV)
+		require.NoError(t, err)
+		assert.Equal(t, crdt.SupportedProtoVersion+1, dec.ProtoVersion)
+
+		for _, count := range []int{1, 2} {
+			o, tree := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+			tree.stored = append(tree.stored, &objecttree.Change{
+				Id: "ch-p2", OrderId: "a000000001", AddSeq: 1, Data: rawFutureBadFV, Identity: tree.root.Identity,
+			})
+			if count == 2 {
+				tree.stored = append(tree.stored, &objecttree.Change{
+					Id: "ch-ok", OrderId: "a000000002", AddSeq: 2,
+					Data: mustEncode(t, NewCodec(), setRecord(t, "r1", "name", "ok")), Identity: tree.root.Identity,
+				})
+			}
+			require.NoError(t, o.Update(tree))
+			assert.Equal(t, map[string]int{crdt.ProtoUpgradeKey: crdt.SupportedProtoVersion}, o.ctrl.UpgradeVersions())
+		}
+	})
+
+	t.Run("drain_proto_marks_vs_invalid_or_unclaimed", func(t *testing.T) {
+		a := &anyenc.Arena{}
+		newer := func(v string) crdt.Change {
+			return crdt.Change{
+				ObjectId: "obj-lw", Dataset: "blocks", VersionId: crdt.VersionId(v), ChangeId: "c" + v,
+				ProtoVersion: crdt.SupportedProtoVersion + 1,
+			}
+		}
+		invalid := func(v string) crdt.Change {
+			return crdt.Change{
+				ObjectId: "obj-lw", Dataset: "blocks", VersionId: crdt.VersionId(v), ChangeId: "c" + v,
+				Records: []crdt.RecordChange{{Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"k"}, Payload: a.NewString("x")}}}},
+			}
+		}
+		claim := func(ok bool) func(context.Context) (bool, error) {
+			return func(context.Context) (bool, error) { return ok, nil }
+		}
+		cases := []struct {
+			name  string
+			items []ClaimedChange
+			want  map[string]int
+		}{
+			{"single_newer", []ClaimedChange{{Change: newer("v1"), ClaimInTx: claim(true)}}, map[string]int{crdt.ProtoUpgradeKey: crdt.SupportedProtoVersion}},
+			{"chunk_newer", []ClaimedChange{{Change: newer("v1"), ClaimInTx: claim(true)}, {Change: newer("v2"), ClaimInTx: claim(true)}}, map[string]int{crdt.ProtoUpgradeKey: crdt.SupportedProtoVersion}},
+			{"single_invalid", []ClaimedChange{{Change: invalid("v1"), ClaimInTx: claim(true)}}, nil},
+			{"chunk_unclaimed", []ClaimedChange{{Change: newer("v1"), ClaimInTx: claim(false)}, {Change: newer("v2"), ClaimInTx: claim(false)}}, nil},
+		}
+		for _, tc := range cases {
+			o, _ := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+			_, err := o.ApplyClaimedBatch(t.Context(), tc.items)
+			require.NoError(t, err, tc.name)
+			assert.Equal(t, tc.want, o.ctrl.UpgradeVersions(), tc.name)
+		}
+	})
+
+	t.Run("route_and_format_across_all_apply_paths", func(t *testing.T) {
+		db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "paths.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		normCalls := 0
+		normFn := func(ch *crdt.Change) (crdt.Change, bool) {
+			normCalls++
+			out := *ch
+			out.Records = append([]crdt.RecordChange(nil), ch.Records...)
+			for i := range out.Records {
+				ops := append([]crdt.Op(nil), out.Records[i].Ops...)
+				for j := range ops {
+					if len(ops[j].Path) == 1 && ops[j].Path[0] == "legacy" {
+						ops[j].Path = []string{"name"}
+					}
+				}
+				out.Records[i].Ops = ops
+			}
+			return out, true
+		}
+		newCtrl := func() *crdt.Controller {
+			ctrl, cerr := crdt.NewController(ctx, "obj-p", db, crdt.HandlerReg{
+				Name: "blocks", FormatVersion: 2, Handler: crdt.DefaultHandler{}, NormalizeChange: normFn,
+				Schema: schema.Dataset{Fields: []schema.Field{
+					{Id: "name", Schema: schema.Leaf(schema.KindString), Scope: schema.ScopeSynced},
+					{Id: "legacy", Schema: schema.Leaf(schema.KindString), Scope: schema.ScopeSynced},
+					{Id: "pin", Schema: schema.Leaf(schema.KindString), Scope: schema.ScopeLocal},
+					{Id: "acct", Schema: schema.Leaf(schema.KindString), Scope: schema.ScopeAccount},
+				}},
+			})
+			require.NoError(t, cerr)
+			ctrl.SetSpaceId("space-p")
+			return ctrl
+		}
+		priv, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		_, rootPub, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		tree := &fakeLocalWriteTree{
+			id: "obj-p", root: &objecttree.Change{Id: "root-id", Identity: rootPub, Timestamp: 1700000000},
+			changes: map[string]*objecttree.Change{}, nextId: "lw-1", nextOrd: "z000000001", nextSeq: 100,
+		}
+		var eventPaths []string
+		o := &Object{signKey: priv, codec: NewCodec(), ctrl: newCtrl(), spaceId: "space-p", tree: tree}
+		o.afterApply = func(_ context.Context, _ *Object, ch *crdt.Change, _ *crdt.ApplyResult) {
+			for _, rc := range ch.Records {
+				for _, op := range rc.Ops {
+					if len(op.Path) > 0 {
+						eventPaths = append(eventPaths, op.Path[0])
+					}
+				}
+			}
+		}
+		a := &anyenc.Arena{}
+		_, err = o.LocalWrite(ctx, crdt.Change{Dataset: "blocks", Records: []crdt.RecordChange{{
+			Id: "lw", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"name"}, Payload: a.NewString("x")}},
+		}}})
+		require.NoError(t, err)
+		assert.Equal(t, 0, normCalls)
+
+		mkLegacy := func(id, val string) []byte {
+			b, berr := NewCodec().Encode(&crdt.Change{Dataset: "blocks", FormatVersion: 1, Records: []crdt.RecordChange{{
+				Id: id, Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"legacy"}, Payload: a.NewString(val)}},
+			}}})
+			require.NoError(t, berr)
+			return b
+		}
+		eventPaths = nil
+		tree.stored = append(tree.stored, &objecttree.Change{
+			Id: "in-1", OrderId: "a000000101", AddSeq: 101, Data: mkLegacy("r1", "v1"), Identity: rootPub,
+		})
+		require.NoError(t, o.Update(tree))
+		assert.Equal(t, 1, normCalls)
+		assert.Equal(t, []string{"name"}, eventPaths)
+
+		normCalls = 0
+		for i, id := range []string{"in-2", "in-3"} {
+			seq := uint64(102 + i)
+			tree.stored = append(tree.stored, &objecttree.Change{
+				Id: id, OrderId: fmt.Sprintf("a%09d", seq), AddSeq: seq, Data: mkLegacy(id, "v"), Identity: rootPub,
+			})
+		}
+		require.NoError(t, o.Update(tree))
+		assert.Equal(t, 2, normCalls)
+
+		normCalls = 0
+		_, err = o.LocalSet(ctx, crdt.Change{Dataset: "blocks", Records: []crdt.RecordChange{{
+			Id: "r1", Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"pin"}, Payload: a.NewString("p")}},
+		}}})
+		require.NoError(t, err)
+		_, err = o.InjectedSet(ctx, crdt.Change{Dataset: "blocks", VersionId: "acct-1", Records: []crdt.RecordChange{{
+			Id: "r1", Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"acct"}, Payload: a.NewString("q")}},
+		}}})
+		require.NoError(t, err)
+		assert.Equal(t, 0, normCalls)
+
+		normCalls = 0
+		for i, id := range []string{"pk-1", "pk-2"} {
+			dec, derr := NewCodec().Decode(mkLegacy("p"+id, "pv"))
+			require.NoError(t, derr)
+			dec.ObjectId, dec.ChangeId, dec.VersionId = "obj-p", id, crdt.VersionId(fmt.Sprintf("b%09d", i))
+			if i == 0 {
+				require.NoError(t, o.ApplyClaimed(ctx, dec, nil))
+			} else {
+				_, berr := o.ApplyClaimedBatch(ctx, []ClaimedChange{{Change: dec}})
+				require.NoError(t, berr)
+			}
+		}
+		assert.Equal(t, 2, normCalls)
+
+		normCalls = 0
+		o2 := &Object{signKey: priv, codec: NewCodec(), ctrl: newCtrl(), spaceId: "space-p", tree: tree}
+		require.NoError(t, o2.ctrl.ResetForReindexWith(ctx, nil, nil))
+		require.NoError(t, o2.ctrl.MarkReindexWiped(ctx))
+		require.NoError(t, o2.ColdRestore(ctx))
+		assert.Equal(t, 3, normCalls)
+	})
 }

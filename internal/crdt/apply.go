@@ -49,7 +49,7 @@ func (ac *applyCtx) preVerFor(path []string) *anyenc.Value {
 	return ac.preVerMod.resolvePreVerHead(head)
 }
 
-// hasSetVerNode reports whether rawVer or any child map in rawVer is a set _ver node.
+// hasSetVerNode reports whether rawVer or any descendant map in rawVer is a set _ver node.
 func hasSetVerNode(rawVer *anyenc.Value) bool {
 	vn := wrapVer(rawVer)
 	if vn.kind() != verMap {

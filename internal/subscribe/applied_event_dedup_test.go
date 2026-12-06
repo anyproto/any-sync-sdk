@@ -156,3 +156,15 @@ func TestAppliedEvent_EmptyPathOpsNotMerged(t *testing.T) {
 	require.Len(t, ev.Records, 1)
 	require.Len(t, ev.Records[0].Ops, 3)
 }
+
+func TestAppliedEvent_MultiAfterElementOpKeepsKey(t *testing.T) {
+	a := &anyenc.Arena{}
+	multi := a.NewObject()
+	multi.Set("tags", makeDedupArray(a, "a"))
+	ev := applyForEvent(t, [][]crdt.Op{{
+		{Type: crdt.OpAddToSet, Path: []string{"tags"}, Payload: a.NewString("b")},
+		{Type: crdt.OpSet, Payload: multi},
+	}})
+	require.Len(t, ev.Records, 1)
+	require.Equal(t, `$set tags=["a"]; $set ={"tags":["a"]}`, eventOpsString(ev.Records[0].Ops))
+}

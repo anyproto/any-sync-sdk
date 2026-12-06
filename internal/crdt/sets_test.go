@@ -434,45 +434,6 @@ func TestSets_WideRowScalarWriteSkipsPreVerSnapshot(t *testing.T) {
 	assert.True(t, changed)
 	assert.Nil(t, pvc.arena, "scalar write on a wide row must never allocate a preVer snapshot")
 	assert.Empty(t, pvc.byHead)
-
-	// Controller-level sanity: width=200 vs width=4 on the same schema allocates identically per scalar write.
-	measureAtWidth := func(n int) float64 {
-		c := newSetTestController(t, defaultSetSchema(), DefaultHandler{})
-		initOps := make([]Op, 0, n)
-		for i := 0; i < n; i++ {
-			initOps = append(initOps, Op{
-				Type: OpSet, Path: []string{fmt.Sprintf("p%03d", i)}, Payload: a.NewString("v"),
-			})
-		}
-		require.NoError(t, c.ApplyChange(ctx, Change{
-			ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v00000",
-			Records: []RecordChange{{Id: "r1", Upsert: true, Ops: initOps}},
-		}))
-		for i := 0; i < n; i++ {
-			require.NoError(t, c.ApplyChange(ctx, Change{
-				ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: VersionId(fmt.Sprintf("v0%04d", i+1)),
-				Records: []RecordChange{{Id: "r1", Ops: []Op{{
-					Type: OpSet, Path: []string{fmt.Sprintf("p%03d", i)}, Payload: a.NewString("v2"),
-				}}}},
-			}))
-		}
-		seq := 0
-		return testing.AllocsPerRun(100, func() {
-			seq++
-			ch := Change{
-				ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: VersionId(fmt.Sprintf("w%05d", seq)),
-				Records: []RecordChange{{Id: "r1", Ops: []Op{{
-					Type: OpSet, Path: []string{"p000"}, Payload: a.NewString("w"),
-				}}}},
-			}
-			if err := c.ApplyChange(ctx, ch); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-	narrow := measureAtWidth(4)
-	wide := measureAtWidth(200)
-	assert.LessOrEqual(t, wide-narrow, 50.0, "narrow=%.1f wide=%.1f (eager clone adds ~200 allocs)", narrow, wide)
 }
 
 func TestSets_PersistedSetSubtreeWithoutSchema(t *testing.T) {

@@ -847,7 +847,7 @@ func mergeSortedSetVerNode(obj *anyenc.Object, base VersionId, h string, v Versi
 	return anyenc.MustParse(buf)
 }
 
-// buildSetVerNode encodes base ("." first) and sorted element versions into an anyenc object in O(K).
+// buildSetVerNode sorts element keys and encodes base ("." first) plus element versions linearly.
 func buildSetVerNode(arena *anyenc.Arena, base VersionId, em map[string]VersionId) *anyenc.Value {
 	keys := make([]string, 0, len(em))
 	allClean := true

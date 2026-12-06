@@ -33,11 +33,11 @@ type applyCtx struct {
 	rec       *anyenc.Value
 	preVer    *anyenc.Value
 	preVerMod *recordModifier
-	hasPreVer bool
 	rules     setPathRules
 	ch        Change
 }
 
+// preVerFor returns the pre-change _ver snapshot scoped to path's top-level field head.
 func (ac *applyCtx) preVerFor(path []string) *anyenc.Value {
 	if ac.preVerMod == nil {
 		return ac.preVer
@@ -49,6 +49,7 @@ func (ac *applyCtx) preVerFor(path []string) *anyenc.Value {
 	return ac.preVerMod.resolvePreVerHead(head)
 }
 
+// hasSetVerNode reports whether rawVer or any child map in rawVer is a set _ver node.
 func hasSetVerNode(rawVer *anyenc.Value) bool {
 	vn := wrapVer(rawVer)
 	if vn.kind() != verMap {
@@ -74,11 +75,10 @@ func applyOp(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) (LandedOp
 		preVer = rec.Get(VersionsKey)
 	}
 	return applyOpWithCtx(&applyCtx{
-		arena:     arena,
-		rec:       rec,
-		preVer:    preVer,
-		hasPreVer: true,
-		ch:        ch,
+		arena:  arena,
+		rec:    rec,
+		preVer: preVer,
+		ch:     ch,
 	}, op)
 }
 
@@ -151,7 +151,7 @@ func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) 
 	if rec != nil {
 		preVer = rec.Get(VersionsKey)
 	}
-	return gatedSetCtx(&applyCtx{arena: arena, rec: rec, preVer: preVer, hasPreVer: true, ch: Change{VersionId: version}}, op)
+	return gatedSetCtx(&applyCtx{arena: arena, rec: rec, preVer: preVer, ch: Change{VersionId: version}}, op)
 }
 
 func gatedSetCtx(ac *applyCtx, op Op) (landed bool) {
@@ -179,14 +179,13 @@ func gatedSetCtx(ac *applyCtx, op Op) (landed bool) {
 		preVer = ac.preVerFor(path)
 	}
 	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
-		oldVal:    rec.Get(path...),
-		rawVer:    subtree,
-		newVal:    value,
-		preVer:    preVer,
-		hasPreVer: ac.hasPreVer,
-		rules:     ac.rules,
-		path:      path,
-		ver:       version,
+		oldVal: rec.Get(path...),
+		rawVer: subtree,
+		newVal: value,
+		preVer: preVer,
+		rules:  ac.rules,
+		path:   path,
+		ver:    version,
 	})
 	if !changed {
 		return false
@@ -233,7 +232,7 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 	if rec != nil {
 		preVer = rec.Get(VersionsKey)
 	}
-	return gatedUnsetCtx(&applyCtx{arena: arena, rec: rec, preVer: preVer, hasPreVer: true, ch: Change{VersionId: version}}, path)
+	return gatedUnsetCtx(&applyCtx{arena: arena, rec: rec, preVer: preVer, ch: Change{VersionId: version}}, path)
 }
 
 func gatedUnsetCtx(ac *applyCtx, path []string) (landed bool) {
@@ -260,13 +259,12 @@ func gatedUnsetCtx(ac *applyCtx, path []string) (landed bool) {
 		preVer = ac.preVerFor(path)
 	}
 	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
-		oldVal:    rec.Get(path...),
-		rawVer:    subtree,
-		preVer:    preVer,
-		hasPreVer: ac.hasPreVer,
-		rules:     ac.rules,
-		path:      path,
-		ver:       version,
+		oldVal: rec.Get(path...),
+		rawVer: subtree,
+		preVer: preVer,
+		rules:  ac.rules,
+		path:   path,
+		ver:    version,
 	})
 	if !changed {
 		return false
@@ -281,14 +279,13 @@ func gatedUnsetCtx(ac *applyCtx, path []string) (landed bool) {
 }
 
 type mergeInput struct {
-	oldVal    *anyenc.Value
-	rawVer    *anyenc.Value
-	newVal    *anyenc.Value
-	preVer    *anyenc.Value
-	hasPreVer bool
-	rules     setPathRules
-	path      []string
-	ver       VersionId
+	oldVal *anyenc.Value
+	rawVer *anyenc.Value
+	newVal *anyenc.Value
+	preVer *anyenc.Value
+	rules  setPathRules
+	path   []string
+	ver    VersionId
 }
 
 // mergeReplace merges a broad $set or $unset at in.ver over a _ver map subtree.
@@ -298,13 +295,12 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 	ver := wrapVer(rawVer)
 	if ver.isSet() {
 		return mergeSetAt(arena, setMergeIn{
-			oldVal:    oldVal,
-			curVer:    ver,
-			preVer:    in.preVer,
-			hasPreVer: in.hasPreVer,
-			newVal:    newVal,
-			path:      in.path,
-			ver:       v,
+			oldVal: oldVal,
+			curVer: ver,
+			preVer: in.preVer,
+			newVal: newVal,
+			path:   in.path,
+			ver:    v,
 		})
 	}
 	if def, ok := ver.defaultScalar(); ok && def >= v {
@@ -357,14 +353,13 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 			}
 			childPath := append(in.path[:len(in.path):len(in.path)], k)
 			cv, cver, _ := mergeReplace(arena, mergeInput{
-				oldVal:    childOld,
-				rawVer:    entry,
-				newVal:    incoming,
-				preVer:    in.preVer,
-				hasPreVer: in.hasPreVer,
-				rules:     in.rules,
-				path:      childPath,
-				ver:       v,
+				oldVal: childOld,
+				rawVer: entry,
+				newVal: incoming,
+				preVer: in.preVer,
+				rules:  in.rules,
+				path:   childPath,
+				ver:    v,
 			})
 			if cv != nil {
 				outVal.Set(k, cv)
@@ -671,7 +666,7 @@ func addToSet(arena *anyenc.Arena, record *anyenc.Value, path []string, value *a
 	}
 	items, _ := arr.Array()
 	for _, it := range items {
-		if canonEqual(it, value) {
+		if anyencutil.Equal(it, value) {
 			return false
 		}
 	}
@@ -694,7 +689,7 @@ func pullFromSet(arena *anyenc.Arena, record *anyenc.Value, path []string, value
 	items, _ := arr.Array()
 	kept := make([]*anyenc.Value, 0, len(items))
 	for _, it := range items {
-		if !canonEqual(it, value) {
+		if !anyencutil.Equal(it, value) {
 			kept = append(kept, it)
 		}
 	}

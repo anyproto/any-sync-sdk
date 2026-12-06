@@ -366,9 +366,6 @@ func compactSubtree(node verNode, isRoot bool) {
 			return
 		}
 		if cv.isSet() {
-			if cobj, _ := cv.v.Object(); cobj.Len() == 1 && cv.setBase() != "" {
-				node.v.Set(string(k), cv.v.Get(setBaseKey))
-			}
 			return
 		}
 		compactSubtree(cv, false)

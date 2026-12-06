@@ -400,27 +400,55 @@ func TestSets_DuplicateRecordIdInSingleChange(t *testing.T) {
 	assert.Equal(t, `["c"]`, c.Get(ctx, testDS, "r2").Get("meta", "tags").String())
 }
 
-func TestSets_WideRowScalarWrite_AndPersistedSetSubtreeWithoutSchema(t *testing.T) {
+func TestSets_WideRowScalarWriteSkipsPreVerSnapshot(t *testing.T) {
 	a := &anyenc.Arena{}
+	const width = 200
+	rec := a.NewObject()
+	rec.Set(IdField, a.NewString("r1"))
+	ver := a.NewObject()
+	ver.Set(IdField, a.NewString("v00000"))
+	for i := 0; i < width; i++ {
+		k := fmt.Sprintf("p%03d", i)
+		rec.Set(k, a.NewString("v"))
+		ver.Set(k, a.NewString(fmt.Sprintf("v0%04d", i+1)))
+	}
+	rec.Set(VersionsKey, ver)
+	existing := anyenc.MustParse(rec.MarshalTo(nil))
 
-	// 1. Comparing identical width=200 scalar writes with Schema (setRules active) vs without Schema:
-	// lazy preVerFor must add zero per-property _ver clone allocations even under -race.
-	measure := func(ds schema.Dataset) float64 {
-		c := newSetTestController(t, ds, DefaultHandler{})
-		const width = 200
-		initOps := make([]Op, 0, width)
-		for i := 0; i < width; i++ {
+	pvc := &preVerCache{}
+	m := &recordModifier{}
+	ch := &Change{ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "w00001"}
+	rc := &RecordChange{Id: "r1", Ops: []Op{{
+		Type: OpSet, Path: []string{"p042"}, Payload: a.NewString("w"),
+	}}}
+	m.set(recordApplyIn{
+		handler:  DefaultHandler{},
+		setRules: newSetPathRules(defaultSetSchema(), DefaultHandler{}, true),
+		pvc:      pvc,
+		ch:       ch,
+		id:       "r1",
+		rc:       rc,
+	}, &Sink{})
+	_, changed, err := m.Modify(&anyenc.Arena{}, existing)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Nil(t, pvc.arena, "scalar write on a wide row must never allocate a preVer snapshot")
+	assert.Empty(t, pvc.byHead)
+
+	// Controller-level sanity: width=200 vs width=4 on the same schema allocates identically per scalar write.
+	measureAtWidth := func(n int) float64 {
+		c := newSetTestController(t, defaultSetSchema(), DefaultHandler{})
+		initOps := make([]Op, 0, n)
+		for i := 0; i < n; i++ {
 			initOps = append(initOps, Op{
-				Type:    OpSet,
-				Path:    []string{fmt.Sprintf("p%03d", i)},
-				Payload: a.NewString("v"),
+				Type: OpSet, Path: []string{fmt.Sprintf("p%03d", i)}, Payload: a.NewString("v"),
 			})
 		}
 		require.NoError(t, c.ApplyChange(ctx, Change{
 			ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v00000",
 			Records: []RecordChange{{Id: "r1", Upsert: true, Ops: initOps}},
 		}))
-		for i := 0; i < width; i++ {
+		for i := 0; i < n; i++ {
 			require.NoError(t, c.ApplyChange(ctx, Change{
 				ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: VersionId(fmt.Sprintf("v0%04d", i+1)),
 				Records: []RecordChange{{Id: "r1", Ops: []Op{{
@@ -434,7 +462,7 @@ func TestSets_WideRowScalarWrite_AndPersistedSetSubtreeWithoutSchema(t *testing.
 			ch := Change{
 				ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: VersionId(fmt.Sprintf("w%05d", seq)),
 				Records: []RecordChange{{Id: "r1", Ops: []Op{{
-					Type: OpSet, Path: []string{fmt.Sprintf("p%03d", seq%width)}, Payload: a.NewString("w"),
+					Type: OpSet, Path: []string{"p000"}, Payload: a.NewString("w"),
 				}}}},
 			}
 			if err := c.ApplyChange(ctx, ch); err != nil {
@@ -442,11 +470,13 @@ func TestSets_WideRowScalarWrite_AndPersistedSetSubtreeWithoutSchema(t *testing.
 			}
 		})
 	}
-	noSchema := measure(schema.Dataset{Dynamic: true})
-	withSchema := measure(defaultSetSchema())
-	assert.LessOrEqual(t, withSchema-noSchema, 3.0, "noSchema=%.1f withSchema=%.1f", noSchema, withSchema)
+	narrow := measureAtWidth(4)
+	wide := measureAtWidth(200)
+	assert.LessOrEqual(t, wide-narrow, 50.0, "narrow=%.1f wide=%.1f (eager clone adds ~200 allocs)", narrow, wide)
+}
 
-	// 2. Persisted hashed set node under subtree when controller has no SetPathAbove schema rule (exercises hasSetVerNode fallback).
+func TestSets_PersistedSetSubtreeWithoutSchema(t *testing.T) {
+	a := &anyenc.Arena{}
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "persisted_set.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
@@ -597,7 +627,7 @@ type deriveProjectSetHandler struct {
 func (h deriveProjectSetHandler) BeforeModify(_ *ChangeCtx, _ *RecordChange, op *Op, sink *Sink) error {
 	if len(op.Path) == 1 && op.Path[0] == "tags" {
 		a := &anyenc.Arena{}
-		// Queue a derived add on the same set path AND an invalid multi-field derived key to test filtering + preVer isolation.
+		// Derived add + mixed valid/invalid multi-field derived op.
 		sink.Derive(Op{Type: OpAddToSet, Path: []string{"tags"}, Payload: a.NewString("derived")})
 		badDerived := a.NewObject()
 		badDerived.Set("tags.0", a.NewString("bad"))
@@ -643,7 +673,7 @@ func TestSets_IntraChangeCreateAncestorUnsetAndDerivedSiblingEdges(t *testing.T)
 	rec := runBothOrders(t, nil, c0, c1)
 	assert.Nil(t, rec.Get("meta"), "intra-change OpUnset meta must clear meta.tags whether creating or updating")
 
-	// 2. Intra-change OpSet(tags, ["a"]) + OpAddToSet(tags, "b") at same version keeps scalar _ver.tags and ScopeLocal localTags + version helpers work.
+	// 2. Intra-change OpSet(tags) + OpAddToSet(tags) keeps scalar _ver.tags; localTags preserves explicit version.
 	ctrl := newSetTestController(t, defaultSetSchema(), nil)
 	require.NoError(t, ctrl.ApplyChange(ctx, Change{
 		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v1",
@@ -685,7 +715,7 @@ func TestSets_IntraChangeCreateAncestorUnsetAndDerivedSiblingEdges(t *testing.T)
 		assert.Equal(t, -1, resCreate.Rejections[0].OpIndex)
 	}
 
-	// 4. Sink.Derive and Sink.Project (including multiple Once:false sibling writes and multi-field filtering) preserve preVer and set invariants.
+	// 4. Sink.Derive and Sink.Project preserve preVer and filter invalid multi-field keys.
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sib.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })

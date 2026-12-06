@@ -33,6 +33,7 @@ type preVerCache struct {
 	arena      *anyenc.Arena
 }
 
+// markCreated records that recordId in ds was newly created in the current change so later ops see empty pre-change versions.
 func (p *preVerCache) markCreated(ds, id string) {
 	k := siblingKey{dataset: ds, recordId: id}
 	if !p.hasCreated {
@@ -49,6 +50,7 @@ func (p *preVerCache) markCreated(ds, id string) {
 	p.created[k] = struct{}{}
 }
 
+// isCreated reports whether recordId in ds was created earlier in the current change.
 func (p *preVerCache) isCreated(ds, id string) bool {
 	if !p.hasCreated {
 		return false
@@ -61,6 +63,7 @@ func (p *preVerCache) isCreated(ds, id string) bool {
 	return ok
 }
 
+// allocArena lazily allocates the arena holding cloned pre-change _ver subtrees.
 func (p *preVerCache) allocArena() *anyenc.Arena {
 	if p.arena == nil {
 		p.arena = &anyenc.Arena{}
@@ -68,6 +71,7 @@ func (p *preVerCache) allocArena() *anyenc.Arena {
 	return p.arena
 }
 
+// reset clears cached pre-change snapshots before returning p to Controller.pvcPool.
 func (p *preVerCache) reset() {
 	p.createdOne = siblingKey{}
 	p.hasCreated = false
@@ -76,6 +80,7 @@ func (p *preVerCache) reset() {
 	p.arena = nil
 }
 
+// resolveHead returns the cached pre-change _ver snapshot for k, cloning only {"*", head} on first access.
 func (p *preVerCache) resolveHead(k preVerHeadKey, creating bool, existing *anyenc.Value) *anyenc.Value {
 	if creating || p.isCreated(k.dataset, k.recordId) {
 		p.markCreated(k.dataset, k.recordId)
@@ -97,12 +102,13 @@ func (p *preVerCache) resolveHead(k preVerHeadKey, creating bool, existing *anye
 	return cloned
 }
 
+// cloneHeadVer clones only root "*" and curVer[head] in linear time via Arena.Copy.
 func cloneHeadVer(allocArena func() *anyenc.Arena, curVer *anyenc.Value, head string) *anyenc.Value {
 	if curVer == nil || curVer.Type() != anyenc.TypeObject {
 		return nil
 	}
 	if head == "" {
-		return cloneInto(allocArena(), curVer)
+		return allocArena().Copy(curVer)
 	}
 	def := curVer.Get(defaultKey)
 	hv := curVer.Get(head)
@@ -112,10 +118,10 @@ func cloneHeadVer(allocArena func() *anyenc.Arena, curVer *anyenc.Value, head st
 	arena := allocArena()
 	out := arena.NewObject()
 	if def != nil {
-		out.Set(defaultKey, cloneInto(arena, def))
+		out.Set(defaultKey, arena.Copy(def))
 	}
 	if hv != nil {
-		out.Set(head, cloneInto(arena, hv))
+		out.Set(head, arena.Copy(hv))
 	}
 	return out
 }
@@ -463,19 +469,18 @@ type recordModifier struct {
 	appliedDerivedArena *anyenc.Arena
 	landedOps           []LandedOp
 
-	captureDoc    bool
-	markStamp     bool
-	postDoc       *anyenc.Value
-	created       bool
-	deleted       bool
-	wrote         bool
-	stampEligible bool
-	storedChanged bool
+	captureDoc     bool
+	markStamp      bool
+	postDoc        *anyenc.Value
+	created        bool
+	deleted        bool
+	wrote          bool
+	stampEligible  bool
+	storedChanged  bool
 	takenOps       []Op
 	doc            *anyenc.Value
 	preVerDoc      *anyenc.Value
 	preVerCreating bool
-	localPvc       preVerCache
 }
 
 func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
@@ -520,7 +525,6 @@ func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.doc = nil
 	m.preVerDoc = nil
 	m.preVerCreating = false
-	m.localPvc = preVerCache{}
 }
 
 // stampObject records the owning object on a row of a keyed dataset.
@@ -563,7 +567,6 @@ func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() u
 	m.doc = nil
 	m.preVerDoc = nil
 	m.preVerCreating = false
-	m.localPvc = preVerCache{}
 }
 
 func (m *recordModifier) clear() {
@@ -598,7 +601,6 @@ func (m *recordModifier) clear() {
 	m.doc = nil
 	m.preVerDoc = nil
 	m.preVerCreating = false
-	m.localPvc = preVerCache{}
 }
 
 func (m *recordModifier) origOpIndex(idx int) int {
@@ -775,7 +777,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 			m.pvc.markCreated(m.dataset, m.id)
 		}
 		m.markStamp = false
-		ac := applyCtx{arena: a, rec: existing, preVerMod: m, hasPreVer: true, rules: m.setRules, ch: *ch}
+		ac := applyCtx{arena: a, rec: existing, preVerMod: m, rules: m.setRules, ch: *ch}
 		for i := range rc.Ops {
 			m.applyCheckedOp(&ac, rc.Ops[i], m.origOpIndex(i))
 		}
@@ -797,7 +799,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		m.preVerCreating = false
 		m.preVerDoc = existing
 		m.markStamp = true
-		ac := applyCtx{arena: a, rec: existing, preVerMod: m, hasPreVer: true, rules: m.setRules, ch: *ch}
+		ac := applyCtx{arena: a, rec: existing, preVerMod: m, rules: m.setRules, ch: *ch}
 		ctx := &ChangeCtx{Change: ch, Before: existing, Get: m.getter}
 		for i := range rc.Ops {
 			op := &rc.Ops[i]
@@ -835,13 +837,13 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 	return existing, true, nil
 }
 
+// resolvePreVerHead snapshots the pre-change _ver subtree for head on first use within the change.
 func (m *recordModifier) resolvePreVerHead(head string) *anyenc.Value {
-	pvc := m.pvc
-	if pvc == nil {
-		pvc = &m.localPvc
+	if m.pvc == nil {
+		m.pvc = &preVerCache{}
 	}
 	k := preVerHeadKey{dataset: m.dataset, recordId: m.id, head: head}
-	return pvc.resolveHead(k, m.preVerCreating, m.preVerDoc)
+	return m.pvc.resolveHead(k, m.preVerCreating, m.preVerDoc)
 }
 
 func (m *recordModifier) applyCheckedOp(ac *applyCtx, op Op, opIndex int) {
@@ -1028,7 +1030,7 @@ func (m *recordModifier) applySibling(a *anyenc.Arena, existing *anyenc.Value) (
 	} else {
 		m.preVerDoc = existing
 	}
-	ac := applyCtx{arena: a, rec: existing, preVerMod: m, hasPreVer: true, rules: m.setRules, ch: *ch}
+	ac := applyCtx{arena: a, rec: existing, preVerMod: m, rules: m.setRules, ch: *ch}
 	for i := range rc.Ops {
 		filtered, ok := ac.rules.filterValidOp(m.derivedArena, rc.Ops[i])
 		if !ok {

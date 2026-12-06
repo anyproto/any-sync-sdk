@@ -435,7 +435,7 @@ func (p *propertiesAPI) SetType(ctx context.Context, objectId, typeId string) (s
 }
 
 // AttachCollection adds the object to a collection ($addToSet on
-// any.collections — idempotent). A known type id is refused by the
+// any.collections). A known type id is refused by the
 // pre-flight (ErrWrongSlot).
 func (p *propertiesAPI) AttachCollection(ctx context.Context, objectId, collectionId string) (space.ModifyResult, error) {
 	if objectId == "" || collectionId == "" {

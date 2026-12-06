@@ -128,7 +128,7 @@ type RemovedRecord struct {
 //     `objects` row (modifiedAt/modifiedBy), which allocates an ApplySeq and
 //     emits an `objects` Updated event. Note that on declared array/set fields,
 //     $addToSet of a present element or $pull of an absent element still writes
-//     an element _ver entry unless gated out by a newer version, so it lands,
+//     an element _ver entry unless gated out by an equal or newer version, so it lands,
 //     allocates an ApplySeq, and emits an Updated event.
 //   - Events across distinct objects may arrive out of ApplySeq order.
 //   - Transport retries of $inc / $addToSet / $pull are not idempotent unless

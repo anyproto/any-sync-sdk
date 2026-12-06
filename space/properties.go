@@ -58,7 +58,7 @@ type PropertiesAPI interface {
 
 	// AttachCollection adds the object to a collection ($addToSet on the
 	// declared collections set; re-attaching an already-attached collection
-	// advances its element version, moves it to the tail, and emits an update).
+	// advances its element version, places it at its new version position, and emits an update).
 	// A known type id is refused (ErrWrongSlot).
 	AttachCollection(ctx context.Context, objectId, collectionId string) (ModifyResult, error)
 	// DetachCollection removes the object from a collection ($pull on the

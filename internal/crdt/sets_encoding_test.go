@@ -384,3 +384,139 @@ func TestSets_UndeclaredKeepsPlainEquality(t *testing.T) {
 		assert.Lenf(t, items, tc.wantLen, "%s: got %s", tc.name, got)
 	}
 }
+
+func applyToR1(t *testing.T, c *Controller, ver VersionId, ops ...Op) {
+	t.Helper()
+	require.NoError(t, c.ApplyChange(ctx, Change{
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion,
+		VersionId: ver, Records: []RecordChange{{Id: "r1", Upsert: true, Ops: ops}},
+	}))
+}
+
+func elemHashOf(t *testing.T, s string) string {
+	t.Helper()
+	h, err := elemHash((&anyenc.Arena{}).NewString(s))
+	require.NoError(t, err)
+	return h
+}
+
+func TestSets_TwoSetFieldsInOneChangeKeepOwnVerNodes(t *testing.T) {
+	c := newSetTestController(t, defaultSetSchema(), nil)
+	a := &anyenc.Arena{}
+	tags, metaTags := []string{"tags"}, []string{"meta", "tags"}
+	applyToR1(t, c, "v1", Op{Type: OpSet, Path: tags, Payload: makeStringSetArray(a, "a")},
+		Op{Type: OpSet, Path: metaTags, Payload: makeStringSetArray(a, "a")})
+	applyToR1(t, c, "v2", Op{Type: OpAddToSet, Path: tags, Payload: a.NewString("b")},
+		Op{Type: OpAddToSet, Path: metaTags, Payload: a.NewString("m")})
+	applyToR1(t, c, "v3", Op{Type: OpAddToSet, Path: tags, Payload: a.NewString("c")},
+		Op{Type: OpAddToSet, Path: metaTags, Payload: a.NewString("n")})
+
+	rec := c.Get(ctx, testDS, "r1")
+	wantTags := arenaSetVerNode(a, "v1", map[string]VersionId{elemHashOf(t, "b"): "v2", elemHashOf(t, "c"): "v3"})
+	wantMeta := arenaSetVerNode(a, "v1", map[string]VersionId{elemHashOf(t, "m"): "v2", elemHashOf(t, "n"): "v3"})
+	assert.Equal(t, wantTags.String(), rec.Get(VersionsKey, "tags").String())
+	assert.Equal(t, wantMeta.String(), rec.Get(VersionsKey, "meta", "tags").String())
+}
+
+func TestSets_NestedPullThenAddSharesPreChangeGate(t *testing.T) {
+	c := newSetTestController(t, defaultSetSchema(), nil)
+	a := &anyenc.Arena{}
+	metaTags := []string{"meta", "tags"}
+	applyToR1(t, c, "v1", Op{Type: OpSet, Path: metaTags, Payload: makeStringSetArray(a, "a")})
+	applyToR1(t, c, "v2", Op{Type: OpAddToSet, Path: metaTags, Payload: a.NewString("x")})
+	applyToR1(t, c, "v3", Op{Type: OpPull, Path: metaTags, Payload: a.NewString("x")},
+		Op{Type: OpAddToSet, Path: metaTags, Payload: a.NewString("x")})
+	assert.Equal(t, `["a","x"]`, c.Get(ctx, testDS, "r1").Get("meta", "tags").String())
+}
+
+func TestPreVerCache_SetOpSnapshotsOnlyItsHead(t *testing.T) {
+	a := &anyenc.Arena{}
+	rec := a.NewObject()
+	rec.Set(IdField, a.NewString("r1"))
+	rec.Set("tags", makeStringSetArray(a, "a"))
+	ver := a.NewObject()
+	ver.Set(IdField, a.NewString("v0"))
+	ver.Set("tags", a.NewString("v1"))
+	for i := range 50 {
+		k := fmt.Sprintf("p%03d", i)
+		rec.Set(k, a.NewString("v"))
+		ver.Set(k, a.NewString("v1"))
+	}
+	rec.Set(VersionsKey, ver)
+	existing := anyenc.MustParse(rec.MarshalTo(nil))
+
+	pvc := &preVerCache{}
+	m := &recordModifier{}
+	m.set(recordApplyIn{
+		handler:  DefaultHandler{},
+		setRules: newSetPathRules(defaultSetSchema(), DefaultHandler{}, true),
+		pvc:      pvc,
+		ch:       &Change{ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, VersionId: "v2"},
+		id:       "r1",
+		rc:       &RecordChange{Id: "r1", Ops: []Op{{Type: OpAddToSet, Path: []string{"tags"}, Payload: a.NewString("b")}}},
+	}, &Sink{})
+	_, changed, err := m.Modify(&anyenc.Arena{}, existing)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Len(t, pvc.byHead, 1)
+	for k, snap := range pvc.byHead {
+		assert.Equal(t, "tags", k.head)
+		obj, oerr := snap.Object()
+		require.NoError(t, oerr)
+		assert.LessOrEqual(t, obj.Len(), 2, "snapshot %s", snap)
+	}
+}
+
+func sortedSetRow(k int) *anyenc.Value {
+	a := &anyenc.Arena{}
+	items := make([]string, k)
+	em := make(map[string]VersionId, k)
+	for i := range items {
+		items[i] = fmt.Sprintf("x%07d", i)
+		h, _ := elemHash(a.NewString(items[i]))
+		em[h] = VersionId(fmt.Sprintf("a%07d", i+1))
+	}
+	rec := a.NewObject()
+	rec.Set(IdField, a.NewString("r"))
+	rec.Set("tags", makeStringSetArray(a, items...))
+	ver := a.NewObject()
+	ver.Set(IdField, a.NewString("a0000000"))
+	ver.Set("tags", buildSetVerNode(a, "a0000000", em))
+	rec.Set(VersionsKey, ver)
+	return anyenc.MustParse(rec.MarshalTo(nil))
+}
+
+func TestPreVerCache_HeadCopyAllocsPerEntry(t *testing.T) {
+	const k = 1000
+	curVer := sortedSetRow(k).Get(VersionsKey)
+	n := testing.AllocsPerRun(5, func() {
+		p := &preVerCache{}
+		cloneHeadVer(p.allocArena, curVer, "tags")
+	})
+	assert.Less(t, n, 1.5*k)
+}
+
+func TestSetVerNode_OrderKeepingElemOpAllocs(t *testing.T) {
+	const k = 1000
+	rules := newSetPathRules(defaultSetSchema(), DefaultHandler{}, true)
+	for _, c := range []struct {
+		name  string
+		ver   VersionId
+		isAdd bool
+		elem  string
+	}{
+		{"in-order add", "a0001001z", true, "new"},
+		{"older pull of a present element", "a0000500z", false, "x0000005"},
+		{"older pull of an absent element", "a0000500z", false, "new"},
+	} {
+		rec := sortedSetRow(k)
+		a := &anyenc.Arena{}
+		ac := &applyCtx{arena: a, rec: rec, preVer: a.Copy(rec.Get(VersionsKey)), rules: rules, ch: Change{VersionId: c.ver}}
+		n := testing.AllocsPerRun(5, func() {
+			if !applySetElemOp(ac, []string{"tags"}, a.NewString(c.elem), c.isAdd) {
+				t.Fatal(c.name, "not applied")
+			}
+		})
+		assert.Less(t, n, 4.0*k, c.name)
+	}
+}

@@ -259,6 +259,14 @@ func (h *SystemPropertiesHandler) validateCreateOp(op *crdt.Op, opIndex int, sin
 		return h.shedCreateMultiField(op, opIndex, sink)
 	}
 	if op.Type == crdt.OpUnset && len(op.Path) <= 2 {
+		if len(op.Path) == 2 {
+			if verr := h.checkUnsetScope(op.Path[0], op.Path[1]); verr != nil {
+				if sink != nil {
+					sink.RejectOp(opIndex, verr)
+				}
+				return false
+			}
+		}
 		return true
 	}
 	if verr := h.validateSinglePath(op.Path, op.Payload, op.Type, nil); verr != nil {
@@ -765,6 +773,9 @@ func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight) *Valida
 		return h.validateMultiField(op, pf)
 	}
 	if op.Type == crdt.OpUnset && len(op.Path) <= 2 {
+		if len(op.Path) == 2 {
+			return h.checkUnsetScope(op.Path[0], op.Path[1])
+		}
 		return nil
 	}
 	return h.validateSinglePath(op.Path, op.Payload, op.Type, pf)
@@ -814,6 +825,12 @@ func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight)
 // validateMultiFieldKey checks one dotted key of a multi-field op.
 func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
 	if opType == crdt.OpUnset && strings.Count(key, ".") < 2 {
+		if dot := strings.IndexByte(key, '.'); dot >= 0 {
+			if dot == 0 || dot == len(key)-1 {
+				return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
+			}
+			return h.checkUnsetScope(key[:dot], key[dot+1:])
+		}
 		return nil
 	}
 	dot := strings.IndexByte(key, '.')
@@ -924,4 +941,30 @@ func kindCheck(opType crdt.OpType, declared schema.Kind, payload *anyenc.Value) 
 		got = schema.KindOf(payload)
 		return declared, got, got == declared
 	}
+}
+
+func (h *SystemPropertiesHandler) checkUnsetScope(typeId, propId string) *ValidationError {
+	if h == nil || h.Registry == nil {
+		return nil
+	}
+	if _, ok := h.Registry.LookupKind(typeId, propId); !ok {
+		return nil
+	}
+	props, ok := h.Registry.PropsOf(typeId)
+	if !ok {
+		return nil
+	}
+	for _, p := range props {
+		if p.Id != propId {
+			continue
+		}
+		if sc := p.EffectiveScope(); sc != schema.ScopeSynced {
+			return &ValidationError{
+				Reason: ReasonScopeMismatch, TypeId: typeId, PropId: propId, PropName: p.Name,
+				DeclaredScope: sc, WriteRoute: schema.ScopeSynced,
+			}
+		}
+		return nil
+	}
+	return nil
 }

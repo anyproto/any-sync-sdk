@@ -104,8 +104,8 @@ generic schema handler, none for a bespoke handler) or module datasets
 - Module datasets enter the catalog as if a type object had declared
   them: a canonical one adds the type to that collection's owner
   set; a namespaced one registers `<typeId>_<key>` on every controller
-  with the module's `FormatVersion` and `HandlerVersion` (registered types
-  mint no schema state to gate on). The module namespace on the objects row follows
+  with the higher of the module's and instance's `FormatVersion` plus the
+  module's `HandlerVersion` (registered types mint no schema state to gate on). The module namespace on the objects row follows
   (`Store.ModuleGrants`), and discovery lists them under
   `Owners = [typeId]`.
 - Static declarations are validated at `sdk.Open`
@@ -458,7 +458,7 @@ declarations reach them through a store-level **catalog**:
   composed in. A canonical dataset adds its type to that collection's
   owner set and registers nothing; the canonical
   collection is on every controller from store open, evolving wire format
-  via the module's `FormatVersion`.
+  via the higher of the module's and instance's `FormatVersion`.
 - **Eviction is lazy.** Schema apply evicts nothing. Each registration carries a `SchemaRev` fingerprint of
   its compiled declaration (for a module instance: the module and key,
   since the schema is the module's; for a per-object records dataset:

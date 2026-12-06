@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -527,7 +528,11 @@ func TestUpgradeMarks_ConcurrentRaiseDuringBatch(t *testing.T) {
 		})
 		require.NoError(t, err)
 	}
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RaiseMaxApplySeq goroutine timed out")
+	}
 	require.NoError(t, c.ApplyChange(ctx, Change{
 		ObjectId: "o1", Dataset: testDS, VersionId: "v999", AddSeq: 99,
 		Records: []RecordChange{{Id: "r1", Upsert: true, Ops: []Op{
@@ -540,4 +545,138 @@ func TestUpgradeMarks_ConcurrentRaiseDuringBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.GreaterOrEqual(t, row.MaxApplySeq, uint64(1300))
+}
+
+type uvHookCountHandler struct {
+	DefaultHandler
+	creates int
+}
+
+func (h *uvHookCountHandler) BeforeCreate(*ChangeCtx, *RecordChange, *Sink) error {
+	h.creates++
+	return nil
+}
+
+func TestUpgradeMarks_NormalizerScopeRouteAndPersistence(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("normalizer_scope_and_route_preserved", func(t *testing.T) {
+		db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "ns.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		h := &uvHookCountHandler{}
+		calls := 0
+		ctrl, err := NewController(ctx, "obj1", db, HandlerReg{
+			Name: testDS, FormatVersion: 2, Handler: h, Schema: schema.Dataset{
+				Fields:  []schema.Field{{Id: "loc", Schema: schema.Leaf(schema.KindString), Scope: schema.ScopeLocal}},
+				Dynamic: true,
+			},
+			NormalizeChange: func(ch *Change) (Change, bool) {
+				calls++
+				out := *ch
+				out.Route = RouteLocal
+				return out, true
+			},
+		})
+		require.NoError(t, err)
+		a := &anyenc.Arena{}
+		mk := func(v string, fv int, field string) Change {
+			return Change{
+				ObjectId: "obj1", Dataset: testDS, VersionId: VersionId(v), AddSeq: 1, FormatVersion: fv,
+				Records: []RecordChange{{Id: "r-" + v, Upsert: true, Ops: []Op{{Type: OpSet, Path: []string{field}, Payload: a.NewString(v)}}}},
+			}
+		}
+		require.NoError(t, ctrl.ApplyChange(ctx, mk("v1", 2, "k")))
+		assert.Equal(t, 0, calls)
+		require.NoError(t, ctrl.ApplyChange(ctx, mk("v2", 1, "k")))
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, 2, h.creates)
+
+		// Normalizer attempting to switch Route to RouteLocal cannot bypass synced scope checks.
+		locCh := mk("v3", 1, "loc")
+		assert.ErrorIs(t, ctrl.ValidateChange(locCh), ErrValidation)
+		resLoc, err := ctrl.ApplyChangeWithResult(ctx, locCh)
+		require.NoError(t, err)
+		assert.Len(t, resLoc.Rejections, 1)
+	})
+
+	t.Run("marks_persist_on_every_path", func(t *testing.T) {
+		db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "persist.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		mk := func(id string) *Controller {
+			c, cerr := NewController(ctx, id, db, HandlerReg{Name: testDS, FormatVersion: 2, Handler: DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}})
+			require.NoError(t, cerr)
+			c.SetSpaceId("spaceA")
+			return c
+		}
+		proto := UpgradeMark{Key: ProtoUpgradeKey, Version: SupportedProtoVersion}
+		a := &anyenc.Arena{}
+		newer := Change{
+			ObjectId: "o-apply", Dataset: testDS, VersionId: "v1", AddSeq: 1, FormatVersion: 3,
+			Records: []RecordChange{{Id: "r1", Upsert: true, Ops: []Op{{Type: OpSet, Path: []string{"k"}, Payload: a.NewString("x")}}}},
+		}
+		paths := map[string]func(c *Controller) error{
+			"cursor": func(c *Controller) error {
+				return c.AdvanceCursorWithUpgradeMark(ctx, CursorPos{MaxAddSeq: 1}, proto, nil)
+			},
+			"in_tx": func(c *Controller) error {
+				tx, terr := db.WriteTx(ctx)
+				require.NoError(t, terr)
+				if merr := c.MarkUpgradeInTx(tx.Context(), proto); merr != nil {
+					_ = tx.Rollback()
+					return merr
+				}
+				return tx.Commit()
+			},
+			"in_batch": func(c *Controller) error {
+				_, berr := c.RunBatch(ctx, func(step func(BatchStepFn) error) error {
+					return step(func(sctx context.Context) error { return c.MarkUpgradeInTx(sctx, proto) })
+				})
+				return berr
+			},
+		}
+		want := map[string]int{ProtoUpgradeKey: SupportedProtoVersion}
+		for name, run := range paths {
+			id := "o-" + name
+			require.NoError(t, run(mk(id)), name)
+			assert.Equal(t, want, mk(id).UpgradeVersions(), name)
+		}
+		c := mk("o-apply")
+		_, err = c.RunBatch(ctx, func(step func(BatchStepFn) error) error {
+			return step(func(sctx context.Context) error {
+				_, _, aerr := c.ApplyChangeWithOptions(sctx, newer, ApplyOptions{Cursor: &CursorPos{MaxAddSeq: 1}})
+				return aerr
+			})
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{testDS: 2}, mk("o-apply").UpgradeVersions())
+	})
+
+	t.Run("mark_semantics_and_fresh_db_baseline", func(t *testing.T) {
+		same := map[string]int{ProtoUpgradeKey: SupportedProtoVersion}
+		assert.Empty(t, StaleUpgradeMarks(same, SupportedProtoVersion, nil))
+		assert.Equal(t, same, UnsatisfiedUpgradeMarks(same, SupportedProtoVersion, nil))
+		gone := map[string]int{"gone": 1}
+		assert.Equal(t, gone, UnsatisfiedUpgradeMarks(gone, SupportedProtoVersion, map[string]int{testDS: 1}))
+
+		db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "fresh.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		upgraded, err := UpgradeBaseline(ctx, db)
+		require.NoError(t, err)
+		assert.False(t, upgraded)
+		metaColl, err := db.OpenCollection(ctx, MetaCollectionName)
+		require.NoError(t, err)
+		require.NoError(t, WriteMetaRow(ctx, metaColl, MetaWrite{
+			ObjectId: "obj-new", SpaceId: "spaceA", MaxAddSeq: 3, HandlerVersions: map[string]int{"blocks": 1},
+		}))
+		upgraded, err = UpgradeBaseline(ctx, db)
+		require.NoError(t, err)
+		assert.False(t, upgraded)
+		row, ok, err := ReadMetaRow(ctx, metaColl, "obj-new")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Empty(t, row.UpgradeVersions)
+	})
 }

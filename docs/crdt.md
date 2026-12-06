@@ -194,13 +194,14 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 - **Crash-safe.** Because apply is idempotent, a crash between apply and
   watermark persist is harmless: on restart the replay is a no-op through
   gating and sticky tombstones.
-- **Per-record stamps.** The apply path stamps the change's AddSeq onto every
-  record it writes as `_addSeq` (monotonic max, tombstones included; indexed
-  on every collection; kept off the `Query.Subscribe` projection) and the
-  change's applySeq as `_applySeq`. Both are peer-local storage metadata.
+- **Per-record stamps.** The apply path stamps the change's AddSeq as `_addSeq`
+  (unindexed) and its applySeq as `_applySeq` (sparse ascending `idx__applySeq`
+  on per-object and keyed collections) onto every record it writes; both are
+  peer-local storage metadata kept off the `Query.Subscribe` projection.
 - **Per-object `_meta` row.** Written in the apply transaction: max AddSeq
-  (`q`), max applySeq (`as`) and the space id (`sp`), indexed as `(sp, q)` and
-  `(sp, as)` so change queries can scope to one space in the shared SDK DB.
+  (`q`), max applySeq (`as`), handler/upgrade versions (`hv`, `uv`), and the
+  space id (`sp`), indexed sparsely as `(sp)` and `(sp, as)` so change and
+  rebuild queries scope to one space in the shared SDK DB.
 - **Per-space boot watermark.** The space-level "highest `LastAddSeq` seen"
   row is written at the end of a boot catch-up pass and also on clean SDK
   close for every open, caught-up space. Without the close snapshot, every

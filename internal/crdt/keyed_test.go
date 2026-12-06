@@ -252,19 +252,19 @@ func TestController_ReleasedLeavesDeclaredIndexes(t *testing.T) {
 
 	stale := open(anystore.IndexInfo{Name: "dx_old", Fields: []string{"old"}})
 	write(stale, "v1")
-	assert.Equal(t, []string{"dx_old", "idx__addSeq"}, collNames())
+	assert.Equal(t, []string{"dx_old", "idx__applySeq"}, collNames())
 	require.NoError(t, stale.CloseOwnedCollections())
 
 	// The successor registers another set and reconciles the collection.
 	next := open(anystore.IndexInfo{Name: "dx_new", Fields: []string{"new"}})
 	write(next, "v2")
-	assert.Equal(t, []string{"dx_new", "idx__addSeq"}, collNames())
+	assert.Equal(t, []string{"dx_new", "idx__applySeq"}, collNames())
 
 	// The released one reads and writes without touching that set.
 	require.NotNil(t, stale.Get(ctx, stampNotes, "r-v1"), "a read reopens the collection")
-	assert.Equal(t, []string{"dx_new", "idx__addSeq"}, collNames())
+	assert.Equal(t, []string{"dx_new", "idx__applySeq"}, collNames())
 	write(stale, "v3")
-	assert.Equal(t, []string{"dx_new", "idx__addSeq"}, collNames())
+	assert.Equal(t, []string{"dx_new", "idx__applySeq"}, collNames())
 	assert.NotNil(t, next.Get(ctx, stampNotes, "r-v3"))
 }
 

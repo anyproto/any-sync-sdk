@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -27,6 +28,7 @@ const (
 	metaWindowTargetKey    = "t"
 	metaWindowOrderKey     = "ord"
 	metaHandlerVersionsKey = "hv"
+	metaUpgradeVersionsKey = "uv"
 	metaReindexPendingKey  = "rp"
 	metaReindexWipedKey    = "rw"
 	// metaSpaceIdKey scopes a per-object row to its space. The SDK DB is
@@ -66,26 +68,28 @@ const (
 	// content-addressable object IDs, so "space:<id>" rows can't
 	// collide with per-object rows keyed by objectId.
 	spaceMetaKeyPrefix = "space:"
+
+	metaBaselineRowId      = "_crdt_baseline"
+	metaBaselineVersionKey = "v"
+	legacyMetaSpQIndexName = "idx__meta_sp_q"
 )
 
-// metaIndexes are the indexes every opener of the _meta collection
-// ensures. The single-field sp index backs the space-wide scans
-// (PurgeSpaceMeta, StaleObjects, MaxObjectApplySeq), including legacy
-// scoped rows that lack a watermark and so are absent from the sparse
-// compound indexes. (sp, as) backs QueryChangedObjects' "objects in this
-// space with applySeq > N, ordered by applySeq" scan. (sp, q) is legacy:
-// no query reads it.
+// CurrentCRDTBaseline is the persisted one-time whole-DB CRDT baseline version in _meta.
+const CurrentCRDTBaseline = 1
+
+// metaIndexes are the indexes every opener of the _meta collection ensures.
 var metaIndexes = []anystore.IndexInfo{
 	{Name: "idx__meta_sp", Fields: []string{metaSpaceIdKey}, Sparse: true},
-	{Name: "idx__meta_sp_q", Fields: []string{metaSpaceIdKey, metaAddSeqKey}, Sparse: true},
 	{Name: "idx__meta_sp_as", Fields: []string{metaSpaceIdKey, metaApplySeqKey}, Sparse: true},
 }
 
-// EnsureMetaIndexes builds the metaIndexes the collection lacks. The
-// catalog check costs no write transaction, so it runs on every
-// Controller construction and before the startup space sweep; a
-// collection that already holds the set pays nothing.
+// EnsureMetaIndexes drops legacy idx__meta_sp_q if present and builds missing metaIndexes.
 func EnsureMetaIndexes(ctx context.Context, coll anystore.Collection) error {
+	if hasIndexNamed(coll, legacyMetaSpQIndexName) {
+		if err := coll.DropIndex(ctx, legacyMetaSpQIndexName); err != nil && !errors.Is(err, anystore.ErrIndexNotFound) {
+			return err
+		}
+	}
 	missing := MissingIndexes(coll, metaIndexes)
 	if len(missing) == 0 {
 		return nil
@@ -153,21 +157,24 @@ type MetaRow struct {
 	ReindexPending  bool
 	ReindexWiped    bool
 	HandlerVersions map[string]int
+	UpgradeVersions map[string]int
 	ReindexLeaves   []LocalLeaf
 }
 
 // MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched unless ReplaceVersions is set.
 type MetaWrite struct {
-	ObjectId        string
-	SpaceId         string
-	MaxAddSeq       uint64
-	MaxApplySeq     uint64
-	Window          *ReplayWindow
-	HandlerVersions map[string]int
-	ReplaceVersions bool
-	ReindexLeaves   []LocalLeaf
-	LocalAction     ReindexLocalAction
-	ReindexState    ReindexMetaState
+	ObjectId             string
+	SpaceId              string
+	MaxAddSeq            uint64
+	MaxApplySeq          uint64
+	Window               *ReplayWindow
+	HandlerVersions      map[string]int
+	ReplaceVersions      bool
+	UpgradeMarks         map[string]int
+	ClearUpgradeVersions bool
+	ReindexLeaves        []LocalLeaf
+	LocalAction          ReindexLocalAction
+	ReindexState         ReindexMetaState
 }
 
 // ReadMetaRow loads and decodes one per-object _meta row.
@@ -214,6 +221,10 @@ func decodeMetaCore(v *anyenc.Value, row *MetaRow) {
 	if hv := v.Get(metaHandlerVersionsKey); hv != nil && hv.Type() == anyenc.TypeObject {
 		row.HandlerVersions = make(map[string]int)
 		decodeHandlerVersionsInto(hv, row.HandlerVersions)
+	}
+	if uv := v.Get(metaUpgradeVersionsKey); uv != nil && uv.Type() == anyenc.TypeObject {
+		row.UpgradeVersions = make(map[string]int)
+		decodeHandlerVersionsInto(uv, row.UpgradeVersions)
 	}
 	if rl := v.Get(metaReindexLocalKey); rl != nil {
 		row.ReindexPending = true
@@ -291,9 +302,32 @@ func applyReindexMetaState(a *anyenc.Arena, v *anyenc.Value, state ReindexMetaSt
 	}
 }
 
+func applyUpgradeMarks(a *anyenc.Arena, v *anyenc.Value, marks map[string]int, clearUV bool) {
+	if clearUV {
+		v.Del(metaUpgradeVersionsKey)
+	}
+	if len(marks) == 0 {
+		return
+	}
+	merged := make(map[string]int, len(marks)+2)
+	if cur := v.Get(metaUpgradeVersionsKey); cur != nil && cur.Type() == anyenc.TypeObject {
+		decodeHandlerVersionsInto(cur, merged)
+	}
+	for k, ver := range marks {
+		if existing, ok := merged[k]; !ok || ver < existing {
+			merged[k] = ver
+		}
+	}
+	uv := a.NewObject()
+	for k, ver := range merged {
+		uv.Set(k, a.NewNumberInt(ver))
+	}
+	v.Set(metaUpgradeVersionsKey, uv)
+}
+
 // WriteMetaRow upserts a per-object _meta row inside the record WriteTx.
 // Empty SpaceId leaves sp unset, Deleted is untouched, and MaxApplySeq is monotonic.
-func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) error {
+func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) (err error) {
 	core := metaCoreStamp{
 		maxAdd:     int(w.MaxAddSeq),
 		maxApply:   w.MaxApplySeq,
@@ -301,22 +335,26 @@ func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) er
 		hv:         w.HandlerVersions,
 		replaceVer: w.ReplaceVersions,
 	}
-	if w.LocalAction == ReindexLocalKeep && w.ReindexState == ReindexMetaKeep && (w.Window == nil || w.Window.Target == 0) {
+	if w.LocalAction == ReindexLocalKeep && w.ReindexState == ReindexMetaKeep &&
+		(w.Window == nil || w.Window.Target == 0) && len(w.UpgradeMarks) == 0 && !w.ClearUpgradeVersions {
 		mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 			core.apply(a, v)
 			return v, true, nil
 		})
-		_, err := coll.UpsertId(ctx, w.ObjectId, mod)
+		_, err = coll.UpsertId(ctx, w.ObjectId, mod)
 		return err
 	}
 	action := w.LocalAction
 	state := w.ReindexState
 	leaves := w.ReindexLeaves
 	win := cloneReplayWindow(w.Window)
+	marks := w.UpgradeMarks
+	clearUV := w.ClearUpgradeVersions
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		core.apply(a, v)
 		applyReplayWindow(a, v, win)
 		applyReindexMetaState(a, v, state)
+		applyUpgradeMarks(a, v, marks, clearUV)
 		switch action {
 		case ReindexLocalSet:
 			v.Set(metaReindexLocalKey, encodeLocalLeaves(a, leaves))
@@ -325,7 +363,7 @@ func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) er
 		}
 		return v, true, nil
 	})
-	_, err := coll.UpsertId(ctx, w.ObjectId, mod)
+	_, err = coll.UpsertId(ctx, w.ObjectId, mod)
 	return err
 }
 
@@ -505,7 +543,7 @@ func (c *Controller) PersistMeta(ctx context.Context, metaColl anystore.Collecti
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
-		MaxApplySeq:     c.maxApplySeq,
+		MaxApplySeq:     c.maxApplySeq.Load(),
 		Window:          c.replayWindow,
 		HandlerVersions: c.touchedVersions,
 	})
@@ -523,8 +561,13 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	var row MetaRow
 	decodeMetaCore(doc.Value(), &row)
 	c.maxAddSeq = row.MaxAddSeq
-	c.maxApplySeq = row.MaxApplySeq
+	c.maxApplySeq.Store(row.MaxApplySeq)
 	c.replayWindow = cloneReplayWindow(row.Window)
+	if len(row.UpgradeVersions) > 0 {
+		c.upgradeVersions = row.UpgradeVersions
+	} else {
+		c.upgradeVersions = make(map[string]int)
+	}
 	if !row.Deleted && (row.ReindexPending || len(row.ReindexLeaves) > 0) {
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
@@ -755,4 +798,117 @@ func PurgeSpaceMeta(ctx context.Context, coll anystore.Collection, spaceId strin
 		}
 	}
 	return firstErr
+}
+
+// UpgradeBaseline performs the one-time whole-DB CRDT baseline upgrade when _meta._crdt_baseline < CurrentCRDTBaseline.
+// It drops purely derived shared tables (*__detached, _history_traces, _history_meta) and marks every live object row with uv["*"]=0
+// while keeping materialized rows intact so reindexPrepare captures ScopeLocal leaves before wiping.
+func UpgradeBaseline(ctx context.Context, db anystore.DB) (upgraded bool, err error) {
+	if db == nil {
+		return false, nil
+	}
+	metaColl, oerr := db.OpenCollection(ctx, MetaCollectionName)
+	if errors.Is(oerr, anystore.ErrCollectionNotFound) {
+		metaColl, err = db.Collection(ctx, MetaCollectionName)
+		if err != nil {
+			return false, fmt.Errorf("crdt: create meta for baseline: %w", err)
+		}
+		if err = EnsureMetaIndexes(ctx, metaColl); err != nil {
+			return false, fmt.Errorf("crdt: ensure meta indexes for baseline: %w", err)
+		}
+		return false, stampBaselineRow(ctx, metaColl)
+	}
+	if oerr != nil {
+		return false, fmt.Errorf("crdt: open meta for baseline: %w", oerr)
+	}
+	if err = EnsureMetaIndexes(ctx, metaColl); err != nil {
+		return false, fmt.Errorf("crdt: ensure meta indexes: %w", err)
+	}
+	if doc, ferr := metaColl.FindId(ctx, metaBaselineRowId); ferr == nil {
+		if doc.Value().GetInt(metaBaselineVersionKey) >= CurrentCRDTBaseline {
+			return false, nil
+		}
+	} else if !errors.Is(ferr, anystore.ErrDocNotFound) {
+		return false, fmt.Errorf("crdt: read baseline row: %w", ferr)
+	}
+
+	names, err := db.GetCollectionNames(ctx)
+	if err != nil {
+		return false, fmt.Errorf("crdt: list collections for baseline: %w", err)
+	}
+	for _, name := range names {
+		if strings.HasSuffix(name, "__detached") || name == "_history_traces" || name == "_history_meta" {
+			coll, cerr := db.OpenCollection(ctx, name)
+			if errors.Is(cerr, anystore.ErrCollectionNotFound) {
+				continue
+			}
+			if cerr != nil {
+				return false, fmt.Errorf("crdt: open derived collection %q: %w", name, cerr)
+			}
+			if derr := coll.Drop(ctx); derr != nil && !errors.Is(derr, anystore.ErrCollectionNotFound) {
+				return false, fmt.Errorf("crdt: drop derived collection %q: %w", name, derr)
+			}
+		}
+	}
+
+	tx, err := db.WriteTx(ctx)
+	if err != nil {
+		return false, fmt.Errorf("crdt: begin baseline tx: %w", err)
+	}
+	txCtx := tx.Context()
+	iter, err := metaColl.Find(nil).Iter(txCtx)
+	if err != nil {
+		_ = tx.Rollback()
+		return false, fmt.Errorf("crdt: iter meta for baseline: %w", err)
+	}
+	var objectIds []string
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			_ = iter.Close()
+			_ = tx.Rollback()
+			return false, derr
+		}
+		v := doc.Value()
+		id := v.GetString(IdField)
+		if id == "" || id == metaBaselineRowId || strings.HasPrefix(id, spaceMetaKeyPrefix) || v.GetBool(metaDeletedKey) {
+			continue
+		}
+		objectIds = append(objectIds, id)
+	}
+	if ierr := iter.Err(); ierr != nil {
+		_ = iter.Close()
+		_ = tx.Rollback()
+		return false, ierr
+	}
+	_ = iter.Close()
+
+	mark := map[string]int{ProtoUpgradeKey: 0}
+	for _, id := range objectIds {
+		mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+			applyUpgradeMarks(a, v, mark, false)
+			return v, true, nil
+		})
+		if _, uerr := metaColl.UpsertId(txCtx, id, mod); uerr != nil {
+			_ = tx.Rollback()
+			return false, fmt.Errorf("crdt: mark baseline uv on %s: %w", id, uerr)
+		}
+	}
+	if err = stampBaselineRow(txCtx, metaColl); err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, fmt.Errorf("crdt: commit baseline tx: %w", err)
+	}
+	return len(objectIds) > 0, nil
+}
+
+func stampBaselineRow(ctx context.Context, metaColl anystore.Collection) error {
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Set(metaBaselineVersionKey, a.NewNumberInt(CurrentCRDTBaseline))
+		return v, true, nil
+	})
+	_, err := metaColl.UpsertId(ctx, metaBaselineRowId, mod)
+	return err
 }

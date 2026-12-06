@@ -21,6 +21,7 @@ package spaceobjects
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -403,6 +404,9 @@ func (s *Store) runtimeDatasetVersion(ds types.CompiledDataset, meta typeVersion
 // the generic schema handler over the module's schema.
 func moduleReg(m handler.Module, inst handler.ModuleInstance) (crdt.HandlerReg, error) {
 	d := m.New(inst)
+	if d.FormatVersion < 0 {
+		return crdt.HandlerReg{}, fmt.Errorf("negative FormatVersion %d", d.FormatVersion)
+	}
 	h := d.Handler
 	version := crdt.NormalizedVersion(m.HandlerVersion)
 	if h == nil {
@@ -413,12 +417,19 @@ func moduleReg(m handler.Module, inst handler.ModuleInstance) (crdt.HandlerReg, 
 		h = sh
 		version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, version)
 	}
+	formatVer := m.FormatVersion
+	if d.FormatVersion > formatVer {
+		formatVer = d.FormatVersion
+	}
 	return crdt.HandlerReg{
 		Name:                  inst.Collection,
 		Handler:               h,
 		Indexes:               d.Indexes,
 		Schema:                datasetSchema(d),
 		Version:               version,
+		FormatVersion:         formatVer,
+		NormalizeChange:       d.NormalizeChange,
+		FinalizeRecord:        d.FinalizeRecord,
 		ReadTracking:          d.ReadTracking,
 		SkipHistory:           d.SkipHistory,
 		DisableFilteredReplay: d.DisableFilteredReplay,

@@ -24,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/auth"
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/files/broker"
 	"github.com/anyproto/any-sync-sdk/internal/files/fetch"
 	"github.com/anyproto/any-sync-sdk/internal/files/filep2p"
@@ -263,7 +264,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 	push := pushclient.NewService(pushTransport, spaces, app.AccountKeys())
 
-	// Files byte layer (SYN-25/27/28): CARv2s under <DataDir>/files (a
+	// Files byte layer: CARv2s under <DataDir>/files (a
 	// sibling of anysync/ and sdk.db — cfg.Storage.DataDir was
 	// re-pointed to anysync/ above), metadata in the shared SDK DB.
 	// Uploads go through the fileV2 broker; downloads are public-read
@@ -287,7 +288,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 			return info.PublicReadBaseUrl, nil
 		})
 	filesUpload := upload.New(filesStore, filesBroker)
-	// The persistent files work queue (SYN-29): drive-toward-durable
+	// The persistent files work queue: drive-toward-durable
 	// retries + Pin background fetches, surviving restarts. Runs after
 	// spaces exist (jobs resolve rows through them); closed first.
 	filesQueue, err := status.NewQueue(ctx, db, spaces.RunFileJob, spaces.OnFileJobChange)
@@ -299,7 +300,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 	filesUpload.SetQueue(filesQueue)
 	filesFetch := fetch.New(filesStore, baseURL)
-	// P2P files (SYN-48): serve our stored CAR objects to LAN peers and
+	// P2P files: serve our stored CAR objects to LAN peers and
 	// prefer a LAN peer over the public GET when fetching. Rides the
 	// existing p2p toggle; the peer store + DRPC server come from the app.
 	if app.P2PEnabled() || app.GlobalP2PEnabled() {
@@ -315,7 +316,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		app.SetFileStore(filesStore)
 	}
 	spaces.SetFiles(filesUpload, filesFetch, filesStore, filesQueue)
-	// Cache reclamation (SYN-26): fully embedder-driven —
+	// Cache reclamation: fully embedder-driven —
 	// FileCacheSize/FreeUpFileCache/SweepFileCache and per-file
 	// Offload. The periodic safety sweep runs ONLY when configured
 	// (cfg.Files.GCInterval > 0); the default is no background GC.
@@ -329,6 +330,14 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// the tech-space's own indexId back to techspace.
 	app.SetSpaceRegistry(spaces)
 	tsp.SetSweeper(spaces.Sweeper())
+
+	if _, err := crdt.UpgradeBaseline(ctx, db); err != nil {
+		_ = spaces.Close(ctx)
+		_ = tsp.Close(ctx)
+		_ = app.Close(ctx)
+		_ = db.Close()
+		return nil, fmt.Errorf("anysyncsdk: upgrade crdt baseline: %w", err)
+	}
 
 	// A failed Open stops the space service's background loops, then
 	// any-sync, whose callbacks write sdk.db, and closes the db last.

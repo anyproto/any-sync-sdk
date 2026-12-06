@@ -212,6 +212,14 @@ func (s *spaceImpl) Debug() space.DebugAPI {
 	return newDebugAPI(s)
 }
 
+func (s *spaceImpl) Health(ctx context.Context) (space.SpaceHealth, error) {
+	return s.store.Health(ctx)
+}
+
+func (s *spaceImpl) ObjectHealth(ctx context.Context, objectId string) (space.ObjectHealth, error) {
+	return s.store.ObjectHealth(ctx, objectId)
+}
+
 // Changes returns the change-index surface (live feed + "changed since
 // N" query) for consumer-side incremental indexers. Constructed on
 // every call; the state lives on the spaceobjects.Store. See

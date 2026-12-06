@@ -1128,7 +1128,7 @@ func (b *bundlesAPI) stampRoot(ctx context.Context, rootId string, req space.Ens
 	// membership and metadata alone stamp no constraint, so a peer
 	// behind on the definitions applies them rather than parking the
 	// root typeless.
-	dataVersion := properties.HandlerVersion
+	dataVersion := ""
 	if seeded {
 		owners := make([]string, 0, 1+len(want.Collections))
 		if want.Type != "" {

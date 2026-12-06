@@ -25,19 +25,7 @@ import (
 // definition records. On disk the collection is `<typeId>_datasets`.
 const DatasetDefs = "datasets"
 
-// DatasetDefsHandlerVersion is the DataVersion stamped on changes to
-// the DatasetDefs dataset itself (hardcoded, like HandlerVersion —
-// definition writes are never gated on their own schema state).
-//
-// Known mixed-fleet limitation: this string is deliberately
-// NOT parseable by the spaceobjects DataVersion gate (legacy
-// handler-version strings pass through unconstrained — see gateFor),
-// so bumping it CANNOT park new wire forms on old replicas. A peer
-// that predates the array text form sheds an array-form `search.text`
-// $set (its handler admits only scalar strings) and never replays
-// it, diverging the head record until re-written. Accepted
-// pre-release; a real fix needs a version pair the gate parses (and
-// old drainers can satisfy), which is a protocol change.
+// DatasetDefsHandlerVersion is a legacy opaque DataVersion label retained for test fixtures (stripped on LocalWrite; wire evolution uses FormatVersion).
 const DatasetDefsHandlerVersion = "typeDatasetHandler-v1"
 
 // DatasetDefsLocalVersion is this handler's LOCAL logic version

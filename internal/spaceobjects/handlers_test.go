@@ -130,9 +130,13 @@ func TestValidateExternalTypes(t *testing.T) {
 			err:      "empty Name",
 		},
 		{
-			name:     "empty data version",
+			name:     "empty data version allowed",
 			extTypes: []handler.Type{{Id: "movie", Datasets: []handler.Dataset{{Name: "x", Handler: stubHandler{}}}}},
-			err:      "empty DataVersion",
+		},
+		{
+			name:     "negative format version",
+			extTypes: []handler.Type{{Id: "movie", Datasets: []handler.Dataset{{Name: "x", FormatVersion: -1, Handler: stubHandler{}}}}},
+			err:      "negative FormatVersion",
 		},
 		{
 			name:     "collides with built-in objects",
@@ -232,10 +236,10 @@ func TestStore_DataVersion_External(t *testing.T) {
 
 	store := NewStore(StoreConfig{SpaceId: "spaceA", ExtTypes: extTypes})
 
-	// Built-in still resolves.
+	// Built-in resolves with empty DataVersion (wire uses FormatVersion instead).
 	v, err := store.DataVersion("objects")
 	require.NoError(t, err)
-	assert.Equal(t, "systemPropertyHandler-v1", v)
+	assert.Empty(t, v)
 
 	// External type's dataset resolves.
 	v, err = store.DataVersion("scenes")

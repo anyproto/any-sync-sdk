@@ -561,7 +561,7 @@ func TestValidateExternalModules(t *testing.T) {
 		{"canonical-only without canonical", nil, []handler.Module{bad(func(m *handler.Module) { m.Canonical = ""; m.CanonicalOnly = true })}},
 		{"canonical reserved", nil, []handler.Module{bad(func(m *handler.Module) { m.Canonical = "objects" })}},
 		{"canonical collides with a type dataset", []handler.Type{{Id: "t", Datasets: []handler.Dataset{{Name: "blocks_shared", DataVersion: "v", Handler: crdt.DefaultHandler{}}}}}, []handler.Module{good}},
-		{"empty data version", nil, []handler.Module{bad(func(m *handler.Module) { m.DataVersion = "" })}},
+		{"negative format version", nil, []handler.Module{bad(func(m *handler.Module) { m.FormatVersion = -1 })}},
 		{"bad property", nil, []handler.Module{bad(func(m *handler.Module) {
 			m.Properties = []handler.PropertyDecl{{Id: "_x", Kind: handler.PropertyKindString}}
 		})}},

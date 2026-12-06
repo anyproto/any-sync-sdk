@@ -106,8 +106,12 @@ func TestValidateExternalModules_StaticPartsAndReserved(t *testing.T) {
 			Datasets: []handler.PartDataset{{Module: "plain"}}}}}}, []handler.Module{noCanonical}, "key must be non-empty"},
 		{"canonical-only with another key", []handler.Type{{Id: "t", Parts: []handler.Part{{Key: "p",
 			Datasets: []handler.PartDataset{{Module: "secret", Key: "thread"}}}}}}, []handler.Module{reserved}, `admits only its canonical dataset "secret_shared"`},
-		{"instance without data version", []handler.Type{{Id: "t", Parts: []handler.Part{{Key: "p",
-			Datasets: []handler.PartDataset{{Module: "plain", Key: "notes"}}}}}}, []handler.Module{noCanonical}, "needs a DataVersion"},
+		{"negative module format version", []handler.Type{{Id: "t", Parts: []handler.Part{{Key: "p",
+			Datasets: []handler.PartDataset{{Module: "plain", Key: "notes"}}}}}}, []handler.Module{func() handler.Module {
+			m := noCanonical
+			m.FormatVersion = -1
+			return m
+		}()}, "negative FormatVersion"},
 		{"instance collides with a registered dataset", []handler.Type{
 			{Id: "t", Parts: []handler.Part{{Key: "p", Datasets: []handler.PartDataset{{Module: "blocks", Key: "notes"}}}}},
 			{Id: "u", Datasets: []handler.Dataset{{Name: "t_notes", DataVersion: "v", Handler: crdt.DefaultHandler{}}}},

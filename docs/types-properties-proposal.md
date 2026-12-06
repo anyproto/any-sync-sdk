@@ -24,27 +24,19 @@ object, collections, the `objects` row) is in
 
 ## Change-level `DataVersion`
 
-Every CRDT `Change` carries a `DataVersion` string naming the schema or
-handler state its writer used. An empty `DataVersion` is invalid: the
-Controller rejects the change (`crdt.ErrMissingDataVersion`).
+A CRDT `Change` carries an optional `DataVersion` string (`v` on wire, omitted when empty) naming runtime schema references (`<typeId>:<shortId>[;...]`) its writer used. Wire format evolution uses `FormatVersion` (`fv`) and `ProtoVersion` (`p`) instead; non-pair opaque strings passed to `LocalWrite` are stripped so they never ship on the wire.
 
 Schema state is encoded as `typeId:shortId` pairs separated by `;`
 (`internal/types/dataversion.go`), where the id may be a type or a
-collection. An owner with no shortId yet contributes no pair. Handler
-versions are opaque strings, conventionally `<name>-v<n>`; only equality
-matters, never order.
+collection. An owner with no shortId yet contributes no pair.
 
 | Change | `DataVersion` |
 |---|---|
-| `Objects().Create` bootstrap row | a pair per owner the create names (type, collections, `InitialProperties` owners); `systemPropertyHandler-v1` when none has a shortId |
-| `Properties().Set`, synced route | a pair for the owner written; `systemPropertyHandler-v1` when it has no shortId |
-| Membership writes (`SetType`, `AttachCollection`, `DetachCollection`, `Derive`), local-scope property writes | `systemPropertyHandler-v1` |
-| Runtime namespaced dataset | a pair for the declaring type's latest shortId; `typeDatasetHandler-v1` when the type has none |
-| Registered type's static namespaced module instance | the module's `DataVersion` (registered types mint no schema state) |
-| Module canonical collection | the module's `DataVersion` (`config.Config.Modules`) |
-| Registered dataset (`handler.Dataset` in `Type.Datasets`), tech-space system dataset | the registration's `DataVersion` |
-| Definition datasets on a type object | `typePropertyHandler-v1` (properties), `typeDatasetHandler-v1` (dataset definitions) |
-| Other built-in datasets | `shortIds-v1`, `payloads-v1`, `bundles-v1`, `identityKeys-v1` |
+| `Objects().Create` bootstrap row | a pair per owner the create names (type, collections, `InitialProperties` owners); empty when none has a shortId |
+| `Properties().Set`, synced route | a pair for the owner written; empty when it has no shortId |
+| Membership writes (`SetType`, `AttachCollection`, `DetachCollection`, `Derive`), local-scope property writes | empty |
+| Runtime namespaced dataset | a pair for the declaring type's latest shortId; empty when the type has none |
+| Static / module / built-in / definition datasets | empty (wire format versioned via `FormatVersion`) |
 
 ### ShortId — derivation
 

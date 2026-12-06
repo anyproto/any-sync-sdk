@@ -126,6 +126,9 @@ type SystemPropertiesHandler struct {
 
 	// ParentCollection returns collectionId's parent collection id (or "" when none / unknown).
 	ParentCollection func(collectionId string) string
+
+	// ValidateParent validates a non-empty collection.parentId written by a local change.
+	ValidateParent func(ctx context.Context, selfId, parentId string) error
 }
 
 // New constructs a SystemPropertiesHandler bound to a Registry. Pass
@@ -519,6 +522,47 @@ func (h *SystemPropertiesHandler) PreValidate(ch *crdt.Change, before *anyenc.Va
 		for oi := range rc.Ops {
 			if verr := h.validateOp(&rc.Ops[oi], pf); verr != nil {
 				return verr
+			}
+		}
+	}
+	return h.checkCollectionParents(ch)
+}
+
+func (h *SystemPropertiesHandler) checkCollectionParents(ch *crdt.Change) (err error) {
+	if h.ValidateParent == nil {
+		return nil
+	}
+	ctx := context.Background()
+	parentKey := collectiontype.TypeId + "." + collectiontype.FieldParentIdProp
+	for ri := range ch.Records {
+		for oi := range ch.Records[ri].Ops {
+			op := &ch.Records[ri].Ops[oi]
+			if op.Type != crdt.OpSet || op.Payload == nil {
+				continue
+			}
+			switch {
+			case len(op.Path) == 2 && op.Path[0] == collectiontype.TypeId && op.Path[1] == collectiontype.FieldParentIdProp:
+				if op.Payload.Type() == anyenc.TypeString {
+					if pid := string(op.Payload.GetStringBytes()); pid != "" {
+						if err := h.ValidateParent(ctx, ch.ObjectId, pid); err != nil {
+							return err
+						}
+					}
+				}
+			case len(op.Path) == 0 && op.Payload.Type() == anyenc.TypeObject:
+				obj, _ := op.Payload.Object()
+				var firstErr error
+				obj.Visit(func(k []byte, v *anyenc.Value) {
+					if firstErr != nil || string(k) != parentKey || v == nil || v.Type() != anyenc.TypeString {
+						return
+					}
+					if pid := string(v.GetStringBytes()); pid != "" {
+						firstErr = h.ValidateParent(ctx, ch.ObjectId, pid)
+					}
+				})
+				if firstErr != nil {
+					return firstErr
+				}
 			}
 		}
 	}

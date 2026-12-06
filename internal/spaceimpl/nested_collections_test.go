@@ -3,15 +3,23 @@ package spaceimpl
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace/spacepayloads"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/config"
+	"github.com/anyproto/any-sync-sdk/handler"
+	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/types"
@@ -475,6 +483,14 @@ func TestNestedCollections_CallbackWriteDuringPass_AndDepthCapError(t *testing.T
 	require.NoError(t, err)
 	tooDeep := chain[properties.MaxCollectionAncestors-1]
 	assert.ErrorIs(t, sp.Collections().Patch(ctx, subRoot, space.CollectionPatch{ParentId: &tooDeep}), space.ErrCollectionDepth)
+	_, depthSetErr := sp.Properties().Set(ctx, subRoot, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: tooDeep})
+	assert.ErrorIs(t, depthSetErr, space.ErrCollectionDepth)
+	_, depthModErr := sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: subRoot,
+		Dataset:  properties.Dataset,
+		Records:  []space.RecordModify{{Id: subRoot, Ops: []space.Op{{Type: space.OpSet, Path: "collection.parentId", Value: tooDeep}}}},
+	})
+	assert.ErrorIs(t, depthModErr, space.ErrCollectionDepth)
 	fits := chain[properties.MaxCollectionAncestors-2]
 	assert.NoError(t, sp.Collections().Patch(ctx, subRoot, space.CollectionPatch{ParentId: &fits}))
 
@@ -511,4 +527,116 @@ func TestNestedCollections_ReparentOutOfInboundCycle(t *testing.T) {
 	require.Equal(t, cA, sp.store.CollectionParent(cB))
 
 	assert.NoError(t, sp.Collections().Patch(ctx, cA, space.CollectionPatch{ParentId: &cC}))
+
+	// Foreign inbound cycle not involving cC terminates cleanly in validateParentCollection.
+	x0, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "X0"})
+	require.NoError(t, err)
+	x1, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "X1", ParentId: x0})
+	require.NoError(t, err)
+	x0Obj, err := sp.store.Get(ctx, x0)
+	require.NoError(t, err)
+	require.NoError(t, x0Obj.ApplyDecoded(ctx, crdt.Change{
+		SpaceId: sp.id, ObjectId: x0, Dataset: properties.Dataset, FormatVersion: 2,
+		VersionId: "~0099", ChangeId: "foreign-cycle",
+		Records: []crdt.RecordChange{{Id: x0, Ops: []crdt.Op{{
+			Type:    crdt.OpSet,
+			Path:    []string{collectiontype.TypeId, collectiontype.FieldParentIdProp},
+			Payload: a.NewString(x1),
+		}}}},
+	}))
+	assert.NoError(t, sp.Collections().Patch(ctx, cC, space.CollectionPatch{ParentId: &x0}))
+	underForeign, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "UnderForeign", ParentId: x0})
+	require.NoError(t, err)
+	assert.Equal(t, x0, sp.store.CollectionParent(underForeign))
+}
+
+func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	off := false
+	app, err := anysyncx.New(ctx, config.Config{
+		Storage: config.Storage{DataDir: dir, Topology: config.StorageShared},
+		Network: config.Network{NodeConfYAML: []byte(wtOfflineNodeConf)},
+		P2P:     config.P2P{Enabled: &off},
+	}, wtKeys{account: wtKey("account"), device: wtKey("device")})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = app.Close(context.Background()) })
+
+	signKey := app.AccountKeys().SignKey
+	payload := spacepayloads.SpaceDerivePayload{
+		SigningKey:       signKey,
+		MasterKey:        signKey,
+		SpaceType:        "wt.space",
+		FileProtoVersion: spacesyncproto.SpaceFileProtoVersion_SpaceFileProtoVersionV2,
+	}
+	spaceId, err := app.SpaceService().DeriveId(ctx, payload)
+	require.NoError(t, err)
+	app.MarkSpaceLocalOnly(spaceId)
+	_, err = app.SpaceService().DeriveSpace(ctx, payload)
+	require.NoError(t, err)
+
+	db, err := anystore.Open(ctx, filepath.Join(dir, "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
+		App:            app,
+		DB:             db,
+		SignKey:        signKey,
+		SpaceId:        spaceId,
+		Alloc:          object.NewVersionAllocator(""),
+		ExtCollections: []handler.Collection{{Id: "bin", Name: "Bin", Hidden: true}, {Id: "template", Name: "Template", Hidden: true}},
+	})
+	require.NoError(t, store.EnsureApplySeq(ctx))
+	t.Cleanup(func() { _ = store.Close() })
+	sp := newSpace(spaceId, app, nil, store, nil)
+
+	userType, err := sp.Types().Create(ctx, space.TypeCreateParams{Name: "Task"})
+	require.NoError(t, err)
+	colA, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "A"})
+	require.NoError(t, err)
+	colB, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "B", ParentId: colA})
+	require.NoError(t, err)
+
+	// Built-in / registered collections cannot be ParentId on Create, Patch, Properties().Set, or Space.Modify.
+	for _, regId := range []string{"bin", "template"} {
+		r := regId
+		_, cerr := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "Bad", ParentId: r})
+		require.ErrorIs(t, cerr, space.ErrTypeRegistered, r)
+		require.ErrorIs(t, sp.Collections().Patch(ctx, colA, space.CollectionPatch{ParentId: &r}), space.ErrTypeRegistered, r)
+		_, serr := sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: r})
+		require.ErrorIs(t, serr, space.ErrTypeRegistered, r)
+		_, merr := sp.Modify(ctx, space.ModifyBatch{
+			ObjectId: colA,
+			Dataset:  properties.Dataset,
+			Records:  []space.RecordModify{{Id: colA, Ops: []space.Op{{Type: space.OpSet, Path: "collection.parentId", Value: r}}}},
+		})
+		require.ErrorIs(t, merr, space.ErrTypeRegistered, r)
+	}
+
+	// Properties().Set and Space.Modify enforce cycle, meta, type, missing, and depth rules on collection.parentId.
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: colB})
+	require.ErrorIs(t, err, space.ErrCollectionCycle)
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: colA,
+		Dataset:  properties.Dataset,
+		Records:  []space.RecordModify{{Id: colA, Ops: []space.Op{{Type: space.OpSet, Path: "collection.parentId", Value: colB}}}},
+	})
+	require.ErrorIs(t, err, space.ErrCollectionCycle)
+
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: "collection"})
+	require.ErrorIs(t, err, space.ErrMetaType)
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: userType})
+	require.ErrorIs(t, err, space.ErrNotACollection)
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: "missing-col"})
+	require.ErrorIs(t, err, space.ErrNotFound)
+
+	// Valid parent via Properties().Set updates transitive membership; nil / OpUnset clears it cleanly.
+	colC, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "C"})
+	require.NoError(t, err)
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: colC})
+	require.NoError(t, err)
+	assert.Equal(t, colC, sp.store.CollectionParent(colA))
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: nil})
+	require.NoError(t, err)
+	assert.Empty(t, sp.store.CollectionParent(colA))
 }

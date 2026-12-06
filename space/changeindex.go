@@ -80,9 +80,11 @@ type ChangeIndexAPI interface {
 	ChangedSince(ctx context.Context, since uint64, limit int) ([]ObjectChange, error)
 
 	// Subscribe registers cb to fire once per applied change in this
-	// space. cb runs synchronously on the apply path — keep it small or
-	// hand work off to your own goroutine; cb must not synchronously
-	// write the object whose change it is handling or close the space/store.
+	// space. cb runs synchronously on the apply or collection-reparent
+	// pass path — keep it small or hand work off to your own goroutine;
+	// cb must not synchronously write the object whose change is in
+	// progress (including the collection whose parent change started a
+	// member pass) or close the space/store.
 	// The returned cancel is idempotent.
 	//
 	// Best-effort: a dropped event (crash, slow cb) is recovered by

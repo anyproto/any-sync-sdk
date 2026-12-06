@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -888,11 +889,25 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 	})
 
 	t.Run("feed_callback_writing_collection_with_parent_does_not_deadlock", func(t *testing.T) {
-		e := newCPTestEnv(t)
+		dir, err := os.MkdirTemp("", "cp-deadlock-*")
+		require.NoError(t, err)
+		e := &cpTestEnv{t: t, path: filepath.Join(dir, "cp.db"), sp: newScriptSpace()}
+		prev := ""
+		for range 8 {
+			prev = scriptOrderIds.Next(prev)
+			e.ords = append(e.ords, prev)
+		}
+		raw, err := anystore.Open(ctx, e.path, nil)
+		require.NoError(t, err)
+		e.fdb = &collPassFailDB{DB: raw}
+		e.st = NewStore(StoreConfig{DB: e.fdb, SpaceId: "spaceA"})
+		require.NoError(t, e.st.EnsureApplySeq(ctx))
+		e.sp.attach(e.st)
 		timedOut := false
 		defer func() {
 			if !timedOut {
 				e.close()
+				_ = os.RemoveAll(dir)
 			}
 		}()
 		e.deliver("P1", 1, cpCollectionCreateChange("P1", ""))
@@ -936,95 +951,200 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 	})
 
 	t.Run("purged_member_after_pass_commit_is_not_resurrected", func(t *testing.T) {
-		hdb := &cpHookDB{}
-		e := &cpTestEnv{t: t, path: filepath.Join(t.TempDir(), "purge.db"), sp: newScriptSpace()}
-		prev := ""
-		for range 4 {
-			prev = scriptOrderIds.Next(prev)
-			e.ords = append(e.ords, prev)
-		}
-		e.inner = func(raw anystore.DB) anystore.DB { hdb.DB = raw; return hdb }
-		e.open()
-		defer e.close()
+		for _, tc := range []struct {
+			name        string
+			sharedScope bool
+		}{{"object_scope", false}, {"shared_scope", true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				hdb := &cpHookDB{}
+				e := &cpTestEnv{t: t, path: filepath.Join(t.TempDir(), "purge.db"), sp: newScriptSpace()}
+				prev := ""
+				for range 4 {
+					prev = scriptOrderIds.Next(prev)
+					e.ords = append(e.ords, prev)
+				}
+				e.inner = func(raw anystore.DB) anystore.DB { hdb.DB = raw; return hdb }
+				e.open()
+				defer e.close()
 
-		e.deliver("P1", 1, cpCollectionCreateChange("P1", ""))
-		e.deliver("P2", 1, cpCollectionCreateChange("P2", ""))
-		e.deliver("C", 1, cpCollectionCreateChange("C", "P1"))
-		e.deliver("M", 1, cpMemberCreateChange("M", "C"))
+				e.deliver("P1", 1, cpCollectionCreateChange("P1", ""))
+				e.deliver("P2", 1, cpCollectionCreateChange("P2", ""))
+				e.deliver("C", 1, cpCollectionCreateChange("C", "P1"))
+				e.deliver("M", 1, cpMemberCreateChange("M", "C"))
 
-		coll, err := e.st.SharedObjects(ctx)
-		require.NoError(t, err)
-		sub, err := e.st.engine.Subscribe(subscribe.SubConfig{Scope: subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, MailboxCap: 1024}, func(yield func(string, *anyenc.Value)) error {
-			doc, ferr := coll.FindId(ctx, "M")
-			if ferr == nil {
-				yield("M", anyencx.Clone(doc.Value()))
-			}
-			return nil
-		})
-		require.NoError(t, err)
-		defer sub.Close()
+				coll, err := e.st.SharedObjects(ctx)
+				require.NoError(t, err)
+				subCfg := subscribe.SubConfig{Scope: subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, MailboxCap: 1024}
+				if tc.sharedScope {
+					subCfg = subscribe.SubConfig{
+						Scope:      subscribe.Scope{Shared: true},
+						Filter:     query.Key{Path: []string{anytype.TypeId, anytype.FieldCollections}, Filter: query.NewComp(query.CompOpEq, "C")},
+						MailboxCap: 1024,
+					}
+				}
+				sub, err := e.st.engine.Subscribe(subCfg, func(yield func(string, *anyenc.Value)) error {
+					doc, ferr := coll.FindId(ctx, "M")
+					if ferr == nil {
+						yield("M", anyencx.Clone(doc.Value()))
+					}
+					return nil
+				})
+				require.NoError(t, err)
+				defer sub.Close()
 
-		committed, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		var once, releaseOnce sync.Once
-		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
-		defer closeRelease()
-		fn := func(stack string) {
-			if strings.Contains(stack, "refinalizeCollectionMembers") {
-				once.Do(func() {
-					close(committed)
-					select {
-					case <-release:
-					case <-time.After(10 * time.Second):
+				committed, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var once, releaseOnce sync.Once
+				closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+				defer closeRelease()
+				fn := func(stack string) {
+					if strings.Contains(stack, "refinalizeCollectionMembers") {
+						once.Do(func() {
+							close(committed)
+							select {
+							case <-release:
+							case <-time.After(10 * time.Second):
+							}
+						})
+					}
+				}
+				hdb.commitHook.Store(&fn)
+				runReparent := cpStageAndApply(t, e.sp, e.st, "C", 2, e.ords[1], cpSetParentChange("C", "C-p2", "P2"))
+				go func() {
+					defer close(done)
+					_ = runReparent()
+				}()
+				select {
+				case <-committed:
+				case <-time.After(10 * time.Second):
+					t.Fatal("pass commit hook timed out")
+				}
+				hdb.commitHook.Store(nil)
+
+				var feedEvents []ObjectChange
+				var feedMu sync.Mutex
+				cancelFeed := e.st.SubscribeChanges(func(oc ObjectChange) {
+					if oc.ObjectId == "M" {
+						feedMu.Lock()
+						feedEvents = append(feedEvents, oc)
+						feedMu.Unlock()
 					}
 				})
-			}
-		}
-		hdb.commitHook.Store(&fn)
-		runReparent := cpStageAndApply(t, e.sp, e.st, "C", 2, e.ords[1], cpSetParentChange("C", "C-p2", "P2"))
-		go func() {
-			defer close(done)
-			_ = runReparent()
-		}()
-		select {
-		case <-committed:
-		case <-time.After(10 * time.Second):
-			t.Fatal("pass commit hook timed out")
-		}
-		hdb.commitHook.Store(nil)
+				defer cancelFeed()
 
-		// Simulate purge deleting M's objects row and firing deletion events before the pass dispatches OnApplyLazy / changeSubs.
-		var feedEvents []ObjectChange
-		var feedMu sync.Mutex
-		cancelFeed := e.st.SubscribeChanges(func(oc ObjectChange) {
-			if oc.ObjectId == "M" {
+				require.NoError(t, coll.DeleteId(ctx, "M"))
+				e.st.fireDeletionEvents(ctx, "M", purgeResult{removed: true, stamped: true, seq: 100})
+
+				wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
+				delEv, werr := sub.Events().WaitOne(wctx)
+				wcancel()
+				require.NoError(t, werr)
+				require.Len(t, delEv.Removed, 1)
+				assert.Equal(t, "M", delEv.Removed[0].Id)
+
+				closeRelease()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("reparent goroutine timed out")
+				}
+				assert.Zero(t, sub.Events().Len(), "purged row must not be resurrected by stale pass postDoc")
 				feedMu.Lock()
-				feedEvents = append(feedEvents, oc)
+				require.Len(t, feedEvents, 1, "no pass content entry may follow Deleted in changeSubs")
+				assert.True(t, feedEvents[0].Deleted)
 				feedMu.Unlock()
-			}
-		})
-		defer cancelFeed()
-
-		require.NoError(t, coll.DeleteId(ctx, "M"))
-		e.st.fireDeletionEvents(ctx, "M", purgeResult{removed: true, stamped: true, seq: 100})
-
-		wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
-		delEv, werr := sub.Events().WaitOne(wctx)
-		wcancel()
-		require.NoError(t, werr)
-		require.Len(t, delEv.Removed, 1)
-		assert.Equal(t, "M", delEv.Removed[0].Id)
-
-		closeRelease()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Fatal("reparent goroutine timed out")
+			})
 		}
-		assert.Zero(t, sub.Events().Len(), "purged row must not be resurrected by stale pass postDoc")
-		feedMu.Lock()
-		require.Len(t, feedEvents, 1, "no pass content entry may follow Deleted in changeSubs")
-		assert.True(t, feedEvents[0].Deleted)
-		feedMu.Unlock()
+	})
+
+	t.Run("multi_subscriber_feed_drops_pass_entry_after_purge_or_tombstone", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			tombstone bool
+		}{{"purge", false}, {"tombstone", true}} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := newCPTestEnv(t)
+				defer e.close()
+				e.deliver("P1", 1, cpCollectionCreateChange("P1", ""))
+				e.deliver("P2", 1, cpCollectionCreateChange("P2", ""))
+				e.deliver("C", 1, cpCollectionCreateChange("C", "P1"))
+				e.deliver("M", 1, cpMemberCreateChange("M", "C"))
+
+				var blockedFirst atomic.Bool
+				var releaseOnce sync.Once
+				entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+				defer closeRelease()
+
+				type tag struct {
+					deleted bool
+					pass    bool
+				}
+				var mu sync.Mutex
+				seen := [2][]tag{}
+				mkSub := func(idx int) func(ObjectChange) {
+					return func(oc ObjectChange) {
+						if oc.ObjectId != "M" {
+							return
+						}
+						isPass := cpCalledFrom("dispatchPassChangesUnlocked")
+						mu.Lock()
+						seen[idx] = append(seen[idx], tag{deleted: oc.Deleted, pass: isPass})
+						mu.Unlock()
+						if isPass && blockedFirst.CompareAndSwap(false, true) {
+							close(entered)
+							<-release
+						}
+					}
+				}
+				c1 := e.st.SubscribeChanges(mkSub(0))
+				c2 := e.st.SubscribeChanges(mkSub(1))
+				defer c1()
+				defer c2()
+
+				runReparent := cpStageAndApply(t, e.sp, e.st, "C", 2, e.ords[1], cpSetParentChange("C", "C-p2", "P2"))
+				go func() {
+					defer close(done)
+					_ = runReparent()
+				}()
+				select {
+				case <-entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("first subscriber did not enter pass callback")
+				}
+
+				if tc.tombstone {
+					e.deliver("M", 2, crdt.Change{
+						ChangeId: "M-del", Dataset: properties.Dataset, FormatVersion: properties.FormatVersion, Timestamp: 1_700_000_090,
+						Records: []crdt.RecordChange{{Id: "M", Ops: []crdt.Op{{Type: crdt.OpDelete}}}},
+					})
+				} else {
+					e.sp.markDeleted("M")
+					require.NoError(t, e.st.PurgeObjects(ctx, []string{"M"}))
+				}
+
+				closeRelease()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("reparent pass did not finish")
+				}
+
+				mu.Lock()
+				snapshot := seen
+				mu.Unlock()
+				for idx, evs := range snapshot {
+					ended := false
+					for _, ev := range evs {
+						if ev.deleted || (tc.tombstone && !ev.pass) {
+							ended = true
+							continue
+						}
+						assert.False(t, ended, "subscriber %d saw pass entry after end: %+v", idx, evs)
+					}
+					assert.True(t, ended, "subscriber %d must observe end event: %+v", idx, evs)
+				}
+			})
+		}
 	})
 
 	t.Run("panic_in_pass_feed_and_batch_notify_leave_locks_and_flags_clean", func(t *testing.T) {

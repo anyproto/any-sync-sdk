@@ -244,12 +244,13 @@ type Store struct {
 	releaseStop    chan struct{}
 	releaseWG      sync.WaitGroup
 
-	mu          sync.Mutex
-	sharedColl  anystore.Collection // per-space `objects` collection, lazy-opened
-	detached    anystore.Collection // per-space `_detached` collection, lazy-opened
-	metaColl    anystore.Collection // shared `_meta` collection, lazy-opened
-	storeEpoch  atomic.Value        // cached string generation from `_meta`
-	deletedDefs sync.Map            // typeId -> true memo for deleted definitions
+	mu              sync.Mutex
+	sharedColl      anystore.Collection // per-space `objects` collection, lazy-opened
+	detached        anystore.Collection // per-space `_detached` collection, lazy-opened
+	metaColl        anystore.Collection // shared `_meta` collection, lazy-opened
+	storeEpoch      atomic.Value        // cached string generation from `_meta`
+	parentValidator atomic.Value        // parentValidatorHolder for local collection.parentId pre-flight
+	deletedDefs     sync.Map            // typeId -> true memo for deleted definitions
 	// keyedColls are the per-space collections of shared datasets, by
 	// dataset name, lazy-opened and handed to every controller.
 	keyedColls map[string]anystore.Collection
@@ -971,7 +972,30 @@ func (s *Store) objectsHandler() *properties.SystemPropertiesHandler {
 	h.Classify = s.Classify
 	h.SpaceIndexId = s.spaceIndexObjId
 	h.ParentCollection = s.CollectionParent
+	h.ValidateParent = s.validateCollectionParent
 	return h
+}
+
+type parentValidatorHolder struct {
+	fn func(ctx context.Context, selfId, parentId string) error
+}
+
+// SetParentValidator registers the local-write validator for non-empty collection.parentId values.
+func (s *Store) SetParentValidator(fn func(ctx context.Context, selfId, parentId string) error) {
+	if s == nil {
+		return
+	}
+	s.parentValidator.Store(parentValidatorHolder{fn: fn})
+}
+
+func (s *Store) validateCollectionParent(ctx context.Context, selfId, parentId string) error {
+	if s == nil {
+		return nil
+	}
+	if h, ok := s.parentValidator.Load().(parentValidatorHolder); ok && h.fn != nil {
+		return h.fn(ctx, selfId, parentId)
+	}
+	return nil
 }
 
 // deriveSpaceIndexId is the space's derived spaceIndex object id, a
@@ -2590,16 +2614,22 @@ func (s *Store) dispatchPassChangesUnlocked(ctx context.Context, coll anystore.C
 		if u.seq == 0 {
 			continue
 		}
-		if _, deleted := s.deletedDefs.Load(u.objectId); deleted {
-			continue
-		}
-		if liveDoc, fErr := coll.FindId(ctx, u.objectId); errors.Is(fErr, anystore.ErrDocNotFound) ||
-			(fErr == nil && (liveDoc.Value() == nil || liveDoc.Value().Get(crdt.DeletedAtField) != nil)) {
-			continue
-		}
-		if _, deleted := s.deletedDefs.Load(u.objectId); deleted {
-			continue
-		}
-		s.changeSubs.Dispatch(ObjectChange{ObjectId: u.objectId, ApplySeq: u.seq})
+		s.changeSubs.DispatchIf(ObjectChange{ObjectId: u.objectId, ApplySeq: u.seq}, func() bool {
+			return s.isPassMemberLive(ctx, coll, u.objectId)
+		})
 	}
+}
+
+func (s *Store) isPassMemberLive(ctx context.Context, coll anystore.Collection, objectId string) bool {
+	if _, deleted := s.deletedDefs.Load(objectId); deleted {
+		return false
+	}
+	if liveDoc, fErr := coll.FindId(ctx, objectId); errors.Is(fErr, anystore.ErrDocNotFound) ||
+		(fErr == nil && (liveDoc.Value() == nil || liveDoc.Value().Get(crdt.DeletedAtField) != nil)) {
+		return false
+	}
+	if _, deleted := s.deletedDefs.Load(objectId); deleted {
+		return false
+	}
+	return true
 }

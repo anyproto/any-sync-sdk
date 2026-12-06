@@ -27,14 +27,26 @@ type ObjectChange struct {
 
 // SubscribeChanges registers cb on the change-index feed; it fires once
 // per applied change in this space with (objectId, applySeq). cb runs
-// synchronously on the apply path — keep it small or hand off. The
-// returned cancel is idempotent.
+// synchronously on the apply or collection-reparent pass path — keep it
+// small or hand off, and never synchronously write the object whose change
+// is in progress (including the collection being reparented) or close the
+// space/store. The returned cancel is idempotent.
 //
 // The feed is best-effort live notification, not a durable queue: a
 // consumer that misses events (crash, slow cb, was offline) recovers by
 // re-running ChangedObjects from its last persisted cursor.
 func (s *Store) SubscribeChanges(cb func(ObjectChange)) (cancel func()) {
-	return s.changeSubs.Add(cb)
+	if cb == nil {
+		return func() {}
+	}
+	return s.changeSubs.Add(func(oc ObjectChange) {
+		if !oc.Deleted {
+			if _, deleted := s.deletedDefs.Load(oc.ObjectId); deleted {
+				return
+			}
+		}
+		cb(oc)
+	})
 }
 
 // ChangedObjects returns objects in this space whose persisted max

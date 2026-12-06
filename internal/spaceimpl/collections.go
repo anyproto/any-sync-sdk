@@ -314,8 +314,12 @@ func (c *collectionsAPI) validateParentCollection(ctx context.Context, selfId, p
 	if properties.IsMetaType(parentId) {
 		return fmt.Errorf("%w: %q", space.ErrMetaType, parentId)
 	}
-	if _, err := c.Get(ctx, parentId); err != nil {
+	colInfo, err := c.Get(ctx, parentId)
+	if err != nil {
 		return err
+	}
+	if colInfo.BuiltIn {
+		return fmt.Errorf("%w: %q cannot be a parent collection", space.ErrTypeRegistered, parentId)
 	}
 	seen := map[string]struct{}{}
 	subDepth := 0

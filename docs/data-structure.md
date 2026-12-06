@@ -293,7 +293,12 @@ Delete(ctx, collectionId) error                     // members keep the id; buil
 
 `Create` writes `any.{name,description,icon}`,
 `collection.{xkey,parentId,hidden,meta}` and `any.type = "__collection__"` in one
-change.
+change. Built-in and registered collections cannot be set as `ParentId`
+(`ErrTypeRegistered`), meta IDs answer `ErrMetaType`, and the same parent
+existence, cycle, and 64-ancestor depth rules are enforced on local
+`Properties().Set` and `Space.Modify` writes to `collection.parentId` via
+`PreValidate` (inbound CRDT applies stay permissive so concurrent peers
+converge).
 
 The listings are disjoint: `Types().List` returns the built-ins (`any`,
 `spaceIndex`, `type`, `collection`), registered types and user types,

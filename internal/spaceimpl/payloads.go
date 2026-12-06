@@ -143,9 +143,8 @@ func (p *PayloadsAPI) RegisterFiles(ctx context.Context, ownerId string, files [
 		return nil, "", &payloads.NotWrittenError{Err: err}
 	}
 	res, err := obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     payloads.Dataset,
-		DataVersion: payloads.HandlerVersion,
-		Records:     records,
+		Dataset: payloads.Dataset,
+		Records: records,
 	})
 	if err != nil {
 		return nil, "", err
@@ -306,9 +305,8 @@ func (p *PayloadsAPI) SetNetworkSigns(ctx context.Context, ownerId string, signs
 		})
 	}
 	_, err = obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     payloads.Dataset,
-		DataVersion: payloads.HandlerVersion,
-		Records:     records,
+		Dataset: payloads.Dataset,
+		Records: records,
 	})
 	return err
 }
@@ -340,9 +338,8 @@ func (p *PayloadsAPI) DeleteRows(ctx context.Context, ownerId string, fileIds []
 		})
 	}
 	_, err = obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     payloads.Dataset,
-		DataVersion: payloads.HandlerVersion,
-		Records:     records,
+		Dataset: payloads.Dataset,
+		Records: records,
 	})
 	return err
 }

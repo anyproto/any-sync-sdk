@@ -231,8 +231,7 @@ func (p *propertiesAPI) setLocal(ctx context.Context, objectId, typeId string, p
 		return space.ModifyResult{}, err
 	}
 	res, err := obj.LocalSet(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: properties.HandlerVersion,
+		Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{
 			Id:  objectId,
 			Ops: ops,
@@ -357,23 +356,21 @@ func validateRoutedPatch(typeId string, patch map[string]any, props []types.Prop
 }
 
 // dataVersionForType encodes a single-type DataVersion using the
-// registry's latest shortId. Empty registry / empty result yields
-// the legacy hardcoded handler version, which the gate treats as
-// "no schema constraint" and lets through.
+// registry's latest shortId, returning "" when the registry is absent
+// or the type has no shortId (no schema constraint).
 //
 // Used by the writer paths (Properties.Set synced route,
 // Objects.Create bootstrap) for the per-space `objects` dataset.
 func dataVersionForType(ctx context.Context, reg *types.LiveRegistry, typeId string) (string, error) {
 	if reg == nil || typeId == "" {
-		return properties.HandlerVersion, nil
+		return "", nil
 	}
 	shortId, err := reg.LatestShortId(ctx, typeId)
 	if err != nil {
 		return "", fmt.Errorf("dataVersionForType: %w", err)
 	}
 	if shortId == "" {
-		// No important changes on this type yet; nothing to gate on.
-		return properties.HandlerVersion, nil
+		return "", nil
 	}
 	return types.EncodeDataVersion([]types.DataVersionPair{{TypeId: typeId, ShortId: shortId}}), nil
 }
@@ -386,8 +383,7 @@ func (p *propertiesAPI) membershipWrite(ctx context.Context, objectId string, op
 		return space.ModifyResult{}, err
 	}
 	res, err := obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: properties.HandlerVersion,
+		Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{
 			Id:     objectId,
 			Upsert: true,

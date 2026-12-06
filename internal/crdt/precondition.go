@@ -32,7 +32,7 @@ func (c *Controller) ChangedSince(ctx context.Context, dataset string, seq uint6
 	if c.IsShared(dataset) {
 		return false, fmt.Errorf("crdt: ChangedSince: %q is a shared dataset", dataset)
 	}
-	if c.maxApplySeq <= seq {
+	if c.maxApplySeq.Load() <= seq {
 		return false, nil
 	}
 	// A read-only open: a failed open is an error, not "no rows", and

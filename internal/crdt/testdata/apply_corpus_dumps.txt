@@ -73,8 +73,8 @@ seed 0
 #13 synced objects v=!!4b cid=ch13 add=9 by=acct-B ts=1700000091
   r0 "r1" upsert: $set {"e.b":"s1"}; $incGated modifiedAt.b 2
   r1 "" upsert: $set modifiedAt.b "s1"; $set modifiedAt.b "s3"; $addToSet modifiedAt.b ["s1"]
-  validate: crdt: Change.DataVersion is empty
-  apply error: crdt: invalid change: crdt: Change.DataVersion is empty
+  validate: ok
+  apply ok seq=10 ids=["r1" "5PjLWFTPdSH"]
 #14 synced objs v=!!5k cid=ch14 add=10 by=acct-A ts=1700000098
   r0 "r3" upsert: $pull cr.b.c 1; $unset a.*
   validate: crdt: validation rejected | record index 0 op $pull: derived field is handler-only, not writable by an input op
@@ -84,30 +84,30 @@ seed 0
 #15 synced blocks v=!!:3 cid=ch15 add=10 by=acct-B ts=1700000105
   r0 "r3" upsert: $set e.b true
   validate: ok
-  apply ok seq=10 ids=["r3"]
+  apply ok seq=11 ids=["r3"]
   stamp objects/obj1: $set modifiedAt 1700000105; $set modifiedBy "acct-B"
 #16 injected notes v=!!;< ts=1700000112
   r0 "r3": $set acc.d {"b":{"b":"s2","d":7,"k":false},"c":[],"k":{"c":[1],"d":[2,"s1",null]}}
   r1 "r1" upsert: $set {"acc.b":[2],"acc.d":["s1"]}; $addToSet acc.d null
   validate: ok
-  apply ok seq=11 ids=["r3" "r1"]
+  apply ok seq=12 ids=["r3" "r1"]
   derived r1: $set _ver.id "!!;<"
 rows _meta
-  "obj1" {"as":11,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":10,"sp":"space1"}
+  "obj1" {"as":12,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":10,"sp":"space1"}
 rows obj1_blocks
   "idx" {"_addSeq":5,"_applySeq":6,"_ver":{"id":"!!,~"},"creates":1,"id":"idx"}
   "r1" {"_applySeq":9,"_ver":{"id":"!!9*"},"id":"r1"}
-  "r3" {"_addSeq":10,"_applySeq":10,"_traces":{"!!.+":["tr7"]},"_ver":{"e":{"b":"!!:3"},"id":"!!.+"},"e":{"b":true},"id":"r3"}
+  "r3" {"_addSeq":10,"_applySeq":11,"_traces":{"!!.+":["tr7"]},"_ver":{"e":{"b":"!!:3"},"id":"!!.+"},"e":{"b":true},"id":"r3"}
 rows obj1_notes
-  "r1" {"_applySeq":11,"_ver":{"acc":{"b":"!!;<","d":"!!;<"},"id":"!!;<"},"acc":{"b":[2],"d":["s1"]},"id":"r1"}
+  "r1" {"_applySeq":12,"_ver":{"acc":{"b":"!!;<","d":"!!;<"},"id":"!!;<"},"acc":{"b":[2],"d":["s1"]},"id":"r1"}
   "r2" {"_applySeq":4,"_ver":{"acc":{"d":"!!*l"},"id":"!!*l"},"acc":{"d":2.25},"id":"r2"}
-  "r3" {"_applySeq":11,"_ver":{"acc":{"b":{"c":"!!*l"},"d":"!!;<"},"id":"!!*l"},"acc":{"b":{"c":[true,["s1"],true]},"d":{"b":{"b":"s2","d":7,"k":false},"c":[],"k":{"c":[1],"d":[2,"s1",null]}}},"id":"r3"}
+  "r3" {"_applySeq":12,"_ver":{"acc":{"b":{"c":"!!*l"},"d":"!!;<"},"id":"!!*l"},"acc":{"b":{"c":[true,["s1"],true]},"d":{"b":{"b":"s2","d":7,"k":false},"c":[],"k":{"c":[1],"d":[2,"s1",null]}}},"id":"r3"}
 rows obj1_objs
   "r1" {"_addSeq":5,"_applySeq":8,"_ver":{"a":{"b":{"c":"!!*l"}},"cr":"!!,~","id":"!!*l"},"a":{"b":{"c":{"d":{"c":"s2","d":["s1"]},"k":["s2",null]}}},"cr":1700000042,"id":"r1"}
   "r2" {"_applySeq":1,"_deletedAt":date(1700000000000),"_ver":{"*":"!!#,","id":"!!#,"},"id":"r2"}
   "r3" {"_applySeq":1,"_ver":{"id":"!!#,"},"id":"r3"}
 rows space_objects
-  "obj1" {"_addSeq":10,"_applySeq":10,"_traces":{"!!(Y":["tr2"],"!!)c":["tr5"]},"_ver":{"e":{"b":{"c":"!!)c"}},"id":"!!(Y","modifiedAt":"!!:3","modifiedBy":"!!:3"},"e":{"b":{"c":["s1"]}},"id":"obj1","modifiedAt":1700000105,"modifiedBy":"acct-B"}
+  "obj1" {"_addSeq":10,"_applySeq":11,"_traces":{"!!(Y":["tr2"]},"_ver":{"e":{"b":"!!4b"},"id":"!!(Y","modifiedAt":"!!:3","modifiedBy":"!!:3"},"e":{"b":"s1"},"id":"obj1","modifiedAt":1700000105,"modifiedBy":"acct-B"}
 
 seed 1
 #0 synced notes v=!!&G cid=ch00 add=1 by=acct-A traces=tr0 ts=1700000000
@@ -1360,8 +1360,10 @@ seed 11
   derived r0: $set _ver.id "!!,~"
 #8 synced blocks v=!!2O cid=ch08 add=7 by=acct-A ts=1700000056
   r0 "" upsert: $addToSet e.b 2; $unset g.d
-  validate: crdt: Change.DataVersion is empty
-  apply error: crdt: invalid change: crdt: Change.DataVersion is empty
+  validate: ok
+  apply ok seq=8 ids=["XHbrZ4n4ryC"]
+  derived r0: $set _ver.id "!!2O"
+  stamp objects/obj1: $set modifiedAt 1700000056; $set modifiedBy "acct-A"
 #9 synced notes v=!!2O cid=ch09 add=8 by=acct-A ts=1700000063
   r0 "r2": $unset x.b.c; $set e.b -1.5
   validate: crdt: validation rejected | record index 0 op $set: undeclared field on a non-dynamic dataset
@@ -1384,16 +1386,16 @@ seed 11
 #12 local notes v=!!#, ts=1700000084
   r0 "r2": $set l.d []; delete
   validate: ok
-  apply ok seq=8 ids=["r2"]
+  apply ok seq=9 ids=["r2"]
 #13 synced objs v=!!4b cid=ch13 add=11 by=acct-A ts=1700000091
   r0 "" upsert: $set {"e":7,"x":{"c":[2,1,true]}}
   validate: ok
-  apply ok seq=9 ids=["5PjLWFTPdSH"]
+  apply ok seq=10 ids=["5PjLWFTPdSH"]
   derived r0: $set _ver.id "!!4b"; $set cr 1700000091
 #14 synced blocks v=!!4b cid=ch14 add=12 by=acct-A traces=tr14,trX ts=1700000098
   r0 "r3" upsert: $set e.b {"c":["s2"],"d":{"k":"s1"}}; $incGated e 2
   validate: ok
-  apply ok seq=10 ids=["r3"]
+  apply ok seq=11 ids=["r3"]
   stamp objects/obj1: $set modifiedAt 1700000098; $set modifiedBy "acct-A"
 #15 injected objs v=!!3X ts=1700000105
   r0 "r3": $set e.d {"c":["s1","s1"],"d":{"b":[],"k":"s1"}}
@@ -1405,20 +1407,21 @@ seed 11
   validate: crdt: RecordChange.Id is empty but Upsert is false (record index 0)
   apply error: crdt: invalid change: crdt: RecordChange.Id is empty but Upsert is false (record index 0)
 rows _meta
-  "obj1" {"as":10,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":12,"sp":"space1"}
+  "obj1" {"as":11,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":12,"sp":"space1"}
 rows obj1_blocks
-  "idx" {"_addSeq":11,"_applySeq":9,"_ver":{"id":"!!)c"},"creates":3,"deletes":1,"id":"idx"}
+  "XHbrZ4n4ryC" {"_addSeq":7,"_applySeq":8,"_ver":{"g":{"d":"!!2O"},"id":"!!2O"},"e":{"b":[2]},"g":{},"id":"XHbrZ4n4ryC"}
+  "idx" {"_addSeq":11,"_applySeq":10,"_ver":{"id":"!!)c"},"creates":3,"deletes":1,"id":"idx"}
   "r2" {"_addSeq":4,"_applySeq":5,"_traces":{"!!$5":["tr0","trX"]},"_ver":{"a":{"b":"!!$5"},"e":{"b":"!!*l"},"g":"!!*l","id":"!!$5"},"a":{"b":{"k":2}},"e":{"b":true},"g":[],"id":"r2"}
-  "r3" {"_addSeq":12,"_applySeq":10,"_traces":{"!!4b":["tr14","trX"]},"_ver":{"e":{"b":"!!4b"},"id":"!!,~"},"a":[2],"e":{"b":{"c":["s2"],"d":{"k":"s1"}}},"id":"r3"}
+  "r3" {"_addSeq":12,"_applySeq":11,"_traces":{"!!4b":["tr14","trX"]},"_ver":{"e":{"b":"!!4b"},"id":"!!,~"},"a":[2],"e":{"b":{"c":["s2"],"d":{"k":"s1"}}},"id":"r3"}
 rows obj1_notes
   "fonLxk45rnd" {"_addSeq":3,"_applySeq":4,"_ver":{"cr":"!!)c","id":"!!)c"},"cr":1700000021,"id":"fonLxk45rnd"}
   "r1" {"_addSeq":5,"_applySeq":6,"_ver":{"cr":"!!,~","id":"!!,~"},"cr":1700000042,"id":"r1"}
-  "r2" {"_applySeq":8,"_deletedAt":date(1700000084000),"_ver":{"*":"!!#,","id":"!!#,"},"id":"r2"}
+  "r2" {"_applySeq":9,"_deletedAt":date(1700000084000),"_ver":{"*":"!!#,","id":"!!#,"},"id":"r2"}
 rows obj1_objs
-  "5PjLWFTPdSH" {"_addSeq":11,"_applySeq":9,"_ver":{"cr":"!!4b","e":"!!4b","id":"!!4b","x":"!!4b"},"cr":1700000091,"e":7,"id":"5PjLWFTPdSH","x":{"c":[2,1,true]}}
+  "5PjLWFTPdSH" {"_addSeq":11,"_applySeq":10,"_ver":{"cr":"!!4b","e":"!!4b","id":"!!4b","x":"!!4b"},"cr":1700000091,"e":7,"id":"5PjLWFTPdSH","x":{"c":[2,1,true]}}
   "r1" {"_applySeq":3,"_ver":{"e":"!!#,","id":"!!#,"},"a":{"d":[1]},"e":"s1","id":"r1"}
 rows space_objects
-  "obj1" {"_addSeq":12,"_applySeq":10,"_ver":{"id":"!!'P","modifiedAt":"!!4b","modifiedBy":"!!4b"},"id":"obj1","modifiedAt":1700000098,"modifiedBy":"acct-A"}
+  "obj1" {"_addSeq":12,"_applySeq":11,"_ver":{"id":"!!'P","modifiedAt":"!!4b","modifiedBy":"!!4b"},"id":"obj1","modifiedAt":1700000098,"modifiedBy":"acct-A"}
 
 seed 12
 #0 synced notes v=!!&G cid=ch00 add=1 by=acct-A traces=tr0,trX ts=1700000000
@@ -4927,18 +4930,19 @@ seed 46
   reject r0 op-1 "r1": crdt: strict modify (Upsert=false) skipped because record id does not exist
 #10 synced blocks v=!!1F cid=ch10 add=7 by=acct-A ts=1700000070
   r0 "" upsert: $set g.d 0
-  validate: crdt: Change.DataVersion is empty
-  apply error: crdt: invalid change: crdt: Change.DataVersion is empty
+  validate: ok
+  apply ok seq=6 ids=["Srapc6bfvqM"]
+  derived r0: $set _ver.id "!!1F"
 #11 synced blocks v=!!2O cid=ch11 add=8 by=acct-B ts=1700000077
   r0 "" upsert: $set "s1"; $set {"g.d":"s3"}; $set {"a.d":{"b":"s3","c":null,"d":null},"e.b.c":2.25,"g.d":"s1"}
   validate: crdt: validation rejected | record index 0 op $set: crdt: invalid path: multi-field $set requires an object payload
-  apply ok seq=6 ids=["hjCtZJEF6cN"]
+  apply ok seq=7 ids=["hjCtZJEF6cN"]
   reject r0 op0 "hjCtZJEF6cN": crdt: validation rejected | op $set: crdt: invalid path: multi-field $set requires an object payload
   derived r0: $set _ver.id "!!2O"
 #12 local objects v=!!#, ts=1700000084
   r0 "r1" upsert: $unset modifiedAt.b
   validate: crdt: validation rejected | record index 0 op $unset: synced field is not writable by the local route
-  apply ok seq=7 ids=["r1"]
+  apply ok seq=8 ids=["r1"]
   reject r0 op0 "obj1": crdt: validation rejected | op $unset: synced field is not writable by the local route
   derived r0: $set _ver.id "!!#,"
 #13 synced blocks v=!!4b cid=ch13 add=9 by=acct-B ts=1700000091
@@ -4949,7 +4953,7 @@ seed 46
 #14 local notes v=!!#, ts=1700000098
   r0 "r2" upsert: delete
   validate: ok
-  apply ok seq=8 ids=["r2"]
+  apply ok seq=9 ids=["r2"]
 #15 synced objs v=!!6t cid=ch15 add=9 by=acct-A ts=1700000105
   r0 "r1": $addToSet a "s2"; $rename x.b []
   validate: crdt: validation rejected | record index 0 op $rename: crdt: unknown op type: "$rename"
@@ -4960,26 +4964,27 @@ seed 46
   r0 "r1" upsert: $inc _x 1; $set cr.b.c -1.5
   r1 "r1" upsert: $set e ["s2",{"k":"s1"},{"k":"s1"}]
   validate: crdt: validation rejected | record index 0 op $inc: crdt: invalid path: top-level field "_x" is reserved (underscore prefix is protocol-owned)
-  apply ok seq=9 ids=["r1" "r1"]
+  apply ok seq=10 ids=["r1" "r1"]
   reject r0 op0 "r1": crdt: validation rejected | op $inc: crdt: invalid path: top-level field "_x" is reserved (underscore prefix is protocol-owned)
   reject r0 op1 "r1": crdt: validation rejected | op $set: derived field is handler-only, not writable by an input op
   derived r0: $set _ver.id "!!7}"; $set cr 1700000112
   derived r1: $set mt 1700000112
 rows _meta
-  "obj1" {"as":9,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":10,"sp":"space1"}
+  "obj1" {"as":10,"hv":{"blocks":1,"notes":1,"objects":1,"objs":1},"id":"obj1","q":10,"sp":"space1"}
 rows obj1_blocks
+  "Srapc6bfvqM" {"_addSeq":7,"_applySeq":6,"_ver":{"g":{"d":"!!1F"},"id":"!!1F"},"g":{"d":0},"id":"Srapc6bfvqM"}
   "VzhMdUfo3ni" {"_addSeq":4,"_applySeq":4,"_ver":{"g":{"b":{"c":"!!.+"},"d":"!!.+"},"id":"!!.+"},"g":{"b":{}},"id":"VzhMdUfo3ni"}
-  "hjCtZJEF6cN" {"_addSeq":8,"_applySeq":6,"_ver":{"a":{"d":"!!2O"},"e":{"b":{"c":"!!2O"}},"g":{"d":"!!2O"},"id":"!!2O"},"a":{"d":{"b":"s3","c":null,"d":null}},"e":{"b":{"c":2.25}},"g":{"d":"s3"},"id":"hjCtZJEF6cN"}
-  "idx" {"_addSeq":10,"_applySeq":9,"_ver":{"id":"!!&G"},"creates":3,"deletes":1,"id":"idx"}
+  "hjCtZJEF6cN" {"_addSeq":8,"_applySeq":7,"_ver":{"a":{"d":"!!2O"},"e":{"b":{"c":"!!2O"}},"g":{"d":"!!2O"},"id":"!!2O"},"a":{"d":{"b":"s3","c":null,"d":null}},"e":{"b":{"c":2.25}},"g":{"d":"s3"},"id":"hjCtZJEF6cN"}
+  "idx" {"_addSeq":10,"_applySeq":10,"_ver":{"id":"!!&G"},"creates":3,"deletes":1,"id":"idx"}
   "r2" {"_addSeq":3,"_applySeq":3,"_traces":{"!!(Y":["tr2","trX"]},"_ver":{"g":{"b":{"c":"!!(Y"},"d":"!!+u"},"id":"!!(Y"},"g":{"b":{"c":2},"d":{"c":{"d":"s3"}}},"id":"r2"}
 rows obj1_notes
   "8njdfZuHKTQ" {"_addSeq":1,"_applySeq":1,"_ver":{"cr":"!!&G","id":"!!&G","x":"!!&G"},"cr":1700000000,"id":"8njdfZuHKTQ","x":"s1"}
-  "r2" {"_applySeq":8,"_deletedAt":date(1700000098000),"_ver":{"*":"!!#,","id":"!!#,"},"id":"r2"}
+  "r2" {"_applySeq":9,"_deletedAt":date(1700000098000),"_ver":{"*":"!!#,","id":"!!#,"},"id":"r2"}
 rows obj1_objs
-  "r1" {"_addSeq":10,"_applySeq":9,"_ver":{"cr":"!!7}","e":"!!7}","id":"!!7}","mt":"!!7}"},"cr":1700000112,"e":["s2",{"k":"s1"},{"k":"s1"}],"id":"r1","mt":1700000112}
+  "r1" {"_addSeq":10,"_applySeq":10,"_ver":{"cr":"!!7}","e":"!!7}","id":"!!7}","mt":"!!7}"},"cr":1700000112,"e":["s2",{"k":"s1"},{"k":"s1"}],"id":"r1","mt":1700000112}
   "r2" {"_addSeq":5,"_applySeq":5,"_traces":{"!!/4":["tr8"]},"_ver":{"cr":"!!/4","id":"!!/4"},"cr":1700000056,"id":"r2"}
 rows space_objects
-  "obj1" {"_applySeq":7,"_ver":{"id":"!!#,"},"id":"obj1"}
+  "obj1" {"_applySeq":8,"_ver":{"id":"!!#,"},"id":"obj1"}
 
 seed 47
 #0 injected objs v=!!5k ts=1700000000

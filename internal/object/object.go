@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -498,6 +499,7 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 		return 0, nil
 	}
 	spec := o.plaintextSpecFor(o.tree)
+	protoMark := crdt.UpgradeMark{Key: crdt.ProtoUpgradeKey, Version: crdt.SupportedProtoVersion}
 	for start := 0; start < len(items); {
 		end := min(start+ReplayBatchChunk, len(items))
 		actualEnd := start
@@ -515,14 +517,27 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 					committedTotal++
 				}
 			case errors.Is(cErr, crdt.ErrInvalidChange):
+				isProto := errors.Is(cErr, crdt.ErrUnsupportedProtoVersion)
 				if items[start].ClaimInTx != nil {
-					if cerr := o.ctrl.AdvanceCursor(ctx, crdt.CursorPos{
+					if _, cerr := o.ctrl.RunBatch(ctx, func(step func(crdt.BatchStepFn) error) error {
+						return step(func(stepCtx context.Context) error {
+							claimed, claimErr := items[start].ClaimInTx(stepCtx)
+							if claimErr != nil {
+								return claimErr
+							}
+							if claimed && isProto {
+								return o.ctrl.MarkUpgradeInTx(stepCtx, protoMark)
+							}
+							return nil
+						})
+					}); cerr != nil {
+						return committedTotal, cerr
+					}
+				} else if isProto {
+					if cerr := o.ctrl.AdvanceCursorWithUpgradeMark(ctx, crdt.CursorPos{
 						MaxAddSeq: o.ctrl.MaxAddSeq(),
 						Window:    o.ctrl.ReplayWindow(),
-					}, func(txCtx context.Context) error {
-						_, cerr := items[start].ClaimInTx(txCtx)
-						return cerr
-					}); cerr != nil {
+					}, protoMark, nil); cerr != nil {
 						return committedTotal, cerr
 					}
 				}
@@ -558,9 +573,19 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 						ClaimInTx:      chunk[i].ClaimInTx,
 					})
 					if errors.Is(aErr, crdt.ErrInvalidChange) {
+						isProto := errors.Is(aErr, crdt.ErrUnsupportedProtoVersion)
 						if chunk[i].ClaimInTx != nil {
-							_, cerr := chunk[i].ClaimInTx(stepCtx)
-							return cerr
+							claimed, cerr := chunk[i].ClaimInTx(stepCtx)
+							if cerr != nil {
+								return cerr
+							}
+							if claimed && isProto {
+								return o.ctrl.MarkUpgradeInTx(stepCtx, protoMark)
+							}
+							return nil
+						}
+						if isProto {
+							return o.ctrl.MarkUpgradeInTx(stepCtx, protoMark)
 						}
 						return nil
 					}
@@ -570,7 +595,11 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 					if applied {
 						didApplyIt = true
 						if o.afterApply != nil {
-							stepApply = &deferredAfterApply{ch: ch, res: res}
+							evCh := ch
+							if res.NormalizedChange != nil {
+								evCh = *res.NormalizedChange
+							}
+							stepApply = &deferredAfterApply{ch: evCh, res: res}
 						}
 					}
 					return nil
@@ -626,7 +655,11 @@ func (o *Object) applyWithOptionsLocked(ctx context.Context, ch crdt.Change, opt
 	// windows, the type catalog, read state) runs on a context the
 	// caller cannot end, or a committed change would go unreported.
 	if o.afterApply != nil {
-		o.afterApply(context.WithoutCancel(ctx), o, &ch, &res)
+		evCh := ch
+		if res.NormalizedChange != nil {
+			evCh = *res.NormalizedChange
+		}
+		o.afterApply(context.WithoutCancel(ctx), o, &evCh, &res)
 	}
 	return res, true, nil
 }
@@ -798,7 +831,7 @@ func (o *Object) LocalWrite(ctx context.Context, ch crdt.Change) (WriteResult, e
 // tree.Lock, which every apply takes, so nothing lands between it and
 // the write; a dataset that changed is crdt.ErrPreconditionFailed with
 // nothing written.
-func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSince *uint64) (WriteResult, error) {
+func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSince *uint64) (out WriteResult, err error) {
 	if o.tree == nil {
 		return WriteResult{}, ErrTreeNotSet
 	}
@@ -812,12 +845,13 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 	}
 
 	// Pre-validate against the controller's structural rules
-	// (DataVersion non-empty, dataset known, path syntax legal,
-	// record-id resolution viable). A failure here keeps the
-	// malformed change OUT of the any-sync DAG entirely — without
-	// this, AddContent would happily sign and store it and only the
-	// post-AddContent ApplyChange would reject, leaving a junk
-	// change to ship to peers.
+	// (dataset known, path syntax legal, record-id resolution viable).
+	// Stamp wire versions first so local writes validate at the
+	// dataset's current FormatVersion rather than legacy fv=1.
+	ch.ProtoVersion = crdt.SupportedProtoVersion
+	if fv := o.ctrl.FormatVersion(ch.Dataset); fv > 0 {
+		ch.FormatVersion = fv
+	}
 	if err := o.ctrl.ValidateChange(ch); err != nil {
 		return WriteResult{}, fmt.Errorf("object: validate: %w", err)
 	}
@@ -880,6 +914,10 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, err
 	}
 
+	if !isSchemaRefDataVersion(ch.DataVersion) {
+		ch.DataVersion = ""
+	}
+
 	// Encode under tree.Lock — the codec's arena is shared with the
 	// replay/Decode path and is not safe for concurrent use. Concurrent
 	// LocalWrite callers (e.g. the background spaceIndex seeder racing
@@ -903,11 +941,15 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 	// after the store): the heads tell a stored change from one that
 	// never reached the storage, and only the former leaves a gap.
 	headsBefore := o.tree.Heads()
+	dataType := ""
+	if spec != nil {
+		dataType = ch.Dataset
+	}
 	res, err := o.tree.AddContent(ctx, objecttree.SignableChangeContent{
 		Data:              payload,
 		Key:               o.signKey,
 		ShouldBeEncrypted: spec == nil,
-		DataType:          ch.Dataset,
+		DataType:          dataType,
 		Timestamp:         ch.Timestamp,
 	})
 	if err != nil {
@@ -1152,7 +1194,7 @@ func (o *Object) ColdRestore(ctx context.Context) error {
 // crucially, silent drops of every inbound change on a fresh joiner /
 // new device). The convert callback receives the already-decrypted
 // bytes; a copy reaches the iterate callback via Change.Model.
-func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) error {
+func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (err error) {
 	if o.closed || o.deleted {
 		// Stale callback after Close (listener detach race) or a
 		// callback racing a deletion — no-op. The freshly-loaded peer
@@ -1225,7 +1267,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 		decoded.AddSeq = item.addSeq
 		decoded.Timestamp = item.timestamp
 		decoded.VersionId = crdt.VersionId(item.orderId)
-		if checkPlaintextDataset(spec, decoded.Dataset) == nil {
+		if decoded.ProtoVersion <= crdt.SupportedProtoVersion && checkPlaintextDataset(spec, decoded.Dataset) == nil {
 			o.stampObjectMetaFromTree(&decoded, tree)
 			if o.warmGate != nil {
 				o.warmGate(ctx, &decoded)
@@ -1238,12 +1280,34 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 	applyPreparedSingle := func(prep preparedItem) {
 		item, nextPos := prep.item, prep.nextPos
 		if prep.decodeErr != nil {
-			if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
+			if errors.Is(prep.decodeErr, crdt.ErrInvalidChange) || errors.Is(prep.decodeErr, ErrEmptyPayload) {
+				log.Warn("skipping malformed inbound change envelope",
+					zap.String("objectId", rootId),
+					zap.String("changeId", item.changeId),
+					zap.Error(prep.decodeErr))
+				if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
+					fatalErr = fmt.Errorf("object: skip malformed %s: %w", item.changeId, err)
+				}
+				return
+			}
+			if err := o.ctrl.AdvanceCursorWithUpgradeMark(ctx, nextPos, crdt.UpgradeMark{
+				Key:     crdt.ProtoUpgradeKey,
+				Version: crdt.SupportedProtoVersion,
+			}, nil); err != nil {
 				fatalErr = fmt.Errorf("object: skip decode %s: %w", item.changeId, err)
 			}
 			return
 		}
 		decoded := prep.decoded
+		if decoded.ProtoVersion > crdt.SupportedProtoVersion {
+			if err := o.ctrl.AdvanceCursorWithUpgradeMark(ctx, nextPos, crdt.UpgradeMark{
+				Key:     crdt.ProtoUpgradeKey,
+				Version: crdt.SupportedProtoVersion,
+			}, nil); err != nil {
+				fatalErr = fmt.Errorf("object: skip proto %s: %w", item.changeId, err)
+			}
+			return
+		}
 		if err := checkPlaintextDataset(spec, decoded.Dataset); err != nil {
 			log.Warn("skipping inbound change on plaintext object",
 				zap.String("objectId", rootId),
@@ -1305,7 +1369,11 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 			return
 		}
 		if didApply && o.afterApply != nil {
-			o.afterApply(context.WithoutCancel(ctx), o, &decoded, &res)
+			evCh := decoded
+			if res.NormalizedChange != nil {
+				evCh = *res.NormalizedChange
+			}
+			o.afterApply(context.WithoutCancel(ctx), o, &evCh, &res)
 		}
 		applied++
 	}
@@ -1414,12 +1482,34 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 						p := &prepared[i]
 						item, nextPos := p.item, p.nextPos
 						if p.decodeErr != nil {
-							if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); err != nil {
+							if errors.Is(p.decodeErr, crdt.ErrInvalidChange) || errors.Is(p.decodeErr, ErrEmptyPayload) {
+								log.Warn("skipping malformed inbound change envelope",
+									zap.String("objectId", rootId),
+									zap.String("changeId", item.changeId),
+									zap.Error(p.decodeErr))
+								if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); err != nil {
+									return fmt.Errorf("object: skip malformed %s: %w", item.changeId, err)
+								}
+								return nil
+							}
+							if err := o.ctrl.AdvanceCursorWithUpgradeMark(stepCtx, nextPos, crdt.UpgradeMark{
+								Key:     crdt.ProtoUpgradeKey,
+								Version: crdt.SupportedProtoVersion,
+							}, nil); err != nil {
 								return fmt.Errorf("object: skip decode %s: %w", item.changeId, err)
 							}
 							return nil
 						}
 						decoded := p.decoded
+						if decoded.ProtoVersion > crdt.SupportedProtoVersion {
+							if err := o.ctrl.AdvanceCursorWithUpgradeMark(stepCtx, nextPos, crdt.UpgradeMark{
+								Key:     crdt.ProtoUpgradeKey,
+								Version: crdt.SupportedProtoVersion,
+							}, nil); err != nil {
+								return fmt.Errorf("object: skip proto %s: %w", item.changeId, err)
+							}
+							return nil
+						}
 						if checkPlaintextDataset(spec, decoded.Dataset) != nil {
 							log.Warn("skipping inbound change on plaintext object",
 								zap.String("objectId", rootId),
@@ -1473,7 +1563,11 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 							return fmt.Errorf("object: apply %s: %w", item.changeId, applyErr)
 						}
 						if appliedItem && o.afterApply != nil {
-							stepApply = &deferredAfterApply{ch: decoded, res: res}
+							evCh := decoded
+							if res.NormalizedChange != nil {
+								evCh = *res.NormalizedChange
+							}
+							stepApply = &deferredAfterApply{ch: evCh, res: res}
 						}
 						didApply = true
 						return nil
@@ -1629,4 +1723,17 @@ func ts(t int64) int64 {
 		return t
 	}
 	return time.Now().Unix()
+}
+
+func isSchemaRefDataVersion(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, p := range strings.Split(s, ";") {
+		colon := strings.IndexByte(p, ':')
+		if colon <= 0 || colon == len(p)-1 || strings.IndexByte(p[colon+1:], ':') >= 0 || strings.ContainsAny(p, " \t\r\n") {
+			return false
+		}
+	}
+	return true
 }

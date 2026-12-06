@@ -468,6 +468,9 @@ func (s *Store) buildRegs() (regs []crdt.HandlerReg, shared []string, err error)
 			regs = append(regs, crdt.HandlerReg{
 				Name: d.Name, Handler: h, Indexes: d.Indexes, Schema: datasetSchema(d),
 				Version:               version,
+				FormatVersion:         d.FormatVersion,
+				NormalizeChange:       d.NormalizeChange,
+				FinalizeRecord:        d.FinalizeRecord,
 				ReadTracking:          d.ReadTracking,
 				SkipHistory:           d.SkipHistory,
 				DisableFilteredReplay: d.DisableFilteredReplay,

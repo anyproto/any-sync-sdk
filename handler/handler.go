@@ -168,8 +168,14 @@ func ClassifyValidation(err error) (ValidationReason, bool) {
 // registered handler.
 var ErrUnknownDataset = crdt.ErrUnknownDataset
 
+// ChangeNormalizer and RecordFinalizer are re-exported from the CRDT layer for versioned dataset format migrations.
+type (
+	ChangeNormalizer = crdt.ChangeNormalizer
+	RecordFinalizer  = crdt.RecordFinalizer
+)
+
 // Dataset is a self-contained declaration of one dataset a type owns:
-// its name, the on-wire DataVersion peers gate against, the Handler
+// its name, its FormatVersion / HandlerVersion, the Handler
 // implementing its apply-time behavior, and any indexes to ensure on
 // its collection. A type may own several (see Type.Datasets); names
 // must be unique across the whole catalog.
@@ -179,12 +185,12 @@ type Dataset struct {
 	// are rejected.
 	Name string
 
-	// DataVersion is stamped on every change emitted on this dataset and
-	// is what peers gate against. Required (non-empty). Convention:
-	// "<name>-v<n>" — but any opaque string unique to a (handler logic,
-	// dataset) pair works. Bump the suffix when changing validation in a
-	// way that must reject older writers.
+	// DataVersion is an optional runtime schema reference (`<typeId>:<shortId>[;...]`).
+	// Static and module datasets normally leave it empty and evolve wire shape via FormatVersion.
 	DataVersion string
+
+	// FormatVersion is the dataset's wire format version stamped on LocalWrite (zero means 1).
+	FormatVersion int
 
 	// HandlerVersion is the LOCAL version of this dataset's handler
 	// logic. Bump it when a change to that logic makes rows already
@@ -193,10 +199,9 @@ type Dataset struct {
 	// each object wipes its materialized rows and replays its tree
 	// through the current handlers. Zero means 1.
 	//
-	// This is not DataVersion. DataVersion gates PEERS: bumping it parks
-	// this dataset's changes on every peer still running older code.
 	// HandlerVersion never leaves the device and gates nothing — it only
-	// decides whether local state has to be rebuilt.
+	// decides whether local state has to be rebuilt. Use FormatVersion for
+	// wire format evolution and DataVersion only for runtime `<typeId>:<shortId>` schema refs.
 	HandlerVersion int
 
 	// Handler implements the dataset's lifecycle (Init / Before*).
@@ -205,6 +210,12 @@ type Dataset struct {
 	// mutability, stamps, id rules, delete gates) with no bespoke code.
 	// Bespoke handlers remain for cross-field rules.
 	Handler Handler
+
+	// NormalizeChange optionally rewrites older FormatVersion changes up to FormatVersion before validation and apply.
+	NormalizeChange ChangeNormalizer
+
+	// FinalizeRecord optionally recomputes derived fields on a live record at the end of Modify.
+	FinalizeRecord RecordFinalizer
 
 	// Indexes are ensured on the dataset's collection the first time it
 	// is opened. Optional. Idempotent across restarts.
@@ -475,8 +486,8 @@ type Part struct {
 //     bespoke. Key stays empty.
 //   - Module: a dataset of a registered module, declared as a runtime
 //     part would — the module's canonical collection when Key is empty
-//     or names it, a namespaced `<typeId>_<Key>` instance otherwise
-//     (the module needs a DataVersion for that). The `records` module
+//     or names it, a namespaced `<typeId>_<Key>` instance otherwise.
+//     The `records` module
 //     has no place here: a static records dataset is a Type.Datasets
 //     entry with a Schema.
 //
@@ -551,10 +562,11 @@ type Module struct {
 	// process's own registration, not from space state.
 	NoCopy bool
 
-	// DataVersion is stamped on changes to the Canonical collection —
-	// the same opaque string a Dataset carries. Namespaced instances
-	// stamp the declaring type's schema state instead.
+	// DataVersion is optional; leave empty and use FormatVersion for module wire evolution.
 	DataVersion string
+
+	// FormatVersion is the wire format version stamped on changes to every instance of this module (zero means 1).
+	FormatVersion int
 
 	// HandlerVersion is the LOCAL logic version of the module's handler,
 	// applied to every instance: bumping it replays every collection
@@ -569,8 +581,9 @@ type Module struct {
 	Properties []PropertyDecl
 
 	// New builds the registration for one instance: Handler (nil for
-	// the generic schema handler), Schema, Indexes, ReadTracking,
-	// SkipHistory, DisableFilteredReplay. Name and DataVersion on the
+	// the generic schema handler), Schema, FormatVersion, NormalizeChange,
+	// FinalizeRecord, Indexes, ReadTracking, SkipHistory,
+	// DisableFilteredReplay. Name and DataVersion on the
 	// returned value are ignored — the SDK fills them from the instance.
 	// The handler must be safe to share across controllers: the SDK
 	// builds one per collection per catalog snapshot and reuses it,

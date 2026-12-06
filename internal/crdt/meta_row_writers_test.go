@@ -490,6 +490,5 @@ func TestMetaRow_Indexes(t *testing.T) {
 	assert.Equal(t, []info{
 		{"idx__meta_sp", []string{"sp"}, false, true},
 		{"idx__meta_sp_as", []string{"sp", "as"}, false, true},
-		{"idx__meta_sp_q", []string{"sp", "q"}, false, true},
 	}, got)
 }

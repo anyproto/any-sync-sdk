@@ -68,7 +68,7 @@ func (c *Controller) reconcileIndexes(ctx context.Context, dataset string, coll 
 			return err
 		}
 	}
-	if err := ensureBuiltinIndexes(ctx, coll); err != nil {
+	if err := ensureBuiltinIndexes(ctx, coll, !c.IsShared(dataset) || c.IsKeyed(dataset)); err != nil {
 		return err
 	}
 	if c.collsReleased.Load() {
@@ -131,15 +131,30 @@ func DropStaleIndexes(ctx context.Context, coll anystore.Collection, want []anys
 	return nil
 }
 
-// builtinIndexes are ensured on every data collection (per-object and
-// shared) on top of the handler's own indexes. The ascending _addSeq
-// index backs the "records changed since N" scans the change-index feed
-// relies on.
-var builtinIndexes = []anystore.IndexInfo{{Name: "idx__addSeq", Fields: []string{AddSeqField}}}
+const legacyAddSeqIndexName = "idx__addSeq"
 
-// ensureBuiltinIndexes ensures the apply-layer indexes that every data
-// collection gets regardless of which handler owns it. Idempotent.
-func ensureBuiltinIndexes(ctx context.Context, coll anystore.Collection) error {
+// builtinIndexes are ensured on per-object and keyed data collections (excluding shared `objects`).
+var builtinIndexes = []anystore.IndexInfo{{Name: "idx__applySeq", Fields: []string{ApplySeqField}, Sparse: true}}
+
+func hasIndexNamed(coll anystore.Collection, target string) bool {
+	for _, idx := range coll.GetIndexes() {
+		if idx.Info().Name == target {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureBuiltinIndexes drops legacy idx__addSeq if present and ensures idx__applySeq when withApplySeq is true.
+func ensureBuiltinIndexes(ctx context.Context, coll anystore.Collection, withApplySeq bool) error {
+	if hasIndexNamed(coll, legacyAddSeqIndexName) {
+		if err := coll.DropIndex(ctx, legacyAddSeqIndexName); err != nil && !errors.Is(err, anystore.ErrIndexNotFound) {
+			return err
+		}
+	}
+	if !withApplySeq {
+		return nil
+	}
 	return ensureHandlerIndexes(ctx, builtinIndexes, coll)
 }
 

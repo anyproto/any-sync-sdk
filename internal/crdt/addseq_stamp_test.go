@@ -94,8 +94,8 @@ func TestStampAddSeq_ZeroIsNoOp(t *testing.T) {
 	assert.Nil(t, rec.Get(AddSeqField), "no _addSeq stamped for zero AddSeq")
 }
 
-// The builtin _addSeq index is ensured when the per-object collection
-// first materialises through an apply.
+// The builtin _applySeq index is ensured when the per-object collection
+// first materialises through an apply, while legacy idx__addSeq is absent.
 func TestStampAddSeq_BuiltinIndexEnsured(t *testing.T) {
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "test.db"), nil)
 	require.NoError(t, err)
@@ -110,5 +110,6 @@ func TestStampAddSeq_BuiltinIndexEnsured(t *testing.T) {
 
 	coll, err := db.OpenCollection(ctx, "obj1_"+testDS)
 	require.NoError(t, err)
-	assert.Contains(t, indexNames(coll.GetIndexes()), "idx__addSeq")
+	assert.Contains(t, indexNames(coll.GetIndexes()), "idx__applySeq")
+	assert.NotContains(t, indexNames(coll.GetIndexes()), "idx__addSeq")
 }

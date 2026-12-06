@@ -16,7 +16,7 @@ import (
 const metaTestBlocksVersion = 2
 
 // seededApplySeq reads the controller's in-memory applySeq watermark; the only unexported access in the _meta row tests.
-func seededApplySeq(c *Controller) uint64 { return c.maxApplySeq }
+func seededApplySeq(c *Controller) uint64 { return c.maxApplySeq.Load() }
 
 // objectMeta is the watermark part of a MetaWrite.
 type objectMeta struct {

@@ -167,6 +167,11 @@ func projectAppliedRecords(records []crdt.AppliedRecord, postValue PostValueFn) 
 
 func appendLandedOp(dst []space.EventOp, lop crdt.LandedOp, post *anyenc.Value) []space.EventOp {
 	if len(lop.MultiKeys) == 0 {
+		for _, prev := range dst {
+			if len(prev.Path) > 0 && slices.Equal(prev.Path, lop.Path) {
+				return dst
+			}
+		}
 		path := clonePath(lop.Path)
 		val := lookupPath(post, path)
 		if val == nil {

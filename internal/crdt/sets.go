@@ -553,21 +553,17 @@ type setVerElem struct {
 }
 
 type setMergeIn struct {
-	oldVal    *anyenc.Value
-	curVer    verNode
-	preVer    *anyenc.Value
-	hasPreVer bool
-	newVal    *anyenc.Value
-	path      []string
-	ver       VersionId
+	oldVal *anyenc.Value
+	curVer verNode
+	preVer *anyenc.Value
+	newVal *anyenc.Value
+	path   []string
+	ver    VersionId
 }
 
 // mergeSetAt applies a whole-field $set (newVal != nil) or $unset (newVal == nil) at in.ver to a declared set field.
 func mergeSetAt(arena *anyenc.Arena, in setMergeIn) (mergedVal, mergedVer *anyenc.Value, changed bool) {
 	entryBase, _ := setEntryVersions(in.preVer, in.path, "")
-	if !in.hasPreVer && in.preVer == nil && in.curVer.isSet() {
-		entryBase = in.curVer.setBase()
-	}
 	if entryBase >= in.ver {
 		return in.oldVal, in.curVer.raw(), false
 	}
@@ -640,13 +636,12 @@ func mergeSetAt(arena *anyenc.Arena, in setMergeIn) (mergedVal, mergedVer *anyen
 func applySetReplace(ac *applyCtx, path []string, newArr *anyenc.Value) bool {
 	_, rawSub := gateVersion(ac.rec, path)
 	merged, mergedVer, changed := mergeSetAt(ac.arena, setMergeIn{
-		oldVal:    ac.rec.Get(path...),
-		curVer:    wrapVer(rawSub),
-		preVer:    ac.preVerFor(path),
-		hasPreVer: ac.hasPreVer,
-		newVal:    newArr,
-		path:      path,
-		ver:       ac.ch.VersionId,
+		oldVal: ac.rec.Get(path...),
+		curVer: wrapVer(rawSub),
+		preVer: ac.preVerFor(path),
+		newVal: newArr,
+		path:   path,
+		ver:    ac.ch.VersionId,
 	})
 	if !changed {
 		return false
@@ -673,26 +668,35 @@ func applySetElemOp(ac *applyCtx, path []string, elem *anyenc.Value, isAdd bool)
 	if entryBase >= v || entryElem >= v {
 		return false
 	}
+	curVal := ac.rec.Get(path...)
+	if curVal != nil && curVal.Type() != anyenc.TypeArray {
+		return false
+	}
 
 	curGate, rawSub := gateVersion(ac.rec, path)
 	curSub := wrapVer(rawSub)
 	stIsSet := curSub.isSet()
 	stBase := curGate
 	maxVer := curGate
-	var baseEm map[string]VersionId
+	var (
+		setObj      *anyenc.Object
+		sortedClean = true
+	)
 	if stIsSet {
 		stBase = curSub.setBase()
 		maxVer = stBase
-		obj, _ := curSub.v.Object()
-		baseEm = make(map[string]VersionId, obj.Len())
-		obj.Visit(func(kb []byte, ev *anyenc.Value) {
+		setObj, _ = curSub.v.Object()
+		var prevElem string
+		setObj.Visit(func(kb []byte, ev *anyenc.Value) {
 			k := string(kb)
 			if k == setBaseKey {
 				return
 			}
-			sv := wrapVer(ev).scalar()
-			baseEm[k] = sv
-			if sv > maxVer {
+			if !isCleanSetKey(k) || (prevElem != "" && k <= prevElem) {
+				sortedClean = false
+			}
+			prevElem = k
+			if sv := wrapVer(ev).scalar(); sv > maxVer {
 				maxVer = sv
 			}
 		})
@@ -701,10 +705,6 @@ func applySetElemOp(ac *applyCtx, path []string, elem *anyenc.Value, isAdd bool)
 		maxVer = stBase
 	}
 
-	curVal := ac.rec.Get(path...)
-	if curVal != nil && curVal.Type() != anyenc.TypeArray {
-		return false
-	}
 	var curItems []*anyenc.Value
 	if curVal != nil {
 		curItems, _ = curVal.Array()
@@ -729,40 +729,58 @@ func applySetElemOp(ac *applyCtx, path []string, elem *anyenc.Value, isAdd bool)
 		return true
 	}
 
-	if baseEm == nil {
-		baseEm = make(map[string]VersionId, 1)
-	}
-	if stBase != v {
-		baseEm[h] = v
-	}
-
 	outArr := ac.arena.NewArray()
 	if !isAdd || v >= maxVer {
 		// In-order $addToSet (v >= every existing version) and $pull keep rawItems sorted without re-hashing.
 		for i, it := range rawItems {
 			outArr.SetArrayItem(i, it)
 		}
+		setNested(ac.arena, ac.rec, path, outArr)
+		if stIsSet && sortedClean {
+			setVersionNodeAt(ac.arena, ac.rec, mergeSortedSetVerNode(setObj, stBase, h, v), path)
+			return true
+		}
+		var baseEm map[string]VersionId
+		if stIsSet {
+			baseEm = extractSetElemVersions(setObj)
+		} else {
+			baseEm = make(map[string]VersionId, 1)
+		}
+		if stBase != v {
+			baseEm[h] = v
+		}
+		setVersionNodeAt(ac.arena, ac.rec, buildSetVerNode(ac.arena, stBase, baseEm), path)
+		return true
+	}
+
+	var baseEm map[string]VersionId
+	if stIsSet {
+		baseEm = extractSetElemVersions(setObj)
 	} else {
-		tagged := make([]setVerElem, len(rawItems))
-		for i, it := range rawItems {
-			ver := stBase
-			if isAdd && i == len(rawItems)-1 {
-				if ev, ok := baseEm[h]; ok {
-					ver = ev
-				}
-			} else if ih, herr := elemHash(it); herr == nil {
-				if ev, ok := baseEm[ih]; ok {
-					ver = ev
-				}
+		baseEm = make(map[string]VersionId, 1)
+	}
+	if stBase != v {
+		baseEm[h] = v
+	}
+	tagged := make([]setVerElem, len(rawItems))
+	for i, it := range rawItems {
+		ver := stBase
+		if isAdd && i == len(rawItems)-1 {
+			if ev, ok := baseEm[h]; ok {
+				ver = ev
 			}
-			tagged[i] = setVerElem{val: it, ver: ver}
+		} else if ih, herr := elemHash(it); herr == nil {
+			if ev, ok := baseEm[ih]; ok {
+				ver = ev
+			}
 		}
-		slices.SortStableFunc(tagged, func(a, b setVerElem) int {
-			return cmp.Compare(a.ver, b.ver)
-		})
-		for i, e := range tagged {
-			outArr.SetArrayItem(i, e.val)
-		}
+		tagged[i] = setVerElem{val: it, ver: ver}
+	}
+	slices.SortStableFunc(tagged, func(a, b setVerElem) int {
+		return cmp.Compare(a.ver, b.ver)
+	})
+	for i, e := range tagged {
+		outArr.SetArrayItem(i, e.val)
 	}
 
 	setNested(ac.arena, ac.rec, path, outArr)
@@ -770,16 +788,90 @@ func applySetElemOp(ac *applyCtx, path []string, elem *anyenc.Value, isAdd bool)
 	return true
 }
 
+func extractSetElemVersions(obj *anyenc.Object) map[string]VersionId {
+	em := make(map[string]VersionId, obj.Len())
+	obj.Visit(func(kb []byte, ev *anyenc.Value) {
+		k := string(kb)
+		if k != setBaseKey {
+			em[k] = wrapVer(ev).scalar()
+		}
+	})
+	return em
+}
+
+func isCleanSetKey(k string) bool {
+	if len(k) == 0 || len(k) > 32 || k[0] == anyenc.EOS || k[0] == ^anyenc.EOS {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		if k[i] == anyenc.EOS {
+			return false
+		}
+	}
+	return true
+}
+
+func appendSetVerEntry(dst []byte, k string, ver VersionId) []byte {
+	dst = append(dst, k...)
+	dst = append(dst, anyenc.EOS)
+	return anyenc.AppendAnyValue(dst, string(ver))
+}
+
+// mergeSortedSetVerNode builds a set _ver object in O(K) by merging (h, v) into an already-sorted set object.
+func mergeSortedSetVerNode(obj *anyenc.Object, base VersionId, h string, v VersionId) *anyenc.Value {
+	includeH := base != v
+	buf := make([]byte, 0, (obj.Len()+2)*28)
+	buf = append(buf, byte(anyenc.TypeObject))
+	buf = appendSetVerEntry(buf, setBaseKey, base)
+	inserted := !includeH
+	obj.Visit(func(kb []byte, ev *anyenc.Value) {
+		k := string(kb)
+		if k == setBaseKey {
+			return
+		}
+		if !inserted && k >= h {
+			buf = appendSetVerEntry(buf, h, v)
+			inserted = true
+			if k == h {
+				return
+			}
+		}
+		buf = append(buf, kb...)
+		buf = append(buf, anyenc.EOS)
+		buf = ev.MarshalTo(buf)
+	})
+	if !inserted {
+		buf = appendSetVerEntry(buf, h, v)
+	}
+	buf = append(buf, anyenc.EOS)
+	return anyenc.MustParse(buf)
+}
+
+// buildSetVerNode encodes base ("." first) and sorted element versions into an anyenc object in O(K).
 func buildSetVerNode(arena *anyenc.Arena, base VersionId, em map[string]VersionId) *anyenc.Value {
-	node := arena.NewObject()
-	node.Set(setBaseKey, arena.NewString(string(base)))
 	keys := make([]string, 0, len(em))
+	allClean := true
 	for k := range em {
 		keys = append(keys, k)
+		if !isCleanSetKey(k) {
+			allClean = false
+		}
 	}
 	slices.Sort(keys)
-	for _, k := range keys {
-		node.Set(k, arena.NewString(string(em[k])))
+	if !allClean {
+		node := arena.NewObject()
+		node.Set(setBaseKey, arena.NewString(string(base)))
+		for _, k := range keys {
+			node.Set(k, arena.NewString(string(em[k])))
+		}
+		return node
 	}
-	return node
+	buf := make([]byte, 0, (len(keys)+2)*28)
+	buf = append(buf, byte(anyenc.TypeObject))
+	buf = appendSetVerEntry(buf, setBaseKey, base)
+	for _, k := range keys {
+		buf = appendSetVerEntry(buf, k, em[k])
+	}
+	buf = append(buf, anyenc.EOS)
+	return anyenc.MustParse(buf)
 }

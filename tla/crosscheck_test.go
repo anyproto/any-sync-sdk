@@ -338,7 +338,7 @@ func assertDeclaredSetConverges(t *testing.T, changes ...crdt.Change) (refVal *a
 	return refVal
 }
 
-// Cross-checks OrderedSetCheck4.tla against crdt.Controller across all 24 permutations and replay idempotence.
+// Exercises three 4-change declared-set histories modeled after OrderedSetCheck4.tla across all 24 delivery permutations and replay idempotence.
 func TestTLC_DeclaredSetAllPermutationsAndReplay(t *testing.T) {
 	a := &anyenc.Arena{}
 	strArr := func(vals ...string) *anyenc.Value {

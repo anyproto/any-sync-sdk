@@ -3,18 +3,22 @@ package spaceimpl
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
+	"github.com/anyproto/any-sync-sdk/internal/spacesync"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
 	"github.com/anyproto/any-sync-sdk/space"
@@ -205,4 +209,112 @@ func TestProperties_SyncedUnsetOfNonSyncedScopeRejected(t *testing.T) {
 	rowAcc, err := sp.Objects().Get(ctx, objId)
 	require.NoError(t, err)
 	assert.Equal(t, "acct", rowAcc.GetString(typeId, pa))
+
+	// Broad namespace $unset on a mixed-scope type is refused locally and dropped inbound,
+	// preserving both device-local and account-scoped values.
+	for _, op := range []space.Op{
+		{Type: space.OpUnset, Path: typeId},
+		{Type: space.OpUnset, Value: map[string]any{typeId: nil}},
+	} {
+		require.ErrorIs(t, unset(op), properties.ErrScopeMismatch)
+	}
+	multiBroad := a.NewObject()
+	multiBroad.Set(typeId, a.NewNull())
+	for i, op := range []crdt.Op{
+		{Type: crdt.OpUnset, Path: []string{typeId}},
+		{Type: crdt.OpUnset, Payload: multiBroad},
+	} {
+		resBroad, _, berr := obj.Controller().ApplyChangeWithOptions(ctx, crdt.Change{
+			SpaceId: sp.id, ObjectId: objId, Dataset: properties.Dataset,
+			VersionId: crdt.NextVersion("~!!#-"), ChangeId: "unset-broad-" + string(rune('a'+i)),
+			Records: []crdt.RecordChange{{Id: objId, Ops: []crdt.Op{op}}},
+		}, crdt.ApplyOptions{PreserveCursor: true})
+		require.NoError(t, berr)
+		assert.Len(t, resBroad.Rejections, 1)
+		rowBroad, gerr := sp.Objects().Get(ctx, objId)
+		require.NoError(t, gerr)
+		assert.Equal(t, "mine", rowBroad.GetString(typeId, pl))
+		assert.Equal(t, "acct", rowBroad.GetString(typeId, pa))
+	}
+
+	// Synced-only collection/type namespace $unset continues to clear the namespace cleanly.
+	syncColId, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "SyncedTag"})
+	require.NoError(t, err)
+	tagProp, err := sp.Collections().AddProperty(ctx, syncColId, space.PropertyDraft{Name: "MovedAt", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	_, err = sp.Properties().AttachCollection(ctx, objId, syncColId)
+	require.NoError(t, err)
+	_, err = sp.Properties().Set(ctx, objId, syncColId, map[string]any{tagProp: "2026-12-06"})
+	require.NoError(t, err)
+	require.NoError(t, unset(space.Op{Type: space.OpUnset, Path: syncColId}))
+	rowCleared, err := sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	assert.Nil(t, rowCleared.Get(syncColId))
+}
+
+func TestSpacesyncCatchup_SkipsSettingsTreeWithoutUpgradeMark(t *testing.T) {
+	ctx := context.Background()
+	s, objA := newOfflineSpace(t)
+	objB, err := s.Objects().Create(ctx, space.CreateObjectOpts{Type: "wt-type"})
+	require.NoError(t, err)
+	objC, err := s.Objects().Create(ctx, space.CreateObjectOpts{Type: "wt-type"})
+	require.NoError(t, err)
+	require.NoError(t, s.Objects().Delete(ctx, objB))
+
+	handle, err := s.app.GetSpace(ctx, s.id)
+	require.NoError(t, err)
+	st := handle.Inner().Storage()
+	hs := st.HeadStorage()
+	settingsId := st.StateStorage().SettingsId()
+	settingsEntry, err := hs.GetEntry(ctx, settingsId)
+	require.NoError(t, err)
+	require.Positive(t, settingsEntry.LastAddSeq)
+	maxSeq, err := hs.MaxLastAddSeq(ctx)
+	require.NoError(t, err)
+
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "fresh.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
+		App: s.app, DB: db, SignKey: s.app.AccountKeys().SignKey, SpaceId: s.id,
+		Alloc: object.NewVersionAllocator(""),
+		ExtTypes: []handler.Type{{
+			Id: "wt-type", Name: "WT",
+			Datasets: []handler.Dataset{{
+				Name: "wt_notes", DataVersion: "wt-notes-v1", Handler: crdt.DefaultHandler{},
+				Schema: schema.Dataset{Fields: []schema.Field{
+					{Id: "title", Schema: schema.Leaf(schema.KindString), Scope: schema.ScopeSynced},
+					{Id: "unread", Schema: schema.Leaf(schema.KindBoolean), Scope: schema.ScopeLocal},
+				}},
+			}},
+		}},
+	})
+	require.NoError(t, store.EnsureApplySeq(ctx))
+	t.Cleanup(func() { _ = store.Close() })
+
+	require.NoError(t, spacesync.Run(ctx, s.app, db, store))
+
+	meta, err := db.Collection(ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	wm, err := crdt.LoadSpaceMaxAddSeq(ctx, meta, s.id)
+	require.NoError(t, err)
+	assert.Equal(t, maxSeq, wm)
+
+	_, hasSettings, err := crdt.ReadMetaRow(ctx, meta, settingsId)
+	require.NoError(t, err)
+	assert.False(t, hasSettings)
+	_, hasDeleted, err := crdt.ReadMetaRow(ctx, meta, objB)
+	require.NoError(t, err)
+	assert.False(t, hasDeleted)
+	_, hasA, err := crdt.ReadMetaRow(ctx, meta, objA)
+	require.NoError(t, err)
+	assert.True(t, hasA)
+	_, hasC, err := crdt.ReadMetaRow(ctx, meta, objC)
+	require.NoError(t, err)
+	assert.True(t, hasC)
+
+	h, err := store.Health(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, h.UpgradeMarkedObjects)
+	assert.False(t, h.NeedsClientUpgrade())
 }

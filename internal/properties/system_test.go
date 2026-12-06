@@ -889,9 +889,10 @@ func TestPreValidate_UnsetScopeErrorAndOneSegmentMultiField(t *testing.T) {
 	require.NotNil(t, rec)
 	assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, "tX"))
 
-	for _, key := range []string{"." + propPin, typeAny + ".", "."} {
+	for _, key := range []string{"", "." + propPin, typeAny + ".", "."} {
 		multi := a.NewObject()
 		multi.Set(key, a.NewNull())
+		require.ErrorIs(t, h.PreValidate(singlePathChange(crdt.OpUnset, nil, multi), nil), properties.ErrInvalidPath, key)
 		for _, upsert := range []bool{true, false} {
 			c2 := newPropsController(t, scopedRegistry())
 			if !upsert {
@@ -909,5 +910,64 @@ func TestPreValidate_UnsetScopeErrorAndOneSegmentMultiField(t *testing.T) {
 		verr := newPropsController(t, scopedRegistry()).ValidateChange(makeChange("v2", testObjectId, true,
 			crdt.Op{Type: crdt.OpUnset, Payload: multi}))
 		assert.ErrorIs(t, verr, crdt.ErrInvalidPath, key)
+	}
+
+	// Broad namespace $unset is refused when the namespace declares local or account properties,
+	// while synced-only namespaces continue to pass and multi-field ops shed only the mixed namespace.
+	mixedReg := scopedRegistry()
+	mixedReg.Set("tS", "s", schema.KindString)
+	mixedReg.SetScoped("tL", "l", schema.KindString, schema.ScopeLocal)
+	mixedReg.SetScoped("tA", "a", schema.KindString, schema.ScopeAccount)
+	hMixed := properties.New(mixedReg)
+	require.NoError(t, hMixed.PreValidate(singlePathChange(crdt.OpUnset, []string{"tS"}, nil), nil))
+
+	for _, tc := range []struct {
+		typeId string
+		prop   string
+		scope  schema.Scope
+	}{{"tL", "l", schema.ScopeLocal}, {"tA", "a", schema.ScopeAccount}} {
+		err := hMixed.PreValidate(singlePathChange(crdt.OpUnset, []string{tc.typeId}, nil), nil)
+		require.ErrorIs(t, err, properties.ErrScopeMismatch, tc.typeId)
+		var ve *properties.ValidationError
+		require.True(t, errors.As(err, &ve), tc.typeId)
+		assert.Equal(t, tc.typeId, ve.TypeId)
+		assert.Equal(t, tc.prop, ve.PropId)
+		assert.Equal(t, tc.scope, ve.DeclaredScope)
+
+		nsObj := a.NewObject()
+		nsObj.Set(tc.typeId, a.NewNull())
+		require.ErrorIs(t, hMixed.PreValidate(singlePathChange(crdt.OpUnset, nil, nsObj), nil), properties.ErrScopeMismatch, tc.typeId)
+
+		// One-character "t.p" key check on local/account scope.
+		oneCharReg := defaultRegistry()
+		oneCharReg.SetScoped("x", "p", schema.KindString, tc.scope)
+		oneCharObj := a.NewObject()
+		oneCharObj.Set("x.p", a.NewNull())
+		require.ErrorIs(t, properties.New(oneCharReg).PreValidate(singlePathChange(crdt.OpUnset, nil, oneCharObj), nil), properties.ErrScopeMismatch)
+
+		for _, upsert := range []bool{true, false} {
+			cm := newPropsController(t, mixedReg)
+			if !upsert {
+				require.NoError(t, cm.ApplyChange(ctx, makeChange("v0", testObjectId, true,
+					crdt.Op{Type: crdt.OpSet, Path: []string{"tS", "s"}, Payload: a.NewString("keep-or-clear")})))
+			}
+			shed := a.NewObject()
+			shed.Set(tc.typeId, a.NewNull())
+			shed.Set("tS", a.NewNull())
+			rm, merr := cm.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, upsert,
+				crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+				crdt.Op{Type: crdt.OpUnset, Path: []string{tc.typeId}},
+				crdt.Op{Type: crdt.OpUnset, Payload: shed},
+			))
+			require.NoError(t, merr, tc.typeId)
+			require.Len(t, rm.Rejections, 2, tc.typeId)
+			for _, rej := range rm.Rejections {
+				assert.ErrorIs(t, rej.Err, properties.ErrScopeMismatch)
+			}
+			gotRec := cm.Get(ctx, properties.Dataset, testObjectId)
+			require.NotNil(t, gotRec)
+			assert.Empty(t, crdt.GetRecordVersion(gotRec, tc.typeId), "rejected broad $unset must not stamp _ver.%s", tc.typeId)
+			assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(gotRec, "tS"), "valid sibling namespace in multi-field $unset still lands")
+		}
 	}
 }

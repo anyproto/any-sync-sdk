@@ -484,7 +484,7 @@ func TestObject_ProtoMarksDrainAndNormalizerPaths(t *testing.T) {
 	})
 
 	t.Run("settings_tree_payload_skips_without_uv_mark_single_and_batch", func(t *testing.T) {
-		settingsRaw, err := (&spacesyncproto.SettingsData{
+		deleteRaw, err := (&spacesyncproto.SettingsData{
 			Content: []*spacesyncproto.SpaceSettingsContent{{
 				Value: &spacesyncproto.SpaceSettingsContent_ObjectDelete{
 					ObjectDelete: &spacesyncproto.ObjectDelete{Id: "bafyreigdeletedobjectidplaceholder000000000000000000000000000"},
@@ -492,28 +492,40 @@ func TestObject_ProtoMarksDrainAndNormalizerPaths(t *testing.T) {
 			}},
 		}).MarshalVT()
 		require.NoError(t, err)
+		snapshotRaw, err := (&spacesyncproto.SettingsData{
+			Snapshot: &spacesyncproto.SpaceSettingsSnapshot{
+				DeletedIds: []string{"bafyreigdeletedobjectidplaceholder000000000000000000000000000"},
+			},
+		}).MarshalVT()
+		require.NoError(t, err)
 
-		// Single-change replay.
-		o1, tree1 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
-		tree1.stored = append(tree1.stored, &objecttree.Change{
-			Id: "ch-set-1", OrderId: "a000000001", AddSeq: 1, Data: settingsRaw, Identity: tree1.root.Identity,
-		})
-		require.NoError(t, o1.Update(tree1))
-		assert.Equal(t, uint64(1), o1.ctrl.MaxAddSeq())
-		assert.Empty(t, o1.ctrl.UpgradeVersions())
-		assert.Empty(t, o1.ctrl.UnsatisfiedUpgradeMarks())
+		for _, settingsRaw := range [][]byte{deleteRaw, snapshotRaw} {
+			_, derr := NewCodec().Decode(settingsRaw)
+			require.ErrorIs(t, derr, ErrNonCRDTPayload)
 
-		// Batch replay alongside a normal CRDT change.
-		o2, tree2 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
-		c := NewCodec()
-		tree2.stored = append(tree2.stored,
-			&objecttree.Change{Id: "ch-set-1", OrderId: "a000000001", AddSeq: 1, Data: settingsRaw, Identity: tree2.root.Identity},
-			&objecttree.Change{Id: "ch-ok-2", OrderId: "a000000002", AddSeq: 2, Data: mustEncode(t, c, setRecord(t, "r1", "name", "ok")), Identity: tree2.root.Identity},
-		)
-		require.NoError(t, o2.Update(tree2))
-		assert.Equal(t, uint64(2), o2.ctrl.MaxAddSeq())
-		assert.Empty(t, o2.ctrl.UpgradeVersions())
-		assert.Empty(t, o2.ctrl.UnsatisfiedUpgradeMarks())
-		requireRecords(t, o2, map[string]string{"r1": "ok"})
+			// Single-change replay.
+			o1, tree1 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+			tree1.stored = append(tree1.stored, &objecttree.Change{
+				Id: "ch-set-1", OrderId: "a000000001", AddSeq: 1, Data: settingsRaw, Identity: tree1.root.Identity,
+			})
+			require.NoError(t, o1.Update(tree1))
+			assert.Equal(t, uint64(1), o1.ctrl.MaxAddSeq())
+			assert.Empty(t, o1.ctrl.UpgradeVersions())
+			assert.Empty(t, o1.ctrl.UnsatisfiedUpgradeMarks())
+
+			// Batch replay alongside normal CRDT changes (leading and trailing settings records).
+			o2, tree2 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+			c := NewCodec()
+			tree2.stored = append(tree2.stored,
+				&objecttree.Change{Id: "ch-set-1", OrderId: "a000000001", AddSeq: 1, Data: settingsRaw, Identity: tree2.root.Identity},
+				&objecttree.Change{Id: "ch-ok-2", OrderId: "a000000002", AddSeq: 2, Data: mustEncode(t, c, setRecord(t, "r1", "name", "ok")), Identity: tree2.root.Identity},
+				&objecttree.Change{Id: "ch-set-3", OrderId: "a000000003", AddSeq: 3, Data: settingsRaw, Identity: tree2.root.Identity},
+			)
+			require.NoError(t, o2.Update(tree2))
+			assert.Equal(t, uint64(3), o2.ctrl.MaxAddSeq())
+			assert.Empty(t, o2.ctrl.UpgradeVersions())
+			assert.Empty(t, o2.ctrl.UnsatisfiedUpgradeMarks())
+			requireRecords(t, o2, map[string]string{"r1": "ok"})
+		}
 	})
 }

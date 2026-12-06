@@ -85,8 +85,10 @@ const LocalVersion = 5
 // failing key rejects the write; at apply time only the failing keys
 // are shed and the rest of the op applies (the op drops when every
 // key fails): BeforeCreate sheds them itself, a rejected modify op is
-// re-probed per key by the controller. $unset / $delete touch no value
-// and are always valid.
+// re-probed per key by the controller. $delete is always valid; $unset
+// skips membership/unknown-property checks (so removed properties can
+// still be cleared) while enforcing synced-route scope isolation on
+// known non-synced properties and mixed-scope namespaces.
 type SystemPropertiesHandler struct {
 	// Registry resolves declared kinds. May be nil — when nil the
 	// handler skips kind validation entirely (passes everything),
@@ -259,13 +261,17 @@ func (h *SystemPropertiesHandler) validateCreateOp(op *crdt.Op, opIndex int, sin
 		return h.shedCreateMultiField(op, opIndex, sink)
 	}
 	if op.Type == crdt.OpUnset && len(op.Path) <= 2 {
+		var verr *ValidationError
 		if len(op.Path) == 2 {
-			if verr := h.checkUnsetScope(op.Path[0], op.Path[1]); verr != nil {
-				if sink != nil {
-					sink.RejectOp(opIndex, verr)
-				}
-				return false
+			verr = h.checkUnsetScope(op.Path[0], op.Path[1])
+		} else if len(op.Path) == 1 {
+			verr = h.checkNamespaceUnsetScope(op.Path[0])
+		}
+		if verr != nil {
+			if sink != nil {
+				sink.RejectOp(opIndex, verr)
 			}
+			return false
 		}
 		return true
 	}
@@ -776,6 +782,9 @@ func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight) *Valida
 		if len(op.Path) == 2 {
 			return h.checkUnsetScope(op.Path[0], op.Path[1])
 		}
+		if len(op.Path) == 1 {
+			return h.checkNamespaceUnsetScope(op.Path[0])
+		}
 		return nil
 	}
 	return h.validateSinglePath(op.Path, op.Payload, op.Type, pf)
@@ -825,10 +834,16 @@ func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight)
 // validateMultiFieldKey checks one dotted key of a multi-field op.
 func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
 	if opType == crdt.OpUnset && strings.Count(key, ".") < 2 {
-		if dot := strings.IndexByte(key, '.'); dot > 0 && dot < len(key)-1 {
+		if dot := strings.IndexByte(key, '.'); dot >= 0 {
+			if dot == 0 || dot == len(key)-1 {
+				return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
+			}
 			return h.checkUnsetScope(key[:dot], key[dot+1:])
 		}
-		return nil
+		if key == "" {
+			return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
+		}
+		return h.checkNamespaceUnsetScope(key)
 	}
 	dot := strings.IndexByte(key, '.')
 	if dot <= 0 || dot == len(key)-1 {
@@ -959,6 +974,27 @@ func (h *SystemPropertiesHandler) checkUnsetScope(typeId, propId string) *Valida
 			}
 		}
 		return nil
+	}
+	return nil
+}
+
+// checkNamespaceUnsetScope refuses a broad namespace $unset when typeId declares local or account properties.
+func (h *SystemPropertiesHandler) checkNamespaceUnsetScope(typeId string) *ValidationError {
+	if h == nil || h.Registry == nil {
+		return nil
+	}
+	props, ok := h.Registry.PropsOf(typeId)
+	if !ok {
+		return nil
+	}
+	for _, p := range props {
+		sc := p.EffectiveScope()
+		if sc == schema.ScopeLocal || sc == schema.ScopeAccount {
+			return &ValidationError{
+				Reason: ReasonScopeMismatch, TypeId: typeId, PropId: p.Id, PropName: p.Name,
+				DeclaredScope: sc, WriteRoute: schema.ScopeSynced,
+			}
+		}
 	}
 	return nil
 }

@@ -81,8 +81,9 @@ type ChangeIndexAPI interface {
 
 	// Subscribe registers cb to fire once per applied change in this
 	// space. cb runs synchronously on the apply path — keep it small or
-	// hand work off to your own goroutine. The returned cancel is
-	// idempotent.
+	// hand work off to your own goroutine; cb must not synchronously
+	// write the object whose change it is handling or close the space/store.
+	// The returned cancel is idempotent.
 	//
 	// Best-effort: a dropped event (crash, slow cb) is recovered by
 	// re-running ChangedSince from the consumer's persisted cursor. Do

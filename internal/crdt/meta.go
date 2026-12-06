@@ -61,6 +61,10 @@ const (
 	// consumer uses to detect a renumbered applySeq axis and full-reindex.
 	metaGenerationKey = "gen"
 
+	collParentMetaPrefix = "cp:"
+	collParentField      = "p"
+	collParentDirtyField = "d"
+
 	// metaReindexLocalKey is the legacy inline local-leaf array on _meta (read for pre-chunk upgrade safety and cleared on PersistVersions; new writes store chunks in _reindex_local).
 	metaReindexLocalKey = "rl"
 
@@ -789,6 +793,24 @@ func PurgeSpaceMeta(ctx context.Context, coll anystore.Collection, spaceId strin
 	}
 	ids = append(ids, objectIds...)
 	ids = append(ids, SpaceMetaKey(spaceId))
+	cpIter, cpErr := coll.Find(collParentMetaRows(spaceId)).Iter(ctx)
+	if cpErr != nil {
+		return fmt.Errorf("crdt: purge-meta coll-parents iter: %w", cpErr)
+	}
+	for cpIter.Next() {
+		doc, derr := cpIter.Doc()
+		if derr != nil {
+			continue
+		}
+		if id := doc.Value().GetString(IdField); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	cpIterErr := cpIter.Err()
+	_ = cpIter.Close()
+	if cpIterErr != nil {
+		return fmt.Errorf("crdt: purge-meta coll-parents scan: %w", cpIterErr)
+	}
 	var firstErr error
 	for _, id := range ids {
 		if derr := coll.DeleteId(ctx, id); derr != nil && !errors.Is(derr, anystore.ErrDocNotFound) {
@@ -871,7 +893,7 @@ func UpgradeBaseline(ctx context.Context, db anystore.DB) (upgraded bool, err er
 		}
 		v := doc.Value()
 		id := v.GetString(IdField)
-		if id == "" || id == metaBaselineRowId || strings.HasPrefix(id, spaceMetaKeyPrefix) || v.GetBool(metaDeletedKey) {
+		if id == "" || id == metaBaselineRowId || strings.HasPrefix(id, spaceMetaKeyPrefix) || strings.HasPrefix(id, collParentMetaPrefix) || v.GetBool(metaDeletedKey) {
 			continue
 		}
 		objectIds = append(objectIds, id)
@@ -911,4 +933,122 @@ func stampBaselineRow(ctx context.Context, metaColl anystore.Collection) error {
 	})
 	_, err := metaColl.UpsertId(ctx, metaBaselineRowId, mod)
 	return err
+}
+
+// CollectionParentAck identifies one collection's acknowledged parent state in _meta.
+type CollectionParentAck struct {
+	SpaceId      string
+	CollectionId string
+	ParentId     string
+}
+
+func collParentMetaKey(spaceId, collectionId string) string {
+	return collParentMetaPrefix + spaceId + ":" + collectionId
+}
+
+func collParentMetaRows(spaceId string) query.Filter {
+	lo := collParentMetaPrefix + spaceId + ":"
+	hi := collParentMetaPrefix + spaceId + ";"
+	return query.And{
+		query.Key{Path: []string{IdField}, Filter: query.NewComp(query.CompOpGte, lo)},
+		query.Key{Path: []string{IdField}, Filter: query.NewComp(query.CompOpLt, hi)},
+	}
+}
+
+// ReadAckedCollectionParents reads persisted per-collection parent acks and dirty flags for spaceId from _meta.
+func ReadAckedCollectionParents(ctx context.Context, coll anystore.Collection, spaceId string) (acked map[string]string, dirty map[string]bool, err error) {
+	if coll == nil || spaceId == "" {
+		return nil, nil, nil
+	}
+	prefix := collParentMetaPrefix + spaceId + ":"
+	iter, err := coll.Find(collParentMetaRows(spaceId)).Iter(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer iter.Close()
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, nil, derr
+		}
+		v := doc.Value()
+		if v == nil {
+			continue
+		}
+		id := v.GetString(IdField)
+		if !strings.HasPrefix(id, prefix) {
+			continue
+		}
+		cid := id[len(prefix):]
+		if cid == "" {
+			continue
+		}
+		if p := v.GetString(collParentField); p != "" {
+			if acked == nil {
+				acked = make(map[string]string)
+			}
+			acked[cid] = p
+		}
+		if v.GetBool(collParentDirtyField) {
+			if dirty == nil {
+				dirty = make(map[string]bool)
+			}
+			dirty[cid] = true
+		}
+	}
+	if err = iter.Err(); err != nil {
+		return nil, nil, err
+	}
+	return acked, dirty, nil
+}
+
+// MarkCollectionParentDirty marks ack.CollectionId as mid-pass on its cp:<spaceId>:<collectionId> _meta row.
+func MarkCollectionParentDirty(ctx context.Context, coll anystore.Collection, ack CollectionParentAck) error {
+	if coll == nil || ack.SpaceId == "" || ack.CollectionId == "" {
+		return nil
+	}
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		if v.GetBool(collParentDirtyField) {
+			return v, false, nil
+		}
+		v.Set(collParentDirtyField, a.NewTrue())
+		return v, true, nil
+	})
+	_, err := coll.UpsertId(ctx, collParentMetaKey(ack.SpaceId, ack.CollectionId), mod)
+	return err
+}
+
+// AckCollectionParent records ack.ParentId (or deletes the row when empty) and clears its dirty flag in O(1).
+func AckCollectionParent(ctx context.Context, coll anystore.Collection, ack CollectionParentAck) (changed bool, err error) {
+	if coll == nil || ack.SpaceId == "" || ack.CollectionId == "" {
+		return false, nil
+	}
+	key := collParentMetaKey(ack.SpaceId, ack.CollectionId)
+	if ack.ParentId == "" {
+		err = coll.DeleteId(ctx, key)
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		modified := false
+		if v.GetString(collParentField) != ack.ParentId {
+			v.Set(collParentField, a.NewString(ack.ParentId))
+			modified = true
+		}
+		if v.GetBool(collParentDirtyField) {
+			v.Del(collParentDirtyField)
+			modified = true
+		}
+		if modified {
+			changed = true
+		}
+		return v, modified, nil
+	})
+	_, err = coll.UpsertId(ctx, key, mod)
+	return changed, err
 }

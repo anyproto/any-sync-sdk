@@ -208,18 +208,18 @@ func TestPreValidate_WrongSlot(t *testing.T) {
 	assert.Equal(t, properties.OwnerCollection, ve.Kind)
 
 	err = h.PreValidate(singlePathChange(
-		crdt.OpAddToSet, []string{typeAny, anytype.FieldCollections}, a.NewString(movieT)), nil)
+		crdt.OpAddToSet, []string{typeAny, anytype.FieldDirectCollections}, a.NewString(movieT)), nil)
 	require.ErrorAs(t, err, &ve)
 	assert.Equal(t, properties.ReasonWrongSlot, ve.Reason)
 	assert.Equal(t, movieT, ve.TypeId)
-	assert.Equal(t, anytype.FieldCollections, ve.Slot)
+	assert.Equal(t, anytype.FieldDirectCollections, ve.Slot)
 	assert.Equal(t, properties.OwnerType, ve.Kind)
 
 	// The markers are the type slot's own vocabulary and never belong in
 	// the collections list.
 	for _, marker := range []string{typetype.MetaTypeMarker, collectiontype.MetaMarker} {
 		require.ErrorIs(t, h.PreValidate(singlePathChange(
-			crdt.OpAddToSet, []string{typeAny, anytype.FieldCollections}, a.NewString(marker)), nil),
+			crdt.OpAddToSet, []string{typeAny, anytype.FieldDirectCollections}, a.NewString(marker)), nil),
 			properties.ErrWrongSlot, marker)
 	}
 
@@ -240,7 +240,7 @@ func TestPreValidate_WrongSlotUnknownIdsPass(t *testing.T) {
 	require.NoError(t, h.PreValidate(singlePathChange(
 		crdt.OpSet, []string{typeAny, anytype.FieldType}, a.NewString("not-synced-yet")), nil))
 	require.NoError(t, h.PreValidate(singlePathChange(
-		crdt.OpAddToSet, []string{typeAny, anytype.FieldCollections}, a.NewString("not-synced-yet")), nil))
+		crdt.OpAddToSet, []string{typeAny, anytype.FieldDirectCollections}, a.NewString("not-synced-yet")), nil))
 	for _, marker := range []string{typetype.MetaTypeMarker, collectiontype.MetaMarker} {
 		require.NoError(t, h.PreValidate(singlePathChange(
 			crdt.OpSet, []string{typeAny, anytype.FieldType}, a.NewString(marker)), nil), marker)
@@ -345,7 +345,7 @@ func TestPreValidate_TypeRequired(t *testing.T) {
 
 	// Collections carry no such rule: an object files itself nowhere.
 	require.NoError(t, h.PreValidate(singlePathChange(
-		crdt.OpPull, []string{typeAny, anytype.FieldCollections}, a.NewString(shelfC)), before))
+		crdt.OpPull, []string{typeAny, anytype.FieldDirectCollections}, a.NewString(shelfC)), before))
 }
 
 // TestSystemPropertiesHandler_InboundToleratesClearedType is the other

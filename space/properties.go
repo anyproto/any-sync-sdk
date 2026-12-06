@@ -36,8 +36,9 @@ import (
 //
 // SetType writes the object's one type (`any.type`, a scalar LWW
 // register — every object has exactly one, so there is no unset);
-// AttachCollection / DetachCollection edit its collections set
-// (`any.collections`). Membership is structural and shared, so all
+// AttachCollection / DetachCollection edit its direct collections set
+// (`any.directCollections`, expanding ancestors into `any.collections`).
+// Membership is structural and shared, so all
 // three always route through the object's own CRDT (synced).
 type PropertiesAPI interface {
 	Get(ctx context.Context, objectId string) (*anyenc.Value, error)

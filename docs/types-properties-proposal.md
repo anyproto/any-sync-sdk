@@ -8,8 +8,8 @@ object, collections, the `objects` row) is in
 
 ## Model
 
-- Every object has one type (`any.type`) and any number of collections
-  (`any.collections`).
+- Every object has one type (`any.type`) and any number of direct collections
+  (`any.directCollections`, with parent ancestors expanded into derived `any.collections`).
 - A type or collection is an object whose `properties` dataset holds one
   record per property, keyed by propId: `kind`, optional `scope`, `items`
   and `properties`, display fields (`name`, `description`, …), and the

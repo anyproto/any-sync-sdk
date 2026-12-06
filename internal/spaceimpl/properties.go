@@ -356,8 +356,9 @@ func validateRoutedPatch(typeId string, patch map[string]any, props []types.Prop
 }
 
 // dataVersionForType encodes a single-type DataVersion using the
-// registry's latest shortId, returning "" when the registry is absent
-// or the type has no shortId (no schema constraint).
+// registry's latest shortId. Empty registry / empty result yields
+// the legacy hardcoded handler version, which the gate treats as
+// "no schema constraint" and lets through.
 //
 // Used by the writer paths (Properties.Set synced route,
 // Objects.Create bootstrap) for the per-space `objects` dataset.
@@ -431,7 +432,7 @@ func (p *propertiesAPI) SetType(ctx context.Context, objectId, typeId string) (s
 }
 
 // AttachCollection adds the object to a collection ($addToSet on
-// any.collections). A known type id is refused by the
+// any.directCollections). A known type id is refused by the
 // pre-flight (ErrWrongSlot).
 func (p *propertiesAPI) AttachCollection(ctx context.Context, objectId, collectionId string) (space.ModifyResult, error) {
 	if objectId == "" || collectionId == "" {
@@ -440,7 +441,7 @@ func (p *propertiesAPI) AttachCollection(ctx context.Context, objectId, collecti
 	arena := &anyenc.Arena{}
 	return p.membershipWrite(ctx, objectId, crdt.Op{
 		Type:    crdt.OpAddToSet,
-		Path:    []string{anytype.TypeId, anytype.FieldCollections},
+		Path:    []string{anytype.TypeId, anytype.FieldDirectCollections},
 		Payload: arena.NewString(collectionId),
 	})
 }
@@ -455,7 +456,7 @@ func (p *propertiesAPI) DetachCollection(ctx context.Context, objectId, collecti
 	arena := &anyenc.Arena{}
 	return p.membershipWrite(ctx, objectId, crdt.Op{
 		Type:    crdt.OpPull,
-		Path:    []string{anytype.TypeId, anytype.FieldCollections},
+		Path:    []string{anytype.TypeId, anytype.FieldDirectCollections},
 		Payload: arena.NewString(collectionId),
 	})
 }

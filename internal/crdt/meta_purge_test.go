@@ -78,6 +78,10 @@ func TestPurgeSpaceMeta_SpaceIndexAfterUpgrade(t *testing.T) {
 	}
 	require.NoError(t, PersistSpaceMaxAddSeq(ctx, coll, "deleted-space", 20))
 	require.NoError(t, PersistSpaceMaxAddSeq(ctx, coll, "live-space", 30))
+	_, err = AckCollectionParent(ctx, coll, CollectionParentAck{SpaceId: "deleted-space", CollectionId: "col1", ParentId: "p1"})
+	require.NoError(t, err)
+	_, err = AckCollectionParent(ctx, coll, CollectionParentAck{SpaceId: "live-space", CollectionId: "col1", ParentId: "p1"})
+	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
 	db, err = anystore.Open(ctx, dbPath, nil)
@@ -100,20 +104,21 @@ func TestPurgeSpaceMeta_SpaceIndexAfterUpgrade(t *testing.T) {
 			plans = append(plans, plan)
 		}}
 		require.NoError(t, PurgeSpaceMeta(ctx, observed, "deleted-space", []string{"legacy"}))
-		require.Len(t, plans, 1)
+		require.Len(t, plans, 2)
 		assert.NotContains(t, plans[0].Sql, "FullScan", "purge pass %d: %s", pass, plans[0].Plan)
 		usedSpaceIndex := false
 		for _, index := range plans[0].Indexes {
 			usedSpaceIndex = usedSpaceIndex || (index.Used && index.Name == "idx__meta_sp")
 		}
 		assert.True(t, usedSpaceIndex, "purge pass %d: %s", pass, plans[0].Plan)
-		for _, id := range []string{"current", "add-only", "apply-only", "no-watermarks", "null-watermarks", "legacy", SpaceMetaKey("deleted-space")} {
+		assert.Contains(t, plans[1].Sql, "idBounds=", "purge pass %d cp range scan: %s", pass, plans[1].Plan)
+		for _, id := range []string{"current", "add-only", "apply-only", "no-watermarks", "null-watermarks", "legacy", SpaceMetaKey("deleted-space"), collParentMetaKey("deleted-space", "col1")} {
 			_, findErr := coll.FindId(ctx, id)
 			assert.ErrorIs(t, findErr, anystore.ErrDocNotFound, id)
 		}
 		count, countErr := coll.Find(nil).Count(ctx)
 		require.NoError(t, countErr)
-		assert.Equal(t, 1002, count, "other spaces and unscoped rows survive")
+		assert.Equal(t, 1003, count, "other spaces and unscoped rows survive")
 	}
 }
 

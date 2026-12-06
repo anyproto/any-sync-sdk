@@ -279,7 +279,7 @@ func TestE2E_Collections(t *testing.T) {
 		require.True(t, ok, "rejection must classify: %v", err)
 		assert.Equal(t, handler.ReasonTypeNotImplemented, reason)
 		assert.ErrorIs(t, err, handler.ErrValidationTypeNotImplemented)
-		assert.Contains(t, err.Error(), "any.collections",
+		assert.Contains(t, err.Error(), "any.directCollections",
 			"the rejection must point at the collections slot")
 
 		// Attach, then the same write lands. Attach is $addToSet —
@@ -383,7 +383,7 @@ func TestE2E_Collections(t *testing.T) {
 			ObjectId: objId, Dataset: "objects",
 			Records: []space.RecordModify{{
 				Id: objId, Upsert: true,
-				Ops: []space.Op{{Type: space.OpAddToSet, Path: "any.collections", Value: typeId}},
+				Ops: []space.Op{{Type: space.OpAddToSet, Path: "any.directCollections", Value: typeId}},
 			}},
 		})
 		require.Error(t, err)

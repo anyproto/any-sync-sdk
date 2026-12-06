@@ -30,7 +30,7 @@ const (
 )
 
 // OwnerKind classifies a definition id for the slot rule: a type
-// belongs in `any.type`, a collection in `any.collections`. Unknown
+// belongs in `any.type`, a collection in `any.directCollections`. Unknown
 // means the id resolves to neither on this device — no definition, or
 // one that has not synced yet — and passes.
 type OwnerKind uint8
@@ -54,7 +54,7 @@ var (
 	ErrKindMismatch       = errors.New("property write rejected: value kind does not match the declared kind")
 	ErrScopeMismatch      = errors.New("property write rejected: write route does not match the property's declared scope")
 	ErrReservedCarrier    = errors.New("property write rejected: a type declaring a reserved module is carried only by its own root")
-	ErrWrongSlot          = errors.New("property write rejected: a type goes in any.type, a collection in any.collections")
+	ErrWrongSlot          = errors.New("property write rejected: a type goes in any.type, a collection in any.directCollections")
 	ErrTypeRequired       = errors.New("property write rejected: an object needs a type — any.type cannot be cleared")
 	ErrMetaType           = errors.New("property write rejected: any, type, collection and spaceIndex are not an object's type")
 	ErrInvalidValue       = errors.New("property write rejected: invalid property value")
@@ -143,7 +143,7 @@ func (e *ValidationError) Error() (msg string) {
 		return fmt.Sprintf("property write rejected: path must be {typeId}.{propId} (or deeper under an object property); got %q",
 			strings.Join(e.Path, "."))
 	case ReasonTypeNotImplemented:
-		return fmt.Sprintf("property write rejected: object does not have %s; set it as any.type or add it to any.collections before writing %s.* values. Current members: [%s]",
+		return fmt.Sprintf("property write rejected: object does not have %s; set it as any.type or add it to any.directCollections before writing %s.* values. Current members: [%s]",
 			e.typeLabel(), e.TypeId, strings.Join(e.Members, ", "))
 	case ReasonWrongSlot:
 		return fmt.Sprintf("property write rejected: %s is a %s and cannot be written to any.%s",

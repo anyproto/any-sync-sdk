@@ -42,6 +42,8 @@ type SubConfig struct {
 	// snapshot's contract). nil disables refills: departures count
 	// toward the drift budget and an unreadable row closes the sub.
 	Refill RefillFn
+	// SnapshotSeq optionally points to the committed ApplySeq populated by the SnapshotFn ReadTx.
+	SnapshotSeq *uint64
 }
 
 // RefillFn opens one read of the sub's rows. source is Event.Source of
@@ -196,6 +198,9 @@ func (e *Engine) Subscribe(cfg SubConfig, snapshot SnapshotFn) (*Sub, error) {
 		e.counter.Add(-1)
 		e.subscribing.Add(-1)
 		return nil, err
+	}
+	if cfg.SnapshotSeq != nil && *cfg.SnapshotSeq > sub.snapSeq {
+		sub.snapSeq = *cfg.SnapshotSeq
 	}
 	if cfg.Limit > 0 {
 		// The snapshot reads limit+1 rows; holding fewer means nothing

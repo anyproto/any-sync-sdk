@@ -134,7 +134,9 @@ type Object struct {
 	// replaying is true while replayLocked iterates a batch. Read by
 	// the AfterApply hook (same lock) to tell a bulk replay from a
 	// single local write. See Replaying.
-	replaying bool
+	replaying         bool
+	batchNotifyMore   bool
+	pendingParentSync bool
 	// applyGap is set when a change may be in the tree's storage above
 	// the controller's watermark with its apply not committed: a local
 	// write whose AddContent or post-AddContent apply failed, or a
@@ -619,10 +621,7 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 		})
 		if committed > 0 {
 			committedTotal += chunkApplied
-			notifyCtx := context.WithoutCancel(ctx)
-			for i := range deferred {
-				o.afterApply(notifyCtx, o, &deferred[i].ch, &deferred[i].res)
-			}
+			o.notifyDeferredBatch(context.WithoutCancel(ctx), deferred)
 		}
 		if batchErr != nil {
 			return committedTotal, batchErr
@@ -630,6 +629,34 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 		start = actualEnd
 	}
 	return committedTotal, nil
+}
+
+func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAfterApply) {
+	o.pendingParentSync = false
+	defer func() {
+		o.batchNotifyMore = false
+		o.pendingParentSync = false
+	}()
+	for i := range deferred {
+		o.batchNotifyMore = i+1 < len(deferred)
+		o.afterApply(ctx, o, &deferred[i].ch, &deferred[i].res)
+	}
+}
+
+// DeferOrConsumeParentSync defers collection-parent synchronization while later notifications in a committed chunk remain, returning true once on the chunk's final notification.
+func (o *Object) DeferOrConsumeParentSync(triggered bool) bool {
+	if o == nil {
+		return triggered
+	}
+	if triggered {
+		o.pendingParentSync = true
+	}
+	if o.batchNotifyMore {
+		return false
+	}
+	run := o.pendingParentSync
+	o.pendingParentSync = false
+	return run
 }
 
 // applyDecodedLocked is the unified per-change apply primitive.
@@ -1608,10 +1635,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 				for _, onParked := range deferredParks {
 					onParked(ctx)
 				}
-				notifyCtx := context.WithoutCancel(ctx)
-				for i := range deferredApplies {
-					o.afterApply(notifyCtx, o, &deferredApplies[i].ch, &deferredApplies[i].res)
-				}
+				o.notifyDeferredBatch(context.WithoutCancel(ctx), deferredApplies)
 			}
 			for i, c := range chunkCodecs {
 				ReleaseCodec(c, chunkRawLens[i])

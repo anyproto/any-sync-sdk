@@ -102,8 +102,8 @@ type RemovedRecord struct {
 // left this window but still exists in storage (see RemoveReason). Total is
 // intentionally absent; call Snapshot for a refreshed count.
 //
-// An event with an empty VersionId is a storage window refill or a purge/rebuild
-// removal, never an own write: its records carry Doc and no Ops.
+// An event with an empty VersionId is a storage window refill, a purge/rebuild
+// removal, or a derived collection-parent pass update — never an own write.
 //
 // Client reconciliation rules (never drop whole events by VersionId <= lastSeen,
 // because concurrent peers and out-of-order replays legitimately land older
@@ -149,9 +149,10 @@ type SubscriptionEvent struct {
 // the event). Ops carries the per-field $set / $unset ops from the
 // triggering change — same payload shape as EventOp on the raw event
 // stream, so callers can apply atomic updates against a local mirror
-// without re-materialising the whole record. Ops is empty in an event
-// with no VersionId, and for a record of a change the engine could not
-// read: Doc is then the state to take as a whole.
+// without re-materialising the whole record. Ops is empty on resync/delete
+// events (which carry no VersionId, though derived collection-pass updates
+// with empty VersionId still populate Ops), and for a record of a change the
+// engine could not read: Doc is then the state to take as a whole.
 type SubRecord struct {
 	Id  string
 	Doc *anyenc.Value

@@ -699,6 +699,8 @@ func TestDrain_FailedStepPreservesStrictUpdateOrder(t *testing.T) {
 	}{
 		{"catalog_split_subgroups", typetype.DatasetDefs},
 		{"single_subgroup", "blocks"},
+		{"row_by_row_after_decode_failure", "blocks"},
+		{"row_by_row_after_unknown_dataset", "ghost"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -748,8 +750,16 @@ func TestDrain_FailedStepPreservesStrictUpdateOrder(t *testing.T) {
 			parkOne(parkedSpec{"c0", "!!00001", "blocks", "r1", true, "x"})
 			parkOne(parkedSpec{"c1", "!!00002", tc.midDS, "r9", true, "z"})
 			parkOne(parkedSpec{"c2", "!!00003", "blocks", "r1", false, "y"})
+			if tc.name == "row_by_row_after_decode_failure" {
+				require.NoError(t, store.Park(ctx, DetachedRow{
+					ChangeId: "c3", SpaceId: "spaceA", ObjectId: "obj1", AddSeq: 1, OrderId: "!!00004", Payload: []byte{0xff, 0xfe, 0x01},
+				}))
+			}
 
 			require.NoError(t, store.Drain(ctx))
+			if tc.name == "row_by_row_after_unknown_dataset" {
+				require.NoError(t, store.Unpark(ctx, "c1"))
+			}
 			require.NoError(t, store.Drain(ctx))
 
 			coll, err := db.OpenCollection(ctx, "obj1_blocks")
@@ -758,5 +768,88 @@ func TestDrain_FailedStepPreservesStrictUpdateOrder(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "y", doc.Value().GetString("name"))
 		})
+	}
+}
+
+func TestPurgeObjects_MultiChunkKeyedRowsAndAscendingDeletionOrder(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "batch_purge.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedSharedDatasetDefs(t, ctx, db, catTypeId, "samples", "a")
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.EnsureApplySeq(ctx))
+
+	dsName := types.CollectionName(catTypeId, "samples")
+	keyedColl, err := store.keyedCollection(ctx, dsName)
+	require.NoError(t, err)
+	objColl, err := store.SharedObjects(ctx)
+	require.NoError(t, err)
+
+	a := &anyenc.Arena{}
+	for _, id := range []string{"obj1", "obj2", "obj3"} {
+		a.Reset()
+		doc := a.NewObject()
+		doc.Set(crdt.IdField, a.NewString(id))
+		require.NoError(t, objColl.Insert(ctx, doc))
+	}
+
+	insertKeyed := func(objectId string, n int) {
+		if n == 0 {
+			return
+		}
+		tx, terr := db.WriteTx(ctx)
+		require.NoError(t, terr)
+		for i := 0; i < n; i++ {
+			a.Reset()
+			doc := a.NewObject()
+			doc.Set(crdt.IdField, a.NewString(fmt.Sprintf("%s/r%d", objectId, i)))
+			doc.Set(crdt.ObjectIdField, a.NewString(objectId))
+			require.NoError(t, keyedColl.Insert(tx.Context(), doc))
+		}
+		require.NoError(t, tx.Commit())
+	}
+	// obj1 has 2 keyed rows (1 chunk), obj2 has keyedPurgeChunk+1 rows (2 chunks), obj3 has 0 keyed rows.
+	insertKeyed("obj1", 2)
+	insertKeyed("obj2", keyedPurgeChunk+1)
+
+	var live []ObjectChange
+	cancel := store.SubscribeChanges(func(ev ObjectChange) {
+		live = append(live, ev)
+	})
+	defer cancel()
+
+	require.NoError(t, store.PurgeObjects(ctx, []string{"obj1", "obj2", "obj3"}))
+	require.Len(t, live, 3)
+
+	// Live events must arrive in strictly ascending ApplySeq order: obj3 (no keyed rows), then obj1 (1 chunk), then obj2 (2nd chunk).
+	assert.Equal(t, "obj3", live[0].ObjectId)
+	assert.Equal(t, "obj1", live[1].ObjectId)
+	assert.Equal(t, "obj2", live[2].ObjectId)
+	assert.Less(t, live[0].ApplySeq, live[1].ApplySeq)
+	assert.Less(t, live[1].ApplySeq+1, live[2].ApplySeq, "obj2 must carry the highest chunk sequence, not the first chunk's")
+
+	metaColl, err := store.metaCollection(ctx)
+	require.NoError(t, err)
+	for _, ev := range live {
+		assert.True(t, ev.Deleted)
+		row, ok, rerr := crdt.ReadMetaRow(ctx, metaColl, ev.ObjectId)
+		require.NoError(t, rerr)
+		require.True(t, ok)
+		assert.Equal(t, row.MaxApplySeq, ev.ApplySeq, ev.ObjectId)
+	}
+
+	// Cursor after each live event catches every remaining deletion and never re-pulls an already-delivered one.
+	for i, ev := range live {
+		pulled, cerr := store.ChangedObjects(ctx, ev.ApplySeq, 0)
+		require.NoError(t, cerr)
+		require.Len(t, pulled, len(live)-1-i)
+		for j, p := range pulled {
+			assert.Equal(t, live[i+1+j].ObjectId, p.ObjectId)
+			assert.Equal(t, live[i+1+j].ApplySeq, p.ApplySeq)
+		}
 	}
 }

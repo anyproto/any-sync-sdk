@@ -51,10 +51,12 @@ type ObjectChange struct {
 //
 // Object DELETION IS reported through this feed. A deleted object's
 // projection is purged (the SDK keeps no `objects` tombstone; any-sync's
-// head storage is the durable delete record), but the purge stamps the
-// object's kept `_meta` row with a fresh ApplySeq, so it surfaces once as
+// head storage is the durable delete record), and the purge stamps the
+// object's kept `_meta` row with a fresh ApplySeq, so it surfaces as
 // ObjectChange{Deleted:true} at an ApplySeq strictly greater than its last
-// content change. The consumer reads change.Deleted and evicts. Once
+// content change (at least once: polling mid-reclaim or after an interrupted
+// reclaim may observe the deletion again at the reclaimed keyed-row sequence;
+// eviction is idempotent). The consumer reads change.Deleted and evicts. Once
 // Deleted surfaces, any-sync guarantees no later content change follows, so
 // per-object consumer state may be dropped.
 //

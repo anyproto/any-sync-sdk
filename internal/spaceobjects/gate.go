@@ -1078,6 +1078,9 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 						for _, row := range group[subStart:] {
 							_ = s.Unpark(ctx, row.ChangeId)
 						}
+					} else {
+						storeLog.Warn("drain: parked batch replay halted",
+							zap.String("objectId", objectId), zap.Error(berr))
 					}
 					if totalCommitted > 0 {
 						s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
@@ -1121,6 +1124,8 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 				if errors.Is(err, crdt.ErrUnknownDataset) {
 					continue
 				}
+				storeLog.Warn("drain: parked replay halted",
+					zap.String("objectId", objectId), zap.String("changeId", row.ChangeId), zap.Error(err))
 				break
 			}
 			anyDrained = true
@@ -1146,6 +1151,8 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 			if errors.Is(err, crdt.ErrUnknownDataset) {
 				continue
 			}
+			storeLog.Warn("drain: parked replay halted",
+				zap.String("objectId", objectId), zap.String("changeId", row.ChangeId), zap.Error(err))
 			break
 		}
 		anyDrained = true

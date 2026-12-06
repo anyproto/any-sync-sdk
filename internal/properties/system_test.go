@@ -810,3 +810,104 @@ func TestPreValidate_ReservedCarrier(t *testing.T) {
 	bare := properties.New(preflightRegistry())
 	require.NoError(t, bare.PreValidate(setType(reservedT), nil))
 }
+
+func TestInboundCreate_RefusesUnsetOfNonSyncedScope(t *testing.T) {
+	ctx := context.Background()
+	a := &anyenc.Arena{}
+
+	t.Run("single_path", func(t *testing.T) {
+		ctrl := newPropsController(t, scopedRegistry())
+		res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, true,
+			crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+			crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, propPin}},
+			crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, propRead}},
+		))
+		require.NoError(t, err)
+		require.Len(t, res.Rejections, 2)
+		for _, rj := range res.Rejections {
+			assert.ErrorIs(t, rj.Err, properties.ErrScopeMismatch)
+		}
+		rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+		require.NotNil(t, rec)
+		assert.Equal(t, "ok", rec.GetString(typeAny, propName))
+		assert.Empty(t, crdt.GetRecordVersion(rec, typeAny, propPin))
+		assert.Empty(t, crdt.GetRecordVersion(rec, typeAny, propRead))
+	})
+
+	t.Run("multi_field", func(t *testing.T) {
+		ctrl := newPropsController(t, scopedRegistry())
+		multi := a.NewObject()
+		multi.Set(typeAny+"."+propPin, a.NewNull())
+		multi.Set(typeAny+"."+propRating, a.NewNull())
+		res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, true,
+			crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+			crdt.Op{Type: crdt.OpUnset, Payload: multi},
+		))
+		require.NoError(t, err)
+		require.Len(t, res.Rejections, 1)
+		assert.ErrorIs(t, res.Rejections[0].Err, properties.ErrScopeMismatch)
+		rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+		require.NotNil(t, rec)
+		assert.Empty(t, crdt.GetRecordVersion(rec, typeAny, propPin))
+		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propRating))
+	})
+}
+
+func TestPreValidate_UnsetScopeErrorAndOneSegmentMultiField(t *testing.T) {
+	ctx := context.Background()
+	h := properties.New(scopedRegistry())
+	for _, c := range []struct {
+		prop  string
+		scope schema.Scope
+	}{{propPin, schema.ScopeLocal}, {propRead, schema.ScopeAccount}} {
+		err := h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, c.prop}, nil), nil)
+		require.ErrorIs(t, err, properties.ErrScopeMismatch, c.prop)
+		var ve *properties.ValidationError
+		require.True(t, errors.As(err, &ve), c.prop)
+		assert.Equal(t, properties.ReasonScopeMismatch, ve.Reason, c.prop)
+		assert.Equal(t, typeAny, ve.TypeId, c.prop)
+		assert.Equal(t, c.prop, ve.PropId, c.prop)
+		assert.Equal(t, c.scope, ve.DeclaredScope, c.prop)
+		assert.Equal(t, schema.ScopeSynced, ve.WriteRoute, c.prop)
+	}
+	require.NoError(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propName}, nil), nil))
+
+	a := &anyenc.Arena{}
+	require.NoError(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{"tX"}, nil), nil))
+	ns := a.NewObject()
+	ns.Set("tX", a.NewNull())
+	require.NoError(t, h.PreValidate(singlePathChange(crdt.OpUnset, nil, ns), nil))
+
+	ctrl := newPropsController(t, scopedRegistry())
+	res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, true,
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+		crdt.Op{Type: crdt.OpUnset, Payload: ns},
+	))
+	require.NoError(t, err)
+	assert.Empty(t, res.Rejections)
+	rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+	require.NotNil(t, rec)
+	assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, "tX"))
+
+	for _, key := range []string{"." + propPin, typeAny + ".", "."} {
+		multi := a.NewObject()
+		multi.Set(key, a.NewNull())
+		for _, upsert := range []bool{true, false} {
+			c2 := newPropsController(t, scopedRegistry())
+			if !upsert {
+				require.NoError(t, c2.ApplyChange(ctx, makeChange("v0", testObjectId, true,
+					crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")})))
+			}
+			r2, aerr := c2.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, upsert,
+				crdt.Op{Type: crdt.OpUnset, Payload: multi}))
+			require.NoError(t, aerr, key)
+			require.Len(t, r2.Rejections, 1, key)
+			assert.ErrorIs(t, r2.Rejections[0].Err, crdt.ErrInvalidPath, key)
+			var ve *properties.ValidationError
+			assert.False(t, errors.As(r2.Rejections[0].Err, &ve), key)
+		}
+		verr := newPropsController(t, scopedRegistry()).ValidateChange(makeChange("v2", testObjectId, true,
+			crdt.Op{Type: crdt.OpUnset, Payload: multi}))
+		assert.ErrorIs(t, verr, crdt.ErrInvalidPath, key)
+	}
+}

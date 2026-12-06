@@ -65,6 +65,7 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	}
 	storage := handle.Inner().Storage()
 	hs := storage.HeadStorage()
+	settingsId := storage.StateStorage().SettingsId()
 
 	// Snapshot the head-store max BEFORE iterating so any changes that
 	// land mid-pass don't get marked as caught-up. They flow in via
@@ -84,7 +85,7 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	// network-backed BuildTree).
 	var toLoad []string
 	iterErr := hs.IterateEntries(ctx, headstorage.IterOpts{MinLastAddSeq: sdkSeq}, func(e headstorage.HeadsEntry) (bool, error) {
-		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted {
+		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted || e.Id == settingsId {
 			return true, nil
 		}
 		toLoad = append(toLoad, e.Id)

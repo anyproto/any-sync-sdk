@@ -1280,6 +1280,12 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 	applyPreparedSingle := func(prep preparedItem) {
 		item, nextPos := prep.item, prep.nextPos
 		if prep.decodeErr != nil {
+			if errors.Is(prep.decodeErr, ErrNonCRDTPayload) {
+				if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
+					fatalErr = fmt.Errorf("object: skip non-crdt %s: %w", item.changeId, err)
+				}
+				return
+			}
 			if errors.Is(prep.decodeErr, crdt.ErrInvalidChange) || errors.Is(prep.decodeErr, ErrEmptyPayload) {
 				log.Warn("skipping malformed inbound change envelope",
 					zap.String("objectId", rootId),
@@ -1482,6 +1488,12 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 						p := &prepared[i]
 						item, nextPos := p.item, p.nextPos
 						if p.decodeErr != nil {
+							if errors.Is(p.decodeErr, ErrNonCRDTPayload) {
+								if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); err != nil {
+									return fmt.Errorf("object: skip non-crdt %s: %w", item.changeId, err)
+								}
+								return nil
+							}
 							if errors.Is(p.decodeErr, crdt.ErrInvalidChange) || errors.Is(p.decodeErr, ErrEmptyPayload) {
 								log.Warn("skipping malformed inbound change envelope",
 									zap.String("objectId", rootId),

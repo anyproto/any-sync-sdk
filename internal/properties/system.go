@@ -825,10 +825,7 @@ func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight)
 // validateMultiFieldKey checks one dotted key of a multi-field op.
 func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
 	if opType == crdt.OpUnset && strings.Count(key, ".") < 2 {
-		if dot := strings.IndexByte(key, '.'); dot >= 0 {
-			if dot == 0 || dot == len(key)-1 {
-				return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
-			}
+		if dot := strings.IndexByte(key, '.'); dot > 0 && dot < len(key)-1 {
 			return h.checkUnsetScope(key[:dot], key[dot+1:])
 		}
 		return nil
@@ -945,9 +942,6 @@ func kindCheck(opType crdt.OpType, declared schema.Kind, payload *anyenc.Value) 
 
 func (h *SystemPropertiesHandler) checkUnsetScope(typeId, propId string) *ValidationError {
 	if h == nil || h.Registry == nil {
-		return nil
-	}
-	if _, ok := h.Registry.LookupKind(typeId, propId); !ok {
 		return nil
 	}
 	props, ok := h.Registry.PropsOf(typeId)

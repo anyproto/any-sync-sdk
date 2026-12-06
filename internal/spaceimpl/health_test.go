@@ -2,6 +2,7 @@ package spaceimpl
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
+	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
@@ -104,17 +106,61 @@ func TestProperties_SyncedUnsetOfNonSyncedScopeRejected(t *testing.T) {
 	_, err = sp.Properties().Set(ctx, objId, typeId, map[string]any{pl: "mine"})
 	require.NoError(t, err)
 
-	path := typeId + "." + pl
-	_, err = sp.Modify(ctx, space.ModifyBatch{
-		ObjectId: objId,
-		Dataset:  properties.Dataset,
-		Records:  []space.RecordModify{{Id: objId, Ops: []space.Op{{Type: space.OpUnset, Path: path}}}},
-	})
-	require.Error(t, err)
+	unset := func(op space.Op) error {
+		_, merr := sp.Modify(ctx, space.ModifyBatch{
+			ObjectId: objId,
+			Dataset:  properties.Dataset,
+			Records:  []space.RecordModify{{Id: objId, Ops: []space.Op{op}}},
+		})
+		return merr
+	}
+	for _, c := range []struct {
+		prop, name string
+		scope      schema.Scope
+	}{{pl, "PL", schema.ScopeLocal}, {pa, "PA", schema.ScopeAccount}} {
+		p := typeId + "." + c.prop
+		for _, op := range []space.Op{
+			{Type: space.OpUnset, Path: p},
+			{Type: space.OpUnset, Value: map[string]any{p: nil}},
+		} {
+			merr := unset(op)
+			require.ErrorIs(t, merr, properties.ErrScopeMismatch, c.name)
+			var ve *properties.ValidationError
+			require.True(t, errors.As(merr, &ve), c.name)
+			assert.Equal(t, properties.ReasonScopeMismatch, ve.Reason, c.name)
+			assert.Equal(t, typeId, ve.TypeId, c.name)
+			assert.Equal(t, c.prop, ve.PropId, c.name)
+			assert.Equal(t, c.name, ve.PropName, c.name)
+			assert.Equal(t, c.scope, ve.DeclaredScope, c.name)
+			assert.Equal(t, schema.ScopeSynced, ve.WriteRoute, c.name)
+		}
+	}
+
+	// Synced $unset of the synced property passes locally and inbound.
+	require.NoError(t, unset(space.Op{Type: space.OpUnset, Path: typeId + "." + ps}))
+	rowPS, err := sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	assert.Nil(t, rowPS.Get(typeId, ps))
+	_, err = sp.Properties().Set(ctx, objId, typeId, map[string]any{ps: "again"})
+	require.NoError(t, err)
 
 	obj, err := sp.store.Get(ctx, objId)
 	require.NoError(t, err)
+	rowPS, err = sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	resPS, _, err := obj.Controller().ApplyChangeWithOptions(ctx, crdt.Change{
+		SpaceId: sp.id, ObjectId: objId, Dataset: properties.Dataset,
+		VersionId: crdt.NextVersion(crdt.GetRecordVersion(rowPS, typeId, ps)), ChangeId: "unset-ps",
+		Records: []crdt.RecordChange{{Id: objId, Ops: []crdt.Op{{Type: crdt.OpUnset, Path: []string{typeId, ps}}}}},
+	}, crdt.ApplyOptions{PreserveCursor: true})
+	require.NoError(t, err)
+	assert.Empty(t, resPS.Rejections)
+	rowPS, err = sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	assert.Nil(t, rowPS.Get(typeId, ps))
+
 	a := &anyenc.Arena{}
+	path := typeId + "." + pl
 	multi := a.NewObject()
 	multi.Set(path, a.NewNull())
 
@@ -149,7 +195,7 @@ func TestProperties_SyncedUnsetOfNonSyncedScopeRejected(t *testing.T) {
 
 	resAcc, _, err := obj.Controller().ApplyChangeWithOptions(ctx, crdt.Change{
 		SpaceId: sp.id, ObjectId: objId, Dataset: properties.Dataset,
-		VersionId: "}}}}}}}}", ChangeId: "unset-acct",
+		VersionId: crdt.NextVersion("~!!#,"), ChangeId: "unset-acct",
 		Records: []crdt.RecordChange{{Id: objId, Ops: []crdt.Op{
 			{Type: crdt.OpUnset, Path: []string{typeId, pa}},
 		}}},

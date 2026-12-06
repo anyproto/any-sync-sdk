@@ -10,6 +10,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -480,5 +481,39 @@ func TestObject_ProtoMarksDrainAndNormalizerPaths(t *testing.T) {
 		require.NoError(t, o2.ctrl.MarkReindexWiped(ctx))
 		require.NoError(t, o2.ColdRestore(ctx))
 		assert.Equal(t, 3, normCalls)
+	})
+
+	t.Run("settings_tree_payload_skips_without_uv_mark_single_and_batch", func(t *testing.T) {
+		settingsRaw, err := (&spacesyncproto.SettingsData{
+			Content: []*spacesyncproto.SpaceSettingsContent{{
+				Value: &spacesyncproto.SpaceSettingsContent_ObjectDelete{
+					ObjectDelete: &spacesyncproto.ObjectDelete{Id: "bafyreigdeletedobjectidplaceholder000000000000000000000000000"},
+				},
+			}},
+		}).MarshalVT()
+		require.NoError(t, err)
+
+		// Single-change replay.
+		o1, tree1 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+		tree1.stored = append(tree1.stored, &objecttree.Change{
+			Id: "ch-set-1", OrderId: "a000000001", AddSeq: 1, Data: settingsRaw, Identity: tree1.root.Identity,
+		})
+		require.NoError(t, o1.Update(tree1))
+		assert.Equal(t, uint64(1), o1.ctrl.MaxAddSeq())
+		assert.Empty(t, o1.ctrl.UpgradeVersions())
+		assert.Empty(t, o1.ctrl.UnsatisfiedUpgradeMarks())
+
+		// Batch replay alongside a normal CRDT change.
+		o2, tree2 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+		c := NewCodec()
+		tree2.stored = append(tree2.stored,
+			&objecttree.Change{Id: "ch-set-1", OrderId: "a000000001", AddSeq: 1, Data: settingsRaw, Identity: tree2.root.Identity},
+			&objecttree.Change{Id: "ch-ok-2", OrderId: "a000000002", AddSeq: 2, Data: mustEncode(t, c, setRecord(t, "r1", "name", "ok")), Identity: tree2.root.Identity},
+		)
+		require.NoError(t, o2.Update(tree2))
+		assert.Equal(t, uint64(2), o2.ctrl.MaxAddSeq())
+		assert.Empty(t, o2.ctrl.UpgradeVersions())
+		assert.Empty(t, o2.ctrl.UnsatisfiedUpgradeMarks())
+		requireRecords(t, o2, map[string]string{"r1": "ok"})
 	})
 }

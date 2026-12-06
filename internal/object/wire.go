@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 )
@@ -59,6 +60,10 @@ const (
 // ErrEmptyPayload is returned by Decode when the wire bytes are empty
 // or the parsed top-level value is not an object.
 var ErrEmptyPayload = errors.New("object: empty or non-object change payload")
+
+// ErrNonCRDTPayload is returned by Decode when the wire bytes carry a valid
+// non-CRDT any-sync payload (e.g. a settings-tree SettingsData record).
+var ErrNonCRDTPayload = errors.New("object: non-CRDT change payload")
 
 // Codec encodes/decodes the change payload. Pools its own arena and
 // parser — both are cheap to reuse across many writes.
@@ -203,6 +208,9 @@ func (c *Codec) Decode(raw []byte) (out crdt.Change, err error) {
 	}
 	root, err := c.parser.Parse(raw)
 	if err != nil {
+		if isSettingsPayload(raw) {
+			return crdt.Change{}, ErrNonCRDTPayload
+		}
 		return crdt.Change{}, fmt.Errorf("object: parse change payload: %w", err)
 	}
 	if root == nil || root.Type() != anyenc.TypeObject {
@@ -270,4 +278,15 @@ func decodeOp(v *anyenc.Value) crdt.Op {
 		op.Payload = p
 	}
 	return op
+}
+
+func isSettingsPayload(raw []byte) bool {
+	if len(raw) == 0 || (raw[0] != 0x0a && raw[0] != 0x12) {
+		return false
+	}
+	var sd spacesyncproto.SettingsData
+	if sd.UnmarshalVT(raw) != nil {
+		return false
+	}
+	return len(sd.Content) > 0 || sd.Snapshot != nil
 }

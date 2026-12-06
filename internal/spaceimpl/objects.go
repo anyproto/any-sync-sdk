@@ -51,8 +51,12 @@ func uniqueOwners(opts space.CreateObjectOpts) []string {
 
 // dataVersionForOwners encodes a multi-owner DataVersion using the
 // registry's latest shortId per owner (a type or a collection). Skips
-// owners with no important changes — their pair is omitted; returns ""
-// when no owner has a shortId (no schema constraint).
+// owners with no important changes — their pair is omitted (an absent
+// owner contributes nothing to the gate).
+//
+// Empty result (no owner known to the registry) falls back to the
+// hardcoded handler version, which the gate treats as "no schema
+// constraint".
 func dataVersionForOwners(ctx context.Context, reg *types.LiveRegistry, ownerIds []string) (string, error) {
 	if reg == nil || len(ownerIds) == 0 {
 		return "", nil
@@ -291,8 +295,8 @@ func (o *objectService) missingMembers(ctx context.Context, objectId, wantType s
 		}
 		setType = wantType
 	}
-	have := make(map[string]struct{}, len(current.Collections)+len(wantCollections))
-	for _, t := range current.Collections {
+	have := make(map[string]struct{}, len(current.DirectCollections)+len(wantCollections))
+	for _, t := range current.DirectCollections {
 		have[t] = struct{}{}
 	}
 	out := make([]string, 0, len(wantCollections))
@@ -330,7 +334,7 @@ func (o *objectService) attachMembers(ctx context.Context, objectId, setType str
 	for _, t := range collections {
 		ops = append(ops, crdt.Op{
 			Type:    crdt.OpAddToSet,
-			Path:    []string{anytype.TypeId, anytype.FieldCollections},
+			Path:    []string{anytype.TypeId, anytype.FieldDirectCollections},
 			Payload: arena.NewString(t),
 		})
 	}
@@ -422,7 +426,7 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 		for i, t := range opts.Collections {
 			arr.SetArrayItem(i, arena.NewString(t))
 		}
-		membership.Set(anytype.TypeId+"."+anytype.FieldCollections, arr)
+		membership.Set(anytype.TypeId+"."+anytype.FieldDirectCollections, arr)
 	}
 	if opts.Type != "" || len(opts.Collections) > 0 {
 		ops = append(ops, crdt.Op{Type: crdt.OpSet, Payload: membership})
@@ -436,7 +440,7 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 		var stamp *anyenc.Value
 		n := 0
 		for propId, val := range kv {
-			if typeId == anytype.TypeId && (propId == anytype.FieldType || propId == anytype.FieldCollections) {
+			if typeId == anytype.TypeId && (propId == anytype.FieldType || propId == anytype.FieldCollections || propId == anytype.FieldDirectCollections) {
 				// Membership has one source, Type / Collections: a value
 				// here would make the pre-flight check one type and the
 				// apply write another.

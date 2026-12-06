@@ -60,6 +60,9 @@ const (
 	// consumer uses to detect a renumbered applySeq axis and full-reindex.
 	metaGenerationKey = "gen"
 
+	metaCollParentsKey      = "cp"
+	metaCollParentsDirtyKey = "cpd"
+
 	// metaReindexLocalKey is the legacy inline local-leaf array on _meta (read for pre-chunk upgrade safety and cleared on PersistVersions; new writes store chunks in _reindex_local).
 	metaReindexLocalKey = "rl"
 
@@ -911,4 +914,156 @@ func stampBaselineRow(ctx context.Context, metaColl anystore.Collection) error {
 	})
 	_, err := metaColl.UpsertId(ctx, metaBaselineRowId, mod)
 	return err
+}
+
+// CollectionParentAck identifies one collection's acknowledged parent state on a space:<id> _meta row.
+type CollectionParentAck struct {
+	SpaceId      string
+	CollectionId string
+	ParentId     string
+}
+
+// ReadAckedCollectionParents reads persisted collection->parent acks and dirty flags from space:<spaceId> in _meta.
+func ReadAckedCollectionParents(ctx context.Context, coll anystore.Collection, spaceId string) (acked map[string]string, dirty map[string]bool, err error) {
+	if coll == nil || spaceId == "" {
+		return nil, nil, nil
+	}
+	doc, err := coll.FindId(ctx, SpaceMetaKey(spaceId))
+	if err != nil {
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	v := doc.Value()
+	if v == nil {
+		return nil, nil, nil
+	}
+	if cp := v.Get(metaCollParentsKey); cp != nil && cp.Type() == anyenc.TypeObject {
+		obj, _ := cp.Object()
+		if obj != nil && obj.Len() > 0 {
+			acked = make(map[string]string, obj.Len())
+			obj.Visit(func(k []byte, vv *anyenc.Value) {
+				if vv.Type() == anyenc.TypeString {
+					if s := string(vv.GetStringBytes()); s != "" {
+						acked[string(k)] = s
+					}
+				}
+			})
+		}
+	}
+	if cpd := v.Get(metaCollParentsDirtyKey); cpd != nil && cpd.Type() == anyenc.TypeObject {
+		obj, _ := cpd.Object()
+		if obj != nil && obj.Len() > 0 {
+			dirty = make(map[string]bool, obj.Len())
+			obj.Visit(func(k []byte, vv *anyenc.Value) {
+				if vv.GetBool() {
+					dirty[string(k)] = true
+				}
+			})
+		}
+	}
+	return acked, dirty, nil
+}
+
+// MarkCollectionParentDirty marks ack.CollectionId as mid-pass on space:<SpaceId> inside a chunk WriteTx.
+func MarkCollectionParentDirty(ctx context.Context, coll anystore.Collection, ack CollectionParentAck) error {
+	if coll == nil || ack.SpaceId == "" || ack.CollectionId == "" {
+		return nil
+	}
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		cur := v.Get(metaCollParentsDirtyKey)
+		if cur != nil && cur.Type() == anyenc.TypeObject && cur.GetBool(ack.CollectionId) {
+			return v, false, nil
+		}
+		next := a.NewObject()
+		if cur != nil && cur.Type() == anyenc.TypeObject {
+			obj, _ := cur.Object()
+			obj.Visit(func(k []byte, vv *anyenc.Value) {
+				if vv.GetBool() {
+					next.Set(string(k), a.NewTrue())
+				}
+			})
+		}
+		next.Set(ack.CollectionId, a.NewTrue())
+		v.Set(metaCollParentsDirtyKey, next)
+		return v, true, nil
+	})
+	_, err := coll.UpsertId(ctx, SpaceMetaKey(ack.SpaceId), mod)
+	return err
+}
+
+// AckCollectionParent records ack.ParentId (or removes ack.CollectionId when empty) and clears its dirty flag on space:<SpaceId>.
+func AckCollectionParent(ctx context.Context, coll anystore.Collection, ack CollectionParentAck) (changed bool, err error) {
+	if coll == nil || ack.SpaceId == "" || ack.CollectionId == "" {
+		return false, nil
+	}
+	key := SpaceMetaKey(ack.SpaceId)
+	if ack.ParentId == "" {
+		if _, ferr := coll.FindId(ctx, key); errors.Is(ferr, anystore.ErrDocNotFound) {
+			return false, nil
+		}
+	}
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		modified := false
+		cpCur := v.Get(metaCollParentsKey)
+		var curParent string
+		if cpCur != nil && cpCur.Type() == anyenc.TypeObject {
+			curParent = cpCur.GetString(ack.CollectionId)
+		}
+		if curParent != ack.ParentId {
+			modified = true
+			nextCP := a.NewObject()
+			count := 0
+			if cpCur != nil && cpCur.Type() == anyenc.TypeObject {
+				obj, _ := cpCur.Object()
+				obj.Visit(func(k []byte, vv *anyenc.Value) {
+					ks := string(k)
+					if ks == ack.CollectionId || vv.Type() != anyenc.TypeString {
+						return
+					}
+					if s := string(vv.GetStringBytes()); s != "" {
+						nextCP.Set(ks, a.NewString(s))
+						count++
+					}
+				})
+			}
+			if ack.ParentId != "" {
+				nextCP.Set(ack.CollectionId, a.NewString(ack.ParentId))
+				count++
+			}
+			if count > 0 {
+				v.Set(metaCollParentsKey, nextCP)
+			} else {
+				v.Del(metaCollParentsKey)
+			}
+		}
+
+		cpdCur := v.Get(metaCollParentsDirtyKey)
+		if cpdCur != nil && cpdCur.Type() == anyenc.TypeObject && cpdCur.GetBool(ack.CollectionId) {
+			modified = true
+			nextCPD := a.NewObject()
+			count := 0
+			obj, _ := cpdCur.Object()
+			obj.Visit(func(k []byte, vv *anyenc.Value) {
+				ks := string(k)
+				if ks == ack.CollectionId || !vv.GetBool() {
+					return
+				}
+				nextCPD.Set(ks, a.NewTrue())
+				count++
+			})
+			if count > 0 {
+				v.Set(metaCollParentsDirtyKey, nextCPD)
+			} else {
+				v.Del(metaCollParentsDirtyKey)
+			}
+		}
+		if modified {
+			changed = true
+		}
+		return v, modified, nil
+	})
+	_, err = coll.UpsertId(ctx, key, mod)
+	return changed, err
 }

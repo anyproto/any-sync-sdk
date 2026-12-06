@@ -35,7 +35,7 @@ func TestSentinelMessages(t *testing.T) {
 		{ErrObjectNotFound, "object not found"},
 		{ErrNotAType, "names a collection, not a type"},
 		{ErrNotACollection, "names a type, not a collection"},
-		{ErrWrongSlot, "a type goes in any.type, a collection in any.collections"},
+		{ErrWrongSlot, "a type goes in any.type, a collection in any.directCollections"},
 		{ErrMetaType, "not an object's type"},
 		{ErrDatasetUnknown, "unknown dataset"},
 	}

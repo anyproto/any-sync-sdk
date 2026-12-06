@@ -138,8 +138,9 @@ has no shadowing: it is a field with a different write route.
 ```
 Space
  └─ Object
-     ├─ any.type          exactly one type: what the object IS
-     ├─ any.collections   any number of collections: what it is filed UNDER
+     ├─ any.type               exactly one type: what the object IS
+     ├─ any.directCollections  collections the object is directly filed UNDER
+     ├─ any.collections        derived union of directCollections and their ancestors
      └─ the datasets its type declares
 ```
 
@@ -153,9 +154,13 @@ every collection alike.
   `Objects().Create` and `Derive` refuse without a type, and a write
   clearing it (the field or the whole `any` container) is refused with
   `type_required` / `space.ErrTypeRequired`.
-- **`any.collections`** is a set edited with `$addToSet` / `$pull`
-  (`Properties().AttachCollection` / `DetachCollection`); it may be
-  empty.
+- **`any.directCollections`** (`synced`) is the set of collections the
+  object is directly filed under, edited with `$addToSet` / `$pull`
+  (`Properties().AttachCollection` / `DetachCollection`); **`any.collections`**
+  (`derived`) is materialized by `SystemPropertiesHandler.FinalizeRecord`
+  as `directCollections ∪ ancestors` across `collection.parentId` chains
+  (`objects` `FormatVersion = 2`; `fv = 1` wire writes to `any.collections`
+  normalize automatically to `any.directCollections`).
 - Membership is structural and shared, so all three writes go through
   the object's own CRDT (synced scope).
 - Trees that never write a row (a payloads carrier, a tech-space
@@ -183,7 +188,9 @@ definitions:
   - datasets `properties`, `shortIds` and `datasets` (parts and their
     dataset definitions, docs/user-datasets.md).
 - **`collection`**, granted to rows carrying `__collection__`: the same
-  `xkey` / `hidden` / `meta` and the `properties` / `shortIds` datasets.
+  `xkey` / `hidden` / `meta`, `parentId` (optional parent collection ID for
+  nested collection hierarchies; cycle-checked on `Create`/`Patch` and
+  cycle-safe at apply), and the `properties` / `shortIds` datasets.
   No layout, no `datasets`.
 
 The marker differs from the namespace name because `_`-prefixed
@@ -237,7 +244,7 @@ member of the object after this change:
 Anything else rejects the whole write with `type_not_implemented`.
 
 Slots are strict. A known collection id written to `any.type`, or a
-known type id or marker added to `any.collections`, is refused with
+known type id or marker added to `any.directCollections` (or legacy `fv = 1` `any.collections`), is refused with
 `wrong_slot` (`space.ErrWrongSlot`). An id this device cannot resolve
 (a definition not synced yet) passes: offline-first outranks slot
 hygiene. The meta ids `any`, `type`, `collection` and `spaceIndex` are
@@ -255,10 +262,13 @@ every peer and converges (§ Orphan values).
 #### Querying membership
 
 `{"any.type": typeId}` returns the objects of a type;
-`{"any.collections": collectionId}` the members of a collection (array
-fields match element-wise). Neither returns the definition object, so
-client filters need no marker exclusion. `any.type` has a dense index on
-the `objects` collection, `any.collections` a sparse one.
+`{"any.collections": collectionId}` the direct and transitive members of a
+collection (array fields match element-wise). Neither returns the definition
+object, so client filters need no marker exclusion. `any.type` has a dense
+index on the `objects` collection, `any.collections` a sparse one
+(`any.directCollections` is unindexed because every direct entry also appears
+in `any.collections`). `History().ViewAt` expands `any.collections` against
+the space's current parent map rather than historical collection snapshots.
 
 #### Collections
 
@@ -266,13 +276,13 @@ the `objects` collection, `any.collections` a sparse one.
 // space.CollectionsAPI, from Space.Collections()
 List(ctx) ([]CollectionInfo, error)                 // meta `collection` + registered + user; Hidden included
 Get(ctx, collectionId) (CollectionInfo, error)      // a type id → ErrNotACollection
-Create(ctx, CollectionCreateParams) (id, error)     // Name, Description, IconCID, XKey, Hidden, Meta
-Patch(ctx, collectionId, CollectionPatch) error     // registered → ErrTypeRegistered; a type id → ErrNotACollection
+Create(ctx, CollectionCreateParams) (id, error)     // Name, Description, IconCID, XKey, ParentId, Hidden, Meta
+Patch(ctx, collectionId, CollectionPatch) error     // registered → ErrTypeRegistered; a type id → ErrNotACollection; cycle → ErrCollectionCycle
 Delete(ctx, collectionId) error                     // members keep the id; built-in/registered → ErrTypeRegistered; otherwise as Get
 ```
 
 `Create` writes `any.{name,description,icon}`,
-`collection.{xkey,hidden,meta}` and `any.type = "__collection__"` in one
+`collection.{xkey,parentId,hidden,meta}` and `any.type = "__collection__"` in one
 change.
 
 The listings are disjoint: `Types().List` returns the built-ins (`any`,

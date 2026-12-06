@@ -51,7 +51,8 @@ var ErrReadOnlySpace = errors.New("space: read-only")
 // 2: one type per object — `any.type` and `any.collections` replace
 // the `any.types` list; a release that reads the list sees every
 // object as typeless.
-// 3: versioned wire envelope (`p`/`fv`) and hashed LWW-Element-Set `_ver` nodes.
+// 3: versioned wire envelope (`p`/`fv`), hashed LWW-Element-Set `_ver`
+// nodes, and `any.directCollections` + derived `any.collections` (`fv = 2`).
 const CRDTVersion = 3
 
 // ErrCRDTVersionNewer: the account's data was written by a newer SDK

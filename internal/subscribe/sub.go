@@ -29,6 +29,7 @@ type querySub struct {
 	minRef  *entry
 	maxRef  *entry
 	seq     uint64 // the last place handed out (entry.seq)
+	snapSeq uint64 // committed applySeq watermark of the initial snapshot
 
 	// Window state: complete, the window holds every match; edge, a key
 	// every match the window does not hold sorts at or past; unranked, a
@@ -84,6 +85,9 @@ func (s *querySub) closeWith(reason error) {
 func (s *querySub) appendInitial(id string, doc *anyenc.Value) {
 	if doc == nil || id == "" {
 		return
+	}
+	if seq := uint64(doc.GetInt("_applySeq")); seq > s.snapSeq {
+		s.snapSeq = seq
 	}
 	var raw []byte
 	if s.windowed() {
@@ -272,6 +276,10 @@ func (p *subPending) rec(id string) *recOutcome {
 // observe consistent state).
 func (s *querySub) apply(ev Event, postValue PostValueFn) {
 	if s.closed {
+		return
+	}
+	if s.snapSeq > 0 && ev.ApplySeq > 0 && ev.ApplySeq <= s.snapSeq &&
+		ev.VersionId == "" && !(len(ev.Records) == 1 && ev.Records[0].Deleted) {
 		return
 	}
 

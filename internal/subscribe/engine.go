@@ -42,6 +42,8 @@ type SubConfig struct {
 	// snapshot's contract). nil disables refills: departures count
 	// toward the drift budget and an unreadable row closes the sub.
 	Refill RefillFn
+	// SnapshotSeq optionally points to the committed ApplySeq populated by the SnapshotFn ReadTx.
+	SnapshotSeq *uint64
 }
 
 // RefillFn opens one read of the sub's rows. source is Event.Source of
@@ -108,7 +110,8 @@ type Engine struct {
 	summary     atomic.Pointer[scopeSummary]
 	closed      atomic.Bool
 
-	scratch []*querySub // OnApply reuses to avoid per-event allocation
+	scratch        []*querySub       // OnApply reuses to avoid per-event allocation
+	lastObjectsSeq map[string]uint64 // highest delivered ApplySeq per objects row under mu
 }
 
 // New constructs an empty Engine for spaceId.
@@ -197,6 +200,9 @@ func (e *Engine) Subscribe(cfg SubConfig, snapshot SnapshotFn) (*Sub, error) {
 		e.subscribing.Add(-1)
 		return nil, err
 	}
+	if cfg.SnapshotSeq != nil && *cfg.SnapshotSeq > sub.snapSeq {
+		sub.snapSeq = *cfg.SnapshotSeq
+	}
 	if cfg.Limit > 0 {
 		// The snapshot reads limit+1 rows; holding fewer means nothing
 		// lies past the window's edge.
@@ -245,6 +251,9 @@ func (e *Engine) OnApply(ev Event, postValue PostValueFn) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if !e.acceptEventLocked(ev) {
+		return
+	}
 	e.scratch = e.scope.matches(ev, e.scratch[:0])
 	if len(e.scratch) == 0 {
 		return
@@ -274,7 +283,7 @@ func (e *Engine) OnApplyLazy(scope EventScope, build func() (Event, PostValueFn)
 		return
 	}
 	ev, postValue := build()
-	if len(ev.Records) == 0 {
+	if len(ev.Records) == 0 || !e.acceptEventLocked(ev) {
 		clear(e.scratch)
 		return
 	}
@@ -428,9 +437,27 @@ func (e *Engine) Close() error {
 	}
 	e.subs = map[uint64]*querySub{}
 	e.scope = newScopeIndex()
+	e.lastObjectsSeq = nil
 	e.summary.Store(nil)
 	e.counter.Store(0)
 	return nil
+}
+
+func (e *Engine) acceptEventLocked(ev Event) bool {
+	if ev.Dataset != ObjectsDataset || ev.ObjectId == "" || ev.ApplySeq == 0 {
+		return true
+	}
+	isDelete := len(ev.Records) == 1 && ev.Records[0].Deleted
+	if !isDelete && ev.VersionId == "" && ev.ApplySeq < e.lastObjectsSeq[ev.ObjectId] {
+		return false
+	}
+	if ev.ApplySeq > e.lastObjectsSeq[ev.ObjectId] {
+		if e.lastObjectsSeq == nil {
+			e.lastObjectsSeq = make(map[string]uint64)
+		}
+		e.lastObjectsSeq[ev.ObjectId] = ev.ApplySeq
+	}
+	return true
 }
 
 // Sub is the consumer-side handle returned by Engine.Subscribe. It

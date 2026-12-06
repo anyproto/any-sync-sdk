@@ -117,6 +117,9 @@ func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crd
 		}
 		return fmt.Errorf("spaceobjects: reindex persist versions %s: %w", ctrl.ObjectId(), err)
 	}
+	if s.CollectionParent(ctrl.ObjectId()) != "" {
+		s.syncCollectionParentFromRow(ctx, ctrl.ObjectId())
+	}
 	return nil
 }
 

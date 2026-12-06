@@ -227,6 +227,9 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 	if reclaim && s.catalogHasType(objectId) {
 		s.refreshType(ctx, objectId)
 	}
+	if (res.removed || res.stamped) && s.CollectionParent(objectId) != "" {
+		s.syncCollectionParentFromRow(ctx, objectId)
+	}
 	s.fireDeletionEvents(ctx, objectId, res)
 	if det, _ := s.detachedIfExists(ctx); det != nil {
 		s.drainer.Notify(types.DataVersionPair{TypeId: objectId})
@@ -460,6 +463,9 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		// See purgeObject: a deleted type object leaves the catalog.
 		if materialized && s.catalogHasType(id) {
 			s.refreshType(ctx, id)
+		}
+		if materialized && s.CollectionParent(id) != "" {
+			s.syncCollectionParentFromRow(ctx, id)
 		}
 		purged[id] = p
 	}

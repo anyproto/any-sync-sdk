@@ -40,6 +40,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/handler"
+	"github.com/anyproto/any-sync-sdk/internal/anyencx"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
@@ -206,6 +207,11 @@ type Store struct {
 	staticInstanceRegs   []crdt.HandlerReg
 	staticInstanceModule map[string]string
 
+	collectionParentsMu  sync.RWMutex
+	collectionParents    map[string]string
+	collectionPassMu     sync.Mutex
+	collectionPassClosed bool
+
 	// catalog is the runtime dataset snapshot compiled from type
 	// objects' `datasets` records. Readers
 	// take the copy-on-write snapshot lock-free; refreshed only when a
@@ -343,7 +349,7 @@ type Store struct {
 	// systemRegs are per-store type-less built-ins registered on every
 	// controller after the shared built-in set — the tech space's
 	// spaces/profile/devices/… datasets. Ungated like payloads/bundles:
-	// no owner, wire evolution via FormatVersion, rows only on the objects
+	// no owner, a hardcoded DataVersion stamp, rows only on the objects
 	// that write them by convention.
 	systemRegs []crdt.HandlerReg
 	// disableHistory keeps the history index closed for this store:
@@ -460,10 +466,9 @@ func (s *Store) load(ctx context.Context, objectId string) (ocache.Object, error
 }
 
 // SystemDataset is a per-store type-less built-in: a handler
-// registered on every controller of that store plus an optional legacy
-// DataVersion label (stripped on LocalWrite; wire evolution uses
-// FormatVersion). The tech space registers its spaces/profile/devices/…
-// datasets this way.
+// registered on every controller of that store plus the hardcoded
+// DataVersion its writers stamp. The tech space registers its
+// spaces/profile/devices/… datasets this way.
 type SystemDataset struct {
 	Reg         crdt.HandlerReg
 	DataVersion string
@@ -613,7 +618,7 @@ func NewStore(cfg StoreConfig) *Store {
 	}
 	// Modules: the canonical collections register statically on every
 	// controller (so inbound changes apply without the declaring type's
-	// definitions), evolving wire format via FormatVersion; namespaced instances
+	// definitions), with the module's DataVersion; namespaced instances
 	// come from the catalog. The owner set of a canonical collection is
 	// catalog state, so it is absent from `owners` here.
 	s.modules = make(map[string]handler.Module, len(cfg.Modules))
@@ -738,6 +743,7 @@ func NewStore(cfg StoreConfig) *Store {
 		ocache.WithTTL(objectCacheTTL),
 		ocache.WithGCPeriod(objectCacheGC),
 	)
+	s.initCollectionParents(context.Background())
 	s.drainer = newDrainer(s)
 	s.drainer.Run()
 	return s
@@ -757,6 +763,9 @@ func (s *Store) Close() error {
 	if s.cache != nil {
 		_ = s.cache.Close()
 	}
+	s.collectionPassMu.Lock()
+	s.collectionPassClosed = true
+	s.collectionPassMu.Unlock()
 	if s.engine != nil {
 		_ = s.engine.Close()
 	}
@@ -964,6 +973,7 @@ func (s *Store) objectsHandler() *properties.SystemPropertiesHandler {
 	h.ReservedCarrier = s.ReservedCarrier
 	h.Classify = s.Classify
 	h.SpaceIndexId = s.spaceIndexObjId
+	h.ParentCollection = s.CollectionParent
 	return h
 }
 
@@ -1041,8 +1051,9 @@ func (s *Store) counterNamespace(dataset string) string {
 // collections it belongs to (`any.collections`), read from the shared
 // per-space `objects` row. A missing row reads as nothing at all.
 type ObjectMembers struct {
-	Type        string
-	Collections []string
+	Type              string
+	Collections       []string
+	DirectCollections []string
 }
 
 // ObjectMembers reads the object's membership off its row.
@@ -1073,6 +1084,17 @@ func ObjectMembersOfRow(v *anyenc.Value) ObjectMembers {
 		for _, e := range arr {
 			m.Collections = append(m.Collections, string(e.GetStringBytes()))
 		}
+	}
+	if dval := v.Get(anytype.TypeId, anytype.FieldDirectCollections); dval != nil {
+		darr, _ := dval.Array()
+		if len(darr) > 0 {
+			m.DirectCollections = make([]string, 0, len(darr))
+			for _, e := range darr {
+				m.DirectCollections = append(m.DirectCollections, string(e.GetStringBytes()))
+			}
+		}
+	} else {
+		m.DirectCollections = m.Collections
 	}
 	return m
 }
@@ -2002,4 +2024,445 @@ func (s *Store) ObjectHealth(ctx context.Context, objectId string) (out space.Ob
 		out.OldestParkedAt = time.Unix(oldestSec, 0).UTC()
 	}
 	return out, nil
+}
+
+// CollectionParent returns collectionId's cached parent collection id, or "" when none.
+func (s *Store) CollectionParent(collectionId string) string {
+	if s == nil || collectionId == "" {
+		return ""
+	}
+	s.collectionParentsMu.RLock()
+	p := s.collectionParents[collectionId]
+	s.collectionParentsMu.RUnlock()
+	return p
+}
+
+func (s *Store) initCollectionParents(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.collectionPassMu.Lock()
+	defer s.collectionPassMu.Unlock()
+
+	parents := make(map[string]string)
+	if s.db != nil {
+		coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+SpaceObjectsCollection)
+		if err != nil {
+			if !errors.Is(err, anystore.ErrCollectionNotFound) {
+				storeLog.Warn("collections: open objects for initCollectionParents", zap.String("spaceId", s.spaceId), zap.Error(err))
+				return
+			}
+		} else {
+			iter, ierr := coll.Find(LiveCollectionRowsFilter).Iter(ctx)
+			if ierr != nil {
+				storeLog.Warn("collections: iter objects for initCollectionParents", zap.String("spaceId", s.spaceId), zap.Error(ierr))
+				return
+			}
+			for iter.Next() {
+				doc, derr := iter.Doc()
+				if derr != nil {
+					_ = iter.Close()
+					storeLog.Warn("collections: doc read for initCollectionParents", zap.String("spaceId", s.spaceId), zap.Error(derr))
+					return
+				}
+				v := doc.Value()
+				if v == nil {
+					continue
+				}
+				id := v.GetString(crdt.IdField)
+				pid := v.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp)
+				if id != "" && pid != "" {
+					parents[id] = pid
+				}
+			}
+			if rerr := iter.Err(); rerr != nil {
+				_ = iter.Close()
+				storeLog.Warn("collections: iter err for initCollectionParents", zap.String("spaceId", s.spaceId), zap.Error(rerr))
+				return
+			}
+			_ = iter.Close()
+		}
+	}
+	s.collectionParentsMu.Lock()
+	s.collectionParents = parents
+	s.collectionParentsMu.Unlock()
+
+	if s.db == nil {
+		return
+	}
+	var acked map[string]string
+	var dirty map[string]bool
+	if metaColl, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName); err == nil {
+		var rerr error
+		acked, dirty, rerr = crdt.ReadAckedCollectionParents(ctx, metaColl, s.spaceId)
+		if rerr != nil {
+			storeLog.Warn("collections: read acked parents", zap.String("spaceId", s.spaceId), zap.Error(rerr))
+			return
+		}
+	} else if !errors.Is(err, anystore.ErrCollectionNotFound) {
+		storeLog.Warn("collections: open _meta for acked parents", zap.String("spaceId", s.spaceId), zap.Error(err))
+		return
+	}
+	needSet := make(map[string]struct{})
+	for cid, lp := range parents {
+		if acked[cid] != lp {
+			needSet[cid] = struct{}{}
+		}
+	}
+	for cid, ap := range acked {
+		if parents[cid] != ap {
+			needSet[cid] = struct{}{}
+		}
+	}
+	for cid := range dirty {
+		needSet[cid] = struct{}{}
+	}
+	if len(needSet) == 0 {
+		return
+	}
+	need := make([]string, 0, len(needSet))
+	for cid := range needSet {
+		need = append(need, cid)
+	}
+	sort.Strings(need)
+	for _, cid := range need {
+		s.refinalizeCollectionMembersLocked(ctx, cid)
+	}
+}
+
+func (s *Store) syncCollectionParentFromRow(ctx context.Context, objectId string) {
+	if s == nil || s.db == nil || objectId == "" {
+		return
+	}
+	s.collectionPassMu.Lock()
+	defer s.collectionPassMu.Unlock()
+	if s.collectionPassClosed {
+		return
+	}
+	syncCtx := context.WithoutCancel(ctx)
+
+	coll, err := s.db.OpenCollection(syncCtx, s.spaceId+"_"+SpaceObjectsCollection)
+	if err != nil && !errors.Is(err, anystore.ErrCollectionNotFound) {
+		return
+	}
+	var nextParent string
+	isCollection := false
+	if err == nil {
+		doc, ferr := coll.FindId(syncCtx, objectId)
+		if ferr != nil && !errors.Is(ferr, anystore.ErrDocNotFound) {
+			return
+		}
+		if ferr == nil {
+			v := doc.Value()
+			if v != nil && v.Get(crdt.DeletedAtField) == nil &&
+				v.GetString(anytype.TypeId, anytype.FieldType) == collectiontype.MetaMarker {
+				isCollection = true
+				nextParent = v.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp)
+			}
+		}
+	}
+	s.collectionParentsMu.Lock()
+	if s.collectionParents == nil {
+		s.collectionParents = make(map[string]string)
+	}
+	prev := s.collectionParents[objectId]
+	changed := false
+	if !isCollection || nextParent == "" {
+		if prev != "" {
+			delete(s.collectionParents, objectId)
+			changed = true
+		}
+	} else if prev != nextParent {
+		s.collectionParents[objectId] = nextParent
+		changed = true
+	}
+	s.collectionParentsMu.Unlock()
+	if changed {
+		s.refinalizeCollectionMembersLocked(syncCtx, objectId)
+	}
+}
+
+type refinalizedMember struct {
+	objectId string
+	seq      uint64
+	lops     []crdt.LandedOp
+	postDoc  *anyenc.Value
+}
+
+func (s *Store) refinalizeCollectionMembers(ctx context.Context, collectionId string) {
+	if s == nil || s.db == nil || collectionId == "" {
+		return
+	}
+	s.collectionPassMu.Lock()
+	defer s.collectionPassMu.Unlock()
+	s.refinalizeCollectionMembersLocked(ctx, collectionId)
+}
+
+func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectionId string) {
+	if s == nil || s.db == nil || collectionId == "" || s.collectionPassClosed {
+		return
+	}
+
+	passCtx := context.WithoutCancel(ctx)
+	targetParent := s.CollectionParent(collectionId)
+	metaColl, mErr := s.metaCollection(passCtx)
+	if mErr != nil {
+		storeLog.Warn("collections: open _meta for member refinalize", zap.String("spaceId", s.spaceId), zap.Error(mErr))
+		return
+	}
+	ack := crdt.CollectionParentAck{
+		SpaceId:      s.spaceId,
+		CollectionId: collectionId,
+		ParentId:     targetParent,
+	}
+	coll, err := s.db.OpenCollection(passCtx, s.spaceId+"_"+SpaceObjectsCollection)
+	if err != nil {
+		if errors.Is(err, anystore.ErrCollectionNotFound) && s.CollectionParent(collectionId) == targetParent {
+			if _, aErr := crdt.AckCollectionParent(passCtx, metaColl, ack); aErr != nil {
+				storeLog.Warn("collections: ack parent without objects collection", zap.Error(aErr))
+			}
+		}
+		return
+	}
+	if s.applySeqs != nil {
+		if sErr := s.applySeqs.Seed(passCtx); sErr != nil {
+			storeLog.Warn("collections: seed applySeq for member refinalize", zap.Error(sErr))
+			return
+		}
+	}
+
+	// Open the first WriteTx before scanning memberIds so any concurrent member
+	// write whose FinalizeCollections read the previous parent has committed.
+	tx, txErr := s.db.WriteTx(passCtx)
+	if txErr != nil {
+		storeLog.Warn("collections: begin tx for member refinalize", zap.Error(txErr))
+		return
+	}
+	memberIds, scanErr := scanCollectionMemberIds(tx.Context(), coll, collectionId)
+	if scanErr != nil {
+		_ = tx.Rollback()
+		storeLog.Warn("collections: scan members for refinalize", zap.String("collectionId", collectionId), zap.Error(scanErr))
+		return
+	}
+	if len(memberIds) == 0 {
+		s.finishEmptyMemberPassTx(tx, metaColl, ack)
+		return
+	}
+	sort.Strings(memberIds)
+
+	const refinalizeChunk = 500
+	for start := 0; start < len(memberIds); start += refinalizeChunk {
+		end := min(start+refinalizeChunk, len(memberIds))
+		chunk := memberIds[start:end]
+		isLast := end == len(memberIds)
+		if start > 0 {
+			tx, txErr = s.db.WriteTx(passCtx)
+			if txErr != nil {
+				storeLog.Warn("collections: begin tx for member refinalize", zap.Error(txErr))
+				return
+			}
+		}
+		txCtx := tx.Context()
+		captureDocs := s.engine != nil && s.engine.HasSubscribers()
+		var updated []refinalizedMember
+		abort := false
+		for _, mid := range chunk {
+			var (
+				rowChanged bool
+				rowSeq     uint64
+				rowLops    []crdt.LandedOp
+				rowPostDoc *anyenc.Value
+			)
+			_, uErr := coll.UpdateId(txCtx, mid, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+				if v == nil || v.Get(crdt.DeletedAtField) != nil || v.Get(anytype.TypeId, anytype.FieldDirectCollections) == nil {
+					return v, false, nil
+				}
+				lops := properties.FinalizeCollections(a, v, s.CollectionParent)
+				if len(lops) == 0 {
+					return v, false, nil
+				}
+				rowChanged = true
+				rowLops = lops
+				if s.applySeqs != nil {
+					seq, nErr := s.applySeqs.Next(txCtx)
+					if nErr != nil {
+						return nil, false, nErr
+					}
+					rowSeq = seq
+					v.Set(crdt.ApplySeqField, a.NewNumberInt(int(seq)))
+				}
+				if captureDocs && s.engine.MayMatch(properties.Dataset, mid) {
+					rowPostDoc = anyencx.Clone(v)
+				}
+				return v, true, nil
+			}))
+			if uErr != nil && !errors.Is(uErr, anystore.ErrDocNotFound) {
+				_ = tx.Rollback()
+				storeLog.Warn("collections: refinalize member failed", zap.String("objectId", mid), zap.Error(uErr))
+				abort = true
+				break
+			}
+			if !rowChanged {
+				continue
+			}
+			if rowSeq > 0 {
+				if bErr := crdt.BumpMetaApplySeq(txCtx, metaColl, crdt.ApplySeqBump{
+					ObjectId: mid,
+					SpaceId:  s.spaceId,
+					ApplySeq: rowSeq,
+				}); bErr != nil {
+					_ = tx.Rollback()
+					storeLog.Warn("collections: bump meta applySeq failed", zap.String("objectId", mid), zap.Error(bErr))
+					abort = true
+					break
+				}
+			}
+			updated = append(updated, refinalizedMember{objectId: mid, seq: rowSeq, lops: rowLops, postDoc: rowPostDoc})
+		}
+		if abort {
+			return
+		}
+		metaTouched := false
+		if isLast {
+			if s.CollectionParent(collectionId) == targetParent {
+				changed, aErr := crdt.AckCollectionParent(txCtx, metaColl, ack)
+				if aErr != nil {
+					_ = tx.Rollback()
+					storeLog.Warn("collections: ack parent after member refinalize", zap.Error(aErr))
+					return
+				}
+				metaTouched = changed
+			}
+		} else if len(updated) > 0 {
+			if dErr := crdt.MarkCollectionParentDirty(txCtx, metaColl, ack); dErr != nil {
+				_ = tx.Rollback()
+				storeLog.Warn("collections: mark dirty parent during member refinalize", zap.Error(dErr))
+				return
+			}
+			metaTouched = true
+		}
+		if len(updated) == 0 && !metaTouched {
+			_ = tx.Rollback()
+			continue
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			storeLog.Warn("collections: commit member refinalize failed", zap.Error(cErr))
+			return
+		}
+		if len(updated) > 0 {
+			s.dispatchRefinalizedMembers(passCtx, coll, updated)
+		}
+	}
+}
+
+func scanCollectionMemberIds(txCtx context.Context, coll anystore.Collection, collectionId string) (memberIds []string, err error) {
+	iter, err := coll.Find(query.Key{
+		Path:   []string{anytype.TypeId, anytype.FieldCollections},
+		Filter: query.NewComp(query.CompOpEq, collectionId),
+	}).Iter(txCtx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, derr
+		}
+		v := doc.Value()
+		if v == nil || v.Get(crdt.DeletedAtField) != nil {
+			continue
+		}
+		if id := v.GetString(crdt.IdField); id != "" {
+			memberIds = append(memberIds, id)
+		}
+	}
+	if err = iter.Err(); err != nil {
+		return nil, err
+	}
+	return memberIds, nil
+}
+
+func (s *Store) finishEmptyMemberPassTx(tx anystore.WriteTx, metaColl anystore.Collection, ack crdt.CollectionParentAck) {
+	if s.CollectionParent(ack.CollectionId) != ack.ParentId {
+		_ = tx.Rollback()
+		return
+	}
+	changed, err := crdt.AckCollectionParent(tx.Context(), metaColl, ack)
+	if err != nil {
+		_ = tx.Rollback()
+		storeLog.Warn("collections: ack parent on empty member pass", zap.Error(err))
+		return
+	}
+	if !changed {
+		_ = tx.Rollback()
+		return
+	}
+	if cErr := tx.Commit(); cErr != nil {
+		storeLog.Warn("collections: commit empty member pass ack", zap.Error(cErr))
+	}
+}
+
+func (s *Store) dispatchRefinalizedMembers(ctx context.Context, coll anystore.Collection, updated []refinalizedMember) {
+	epoch := s.eventStoreEpoch(ctx)
+	for _, u := range updated {
+		if u.seq > 0 {
+			if obj := s.PeekLoaded(u.objectId); obj != nil && obj.Controller() != nil {
+				obj.Controller().RaiseMaxApplySeq(u.seq)
+			}
+		}
+		if s.engine != nil && s.engine.HasSubscribers() {
+			u := u
+			scope := subscribe.EventScope{Dataset: properties.Dataset, ObjectId: u.objectId}
+			s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
+				docVal := u.postDoc
+				if liveDoc, fErr := coll.FindId(ctx, u.objectId); fErr == nil && liveDoc.Value() != nil {
+					if uint64(liveDoc.Value().GetInt(crdt.ApplySeqField)) > u.seq {
+						docVal = anyencx.Clone(liveDoc.Value())
+					} else if docVal == nil {
+						docVal = anyencx.Clone(liveDoc.Value())
+					}
+				}
+				postValue := func(recordIndex int) (*anyenc.Value, error) {
+					if recordIndex != 0 {
+						return nil, nil
+					}
+					if docVal != nil {
+						return docVal, nil
+					}
+					doc, fErr := coll.FindId(ctx, u.objectId)
+					if fErr != nil {
+						if errors.Is(fErr, anystore.ErrDocNotFound) {
+							return nil, nil
+						}
+						return nil, fErr
+					}
+					return anyencx.Clone(doc.Value()), nil
+				}
+				ch := &crdt.Change{
+					SpaceId:  s.spaceId,
+					ObjectId: u.objectId,
+					Dataset:  properties.Dataset,
+					ApplySeq: u.seq,
+				}
+				applied := []crdt.AppliedRecord{{
+					Id:        u.objectId,
+					Wrote:     true,
+					LandedOps: u.lops,
+					PostDoc:   docVal,
+				}}
+				ev := subscribe.BuildAppliedEvent(ch, applied, postValue)
+				ev.ApplySeq = u.seq
+				ev.StoreEpoch = epoch
+				return ev, postValue
+			})
+		}
+	}
+	if s.changeSubs.HasSubscribers() {
+		for _, u := range updated {
+			if u.seq > 0 {
+				s.changeSubs.Dispatch(ObjectChange{ObjectId: u.objectId, ApplySeq: u.seq})
+			}
+		}
+	}
 }

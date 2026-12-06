@@ -51,7 +51,8 @@ builder), `commonspace/object/tree/treechangeproto`,
   (`any.type`, required: `ErrTypeRequired`; never a meta id:
   `ErrMetaType`), which contributes the handlers (schema and rules) for
   the datasets it declares, and any number of collections
-  (`any.collections`), which contribute properties only. See
+  (`any.directCollections`, expanded with ancestors into derived `any.collections`),
+  which contribute properties only. See
   docs/data-structure.md § Type and collections.
 - **The per-space `objects` dataset** holds each object's row: membership
   and property values. It is the object index (docs/data-structure.md).

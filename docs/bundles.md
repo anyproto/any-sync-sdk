@@ -196,7 +196,7 @@ uniqueness is the consumer's rule.
 A declaring install is the root plus up to three changes:
 
 1. **Stamp** — one `objects` change on the root: membership
-   (`any.type`; `any.collections` via `$addToSet` per entry, never a
+   (`any.type`; `any.directCollections` via `$addToSet` per entry, never a
    whole-array set), `any.name`, the metadata (`type.xkey` / `layout` /
    `hidden`, or `collection.xkey` / `hidden`) and the `RootProperties`
    seeds as their own op, so a seed a peer cannot resolve drops alone.

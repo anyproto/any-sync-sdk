@@ -1398,7 +1398,8 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 
 		tr := e.sp.tree("colA")
 		putOrderedChange(t, tr, orderedChange{ch: cpSetParentChange("colA", "colA-p2", "colB"), addSeq: 2, orderId: e.ords[1]})
-		putOrderedChange(t, tr, orderedChange{ch: cpRenameChange("colA", "colA-ren", "renamed", 1_700_000_030), addSeq: 3, orderId: e.ords[2]})
+		putOrderedChange(t, tr, orderedChange{ch: cpRenameChange("colA", "colA-ren1", "renamed-1", 1_700_000_030), addSeq: 3, orderId: e.ords[2]})
+		putOrderedChange(t, tr, orderedChange{ch: cpRenameChange("colA", "colA-ren2", "renamed-2", 1_700_000_031), addSeq: 4, orderId: e.ords[3]})
 		obj := e.st.PeekLoaded("colA")
 		require.NotNil(t, obj)
 		tr.Lock()
@@ -1411,8 +1412,8 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		feedMu.Lock()
 		gotFeed := append([]string(nil), feedIds...)
 		feedMu.Unlock()
-		require.Len(t, gotFeed, 5)
-		assert.Equal(t, []string{"colA", "colA"}, gotFeed[:2])
+		require.Len(t, gotFeed, 6)
+		assert.Equal(t, []string{"colA", "colA", "colA"}, gotFeed[:3])
 	})
 
 	t.Run("drained_parent_change_in_batch_syncs", func(t *testing.T) {
@@ -1424,13 +1425,28 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		e.members(3, "colA")
 		require.Equal(t, 3, e.byCollection("colB"))
 
+		var feedMu sync.Mutex
+		var feedIds []string
+		cancelFeed := e.st.SubscribeChanges(func(oc ObjectChange) {
+			feedMu.Lock()
+			feedIds = append(feedIds, oc.ObjectId)
+			feedMu.Unlock()
+		})
+		defer cancelFeed()
+
 		e.parkChange("colA", 2, cpSetParentChange("colA", "colA-p2", "colC"))
-		e.parkChange("colA", 3, cpRenameChange("colA", "colA-ren", "renamed", 1_700_000_030))
+		e.parkChange("colA", 3, cpRenameChange("colA", "colA-ren1", "renamed-1", 1_700_000_030))
+		e.parkChange("colA", 4, cpRenameChange("colA", "colA-ren2", "renamed-2", 1_700_000_031))
 		require.NoError(t, e.st.Drain(ctx))
 
 		assert.Equal(t, "colC", e.st.CollectionParent("colA"))
 		assert.Equal(t, 3, e.byCollection("colC"))
 		assert.Zero(t, e.byCollection("colB"))
+		feedMu.Lock()
+		gotFeed := append([]string(nil), feedIds...)
+		feedMu.Unlock()
+		require.Len(t, gotFeed, 6)
+		assert.Equal(t, []string{"colA", "colA", "colA"}, gotFeed[:3])
 	})
 
 	t.Run("drained_batch_events_not_blocked_by_sync", func(t *testing.T) {

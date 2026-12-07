@@ -557,14 +557,18 @@ type AccountLimits struct {
 	SharedSpaces *SharedSpacesLimits
 }
 
-// StorageLimits is the account's file-storage pool: every file is
-// charged to its uploader, across all spaces. The file nodes account
-// the pool on their own schedule, so a new grant or a finished backup
-// shows some minutes later.
+// StorageLimits is the account's file-storage pool. On shared, personal,
+// and other non-1:1 spaces, every durable file is charged to the space
+// owner's pool regardless of which member uploaded it (files this account
+// uploads as a participant in spaces owned by others do not draw from this
+// pool); on 1:1 spaces, each member's uploads are charged to their own pool.
+// Transferring ownership of a space moves its counted file usage to the new
+// owner. The file nodes account the pool on their own schedule, so a new
+// grant, finished backup, or ownership transfer shows some minutes later.
 type StorageLimits struct {
 	// LimitBytes is the pool's cap; 0 when the network grants none.
 	LimitBytes uint64
-	// UsageBytes is the durable usage across the account's spaces.
+	// UsageBytes is the durable usage charged to this account's pool.
 	UsageBytes uint64
 	// FetchedAt is when the network gave this answer.
 	FetchedAt time.Time

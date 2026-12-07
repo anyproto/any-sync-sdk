@@ -129,14 +129,14 @@ type Object struct {
 	// synchandler-driven Update) must NOT try to re-lock.
 	tree objecttree.ObjectTree
 
-	spaceId string
-	closed  bool
+	spaceId           string
+	closed            bool
+	batchNotifyMore   bool
+	pendingParentSync bool
 	// replaying is true while replayLocked iterates a batch. Read by
 	// the AfterApply hook (same lock) to tell a bulk replay from a
 	// single local write. See Replaying.
-	replaying         bool
-	batchNotifyMore   bool
-	pendingParentSync bool
+	replaying bool
 	// applyGap is set when a change may be in the tree's storage above
 	// the controller's watermark with its apply not committed: a local
 	// write whose AddContent or post-AddContent apply failed, or a

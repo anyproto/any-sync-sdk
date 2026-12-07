@@ -214,7 +214,7 @@ func TestE2E_Collections(t *testing.T) {
 		// refuses mutation.
 		metaProps, err := sp.Collections().Properties(ctx, "collection")
 		require.NoError(t, err)
-		assert.Equal(t, []string{"hidden", "meta", "xkey"}, collSortedPropIds(metaProps))
+		assert.Equal(t, []string{"hidden", "meta", "parentId", "xkey"}, collSortedPropIds(metaProps))
 		_, err = sp.Collections().AddProperty(ctx, "collection", space.PropertyDraft{
 			Name: "X", XKey: "x", Kind: space.PropertyKindString,
 		})

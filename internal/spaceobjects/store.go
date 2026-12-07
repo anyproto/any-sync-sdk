@@ -2306,10 +2306,10 @@ func (s *Store) syncCollectionParentFromRow(ctx context.Context, objectId string
 }
 
 type refinalizedMember struct {
-	postDoc  *anyenc.Value
 	objectId string
-	lops     []crdt.LandedOp
 	seq      uint64
+	lops     []crdt.LandedOp
+	postDoc  *anyenc.Value
 }
 
 func (s *Store) refinalizeCollectionMembers(ctx context.Context, collectionId string) {

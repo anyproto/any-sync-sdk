@@ -811,11 +811,15 @@ func TestPreValidate_ReservedCarrier(t *testing.T) {
 	require.NoError(t, bare.PreValidate(setType(reservedT), nil))
 }
 
-func TestInboundCreate_RefusesUnsetOfNonSyncedScope(t *testing.T) {
+func TestInboundCreate_PermitsUnsetOfNonSyncedScopeForConvergence(t *testing.T) {
 	ctx := context.Background()
 	a := &anyenc.Arena{}
+	h := properties.New(scopedRegistry())
 
 	t.Run("single_path", func(t *testing.T) {
+		require.ErrorIs(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propPin}, nil), nil), properties.ErrScopeMismatch)
+		require.ErrorIs(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propRead}, nil), nil), properties.ErrScopeMismatch)
+
 		ctrl := newPropsController(t, scopedRegistry())
 		res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, true,
 			crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
@@ -823,33 +827,51 @@ func TestInboundCreate_RefusesUnsetOfNonSyncedScope(t *testing.T) {
 			crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, propRead}},
 		))
 		require.NoError(t, err)
-		require.Len(t, res.Rejections, 2)
-		for _, rj := range res.Rejections {
-			assert.ErrorIs(t, rj.Err, properties.ErrScopeMismatch)
-		}
+		assert.Empty(t, res.Rejections)
 		rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
 		require.NotNil(t, rec)
 		assert.Equal(t, "ok", rec.GetString(typeAny, propName))
-		assert.Empty(t, crdt.GetRecordVersion(rec, typeAny, propPin))
-		assert.Empty(t, crdt.GetRecordVersion(rec, typeAny, propRead))
+		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propPin))
+		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propRead))
 	})
 
 	t.Run("multi_field", func(t *testing.T) {
-		ctrl := newPropsController(t, scopedRegistry())
 		multi := a.NewObject()
 		multi.Set(typeAny+"."+propPin, a.NewNull())
 		multi.Set(typeAny+"."+propRating, a.NewNull())
+		require.ErrorIs(t, h.PreValidate(singlePathChange(crdt.OpUnset, nil, multi), nil), properties.ErrScopeMismatch)
+
+		ctrl := newPropsController(t, scopedRegistry())
 		res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, true,
 			crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
 			crdt.Op{Type: crdt.OpUnset, Payload: multi},
 		))
 		require.NoError(t, err)
-		require.Len(t, res.Rejections, 1)
-		assert.ErrorIs(t, res.Rejections[0].Err, properties.ErrScopeMismatch)
+		assert.Empty(t, res.Rejections)
 		rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
 		require.NotNil(t, rec)
-		assert.Empty(t, crdt.GetRecordVersion(rec, typeAny, propPin))
+		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propPin))
 		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propRating))
+	})
+
+	t.Run("derived_still_rejected_inbound", func(t *testing.T) {
+		reg := scopedRegistry()
+		reg.SetScoped(typeAny, "createdAt", schema.KindNumber, schema.ScopeDerived)
+		ctrl := newPropsController(t, reg)
+		multi := a.NewObject()
+		multi.Set(typeAny+".createdAt", a.NewNull())
+		for i, op := range []crdt.Op{
+			{Type: crdt.OpUnset, Path: []string{typeAny, "createdAt"}},
+			{Type: crdt.OpUnset, Payload: multi},
+		} {
+			res, err := ctrl.ApplyChangeWithResult(ctx, makeChange(crdt.VersionId("v"+string(rune('1'+i))), testObjectId, i == 0,
+				crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+				op,
+			))
+			require.NoError(t, err)
+			require.Len(t, res.Rejections, 1)
+			assert.ErrorIs(t, res.Rejections[0].Err, properties.ErrScopeMismatch)
+		}
 	})
 }
 
@@ -972,8 +994,8 @@ func TestPreValidate_UnsetScopeErrorAndOneSegmentMultiField(t *testing.T) {
 		oneCharObj.Set("x.p", a.NewNull())
 		require.ErrorIs(t, properties.New(oneCharReg).PreValidate(singlePathChange(crdt.OpUnset, nil, oneCharObj), nil), properties.ErrScopeMismatch)
 
-		// Inbound / replay applies (BeforeCreate and BeforeModify) stay permissive on broad namespace $unset
-		// (both single-path and multi-field, while still shedding a 2-segment non-synced property key).
+		// Inbound / replay applies (BeforeCreate and BeforeModify) stay permissive on both broad namespace
+		// and 2-segment $unset so cross-tree arrival order and Reindex always converge.
 		for _, upsert := range []bool{true, false} {
 			for _, op := range []crdt.Op{
 				{Type: crdt.OpUnset, Path: []string{tc.typeId}},
@@ -999,6 +1021,7 @@ func TestPreValidate_UnsetScopeErrorAndOneSegmentMultiField(t *testing.T) {
 			mixedPayload := a.NewObject()
 			mixedPayload.Set(tc.typeId, a.NewNull())
 			mixedPayload.Set(tc.typeId+"."+tc.prop, a.NewNull())
+			require.ErrorIs(t, hMixed.PreValidate(singlePathChange(crdt.OpUnset, nil, mixedPayload), nil), properties.ErrScopeMismatch)
 			cm := newPropsController(t, mixedReg)
 			if !upsert {
 				require.NoError(t, cm.ApplyChange(ctx, makeChange("v0", testObjectId, true,
@@ -1009,8 +1032,7 @@ func TestPreValidate_UnsetScopeErrorAndOneSegmentMultiField(t *testing.T) {
 				crdt.Op{Type: crdt.OpUnset, Payload: mixedPayload},
 			))
 			require.NoError(t, merr, tc.typeId)
-			require.Len(t, rm.Rejections, 1, tc.typeId)
-			assert.ErrorIs(t, rm.Rejections[0].Err, properties.ErrScopeMismatch)
+			assert.Empty(t, rm.Rejections, tc.typeId)
 			gotRec := cm.Get(ctx, properties.Dataset, testObjectId)
 			require.NotNil(t, gotRec)
 			assert.Nil(t, gotRec.Get(tc.typeId, "s"))

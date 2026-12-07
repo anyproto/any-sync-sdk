@@ -2,8 +2,12 @@ package spaceimpl
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,10 +172,26 @@ func TestProperties_SyncedUnsetOfNonSyncedScopeRejected(t *testing.T) {
 	multi := a.NewObject()
 	multi.Set(path, a.NewNull())
 
+	// Inbound synced $set on a local property is still shed by validateField.
+	rowBeforeSet, err := sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	resRemoteSet, _, err := obj.Controller().ApplyChangeWithOptions(ctx, crdt.Change{
+		SpaceId: sp.id, ObjectId: objId, Dataset: properties.Dataset,
+		VersionId: crdt.NextVersion(crdt.GetRecordVersion(rowBeforeSet, typeId, pl)), ChangeId: "set-local-remote",
+		Records: []crdt.RecordChange{{Id: objId, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{typeId, pl}, Payload: a.NewString("remote")},
+		}}},
+	}, crdt.ApplyOptions{PreserveCursor: true})
+	require.NoError(t, err)
+	assert.Len(t, resRemoteSet.Rejections, 1)
+	rowAfterSet, err := sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	assert.Equal(t, "mine", rowAfterSet.GetString(typeId, pl))
+
+	// Inbound 2-segment $unset stays permissive so cross-tree arrival order and Reindex converge.
 	for i, op := range []crdt.Op{
 		{Type: crdt.OpUnset, Path: []string{typeId, pl}},
 		{Type: crdt.OpUnset, Payload: multi},
-		{Type: crdt.OpSet, Path: []string{typeId, pl}, Payload: a.NewString("remote")},
 	} {
 		rowBefore, gerr := sp.Objects().Get(ctx, objId)
 		require.NoError(t, gerr)
@@ -182,11 +202,11 @@ func TestProperties_SyncedUnsetOfNonSyncedScopeRejected(t *testing.T) {
 			Records: []crdt.RecordChange{{Id: objId, Ops: []crdt.Op{op}}},
 		}, crdt.ApplyOptions{PreserveCursor: true})
 		require.NoError(t, aerr)
-		assert.Len(t, res.Rejections, 1)
-		rowAfter, gerr := sp.Objects().Get(ctx, objId)
-		require.NoError(t, gerr)
-		assert.Equal(t, "mine", rowAfter.GetString(typeId, pl))
+		assert.Empty(t, res.Rejections)
 	}
+
+	_, err = sp.Properties().Set(ctx, objId, typeId, map[string]any{pl: "mine"})
+	require.NoError(t, err)
 
 	inj, err := obj.InjectedSet(ctx, crdt.Change{
 		Dataset: properties.Dataset, VersionId: "~!!#,",
@@ -205,15 +225,22 @@ func TestProperties_SyncedUnsetOfNonSyncedScopeRejected(t *testing.T) {
 		}}},
 	}, crdt.ApplyOptions{PreserveCursor: true})
 	require.NoError(t, err)
-	assert.Len(t, resAcc.Rejections, 1)
-	rowAcc, err := sp.Objects().Get(ctx, objId)
+	assert.Empty(t, resAcc.Rejections)
+
+	inj, err = obj.InjectedSet(ctx, crdt.Change{
+		Dataset: properties.Dataset, VersionId: crdt.NextVersion(crdt.NextVersion("~!!#,")),
+		Records: []crdt.RecordChange{{Id: objId, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{typeId, pa}, Payload: a.NewString("acct")},
+		}}},
+	})
 	require.NoError(t, err)
-	assert.Equal(t, "acct", rowAcc.GetString(typeId, pa))
+	require.Empty(t, inj.Rejections)
 
 	// Broad namespace $unset on a mixed-scope type is refused on local writes,
 	// preserving both device-local and account-scoped values.
 	cancelNil := sp.Changes().Subscribe(nil)
-	defer cancelNil()
+	cancelNil()
+	cancelNil()
 	for _, op := range []space.Op{
 		{Type: space.OpUnset, Path: typeId},
 		{Type: space.OpUnset, Value: map[string]any{typeId: nil}},
@@ -317,4 +344,146 @@ func TestSpacesyncCatchup_SkipsSettingsTreeWithoutUpgradeMark(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, h.UpgradeMarkedObjects)
 	assert.False(t, h.NeedsClientUpgrade())
+}
+
+func TestProperties_LocalUnsetRefusalMatrixAndLowestPropId(t *testing.T) {
+	ctx := context.Background()
+	sp, _ := newOfflineSpace(t)
+	typeId, err := sp.Types().Create(ctx, space.TypeCreateParams{Name: "T"})
+	require.NoError(t, err)
+	ps, err := sp.Types().AddProperty(ctx, typeId, space.PropertyDraft{Name: "PS", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	pl, err := sp.Types().AddProperty(ctx, typeId, space.PropertyDraft{Name: "PL", Kind: space.PropertyKindString, Scope: space.ScopeLocal})
+	require.NoError(t, err)
+	pa, err := sp.Types().AddProperty(ctx, typeId, space.PropertyDraft{Name: "PA", Kind: space.PropertyKindString, Scope: space.ScopeAccount})
+	require.NoError(t, err)
+
+	readRow := func(objId string) *anyenc.Value {
+		coll, cerr := sp.store.SharedObjects(ctx)
+		require.NoError(t, cerr)
+		doc, ferr := coll.FindId(ctx, objId)
+		require.NoError(t, ferr)
+		return doc.Value()
+	}
+	newObj := func() string {
+		objId, cerr := sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typeId})
+		require.NoError(t, cerr)
+		_, cerr = sp.Properties().Set(ctx, objId, typeId, map[string]any{ps: "shared"})
+		require.NoError(t, cerr)
+		_, cerr = sp.Properties().Set(ctx, objId, typeId, map[string]any{pl: "mine"})
+		require.NoError(t, cerr)
+		obj, gerr := sp.store.Get(ctx, objId)
+		require.NoError(t, gerr)
+		a := &anyenc.Arena{}
+		res, ierr := obj.InjectedSet(ctx, crdt.Change{
+			Dataset:   properties.Dataset,
+			VersionId: crdt.NextVersion(crdt.GetRecordVersion(readRow(objId), typeId, pl)),
+			Records:   []crdt.RecordChange{{Id: objId, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{typeId, pa}, Payload: a.NewString("acct")}}}},
+		})
+		require.NoError(t, ierr)
+		require.Empty(t, res.Rejections)
+		return objId
+	}
+	snapState := func(objId string) string {
+		obj, gerr := sp.store.Get(ctx, objId)
+		require.NoError(t, gerr)
+		tr := obj.Tree()
+		tr.Lock()
+		heads := append([]string(nil), tr.Heads()...)
+		tr.Unlock()
+		sort.Strings(heads)
+		g, _ := readRow(objId).GoType().(map[string]any)
+		delete(g, crdt.ApplySeqField)
+		b, merr := json.Marshal(g)
+		require.NoError(t, merr)
+		return strings.Join(heads, ",") + " " + string(b)
+	}
+
+	descOp := space.Op{Type: space.OpSet, Path: anytype.TypeId + ".description", Value: "d"}
+	forms := []struct {
+		name      string
+		wantScope bool
+		ops       []space.Op
+	}{
+		{"desc_only", false, []space.Op{descOp}},
+		{"unset_ns_path", true, []space.Op{{Type: space.OpUnset, Path: typeId}}},
+		{"unset_ns_multi", true, []space.Op{{Type: space.OpUnset, Value: map[string]any{typeId: true}}}},
+		{"unset_ns_and_ps", true, []space.Op{{Type: space.OpUnset, Value: map[string]any{typeId: true, typeId + "." + ps: true}}}},
+		{"unset_ns_and_desc", true, []space.Op{{Type: space.OpUnset, Value: map[string]any{typeId: true, anytype.TypeId + ".description": true}}}},
+		{"desc_then_unset_ns", true, []space.Op{descOp, {Type: space.OpUnset, Path: typeId}}},
+		{"unset_ns_then_desc", true, []space.Op{{Type: space.OpUnset, Path: typeId}, descOp}},
+		{"unset_seg2_local", true, []space.Op{{Type: space.OpUnset, Path: typeId + "." + pl}}},
+		{"unset_seg2_acct_multi", true, []space.Op{{Type: space.OpUnset, Value: map[string]any{typeId + "." + pa: true}}}},
+		{"unset_seg2_derived", true, []space.Op{{Type: space.OpUnset, Path: anytype.TypeId + ".createdAt"}}},
+		{"set_ns_null", false, []space.Op{{Type: space.OpSet, Path: typeId, Value: nil}}},
+		{"unset_root_string", false, []space.Op{{Type: space.OpUnset, Value: typeId}}},
+	}
+	entries := []string{"modify", "modify-upsert", "two-records", "many-op-last", "many-op-first"}
+	for _, form := range forms {
+		for _, entry := range entries {
+			objId := newObj()
+			before := snapState(objId)
+			batch := func(ops []space.Op, upsert bool) space.ModifyBatch {
+				return space.ModifyBatch{
+					ObjectId: objId, Dataset: properties.Dataset,
+					Records: []space.RecordModify{{Id: objId, Upsert: upsert, Ops: ops}},
+				}
+			}
+			var merr error
+			switch entry {
+			case "modify":
+				_, merr = sp.Modify(ctx, batch(form.ops, false))
+			case "modify-upsert":
+				_, merr = sp.Modify(ctx, batch(form.ops, true))
+			case "two-records":
+				b := batch([]space.Op{descOp}, false)
+				b.Records = append(b.Records, space.RecordModify{Id: objId, Ops: form.ops})
+				_, merr = sp.Modify(ctx, b)
+			case "many-op-last":
+				_, merr = sp.ModifyMany(ctx, []space.ModifyBatch{batch([]space.Op{descOp}, false), batch(form.ops, false)})
+			case "many-op-first":
+				_, merr = sp.ModifyMany(ctx, []space.ModifyBatch{batch(form.ops, false), batch([]space.Op{descOp}, false)})
+			}
+			after := snapState(objId)
+			if form.wantScope {
+				require.ErrorIs(t, merr, properties.ErrScopeMismatch, "%s/%s", form.name, entry)
+				row := readRow(objId)
+				assert.Equal(t, "mine", row.GetString(typeId, pl), "%s/%s", form.name, entry)
+				assert.Equal(t, "acct", row.GetString(typeId, pa), "%s/%s", form.name, entry)
+			}
+			if merr == nil {
+				continue
+			}
+			if entry == "many-op-last" && form.name != "unset_root_string" {
+				assert.NotEqual(t, before, after, "%s/%s", form.name, entry)
+				continue
+			}
+			assert.Equal(t, before, after, "%s/%s", form.name, entry)
+		}
+	}
+
+	// Lowest qualifying PropId is reported deterministically across repeated checks.
+	tLow, err := sp.Types().Create(ctx, space.TypeCreateParams{Name: "TLow"})
+	require.NoError(t, err)
+	var qual []string
+	for i, sc := range []space.Scope{space.ScopeSynced, space.ScopeAccount, space.ScopeLocal, space.ScopeAccount, space.ScopeLocal} {
+		pid, aerr := sp.Types().AddProperty(ctx, tLow, space.PropertyDraft{Name: fmt.Sprintf("P%d", i), Kind: space.PropertyKindString, Scope: sc})
+		require.NoError(t, aerr)
+		if sc != space.ScopeSynced {
+			qual = append(qual, pid)
+		}
+	}
+	sort.Strings(qual)
+	lowObj, err := sp.Objects().Create(ctx, space.CreateObjectOpts{Type: tLow})
+	require.NoError(t, err)
+	for range 50 {
+		_, merr := sp.Modify(ctx, space.ModifyBatch{
+			ObjectId: lowObj, Dataset: properties.Dataset,
+			Records: []space.RecordModify{{Id: lowObj, Ops: []space.Op{{Type: space.OpUnset, Path: tLow}}}},
+		})
+		require.ErrorIs(t, merr, properties.ErrScopeMismatch)
+		var ve *properties.ValidationError
+		require.True(t, errors.As(merr, &ve))
+		assert.Equal(t, qual[0], ve.PropId)
+	}
 }

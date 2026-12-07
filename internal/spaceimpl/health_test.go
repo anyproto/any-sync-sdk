@@ -210,34 +210,23 @@ func TestProperties_SyncedUnsetOfNonSyncedScopeRejected(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "acct", rowAcc.GetString(typeId, pa))
 
-	// Broad namespace $unset on a mixed-scope type is refused locally and dropped inbound,
+	// Broad namespace $unset on a mixed-scope type is refused on local writes,
 	// preserving both device-local and account-scoped values.
+	cancelNil := sp.Changes().Subscribe(nil)
+	defer cancelNil()
 	for _, op := range []space.Op{
 		{Type: space.OpUnset, Path: typeId},
 		{Type: space.OpUnset, Value: map[string]any{typeId: nil}},
 	} {
 		require.ErrorIs(t, unset(op), properties.ErrScopeMismatch)
 	}
-	multiBroad := a.NewObject()
-	multiBroad.Set(typeId, a.NewNull())
-	for i, op := range []crdt.Op{
-		{Type: crdt.OpUnset, Path: []string{typeId}},
-		{Type: crdt.OpUnset, Payload: multiBroad},
-	} {
-		resBroad, _, berr := obj.Controller().ApplyChangeWithOptions(ctx, crdt.Change{
-			SpaceId: sp.id, ObjectId: objId, Dataset: properties.Dataset,
-			VersionId: crdt.NextVersion("~!!#-"), ChangeId: "unset-broad-" + string(rune('a'+i)),
-			Records: []crdt.RecordChange{{Id: objId, Ops: []crdt.Op{op}}},
-		}, crdt.ApplyOptions{PreserveCursor: true})
-		require.NoError(t, berr)
-		assert.Len(t, resBroad.Rejections, 1)
-		rowBroad, gerr := sp.Objects().Get(ctx, objId)
-		require.NoError(t, gerr)
-		assert.Equal(t, "mine", rowBroad.GetString(typeId, pl))
-		assert.Equal(t, "acct", rowBroad.GetString(typeId, pa))
-	}
+	rowBroad, err := sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	assert.Equal(t, "mine", rowBroad.GetString(typeId, pl))
+	assert.Equal(t, "acct", rowBroad.GetString(typeId, pa))
 
-	// Synced-only collection/type namespace $unset continues to clear the namespace cleanly.
+	// Synced-only collection namespace $unset clears the namespace, and adding a local property afterwards
+	// does not resurrect the cleared synced value on Reindex (inbound/replay stays convergent).
 	syncColId, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "SyncedTag"})
 	require.NoError(t, err)
 	tagProp, err := sp.Collections().AddProperty(ctx, syncColId, space.PropertyDraft{Name: "MovedAt", Kind: space.PropertyKindString})
@@ -250,6 +239,17 @@ func TestProperties_SyncedUnsetOfNonSyncedScopeRejected(t *testing.T) {
 	rowCleared, err := sp.Objects().Get(ctx, objId)
 	require.NoError(t, err)
 	assert.Nil(t, rowCleared.Get(syncColId))
+
+	lateLocal, err := sp.Collections().AddProperty(ctx, syncColId, space.PropertyDraft{Name: "PinTag", Kind: space.PropertyKindString, Scope: space.ScopeLocal})
+	require.NoError(t, err)
+	require.ErrorIs(t, unset(space.Op{Type: space.OpUnset, Path: syncColId}), properties.ErrScopeMismatch)
+	_, err = sp.Properties().Set(ctx, objId, syncColId, map[string]any{lateLocal: "local-keep"})
+	require.NoError(t, err)
+	require.NoError(t, sp.store.Reindex(ctx, objId))
+	rowReindexed, err := sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	assert.Nil(t, rowReindexed.Get(syncColId, tagProp), "rebuild must keep historical broad unset convergent after local prop is added")
+	assert.Equal(t, "local-keep", rowReindexed.GetString(syncColId, lateLocal))
 }
 
 func TestSpacesyncCatchup_SkipsSettingsTreeWithoutUpgradeMark(t *testing.T) {

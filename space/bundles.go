@@ -96,22 +96,6 @@ type EnsureBundleRequest struct {
 	// another device.
 	NewRoot func(ctx context.Context) (rootId string, err error)
 
-	// DerivedRoot installs the bundle on its CANONICAL DERIVED root —
-	// derived from the bundle id, so every device computes the same
-	// root id with zero communication and concurrent installs cannot
-	// fork. Ensure derives the root itself (NewRoot must be nil) and
-	// stamps its membership (RootType / RootCollections).
-	//
-	// Two consequences, both permanent: the install can never be
-	// uninstalled (derived trees are not deletable, so a dead-winner
-	// reinstall is impossible), and a claimed canonical root always
-	// wins the registry — see BundlesAPI.Ensure. The EXCEPTION, not
-	// the default: bundles exist so a converged install does not need
-	// a derived object, and the registry resolves created-root forks.
-	// Derive only when a fork would be unmergeable — chat-like content,
-	// above all the 1-1 general chat, where the convergence gate cannot
-	// work — never for anything a user may remove or for id convenience.
-	//
 	// RootType is the type of the root Ensure mints — required on a
 	// derived root that declares nothing (every object has a type),
 	// written with its name in the root's first change and, on a later
@@ -204,9 +188,25 @@ type EnsureBundleRequest struct {
 	// listed type is one a client may set on other objects, granting
 	// them the bundle's collections; a root that is a definition other
 	// objects use (a page, a wiki) stays listed.
-	Layout      map[string]any
+	Layout map[string]any
+	Hidden bool
+
+	// DerivedRoot installs the bundle on its CANONICAL DERIVED root —
+	// derived from the bundle id, so every device computes the same
+	// root id with zero communication and concurrent installs cannot
+	// fork. Ensure derives the root itself (NewRoot must be nil) and
+	// stamps its membership (RootType / RootCollections).
+	//
+	// Two consequences, both permanent: the install can never be
+	// uninstalled (derived trees are not deletable, so a dead-winner
+	// reinstall is impossible), and a claimed canonical root always
+	// wins the registry — see BundlesAPI.Ensure. The EXCEPTION, not
+	// the default: bundles exist so a converged install does not need
+	// a derived object, and the registry resolves created-root forks.
+	// Derive only when a fork would be unmergeable — chat-like content,
+	// above all the 1-1 general chat, where the convergence gate cannot
+	// work — never for anything a user may remove or for id convenience.
 	DerivedRoot bool
-	Hidden      bool
 
 	// Collection makes the declaration a COLLECTION instead of a type:
 	// the root carries `__collection__` in `any.type`, its handle and

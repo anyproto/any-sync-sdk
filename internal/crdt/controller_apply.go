@@ -488,10 +488,10 @@ func (c *Controller) commitChangeMeta(txCtx context.Context, in metaCommitIn, re
 				return fmt.Errorf("crdt: persist meta: %w", err)
 			}
 		}
+		*in.committed = true
 		if err := in.tx.Commit(); err != nil {
 			return fmt.Errorf("crdt: commit: %w", err)
 		}
-		*in.committed = true
 		c.touchedVersions = nextHV
 		if needUVMark {
 			c.recordUpgradeMark(in.ch.Dataset, in.regFV)

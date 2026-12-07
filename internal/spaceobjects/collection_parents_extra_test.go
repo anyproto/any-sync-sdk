@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -765,7 +765,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 						for _, elem := range op.Payload.GetArray() {
 							opsColls = append(opsColls, string(elem.GetStringBytes()))
 						}
-						sort.Strings(opsColls)
+						slices.Sort(opsColls)
 					}
 				}
 			}

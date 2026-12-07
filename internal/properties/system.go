@@ -1166,12 +1166,12 @@ func NormalizeChange(ch *crdt.Change) (out crdt.Change, changed bool) {
 				continue
 			}
 			if !recordsCopied {
-				out.Records = append([]crdt.RecordChange(nil), out.Records...)
+				out.Records = slices.Clone(out.Records)
 				rc = &out.Records[ri]
 				recordsCopied = true
 			}
 			if !opsCopied {
-				rc.Ops = append([]crdt.Op(nil), rc.Ops...)
+				rc.Ops = slices.Clone(rc.Ops)
 				opsCopied = true
 			}
 			rc.Ops[oi] = normOp
@@ -1183,8 +1183,7 @@ func NormalizeChange(ch *crdt.Change) (out crdt.Change, changed bool) {
 
 func normalizeLegacyCollectionOp(allocArena func() *anyenc.Arena, op crdt.Op) (outOp crdt.Op, changed bool) {
 	if len(op.Path) >= 2 && op.Path[0] == anytype.TypeId && op.Path[1] == anytype.FieldCollections {
-		nextPath := make([]string, len(op.Path))
-		copy(nextPath, op.Path)
+		nextPath := slices.Clone(op.Path)
 		nextPath[1] = anytype.FieldDirectCollections
 		op.Path = nextPath
 		return op, true

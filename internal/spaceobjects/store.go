@@ -2172,9 +2172,7 @@ func (s *Store) initCollectionParents(ctx context.Context) {
 				fallback[cid] = ap
 			}
 		}
-		for cid, lp := range parents {
-			fallback[cid] = lp
-		}
+		maps.Copy(fallback, parents)
 		s.collectionParentsMu.Lock()
 		s.collectionParents = fallback
 		s.collectionParentsMu.Unlock()
@@ -2245,12 +2243,7 @@ func (s *Store) initCollectionParents(ctx context.Context) {
 	if len(needSet) == 0 {
 		return
 	}
-	need := make([]string, 0, len(needSet))
-	for cid := range needSet {
-		need = append(need, cid)
-	}
-	sort.Strings(need)
-	for _, cid := range need {
+	for _, cid := range slices.Sorted(maps.Keys(needSet)) {
 		s.refinalizeCollectionMembersLocked(ctx, cid)
 	}
 }
@@ -2313,10 +2306,10 @@ func (s *Store) syncCollectionParentFromRow(ctx context.Context, objectId string
 }
 
 type refinalizedMember struct {
-	objectId string
-	seq      uint64
-	lops     []crdt.LandedOp
 	postDoc  *anyenc.Value
+	objectId string
+	lops     []crdt.LandedOp
+	seq      uint64
 }
 
 func (s *Store) refinalizeCollectionMembers(ctx context.Context, collectionId string) {
@@ -2386,7 +2379,7 @@ func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectio
 		s.finishEmptyMemberPassTx(tx, metaColl, ack)
 		return
 	}
-	sort.Strings(memberIds)
+	slices.Sort(memberIds)
 
 	const refinalizeChunk = 500
 	for start := 0; start < len(memberIds); start += refinalizeChunk {

@@ -162,13 +162,13 @@ type FileStatus struct {
 	FileId   string
 	ObjectId string
 	State    FileSyncState
-	// Cached reports a complete local copy (inline always true).
-	Cached bool
+	// LastErr is the last background-attempt failure ("" when none).
+	LastErr string
 	// Attempts counts failed background attempts since the last
 	// success/enqueue; 0 when no work is pending.
 	Attempts int
-	// LastErr is the last background-attempt failure ("" when none).
-	LastErr string
+	// Cached reports a complete local copy (inline always true).
+	Cached bool
 }
 
 // FileStats are per-space aggregate counts.
@@ -224,6 +224,15 @@ type FileInfo struct {
 	// RootCid is the content address of the encrypted file. Empty for
 	// inline-tier files (which live inside the row itself).
 	RootCid string
+	// Name is the user-facing file name (member-only; empty without
+	// the space key).
+	Name string
+	// Mime is the content-type hint (member-only).
+	Mime string
+	// Variant/VariantOf tag alternate representations (member-only;
+	// empty for originals and keyless readers).
+	Variant   Variant
+	VariantOf string
 	// Size is the plaintext byte size.
 	Size int64
 	// Inline reports the inline tier (no RootCid, no backup needed).
@@ -232,15 +241,6 @@ type FileInfo struct {
 	// verified custody receipt is recorded on the row). Inline files
 	// are durable by construction.
 	Durable bool
-	// Name is the user-facing file name (member-only; empty without
-	// the space key).
-	Name string
-	// Mime is the content-type hint (member-only).
-	Mime string
 	// Cached reports a complete local copy (always true for inline).
 	Cached bool
-	// Variant/VariantOf tag alternate representations (member-only;
-	// empty for originals and keyless readers).
-	Variant   Variant
-	VariantOf string
 }

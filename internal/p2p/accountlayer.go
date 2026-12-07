@@ -72,28 +72,28 @@ type accountEntry struct {
 // Siblings are global peers of every space, so they need no space row;
 // a fresh device with nothing but the mnemonic finds them the same way.
 type accountLayer struct {
-	keys     *account.Keys
-	client   accountClient
-	insecure bool
-	path     string
+	keys   *account.Keys
+	client accountClient
+	path   string
 
-	mu    sync.Mutex
 	peers map[string]accountEntry
 	// last is the newest record this device decoded (or loaded from
 	// disk): the base every publish merges onto, so an answer that is
 	// missing or unreadable never drops a sibling the account knows.
 	last          *account.Record
-	lastRead      time.Time
 	wake          chan struct{}
+	lastErr       string
+	lastRead      time.Time
 	lastOK        time.Time
 	lastPublished time.Time
-	lastErr       string
-	ownEntry      bool
+	unknown       unknownBudget
 	ahead         time.Duration
 	failures      int
+	mu            sync.Mutex
+	insecure      bool
+	ownEntry      bool
 	newerLogged   bool
 	skewLogged    bool
-	unknown       unknownBudget
 }
 
 // accountClient is the slice of account.Client the layer uses.
@@ -557,10 +557,10 @@ func validRelay(raw string, insecure bool) error {
 // check. A flood of fresh ids cannot starve a genuine sibling for more
 // than a window.
 type unknownBudget struct {
-	mu       sync.Mutex
 	inflight map[string]time.Time
 	seen     map[string]time.Time
 	denied   map[string]time.Time
+	mu       sync.Mutex
 }
 
 // allow admits one attempt by an unknown peer id.

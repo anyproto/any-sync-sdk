@@ -24,15 +24,13 @@ import (
 // persisting each before it's used — so every byte this reader
 // returns came from a cid-verified block.
 type dagReader struct {
-	ctx    context.Context
-	getter ipld.NodeGetter
-	root   cid.Cid
-
-	size int64
-	pos  int64
-
+	ctx      context.Context
+	getter   ipld.NodeGetter
+	root     cid.Cid
 	interior map[cid.Cid]*interiorNode
 	leaf     []byte
+	size     int64
+	pos      int64
 	leafOff  int64
 }
 

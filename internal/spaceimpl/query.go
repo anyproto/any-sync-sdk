@@ -35,9 +35,6 @@ type queryImpl struct {
 	store    *spaceobjects.Store
 	objectId string
 	dataset  string
-	// allObjects reads a shared dataset across every object that holds
-	// it (Space.QueryDataset); objectId is unused.
-	allObjects bool
 	// rows bounds a per-object read to the object's key range. Set when
 	// the collection is resolved, from the controller that supplies it:
 	// the catalog may no longer call the dataset shared while a resident
@@ -50,10 +47,13 @@ type queryImpl struct {
 	// them in the same path as any other read error.
 	filter   query.Filter
 	sort     query.Sort
+	parseErr error
 	limit    uint
 	offset   uint
-	opts     space.ProjectionOpts
-	parseErr error
+	// allObjects reads a shared dataset across every object that holds
+	// it (Space.QueryDataset); objectId is unused.
+	allObjects bool
+	opts       space.ProjectionOpts
 }
 
 func newQuery(store *spaceobjects.Store, objectId, dataset string) *queryImpl {

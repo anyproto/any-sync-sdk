@@ -60,21 +60,6 @@ type SpaceInfo struct {
 	Name        string
 	Description string
 	IconCID     string
-	Status      Status
-	// OwnRole is this account's ACL permission in the space, mirrored
-	// from ACL state onto the tech-space row by the per-space ACL
-	// mirror (same trigger model as PushKeys: one pass at space load
-	// plus a kick per applied ACL record). PermissionNone until the
-	// mirror first runs — notably on rows whose space was never loaded
-	// by this device — so treat "none" on an active space as
-	// "unknown yet", not a verdict; Space.Members().Me stays the
-	// authoritative per-space read.
-	//
-	// For a 1-1 (SpaceTypeOneToOne) space the ACL owner is the
-	// synthetic shared key, so both participants mirror the role the
-	// ACL actually grants them — never PermissionOwner.
-	OwnRole   Permission
-	CreatedAt time.Time
 	// Settings is the account-private, client-owned per-space settings
 	// object: free-form keys with scalar values (string / float64 /
 	// bool — numbers decode as float64, JSON semantics). Written per
@@ -89,7 +74,22 @@ type SpaceInfo struct {
 	// § "Space Index"). Nil until the per-space mirror has run —
 	// notably on a joiner whose access is still pending (no read key
 	// yet) and on rows whose space was never loaded by this device.
-	PushKeys *PushKeys
+	PushKeys  *PushKeys
+	CreatedAt time.Time
+	Status    Status
+	// OwnRole is this account's ACL permission in the space, mirrored
+	// from ACL state onto the tech-space row by the per-space ACL
+	// mirror (same trigger model as PushKeys: one pass at space load
+	// plus a kick per applied ACL record). PermissionNone until the
+	// mirror first runs — notably on rows whose space was never loaded
+	// by this device — so treat "none" on an active space as
+	// "unknown yet", not a verdict; Space.Members().Me stays the
+	// authoritative per-space read.
+	//
+	// For a 1-1 (SpaceTypeOneToOne) space the ACL owner is the
+	// synthetic shared key, so both participants mirror the role the
+	// ACL actually grants them — never PermissionOwner.
+	OwnRole Permission
 	// Derived marks a space created by the account's own
 	// Service.Derive — Delete refuses it (see ErrIsDerivedSpace).
 	// Always false on created / joined / tracked / 1-1 spaces.

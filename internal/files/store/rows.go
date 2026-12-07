@@ -9,10 +9,10 @@ import "sync"
 // two handles can never diverge on the bitmap and a mutation (offload,
 // delete) is immediately visible to open handles.
 type rowState struct {
-	mu     sync.Mutex
-	loaded bool
 	state  string // StatePartial / StateComplete / StateOffload / stateGone
 	have   bitmap
+	mu     sync.Mutex
+	loaded bool
 }
 
 // stateGone marks a row deleted while referenced — never persisted.

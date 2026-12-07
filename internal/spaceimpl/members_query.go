@@ -22,9 +22,9 @@ type membersQuery struct {
 
 	filter   query.Filter
 	sort     query.Sort
+	parseErr error
 	limit    uint
 	offset   uint
-	parseErr error
 }
 
 func newMembersQuery(api *membersAPI) *membersQuery { return &membersQuery{api: api} }

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -391,7 +391,7 @@ func TestProperties_LocalUnsetRefusalMatrixAndLowestPropId(t *testing.T) {
 		tr.Lock()
 		heads := append([]string(nil), tr.Heads()...)
 		tr.Unlock()
-		sort.Strings(heads)
+		slices.Sort(heads)
 		g, _ := readRow(objId).GoType().(map[string]any)
 		delete(g, crdt.ApplySeqField)
 		b, merr := json.Marshal(g)
@@ -473,7 +473,7 @@ func TestProperties_LocalUnsetRefusalMatrixAndLowestPropId(t *testing.T) {
 			qual = append(qual, pid)
 		}
 	}
-	sort.Strings(qual)
+	slices.Sort(qual)
 	lowObj, err := sp.Objects().Create(ctx, space.CreateObjectOpts{Type: tLow})
 	require.NoError(t, err)
 	for range 50 {

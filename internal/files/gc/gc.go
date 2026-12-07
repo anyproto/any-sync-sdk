@@ -214,16 +214,16 @@ func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err erro
 
 // sweepAction is one planned safety-GC mutation.
 type sweepAction struct {
-	spaceId   string
-	root      cid.Cid
-	deadRefs  []string // refs whose rows are gone → prune
-	remove    bool     // unreferenced past grace → delete the CAR + row
-	stalePart bool     // durable partial past TTL → offload
+	spaceId  string
+	root     cid.Cid
+	deadRefs []string // refs whose rows are gone → prune
 	// intents is set (instead of remove) for an unreferenced CAR
 	// carrying attach-intent markers past grace: resolve each owner's
 	// rows and re-link the crash-orphaned ones or, when no owner has a
 	// row, clear the markers and delete the CAR.
-	intents []store.Intent
+	intents   []store.Intent
+	remove    bool // unreferenced past grace → delete the CAR + row
+	stalePart bool // durable partial past TTL → offload
 }
 
 // Sweep is the automatic safety pass: prune refs whose rows are gone,

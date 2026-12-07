@@ -111,7 +111,7 @@ type EnsureBundleRequest struct {
 	// Derive only when a fork would be unmergeable — chat-like content,
 	// above all the 1-1 general chat, where the convergence gate cannot
 	// work — never for anything a user may remove or for id convenience.
-	DerivedRoot bool
+	//
 	// RootType is the type of the root Ensure mints — required on a
 	// derived root that declares nothing (every object has a type),
 	// written with its name in the root's first change and, on a later
@@ -204,8 +204,9 @@ type EnsureBundleRequest struct {
 	// listed type is one a client may set on other objects, granting
 	// them the bundle's collections; a root that is a definition other
 	// objects use (a page, a wiki) stays listed.
-	Layout map[string]any
-	Hidden bool
+	Layout      map[string]any
+	DerivedRoot bool
+	Hidden      bool
 
 	// Collection makes the declaration a COLLECTION instead of a type:
 	// the root carries `__collection__` in `any.type`, its handle and

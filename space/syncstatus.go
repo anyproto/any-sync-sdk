@@ -97,14 +97,14 @@ func (s P2PState) String() string {
 //     GlobalPeers as one state.
 type SpaceSyncStatus struct {
 	SpaceId      string
-	State        SyncState
+	LastSyncedAt time.Time
 	Synced       int
 	Total        int
 	NetworkPeers int
 	LocalPeers   int
 	GlobalPeers  int
+	State        SyncState
 	P2P          P2PState
-	LastSyncedAt time.Time
 }
 
 // ObjectSyncStatus is the per-object sync state. Returned by
@@ -114,8 +114,8 @@ type SpaceSyncStatus struct {
 // matches the request (or the tracked id for an event).
 type ObjectSyncStatus struct {
 	ObjectId   string
-	State      SyncState
 	LastSyncAt time.Time
+	State      SyncState
 }
 
 // SyncStatusAPI exposes per-space sync state and per-object

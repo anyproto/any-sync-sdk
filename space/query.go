@@ -115,11 +115,11 @@ type QueryOpts struct {
 // the committed space watermark of that snapshot read.
 type QueryResult struct {
 	Initial    []*anyenc.Value
-	Total      int               // -1 unless QueryOpts.IncludeTotal=true
-	HasNext    bool              // true when offset+len(Initial) < Total; always false when Total is unknown
-	ApplySeq   uint64            // committed space applySeq watermark of Initial
 	StoreEpoch string            // per-space rebuild epoch for ApplySeq
 	Sub        QuerySubscription // nil for Snapshot
+	Total      int               // -1 unless QueryOpts.IncludeTotal=true
+	ApplySeq   uint64            // committed space applySeq watermark of Initial
+	HasNext    bool              // true when offset+len(Initial) < Total; always false when Total is unknown
 }
 
 // Iterator streams query results. Usage:

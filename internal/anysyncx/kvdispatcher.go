@@ -2,6 +2,7 @@ package anysyncx
 
 import (
 	"context"
+	"slices"
 	"sync"
 
 	"github.com/anyproto/any-sync/app"
@@ -54,11 +55,8 @@ func (a *App) OnKeyValues(spaceId string, h KeyValueHandler) (cancel func()) {
 			a.kvMu.Lock()
 			defer a.kvMu.Unlock()
 			regs := a.kvHandlers[spaceId]
-			for i, r := range regs {
-				if r == reg {
-					a.kvHandlers[spaceId] = append(regs[:i], regs[i+1:]...)
-					break
-				}
+			if i := slices.Index(regs, reg); i >= 0 {
+				a.kvHandlers[spaceId] = slices.Delete(regs, i, i+1)
 			}
 		})
 	}
@@ -68,7 +66,7 @@ type kvHandlerReg struct{ h KeyValueHandler }
 
 func (a *App) dispatchKeyValues(spaceId string, decryptor keyvaluestorage.Decryptor, kvs []innerstorage.KeyValue) {
 	a.kvMu.RLock()
-	regs := append([]*kvHandlerReg(nil), a.kvHandlers[spaceId]...)
+	regs := slices.Clone(a.kvHandlers[spaceId])
 	a.kvMu.RUnlock()
 	for _, r := range regs {
 		r.h(decryptor, kvs)

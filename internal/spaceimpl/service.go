@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -348,10 +349,7 @@ func (s *Service) SetDatasetVersions(v map[string]int) {
 		s.datasetVersions = nil
 		return
 	}
-	s.datasetVersions = make(map[string]int, len(v))
-	for k, ver := range v {
-		s.datasetVersions[k] = ver
-	}
+	s.datasetVersions = maps.Clone(v)
 }
 
 // filesStore returns the local payload store (nil-safe accessor for
@@ -2464,10 +2462,7 @@ func (s *Service) Close(_ context.Context) error {
 // in-flight applies.
 func (s *Service) closeStores() {
 	s.mu.Lock()
-	stores := make(map[string]*spaceobjects.Store, len(s.stores))
-	for id, st := range s.stores {
-		stores[id] = st
-	}
+	stores := maps.Clone(s.stores)
 	s.mu.Unlock()
 	var wg sync.WaitGroup
 	for id, st := range stores {

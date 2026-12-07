@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"sync"
 	"time"
@@ -107,21 +108,20 @@ const statusSaveDelay = 2 * time.Second
 // device that was offline for weeks resumes with the right tiers
 // instead of dialing every stale peer at boot.
 type StatusBook struct {
-	path string
-	th   Thresholds
-	now  func() time.Time
-
-	mu        sync.Mutex
-	peers     map[string]PeerRecord
-	dirty     bool
-	saveTimer *time.Timer
-	closed    bool
+	path  string
+	now   func() time.Time
+	peers map[string]PeerRecord
 	// onAdvance fires (outside the lock) when a peer's LastSeen moved
 	// forward — the connector's reactivation wake-up.
 	onAdvance func(peerId string)
 	// onEnable fires (outside the lock) when Seen or Attempt takes a
 	// peer out of the disabled tier, which the peer store hides.
-	onEnable func(peerId string)
+	onEnable  func(peerId string)
+	saveTimer *time.Timer
+	th        Thresholds
+	mu        sync.Mutex
+	dirty     bool
+	closed    bool
 }
 
 // NewStatusBook creates a book persisted at path; empty path keeps it
@@ -313,10 +313,7 @@ func (b *StatusBook) Flush() error {
 		b.mu.Unlock()
 		return nil
 	}
-	snapshot := statusFile{Version: statusFileVersion, Peers: make(map[string]PeerRecord, len(b.peers))}
-	for id, rec := range b.peers {
-		snapshot.Peers[id] = rec
-	}
+	snapshot := statusFile{Version: statusFileVersion, Peers: maps.Clone(b.peers)}
 	b.mu.Unlock()
 
 	err := writeFileSync(b.path, snapshot)

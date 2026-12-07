@@ -33,13 +33,12 @@ const (
 
 // Job is one unit of pending background work.
 type Job struct {
-	Kind    string
-	SpaceId string
-	FileId  string
-
-	Attempts int
-	NextAt   time.Time
+	Kind     string
+	SpaceId  string
+	FileId   string
 	LastErr  string
+	NextAt   time.Time
+	Attempts int
 	// Limited: the last attempt was refused for storage limit. Retried
 	// on the slow cadence (headroom appears by quota raise / deletes),
 	// or immediately via Kick.

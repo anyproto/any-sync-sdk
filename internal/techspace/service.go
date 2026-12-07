@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -104,10 +105,7 @@ func (s *Service) SetDatasetVersions(v map[string]int) {
 		s.datasetVersions = nil
 		return
 	}
-	s.datasetVersions = make(map[string]int, len(v))
-	for k, ver := range v {
-		s.datasetVersions[k] = ver
-	}
+	s.datasetVersions = maps.Clone(v)
 }
 
 // SetSweeper shares an external ReindexSweeper with the tech-space store before Open.

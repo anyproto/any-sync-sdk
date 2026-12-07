@@ -390,32 +390,12 @@ type DatasetDraft struct {
 	// Module is the serving module — "records" (the default when
 	// empty), or a registered module such as "editor" / "chat".
 	Module string
-	// Shared stores the dataset's records from every object in one
-	// collection per space, so they are read across objects as well as
-	// per object. A record keeps belonging to the object it was
-	// written on, and its id on reads is `<objectId>/<recordId>`.
-	// Records datasets only; pinned.
-	Shared bool
 
 	DisplayName string
 	Description string
 
-	// Dynamic keeps a free-form keyspace next to the declared fields.
-	Dynamic bool
-
-	// IdRule / IdPattern / IdMaxLen: record-id production. Zero rule =
-	// auto-derived ids; IdUser accepts caller ids (also the upsert
-	// idempotency key) constrained by pattern/length.
-	IdRule    IdRule
+	// IdPattern: record-id pattern when IdRule is IdUser.
 	IdPattern string
-	IdMaxLen  int
-
-	// DeleteBy gates record deletes. DeleteByAuthor requires a
-	// StampCreator field among Fields.
-	DeleteBy DeletePolicy
-
-	// SkipHistory keeps the dataset out of the version-history index.
-	SkipHistory bool
 
 	// Search is the optional search-extraction annotation (x-search).
 	Search *SearchFields
@@ -425,6 +405,28 @@ type DatasetDraft struct {
 	// Fields are the initial field definitions. Records datasets only —
 	// a module owns its schema and refuses fields.
 	Fields []DatasetFieldDraft
+
+	// IdMaxLen: record-id length bound when IdRule is IdUser.
+	IdMaxLen int
+
+	// IdRule: record-id production. Zero rule = auto-derived ids;
+	// IdUser accepts caller ids (also the upsert idempotency key)
+	// constrained by pattern/length.
+	IdRule IdRule
+	// DeleteBy gates record deletes. DeleteByAuthor requires a
+	// StampCreator field among Fields.
+	DeleteBy DeletePolicy
+
+	// Shared stores the dataset's records from every object in one
+	// collection per space, so they are read across objects as well as
+	// per object. A record keeps belonging to the object it was
+	// written on, and its id on reads is `<objectId>/<recordId>`.
+	// Records datasets only; pinned.
+	Shared bool
+	// Dynamic keeps a free-form keyspace next to the declared fields.
+	Dynamic bool
+	// SkipHistory keeps the dataset out of the version-history index.
+	SkipHistory bool
 }
 
 // DatasetFieldDraft is one field definition — input to AddDataset /
@@ -435,12 +437,18 @@ type DatasetFieldDraft struct {
 	Name        string
 	Description string
 
-	// Kind is the value kind. Required unless Stamp implies one
-	// (creator ⇒ string, createTime/modifyTime ⇒ datetime).
-	Kind PropertyKind
 	// Shape optionally refines array/object values (items/properties).
 	Shape *handler.FieldShape
 
+	// XFormat is the field's opaque descriptor (semantic slug, icon,
+	// options, …) — the same bag a property definition carries. Stored
+	// verbatim, mutable via PatchDatasetField, surfaced by Datasets()
+	// and as the `x-format` keyword in discovery. Nil when unset.
+	XFormat map[string]any
+
+	// Kind is the value kind. Required unless Stamp implies one
+	// (creator ⇒ string, createTime/modifyTime ⇒ datetime).
+	Kind PropertyKind
 	// Scope: zero = synced. Derived is implied by Stamp and rejected
 	// otherwise.
 	Scope Scope
@@ -450,12 +458,6 @@ type DatasetFieldDraft struct {
 	MutableBy Mutability
 	// Stamp: apply-time derived value (handler-written).
 	Stamp Stamp
-
-	// XFormat is the field's opaque descriptor (semantic slug, icon,
-	// options, …) — the same bag a property definition carries. Stored
-	// verbatim, mutable via PatchDatasetField, surfaced by Datasets()
-	// and as the `x-format` keyword in discovery. Nil when unset.
-	XFormat map[string]any
 }
 
 // DatasetDef is the compiled view of one runtime dataset definition.
@@ -468,20 +470,13 @@ type DatasetDef struct {
 	Key        string
 	Collection string
 	Module     string
-	// Shared: the records of every object live in one collection per
-	// space (DatasetDraft.Shared).
-	Shared bool
 	// PartId is the owning part's id.
-	PartId      string
-	DisplayName string
-	Description string
-	Dynamic     bool
-	IdRule      IdRule
-	IdPattern   string
-	IdMaxLen    int
-	DeleteBy    DeletePolicy
-	SkipHistory bool
-	Search      *SearchFields
+	PartId        string
+	DisplayName   string
+	Description   string
+	IdPattern     string
+	InvalidReason string
+	Search        *SearchFields
 	// Fields are the declared fields in creation order; fields declared
 	// in one change come in key order.
 	Fields []DatasetFieldDef
@@ -489,12 +484,19 @@ type DatasetDef struct {
 	// included.
 	Indexes []IndexDef
 
+	IdMaxLen int
+	IdRule   IdRule
+	DeleteBy DeletePolicy
+	// Shared: the records of every object live in one collection per
+	// space (DatasetDraft.Shared).
+	Shared      bool
+	Dynamic     bool
+	SkipHistory bool
 	// Invalid marks a definition whose folded declaration fails
 	// validation (InvalidReason says why). Invalid definitions never
 	// register or accept data but stay listed so they can be repaired
 	// (AddDatasetField) or removed.
-	Invalid       bool
-	InvalidReason string
+	Invalid bool
 }
 
 // Index limits and the protocol paths an index may name next to
@@ -572,10 +574,14 @@ type DatasetFieldDef struct {
 	Key         string
 	Name        string
 	Description string
-	Kind        PropertyKind
 	// Shape is the full declared value shape (kind plus items /
 	// properties); Kind is its top-level kind.
-	Shape     *handler.FieldShape
+	Shape *handler.FieldShape
+	// XFormat is the opaque descriptor declared on the field, nil when
+	// unset. See DatasetFieldDraft.XFormat.
+	XFormat map[string]any
+
+	Kind      PropertyKind
 	Scope     Scope
 	Required  bool
 	MutableBy Mutability
@@ -586,9 +592,6 @@ type DatasetFieldDef struct {
 	// unstamped and mutable by anyone, its shape enforced on this
 	// device's writes only. See handler.Field.Additive.
 	Additive bool
-	// XFormat is the opaque descriptor declared on the field, nil when
-	// unset. See DatasetFieldDraft.XFormat.
-	XFormat map[string]any
 }
 
 // DatasetDefPatch is the input to PatchDataset — same per-path model
@@ -612,18 +615,18 @@ type TypeInfo struct {
 	// config in the x-format shape ({type, config}), opaque to the
 	// SDK. Lives in the meta-type's namespace (`type.layout`).
 	Layout map[string]any
-	// Hidden keeps the type out of default listings and pickers: a
-	// client shows it only on request. A bundle root asks for it
-	// (EnsureBundleRequest.Hidden) when it exists to host its bundle's
-	// records rather than to be attached elsewhere; a registered type
-	// declares it (handler.Type.Hidden). `type.hidden`.
-	Hidden bool
 	// Meta is the open bag of consumer flags on the type — one scalar
 	// (string, bool, number) per single-level key, written per key so
 	// concurrent writers merge. Opaque to the SDK; consumers read the
 	// keys they own (an indexer's `index`, a client's tags).
 	// `type.meta`.
 	Meta map[string]any
+	// Hidden keeps the type out of default listings and pickers: a
+	// client shows it only on request. A bundle root asks for it
+	// (EnsureBundleRequest.Hidden) when it exists to host its bundle's
+	// records rather than to be attached elsewhere; a registered type
+	// declares it (handler.Type.Hidden). `type.hidden`.
+	Hidden bool
 	// BuiltIn marks the synthetic types — `any`, `spaceIndex`, `type`,
 	// `collection` and every caller-registered type (immutable,
 	// always-present). User types return false.
@@ -640,8 +643,8 @@ type CollectionInfo struct {
 	Description string
 	IconCID     string
 	XKey        string
-	Hidden      bool
 	Meta        map[string]any
+	Hidden      bool
 	// BuiltIn marks the synthetic `collection` meta-type and every
 	// caller-registered collection. User collections return false.
 	BuiltIn bool
@@ -752,16 +755,9 @@ type PropertyDef struct {
 	// (meta.<k> paths).
 	Meta map[string]string
 
-	Kind       PropertyKind  // first-write-wins; immutable
 	Items      *PropertyDef  // for arrays
 	Properties []PropertyDef // for objects
 	Required   []string      // for objects — CRDT-mutable additions
-
-	// Scope is the property's write/sync class (synced / account /
-	// local; derived on built-ins). First-write-wins like Kind —
-	// immutable for the propId's life. Definitions written before
-	// scopes existed read back as ScopeSynced.
-	Scope Scope
 
 	// XFormat is the property's opaque descriptor — semantic slug,
 	// icon, ordering key, option set, relation targets, per-format
@@ -774,6 +770,14 @@ type PropertyDef struct {
 	// object ids as hex strings, float vectors as []float64. Every
 	// view is a fresh copy — the caller's to mutate.
 	XFormat map[string]any
+
+	Kind PropertyKind // first-write-wins; immutable
+
+	// Scope is the property's write/sync class (synced / account /
+	// local; derived on built-ins). First-write-wins like Kind —
+	// immutable for the propId's life. Definitions written before
+	// scopes existed read back as ScopeSynced.
+	Scope Scope
 }
 
 // PropertyDraft is the input to TypesAPI.AddProperty. Kind, Items,
@@ -784,22 +788,23 @@ type PropertyDraft struct {
 	Description string
 	XKey        string
 	Meta        map[string]string // opaque consumer flags — see PropertyDef.Meta
-	Kind        PropertyKind
 	Items       *PropertyDraft
 	Properties  []PropertyDraft
 	Required    []string
-
-	// Scope is the property's write/sync class. Zero value means
-	// ScopeSynced. ScopeDerived is reserved for built-ins and rejected.
-	// Pinned by the first write — to change a property's scope, define
-	// a new property (which mints a new propId).
-	Scope Scope
 
 	// XFormat optionally declares the descriptor at creation, written
 	// as one whole object (see PropertyDef.XFormat). Values convert as
 	// Op.Value describes; nothing inside is validated — the consumer
 	// owns the vocabulary.
 	XFormat map[string]any
+
+	Kind PropertyKind
+
+	// Scope is the property's write/sync class. Zero value means
+	// ScopeSynced. ScopeDerived is reserved for built-ins and rejected.
+	// Pinned by the first write — to change a property's scope, define
+	// a new property (which mints a new propId).
+	Scope Scope
 }
 
 // PropertyPatch is a generic per-path patch to a property definition,

@@ -461,12 +461,12 @@ func (s *Source) filterBanned(ids []string, global bool) []string {
 // (via the ban hook SourceFor returned) whether a failure was invalid
 // content — ban — or merely transient — demote for this fetch only.
 type peerCar struct {
-	pool   DialPool
-	peerId string
-	// global peers are picked, never dialed.
-	global  bool
+	pool    DialPool
+	peerId  string
 	spaceId string
 	root    cid.Cid
+	// global peers are picked, never dialed.
+	global bool
 }
 
 func (c *peerCar) read(ctx context.Context, off, length int64) (data []byte, total int64, err error) {

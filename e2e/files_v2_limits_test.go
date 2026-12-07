@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -17,21 +18,26 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// querySpaceInfoOne calls SpaceInfo for one space against the responsible
-// fileV2 broker peer.
-func querySpaceInfoOne(t *testing.T, ctx context.Context, sdk *anysyncsdk.SDK, peers []string, spaceId string) *fileprotov2.SpaceInfoResult {
-	t.Helper()
+// trySpaceInfoOne calls SpaceInfo for one space against the responsible
+// fileV2 broker peer, returning errors instead of failing the test so
+// waitFor loops tolerate transient dial/stream blips.
+func trySpaceInfoOne(ctx context.Context, sdk *anysyncsdk.SDK, peers []string, spaceId string) (*fileprotov2.SpaceInfoResult, error) {
 	var resp *fileprotov2.SpaceInfoResponse
-	require.NoError(t, doFileV2(ctx, sdk, peers, func(cl fileprotov2.DRPCFileV2Client) error {
-		var err error
-		resp, err = cl.SpaceInfo(ctx, &fileprotov2.SpaceInfoRequest{SpaceIds: []string{spaceId}})
-		if err == nil && len(resp.Results) == 1 && resp.Results[0].Code == fileprotov2.ErrCode_ErrNotResponsible {
+	err := doFileV2(ctx, sdk, peers, func(cl fileprotov2.DRPCFileV2Client) error {
+		var cErr error
+		resp, cErr = cl.SpaceInfo(ctx, &fileprotov2.SpaceInfoRequest{SpaceIds: []string{spaceId}})
+		if cErr == nil && len(resp.Results) == 1 && resp.Results[0].Code == fileprotov2.ErrCode_ErrNotResponsible {
 			return fileprotov2err.ErrNotResponsible
 		}
-		return err
-	}))
-	require.Len(t, resp.Results, 1)
-	return resp.Results[0]
+		return cErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.Results) != 1 {
+		return nil, fmt.Errorf("unexpected results len %d", len(resp.Results))
+	}
+	return resp.Results[0], nil
 }
 
 // TestE2E_FilesV2_SharedSpaceOwnerAndOneToOneLimits verifies the files-v2
@@ -43,7 +49,9 @@ func querySpaceInfoOne(t *testing.T, ctx context.Context, sdk *anysyncsdk.SDK, p
 //     and non-members receive ErrForbidden.
 //  2. Ownership transfer: transferring ownership flips SpaceInfo limit/pool
 //     visibility to the new owner and hides it from the former owner.
-//  3. 1:1 space: both members see their own accountLimitBytes on SpaceInfo.
+//  3. 1:1 space: attaching a durable file pushes the 1:1 ACL to consensus
+//     (stranger receives ErrForbidden), while both members upload/query under
+//     their own accountLimitBytes on SpaceInfo.
 func TestE2E_FilesV2_SharedSpaceOwnerAndOneToOneLimits(t *testing.T) {
 	t.Parallel()
 	netYaml, fileV2Peers, _ := loadLocalFilesV2Network(t)
@@ -111,7 +119,6 @@ func TestE2E_FilesV2_SharedSpaceOwnerAndOneToOneLimits(t *testing.T) {
 		return gErr == nil
 	}), "bob never loaded joined space")
 
-	// Wait until bob sees ownerObjId, then bob attaches a durable >4KiB file.
 	require.True(t, waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
 		_, gErr := bobSp.Objects().Get(ctx, ownerObjId)
 		return gErr == nil
@@ -124,11 +131,11 @@ func TestE2E_FilesV2_SharedSpaceOwnerAndOneToOneLimits(t *testing.T) {
 	waitFileDurable(t, ctx, bobSp, fInfo.FileId)
 	_ = bobSp.SyncHeads(ctx)
 
-	// Wait for broker SpaceInfo to report durable bytes.
+	// Wait for broker SpaceInfo to report durable bytes to owner Alice.
 	var aliceQuota *fileprotov2.SpaceQuota
 	require.True(t, waitFor(ctx, 90*time.Second, time.Second, func() bool {
-		res := querySpaceInfoOne(t, ctx, alice, fileV2Peers, aliceSp.Id())
-		if res.Code != fileprotov2.ErrCode_Ok || res.Quota == nil {
+		res, qErr := trySpaceInfoOne(ctx, alice, fileV2Peers, aliceSp.Id())
+		if qErr != nil || res.Code != fileprotov2.ErrCode_Ok || res.Quota == nil {
 			return false
 		}
 		aliceQuota = res.Quota
@@ -138,45 +145,70 @@ func TestE2E_FilesV2_SharedSpaceOwnerAndOneToOneLimits(t *testing.T) {
 	assert.Positive(t, aliceQuota.AccountLimitBytes, "space owner sees accountLimitBytes")
 
 	// Participant Bob sees physical space usage, with ALL owner limit/pool fields hidden (0).
-	bobRes := querySpaceInfoOne(t, ctx, bob, fileV2Peers, aliceSp.Id())
-	require.Equal(t, fileprotov2.ErrCode_Ok, bobRes.Code)
-	require.NotNil(t, bobRes.Quota)
-	assert.Positive(t, bobRes.Quota.DurableUsageBytes)
-	assert.Zero(t, bobRes.Quota.LimitBytes, "owner limitBytes hidden from participant")
-	assert.Zero(t, bobRes.Quota.AccountLimitBytes, "owner accountLimitBytes hidden from participant")
-	assert.Zero(t, bobRes.Quota.AccountUsageBytes, "owner accountUsageBytes hidden from participant")
+	var bobQuota *fileprotov2.SpaceQuota
+	require.True(t, waitFor(ctx, 30*time.Second, 500*time.Millisecond, func() bool {
+		res, qErr := trySpaceInfoOne(ctx, bob, fileV2Peers, aliceSp.Id())
+		if qErr != nil || res.Code != fileprotov2.ErrCode_Ok || res.Quota == nil {
+			return false
+		}
+		bobQuota = res.Quota
+		return bobQuota.DurableUsageBytes > 0
+	}), "participant SpaceInfo never answered durable usage")
+	assert.Zero(t, bobQuota.LimitBytes, "owner limitBytes hidden from participant")
+	assert.Zero(t, bobQuota.AccountLimitBytes, "owner accountLimitBytes hidden from participant")
+	assert.Zero(t, bobQuota.AccountUsageBytes, "owner accountUsageBytes hidden from participant")
 
 	// Non-member receives ErrForbidden.
-	strangerRes := querySpaceInfoOne(t, ctx, stranger, fileV2Peers, aliceSp.Id())
-	assert.Equal(t, fileprotov2.ErrCode_ErrForbidden, strangerRes.Code)
-	assert.Nil(t, strangerRes.Quota)
+	require.True(t, waitFor(ctx, 30*time.Second, 500*time.Millisecond, func() bool {
+		res, qErr := trySpaceInfoOne(ctx, stranger, fileV2Peers, aliceSp.Id())
+		return qErr == nil && res.Code == fileprotov2.ErrCode_ErrForbidden && res.Quota == nil
+	}), "stranger never received ErrForbidden on shared space")
 
 	// 2. Ownership transfer: Alice transfers ownership to Bob; visibility flips.
 	require.NoError(t, aliceSp.ACL().OwnershipChange(ctx, bob.Account().Id(), space.PermissionWriter))
 
-	require.True(t, waitFor(ctx, 30*time.Second, 500*time.Millisecond, func() bool {
-		res := querySpaceInfoOne(t, ctx, bob, fileV2Peers, aliceSp.Id())
-		return res.Code == fileprotov2.ErrCode_Ok && res.Quota != nil && res.Quota.AccountLimitBytes > 0
+	require.True(t, waitFor(ctx, 45*time.Second, 500*time.Millisecond, func() bool {
+		res, qErr := trySpaceInfoOne(ctx, bob, fileV2Peers, aliceSp.Id())
+		return qErr == nil && res.Code == fileprotov2.ErrCode_Ok && res.Quota != nil && res.Quota.AccountLimitBytes > 0 && res.Quota.LimitBytes > 0
 	}), "new owner bob never observed account pool on SpaceInfo")
 
-	aliceAfter := querySpaceInfoOne(t, ctx, alice, fileV2Peers, aliceSp.Id())
-	require.Equal(t, fileprotov2.ErrCode_Ok, aliceAfter.Code)
-	assert.Zero(t, aliceAfter.Quota.LimitBytes, "former owner no longer sees new owner's limitBytes")
-	assert.Zero(t, aliceAfter.Quota.AccountLimitBytes, "former owner no longer sees new owner's accountLimitBytes")
+	require.True(t, waitFor(ctx, 45*time.Second, 500*time.Millisecond, func() bool {
+		res, qErr := trySpaceInfoOne(ctx, alice, fileV2Peers, aliceSp.Id())
+		return qErr == nil && res.Code == fileprotov2.ErrCode_Ok && res.Quota != nil && res.Quota.LimitBytes == 0 && res.Quota.AccountLimitBytes == 0
+	}), "former owner alice still saw new owner's limit/pool fields")
 
-	// 3. 1:1 space: both members see their own accountLimitBytes on SpaceInfo.
+	// 3. 1:1 space: attach a real durable file so the 1:1 ACL is pushed to
+	// consensus (stranger gets ErrForbidden, ruling out ErrLogNotFound fallback)
+	// and both members see their own accountLimitBytes on SpaceInfo.
 	dmAlice, err := alice.Spaces().OneToOne(ctx, bob.Account().Id())
 	require.NoError(t, err)
 	dmBob, err := bob.Spaces().OneToOne(ctx, alice.Account().Id())
 	require.NoError(t, err)
 	require.Equal(t, dmAlice.Id(), dmBob.Id())
+
+	dmTypeId, _ := setupMovieType(t, ctx, dmAlice)
+	dmObjId, err := dmAlice.Objects().Create(ctx, space.CreateObjectOpts{Type: dmTypeId})
+	require.NoError(t, err)
 	_ = dmAlice.SyncHeads(ctx)
 	_ = dmBob.SyncHeads(ctx)
 
+	dmPayload := bytes.Repeat([]byte("onetoone-member-own-pool-upload."), 512) // ~16 KiB
+	dmFile, err := dmAlice.Files().Attach(ctx, dmObjId, bytes.NewReader(dmPayload),
+		space.AttachOpts{Name: "dm.bin", Mime: "application/octet-stream"})
+	require.NoError(t, err)
+	waitFileDurable(t, ctx, dmAlice, dmFile.FileId)
+	_ = dmAlice.SyncHeads(ctx)
+
+	require.True(t, waitFor(ctx, 45*time.Second, 500*time.Millisecond, func() bool {
+		res, qErr := trySpaceInfoOne(ctx, stranger, fileV2Peers, dmAlice.Id())
+		return qErr == nil && res.Code == fileprotov2.ErrCode_ErrForbidden && res.Quota == nil
+	}), "stranger must get ErrForbidden on consensus-pushed 1:1 space")
+
 	for _, member := range []*anysyncsdk.SDK{alice, bob} {
-		require.True(t, waitFor(ctx, 30*time.Second, 500*time.Millisecond, func() bool {
-			res := querySpaceInfoOne(t, ctx, member, fileV2Peers, dmAlice.Id())
-			return res.Code == fileprotov2.ErrCode_Ok && res.Quota != nil && res.Quota.AccountLimitBytes > 0
-		}), "1:1 member %s never saw own accountLimitBytes", member.Account().Id())
+		require.True(t, waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
+			res, qErr := trySpaceInfoOne(ctx, member, fileV2Peers, dmAlice.Id())
+			return qErr == nil && res.Code == fileprotov2.ErrCode_Ok && res.Quota != nil &&
+				res.Quota.DurableUsageBytes > 0 && res.Quota.AccountLimitBytes > 0 && res.Quota.LimitBytes > 0
+		}), "1:1 member %s never saw durable usage + own accountLimitBytes", member.Account().Id())
 	}
 }

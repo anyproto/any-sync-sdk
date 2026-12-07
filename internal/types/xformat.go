@@ -1,6 +1,8 @@
 package types
 
 import (
+	"slices"
+
 	"github.com/anyproto/any-store/v2/anyenc"
 )
 
@@ -46,11 +48,11 @@ func cloneGo(v any) any {
 		}
 		return out
 	case []string:
-		return append([]string(nil), x...)
+		return slices.Clone(x)
 	case []float64:
-		return append([]float64(nil), x...)
+		return slices.Clone(x)
 	case []byte:
-		return append([]byte(nil), x...)
+		return slices.Clone(x)
 	}
 	return v
 }

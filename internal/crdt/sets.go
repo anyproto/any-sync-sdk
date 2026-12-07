@@ -76,8 +76,8 @@ func elemHash(v *anyenc.Value) (string, error) {
 }
 
 type canonKV struct {
-	key []byte
 	val *anyenc.Value
+	key []byte
 }
 
 const (
@@ -288,10 +288,10 @@ func canonEqual(a, b *anyenc.Value) (eq bool) {
 
 // setPathRules resolves declared array/set paths for one dataset.
 type setPathRules struct {
+	resolver        SetPathResolver
 	ds              schema.Dataset
 	enforceAdditive bool
 	hasArrays       bool
-	resolver        SetPathResolver
 }
 
 func newSetPathRules(ds schema.Dataset, handler Handler, enforceAdditive bool) setPathRules {
@@ -554,11 +554,11 @@ type setVerElem struct {
 
 type setMergeIn struct {
 	oldVal *anyenc.Value
-	curVer verNode
 	preVer *anyenc.Value
 	newVal *anyenc.Value
-	path   []string
+	curVer verNode
 	ver    VersionId
+	path   []string
 }
 
 // mergeSetAt applies a whole-field $set (newVal != nil) or $unset (newVal == nil) at in.ver to a declared set field.

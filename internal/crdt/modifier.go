@@ -26,11 +26,11 @@ type preVerHeadKey struct {
 }
 
 type preVerCache struct {
-	createdOne siblingKey
-	hasCreated bool
 	created    map[siblingKey]struct{}
 	byHead     map[preVerHeadKey]*anyenc.Value
 	arena      *anyenc.Arena
+	createdOne siblingKey
+	hasCreated bool
 }
 
 // markCreated records that recordId in ds was newly created in the current change so later ops see empty pre-change versions.
@@ -130,25 +130,25 @@ type recordApplyIn struct {
 	coll          anystore.Collection
 	handler       Handler
 	finalizer     func(*anyenc.Arena, *anyenc.Value) []LandedOp
-	setRules      setPathRules
 	pvc           *preVerCache
 	ch            *Change
-	id            string
 	rc            *RecordChange
-	opIndices     []int
 	getter        func(dataset, id string) *anyenc.Value
 	ensureSeq     func() uint64
 	projectedOnce map[siblingKey]struct{}
+	id            string
+	opIndices     []int
+	setRules      setPathRules
 	captureDoc    bool
 }
 
 type recordApplyOut struct {
+	postDoc       *anyenc.Value
+	projectedOnce map[siblingKey]struct{}
 	rejections    []OpRejection
 	derived       []Op
 	landedOps     []LandedOp
-	postDoc       *anyenc.Value
 	siblings      []string
-	projectedOnce map[siblingKey]struct{}
 	created       bool
 	deleted       bool
 	wrote         bool
@@ -228,15 +228,15 @@ func (c *Controller) applyRecordChange(ctx context.Context, in recordApplyIn) (o
 
 type siblingApplyIn struct {
 	ch            *Change
-	siblings      []Sibling
 	pvc           *preVerCache
 	ensureSeq     func() uint64
 	projectedOnce map[siblingKey]struct{}
+	siblings      []Sibling
 }
 
 type siblingApplyOut struct {
-	touched       []string
 	nextOnce      map[siblingKey]struct{}
+	touched       []string
 	storedChanged bool
 }
 
@@ -293,8 +293,8 @@ func (c *Controller) applySiblings(ctx context.Context, in siblingApplyIn) (out 
 
 // objectStamper pairs a shared dataset with its ObjectStamper handler.
 type objectStamper struct {
-	dataset string
 	stamper ObjectStamper
+	dataset string
 	// absent memoizes a strict update that found no row, so an object
 	// that has no row in the shared dataset (tech-space and plaintext
 	// objects never write one) stops paying a failed lookup per
@@ -341,7 +341,7 @@ func (c *Controller) applyObjectStamps(ctx context.Context, in objectStampIn) (s
 			c.sinkPool.Put(sink)
 			continue
 		}
-		ops := append([]Op(nil), sink.derived...)
+		ops := slices.Clone(sink.derived)
 		sink.reset()
 		c.sinkPool.Put(sink)
 
@@ -431,57 +431,50 @@ func droppedOnly(err error) bool {
 type recordModifier struct {
 	handler   Handler
 	finalizer func(*anyenc.Arena, *anyenc.Value) []LandedOp
-	setRules  setPathRules
 	pvc       *preVerCache
 	ch        *Change
-	dataset   string
-	id        string
-	recVal    RecordChange
 	rec       *RecordChange
-	opIndices []int
 	sink      *Sink
 	ensureSeq func() uint64
-
+	// getter backs ChangeCtx.Get for the handler hooks; nil in sibling
+	// mode (siblings run no hooks).
+	getter     func(dataset, id string) *anyenc.Value
+	siblingRec *RecordChange
+	// recordedErr is the first error that aborted Modify; ApplyChange
+	// reads it after UpsertId returns.
+	recordedErr         error
+	appliedDerivedArena *anyenc.Arena
+	postDoc             *anyenc.Value
+	doc                 *anyenc.Value
+	preVerDoc           *anyenc.Value
+	dataset             string
+	id                  string
 	// keyedObject is the object a row of a keyed dataset is stamped
 	// with (ObjectIdField); empty for every other dataset.
 	keyedObject string
-
-	// getter backs ChangeCtx.Get for the handler hooks; nil in sibling
-	// mode (siblings run no hooks).
-	getter func(dataset, id string) *anyenc.Value
-
-	// sibling mode: when true, the modifier is applying a Sibling.Record
-	// without invoking handler hooks.
-	siblingMode bool
-	siblingRec  *RecordChange
-
-	// recordedErr is the first error that aborted Modify; ApplyChange
-	// reads it after UpsertId returns.
-	recordedErr error
-
+	opIndices   []int
 	// rejections collects per-op handler errors during BeforeCreate /
 	// BeforeModify drops. Whole-record drops use recordedErr and
 	// surface as an OpIndex=-1 rejection.
 	rejections []OpRejection
-
 	// appliedDerived collects the extra ops that landed on the record
 	// outside of rc.Ops: handler-emitted sink.derived stamps and the
 	// modifier's own auto-stamped record fields (_ver.id on create).
-	appliedDerived      []Op
-	appliedDerivedArena *anyenc.Arena
-	landedOps           []LandedOp
-
+	appliedDerived []Op
+	landedOps      []LandedOp
+	takenOps       []Op
+	recVal         RecordChange
+	setRules       setPathRules
+	// sibling mode: when true, the modifier is applying a Sibling.Record
+	// without invoking handler hooks.
+	siblingMode    bool
 	captureDoc     bool
 	markStamp      bool
-	postDoc        *anyenc.Value
 	created        bool
 	deleted        bool
 	wrote          bool
 	stampEligible  bool
 	storedChanged  bool
-	takenOps       []Op
-	doc            *anyenc.Value
-	preVerDoc      *anyenc.Value
 	preVerCreating bool
 }
 
@@ -626,8 +619,7 @@ func (m *recordModifier) takeLandedOps() []LandedOp {
 	if len(m.landedOps) == 0 {
 		return nil
 	}
-	out := make([]LandedOp, len(m.landedOps))
-	copy(out, m.landedOps)
+	out := slices.Clone(m.landedOps)
 	m.landedOps = m.landedOps[:0]
 	return out
 }
@@ -636,8 +628,7 @@ func (m *recordModifier) takeTakenOps() []Op {
 	if len(m.takenOps) == 0 {
 		return nil
 	}
-	out := make([]Op, len(m.takenOps))
-	copy(out, m.takenOps)
+	out := slices.Clone(m.takenOps)
 	m.takenOps = m.takenOps[:0]
 	return out
 }
@@ -651,8 +642,7 @@ func (m *recordModifier) takeRejections() []OpRejection {
 	if len(m.rejections) == 0 {
 		return nil
 	}
-	out := make([]OpRejection, len(m.rejections))
-	copy(out, m.rejections)
+	out := slices.Clone(m.rejections)
 	m.rejections = m.rejections[:0]
 	return out
 }
@@ -668,8 +658,7 @@ func (m *recordModifier) takeDerived() []Op {
 	if len(m.appliedDerived) == 0 {
 		return nil
 	}
-	out := make([]Op, len(m.appliedDerived))
-	copy(out, m.appliedDerived)
+	out := slices.Clone(m.appliedDerived)
 	m.appliedDerived = m.appliedDerived[:0]
 	return out
 }

@@ -1,12 +1,14 @@
 package types
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,6 +21,8 @@ import (
 // CompiledDataset is one dataset declaration folded out of a type
 // object's `datasets` records.
 type CompiledDataset struct {
+	// Search mirrors the head's search annotation (also inside Schema).
+	Search *schema.SearchFields
 	// Name is the dataset's collection name — the module's canonical
 	// collection for a canonical dataset, `<typeId>_<key>` otherwise.
 	Name string
@@ -28,26 +32,12 @@ type CompiledDataset struct {
 	// Module is the module serving the dataset (`records` for the
 	// generic schema-enforced kind).
 	Module string
-	// Canonical is the head's stored marker: the dataset is its
-	// module's canonical collection instead of a namespaced one.
-	Canonical bool
-	// Shared marks a records dataset whose records from every object
-	// live in one collection per space.
-	Shared bool
 	// PartId is the owning part record's id.
 	PartId string
 	// DefId is the head record's id — the definition's stable identity.
 	DefId string
 	// TypeId is the declaring type object.
 	TypeId string
-	// Schema is the compiled declaration the generic schema handler
-	// enforces. Empty for a module-served dataset — the module owns the
-	// schema.
-	Schema schema.Dataset
-	// SkipHistory mirrors the head's skipHistory flag.
-	SkipHistory bool
-	// Search mirrors the head's search annotation (also inside Schema).
-	Search *schema.SearchFields
 	// DisplayName / Description are the head's mutable display fields.
 	DisplayName string
 	Description string
@@ -55,14 +45,7 @@ type CompiledDataset struct {
 	// registered with an older rev (a field added/removed since it was
 	// built) is stale and gets lazily evicted; identical declarations
 	// on every peer produce the identical rev.
-	SchemaRev string
-	// Invalid marks a definition whose folded declaration fails
-	// validation (e.g. author rules without a creator stamp — a
-	// cross-record fact no record-local handler check can see — or an
-	// unknown module). Invalid definitions never register or accept
-	// data, but they stay VISIBLE so the management API can repair or
-	// remove them — otherwise their key would wedge unreachably.
-	Invalid       bool
+	SchemaRev     string
 	InvalidReason string
 	// FieldDefIds are the field records' ids, aligned with
 	// Schema.Fields — the identities RemoveDatasetField targets.
@@ -70,13 +53,33 @@ type CompiledDataset struct {
 	// Indexes are the dataset's declared indexes in creation order,
 	// invalid ones included (flagged). Records datasets only.
 	Indexes []CompiledIndex
+	// Schema is the compiled declaration the generic schema handler
+	// enforces. Empty for a module-served dataset — the module owns the
+	// schema.
+	Schema schema.Dataset
+	// Canonical is the head's stored marker: the dataset is its
+	// module's canonical collection instead of a namespaced one.
+	Canonical bool
+	// Shared marks a records dataset whose records from every object
+	// live in one collection per space.
+	Shared bool
+	// SkipHistory mirrors the head's skipHistory flag.
+	SkipHistory bool
+	// Invalid marks a definition whose folded declaration fails
+	// validation (e.g. author rules without a creator stamp — a
+	// cross-record fact no record-local handler check can see — or an
+	// unknown module). Invalid definitions never register or accept
+	// data, but they stay VISIBLE so the management API can repair or
+	// remove them — otherwise their key would wedge unreachably.
+	Invalid bool
 }
 
 // CompiledIndex is one declared index folded out of a type object's
 // index records.
 type CompiledIndex struct {
 	// DefId is the index record's id — what RemoveDatasetIndex targets.
-	DefId string
+	DefId         string
+	InvalidReason string
 	// DefIds are the ids of every live record declaring the key on the
 	// dataset: DefId and the concurrent duplicates the fold hides. A
 	// removal takes them all, or a hidden one would take its place.
@@ -85,8 +88,7 @@ type CompiledIndex struct {
 	// Invalid marks an index that is never built: a path that names no
 	// declared scalar field (a field removed since), or one past the
 	// per-dataset limit. It stays visible so it can be removed.
-	Invalid       bool
-	InvalidReason string
+	Invalid bool
 }
 
 // StoreIndexes lists the any-store indexes the dataset's valid declared
@@ -112,18 +114,18 @@ func (c *CompiledDataset) StoreIndexes() []anystore.IndexInfo {
 // CompiledPart is one part folded out of a type object's records: the
 // display slice plus the datasets declared under it.
 type CompiledPart struct {
+	UI     map[string]any
 	Id     string // the part record's id
 	Key    string
 	TypeId string
 	Name   string
 	Icon   string
 	Pos    string
-	Hidden bool
-	UI     map[string]any
 	Uses   []string
 	// Datasets are the part's datasets in key order, invalid ones
 	// included (flagged).
 	Datasets []CompiledDataset
+	Hidden   bool
 }
 
 // CompiledType is a type's parts and the flat view over their datasets.
@@ -216,17 +218,14 @@ func compileIndexes(ds schema.Dataset, byKey map[string]*indexRec, ids map[strin
 	for _, x := range byKey {
 		ordered = append(ordered, x)
 	}
-	sort.Slice(ordered, func(i, j int) bool {
-		if ordered[i].created != ordered[j].created {
-			return ordered[i].created < ordered[j].created
-		}
-		return ordered[i].index.Key < ordered[j].index.Key
+	slices.SortFunc(ordered, func(a, b *indexRec) int {
+		return cmp.Or(cmp.Compare(a.created, b.created), cmp.Compare(a.index.Key, b.index.Key))
 	})
 	out := make([]CompiledIndex, 0, len(ordered))
 	valid := 0
 	for _, x := range ordered {
-		all := append([]string(nil), ids[x.index.Key]...)
-		sort.Strings(all)
+		all := slices.Clone(ids[x.index.Key])
+		slices.Sort(all)
 		ci := CompiledIndex{DefId: x.id, DefIds: all, Index: x.index}
 		switch err := schema.ValidateIndexDecl(ds, x.index, shared); {
 		case err != nil:
@@ -252,7 +251,7 @@ func indexRev(infos []anystore.IndexInfo) string {
 	for i, info := range infos {
 		names[i] = info.Name
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return hashRev([]byte(strings.Join(names, "|")))
 }
 
@@ -371,20 +370,20 @@ func CompileDatasetDefs(ctx context.Context, db anystore.DB, typeId string, modu
 }
 
 type headRec struct {
+	search  *schema.SearchFields
 	id      string
 	created string // creation _ver.id, the dedup tiebreak
 	key     string
 	module  string
+	partId  string
+	display string
+	descr   string
+	ds      schema.Dataset
 	// canonical is the stored marker (DefFieldCanonical).
 	canonical bool
 	// shared is the per-space marker (DefFieldPerSpace).
-	shared  bool
-	partId  string
-	ds      schema.Dataset
-	skip    bool
-	search  *schema.SearchFields
-	display string
-	descr   string
+	shared bool
+	skip   bool
 }
 
 type fieldRec struct {
@@ -402,15 +401,15 @@ type indexRec struct {
 }
 
 type partRec struct {
+	ui      map[string]any
 	id      string
 	created string
 	key     string
 	name    string
 	icon    string
 	pos     string
-	hidden  bool
-	ui      map[string]any
 	uses    []string
+	hidden  bool
 }
 
 // pinnedLeaves are the head fields two concurrent declarations of one
@@ -718,7 +717,7 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 	keys := make([]string, 0, len(groups))
 	for key, hs := range groups {
 		keys = append(keys, key)
-		sort.Slice(hs, func(i, j int) bool { return hs[i].created < hs[j].created })
+		slices.SortFunc(hs, func(a, b *headRec) int { return cmp.Compare(a.created, b.created) })
 		w := hs[0]
 		if !w.canonical {
 			continue
@@ -728,7 +727,7 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 			canonicalCreated[w.module] = w.created
 		}
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	datasetsByPart := make(map[string][]CompiledDataset, len(partWinner))
 	flat := make([]CompiledDataset, 0, len(groups))
@@ -784,11 +783,8 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 				}
 				// Creation order, then key: fields declared in one
 				// change share a creation id.
-				sort.Slice(ordered, func(i, j int) bool {
-					if ordered[i].created != ordered[j].created {
-						return ordered[i].created < ordered[j].created
-					}
-					return ordered[i].field.Id < ordered[j].field.Id
+				slices.SortFunc(ordered, func(a, b *fieldRec) int {
+					return cmp.Or(cmp.Compare(a.created, b.created), cmp.Compare(a.field.Id, b.field.Id))
 				})
 				for _, f := range ordered {
 					field := f.field
@@ -843,12 +839,7 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 	}
 
 	out := &CompiledType{Datasets: flat}
-	partKeys := make([]string, 0, len(partWinner))
-	for key := range partWinner {
-		partKeys = append(partKeys, key)
-	}
-	sort.Strings(partKeys)
-	for _, key := range partKeys {
+	for _, key := range slices.Sorted(maps.Keys(partWinner)) {
 		p := partWinner[key]
 		cp := CompiledPart{
 			Id:       p.id,
@@ -866,7 +857,7 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 				cp.Uses = append(cp.Uses, use)
 			}
 		}
-		sort.Strings(cp.Uses)
+		slices.Sort(cp.Uses)
 		out.Parts = append(out.Parts, cp)
 	}
 	return out, nil

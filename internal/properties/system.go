@@ -513,9 +513,9 @@ func (h *SystemPropertiesHandler) PreValidate(ch *crdt.Change, before *anyenc.Va
 // string — an unset), and the collections it adds ($set array or
 // $addToSet).
 type membershipAdds struct {
-	typeSet     bool
-	typeId      string
 	collections map[string]struct{}
+	typeId      string
+	typeSet     bool
 }
 
 // collectMembership scans a change for writes to `any.type` and
@@ -790,12 +790,12 @@ func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight) *Valida
 }
 
 type fieldCheckIn struct {
+	payload *anyenc.Value
+	pf      *preflight
 	typeId  string
 	propId  string
-	nested  bool
-	payload *anyenc.Value
 	opType  crdt.OpType
-	pf      *preflight
+	nested  bool
 }
 
 func (h *SystemPropertiesHandler) validateSinglePath(path []string, payload *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {

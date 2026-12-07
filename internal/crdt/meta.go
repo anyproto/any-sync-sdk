@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"time"
@@ -102,14 +103,14 @@ func SpaceMetaKey(spaceId string) string { return spaceMetaKeyPrefix + spaceId }
 
 // ReplayWindow tracks an in-flight canonical-order replay batch above MaxAddSeq.
 type ReplayWindow struct {
-	Target  uint64
 	OrderId string
+	Target  uint64
 }
 
 // CursorPos represents an object's replay cursor (completed MaxAddSeq plus optional active window).
 type CursorPos struct {
-	MaxAddSeq uint64
 	Window    *ReplayWindow
+	MaxAddSeq uint64
 }
 
 func cloneReplayWindow(w *ReplayWindow) *ReplayWindow {
@@ -148,33 +149,33 @@ const (
 
 // MetaRow represents the decoded state of a per-object document in _meta.
 type MetaRow struct {
+	Window          *ReplayWindow
+	HandlerVersions map[string]int
+	UpgradeVersions map[string]int
 	ObjectId        string
 	SpaceId         string
+	ReindexLeaves   []LocalLeaf
 	MaxAddSeq       uint64
 	MaxApplySeq     uint64
-	Window          *ReplayWindow
 	Deleted         bool
 	ReindexPending  bool
 	ReindexWiped    bool
-	HandlerVersions map[string]int
-	UpgradeVersions map[string]int
-	ReindexLeaves   []LocalLeaf
 }
 
 // MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched unless ReplaceVersions is set.
 type MetaWrite struct {
-	ObjectId             string
-	SpaceId              string
-	MaxAddSeq            uint64
-	MaxApplySeq          uint64
 	Window               *ReplayWindow
 	HandlerVersions      map[string]int
-	ReplaceVersions      bool
 	UpgradeMarks         map[string]int
-	ClearUpgradeVersions bool
+	ObjectId             string
+	SpaceId              string
 	ReindexLeaves        []LocalLeaf
+	MaxAddSeq            uint64
+	MaxApplySeq          uint64
 	LocalAction          ReindexLocalAction
 	ReindexState         ReindexMetaState
+	ReplaceVersions      bool
+	ClearUpgradeVersions bool
 }
 
 // ReadMetaRow loads and decodes one per-object _meta row.
@@ -245,10 +246,10 @@ func decodeHandlerVersionsInto(hv *anyenc.Value, dst map[string]int) {
 }
 
 type metaCoreStamp struct {
+	hv         map[string]int
+	spaceId    string
 	maxAdd     int
 	maxApply   uint64
-	spaceId    string
-	hv         map[string]int
 	replaceVer bool
 }
 
@@ -530,11 +531,10 @@ func BackfillApplySeq(ctx context.Context, coll anystore.Collection, spaceId str
 // HandlerVersions returns a map of dataset→version from the Controller's
 // registered handlers.
 func (c *Controller) HandlerVersions() map[string]int {
-	hv := make(map[string]int, len(c.versions))
-	for name, ver := range c.versions {
-		hv[name] = ver
+	if c.versions == nil {
+		return map[string]int{}
 	}
-	return hv
+	return maps.Clone(c.versions)
 }
 
 // PersistMeta writes the Controller's watermarks and touched handler versions inside the caller's WriteTx; empty spaceId leaves sp unset.

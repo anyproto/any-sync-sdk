@@ -1,10 +1,11 @@
 package crdt
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -486,7 +487,7 @@ func TestMetaRow_Indexes(t *testing.T) {
 		i := idx.Info()
 		got = append(got, info{i.Name, i.Fields, i.Unique, i.Sparse})
 	}
-	sort.Slice(got, func(i, j int) bool { return got[i].Name < got[j].Name })
+	slices.SortFunc(got, func(a, b info) int { return cmp.Compare(a.Name, b.Name) })
 	assert.Equal(t, []info{
 		{"idx__meta_sp", []string{"sp"}, false, true},
 		{"idx__meta_sp_as", []string{"sp", "as"}, false, true},

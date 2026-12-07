@@ -3,7 +3,7 @@ package typetype_test
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -26,7 +26,7 @@ func shortIdSet(ctrl *crdt.Controller) []string {
 		}
 		out = append(out, s+")")
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

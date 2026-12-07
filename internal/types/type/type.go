@@ -60,17 +60,17 @@ const FieldXKeyProp = "xkey"
 // anytype.BuiltInProperty so the types registry surfaces built-ins
 // uniformly with user-defined types.
 type BuiltInProperty struct {
-	Id    string
-	Name  string
-	Kind  schema.Kind
-	Scope schema.Scope
-	// Description and XFormat are the descriptive slice: a display
-	// description and the opaque descriptor bag (docs/data-structure.md § The
+	// XFormat is the opaque descriptor bag (docs/data-structure.md § The
 	// `x-format` descriptor). Surfaced by Types().Properties and
 	// dataset discovery like a user definition's; never interpreted
 	// or enforced by the SDK.
+	XFormat map[string]any
+	Id      string
+	Name    string
+	// Description is part of the descriptive slice: a display description.
 	Description string
-	XFormat     map[string]any
+	Kind        schema.Kind
+	Scope       schema.Scope
 }
 
 // Properties lists the meta-type's hardcoded property definitions —

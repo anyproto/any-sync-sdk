@@ -2,7 +2,7 @@ package crdt
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -113,7 +113,7 @@ func TestMetaRow_ObjectLoaders(t *testing.T) {
 	t.Run("StaleObjects", func(t *testing.T) {
 		ids, err := StaleObjects(ctx, f.coll, "spaceA", map[string]int{testDS: metaTestBlocksVersion})
 		require.NoError(t, err)
-		sort.Strings(ids)
+		slices.Sort(ids)
 		assert.Equal(t, []string{"full", "reindex"}, ids)
 	})
 }
@@ -163,7 +163,7 @@ func TestMetaRow_LoadersTolerateOddKinds(t *testing.T) {
 	t.Run("StaleObjects", func(t *testing.T) {
 		ids, err := StaleObjects(ctx, f.coll, "spaceA", map[string]int{testDS: metaTestBlocksVersion, "chat": 3})
 		require.NoError(t, err)
-		sort.Strings(ids)
+		slices.Sort(ids)
 		assert.Equal(t, []string{"rlEmpty", "rlNull", "rlObject", "rlOdd"}, ids)
 	})
 }

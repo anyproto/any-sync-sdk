@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -51,7 +51,7 @@ func staleDatasets(stored, registered map[string]int) []string {
 			out = append(out, name)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -72,7 +72,7 @@ func StaleUpgradeMarks(storedUV map[string]int, protoVer int, formatVers map[str
 			out = append(out, key)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -145,9 +145,9 @@ func (c *Controller) StaleDatasets() []string {
 type LocalLeaf struct {
 	Dataset  string
 	RecordId string
+	Version  string
 	Path     []string
 	Value    []byte
-	Version  string
 	Upsert   bool
 }
 
@@ -329,13 +329,9 @@ func (c *Controller) pruneReindexLocalInTx(txCtx context.Context, ch Change, rec
 			kept = append(kept, leaf)
 			continue
 		}
-		drop := false
-		for _, tp := range touched {
-			if tp.recordId == leaf.RecordId && (len(tp.path) == 0 || pathsOverlap(leaf.Path, tp.path)) {
-				drop = true
-				break
-			}
-		}
+		drop := slices.ContainsFunc(touched, func(tp touchedPath) bool {
+			return tp.recordId == leaf.RecordId && (len(tp.path) == 0 || pathsOverlap(leaf.Path, tp.path))
+		})
 		if !drop {
 			kept = append(kept, leaf)
 		}
@@ -835,7 +831,7 @@ func (c *Controller) LocalFields(dataset string) []string {
 			out = append(out, f.Id)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -846,7 +842,7 @@ func (c *Controller) RegisteredDatasets() []string {
 	for name := range c.handlers {
 		out = append(out, name)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

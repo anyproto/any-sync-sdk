@@ -1,9 +1,10 @@
 package crdt
 
 import (
+	"cmp"
 	"fmt"
 	"math/rand"
-	"sort"
+	"slices"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -521,8 +522,8 @@ func anyencToGo(v *anyenc.Value) any {
 		for _, it := range arr {
 			out = append(out, anyencToGo(it))
 		}
-		sort.SliceStable(out, func(i, j int) bool {
-			return repr(out[i]) < repr(out[j])
+		slices.SortStableFunc(out, func(a, b any) int {
+			return cmp.Compare(repr(a), repr(b))
 		})
 		return out
 	case anyenc.TypeObject:

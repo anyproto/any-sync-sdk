@@ -104,9 +104,9 @@ var (
 // KindArray (nil means "any element"); Properties only for KindObject
 // (nil means "any shape").
 type Schema struct {
-	Kind       Kind
 	Items      *Schema
 	Properties map[string]*Schema
+	Kind       Kind
 }
 
 // Validator is a compiled schema. Built once via Compile; used read-only

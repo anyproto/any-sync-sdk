@@ -2,7 +2,7 @@ package crdt
 
 import (
 	"path/filepath"
-	"sort"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -16,7 +16,7 @@ func collIndexNames(coll anystore.Collection) []string {
 	for _, idx := range coll.GetIndexes() {
 		names = append(names, idx.Info().Name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 

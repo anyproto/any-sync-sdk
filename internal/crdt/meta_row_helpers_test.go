@@ -3,7 +3,7 @@ package crdt
 import (
 	"context"
 	"errors"
-	"sort"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -148,7 +148,7 @@ func metaRowIds(t *testing.T, coll anystore.Collection) []string {
 		ids = append(ids, doc.Value().GetString(IdField))
 	}
 	require.NoError(t, iter.Err())
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids
 }
 

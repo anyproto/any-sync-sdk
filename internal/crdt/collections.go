@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -137,12 +138,9 @@ const legacyAddSeqIndexName = "idx__addSeq"
 var builtinIndexes = []anystore.IndexInfo{{Name: "idx__applySeq", Fields: []string{ApplySeqField}, Sparse: true}}
 
 func hasIndexNamed(coll anystore.Collection, target string) bool {
-	for _, idx := range coll.GetIndexes() {
-		if idx.Info().Name == target {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(coll.GetIndexes(), func(idx anystore.Index) bool {
+		return idx.Info().Name == target
+	})
 }
 
 // ensureBuiltinIndexes drops legacy idx__addSeq if present and ensures idx__applySeq when withApplySeq is true.

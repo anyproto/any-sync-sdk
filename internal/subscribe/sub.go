@@ -21,35 +21,33 @@ import (
 // Engine.mu — never lock-protected on its own. Read-side fields (mb,
 // err) are racy-safe via atomic.Value / mb's own concurrency.
 type querySub struct {
-	id     uint64
-	engine *Engine // parent; nil after Close
-	cfg    SubConfig
-
+	engine  *Engine // parent; nil after Close
 	entries map[string]*entry
 	minRef  *entry
 	maxRef  *entry
-	seq     uint64 // the last place handed out (entry.seq)
+	// unread: rows of an unbounded sub the next refill re-reads.
+	unread map[string]struct{}
+	docBuf *syncpool.DocBuffer
+	mb     *mb.MB[space.SubscriptionEvent]
+	err    atomic.Value // error sentinel for Sub.Err()
+	cfg    SubConfig
+	edge   anyenc.Tuple
+
+	id        uint64
+	seq       uint64 // the last place handed out (entry.seq)
+	lost      int
+	lostLimit int
 
 	// Window state: complete, the window holds every match; edge, a key
 	// every match the window does not hold sorts at or past; unranked, a
 	// held row's rank against those matches is unknown; unrankedLoss,
 	// that state was counted once; lost*100 at lostLimit closes the sub.
 	complete     bool
-	edge         anyenc.Tuple
 	unranked     bool
 	unrankedLoss bool
-	lost         int
-	lostLimit    int
 	// deferred: the last refill found storage not final, pending Resync.
-	// unread: rows of an unbounded sub the next refill re-reads.
 	deferred bool
-	unread   map[string]struct{}
-
-	docBuf *syncpool.DocBuffer
-
-	mb     *mb.MB[space.SubscriptionEvent]
-	closed bool         // guarded by engine.mu
-	err    atomic.Value // error sentinel for Sub.Err()
+	closed   bool // guarded by engine.mu
 }
 
 func newSub(cfg SubConfig) *querySub {
@@ -182,37 +180,37 @@ func (s *querySub) sentinel() *entry {
 // records, what the records did to each, and why a refill dropped a row.
 type subPending struct {
 	source      any // Event.Source, handed to the refill
-	order       []string
 	before      map[string]bool
 	mid         map[string]midState // each id's view after the records; nil until a refill starts
-	refilled    bool                // a refill reconciled the held set
 	recs        map[string]*recOutcome
 	gone        map[string]space.RemoveReason // why a refill dropped a held row
-	departed    int                           // held rows that left a window with matches past its edge
-	moved       int                           // held rows whose key grew while the window held an unranked row
-	unreadable  int                           // records whose post value could not be read
-	refillSeq   uint64                        // committed applySeq from RefillRead
 	refillEpoch string                        // StoreEpoch from RefillRead
+	order       []string
+	refillSeq   uint64 // committed applySeq from RefillRead
+	departed    int    // held rows that left a window with matches past its edge
+	moved       int    // held rows whose key grew while the window held an unranked row
+	unreadable  int    // records whose post value could not be read
+	refilled    bool   // a refill reconciled the held set
 }
 
 // midState is a row's view after the apply's records, before a refill.
 type midState struct {
-	visible bool
 	raw     []byte // the held encoding then (windowed sub)
+	visible bool
 }
 
 // recOutcome is what the apply did to one id: its records' ops, the
 // last settled verdict, and what a refill found.
 type recOutcome struct {
-	ops        []space.EventOp
 	doc        *anyenc.Value // the event's copy of the post doc (unbounded sub)
-	verdict    bool          // a record settled deleted / present / matched
-	deleted    bool          // the last settled record tombstoned it
-	present    bool          // the last settled record found a post doc
-	matched    bool          // the last settled record's post doc passes the filter
-	landed     bool          // a readable record wrote the held row
-	unreadable bool          // a record's post value could not be read
-	changed    bool          // a refill found its stored value changed
+	ops        []space.EventOp
+	verdict    bool // a record settled deleted / present / matched
+	deleted    bool // the last settled record tombstoned it
+	present    bool // the last settled record found a post doc
+	matched    bool // the last settled record's post doc passes the filter
+	landed     bool // a readable record wrote the held row
+	unreadable bool // a record's post value could not be read
+	changed    bool // a refill found its stored value changed
 }
 
 func newPending(source any) subPending {
@@ -723,11 +721,11 @@ func (s *querySub) canRefill() bool {
 // freshRow is one row of a refill read, held until the read completes
 // so a read that fails midway changes nothing.
 type freshRow struct {
-	id    string
-	held  bool
-	tuple anyenc.Tuple
-	raw   []byte        // windowed: the encoding; nil for a held row whose stored value is unchanged
 	doc   *anyenc.Value // unbounded: a copy for a row the event ships
+	id    string
+	tuple anyenc.Tuple
+	raw   []byte // windowed: the encoding; nil for a held row whose stored value is unchanged
+	held  bool
 }
 
 // refillWindow reconciles the held set with a fresh read: rows the read

@@ -8,8 +8,9 @@ package spaceobjects
 // namespace treat them exactly like a user declaration.
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
@@ -22,9 +23,9 @@ type staticModuleDataset struct {
 	typeId     string
 	partKey    string
 	module     string
-	canonical  bool
 	key        string
 	collection string
+	canonical  bool
 }
 
 // validateStaticParts checks a registered type's part declarations
@@ -180,8 +181,8 @@ func StaticTypeParts(t handler.Type, modules types.Modules) (*types.CompiledType
 		modByPart[m.partKey] = append(modByPart[m.partKey], m)
 		known[m.key] = struct{}{}
 	}
-	parts := append([]handler.Part(nil), t.Parts...)
-	sort.Slice(parts, func(i, j int) bool { return parts[i].Key < parts[j].Key })
+	parts := slices.Clone(t.Parts)
+	slices.SortFunc(parts, func(a, b handler.Part) int { return cmp.Compare(a.Key, b.Key) })
 	for _, p := range parts {
 		cp := types.CompiledPart{
 			Id: p.Key, Key: p.Key, TypeId: t.Id,
@@ -193,7 +194,7 @@ func StaticTypeParts(t handler.Type, modules types.Modules) (*types.CompiledType
 				cp.Uses = append(cp.Uses, u)
 			}
 		}
-		sort.Strings(cp.Uses)
+		slices.Sort(cp.Uses)
 		for _, d := range p.Datasets {
 			if d.Name != "" {
 				cp.Datasets = append(cp.Datasets, staticDataset(byName[d.Name], p.Key))
@@ -205,10 +206,10 @@ func StaticTypeParts(t handler.Type, modules types.Modules) (*types.CompiledType
 				PartId: p.Key, DefId: m.key, TypeId: t.Id,
 			})
 		}
-		sort.Slice(cp.Datasets, func(i, j int) bool { return cp.Datasets[i].Key < cp.Datasets[j].Key })
+		slices.SortFunc(cp.Datasets, func(a, b types.CompiledDataset) int { return cmp.Compare(a.Key, b.Key) })
 		out.Parts = append(out.Parts, cp)
 		out.Datasets = append(out.Datasets, cp.Datasets...)
 	}
-	sort.Slice(out.Datasets, func(i, j int) bool { return out.Datasets[i].Key < out.Datasets[j].Key })
+	slices.SortFunc(out.Datasets, func(a, b types.CompiledDataset) int { return cmp.Compare(a.Key, b.Key) })
 	return out, nil
 }

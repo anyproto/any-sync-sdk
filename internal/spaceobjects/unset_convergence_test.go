@@ -7,7 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -246,8 +246,8 @@ func (d *ucDev) rejOf(id string) int {
 func (d *ucDev) rejKeys(id string) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	k := append([]string(nil), d.rejK[id]...)
-	sort.Strings(k)
+	k := slices.Clone(d.rejK[id])
+	slices.Sort(k)
 	return strings.Join(k, ",")
 }
 
@@ -318,7 +318,7 @@ func (d *ucDev) marks(id string) string {
 	for k, v := range m {
 		keys = append(keys, fmt.Sprintf("%s=%d", k, v))
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return "{" + strings.Join(keys, ",") + "}"
 }
 
@@ -331,7 +331,7 @@ func (d *ucDev) scopes(typeId string) string {
 	for _, p := range props {
 		out = append(out, fmt.Sprintf("%s=%s", p.Id, p.EffectiveScope()))
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return strings.Join(out, ",")
 }
 

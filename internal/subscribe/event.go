@@ -44,18 +44,18 @@ const ObjectsDataset = properties.Dataset
 //     deep-cloned off the controller's storage onto event-owned
 //     arenas, so an Event is safe to retain past the build call.
 type Event struct {
+	// Source is the object the apply ran on, handed to a refill as is;
+	// nil for a notification.
+	Source     any
 	SpaceId    string
 	ObjectId   string
 	Dataset    string
 	VersionId  crdt.VersionId
 	ChangeId   string
-	TraceIds   []string
-	ApplySeq   uint64
 	StoreEpoch string
+	TraceIds   []string
 	Records    []EventRecord
-	// Source is the object the apply ran on, handed to a refill as is;
-	// nil for a notification.
-	Source any
+	ApplySeq   uint64
 }
 
 // EventRecord is one record's worth of projected change inside an
@@ -65,6 +65,10 @@ type Event struct {
 // record nothing landed on, which the engine skips.
 type EventRecord struct {
 	Id string
+	// Ops is the projected $set / $unset operations on the post-apply
+	// record. Empty when Deleted is true. Surfaced verbatim to
+	// SubscriptionEvent SubRecord.Ops for atomic-update consumers.
+	Ops []space.EventOp
 	// Created is true when this change first materialised the record.
 	// The engine does not read it: a consumer tells a creation from an
 	// update by it.
@@ -76,10 +80,6 @@ type EventRecord struct {
 	// Unreadable: the post value could not be read when the event was
 	// built; Ops is empty.
 	Unreadable bool
-	// Ops is the projected $set / $unset operations on the post-apply
-	// record. Empty when Deleted is true. Surfaced verbatim to
-	// SubscriptionEvent SubRecord.Ops for atomic-update consumers.
-	Ops []space.EventOp
 }
 
 // PostValueFn returns the post-apply value for one record in the
@@ -312,12 +312,7 @@ func projectRecords(ch *crdt.Change, recordIds []string, derivedOps [][]crdt.Op,
 // hasRecordDelete reports whether ops contains a record-level delete.
 // Mirrors the apply-side helper of the same name.
 func hasRecordDelete(ops []crdt.Op) bool {
-	for _, op := range ops {
-		if op.Type == crdt.OpDelete {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(ops, func(op crdt.Op) bool { return op.Type == crdt.OpDelete })
 }
 
 // wholeRecordRejections indexes the records the apply dropped whole
@@ -393,9 +388,7 @@ func clonePath(path []string) []string {
 	if len(path) == 0 {
 		return nil
 	}
-	out := make([]string, len(path))
-	copy(out, path)
-	return out
+	return slices.Clone(path)
 }
 
 // lookupPath walks v one segment at a time and returns the value at

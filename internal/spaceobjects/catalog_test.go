@@ -3,7 +3,7 @@ package spaceobjects
 import (
 	"context"
 	"path/filepath"
-	"sort"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -204,7 +204,7 @@ func markerRowIds(t *testing.T, ctx context.Context, db anystore.DB, spaceId str
 		out = append(out, doc.Value().GetString("id"))
 	}
 	require.NoError(t, iter.Err())
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

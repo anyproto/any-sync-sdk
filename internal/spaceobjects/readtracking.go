@@ -2,6 +2,7 @@ package spaceobjects
 
 import (
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/anyproto/any-store/v2/query"
@@ -59,9 +60,7 @@ func (s *Store) readTrackingFor(dataset string) *crdt.ReadTracking {
 func (s *Store) trackedDatasets() map[string]*crdt.ReadTracking {
 	snap := s.catalog.snapshot()
 	out := make(map[string]*crdt.ReadTracking, len(s.readTracking))
-	for name, rt := range s.readTracking {
-		out[name] = rt
-	}
+	maps.Copy(out, s.readTracking)
 	for name, reg := range snap.regs {
 		if reg.ReadTracking != nil {
 			out[name] = reg.ReadTracking

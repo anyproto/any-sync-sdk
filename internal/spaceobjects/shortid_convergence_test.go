@@ -1,11 +1,12 @@
 package spaceobjects
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 
@@ -43,7 +44,7 @@ func putOrderedChange(t *testing.T, tree *scriptTree, oc orderedChange) {
 	tree.changes = append(tree.changes, objecttree.Change{
 		Id: ch.ChangeId, AddSeq: oc.addSeq, OrderId: oc.orderId, Timestamp: ch.Timestamp, Data: raw,
 	})
-	sort.Slice(tree.changes, func(i, j int) bool { return tree.changes[i].OrderId < tree.changes[j].OrderId })
+	slices.SortFunc(tree.changes, func(a, b objecttree.Change) int { return cmp.Compare(a.OrderId, b.OrderId) })
 }
 
 func makeTypeRowChange(typeId, changeId string) crdt.Change {
@@ -121,7 +122,7 @@ func readShortIds(t *testing.T, db anystore.DB, typeId string) []string {
 			v.GetBool(typetype.ShortIdFieldRemoved)))
 	}
 	require.NoError(t, iter.Err())
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

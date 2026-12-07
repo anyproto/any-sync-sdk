@@ -11,7 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"sync"
 	"testing"
 
@@ -376,7 +376,7 @@ func (s *loadSession) historyChangeIds(objectId string) []string {
 	for _, v := range s.docs(coll) {
 		out = append(out, v.GetString("c"))
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -392,7 +392,7 @@ func (s *loadSession) readState(objectId string) (seeded bool, unread []string) 
 	for _, e := range entries {
 		unread = append(unread, e.ChangeId)
 	}
-	sort.Strings(unread)
+	slices.Sort(unread)
 	return seeded, unread
 }
 
@@ -523,8 +523,8 @@ func ltRebuildSetup(t *testing.T, env *loadEnv, dbs ...string) ltSetup {
 	more := w.appendHistory(obj, 12, 3)
 	out := ltSetup{objectId: objectId, changeIds: append(ids, more...), head: obj.Controller().MaxAddSeq()}
 	w.close()
-	out.unread = append([]string(nil), more...)
-	sort.Strings(out.unread)
+	out.unread = slices.Clone(more)
+	slices.Sort(out.unread)
 	for _, name := range dbs {
 		s := env.open(t, name, 1)
 		obj := s.get(objectId)

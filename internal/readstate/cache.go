@@ -11,6 +11,7 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 )
 
@@ -46,11 +47,11 @@ func (h *fringeHeap) Pop() any {
 }
 
 type stateStamp struct {
+	heads     map[string]struct{}
+	pending   map[string]struct{}
 	stateSeq  uint64
 	unreadSum int
 	seeded    bool
-	heads     map[string]struct{}
-	pending   map[string]struct{}
 }
 
 func makeStateStamp(st *objState) stateStamp {
@@ -58,14 +59,8 @@ func makeStateStamp(st *objState) stateStamp {
 	for _, c := range st.counters {
 		sum += c
 	}
-	heads := make(map[string]struct{}, len(st.frontier))
-	for h := range st.frontier {
-		heads[h] = struct{}{}
-	}
-	pending := make(map[string]struct{}, len(st.pending))
-	for p := range st.pending {
-		pending[p] = struct{}{}
-	}
+	heads := maps.Clone(st.frontier)
+	pending := maps.Clone(st.pending)
 	return stateStamp{
 		stateSeq:  st.stateSeq,
 		unreadSum: sum,
@@ -86,17 +81,17 @@ func (s stateStamp) matches(st *objState) bool {
 	if s.unreadSum != sum {
 		return false
 	}
-	return sameStringSet(s.heads, st.frontier) && sameStringSet(s.pending, st.pending)
+	return maps.Equal(s.heads, st.frontier) && maps.Equal(s.pending, st.pending)
 }
 
 type frontierClosure struct {
-	stateStamp
 	ancestors map[string]struct{}
 	expanded  map[string]struct{}
 	inFringe  map[string]string
 	fringe    fringeHeap
 	floorV    string
-	walking   int
+	stateStamp
+	walking int
 }
 
 func (cl *frontierClosure) pushFringe(id, upperV string) {
@@ -249,9 +244,9 @@ func (e *Engine) allStateFrontierSwept(objectId string, st *objState, changeIds 
 }
 
 type frontierCacheTransition struct {
+	after     *objState
 	objectId  string
 	before    stateStamp
-	after     *objState
 	compacted bool
 }
 
@@ -330,8 +325,8 @@ func (s stateStamp) matchesStateStamp(other stateStamp) bool {
 	return s.stateSeq == other.stateSeq &&
 		s.unreadSum == other.unreadSum &&
 		s.seeded == other.seeded &&
-		sameStringSet(s.heads, other.heads) &&
-		sameStringSet(s.pending, other.pending)
+		maps.Equal(s.heads, other.heads) &&
+		maps.Equal(s.pending, other.pending)
 }
 
 func (e *Engine) syncStateStamp(objectId string, before stateStamp, after *objState) {
@@ -341,7 +336,7 @@ func (e *Engine) syncStateStamp(objectId string, before stateStamp, after *objSt
 	dropped := false
 	if _, ok := e.swept[objectId]; ok {
 		stamp, hasStamp := e.sweptStamps[objectId]
-		if hasStamp && stamp.matchesStateStamp(before) && sameStringSet(before.heads, after.frontier) {
+		if hasStamp && stamp.matchesStateStamp(before) && maps.Equal(before.heads, after.frontier) {
 			e.sweptStamps[objectId] = nextStamp
 		} else {
 			delete(e.swept, objectId)
@@ -350,7 +345,7 @@ func (e *Engine) syncStateStamp(objectId string, before stateStamp, after *objSt
 		}
 	}
 	if cl, ok := e.closures[objectId]; ok {
-		if cl.walking == 0 && cl.stateStamp.matchesStateStamp(before) && sameStringSet(before.heads, after.frontier) {
+		if cl.walking == 0 && cl.stateStamp.matchesStateStamp(before) && maps.Equal(before.heads, after.frontier) {
 			cl.stateStamp = nextStamp
 		} else {
 			e.cachedNodes -= len(cl.ancestors)
@@ -427,18 +422,6 @@ func (e *Engine) advanceSelfFrontierCache(tr frontierCacheTransition, newHead st
 		return
 	}
 	e.pruneCacheOrderIfEmptyLocked(tr.objectId)
-}
-
-func sameStringSet(a, b map[string]struct{}) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if _, ok := b[k]; !ok {
-			return false
-		}
-	}
-	return true
 }
 
 func (e *Engine) closureForLocked(objectId string, st *objState) *frontierClosure {

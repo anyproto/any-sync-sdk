@@ -30,8 +30,8 @@ var lexidGen = lexid.Must(lexid.CharsAllNoEscape, 4, 100)
 // Wiring is kept here so the device-scope path can land later
 // without re-plumbing.
 type VersionAllocator struct {
-	mu   sync.Mutex
 	last string
+	mu   sync.Mutex
 }
 
 // NewVersionAllocator initialises with `last` as the highest VersionId

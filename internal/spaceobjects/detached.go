@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -39,19 +40,19 @@ const DetachedCollection = "_detached"
 // drain path stamps it back onto crdt.Change.VersionId before apply
 // so LWW gating uses any-sync's ordering, not a fresh local one.
 type DetachedRow struct {
-	ChangeId  string
-	SpaceId   string
-	ObjectId  string
-	AddSeq    uint64
-	OrderId   string
-	Timestamp int64
-	Payload   []byte
-	Pending   []types.DataVersionPair
+	ChangeId string
+	SpaceId  string
+	ObjectId string
+	OrderId  string
 	// Dataset is the parked change's target dataset. Lets Drain skip
 	// rows whose dataset is still unregistered without paying the
 	// payload decode. Empty on rows parked by older SDKs (skipped
 	// check).
-	Dataset string
+	Dataset   string
+	Payload   []byte
+	Pending   []types.DataVersionPair
+	AddSeq    uint64
+	Timestamp int64
 }
 
 // Detached returns the per-space `_detached` collection, opening it
@@ -305,7 +306,7 @@ func decodeDetachedRow(v *anyenc.Value) DetachedRow {
 	if row.ChangeId == "" {
 		return DetachedRow{}
 	}
-	row.Payload = append([]byte(nil), v.GetBytes("payload")...)
+	row.Payload = slices.Clone(v.GetBytes("payload"))
 	return row
 }
 

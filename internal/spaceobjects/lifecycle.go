@@ -219,10 +219,10 @@ func (s *Store) releaseHistoryHandle(objectId string) {
 }
 
 type openTreeParams struct {
-	handle   anysyncx.SpaceHandle
-	objectId string
 	payload  *treestorage.TreeStorageCreatePayload
 	listener updatelistener.UpdateListener
+	handle   anysyncx.SpaceHandle
+	objectId string
 }
 
 // openTree opens or creates the any-sync tree with selective-sync probing and SetDeferredUpdater(true)

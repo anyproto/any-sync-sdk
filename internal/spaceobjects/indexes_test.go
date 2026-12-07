@@ -3,7 +3,7 @@ package spaceobjects
 import (
 	"context"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -103,7 +103,7 @@ func declaredIndexNames(coll anystore.Collection) []string {
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 

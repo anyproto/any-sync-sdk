@@ -1,10 +1,11 @@
 package spaceobjects
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -463,9 +464,9 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		}
 		purged[id] = p
 	}
-	ordered := append([]string(nil), objectIds...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		return purged[ordered[i]].seq < purged[ordered[j]].seq
+	ordered := slices.Clone(objectIds)
+	slices.SortStableFunc(ordered, func(a, b string) int {
+		return cmp.Compare(purged[a].seq, purged[b].seq)
 	})
 	for _, id := range ordered {
 		s.fireDeletionEvents(ctx, id, purged[id])
@@ -497,7 +498,7 @@ func (s *Store) keyedDatasets() []string {
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -535,7 +536,7 @@ func (s *Store) purgeDatasets() []string {
 		}
 	}
 	s.mu.Unlock()
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 

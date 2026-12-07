@@ -3,6 +3,7 @@ package spaceobjects
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/anyproto/any-sync-sdk/handler"
@@ -143,12 +144,9 @@ func withBuiltInCollections(ext []handler.Collection) []handler.Collection {
 // isBuiltInCollectionId reports whether id names a collection the SDK
 // registers itself.
 func isBuiltInCollectionId(id string) bool {
-	for _, c := range BuiltInCollections() {
-		if c.Id == id {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(BuiltInCollections(), func(c handler.Collection) bool {
+		return c.Id == id
+	})
 }
 
 // ValidateExternalCollections checks the caller-supplied collections:

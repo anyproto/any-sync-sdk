@@ -20,7 +20,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -126,11 +127,11 @@ type CreateOpts struct {
 // DeriveOpts is the input to Store.Derive. ChangePayload is the seed
 // hashed into the derived id.
 type DeriveOpts struct {
-	ChangeType    string
-	ChangePayload []byte
+	ChangeType string
 	// ParentId binds the derived tree to a parent so any-sync cascade-
 	// deletes it with the parent. It is also hashed into the derived id.
-	ParentId string
+	ParentId      string
+	ChangePayload []byte
 	// Unencrypted derives a plaintext (node-readable) tree — see
 	// CreateOpts.Unencrypted. The flag is not part of the derived root,
 	// so it does not change the id: validateEncryptionClass pins it per
@@ -578,10 +579,7 @@ func NewStore(cfg StoreConfig) *Store {
 		sweeper:        cfg.Sweeper,
 	}
 	if len(cfg.DatasetVersions) > 0 {
-		s.datasetVersions = make(map[string]int, len(cfg.DatasetVersions))
-		for k, v := range cfg.DatasetVersions {
-			s.datasetVersions[k] = v
-		}
+		s.datasetVersions = maps.Clone(cfg.DatasetVersions)
 	}
 	s.spaceIndexObjId = s.deriveSpaceIndexId()
 	s.bundleIndexId = cfg.BundleIndexId
@@ -594,10 +592,7 @@ func NewStore(cfg StoreConfig) *Store {
 			s.selective[t] = struct{}{}
 		}
 	}
-	dv := make(map[string]string, len(builtinDataVersions))
-	for k, v := range builtinDataVersions {
-		dv[k] = v
-	}
+	dv := maps.Clone(builtinDataVersions)
 	owners := make(map[string]string)
 	for _, t := range cfg.ExtTypes {
 		for _, d := range t.Datasets {
@@ -717,7 +712,7 @@ func NewStore(cfg StoreConfig) *Store {
 	if s.signKey != nil {
 		s.selfIdentity = s.signKey.GetPublic().Account()
 	}
-	s.readTracking = buildReadTracking(s.extTypes, s.systemRegs, append(append([]crdt.HandlerReg(nil), s.canonicalRegs...), s.staticInstanceRegs...))
+	s.readTracking = buildReadTracking(s.extTypes, s.systemRegs, slices.Concat(s.canonicalRegs, s.staticInstanceRegs))
 	if len(s.readTracking) > 0 || s.modulesTracked {
 		s.readState = readstate.New(s.db, s.spaceId, s.applySeqs.Next, s.readResolver(), s.readLoader())
 		// Eager: the open takes any-store's write lock, and every
@@ -782,19 +777,19 @@ func (s *Store) SetPurgeHook(fn func(ctx context.Context, objectId string)) {
 type NamedSchema struct {
 	Name   string
 	Schema schema.Dataset
+	// Module is the serving module (records for the generic kind);
+	// empty for built-ins and registered-type datasets.
+	Module string
 	// Owners are the types that declare the dataset: one for a
 	// registered or namespaced dataset, every type declaring it for a
 	// module's canonical collection; empty for space-level built-ins.
 	// External indexers key their gating on it.
 	Owners []string
-	// Module is the serving module (records for the generic kind);
-	// empty for built-ins and registered-type datasets.
-	Module string
+	// Indexes are the dataset's valid declared indexes.
+	Indexes []schema.Index
 	// Shared marks a shared dataset: every object's records in one
 	// collection per space.
 	Shared bool
-	// Indexes are the dataset's valid declared indexes.
-	Indexes []schema.Index
 }
 
 // Schemas returns the declared schema of every dataset this store hosts —
@@ -1016,7 +1011,7 @@ func (s *Store) ModuleGrants(members map[string]struct{}) []string {
 			}
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

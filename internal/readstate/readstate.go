@@ -99,17 +99,17 @@ var ErrSpaceNotResident = errors.New("readstate: space not resident")
 
 // Track is the apply-path input: one tracked change, classified.
 type Track struct {
-	AllocSeq  func() uint64 // optional lazy allocator when ApplySeq is 0 and state mutates
 	ObjectId  string
 	Dataset   string
 	ChangeId  string
 	VersionId string
-	Key       string // supersede key; "" = none
+	AddSeq    uint64
+	ApplySeq  uint64        // stateSeq for the unread transition
+	AllocSeq  func() uint64 // optional lazy allocator when ApplySeq is 0 and state mutates
 	RecordIds []string
 	Tags      []string
+	Key       string // supersede key; "" = none
 	PrevIds   []string
-	AddSeq    uint64
-	ApplySeq  uint64 // stateSeq for the unread transition
 	// Tracked=false records no unread entry but still clears a
 	// superseded row (Key) and resolves a pending head.
 	Tracked bool
@@ -124,12 +124,12 @@ type Entry struct {
 	Dataset   string
 	ChangeId  string
 	VersionId string
-	Key       string
-	RecordIds []string
-	Tags      []string
-	PrevIds   []string
 	AddSeq    uint64
 	ApplySeq  uint64
+	RecordIds []string
+	Tags      []string
+	Key       string
+	PrevIds   []string
 	// StateSeq orders entries by when they became unread on this
 	// device.
 	StateSeq uint64

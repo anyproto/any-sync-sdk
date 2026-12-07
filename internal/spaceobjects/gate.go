@@ -337,9 +337,9 @@ func (s *Store) afterApplyFor() object.AfterApply {
 }
 
 type pendingStampEntry struct {
-	stamp     crdt.ObjectStamp
 	versionId crdt.VersionId
 	applySeq  uint64
+	stamp     crdt.ObjectStamp
 }
 
 // pendingStamps holds one object's coalesced stamp entries for the current replay batch.
@@ -348,24 +348,24 @@ type pendingStamps struct {
 }
 
 type stampDispatch struct {
-	source    any
 	ctrl      *crdt.Controller
-	ch        *crdt.Change
-	stamps    []crdt.ObjectStamp
-	applySeq  uint64
 	replaying bool
+	source    any
+	ch        *crdt.Change
+	applySeq  uint64
+	stamps    []crdt.ObjectStamp
 }
 
 type stampEvent struct {
 	source     any
-	stamp      crdt.ObjectStamp
 	spaceId    string
 	objectId   string
 	versionId  crdt.VersionId
 	changeId   string
-	storeEpoch string
 	traceIds   []string
 	applySeq   uint64
+	storeEpoch string
+	stamp      crdt.ObjectStamp
 }
 
 // dispatchObjectStamps emits shared-row stamps immediately on single writes, or coalesces them during replay batches.

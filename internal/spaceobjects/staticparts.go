@@ -23,9 +23,9 @@ type staticModuleDataset struct {
 	typeId     string
 	partKey    string
 	module     string
+	canonical  bool
 	key        string
 	collection string
-	canonical  bool
 }
 
 // validateStaticParts checks a registered type's part declarations

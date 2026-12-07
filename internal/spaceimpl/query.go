@@ -48,12 +48,13 @@ type queryImpl struct {
 	filter   query.Filter
 	sort     query.Sort
 	parseErr error
-	limit    uint
-	offset   uint
+
+	limit  uint
+	offset uint
+	opts   space.ProjectionOpts
 	// allObjects reads a shared dataset across every object that holds
 	// it (Space.QueryDataset); objectId is unused.
 	allObjects bool
-	opts       space.ProjectionOpts
 }
 
 func newQuery(store *spaceobjects.Store, objectId, dataset string) *queryImpl {

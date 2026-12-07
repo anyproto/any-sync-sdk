@@ -390,12 +390,32 @@ type DatasetDraft struct {
 	// Module is the serving module — "records" (the default when
 	// empty), or a registered module such as "editor" / "chat".
 	Module string
+	// Shared stores the dataset's records from every object in one
+	// collection per space, so they are read across objects as well as
+	// per object. A record keeps belonging to the object it was
+	// written on, and its id on reads is `<objectId>/<recordId>`.
+	// Records datasets only; pinned.
+	Shared bool
 
 	DisplayName string
 	Description string
 
-	// IdPattern: record-id pattern when IdRule is IdUser.
+	// Dynamic keeps a free-form keyspace next to the declared fields.
+	Dynamic bool
+
+	// IdRule / IdPattern / IdMaxLen: record-id production. Zero rule =
+	// auto-derived ids; IdUser accepts caller ids (also the upsert
+	// idempotency key) constrained by pattern/length.
+	IdRule    IdRule
 	IdPattern string
+	IdMaxLen  int
+
+	// DeleteBy gates record deletes. DeleteByAuthor requires a
+	// StampCreator field among Fields.
+	DeleteBy DeletePolicy
+
+	// SkipHistory keeps the dataset out of the version-history index.
+	SkipHistory bool
 
 	// Search is the optional search-extraction annotation (x-search).
 	Search *SearchFields
@@ -405,35 +425,14 @@ type DatasetDraft struct {
 	// Fields are the initial field definitions. Records datasets only —
 	// a module owns its schema and refuses fields.
 	Fields []DatasetFieldDraft
-
-	// IdMaxLen: record-id length bound when IdRule is IdUser.
-	IdMaxLen int
-
-	// IdRule: record-id production. Zero rule = auto-derived ids;
-	// IdUser accepts caller ids (also the upsert idempotency key)
-	// constrained by pattern/length.
-	IdRule IdRule
-	// DeleteBy gates record deletes. DeleteByAuthor requires a
-	// StampCreator field among Fields.
-	DeleteBy DeletePolicy
-
-	// Shared stores the dataset's records from every object in one
-	// collection per space, so they are read across objects as well as
-	// per object. A record keeps belonging to the object it was
-	// written on, and its id on reads is `<objectId>/<recordId>`.
-	// Records datasets only; pinned.
-	Shared bool
-	// Dynamic keeps a free-form keyspace next to the declared fields.
-	Dynamic bool
-	// SkipHistory keeps the dataset out of the version-history index.
-	SkipHistory bool
 }
 
 // DatasetFieldDraft is one field definition — input to AddDataset /
 // AddDatasetField.
 type DatasetFieldDraft struct {
 	// Key is the on-record field name — pinned.
-	Key         string
+	Key string
+
 	Name        string
 	Description string
 
@@ -470,13 +469,20 @@ type DatasetDef struct {
 	Key        string
 	Collection string
 	Module     string
+	// Shared: the records of every object live in one collection per
+	// space (DatasetDraft.Shared).
+	Shared bool
 	// PartId is the owning part's id.
-	PartId        string
-	DisplayName   string
-	Description   string
-	IdPattern     string
-	InvalidReason string
-	Search        *SearchFields
+	PartId      string
+	DisplayName string
+	Description string
+	Dynamic     bool
+	IdRule      IdRule
+	IdPattern   string
+	IdMaxLen    int
+	DeleteBy    DeletePolicy
+	SkipHistory bool
+	Search      *SearchFields
 	// Fields are the declared fields in creation order; fields declared
 	// in one change come in key order.
 	Fields []DatasetFieldDef
@@ -484,19 +490,12 @@ type DatasetDef struct {
 	// included.
 	Indexes []IndexDef
 
-	IdMaxLen int
-	IdRule   IdRule
-	DeleteBy DeletePolicy
-	// Shared: the records of every object live in one collection per
-	// space (DatasetDraft.Shared).
-	Shared      bool
-	Dynamic     bool
-	SkipHistory bool
 	// Invalid marks a definition whose folded declaration fails
 	// validation (InvalidReason says why). Invalid definitions never
 	// register or accept data but stay listed so they can be repaired
 	// (AddDatasetField) or removed.
-	Invalid bool
+	Invalid       bool
+	InvalidReason string
 }
 
 // Index limits and the protocol paths an index may name next to
@@ -570,7 +569,8 @@ type IndexBuild struct {
 type DatasetFieldDef struct {
 	// Id is the field definition record's id — the identity
 	// RemoveDatasetField / PatchDatasetField target.
-	Id          string
+	Id string
+
 	Key         string
 	Name        string
 	Description string

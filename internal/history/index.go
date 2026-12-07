@@ -395,25 +395,25 @@ type TouchedRecord struct {
 
 // ChangeMeta is one history-list entry (proposal §7).
 type ChangeMeta struct {
-	Version  Version // ChangeId; for coalesced entries: head of group
-	ObjectId string
-	Author   string
-	Dataset  string
+	Version   Version // ChangeId; for coalesced entries: head of group
+	ObjectId  string
+	Author    string
+	Timestamp int64 // author clock — display-only
+	Dataset   string
+	TraceIds  []string
+	Touched   []TouchedRecord
+	// PrevIds power list-time coalescing; internal, not part of the
+	// public surface.
+	PrevIds []string
 	// OrderId is the route-specific pagination key (the row's o, plus
 	// an object tail on the trace route); opaque to callers, never an
 	// identity.
-	OrderId  string
-	TraceIds []string
-	Touched  []TouchedRecord
-	// PrevIds power list-time coalescing; internal, not part of the
-	// public surface.
-	PrevIds   []string
-	Timestamp int64 // author clock — display-only
-	GroupSize int   // 1 unless coalesced
+	OrderId string
 	// Truncated is RESERVED (always false today): the SDK writes no
 	// tree snapshots, so full history is always local. See the public
 	// space.ChangeMeta.Truncated doc.
 	Truncated bool
+	GroupSize int // 1 unless coalesced
 }
 
 // DefaultListLimit / MaxListLimit bound ListChanges pages.

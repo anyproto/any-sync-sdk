@@ -65,8 +65,8 @@ type RefillRead struct {
 	Lookup func(id string) (*anyenc.Value, error)
 	// Close ends the read.
 	Close      func()
-	StoreEpoch string
 	ApplySeq   uint64
+	StoreEpoch string
 }
 
 // SnapshotFn is the caller-supplied populator. It runs UNDER engine.mu
@@ -97,17 +97,18 @@ var ErrLimitWithoutSort = errors.New("subscribe: Limit > 0 requires Sort")
 // registered: HasSubscribers is a single atomic load and the
 // afterApply hook short-circuits on it.
 type Engine struct {
-	subs    map[uint64]*querySub
-	scope   scopeIndex
-	summary atomic.Pointer[scopeSummary]
 	spaceId string
-	scratch []*querySub // OnApply reuses to avoid per-event allocation
 
 	mu          sync.Mutex
+	subs        map[uint64]*querySub
+	scope       scopeIndex
 	nextId      atomic.Uint64
 	counter     atomic.Int64 // live sub count; reads gate the apply hook
 	subscribing atomic.Int32 // in-flight Subscribe snapshot count
+	summary     atomic.Pointer[scopeSummary]
 	closed      atomic.Bool
+
+	scratch []*querySub // OnApply reuses to avoid per-event allocation
 }
 
 // New constructs an empty Engine for spaceId.
@@ -324,9 +325,9 @@ type DeleteNotice struct {
 	SpaceId    string
 	Dataset    string
 	ObjectId   string
-	StoreEpoch string
 	Ids        []string
 	ApplySeq   uint64
+	StoreEpoch string
 }
 
 // NotifyDelete emits synthetic delete events with empty VersionId for n.Ids (or n.ObjectId when Ids is empty).

@@ -52,16 +52,16 @@ func (k DiffKind) String() string {
 // FieldDiff is one leaf-level difference. Nil Before/After means the
 // field is absent on that side.
 type FieldDiff struct {
+	Path   []string
 	Before *anyenc.Value
 	After  *anyenc.Value
-	Path   []string
 }
 
 // RecordDiff is the per-record difference between two versions.
 type RecordDiff struct {
 	Id     string
-	Fields []FieldDiff
 	Kind   DiffKind
+	Fields []FieldDiff
 }
 
 // DatasetDiff groups record diffs for one dataset.

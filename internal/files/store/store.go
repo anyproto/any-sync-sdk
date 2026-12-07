@@ -159,11 +159,11 @@ type Info struct {
 	SpaceId    string
 	Root       cid.Cid
 	State      string
-	Refs       []string
-	LastAccess time.Time
 	Size       int64 // total CAR size in bytes (the S3 object size)
 	Sections   int   // total blocks in the CAR
 	Present    int   // arrived blocks (== Sections when complete)
+	Refs       []string
+	LastAccess time.Time
 }
 
 // Info returns the metadata row for (spaceId, root).

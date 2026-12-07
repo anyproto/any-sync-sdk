@@ -12,10 +12,10 @@ package subscribe
 //
 // Otherwise the scope is "events whose ObjectId/Dataset match exactly".
 type Scope struct {
-	ObjectId   string
-	Dataset    string
 	Shared     bool
 	AllObjects bool
+	ObjectId   string
+	Dataset    string
 }
 
 // scopeIndex groups querySubs by scope so OnApply can route an event
@@ -120,9 +120,9 @@ type scopePair struct {
 }
 
 type scopeSummary struct {
+	hasShared      bool
 	allObjDatasets map[string]struct{}
 	objDatasets    map[scopePair]struct{}
-	hasShared      bool
 }
 
 func (idx *scopeIndex) summary() *scopeSummary {

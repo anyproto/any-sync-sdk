@@ -108,20 +108,21 @@ const statusSaveDelay = 2 * time.Second
 // device that was offline for weeks resumes with the right tiers
 // instead of dialing every stale peer at boot.
 type StatusBook struct {
-	path  string
-	now   func() time.Time
-	peers map[string]PeerRecord
+	path string
+	th   Thresholds
+	now  func() time.Time
+
+	mu        sync.Mutex
+	peers     map[string]PeerRecord
+	dirty     bool
+	saveTimer *time.Timer
+	closed    bool
 	// onAdvance fires (outside the lock) when a peer's LastSeen moved
 	// forward — the connector's reactivation wake-up.
 	onAdvance func(peerId string)
 	// onEnable fires (outside the lock) when Seen or Attempt takes a
 	// peer out of the disabled tier, which the peer store hides.
-	onEnable  func(peerId string)
-	saveTimer *time.Timer
-	th        Thresholds
-	mu        sync.Mutex
-	dirty     bool
-	closed    bool
+	onEnable func(peerId string)
 }
 
 // NewStatusBook creates a book persisted at path; empty path keeps it

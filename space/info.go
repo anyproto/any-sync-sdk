@@ -56,7 +56,8 @@ type SpaceInfo struct {
 	// Available even while the space is only pending (not materialized),
 	// so clients can identify and resolve the friend's profile from the
 	// space list directly.
-	Author      string
+	Author string
+
 	Name        string
 	Description string
 	IconCID     string
@@ -74,7 +75,8 @@ type SpaceInfo struct {
 	// § "Space Index"). Nil until the per-space mirror has run —
 	// notably on a joiner whose access is still pending (no read key
 	// yet) and on rows whose space was never loaded by this device.
-	PushKeys  *PushKeys
+	PushKeys *PushKeys
+
 	CreatedAt time.Time
 	Status    Status
 	// OwnRole is this account's ACL permission in the space, mirrored

@@ -40,19 +40,19 @@ const DetachedCollection = "_detached"
 // drain path stamps it back onto crdt.Change.VersionId before apply
 // so LWW gating uses any-sync's ordering, not a fresh local one.
 type DetachedRow struct {
-	ChangeId string
-	SpaceId  string
-	ObjectId string
-	OrderId  string
+	ChangeId  string
+	SpaceId   string
+	ObjectId  string
+	AddSeq    uint64
+	OrderId   string
+	Timestamp int64
+	Payload   []byte
+	Pending   []types.DataVersionPair
 	// Dataset is the parked change's target dataset. Lets Drain skip
 	// rows whose dataset is still unregistered without paying the
 	// payload decode. Empty on rows parked by older SDKs (skipped
 	// check).
-	Dataset   string
-	Payload   []byte
-	Pending   []types.DataVersionPair
-	AddSeq    uint64
-	Timestamp int64
+	Dataset string
 }
 
 // Detached returns the per-space `_detached` collection, opening it

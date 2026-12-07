@@ -113,18 +113,18 @@ type limitsPart[T any] struct {
 	// encode and decode convert an answer to and from its stored form.
 	encode             func(*T) storedLimits
 	decode             func(storedLimits) *T
-	cur                *T // nil: the network never answered
-	run                *limitsRun
-	curAt              time.Time // when this process fetched cur; zero for one read from the device
-	retryAt            time.Time
 	wait, retry, fresh time.Duration
 
 	mu     sync.Mutex
-	loaded bool // cur was read from the device
+	loaded bool      // cur was read from the device
+	cur    *T        // nil: the network never answered
+	curAt  time.Time // when this process fetched cur; zero for one read from the device
+	run    *limitsRun
 	// noWait: the last fetch failed or outlasted wait. Callers then take
 	// the last answer at once and the next fetch runs behind them.
-	noWait bool
-	closed bool
+	noWait  bool
+	retryAt time.Time
+	closed  bool
 }
 
 // limitsRun is one fetch in flight.

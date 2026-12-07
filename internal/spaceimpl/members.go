@@ -596,6 +596,7 @@ type memberWatcher struct {
 
 	subs fanout.Registry[space.MemberEvent]
 
+	mu       sync.Mutex
 	headId   string
 	snapshot map[string]space.Member
 
@@ -604,6 +605,10 @@ type memberWatcher struct {
 	// rebuilding the snapshot from AclList state. Updated by the
 	// identityRepo fetcher loop. Empty fields don't override.
 	profiles map[string]space.Profile
+	// profilesDirty is set by the fetcher when profiles change so the
+	// next regular tick rebuilds the snapshot even when the ACL head
+	// hasn't moved.
+	profilesDirty bool
 
 	// kickCh is signalled by UpdateAcl (called by syncacl on every ACL
 	// record add — local OR pushed from peers) so the watcher tick fires
@@ -611,9 +616,10 @@ type memberWatcher struct {
 	// 1 so coalesced kicks don't block the syncacl write path.
 	kickCh chan struct{}
 
-	// fetchIds (under mu) queues profile fetches for profileLoop,
-	// signalled through fetchCh (buffered 1, coalescing).
+	// fetchAll / fetchIds (under mu) queue profile fetches for
+	// profileLoop, signalled through fetchCh (buffered 1, coalescing).
 	// Every identityRepo round-trip runs on that one joined goroutine.
+	fetchAll bool
 	fetchIds map[string]struct{}
 	fetchCh  chan struct{}
 
@@ -623,12 +629,6 @@ type memberWatcher struct {
 	cancel context.CancelFunc
 	stopCh chan struct{}
 	wg     sync.WaitGroup
-	mu     sync.Mutex
-	// profilesDirty is set by the fetcher when profiles change so the
-	// next regular tick rebuilds the snapshot even when the ACL head
-	// hasn't moved.
-	profilesDirty bool
-	fetchAll      bool
 }
 
 func newMemberWatcher(ctx context.Context, api *membersAPI) (*memberWatcher, error) {

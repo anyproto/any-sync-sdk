@@ -29,9 +29,9 @@ const (
 // IndexBuild reports the build of a shared dataset's missing declared
 // indexes: Started before the scan, then Done or Failed (Err set).
 type IndexBuild struct {
-	Err     error
 	Dataset string
 	Phase   IndexBuildPhase
+	Err     error
 }
 
 // SubscribeIndexBuilds registers cb on the index-build feed. A build in

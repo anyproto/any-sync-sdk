@@ -53,8 +53,8 @@ const DefaultMaxViewRecords = 500_000
 // The random seed keeps collisions non-craftable by a peer choosing
 // record ids.
 type recordCounter struct {
-	bits  []uint64
 	seed  maphash.Seed
+	bits  []uint64
 	mask  uint64
 	count int
 	max   int

@@ -127,11 +127,11 @@ type CreateOpts struct {
 // DeriveOpts is the input to Store.Derive. ChangePayload is the seed
 // hashed into the derived id.
 type DeriveOpts struct {
-	ChangeType string
+	ChangeType    string
+	ChangePayload []byte
 	// ParentId binds the derived tree to a parent so any-sync cascade-
 	// deletes it with the parent. It is also hashed into the derived id.
-	ParentId      string
-	ChangePayload []byte
+	ParentId string
 	// Unencrypted derives a plaintext (node-readable) tree — see
 	// CreateOpts.Unencrypted. The flag is not part of the derived root,
 	// so it does not change the id: validateEncryptionClass pins it per
@@ -777,19 +777,19 @@ func (s *Store) SetPurgeHook(fn func(ctx context.Context, objectId string)) {
 type NamedSchema struct {
 	Name   string
 	Schema schema.Dataset
-	// Module is the serving module (records for the generic kind);
-	// empty for built-ins and registered-type datasets.
-	Module string
 	// Owners are the types that declare the dataset: one for a
 	// registered or namespaced dataset, every type declaring it for a
 	// module's canonical collection; empty for space-level built-ins.
 	// External indexers key their gating on it.
 	Owners []string
-	// Indexes are the dataset's valid declared indexes.
-	Indexes []schema.Index
+	// Module is the serving module (records for the generic kind);
+	// empty for built-ins and registered-type datasets.
+	Module string
 	// Shared marks a shared dataset: every object's records in one
 	// collection per space.
 	Shared bool
+	// Indexes are the dataset's valid declared indexes.
+	Indexes []schema.Index
 }
 
 // Schemas returns the declared schema of every dataset this store hosts —

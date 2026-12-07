@@ -114,8 +114,8 @@ type SpaceSyncStatus struct {
 // matches the request (or the tracked id for an event).
 type ObjectSyncStatus struct {
 	ObjectId   string
-	LastSyncAt time.Time
 	State      SyncState
+	LastSyncAt time.Time
 }
 
 // SyncStatusAPI exposes per-space sync state and per-object

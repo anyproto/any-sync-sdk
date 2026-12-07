@@ -162,13 +162,13 @@ type FileStatus struct {
 	FileId   string
 	ObjectId string
 	State    FileSyncState
-	// LastErr is the last background-attempt failure ("" when none).
-	LastErr string
+	// Cached reports a complete local copy (inline always true).
+	Cached bool
 	// Attempts counts failed background attempts since the last
 	// success/enqueue; 0 when no work is pending.
 	Attempts int
-	// Cached reports a complete local copy (inline always true).
-	Cached bool
+	// LastErr is the last background-attempt failure ("" when none).
+	LastErr string
 }
 
 // FileStats are per-space aggregate counts.

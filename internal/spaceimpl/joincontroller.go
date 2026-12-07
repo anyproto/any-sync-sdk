@@ -54,9 +54,9 @@ type joinWaiter struct {
 // built on it can detect a decline), or neither (the request is gone,
 // or never landed). err is an unreadable chain (offline).
 type joinResolution struct {
-	err     error
-	head    string
 	granted bool
+	head    string
+	err     error
 }
 
 // joinResolveTimeout bounds one chain snapshot. The controller runs its

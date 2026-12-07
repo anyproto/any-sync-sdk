@@ -57,18 +57,19 @@ type storageProvider struct {
 // storeEntry is one space's DB, shared by its holders. Guarded by
 // storageProvider.mu.
 type storeEntry struct {
+	id string
 	db anystorev1.DB
 	st spacestorage.SpaceStorage
+	// refs counts the holders that have not released their reference.
+	refs int
 	// pending is non-nil while the entry opens, closes or is deleted,
 	// and closes when that finishes; the entry is unusable until then.
 	pending chan struct{}
-	drained chan struct{}
-	id      string
-	// refs counts the holders that have not released their reference.
-	refs int
 	// deleting refuses new references; drained closes when the last
 	// holder releases during a delete.
+	drained  chan struct{}
 	deleting bool
+
 	dbClosed bool
 }
 

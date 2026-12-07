@@ -47,11 +47,11 @@ func (h *fringeHeap) Pop() any {
 }
 
 type stateStamp struct {
-	heads     map[string]struct{}
-	pending   map[string]struct{}
 	stateSeq  uint64
 	unreadSum int
 	seeded    bool
+	heads     map[string]struct{}
+	pending   map[string]struct{}
 }
 
 func makeStateStamp(st *objState) stateStamp {
@@ -85,13 +85,13 @@ func (s stateStamp) matches(st *objState) bool {
 }
 
 type frontierClosure struct {
+	stateStamp
 	ancestors map[string]struct{}
 	expanded  map[string]struct{}
 	inFringe  map[string]string
 	fringe    fringeHeap
 	floorV    string
-	stateStamp
-	walking int
+	walking   int
 }
 
 func (cl *frontierClosure) pushFringe(id, upperV string) {
@@ -244,9 +244,9 @@ func (e *Engine) allStateFrontierSwept(objectId string, st *objState, changeIds 
 }
 
 type frontierCacheTransition struct {
-	after     *objState
 	objectId  string
 	before    stateStamp
+	after     *objState
 	compacted bool
 }
 

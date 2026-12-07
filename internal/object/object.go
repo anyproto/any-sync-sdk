@@ -39,11 +39,11 @@ var ErrDeleted = fmt.Errorf("object: %w", space.ErrObjectDeleted)
 
 // GateVerdict describes how replay handles one inbound change at the schema gate; ParkInTx and BeforeApplyTx run inside the WriteTx, OnParked runs post-commit.
 type GateVerdict struct {
+	Park          bool
+	Skip          bool
 	ParkInTx      func(txCtx context.Context) error
 	OnParked      func(ctx context.Context)
 	BeforeApplyTx func(txCtx context.Context) error
-	Park          bool
-	Skip          bool
 }
 
 // ApplyGate inspects an inbound change before replay applies it and returns a GateVerdict.
@@ -127,8 +127,10 @@ type Object struct {
 	// Don't add a separate Object-level mutex — sync.Mutex is non-
 	// reentrant, so any path that's already under tree.Lock (the
 	// synchandler-driven Update) must NOT try to re-lock.
-	tree    objecttree.ObjectTree
+	tree objecttree.ObjectTree
+
 	spaceId string
+	closed  bool
 	// replaying is true while replayLocked iterates a batch. Read by
 	// the AfterApply hook (same lock) to tell a bulk replay from a
 	// single local write. See Replaying.
@@ -141,7 +143,6 @@ type Object struct {
 	// watermark past the unapplied change. Cleared by a replay that
 	// runs to the end. Guarded by tree.Lock.
 	applyGap bool
-	closed   bool
 	// deleted is set by MarkDeleted under tree.Lock before the store
 	// purges the object's projection. Every write entry point checks
 	// it, so no apply can land between the purge and the eviction.
@@ -438,8 +439,8 @@ func (o *Object) setListenerNilLocked() {
 const ReplayBatchChunk = 64
 
 type deferredAfterApply struct {
-	res crdt.ApplyResult
 	ch  crdt.Change
+	res crdt.ApplyResult
 }
 
 func (o *Object) isCatalogChange(dataset string) bool {
@@ -451,8 +452,8 @@ func (o *Object) isCatalogChange(dataset string) bool {
 
 // ClaimedChange pairs a pre-decoded parked Change with its in-transaction _detached claim callback.
 type ClaimedChange struct {
-	ClaimInTx func(txCtx context.Context) (bool, error)
 	Change    crdt.Change
+	ClaimInTx func(txCtx context.Context) (bool, error)
 }
 
 // ApplyDecoded applies a pre-stamped Change to the controller without advancing the replay cursor.
@@ -798,8 +799,8 @@ type WriteResult struct {
 	ChangeId   string
 	RecordIds  []string
 	Rejections []crdt.OpRejection
-	TraceIds   []string
 	ApplySeq   uint64
+	TraceIds   []string
 }
 
 // LocalWrite applies a CRDT batch as a new tree change. Encodes the
@@ -1251,9 +1252,9 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 
 	type preparedItem struct {
 		item      *replayItem
-		decodeErr error
 		nextPos   crdt.CursorPos
 		decoded   crdt.Change
+		decodeErr error
 	}
 
 	prepareReplayItem := func(codec *Codec, item *replayItem, nextPos crdt.CursorPos) preparedItem {
@@ -1705,9 +1706,9 @@ func (o *Object) Replaying() bool { return o.replaying }
 type replayItem struct {
 	changeId  string
 	orderId   string
-	raw       []byte
 	addSeq    uint64
 	timestamp int64
+	raw       []byte
 }
 
 // headsMoved reports whether the tree's heads differ from before: a

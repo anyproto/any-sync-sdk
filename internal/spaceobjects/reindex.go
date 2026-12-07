@@ -273,9 +273,9 @@ func filterSupersededLeaves(ctx context.Context, ctrl *crdt.Controller, leaves [
 
 type sharedCaptureIn struct {
 	coll     anystore.Collection
-	ctrl     *crdt.Controller
 	objectId string
 	dataset  string
+	ctrl     *crdt.Controller
 }
 
 // captureSharedRow captures declared and per-property local-scope leaves from the object's shared row.
@@ -340,9 +340,9 @@ func (s *Store) captureSharedRow(ctx context.Context, in sharedCaptureIn, out []
 
 type recordCaptureIn struct {
 	coll    anystore.Collection
-	rows    query.Filter
 	dataset string
 	fields  []string
+	rows    query.Filter
 }
 
 // captureRecordFields captures declared local-scope fields across matching records, marking pure local-only rows for upsert.
@@ -629,8 +629,8 @@ func (s *Store) restoreLocalLeavesWith(ctx context.Context, obj *object.Object, 
 
 type reindexTask struct {
 	store    *Store
-	onDone   func()
 	objectId string
+	onDone   func()
 }
 
 type storeSweepQueue struct {

@@ -58,10 +58,10 @@ type Section struct {
 // (sparse) and read as ErrCorrupt.
 type File struct {
 	r        io.ReaderAt
-	byMh     map[string]int
 	root     cid.Cid
-	sections []Section
 	header   carv2.Header
+	sections []Section
+	byMh     map[string]int
 }
 
 // Open parses the CARv2 header, root and embedded index from r.

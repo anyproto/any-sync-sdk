@@ -114,7 +114,6 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		beforeMetaTx:   opts.BeforeMetaTx,
 		resolvedIds:    prep.resolvedIds,
 		localLeafIds:   prep.localLeafIds,
-		route:          prep.route,
 		anyStoredWrite: anyStoredWrite,
 		keepReindex:    opts.KeepReindexLocal,
 	}, &res); err != nil {
@@ -195,9 +194,6 @@ func (c *Controller) prepareChange(ctx context.Context, ch *Change, opts ApplyOp
 				ncopy := *ch
 				res.NormalizedChange = &ncopy
 			} else {
-				ch.Route = prep.route
-				ch.ProtoVersion = protoVer
-				ch.OriginalFormatVersion = prep.origFV
 				ch.FormatVersion = regFV
 			}
 		} else {
@@ -230,7 +226,7 @@ func (c *Controller) prepareChange(ctx context.Context, ch *Change, opts ApplyOp
 			resolvedIds[i] = ch.ObjectId
 		}
 	}
-	if prep.route == RouteLocal && !opts.KeepReindexLocal {
+	if ch.Route == RouteLocal && !opts.KeepReindexLocal {
 		prep.localLeafIds = slices.Clone(resolvedIds)
 	}
 	// A keyed dataset stores each record under the object's prefix;
@@ -408,7 +404,6 @@ type postApplyIn struct {
 	beforeMetaTx   func(txCtx context.Context) error
 	resolvedIds    []string
 	localLeafIds   []string
-	route          WriteRoute
 	anyStoredWrite bool
 	keepReindex    bool
 }
@@ -417,9 +412,10 @@ func (c *Controller) runPostApplyHooksInTx(txCtx context.Context, in postApplyIn
 	if c.applyHook != nil && in.origCh != nil {
 		res.StateSeq = in.ch.ApplySeq
 		in.origCh.ApplySeq = in.ch.ApplySeq
+		origCh, ensureSeq := in.origCh, in.ensureSeq
 		res.ensureState = func() uint64 {
-			seq := in.ensureSeq()
-			in.origCh.ApplySeq = seq
+			seq := ensureSeq()
+			origCh.ApplySeq = seq
 			return seq
 		}
 		err := c.applyHook(txCtx, in.origCh, in.resolvedIds, res)
@@ -428,7 +424,7 @@ func (c *Controller) runPostApplyHooksInTx(txCtx context.Context, in postApplyIn
 			return fmt.Errorf("crdt: apply hook: %w", err)
 		}
 	}
-	if in.anyStoredWrite && in.route == RouteLocal && !in.keepReindex {
+	if in.anyStoredWrite && in.ch.Route == RouteLocal && !in.keepReindex {
 		if err := c.pruneReindexLocalInTx(txCtx, *in.ch, in.localLeafIds); err != nil {
 			return fmt.Errorf("crdt: prune reindex local: %w", err)
 		}

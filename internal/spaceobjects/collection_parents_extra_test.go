@@ -1092,7 +1092,10 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 						mu.Unlock()
 						if isPass && blockedFirst.CompareAndSwap(false, true) {
 							close(entered)
-							<-release
+							select {
+							case <-release:
+							case <-time.After(10 * time.Second):
+							}
 						}
 					}
 				}
@@ -1684,4 +1687,69 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		require.Len(t, pEv.Updated, 1)
 		assert.Equal(t, "after", pEv.Updated[0].Doc.GetString(anytype.TypeId, "name"))
 	})
+
+	t.Run("feed_memo_filter_second_member_and_read_error_survivors", func(t *testing.T) {
+		e := newCPTestEnv(t)
+		defer e.close()
+		cancelNil := e.st.SubscribeChanges(nil)
+		assert.False(t, e.st.changeSubs.HasSubscribers())
+		cancelNil()
+
+		e.deliver("P1", 1, cpCollectionCreateChange("P1", ""))
+		e.deliver("P2", 1, cpCollectionCreateChange("P2", ""))
+		e.deliver("C", 1, cpCollectionCreateChange("C", "P1"))
+		e.deliver("M0", 1, cpMemberCreateChange("M0", "C"))
+		e.deliver("M1", 1, cpMemberCreateChange("M1", "C"))
+
+		// Memoized purged ID receives no non-Deleted feed events even if re-delivered, while sibling members do.
+		require.NoError(t, e.st.PurgeObjects(ctx, []string{"Ghost"}))
+		var seenIds []string
+		var mu sync.Mutex
+		cancel := e.st.SubscribeChanges(func(oc ObjectChange) {
+			mu.Lock()
+			seenIds = append(seenIds, fmt.Sprintf("%s:%v", oc.ObjectId, oc.Deleted))
+			mu.Unlock()
+		})
+		defer cancel()
+		e.deliver("Ghost", 1, cpMemberCreateChange("Ghost", "C"))
+
+		// Transient FindId read error (not ErrDocNotFound) on M1 must still dispatch M1's pass entry,
+		// whereas a deleted M1 row (ErrDocNotFound) after M0 is dropped on the second member too.
+		coll, err := e.st.SharedObjects(ctx)
+		require.NoError(t, err)
+		errColl := &cpFindErrColl{Collection: coll, failId: "M1", err: errors.New("transient read error")}
+		e.st.collectionPassMu.Lock()
+		e.st.dispatchPassChangesUnlocked(ctx, errColl, []refinalizedMember{
+			{objectId: "M0", seq: 201},
+			{objectId: "M1", seq: 202},
+			{objectId: "Ghost", seq: 203},
+		})
+		e.st.collectionPassMu.Unlock()
+
+		require.NoError(t, coll.DeleteId(ctx, "M1"))
+		e.st.collectionPassMu.Lock()
+		e.st.dispatchPassChangesUnlocked(ctx, coll, []refinalizedMember{
+			{objectId: "M0", seq: 204},
+			{objectId: "M1", seq: 205},
+		})
+		e.st.collectionPassMu.Unlock()
+
+		mu.Lock()
+		got := append([]string(nil), seenIds...)
+		mu.Unlock()
+		assert.Equal(t, []string{"M0:false", "M1:false", "M0:false"}, got)
+	})
+}
+
+type cpFindErrColl struct {
+	anystore.Collection
+	failId string
+	err    error
+}
+
+func (c *cpFindErrColl) FindId(ctx context.Context, id any) (anystore.Doc, error) {
+	if id == c.failId {
+		return nil, c.err
+	}
+	return c.Collection.FindId(ctx, id)
 }

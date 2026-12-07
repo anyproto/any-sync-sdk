@@ -525,12 +525,16 @@ func (h *SystemPropertiesHandler) PreValidate(ch *crdt.Change, before *anyenc.Va
 			}
 		}
 	}
-	return h.checkCollectionParents(ch)
+	return h.checkCollectionParents(ch, before)
 }
 
-func (h *SystemPropertiesHandler) checkCollectionParents(ch *crdt.Change) (err error) {
+func (h *SystemPropertiesHandler) checkCollectionParents(ch *crdt.Change, before *anyenc.Value) (err error) {
 	if h.ValidateParent == nil {
 		return nil
+	}
+	existing := ""
+	if before != nil {
+		existing = before.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp)
 	}
 	ctx := context.Background()
 	parentKey := collectiontype.TypeId + "." + collectiontype.FieldParentIdProp
@@ -543,7 +547,7 @@ func (h *SystemPropertiesHandler) checkCollectionParents(ch *crdt.Change) (err e
 			switch {
 			case len(op.Path) == 2 && op.Path[0] == collectiontype.TypeId && op.Path[1] == collectiontype.FieldParentIdProp:
 				if op.Payload.Type() == anyenc.TypeString {
-					if pid := string(op.Payload.GetStringBytes()); pid != "" {
+					if pid := string(op.Payload.GetStringBytes()); pid != "" && pid != existing {
 						if err := h.ValidateParent(ctx, ch.ObjectId, pid); err != nil {
 							return err
 						}
@@ -556,7 +560,7 @@ func (h *SystemPropertiesHandler) checkCollectionParents(ch *crdt.Change) (err e
 					if firstErr != nil || string(k) != parentKey || v == nil || v.Type() != anyenc.TypeString {
 						return
 					}
-					if pid := string(v.GetStringBytes()); pid != "" {
+					if pid := string(v.GetStringBytes()); pid != "" && pid != existing {
 						firstErr = h.ValidateParent(ctx, ch.ObjectId, pid)
 					}
 				})

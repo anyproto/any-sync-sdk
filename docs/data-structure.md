@@ -189,7 +189,7 @@ definitions:
     dataset definitions, docs/user-datasets.md).
 - **`collection`**, granted to rows carrying `__collection__`: the same
   `xkey` / `hidden` / `meta`, `parentId` (optional parent collection ID for
-  nested collection hierarchies; cycle-checked on `Create`/`Patch` and
+  nested collection hierarchies; validated on local writes and
   cycle-safe at apply), and the `properties` / `shortIds` datasets.
   No layout, no `datasets`.
 
@@ -296,9 +296,10 @@ Delete(ctx, collectionId) error                     // members keep the id; buil
 change. Built-in and registered collections cannot be set as `ParentId`
 (`ErrTypeRegistered`), meta IDs answer `ErrMetaType`, and the same parent
 existence, cycle, and 64-ancestor depth rules are enforced on local
-`Properties().Set` and `Space.Modify` writes to `collection.parentId` via
-`PreValidate` (inbound CRDT applies stay permissive so concurrent peers
-converge).
+`Properties().Set` and `Space.Modify` writes that set or change
+`collection.parentId` via `PreValidate` (repeating a `parentId` already stored
+on the row is admitted so other metadata edits stay possible; inbound CRDT
+applies stay permissive so concurrent peers converge).
 
 The listings are disjoint: `Types().List` returns the built-ins (`any`,
 `spaceIndex`, `type`, `collection`), registered types and user types,

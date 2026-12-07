@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fastjson"
 
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/handler"
@@ -630,13 +631,163 @@ func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *test
 	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: "missing-col"})
 	require.ErrorIs(t, err, space.ErrNotFound)
 
-	// Valid parent via Properties().Set updates transitive membership; nil / OpUnset clears it cleanly.
+	// Valid parent via Properties().Set updates transitive membership; empty string / nil clears it cleanly.
 	colC, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "C"})
 	require.NoError(t, err)
 	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: colC})
 	require.NoError(t, err)
 	assert.Equal(t, colC, sp.store.CollectionParent(colA))
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: ""})
+	require.NoError(t, err)
+	assert.Empty(t, sp.store.CollectionParent(colA))
 	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: nil})
 	require.NoError(t, err)
 	assert.Empty(t, sp.store.CollectionParent(colA))
+
+	// Multiple ops in one ModifyBatch: a second op setting a refused parent is caught (not just the first op).
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: colA,
+		Dataset:  properties.Dataset,
+		Records: []space.RecordModify{{
+			Id: colA,
+			Ops: []space.Op{
+				{Type: space.OpSet, Path: "collection.parentId", Value: colC},
+				{Type: space.OpSet, Path: "collection.parentId", Value: "bin"},
+			},
+		}},
+	})
+	require.ErrorIs(t, err, space.ErrTypeRegistered)
+	assert.Empty(t, sp.store.CollectionParent(colA))
+
+	// If an inbound change already placed an invalid parentId (e.g. "bin" or a cycle) on a row,
+	// repeating that unchanged parentId alongside other edits is admitted, while switching to a
+	// different invalid parentId is still refused.
+	a := &anyenc.Arena{}
+	colAObj, err := sp.store.Get(ctx, colA)
+	require.NoError(t, err)
+	require.NoError(t, colAObj.ApplyDecoded(ctx, crdt.Change{
+		SpaceId: sp.id, ObjectId: colA, Dataset: properties.Dataset, FormatVersion: 2,
+		VersionId: "~0099", ChangeId: "inbound-bin-parent",
+		Records: []crdt.RecordChange{{Id: colA, Ops: []crdt.Op{{
+			Type:    crdt.OpSet,
+			Path:    []string{collectiontype.TypeId, collectiontype.FieldParentIdProp},
+			Payload: a.NewString("bin"),
+		}}}},
+	}))
+	require.Equal(t, "bin", sp.store.CollectionParent(colA))
+
+	binParent := "bin"
+	renamed := "A-Renamed"
+	require.NoError(t, sp.Collections().Patch(ctx, colA, space.CollectionPatch{Name: &renamed, ParentId: &binParent}))
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{
+		collectiontype.FieldParentIdProp: "bin",
+		"hidden":                         true,
+	})
+	require.NoError(t, err)
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: colA,
+		Dataset:  properties.Dataset,
+		Records: []space.RecordModify{{
+			Id: colA,
+			Ops: []space.Op{
+				{Type: space.OpSet, Path: "any.description", Value: "kept"},
+				{Type: space.OpSet, Path: "collection.parentId", Value: "bin"},
+			},
+		}},
+	})
+	require.NoError(t, err)
+
+	tmplParent := "template"
+	require.ErrorIs(t, sp.Collections().Patch(ctx, colA, space.CollectionPatch{ParentId: &tmplParent}), space.ErrTypeRegistered)
+	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: "template"})
+	require.ErrorIs(t, err, space.ErrTypeRegistered)
+
+	// Depth cap above a foreign inbound cycle: 64 ancestors (including the two cycle members once) fit; 65th is refused.
+	fx, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "FX"})
+	require.NoError(t, err)
+	fy, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "FY", ParentId: fx})
+	require.NoError(t, err)
+	fxObj, err := sp.store.Get(ctx, fx)
+	require.NoError(t, err)
+	require.NoError(t, fxObj.ApplyDecoded(ctx, crdt.Change{
+		SpaceId: sp.id, ObjectId: fx, Dataset: properties.Dataset, FormatVersion: 2,
+		VersionId: "~0099", ChangeId: "fx-cycle",
+		Records: []crdt.RecordChange{{Id: fx, Ops: []crdt.Op{{
+			Type:    crdt.OpSet,
+			Path:    []string{collectiontype.TypeId, collectiontype.FieldParentIdProp},
+			Payload: a.NewString(fy),
+		}}}},
+	}))
+	cur := fx
+	var fChain []string
+	for i := range properties.MaxCollectionAncestors - 1 {
+		cid, cerr := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: fmt.Sprintf("FC-%d", i)})
+		require.NoError(t, cerr)
+		cidObj, gerr := sp.store.Get(ctx, cid)
+		require.NoError(t, gerr)
+		require.NoError(t, cidObj.ApplyDecoded(ctx, crdt.Change{
+			SpaceId: sp.id, ObjectId: cid, Dataset: properties.Dataset, FormatVersion: 2,
+			VersionId: "~0099", ChangeId: fmt.Sprintf("fc-parent-%d", i),
+			Records: []crdt.RecordChange{{Id: cid, Ops: []crdt.Op{{
+				Type:    crdt.OpSet,
+				Path:    []string{collectiontype.TypeId, collectiontype.FieldParentIdProp},
+				Payload: a.NewString(cur),
+			}}}},
+		}))
+		fChain = append(fChain, cid)
+		cur = cid
+	}
+	fitsForeign := fChain[len(fChain)-2] // 62 + 2 = 64 ancestors
+	overForeign := fChain[len(fChain)-1] // 63 + 2 = 65 ancestors
+	_, err = sp.Properties().Set(ctx, colC, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: fitsForeign})
+	require.NoError(t, err)
+	_, err = sp.Properties().Set(ctx, colC, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: overForeign})
+	require.ErrorIs(t, err, space.ErrCollectionDepth)
+
+	// Duplicate collection.parentId keys in fastjson Modify payloads and multi-record PreValidate inputs are validated.
+	dupRefusedThenValid, err := fastjson.Parse(fmt.Sprintf(`{"collection.parentId":"bin","collection.parentId":%q}`, fitsForeign))
+	require.NoError(t, err)
+	dupValidThenRefused, err := fastjson.Parse(fmt.Sprintf(`{"collection.parentId":%q,"collection.parentId":"bin"}`, fitsForeign))
+	require.NoError(t, err)
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: colC,
+		Dataset:  properties.Dataset,
+		Records:  []space.RecordModify{{Id: colC, Ops: []space.Op{{Type: space.OpSet, Value: dupRefusedThenValid}}}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, fitsForeign, sp.store.CollectionParent(colC))
+
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: colC,
+		Dataset:  properties.Dataset,
+		Records:  []space.RecordModify{{Id: colC, Ops: []space.Op{{Type: space.OpSet, Value: dupValidThenRefused}}}},
+	})
+	require.ErrorIs(t, err, space.ErrTypeRegistered)
+	assert.Equal(t, fitsForeign, sp.store.CollectionParent(colC))
+
+	h := properties.New(sp.store.Registry())
+	h.ValidateParent = sp.collections.validateParentCollection
+	beforeColC, err := sp.Objects().Get(ctx, colC)
+	require.NoError(t, err)
+	require.ErrorIs(t, h.PreValidate(&crdt.Change{
+		ObjectId: colC, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{
+			{Id: colC, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"any", "name"}, Payload: a.NewString("ok")}}},
+			{Id: colC, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"collection", "parentId"}, Payload: a.NewString("bin")}}},
+		},
+	}, beforeColC), space.ErrTypeRegistered)
+
+	oneBad := a.NewObject()
+	oneBad.Set("collection.parentId", a.NewString("bin"))
+	oneGood := a.NewObject()
+	oneGood.Set("collection.parentId", a.NewString(fitsForeign))
+	rawBad, rawGood := oneBad.MarshalTo(nil), oneGood.MarshalTo(nil)
+	rawDup := append([]byte(nil), rawBad[:len(rawBad)-1]...)
+	rawDup = append(rawDup, rawGood[1:]...)
+	rawDupObj, err := anyenc.Parse(rawDup)
+	require.NoError(t, err)
+	require.ErrorIs(t, h.PreValidate(&crdt.Change{
+		ObjectId: colC, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: colC, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: rawDupObj}}}},
+	}, beforeColC), space.ErrTypeRegistered)
 }

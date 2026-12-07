@@ -209,10 +209,11 @@ func (c *collectionsAPI) Patch(ctx context.Context, id string, patch space.Colle
 	if c.defs.staticType(id) {
 		return fmt.Errorf("%w: %q", space.ErrTypeRegistered, id)
 	}
-	if _, err := c.Get(ctx, id); err != nil {
+	curInfo, err := c.Get(ctx, id)
+	if err != nil {
 		return err
 	}
-	if patch.ParentId != nil && *patch.ParentId != "" {
+	if patch.ParentId != nil && *patch.ParentId != "" && *patch.ParentId != curInfo.ParentId {
 		if err := c.validateParentCollection(ctx, id, *patch.ParentId); err != nil {
 			return err
 		}

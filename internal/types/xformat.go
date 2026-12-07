@@ -48,10 +48,19 @@ func cloneGo(v any) any {
 		}
 		return out
 	case []string:
+		if len(x) == 0 {
+			return ([]string)(nil)
+		}
 		return slices.Clone(x)
 	case []float64:
+		if len(x) == 0 {
+			return ([]float64)(nil)
+		}
 		return slices.Clone(x)
 	case []byte:
+		if len(x) == 0 {
+			return ([]byte)(nil)
+		}
 		return slices.Clone(x)
 	}
 	return v

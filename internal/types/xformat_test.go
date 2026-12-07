@@ -70,3 +70,35 @@ func TestCloneXFormat_Deep(t *testing.T) {
 	assert.Equal(t, "x", src["keys"].([]string)[0])
 	assert.Nil(t, CloneXFormat(nil))
 }
+
+func TestCloneGo_EmptyTypedSlicesReturnNil(t *testing.T) {
+	gotStr, ok := cloneGo([]string{}).([]string)
+	require.True(t, ok)
+	assert.Nil(t, gotStr)
+
+	gotF64, ok := cloneGo([]float64{}).([]float64)
+	require.True(t, ok)
+	assert.Nil(t, gotF64)
+
+	gotBytes, ok := cloneGo([]byte{}).([]byte)
+	require.True(t, ok)
+	assert.Nil(t, gotBytes)
+
+	srcStr := []string{"a", "b"}
+	cpStr := cloneGo(srcStr).([]string)
+	assert.Equal(t, srcStr, cpStr)
+	cpStr[0] = "mutated"
+	assert.Equal(t, "a", srcStr[0])
+
+	srcF64 := []float64{1.5, 2.5}
+	cpF64 := cloneGo(srcF64).([]float64)
+	assert.Equal(t, srcF64, cpF64)
+	cpF64[0] = 9.9
+	assert.Equal(t, 1.5, srcF64[0])
+
+	srcBytes := []byte{0x01, 0x02}
+	cpBytes := cloneGo(srcBytes).([]byte)
+	assert.Equal(t, srcBytes, cpBytes)
+	cpBytes[0] = 0xff
+	assert.Equal(t, byte(0x01), srcBytes[0])
+}

@@ -27,10 +27,10 @@ func (c *Controller) ApplyChange(ctx context.Context, ch Change) error {
 // ApplyOptions customizes replay cursor updates and in-transaction callbacks (ClaimInTx and BeforeMetaTx run inside the apply WriteTx).
 type ApplyOptions struct {
 	Cursor           *CursorPos
-	ClaimInTx        func(txCtx context.Context) (bool, error)
-	BeforeMetaTx     func(txCtx context.Context) error
 	PreserveCursor   bool
 	KeepReindexLocal bool
+	ClaimInTx        func(txCtx context.Context) (bool, error)
+	BeforeMetaTx     func(txCtx context.Context) error
 }
 
 // ApplyChangeWithResult applies a single change per spec §7 and returns per-op rejections.
@@ -45,9 +45,13 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	if err != nil {
 		return res, false, err
 	}
-	origCh := ch
+	var origCh *Change
+	if c.applyHook != nil {
+		cp := ch
+		origCh = &cp
+	}
 	var filterArena anyenc.Arena // backs rewritten multi-field payloads; lives through apply
-	opIndices := c.filterChangeOps(&filterArena, &ch, prep.resolvedIds, &res)
+	opIndices := c.filterChangeOps(&filterArena, &ch, prep.route, prep.resolvedIds, &res)
 
 	var (
 		tx        anystore.WriteTx
@@ -88,7 +92,10 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		return ch.ApplySeq
 	}
 
-	touched, anyStoredWrite, err := c.applyRecordsInTx(txCtx, applyRecordsIn{
+	var touchedBuf [4]string
+	touched := touchedBuf[:1]
+	touched[0] = ch.Dataset
+	touched, anyStoredWrite, err := c.applyRecordsInTx(txCtx, touched, applyRecordsIn{
 		coll:         prep.coll,
 		handler:      prep.handler,
 		ch:           &ch,
@@ -102,30 +109,33 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 	}
 	if err := c.runPostApplyHooksInTx(txCtx, postApplyIn{
 		ch:             &ch,
-		origCh:         &origCh,
+		origCh:         origCh,
 		ensureSeq:      ensureSeq,
 		beforeMetaTx:   opts.BeforeMetaTx,
 		resolvedIds:    prep.resolvedIds,
 		localLeafIds:   prep.localLeafIds,
+		route:          prep.route,
 		anyStoredWrite: anyStoredWrite,
 		keepReindex:    opts.KeepReindexLocal,
 	}, &res); err != nil {
 		return res, false, err
 	}
-	newMaxAddSeq, nextWin, err := c.resolveNextCursor(ch, opts)
+	newMaxAddSeq, nextWin, err := c.resolveNextCursor(ch, prep.route, opts)
 	if err != nil {
 		return res, false, err
 	}
-	if err := c.commitChangeMeta(txCtx, metaCommitIn{
+	committed, err = c.commitChangeMeta(txCtx, touched, metaCommitIn{
 		tx:             tx,
 		nextWin:        nextWin,
-		committed:      &committed,
-		touched:        touched,
-		ch:             ch,
+		dataset:        ch.Dataset,
 		newMaxAddSeq:   newMaxAddSeq,
+		applySeq:       ch.ApplySeq,
 		regFV:          prep.regFV,
+		origFV:         prep.origFV,
+		route:          prep.route,
 		anyStoredWrite: anyStoredWrite,
-	}, &res); err != nil {
+	}, &res)
+	if err != nil {
 		return res, false, err
 	}
 	return res, true, nil
@@ -137,6 +147,8 @@ type preparedChange struct {
 	resolvedIds  []string
 	localLeafIds []string
 	regFV        int
+	origFV       int
+	route        WriteRoute
 }
 
 func (c *Controller) prepareChange(ctx context.Context, ch *Change, opts ApplyOptions, res *ApplyResult) (preparedChange, error) {
@@ -160,6 +172,10 @@ func (c *Controller) prepareChange(ctx context.Context, ch *Change, opts ApplyOp
 	ch.ProtoVersion = protoVer
 	ch.FormatVersion = wireFV
 	ch.OriginalFormatVersion = origFV
+	prep := preparedChange{
+		origFV: origFV,
+		route:  route,
+	}
 	if ch.ObjectId != "" && c.objectId != "" && ch.ObjectId != c.objectId {
 		return preparedChange{}, fmt.Errorf("%w: change for object %q applied to controller for %q", ErrInvalidChange, ch.ObjectId, c.objectId)
 	}
@@ -168,17 +184,20 @@ func (c *Controller) prepareChange(ctx context.Context, ch *Change, opts ApplyOp
 		return preparedChange{}, ErrUnknownDataset
 	}
 	regFV := c.formatVersions[ch.Dataset]
-	if route.IsSynced() && ch.FormatVersion < regFV {
+	if prep.route.IsSynced() && ch.FormatVersion < regFV {
 		if norm := c.normalizers[ch.Dataset]; norm != nil {
 			if nch, changed := norm(ch); changed {
 				*ch = nch
-				ch.Route = route
+				ch.Route = prep.route
 				ch.ProtoVersion = protoVer
-				ch.OriginalFormatVersion = origFV
+				ch.OriginalFormatVersion = prep.origFV
 				ch.FormatVersion = regFV
 				ncopy := *ch
 				res.NormalizedChange = &ncopy
 			} else {
+				ch.Route = prep.route
+				ch.ProtoVersion = protoVer
+				ch.OriginalFormatVersion = prep.origFV
 				ch.FormatVersion = regFV
 			}
 		} else {
@@ -211,27 +230,24 @@ func (c *Controller) prepareChange(ctx context.Context, ch *Change, opts ApplyOp
 			resolvedIds[i] = ch.ObjectId
 		}
 	}
-	var localLeafIds []string
-	if ch.Route == RouteLocal && !opts.KeepReindexLocal {
-		localLeafIds = slices.Clone(resolvedIds)
+	if prep.route == RouteLocal && !opts.KeepReindexLocal {
+		prep.localLeafIds = slices.Clone(resolvedIds)
 	}
 	// A keyed dataset stores each record under the object's prefix;
 	// handlers keep seeing the record id the change carries.
 	c.StoreIds(ch.Dataset, resolvedIds)
-	return preparedChange{
-		coll:         coll,
-		handler:      handler,
-		resolvedIds:  resolvedIds,
-		localLeafIds: localLeafIds,
-		regFV:        regFV,
-	}, nil
+	prep.coll = coll
+	prep.handler = handler
+	prep.resolvedIds = resolvedIds
+	prep.regFV = regFV
+	return prep, nil
 }
 
 // filterChangeOps enforces field-class scopes, salvaging valid multi-field keys and recording dropped ops in res.Rejections.
-func (c *Controller) filterChangeOps(arena *anyenc.Arena, ch *Change, resolvedIds []string, res *ApplyResult) [][]int {
+func (c *Controller) filterChangeOps(arena *anyenc.Arena, ch *Change, route WriteRoute, resolvedIds []string, res *ApplyResult) [][]int {
 	rules := fieldScopeRules{
 		ds:         c.schemas[ch.Dataset],
-		route:      ch.Route.scope(),
+		route:      route.scope(),
 		scopeByKey: c.scopeByKey[ch.Dataset],
 	}
 	recordsCopied := false
@@ -252,7 +268,11 @@ func (c *Controller) filterChangeOps(arena *anyenc.Arena, ch *Change, resolvedId
 				})
 			}
 			if (drop || len(rejErrs) > 0) && !filtered {
-				kept = slices.Clone(ops[:j])
+				var keptCopy []Op
+				if j > 0 {
+					keptCopy = slices.Clone(ops[:j])
+				}
+				kept = keptCopy
 				keptIdx = make([]int, j, len(ops))
 				for k := range j {
 					keptIdx[k] = k
@@ -292,7 +312,7 @@ type applyRecordsIn struct {
 	opIndices    [][]int
 }
 
-func (c *Controller) applyRecordsInTx(txCtx context.Context, in applyRecordsIn, res *ApplyResult) (touched []string, anyStoredWrite bool, err error) {
+func (c *Controller) applyRecordsInTx(txCtx context.Context, touched []string, in applyRecordsIn, res *ApplyResult) (_ []string, anyStoredWrite bool, err error) {
 	captureDocs := c.postDocFilter != nil && c.postDocFilter(in.ch.Dataset, in.ch.ObjectId)
 	getter := c.RecordGetter(txCtx)
 	setRules := c.setRules[in.ch.Dataset]
@@ -302,8 +322,6 @@ func (c *Controller) applyRecordsInTx(txCtx context.Context, in applyRecordsIn, 
 		c.pvcPool.Put(pvc)
 	}()
 	stampEligible := false
-	touched = make([]string, 1, 3)
-	touched[0] = in.ch.Dataset
 	var projectedOnce map[siblingKey]struct{}
 	if len(in.ch.Records) > 0 {
 		res.Records = make([]AppliedRecord, len(in.ch.Records))
@@ -390,12 +408,13 @@ type postApplyIn struct {
 	beforeMetaTx   func(txCtx context.Context) error
 	resolvedIds    []string
 	localLeafIds   []string
+	route          WriteRoute
 	anyStoredWrite bool
 	keepReindex    bool
 }
 
 func (c *Controller) runPostApplyHooksInTx(txCtx context.Context, in postApplyIn, res *ApplyResult) error {
-	if c.applyHook != nil {
+	if c.applyHook != nil && in.origCh != nil {
 		res.StateSeq = in.ch.ApplySeq
 		in.origCh.ApplySeq = in.ch.ApplySeq
 		res.ensureState = func() uint64 {
@@ -409,7 +428,7 @@ func (c *Controller) runPostApplyHooksInTx(txCtx context.Context, in postApplyIn
 			return fmt.Errorf("crdt: apply hook: %w", err)
 		}
 	}
-	if in.anyStoredWrite && in.ch.Route == RouteLocal && !in.keepReindex {
+	if in.anyStoredWrite && in.route == RouteLocal && !in.keepReindex {
 		if err := c.pruneReindexLocalInTx(txCtx, *in.ch, in.localLeafIds); err != nil {
 			return fmt.Errorf("crdt: prune reindex local: %w", err)
 		}
@@ -422,13 +441,13 @@ func (c *Controller) runPostApplyHooksInTx(txCtx context.Context, in postApplyIn
 	return nil
 }
 
-func (c *Controller) resolveNextCursor(ch Change, opts ApplyOptions) (newMaxAddSeq uint64, nextWin *ReplayWindow, err error) {
+func (c *Controller) resolveNextCursor(ch Change, route WriteRoute, opts ApplyOptions) (newMaxAddSeq uint64, nextWin *ReplayWindow, err error) {
 	newMaxAddSeq = c.maxAddSeq
 	nextWin = c.replayWindow
 	switch {
 	case opts.Cursor != nil:
 		return opts.Cursor.MaxAddSeq, opts.Cursor.Window, nil
-	case opts.PreserveCursor || !ch.Route.IsSynced():
+	case opts.PreserveCursor || !route.IsSynced():
 		// Drained, local, and injected applies leave {MaxAddSeq, ReplayWindow} untouched.
 		return newMaxAddSeq, nextWin, nil
 	default:
@@ -445,34 +464,35 @@ func (c *Controller) resolveNextCursor(ch Change, opts ApplyOptions) (newMaxAddS
 type metaCommitIn struct {
 	tx             anystore.WriteTx
 	nextWin        *ReplayWindow
-	committed      *bool
-	touched        []string
-	ch             Change
+	dataset        string
 	newMaxAddSeq   uint64
+	applySeq       uint64
 	regFV          int
+	origFV         int
+	route          WriteRoute
 	anyStoredWrite bool
 }
 
-func (c *Controller) commitChangeMeta(txCtx context.Context, in metaCommitIn, res *ApplyResult) error {
+func (c *Controller) commitChangeMeta(txCtx context.Context, touched []string, in metaCommitIn, res *ApplyResult) (committed bool, err error) {
 	newMaxApplySeq := c.maxApplySeq.Load()
 	if c.inBatch && c.batchMaxApplySeq > newMaxApplySeq {
 		newMaxApplySeq = c.batchMaxApplySeq
 	}
-	if in.anyStoredWrite && in.ch.ApplySeq > newMaxApplySeq {
-		newMaxApplySeq = in.ch.ApplySeq
+	if in.anyStoredWrite && in.applySeq > newMaxApplySeq {
+		newMaxApplySeq = in.applySeq
 	}
-	needUVMark := in.ch.Route.IsSynced() && in.ch.OriginalFormatVersion > in.regFV
+	needUVMark := in.route.IsSynced() && in.origFV > in.regFV
 	if !c.inBatch {
-		nextHV := make(map[string]int, len(c.touchedVersions)+len(in.touched))
+		nextHV := make(map[string]int, len(c.touchedVersions)+len(touched))
 		maps.Copy(nextHV, c.touchedVersions)
-		for _, ds := range in.touched {
+		for _, ds := range touched {
 			if ver, ok := c.versions[ds]; ok {
 				nextHV[ds] = ver
 			}
 		}
 		var uvMarks map[string]int
 		if needUVMark {
-			uvMarks = map[string]int{in.ch.Dataset: in.regFV}
+			uvMarks = map[string]int{in.dataset: in.regFV}
 		}
 		if c.metaColl != nil {
 			err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
@@ -485,19 +505,18 @@ func (c *Controller) commitChangeMeta(txCtx context.Context, in metaCommitIn, re
 				UpgradeMarks:    uvMarks,
 			})
 			if err != nil {
-				return fmt.Errorf("crdt: persist meta: %w", err)
+				return false, fmt.Errorf("crdt: persist meta: %w", err)
 			}
 		}
-		*in.committed = true
 		if err := in.tx.Commit(); err != nil {
-			return fmt.Errorf("crdt: commit: %w", err)
+			return true, fmt.Errorf("crdt: commit: %w", err)
 		}
 		c.touchedVersions = nextHV
 		if needUVMark {
-			c.recordUpgradeMark(in.ch.Dataset, in.regFV)
+			c.recordUpgradeMark(in.dataset, in.regFV)
 		}
 	} else {
-		for _, ds := range in.touched {
+		for _, ds := range touched {
 			if ver, ok := c.versions[ds]; ok {
 				if prev, had := c.touchedVersions[ds]; !had || prev != ver {
 					c.batchHVUndo = append(c.batchHVUndo, hvUndoEntry{ds: ds, prev: prev, had: had})
@@ -506,7 +525,7 @@ func (c *Controller) commitChangeMeta(txCtx context.Context, in metaCommitIn, re
 			}
 		}
 		if needUVMark {
-			c.recordBatchUpgradeMark(in.ch.Dataset, in.regFV)
+			c.recordBatchUpgradeMark(in.dataset, in.regFV)
 		}
 		c.batchMetaDirty = true
 		c.batchTouchedHV = true
@@ -522,12 +541,12 @@ func (c *Controller) commitChangeMeta(txCtx context.Context, in metaCommitIn, re
 		c.RaiseMaxApplySeq(newMaxApplySeq)
 	}
 	if in.anyStoredWrite {
-		res.ApplySeq = in.ch.ApplySeq
+		res.ApplySeq = in.applySeq
 		if res.StateSeq == 0 {
-			res.StateSeq = in.ch.ApplySeq
+			res.StateSeq = in.applySeq
 		}
 	}
-	return nil
+	return true, nil
 }
 
 type fieldScopeRules struct {

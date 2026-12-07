@@ -13,12 +13,6 @@ import (
 // only after a successful Unseal (Sealed reports whether the secrets
 // are still closed).
 type Row struct {
-	// UnsealErr records why a KEYED unseal failed (GCM rejection —
-	// the writer stamped a kid that doesn't match the sealing key —
-	// or a malformed enc). The row stays Sealed. Kept per-row so one
-	// poisoned row (any write-permitted member can produce one)
-	// degrades to an unreadable row instead of failing every listing.
-	UnsealErr error
 	// Id is the fileId — derived from the creating change
 	// (crdt.DeriveRecordId of its ChangeId), deterministic and never
 	// reused.
@@ -26,6 +20,9 @@ type Row struct {
 	// RootCid is the UnixFS root of the encrypted file. Empty for
 	// inline rows.
 	RootCid string
+	// Size is the plaintext byte size (cleartext hint; quota uses the
+	// node's own measurement).
+	Size int64
 	// NetworkSign is the node's durable-custody receipt. Empty until
 	// the file is durable; always empty for inline rows.
 	NetworkSign string
@@ -43,12 +40,15 @@ type Row struct {
 
 	// Enc holds the unsealed member-only secrets after Unseal.
 	Enc EncPayload
-	// Size is the plaintext byte size (cleartext hint; quota uses the
-	// node's own measurement).
-	Size int64
 	// Sealed is true until Unseal succeeds. A keyless reader keeps
 	// Sealed rows — that's the broker view, not an error.
 	Sealed bool
+	// UnsealErr records why a KEYED unseal failed (GCM rejection —
+	// the writer stamped a kid that doesn't match the sealing key —
+	// or a malformed enc). The row stays Sealed. Kept per-row so one
+	// poisoned row (any write-permitted member can produce one)
+	// degrades to an unreadable row instead of failing every listing.
+	UnsealErr error
 }
 
 // Inline reports whether the row is an inline-tier file (no rootCid,

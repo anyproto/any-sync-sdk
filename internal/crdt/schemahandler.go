@@ -45,12 +45,6 @@ const SchemaHandlerVersion = 2
 // modifyTime bump via DeriveOnce), so the controller's multi-field
 // per-key salvage may safely re-probe it.
 type SchemaHandler struct {
-	idRe *regexp.Regexp
-
-	creatorField    string
-	createTimeField string
-	modifyTimeField string
-
 	// apply holds the rules every replica enforces at apply time; local
 	// adds the additive fields of a Dynamic dataset, whose shape only
 	// the local pre-flight enforces (schema.Field.Additive): at apply
@@ -59,17 +53,22 @@ type SchemaHandler struct {
 	apply ruleSet
 	local ruleSet
 
-	idMaxLen int
+	creatorField    string
+	createTimeField string
+	modifyTimeField string
+
 	idRule   schema.IdRule
+	idRe     *regexp.Regexp
+	idMaxLen int
 	deleteBy schema.DeletePolicy
 }
 
 type fieldRule struct {
-	shape     *schema.Schema // nil = unconstrained
 	scope     schema.Scope
 	required  bool
 	mutableBy schema.Mutability
 	stamp     schema.Stamp
+	shape     *schema.Schema // nil = unconstrained
 }
 
 // ruleSet is one rule table: the per-field rules and the ids a create

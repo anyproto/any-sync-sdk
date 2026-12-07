@@ -39,9 +39,9 @@ const (
 //   - $incGated:  same as $inc
 //   - delete:     unused (nil); the record id comes from RecordChange.Id
 type Op struct {
-	Payload *anyenc.Value
 	Type    OpType
 	Path    []string
+	Payload *anyenc.Value
 }
 
 // RecordChange groups all ops applied to one record inside a single change.
@@ -97,12 +97,35 @@ const ProtoUpgradeKey = "*"
 //     can efficiently ask any-sync "give me everything with seq > max" on
 //     restore or reindex.
 type Change struct {
-	SpaceId  string
-	ObjectId string
-	Dataset  string
-	ChangeId string
+	SpaceId               string
+	ObjectId              string
+	Dataset               string
+	ChangeId              string
+	VersionId             VersionId
+	AddSeq                uint64
+	ProtoVersion          int
+	FormatVersion         int
+	OriginalFormatVersion int
+	// PrevIds are the DAG parents of this change (the any-sync change's
+	// PreviousIds), stamped by the apply pipeline next to Creator. Empty
+	// on Local/Injected changes (no DAG) and on hand-built test changes.
+	// Consumed by read tracking: unread entries persist them so the
+	// mark-read ancestor closure never needs the tree.
+	PrevIds []string
+	// ApplySeq is the per-space apply sequence the Controller allocates
+	// inside the apply transaction (never set by callers, never on the
+	// wire). Stamped on every written record as _applySeq and persisted
+	// as the per-object maxApplySeq — the consumer-feed watermark that,
+	// unlike AddSeq, also covers non-DAG applies (account mirror,
+	// device-local writes). Zero when the Controller has no allocator.
+	ApplySeq uint64
+	Records  []RecordChange
 	// DataVersion carries optional runtime "<typeId>:<shortId>[;...]" schema references; empty when none apply.
 	DataVersion string
+	// Timestamp carried alongside the change for tombstones (delete writes a
+	// `deletedAt` field). The CRDT layer treats it as advisory metadata; it is
+	// not used for conflict resolution.
+	Timestamp int64
 	// ObjectAuthor is the StrKey-encoded identity (PubKey.Account()) of
 	// the peer that created the OBJECT — i.e. the signer of the tree's
 	// root change. Constant across every change in a tree; the apply
@@ -121,15 +144,12 @@ type Change struct {
 	// by Object.stampObjectMeta from the underlying any-sync change's
 	// Identity (looked up via tree.GetChange by ChangeId). Empty on
 	// hand-built changes (tests) where no tree is wired.
-	Creator   string
-	VersionId VersionId
-	// PrevIds are the DAG parents of this change (the any-sync change's
-	// PreviousIds), stamped by the apply pipeline next to Creator. Empty
-	// on Local/Injected changes (no DAG) and on hand-built test changes.
-	// Consumed by read tracking: unread entries persist them so the
-	// mark-read ancestor closure never needs the tree.
-	PrevIds []string
-	Records []RecordChange
+	Creator string
+	// ObjectCreatedAt is the Unix-seconds timestamp of the tree's root
+	// change — the moment the object was created. Constant across every
+	// change in a tree. Used by SystemPropertiesHandler to auto-stamp
+	// `createdAt` at row root on first record creation.
+	ObjectCreatedAt int64
 	// TraceIds are opaque correlation tokens attached by the originating
 	// caller (e.g. a UI session id, an AI operation id). They travel with the
 	// change through any-sync (stored in a dedicated, non-encrypted field on
@@ -140,26 +160,6 @@ type Change struct {
 	// "no trace for this change" — any prior `_traces[versionId]` entry for
 	// this versionId is cleared.
 	TraceIds []string
-	AddSeq   uint64
-	// ApplySeq is the per-space apply sequence the Controller allocates
-	// inside the apply transaction (never set by callers, never on the
-	// wire). Stamped on every written record as _applySeq and persisted
-	// as the per-object maxApplySeq — the consumer-feed watermark that,
-	// unlike AddSeq, also covers non-DAG applies (account mirror,
-	// device-local writes). Zero when the Controller has no allocator.
-	ApplySeq uint64
-	// Timestamp carried alongside the change for tombstones (delete writes a
-	// `deletedAt` field). The CRDT layer treats it as advisory metadata; it is
-	// not used for conflict resolution.
-	Timestamp int64
-	// ObjectCreatedAt is the Unix-seconds timestamp of the tree's root
-	// change — the moment the object was created. Constant across every
-	// change in a tree. Used by SystemPropertiesHandler to auto-stamp
-	// `createdAt` at row root on first record creation.
-	ObjectCreatedAt       int64
-	ProtoVersion          int
-	FormatVersion         int
-	OriginalFormatVersion int
 	// Route selects the write channel (RouteSynced, RouteLocal, RouteInjected).
 	Route WriteRoute
 }

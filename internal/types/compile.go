@@ -45,7 +45,9 @@ type CompiledDataset struct {
 	// registered with an older rev (a field added/removed since it was
 	// built) is stale and gets lazily evicted; identical declarations
 	// on every peer produce the identical rev.
-	SchemaRev     string
+	SchemaRev string
+
+	// InvalidReason explains why Invalid is true; empty when valid.
 	InvalidReason string
 	// FieldDefIds are the field records' ids, aligned with
 	// Schema.Fields — the identities RemoveDatasetField targets.
@@ -78,8 +80,7 @@ type CompiledDataset struct {
 // index records.
 type CompiledIndex struct {
 	// DefId is the index record's id — what RemoveDatasetIndex targets.
-	DefId         string
-	InvalidReason string
+	DefId string
 	// DefIds are the ids of every live record declaring the key on the
 	// dataset: DefId and the concurrent duplicates the fold hides. A
 	// removal takes them all, or a hidden one would take its place.
@@ -88,7 +89,8 @@ type CompiledIndex struct {
 	// Invalid marks an index that is never built: a path that names no
 	// declared scalar field (a field removed since), or one past the
 	// per-dataset limit. It stays visible so it can be removed.
-	Invalid bool
+	Invalid       bool
+	InvalidReason string
 }
 
 // StoreIndexes lists the any-store indexes the dataset's valid declared
@@ -114,18 +116,18 @@ func (c *CompiledDataset) StoreIndexes() []anystore.IndexInfo {
 // CompiledPart is one part folded out of a type object's records: the
 // display slice plus the datasets declared under it.
 type CompiledPart struct {
-	UI     map[string]any
 	Id     string // the part record's id
 	Key    string
 	TypeId string
 	Name   string
 	Icon   string
 	Pos    string
+	Hidden bool
+	UI     map[string]any
 	Uses   []string
 	// Datasets are the part's datasets in key order, invalid ones
 	// included (flagged).
 	Datasets []CompiledDataset
-	Hidden   bool
 }
 
 // CompiledType is a type's parts and the flat view over their datasets.
@@ -383,7 +385,8 @@ type headRec struct {
 	canonical bool
 	// shared is the per-space marker (DefFieldPerSpace).
 	shared bool
-	skip   bool
+
+	skip bool
 }
 
 type fieldRec struct {
@@ -401,15 +404,15 @@ type indexRec struct {
 }
 
 type partRec struct {
-	ui      map[string]any
 	id      string
 	created string
 	key     string
 	name    string
 	icon    string
 	pos     string
-	uses    []string
 	hidden  bool
+	ui      map[string]any
+	uses    []string
 }
 
 // pinnedLeaves are the head fields two concurrent declarations of one

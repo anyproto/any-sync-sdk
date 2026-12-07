@@ -284,9 +284,9 @@ type mergeInput struct {
 	rawVer *anyenc.Value
 	newVal *anyenc.Value
 	preVer *anyenc.Value
-	ver    VersionId
-	path   []string
 	rules  setPathRules
+	path   []string
+	ver    VersionId
 }
 
 // mergeReplace merges a broad $set or $unset at in.ver over a _ver map subtree.

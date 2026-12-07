@@ -57,10 +57,19 @@ func DeriveEncKey(readKey crypto.SymKey) (crypto.SymKey, error) {
 // read, so richer metadata (e.g. image dimensions) can be added
 // without breaking older readers.
 type EncPayload struct {
+	// Key is the file's wrapped symmetric key (raw bytes; the byte
+	// layer owns its format). Empty for inline rows if the caller
+	// chose to seal the bytes directly.
+	Key []byte
 	// Name is the user-facing file name.
 	Name string
+	// SHA256 is the plaintext content hash — the whole-file dedup key.
+	SHA256 []byte
 	// Mime is the content type hint.
 	Mime string
+	// Inline holds the file bytes for the inline tier (< InlineMaxSize),
+	// which has no rootCid / S3 / networkSign and rides the CRDT.
+	Inline []byte
 	// Variant tags this row as an alternate representation (e.g.
 	// "thumbnail") of VariantOf. Variants are ordinary sibling rows —
 	// own tier, own durability, own refcount; the relationship lives
@@ -69,15 +78,6 @@ type EncPayload struct {
 	Variant string
 	// VariantOf is the fileId of the original this row is a variant of.
 	VariantOf string
-	// Key is the file's wrapped symmetric key (raw bytes; the byte
-	// layer owns its format). Empty for inline rows if the caller
-	// chose to seal the bytes directly.
-	Key []byte
-	// SHA256 is the plaintext content hash — the whole-file dedup key.
-	SHA256 []byte
-	// Inline holds the file bytes for the inline tier (< InlineMaxSize),
-	// which has no rootCid / S3 / networkSign and rides the CRDT.
-	Inline []byte
 }
 
 // Sealed enc-plaintext wire keys.

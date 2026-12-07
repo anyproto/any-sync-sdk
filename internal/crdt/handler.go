@@ -258,33 +258,42 @@ type RecordFinalizer func(a *anyenc.Arena, doc *anyenc.Value) []LandedOp
 // not the Controller — so it lives on the public handler.Dataset, not here.
 type HandlerReg struct {
 	Handler Handler
+
 	// ReadTracking opts the dataset into read/unread tracking; nil =
 	// untracked. See readtracking.go.
 	ReadTracking *ReadTracking
+
 	// NormalizeChange rewrites a copy of ch when ch.OriginalFormatVersion < FormatVersion.
 	NormalizeChange ChangeNormalizer
+
 	// FinalizeRecord updates derived fields on live rows before _ver compaction and PostDoc capture.
 	FinalizeRecord RecordFinalizer
-	Name           string
+
+	Name string
+
 	// PruneIndexPrefix, when set, makes Indexes the whole set under
 	// that name prefix: opening the dataset's per-object collection
 	// drops any other index named under it. For a dataset whose indexes
 	// are declared at runtime and can be removed.
 	PruneIndexPrefix string
+
 	// SchemaRev is an opaque fingerprint of the registered schema for
 	// runtime-defined datasets. The store compares a resident
 	// controller's rev against the current catalog rev to detect stale
 	// registrations (a field added/removed after construction) and
 	// evict lazily. Empty for static registrations.
 	SchemaRev string
-	Indexes   []anystore.IndexInfo
+
+	Indexes []anystore.IndexInfo
+
 	// Schema is the dataset's required, JSON-Schema-compatible field
 	// declaration. Each field carries a class (Scope: synced/derived/
 	// local/account) the apply path enforces: derived fields are
 	// handler-only, local fields never sync, and a dataset that isn't
 	// Dynamic rejects undeclared fields. Free-form datasets (shortIds,
 	// the per-type `objects` namespace) set Schema.Dynamic.
-	Schema        schema.Dataset
+	Schema schema.Dataset
+
 	Version       int
 	FormatVersion int
 

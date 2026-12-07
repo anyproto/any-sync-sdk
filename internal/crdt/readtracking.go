@@ -35,8 +35,10 @@ type ReadClassification struct {
 	// Tags label the unread entry and bucket the per-object counters
 	// (chat: "message", "mention", "reaction"). Ignored when
 	// Track=false.
-	Tags  []string
+	Tags []string
+
 	Track bool
+
 	// TrackSelfAuthored tracks this record on the change signer's own
 	// account as well. A self-authored change is otherwise born read on
 	// every device of the account; set this when the account's key
@@ -101,6 +103,10 @@ type ReadTracking struct {
 	// supersede key).
 	Classify ReadClassifier
 
+	// Seed picks the initial frontier for objects with no stored read
+	// state.
+	Seed ReadSeedMode
+
 	// CounterFields materializes per-tag unread counters as
 	// local-scope properties on the object's row in the shared
 	// `objects` dataset (tag → property id), e.g.
@@ -113,8 +119,4 @@ type ReadTracking struct {
 	// unread entry with that tag references the record. The fields
 	// must be declared local-scope in the dataset Schema. Optional.
 	RecordFlags map[string]string
-
-	// Seed picks the initial frontier for objects with no stored read
-	// state.
-	Seed ReadSeedMode
 }

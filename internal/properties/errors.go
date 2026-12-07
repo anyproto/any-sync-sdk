@@ -117,10 +117,12 @@ type ValidationError struct {
 	Detail string
 
 	Known []types.PropInfo // declared properties of the type (unknown_property)
+
 	// Members is what the object is after the change — its type and
 	// its collections (type_not_implemented).
 	Members []string
-	Path    []string // offending op path (invalid_path)
+
+	Path []string // offending op path (invalid_path)
 
 	Expected schema.Kind // declared kind (kind_mismatch)
 	Got      schema.Kind // supplied value's kind (kind_mismatch)

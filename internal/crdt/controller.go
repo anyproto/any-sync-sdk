@@ -49,10 +49,10 @@ var (
 // Whole-record drops (handler.BeforeCreate / BeforeDelete returning
 // an error) also surface here with OpIndex = -1.
 type OpRejection struct {
-	Err         error
-	RecordId    string
 	RecordIndex int
 	OpIndex     int // -1 for whole-record drops (BeforeCreate / BeforeDelete)
+	RecordId    string
+	Err         error
 }
 
 // LandedOp records one op (or multi-field key subset) that mutated a record during apply.
@@ -64,23 +64,28 @@ type LandedOp struct {
 
 // AppliedRecord summarizes the post-apply outcome of one RecordChange in Change.Records.
 type AppliedRecord struct {
-	PostDoc   *anyenc.Value
 	Id        string
-	LandedOps []LandedOp
 	Created   bool
 	Deleted   bool
 	Wrote     bool
+	LandedOps []LandedOp
+	PostDoc   *anyenc.Value
 }
 
 // ApplyResult is the auxiliary return from ApplyChangeWithResult: per-op rejections,
 // handler/auto-stamped DerivedOps, per-record AppliedRecord summaries, ApplySeq/StateSeq,
 // and shared-row ObjectStamps.
 type ApplyResult struct {
-	NormalizedChange *Change
-	ensureState      func() uint64
 	Rejections       []OpRejection
 	DerivedOps       [][]Op
 	Records          []AppliedRecord
+	NormalizedChange *Change
+	// ApplySeq is the per-space apply sequence stamped on records modified by
+	// this change (0 when no record or sibling mutated, or when no allocator is wired).
+	ApplySeq uint64
+	// StateSeq is the apply sequence visible to in-tx hooks such as read-state tracking.
+	StateSeq    uint64
+	ensureState func() uint64
 	// ObjectStamps are the writes ObjectStampers landed on the
 	// object's rows in shared datasets alongside this change (see
 	// ObjectStamper). Empty when the change targets the shared dataset
@@ -90,11 +95,6 @@ type ApplyResult struct {
 	// each as an update of that row so live queries on the shared
 	// dataset see it.
 	ObjectStamps []ObjectStamp
-	// ApplySeq is the per-space apply sequence stamped on records modified by
-	// this change (0 when no record or sibling mutated, or when no allocator is wired).
-	ApplySeq uint64
-	// StateSeq is the apply sequence visible to in-tx hooks such as read-state tracking.
-	StateSeq uint64
 }
 
 // EnsureStateSeq returns StateSeq, lazily allocating one if wired and still zero.
@@ -112,10 +112,10 @@ func (r *ApplyResult) EnsureStateSeq() uint64 {
 // dataset, the row (the change's ObjectId) and the derived ops applied
 // to it with the change's VersionId.
 type ObjectStamp struct {
-	PostDoc *anyenc.Value
 	Dataset string
 	RowId   string
 	Ops     []Op
+	PostDoc *anyenc.Value
 }
 
 // Reserved field names.
@@ -146,20 +146,15 @@ const (
 //
 // Not safe for concurrent use.
 type Controller struct {
+	objectId string
+	// spaceId scopes the per-object _meta row so the change-index query
+	// can filter "objects in THIS space" — the SDK DB is shared across
+	// spaces by default, and AddSeq numbering is per-space. Empty in
+	// unit tests (the row is then unscoped and invisible to the
+	// space-scoped query, which is fine for tests). Set via SetSpaceId.
+	spaceId  string
 	db       anystore.DB
-	metaColl anystore.Collection // _meta — persisted maxAddSeq/maxApplySeq + handler versions
-	// applySeqs mints the per-space apply sequence (shared across the
-	// space's Controllers). nil disables applySeq stamping (unit
-	// tests, callers without a consumer feed).
-	applySeqs    *ApplySeqAllocator
-	replayWindow *ReplayWindow
-	// applyHook runs inside the apply WriteTx after the record loop —
-	// the read-tracking classification seam. nil disables it.
-	applyHook ApplyHook
-	// postDocFilter reports whether ApplyChangeWithOptions should clone
-	// post-apply documents onto AppliedRecord.PostDoc for live subscribers.
-	postDocFilter func(dataset, objectId string) bool
-	handlers      map[string]Handler
+	handlers map[string]Handler
 	// versions and indexes are keyed by dataset name, populated from each
 	// HandlerReg at registration. versions feeds the persisted _meta
 	// handler-version map; indexes are ensured when the dataset's
@@ -181,8 +176,37 @@ type Controller struct {
 	// schemaRevs holds each runtime dataset's registered SchemaRev
 	// fingerprint (nil/absent for static regs). Immutable after
 	// construction, read lock-free by the store's staleness checks.
-	schemaRevs  map[string]string
+	schemaRevs map[string]string
+
+	// staleDatasets are the datasets whose persisted handler version
+	// differs from the registered one — the re-index trigger. Computed
+	// once at construction from the stored _meta row, cleared by
+	// ResetForReindex. See reindex.go.
+	staleDatasets []string
+
+	// reindexPending is set while an interrupted rebuild awaits PersistVersions;
+	// reindexWiped records that wipeMaterialized finished on this rebuild.
+	reindexPending bool
+	reindexWiped   bool
+	reindexLeaves  []LocalLeaf
+
+	// collMu guards collections. Per-object collections are opened
+	// lazily — on first write via db.Collection (creates), on read via
+	// db.OpenCollection (no-create). Shared (per-space) handles are
+	// installed at construction and never replaced. Reads can race
+	// applies because they don't go through tree.Lock; the mutex
+	// protects map access only.
+	collMu      sync.Mutex
 	collections map[string]anystore.Collection
+	// collsReleased flips once CloseOwnedCollections has run (object
+	// evicted from the space cache). After that the lazy open paths
+	// stop caching handles: a stale Controller held past eviction
+	// opens by name per call, so it can never retain a handle that a
+	// successor controller's eviction later closes under it.
+	collsReleased atomic.Bool
+	// lazyOpens counts the per-object handles the lazy open paths have
+	// cached; applyRecordChange compares it around a record's call.
+	lazyOpens atomic.Uint64
 	// shared maps a dataset to a "shared" (typically per-space)
 	// collection that supersedes the per-object collection. Writes to
 	// such a dataset use the change's ObjectId as the row id (not
@@ -196,63 +220,44 @@ type Controller struct {
 	// scopeByKey marks datasets whose undeclared field heads carry
 	// per-key scopes (HandlerReg.DynamicScopeByKey).
 	scopeByKey map[string]bool
-	batchColls map[string]anystore.Collection
+	// objectStampers are the shared datasets whose handler implements
+	// ObjectStamper, in registration order. Consulted once per applied
+	// synced change on any other dataset (see applyObjectStamps).
+	objectStampers []objectStamper
+
+	metaColl     anystore.Collection // _meta — persisted maxAddSeq/maxApplySeq + handler versions
+	maxAddSeq    uint64
+	maxApplySeq  atomic.Uint64
+	replayWindow *ReplayWindow
+	// Batch transaction state guarded by caller's tree.Lock.
+	inBatch          bool
+	batchMaxApplySeq uint64
+	batchMetaDirty   bool
+	batchTouchedHV   bool
+	batchTouchedUV   bool
+	batchColls       map[string]anystore.Collection
+	batchOpened      []string
+	batchHVUndo      []hvUndoEntry
+	batchUVUndo      []hvUndoEntry
+	// applySeqs mints the per-space apply sequence (shared across the
+	// space's Controllers). nil disables applySeq stamping (unit
+	// tests, callers without a consumer feed).
+	applySeqs *ApplySeqAllocator
+
+	// applyHook runs inside the apply WriteTx after the record loop —
+	// the read-tracking classification seam. nil disables it.
+	applyHook ApplyHook
+
+	// postDocFilter reports whether ApplyChangeWithOptions should clone
+	// post-apply documents onto AppliedRecord.PostDoc for live subscribers.
+	postDocFilter func(dataset, objectId string) bool
+
 	// Pools for the per-RecordChange hot path. Both are scoped to this
 	// Controller to keep contention bounded; the apply loop is single-
 	// threaded today, so contention should be effectively zero.
 	sinkPool     sync.Pool
 	modifierPool sync.Pool
 	pvcPool      sync.Pool
-
-	objectId string
-	// spaceId scopes the per-object _meta row so the change-index query
-	// can filter "objects in THIS space" — the SDK DB is shared across
-	// spaces by default, and AddSeq numbering is per-space. Empty in
-	// unit tests (the row is then unscoped and invisible to the
-	// space-scoped query, which is fine for tests). Set via SetSpaceId.
-	spaceId string
-	// staleDatasets are the datasets whose persisted handler version
-	// differs from the registered one — the re-index trigger. Computed
-	// once at construction from the stored _meta row, cleared by
-	// ResetForReindex. See reindex.go.
-	staleDatasets []string
-	reindexLeaves []LocalLeaf
-	// objectStampers are the shared datasets whose handler implements
-	// ObjectStamper, in registration order. Consulted once per applied
-	// synced change on any other dataset (see applyObjectStamps).
-	objectStampers []objectStamper
-	batchOpened    []string
-	batchHVUndo    []hvUndoEntry
-	batchUVUndo    []hvUndoEntry
-
-	// lazyOpens counts the per-object handles the lazy open paths have
-	// cached; applyRecordChange compares it around a record's call.
-	lazyOpens        atomic.Uint64
-	maxAddSeq        uint64
-	maxApplySeq      atomic.Uint64
-	batchMaxApplySeq uint64
-	// collMu guards collections. Per-object collections are opened
-	// lazily — on first write via db.Collection (creates), on read via
-	// db.OpenCollection (no-create). Shared (per-space) handles are
-	// installed at construction and never replaced. Reads can race
-	// applies because they don't go through tree.Lock; the mutex
-	// protects map access only.
-	collMu sync.Mutex
-	// collsReleased flips once CloseOwnedCollections has run (object
-	// evicted from the space cache). After that the lazy open paths
-	// stop caching handles: a stale Controller held past eviction
-	// opens by name per call, so it can never retain a handle that a
-	// successor controller's eviction later closes under it.
-	collsReleased atomic.Bool
-	// reindexPending is set while an interrupted rebuild awaits PersistVersions;
-	// reindexWiped records that wipeMaterialized finished on this rebuild.
-	reindexPending bool
-	reindexWiped   bool
-	// Batch transaction state guarded by caller's tree.Lock.
-	inBatch        bool
-	batchMetaDirty bool
-	batchTouchedHV bool
-	batchTouchedUV bool
 }
 
 // SharedCollections lets callers supply pre-opened collections for

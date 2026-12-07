@@ -244,8 +244,8 @@ func ParseDeletePolicy(label string) (DeletePolicy, bool) {
 // single-field declarations look exactly as they did before.
 type SearchFields struct {
 	Title string
-	Scope string
 	Text  []string
+	Scope string
 }
 
 // SearchTextFromAnyenc parses the wire form of a search `text` leaf: a
@@ -308,19 +308,10 @@ func SearchTextToAnyenc(arena *anyenc.Arena, keys []string) *anyenc.Value {
 // class. Modeled like a type property (Id/Name + recursive Schema) so the
 // two share one representation.
 type Field struct {
+	Id     string
+	Name   string
 	Schema *Schema // value shape; nil means unconstrained
-	// XFormat is part of the field's descriptive slice: the opaque
-	// descriptor bag (semantic slug, icon, options, …). Neither
-	// Description nor XFormat is enforced by any handler and neither
-	// enters the schema revision — editing them never re-registers a
-	// dataset. Rendered by discovery as `description` / `x-format`.
-	XFormat map[string]any
-	Id      string
-	Name    string
-	// Description is part of the field's descriptive slice (rendered by
-	// discovery as `description`).
-	Description string
-	Scope       Scope
+	Scope  Scope
 
 	// Required: the field must be present in the create payload.
 	// Enforced by the generic schema handler; mutually exclusive with
@@ -350,6 +341,14 @@ type Field struct {
 	// handler version bump does. Enters the schema revision; rendered
 	// by discovery as `x-additive`.
 	Additive bool
+
+	// Description and XFormat are the field's descriptive slice: a
+	// display description and the opaque descriptor bag (semantic slug,
+	// icon, options, …). Neither is enforced by any handler and neither
+	// enters the schema revision — editing them never re-registers a
+	// dataset. Rendered by discovery as `description` / `x-format`.
+	Description string
+	XFormat     map[string]any
 }
 
 // Dataset is a dataset's required, JSON-Schema-compatible declaration.
@@ -358,21 +357,21 @@ type Field struct {
 // ScopeSynced; declared fields (e.g. derived auto-fields) are still
 // enforced.
 type Dataset struct {
-	// Search is the optional search-extraction annotation.
-	Search *SearchFields
-	// IdPattern is an RE2 pattern user-supplied ids must match in full
-	// (IdUser only). Empty = DefaultIdPattern.
-	IdPattern string
-	Fields    []Field
-	// IdMaxLen caps user-supplied id length (IdUser only). 0 =
-	// DefaultIdMaxLen.
-	IdMaxLen int
-	Dynamic  bool
+	Fields  []Field
+	Dynamic bool
 
 	// DeleteBy: record-delete gate. Zero = anyone.
 	DeleteBy DeletePolicy
 	// IdRule: how record ids are produced. Zero = auto (derived).
 	IdRule IdRule
+	// IdPattern is an RE2 pattern user-supplied ids must match in full
+	// (IdUser only). Empty = DefaultIdPattern.
+	IdPattern string
+	// IdMaxLen caps user-supplied id length (IdUser only). 0 =
+	// DefaultIdMaxLen.
+	IdMaxLen int
+	// Search is the optional search-extraction annotation.
+	Search *SearchFields
 }
 
 // Defaults for IdUser constraints when the declaration leaves them zero.

@@ -145,9 +145,9 @@ func (c *Controller) StaleDatasets() []string {
 type LocalLeaf struct {
 	Dataset  string
 	RecordId string
-	Version  string
 	Path     []string
 	Value    []byte
+	Version  string
 	Upsert   bool
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -580,12 +582,16 @@ func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *test
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:            app,
-		DB:             db,
-		SignKey:        signKey,
-		SpaceId:        spaceId,
-		Alloc:          object.NewVersionAllocator(""),
-		ExtCollections: []handler.Collection{{Id: "bin", Name: "Bin", Hidden: true}, {Id: "template", Name: "Template", Hidden: true}},
+		App:     app,
+		DB:      db,
+		SignKey: signKey,
+		SpaceId: spaceId,
+		Alloc:   object.NewVersionAllocator(""),
+		ExtCollections: []handler.Collection{
+			{Id: "bin", Name: "Bin", Hidden: true},
+			{Id: "template", Name: "Template", Hidden: true},
+			{Id: "pinned", Name: "Pinned"},
+		},
 	})
 	require.NoError(t, store.EnsureApplySeq(ctx))
 	t.Cleanup(func() { _ = store.Close() })
@@ -598,8 +604,8 @@ func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *test
 	colB, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "B", ParentId: colA})
 	require.NoError(t, err)
 
-	// Built-in / registered collections cannot be ParentId on Create, Patch, Properties().Set, or Space.Modify.
-	for _, regId := range []string{"bin", "template"} {
+	// Built-in / registered collections (hidden or visible) cannot be ParentId on Create, Patch, Properties().Set, or Space.Modify.
+	for _, regId := range []string{"bin", "template", "pinned"} {
 		r := regId
 		_, cerr := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "Bad", ParentId: r})
 		require.ErrorIs(t, cerr, space.ErrTypeRegistered, r)
@@ -643,6 +649,32 @@ func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *test
 	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: nil})
 	require.NoError(t, err)
 	assert.Empty(t, sp.store.CollectionParent(colA))
+
+	// Single-path Space.Modify with empty string clears parentId without validating "".
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: colA,
+		Dataset:  properties.Dataset,
+		Records:  []space.RecordModify{{Id: colA, Ops: []space.Op{{Type: space.OpSet, Path: "collection.parentId", Value: colC}}}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, colC, sp.store.CollectionParent(colA))
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: colA,
+		Dataset:  properties.Dataset,
+		Records:  []space.RecordModify{{Id: colA, Ops: []space.Op{{Type: space.OpSet, Path: "collection.parentId", Value: ""}}}},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, sp.store.CollectionParent(colA))
+
+	// Creating a brand-new collection object (before == nil) via Objects().Create with a refused parentId fails PreValidate.
+	_, err = sp.Objects().Create(ctx, space.CreateObjectOpts{
+		Type: collectiontype.MetaMarker,
+		InitialProperties: map[string]map[string]any{
+			collectiontype.TypeId: {collectiontype.FieldParentIdProp: "bin"},
+			anytype.TypeId:        {"name": "NewBad"},
+		},
+	})
+	require.ErrorIs(t, err, space.ErrTypeRegistered)
 
 	// Multiple ops in one ModifyBatch: a second op setting a refused parent is caught (not just the first op).
 	_, err = sp.Modify(ctx, space.ModifyBatch{
@@ -790,4 +822,186 @@ func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *test
 		ObjectId: colC, Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{Id: colC, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: rawDupObj}}}},
 	}, beforeColC), space.ErrTypeRegistered)
+}
+
+type ncReadWindowDB struct {
+	anystore.DB
+	targetId string
+	armed    atomic.Bool
+	fired    atomic.Int32
+	onRead   func()
+}
+
+func (d *ncReadWindowDB) Collection(ctx context.Context, name string, opts ...anystore.CollectionOptions) (anystore.Collection, error) {
+	c, err := d.DB.Collection(ctx, name, opts...)
+	if err != nil || !strings.HasSuffix(name, "_"+spaceobjects.SpaceObjectsCollection) {
+		return c, err
+	}
+	return &ncReadWindowColl{Collection: c, d: d}, nil
+}
+
+func (d *ncReadWindowDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	c, err := d.DB.OpenCollection(ctx, name)
+	if err != nil || !strings.HasSuffix(name, "_"+spaceobjects.SpaceObjectsCollection) {
+		return c, err
+	}
+	return &ncReadWindowColl{Collection: c, d: d}, nil
+}
+
+type ncReadWindowColl struct {
+	anystore.Collection
+	d *ncReadWindowDB
+}
+
+func (c *ncReadWindowColl) FindId(ctx context.Context, id any) (anystore.Doc, error) {
+	doc, err := c.Collection.FindId(ctx, id)
+	if err == nil && id == c.d.targetId && c.d.armed.CompareAndSwap(true, false) {
+		c.d.fired.Add(1)
+		c.d.onRead()
+	}
+	return doc, err
+}
+
+func TestNestedCollections_ParentRepeatRowKindsAndReadWindow(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	off := false
+	app, err := anysyncx.New(ctx, config.Config{
+		Storage: config.Storage{DataDir: dir, Topology: config.StorageShared},
+		Network: config.Network{NodeConfYAML: []byte(wtOfflineNodeConf)},
+		P2P:     config.P2P{Enabled: &off},
+	}, wtKeys{account: wtKey("account"), device: wtKey("device")})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = app.Close(context.Background()) })
+
+	signKey := app.AccountKeys().SignKey
+	payload := spacepayloads.SpaceDerivePayload{
+		SigningKey:       signKey,
+		MasterKey:        signKey,
+		SpaceType:        "wt.space",
+		FileProtoVersion: spacesyncproto.SpaceFileProtoVersion_SpaceFileProtoVersionV2,
+	}
+	spaceId, err := app.SpaceService().DeriveId(ctx, payload)
+	require.NoError(t, err)
+	app.MarkSpaceLocalOnly(spaceId)
+	_, err = app.SpaceService().DeriveSpace(ctx, payload)
+	require.NoError(t, err)
+
+	rawDB, err := anystore.Open(ctx, filepath.Join(dir, "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawDB.Close() })
+	wdb := &ncReadWindowDB{DB: rawDB}
+	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
+		App:            app,
+		DB:             wdb,
+		SignKey:        signKey,
+		SpaceId:        spaceId,
+		Alloc:          object.NewVersionAllocator(""),
+		ExtCollections: []handler.Collection{{Id: "bin", Name: "Bin", Hidden: true}, {Id: "pinned", Name: "Pinned"}},
+		ExtTypes:       []handler.Type{{Id: "ext_task", Name: "ExtTask"}},
+	})
+	require.NoError(t, store.EnsureApplySeq(ctx))
+	t.Cleanup(func() { _ = store.Close() })
+	sp := newSpace(spaceId, app, nil, store, nil)
+
+	validParent, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "ValidParent"})
+	require.NoError(t, err)
+	delCol, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "DelCol"})
+	require.NoError(t, err)
+	require.NoError(t, sp.Collections().Delete(ctx, delCol))
+	userType, err := sp.Types().Create(ctx, space.TypeCreateParams{Name: "Task"})
+	require.NoError(t, err)
+	userObj, err := sp.Objects().Create(ctx, space.CreateObjectOpts{Type: userType})
+	require.NoError(t, err)
+
+	a := &anyenc.Arena{}
+	inboundParent := func(id, pid, ver, chId string) {
+		obj, gerr := sp.store.Get(ctx, id)
+		require.NoError(t, gerr)
+		require.NoError(t, obj.ApplyDecoded(ctx, crdt.Change{
+			SpaceId: sp.id, ObjectId: id, Dataset: properties.Dataset, FormatVersion: 2,
+			VersionId: crdt.VersionId(ver), ChangeId: chId,
+			Records: []crdt.RecordChange{{Id: id, Ops: []crdt.Op{{
+				Type:    crdt.OpSet,
+				Path:    []string{collectiontype.TypeId, collectiontype.FieldParentIdProp},
+				Payload: a.NewString(pid),
+			}}}},
+		}))
+	}
+
+	kinds := []struct {
+		name   string
+		stored string
+	}{
+		{"missing", "no-such-parent"},
+		{"deleted", delCol},
+		{"userObject", userObj},
+		{"userType", userType},
+		{"metaAny", "any"},
+		{"extType", "ext_task"},
+		{"visibleBuiltIn", "pinned"},
+		{"self", ""},
+	}
+	for i, k := range kinds {
+		cid, cerr := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "Kind-" + k.name})
+		require.NoError(t, cerr)
+		stored := k.stored
+		if k.name == "self" {
+			stored = cid
+		}
+		inboundParent(cid, stored, "~0099", fmt.Sprintf("kind-in-%d", i))
+
+		newName := "Renamed-" + k.name
+		require.NoError(t, sp.Collections().Patch(ctx, cid, space.CollectionPatch{Name: &newName, ParentId: &stored}), k.name)
+		_, err = sp.Properties().Set(ctx, cid, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: stored, "hidden": true})
+		require.NoError(t, err, k.name)
+		_, err = sp.Modify(ctx, space.ModifyBatch{
+			ObjectId: cid, Dataset: properties.Dataset,
+			Records: []space.RecordModify{{Id: cid, Ops: []space.Op{
+				{Type: space.OpSet, Path: "any.name", Value: "Mod-" + k.name},
+				{Type: space.OpSet, Path: "collection.parentId", Value: stored},
+			}}},
+		})
+		require.NoError(t, err, k.name)
+
+		otherMissing := "other-missing-parent"
+		require.ErrorIs(t, sp.Collections().Patch(ctx, cid, space.CollectionPatch{ParentId: &otherMissing}), space.ErrNotFound, k.name)
+		assert.Equal(t, stored, sp.store.CollectionParent(cid), k.name)
+	}
+
+	// Tombstoned collection refuses repeated invalid parentId on all routes.
+	tombCol, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "TombCol"})
+	require.NoError(t, err)
+	inboundParent(tombCol, "bin", "~0099", "tomb-in-bin")
+	require.NoError(t, sp.Collections().Delete(ctx, tombCol))
+	binId := "bin"
+	tombName := "AfterTomb"
+	require.Error(t, sp.Collections().Patch(ctx, tombCol, space.CollectionPatch{Name: &tombName, ParentId: &binId}))
+	_, err = sp.Properties().Set(ctx, tombCol, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: "bin"})
+	require.Error(t, err)
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: tombCol, Dataset: properties.Dataset,
+		Records: []space.RecordModify{{Id: tombCol, Ops: []space.Op{{Type: space.OpSet, Path: "collection.parentId", Value: "bin"}}}},
+	})
+	require.Error(t, err)
+	assert.Empty(t, sp.store.CollectionParent(tombCol))
+
+	// If the stored parent changes between Patch's unlocked Get and locked Modify, PreValidate catches the stale repeat.
+	winCol, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "BeforeRace"})
+	require.NoError(t, err)
+	inboundParent(winCol, "bin", "~0099", "win-in-bin")
+	wdb.targetId = winCol
+	wdb.onRead = func() {
+		inboundParent(winCol, validParent, "~0100", "win-move-valid")
+	}
+	wdb.armed.Store(true)
+	raceName := "AfterRace"
+	err = sp.Collections().Patch(ctx, winCol, space.CollectionPatch{Name: &raceName, ParentId: &binId})
+	require.ErrorIs(t, err, space.ErrTypeRegistered)
+	assert.Equal(t, int32(1), wdb.fired.Load())
+	info, err := sp.Collections().Get(ctx, winCol)
+	require.NoError(t, err)
+	assert.Equal(t, "BeforeRace", info.Name)
+	assert.Equal(t, validParent, info.ParentId)
+	assert.Equal(t, validParent, sp.store.CollectionParent(winCol))
 }

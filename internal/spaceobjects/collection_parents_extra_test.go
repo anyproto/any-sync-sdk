@@ -707,6 +707,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 		defer sub.Close()
 
 		committed, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var timedOut atomic.Bool
 		var once, releaseOnce sync.Once
 		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 		defer closeRelease()
@@ -717,6 +718,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 					select {
 					case <-release:
 					case <-time.After(10 * time.Second):
+						timedOut.Store(true)
 					}
 				})
 			}
@@ -745,6 +747,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("reparent goroutine timed out")
 		}
+		require.False(t, timedOut.Load(), "commit hook timed out waiting for release")
 
 		var opsColls []string
 		for range 3 {
@@ -812,6 +815,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 		defer sub.Close()
 
 		reading, release, passDone, batchDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var timedOut atomic.Bool
 		var once, releaseOnce sync.Once
 		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 		defer closeRelease()
@@ -822,6 +826,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 					select {
 					case <-release:
 					case <-time.After(10 * time.Second):
+						timedOut.Store(true)
 					}
 				})
 			}
@@ -878,6 +883,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("batch update timed out")
 		}
+		require.False(t, timedOut.Load(), "FindId hook timed out waiting for release")
 		require.NoError(t, <-batchErrCh)
 
 		wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
@@ -993,6 +999,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 				defer sub.Close()
 
 				committed, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var timedOut atomic.Bool
 				var once, releaseOnce sync.Once
 				closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 				defer closeRelease()
@@ -1003,6 +1010,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 							select {
 							case <-release:
 							case <-time.After(10 * time.Second):
+								timedOut.Store(true)
 							}
 						})
 					}
@@ -1047,6 +1055,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("reparent goroutine timed out")
 				}
+				require.False(t, timedOut.Load(), "commit hook timed out waiting for release")
 				assert.Zero(t, sub.Events().Len(), "purged row must not be resurrected by stale pass postDoc")
 				feedMu.Lock()
 				require.Len(t, feedEvents, 1, "no pass content entry may follow Deleted in changeSubs")
@@ -1069,7 +1078,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 				e.deliver("C", 1, cpCollectionCreateChange("C", "P1"))
 				e.deliver("M", 1, cpMemberCreateChange("M", "C"))
 
-				var blockedFirst atomic.Bool
+				var blockedFirst, timedOut atomic.Bool
 				var releaseOnce sync.Once
 				entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 				closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
@@ -1095,6 +1104,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 							select {
 							case <-release:
 							case <-time.After(10 * time.Second):
+								timedOut.Store(true)
 							}
 						}
 					}
@@ -1131,6 +1141,7 @@ func TestCollectionParents_OpsMirrorBatchEventsAndFeedCallback(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("reparent pass did not finish")
 				}
+				require.False(t, timedOut.Load(), "pass callback timed out waiting for release")
 
 				mu.Lock()
 				snapshot := seen
@@ -1376,6 +1387,15 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		e.members(3, "colA")
 		require.Zero(t, e.byCollection("colB"))
 
+		var feedMu sync.Mutex
+		var feedIds []string
+		cancelFeed := e.st.SubscribeChanges(func(oc ObjectChange) {
+			feedMu.Lock()
+			feedIds = append(feedIds, oc.ObjectId)
+			feedMu.Unlock()
+		})
+		defer cancelFeed()
+
 		tr := e.sp.tree("colA")
 		putOrderedChange(t, tr, orderedChange{ch: cpSetParentChange("colA", "colA-p2", "colB"), addSeq: 2, orderId: e.ords[1]})
 		putOrderedChange(t, tr, orderedChange{ch: cpRenameChange("colA", "colA-ren", "renamed", 1_700_000_030), addSeq: 3, orderId: e.ords[2]})
@@ -1388,6 +1408,11 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 
 		assert.Equal(t, "colB", e.st.CollectionParent("colA"))
 		assert.Equal(t, 3, e.byCollection("colB"))
+		feedMu.Lock()
+		gotFeed := append([]string(nil), feedIds...)
+		feedMu.Unlock()
+		require.Len(t, gotFeed, 5)
+		assert.Equal(t, []string{"colA", "colA"}, gotFeed[:2])
 	})
 
 	t.Run("drained_parent_change_in_batch_syncs", func(t *testing.T) {
@@ -1450,6 +1475,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		defer sub.Close()
 
 		reading, release, passDone, drainDone := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var timedOut atomic.Bool
 		var once, releaseOnce sync.Once
 		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 		defer closeRelease()
@@ -1460,6 +1486,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 					select {
 					case <-release:
 					case <-time.After(10 * time.Second):
+						timedOut.Store(true)
 					}
 				})
 			}
@@ -1500,6 +1527,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 				t.Fatal("pass or drain timed out")
 			}
 		}
+		require.False(t, timedOut.Load(), "FindId hook timed out waiting for release")
 	})
 
 	t.Run("tombstoned_member_after_pass_commit_gets_no_event_or_feed_entry", func(t *testing.T) {
@@ -1532,6 +1560,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		defer sub.Close()
 
 		committed, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var timedOut atomic.Bool
 		var once, releaseOnce sync.Once
 		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 		defer closeRelease()
@@ -1542,6 +1571,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 					select {
 					case <-release:
 					case <-time.After(10 * time.Second):
+						timedOut.Store(true)
 					}
 				})
 			}
@@ -1585,6 +1615,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("reparent goroutine timed out")
 		}
+		require.False(t, timedOut.Load(), "commit hook timed out waiting for release")
 		assert.Zero(t, sub.Events().Len())
 		assert.Zero(t, feedCount.Load())
 	})
@@ -1639,6 +1670,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		defer sub.Close()
 
 		committed, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		var timedOut atomic.Bool
 		var once, releaseOnce sync.Once
 		closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 		defer closeRelease()
@@ -1649,6 +1681,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 					select {
 					case <-release:
 					case <-time.After(10 * time.Second):
+						timedOut.Store(true)
 					}
 				})
 			}
@@ -1680,6 +1713,7 @@ func TestCollectionParents_DrainBatchTombstoneAndClose(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("reparent goroutine timed out")
 		}
+		require.False(t, timedOut.Load(), "commit hook timed out waiting for release")
 		pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
 		pEv, perr := sub.Events().WaitOne(pctx)
 		pcancel()

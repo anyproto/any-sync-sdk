@@ -916,3 +916,63 @@ func TestUnsetConvergence_TwoSegmentArrivalOrderAndRegisteredSkew(t *testing.T) 
 	sSynced := ucSplitRow(dSynced.rawRow(obj), nil, nil)
 	assert.Equal(t, sLocal.Synced, sSynced.Synced)
 }
+
+func TestUnsetConvergence_BuiltinDerivedUnsetInCreateAndModify(t *testing.T) {
+	for _, prop := range []string{"createdAt", "modifiedBy", "author"} {
+		for _, mode := range []string{"path", "multi", "mixed"} {
+			a := &anyenc.Arena{}
+			obj := ucObjs[0]
+			mkOp := func() crdt.Op {
+				switch mode {
+				case "multi":
+					return crdt.Op{Type: crdt.OpUnset, Payload: ucMulti(a, anytype.TypeId+"."+prop, a.NewTrue())}
+				case "mixed":
+					return crdt.Op{Type: crdt.OpUnset, Payload: ucMulti(a, anytype.TypeId+"."+prop, a.NewTrue(), anytype.TypeId+".icon", a.NewTrue())}
+				default:
+					return crdt.Op{Type: crdt.OpUnset, Path: []string{anytype.TypeId, prop}}
+				}
+			}
+			ch := ucRow(obj, "", true,
+				crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, anytype.TypeId+"."+anytype.FieldType, a.NewString(ucTypeId), anytype.TypeId+".name", a.NewString("n"))},
+				mkOp(),
+				crdt.Op{Type: crdt.OpSet, Path: []string{anytype.TypeId, "description"}, Payload: a.NewString("d")},
+			)
+			ch.ChangeId, ch.Timestamp = obj+"-0-create", 1_700_000_000
+			d := newUCDev(t, "derived-"+prop+"-"+mode, nil)
+			d.deliver(ucStep{tree: obj, label: "create", ch: ch})
+			d.drain()
+			row := d.rawRow(obj)
+			require.NotNil(t, row)
+			assert.Equal(t, obj+"-0-create/op1", d.rejKeys(obj))
+			assert.Nil(t, row.Get(crdt.VersionsKey, anytype.TypeId, prop))
+			var createIconVer string
+			if mode == "mixed" {
+				iconVerVal := row.Get(crdt.VersionsKey, anytype.TypeId, "icon")
+				require.NotNil(t, iconVerVal)
+				createIconVer = iconVerVal.String()
+			}
+			assert.Equal(t, "n", row.GetString(anytype.TypeId, "name"))
+			assert.Equal(t, "d", row.GetString(anytype.TypeId, "description"))
+
+			// Follow-up BeforeModify change also sheds the derived target and preserves valid siblings.
+			d.resetRej()
+			modCh := ucRow(obj, "", false,
+				mkOp(),
+				crdt.Op{Type: crdt.OpSet, Path: []string{anytype.TypeId, "description"}, Payload: a.NewString("d2")},
+			)
+			modCh.ChangeId, modCh.Timestamp = obj+"-1-mod", 1_700_000_001
+			d.deliver(ucStep{tree: obj, label: "mod", ch: modCh})
+			d.drain()
+			modRow := d.rawRow(obj)
+			require.NotNil(t, modRow)
+			assert.Equal(t, obj+"-1-mod/op0", d.rejKeys(obj))
+			assert.Nil(t, modRow.Get(crdt.VersionsKey, anytype.TypeId, prop))
+			assert.Equal(t, "d2", modRow.GetString(anytype.TypeId, "description"))
+			if mode == "mixed" {
+				modIconVerVal := modRow.Get(crdt.VersionsKey, anytype.TypeId, "icon")
+				require.NotNil(t, modIconVerVal)
+				assert.NotEqual(t, createIconVer, modIconVerVal.String())
+			}
+		}
+	}
+}

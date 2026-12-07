@@ -831,21 +831,9 @@ func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight)
 }
 
 // validateMultiFieldKey checks one dotted key of a multi-field op.
-func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Value, opType crdt.OpType, pf *preflight) (verr *ValidationError) {
+func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
 	if opType == crdt.OpUnset && strings.Count(key, ".") < 2 {
-		if dot := strings.IndexByte(key, '.'); dot >= 0 {
-			if dot == 0 || dot == len(key)-1 {
-				return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
-			}
-			return h.checkUnsetScope(key[:dot], key[dot+1:], pf != nil)
-		}
-		if key == "" {
-			return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
-		}
-		if pf != nil {
-			return h.checkNamespaceUnsetScope(key)
-		}
-		return nil
+		return h.validateMultiFieldUnsetKey(key, pf)
 	}
 	dot := strings.IndexByte(key, '.')
 	if dot <= 0 || dot == len(key)-1 {
@@ -867,6 +855,22 @@ func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Va
 		opType:  opType,
 		pf:      pf,
 	})
+}
+
+func (h *SystemPropertiesHandler) validateMultiFieldUnsetKey(key string, pf *preflight) *ValidationError {
+	if dot := strings.IndexByte(key, '.'); dot >= 0 {
+		if dot == 0 || dot == len(key)-1 {
+			return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
+		}
+		return h.checkUnsetScope(key[:dot], key[dot+1:], pf != nil)
+	}
+	if key == "" {
+		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
+	}
+	if pf != nil {
+		return h.checkNamespaceUnsetScope(key)
+	}
+	return nil
 }
 
 func (h *SystemPropertiesHandler) validateFieldPath(in fieldCheckIn) *ValidationError {

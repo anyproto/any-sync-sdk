@@ -857,20 +857,42 @@ func TestInboundCreate_PermitsUnsetOfNonSyncedScopeForConvergence(t *testing.T) 
 	t.Run("derived_still_rejected_inbound", func(t *testing.T) {
 		reg := scopedRegistry()
 		reg.SetScoped(typeAny, "createdAt", schema.KindNumber, schema.ScopeDerived)
-		ctrl := newPropsController(t, reg)
-		multi := a.NewObject()
-		multi.Set(typeAny+".createdAt", a.NewNull())
-		for i, op := range []crdt.Op{
-			{Type: crdt.OpUnset, Path: []string{typeAny, "createdAt"}},
-			{Type: crdt.OpUnset, Payload: multi},
-		} {
-			res, err := ctrl.ApplyChangeWithResult(ctx, makeChange(crdt.VersionId("v"+string(rune('1'+i))), testObjectId, i == 0,
-				crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
-				op,
-			))
-			require.NoError(t, err)
-			require.Len(t, res.Rejections, 1)
-			assert.ErrorIs(t, res.Rejections[0].Err, properties.ErrScopeMismatch)
+		multiOnly := a.NewObject()
+		multiOnly.Set(typeAny+".createdAt", a.NewNull())
+		multiMixed := a.NewObject()
+		multiMixed.Set(typeAny+".createdAt", a.NewNull())
+		multiMixed.Set(typeAny+"."+propRating, a.NewNull())
+
+		for _, upsert := range []bool{true, false} {
+			for _, tc := range []struct {
+				name      string
+				op        crdt.Op
+				hasRating bool
+			}{
+				{"path", crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, "createdAt"}}, false},
+				{"multi_only", crdt.Op{Type: crdt.OpUnset, Payload: multiOnly}, false},
+				{"multi_mixed", crdt.Op{Type: crdt.OpUnset, Payload: multiMixed}, true},
+			} {
+				ctrl := newPropsController(t, reg)
+				if !upsert {
+					require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v0", testObjectId, true,
+						crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("init")})))
+				}
+				res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, upsert,
+					crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+					tc.op,
+				))
+				require.NoError(t, err, tc.name)
+				require.Len(t, res.Rejections, 1, tc.name)
+				assert.ErrorIs(t, res.Rejections[0].Err, properties.ErrScopeMismatch, tc.name)
+				rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+				require.NotNil(t, rec, tc.name)
+				assert.Equal(t, "ok", rec.GetString(typeAny, propName), tc.name)
+				assert.Empty(t, crdt.GetRecordVersion(rec, typeAny, "createdAt"), tc.name)
+				if tc.hasRating {
+					assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propRating), tc.name)
+				}
+			}
 		}
 	})
 }

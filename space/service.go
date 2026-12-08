@@ -559,12 +559,15 @@ type AccountLimits struct {
 
 // StorageLimits is the account's file-storage pool. On shared, personal,
 // and other non-1:1 spaces, every durable file is charged to the space
-// owner's pool regardless of which member uploaded it (files this account
-// uploads as a participant in spaces owned by others do not draw from this
-// pool); on 1:1 spaces, each member's uploads are charged to their own pool.
-// Transferring ownership of a space moves its counted file usage to the new
-// owner. The file nodes account the pool on their own schedule, so a new
-// grant, finished backup, or ownership transfer shows some minutes later.
+// owner's pool regardless of which member uploaded it — files this account
+// uploads as a participant in spaces owned by others draw from the owner's
+// pool rather than this one (so a participant's own Limits() can show free
+// space while an upload into another user's space is rejected with
+// ErrLimitExceeded if the owner's pool is full). On 1:1 spaces, each
+// member's uploads are charged to their own pool. Transferring ownership of
+// a space moves its counted file usage to the new owner. The file nodes
+// account the pool on their own schedule, so a new grant, finished backup,
+// or ownership transfer shows some minutes later.
 type StorageLimits struct {
 	// LimitBytes is the pool's cap; 0 when the network grants none.
 	LimitBytes uint64

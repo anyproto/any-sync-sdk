@@ -121,9 +121,9 @@ type App struct {
 	// tree-type allowlist. Empty = sync and materialize everything.
 	selectiveTreeTypes []string
 
-	// headless is cfg.Headless — embedded-backend mode. The flag itself
-	// only gates boot behavior in sdk.Open and the tech space's
-	// local-only marking; the enforcement lives in localOnly.
+	// headless is cfg.Headless — embedded-backend mode. Gates boot
+	// behavior in sdk.Open, the tech space's local-only marking, and
+	// skipping user-inbox components (subscribeclient/inboxclient).
 	headless bool
 
 	// localOnly pins spaces to this device — no node subscribe, no
@@ -319,9 +319,12 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(aclclient.NewAclJoiningClient())
 	if !cfg.Headless {
 		// Headless brokers (e.g. filenode2 embedding the SDK with the node's own
-		// peerId) have no user inbox and must not hold a persistent
-		// NotifySubscribe stream to the coordinator that would evict the host
-		// node's own coordinatorclient connection from coordinator net.Pool.
+		// peerId) have no user inbox; skipping subscribeclient and inboxclient
+		// eliminates the continuous background NotifySubscribe stream collision
+		// with the host node's coordinatorclient on coordinator net.Pool.
+		// Note: periodic coordinator dials (StartDeletionReconciler, nodeconf
+		// refresh) still share PeerKey and can cause occasional evictions until
+		// headless mode uses a dedicated peer identity or shared pool (follow-up).
 		a.Register(subscribeclient.New()).
 			Register(inbox)
 	}

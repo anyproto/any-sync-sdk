@@ -219,7 +219,8 @@ type Controller struct {
 	keyed map[string]struct{}
 	// scopeByKey marks datasets whose undeclared field heads carry
 	// per-key scopes (HandlerReg.DynamicScopeByKey).
-	scopeByKey map[string]bool
+	scopeByKey      map[string]bool
+	preserveDataVer map[string]bool
 	// objectStampers are the shared datasets whose handler implements
 	// ObjectStamper, in registration order. Consulted once per applied
 	// synced change on any other dataset (see applyObjectStamps).
@@ -901,6 +902,12 @@ func (c *Controller) registerHandler(ctx context.Context, reg HandlerReg) (err e
 		}
 		c.scopeByKey[name] = true
 	}
+	if reg.PreserveDataVersion {
+		if c.preserveDataVer == nil {
+			c.preserveDataVer = make(map[string]bool)
+		}
+		c.preserveDataVer[name] = true
+	}
 	if reg.Keyed {
 		if _, supplied := c.shared[name]; !supplied {
 			return fmt.Errorf("crdt: keyed dataset %q registered without its collection", name)
@@ -961,6 +968,11 @@ func (c *Controller) FormatVersion(dataset string) int {
 		return 0
 	}
 	return c.formatVersions[dataset]
+}
+
+// PreserveDataVersion reports whether non-schema-ref DataVersion labels stay on the wire for dataset.
+func (c *Controller) PreserveDataVersion(dataset string) bool {
+	return c != nil && c.preserveDataVer[dataset]
 }
 
 // UnsatisfiedUpgradeMarks returns a copy of _meta.uv marks that this build does not yet satisfy.

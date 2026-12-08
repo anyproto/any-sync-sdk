@@ -13,7 +13,7 @@ an older SDK from writing to an account a newer one has already shaped.
 | `FormatVersion` (`fv`) | dataset wire format (`>= 1`) | the change (`fv >= 2`; omitted = 1) + `_meta.uv` | outdated peer applies known ops and records `uv[dataset] = supportedFV`; post-update `FormatVersion > uv[dataset]` wipes and replays the object |
 | `ProtoVersion` (`p`) | CRDT wire envelope / codec (`>= 1`) | the change (`p >= 2`; omitted = 1) + `_meta.uv["*"]` | outdated peer skips undecodable / newer-`p` change in-tx and records `uv["*"] = SupportedProtoVersion`; post-update rebuild replays the object |
 | `SchemaRev` | runtime dataset registration | the registration | evict and rebuild the controller, no replay |
-| `DataVersion` (`v`) | runtime schema refs (`<typeId>:<shortId>[;...]`) | the change (omitted when none) | a peer parks the change in `_detached` until it has the referenced schema definitions |
+| `DataVersion` (`v`) | runtime schema refs (`<typeId>:<shortId>[;...]`) | the change (omitted when none, except `PreserveDataVersion` barrier datasets like `crdtVersion`) | a peer parks the change in `_detached` until it has the referenced schema definitions |
 | `space.CRDTVersion` | account | a tech-space system record | `Open` refuses; at runtime the account turns read-only |
 
 `Space.Reindex(ctx, objectId)` forces a whole-object rebuild under `tree.Lock`, and `Space.Health(ctx)` / `Space.ObjectHealth(ctx, objectId)` expose unsatisfied `_meta.uv` marks alongside parked `_detached` counts read-only.

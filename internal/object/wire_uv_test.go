@@ -126,6 +126,12 @@ func TestObject_LocalWriteStampsFormatVersion_DropsEncryptedDataType_AndStripsLe
 			Handler:       crdt.DefaultHandler{},
 			Schema:        schema.Dataset{Dynamic: true},
 		},
+		crdt.HandlerReg{
+			Name:                "crdtVersion",
+			Handler:             crdt.DefaultHandler{},
+			Schema:              schema.Dataset{Dynamic: true},
+			PreserveDataVersion: true,
+		},
 	)
 	require.NoError(t, err)
 
@@ -183,6 +189,28 @@ func TestObject_LocalWriteStampsFormatVersion_DropsEncryptedDataType_AndStripsLe
 	assert.False(t, isSchemaRefDataVersion("legacy: v1"))
 	assert.False(t, isSchemaRefDataVersion(" : "))
 	assert.True(t, isSchemaRefDataVersion("typeA:short1;typeB:short2"))
+
+	// Barrier dataset with PreserveDataVersion keeps non-schema-ref "v" on the wire for pre-v3 peers.
+	_, err = encObj.LocalWrite(ctx, crdt.Change{
+		Dataset:     "crdtVersion",
+		DataVersion: "crdtVersionHandler-v1",
+		Records: []crdt.RecordChange{{
+			Id: "crdtVersion", Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"version"}, Payload: a.NewNumberInt(3)}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, encTree.captured, 3)
+	parsedBarrier, err := anyenc.Parse(encTree.captured[2].Data)
+	require.NoError(t, err)
+	assert.Equal(t, "crdtVersionHandler-v1", parsedBarrier.GetString(keyDataVersion))
+	assert.Nil(t, parsedBarrier.Get(keyProtoVersion))
+	assert.Nil(t, parsedBarrier.Get(keyFormatVersion))
+	decBarrier, err := NewCodec().Decode(encTree.captured[2].Data)
+	require.NoError(t, err)
+	assert.Equal(t, "crdtVersionHandler-v1", decBarrier.DataVersion)
+	assert.Equal(t, 1, decBarrier.FormatVersion)
+	assert.Equal(t, 1, decBarrier.ProtoVersion)
 
 	// Plaintext tree keeps DataType == dataset.
 	ptCtrl, err := crdt.NewController(ctx, "obj-pt", db, crdt.HandlerReg{

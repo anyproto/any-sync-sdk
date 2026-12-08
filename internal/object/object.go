@@ -915,7 +915,7 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, err
 	}
 
-	if !isSchemaRefDataVersion(ch.DataVersion) {
+	if !isSchemaRefDataVersion(ch.DataVersion) && (o.ctrl == nil || !o.ctrl.PreserveDataVersion(ch.Dataset)) {
 		ch.DataVersion = ""
 	}
 

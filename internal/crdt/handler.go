@@ -329,6 +329,11 @@ type HandlerReg struct {
 	// DAG changes still retain everything — flipping the flag later
 	// just requires a backfill.
 	SkipHistory bool
+
+	// PreserveDataVersion keeps non-schema-ref Change.DataVersion ("v") on
+	// the wire so pre-v3 SDKs (which reject empty DataVersion before handler
+	// hooks) can decode and apply mixed-version barrier records.
+	PreserveDataVersion bool
 }
 
 // LocalPreValidator is an optional interface a Handler may implement

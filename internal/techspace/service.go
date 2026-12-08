@@ -229,7 +229,7 @@ func (s *Service) systemDatasets() []spaceobjects.SystemDataset {
 func systemDatasetsWith(crdtVersion CRDTVersionHandler) []spaceobjects.SystemDataset {
 	return []spaceobjects.SystemDataset{
 		// The CRDT version mark — see crdtversion.go.
-		{Reg: crdt.HandlerReg{Name: CRDTVersionDataset, Handler: crdtVersion, Schema: CRDTVersionSchema()}, DataVersion: CRDTVersionHandlerVersion},
+		{Reg: crdt.HandlerReg{Name: CRDTVersionDataset, Handler: crdtVersion, Schema: CRDTVersionSchema(), PreserveDataVersion: true}, DataVersion: CRDTVersionHandlerVersion},
 		{Reg: crdt.HandlerReg{Name: SpaceIndexDataset, Handler: SpaceIndexHandler{}, Schema: SpaceIndexSchema(), Version: SpaceIndexLocalVersion}, DataVersion: HandlerVersion},
 		{Reg: crdt.HandlerReg{Name: ProfileDataset, Handler: ProfileHandler{}, Schema: ProfileSchema()}, DataVersion: ProfileHandlerVersion},
 		{Reg: crdt.HandlerReg{Name: InboxCursorDataset, Handler: InboxCursorHandler{}, Schema: InboxCursorSchema()}, DataVersion: InboxCursorHandlerVersion},

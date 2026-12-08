@@ -222,17 +222,7 @@ func (s *Service) EnsureCRDTVersion(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	arena := &anyenc.Arena{}
-	change := crdt.Change{
-		Dataset:     CRDTVersionDataset,
-		DataVersion: CRDTVersionHandlerVersion,
-		Records: []crdt.RecordChange{{
-			Id:     CRDTVersionRecordId,
-			Upsert: true,
-			Ops:    []crdt.Op{{Type: crdt.OpSet, Path: []string{FieldCRDTVersion}, Payload: arena.NewNumberInt(space.CRDTVersion)}},
-		}},
-	}
-	res, err := obj.LocalWrite(ctx, change)
+	res, err := obj.LocalWrite(ctx, newCRDTVersionWriteChange(space.CRDTVersion))
 	if err != nil {
 		return fmt.Errorf("techspace: write crdt version: %w", err)
 	}
@@ -240,6 +230,19 @@ func (s *Service) EnsureCRDTVersion(ctx context.Context) error {
 		return fmt.Errorf("techspace: write crdt version: rejected: %v", res.Rejections[0])
 	}
 	return nil
+}
+
+func newCRDTVersionWriteChange(version int) crdt.Change {
+	arena := &anyenc.Arena{}
+	return crdt.Change{
+		Dataset:     CRDTVersionDataset,
+		DataVersion: CRDTVersionHandlerVersion,
+		Records: []crdt.RecordChange{{
+			Id:     CRDTVersionRecordId,
+			Upsert: true,
+			Ops:    []crdt.Op{{Type: crdt.OpSet, Path: []string{FieldCRDTVersion}, Payload: arena.NewNumberInt(version)}},
+		}},
+	}
 }
 
 // CRDTVersion reports the mark: the supported version, the stored one

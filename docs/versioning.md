@@ -30,7 +30,8 @@ Bump `HandlerVersion` when a handler change makes rows already on disk
 wrong: a derived field with a new shape, a stamp computed differently.
 `HandlerVersion` never leaves the device; wire format changes bump
 `FormatVersion` (`fv`) instead, while `DataVersion` carries runtime
-`<typeId>:<shortId>` schema refs only.
+`<typeId>:<shortId>` schema refs (plus static labels on `PreserveDataVersion`
+barrier datasets such as `crdtVersion`).
 
 One registration serves each dataset name, so a new handler version
 replaces the old one outright.

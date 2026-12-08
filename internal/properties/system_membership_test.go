@@ -421,16 +421,20 @@ func TestExpandCollections_PerPathDepthCapAcrossMultipleDirectChains(t *testing.
 	assert.True(t, slices.Contains(got130, yAll[70-properties.MaxCollectionAncestors]))
 	assert.False(t, slices.Contains(got130, yAll[70-properties.MaxCollectionAncestors-1]))
 
-	// Unequal diamond: deep branch reaches shared at hop 64 while shallow branch reaches shared at hop 1 -> shared's parent is at shortest hop 2 <= 64 and must be included.
+	// Unequal diamond: deep branch reaches shared-mid at hop 64 (so shared-top is hop 65 via deep alone),
+	// while shallow branch reaches shared-mid at hop 1 (shared-top at shortest hop 2 <= 64).
+	// Putting dCur first distinguishes shortest-hop BFS (67 entries including shared-top) from both
+	// first-visit DFS (which marks shared-mid visited at depth 64 and drops shared-top) and a total-64 cap (66 entries).
 	parents["shared-top"] = ""
 	parents["shared-mid"] = "shared-top"
 	parents["shallow"] = "shared-mid"
 	dCur := "shared-mid"
-	for i := 1; i <= properties.MaxCollectionAncestors-1; i++ {
+	for i := 1; i <= properties.MaxCollectionAncestors; i++ {
 		next := fmt.Sprintf("deep-%d", i)
 		parents[next] = dCur
 		dCur = next
 	}
 	gotDiamond := properties.ExpandCollections([]string{dCur, "shallow"}, func(id string) string { return parents[id] })
+	require.Len(t, gotDiamond, properties.MaxCollectionAncestors+3)
 	assert.True(t, slices.Contains(gotDiamond, "shared-top"), "shortest path to shared-top is 2 hops via shallow")
 }

@@ -2,6 +2,8 @@ package properties_test
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -379,4 +381,56 @@ func TestSystemPropertiesHandler_InboundToleratesClearedType(t *testing.T) {
 	slot := rec.Get(typeAny, anytype.FieldType)
 	require.NotNil(t, slot, `inbound $set to "" lands`)
 	assert.Empty(t, string(slot.GetStringBytes()))
+}
+
+// ExpandCollections caps per-path hop depth at MaxCollectionAncestors rather than capping
+// total added ancestors across multiple direct memberships.
+func TestExpandCollections_PerPathDepthCapAcrossMultipleDirectChains(t *testing.T) {
+	parents := make(map[string]string)
+	buildChain := func(prefix string, ancestors int) (leaf string, all []string) {
+		cur := fmt.Sprintf("%s-0", prefix)
+		all = append(all, cur)
+		for i := 1; i <= ancestors; i++ {
+			next := fmt.Sprintf("%s-%d", prefix, i)
+			parents[next] = cur
+			all = append(all, next)
+			cur = next
+		}
+		return cur, all
+	}
+
+	// Two valid 40-ancestor chains yield 2 + 40 + 40 = 82 IDs (not 2 + 64 = 66).
+	aLeaf, aAll := buildChain("a", 40)
+	bLeaf, bAll := buildChain("b", 40)
+	got82 := properties.ExpandCollections([]string{aLeaf, bLeaf}, func(id string) string { return parents[id] })
+	require.Len(t, got82, 82)
+	for _, id := range aAll {
+		assert.True(t, slices.Contains(got82, id), "missing %s", id)
+	}
+	for _, id := range bAll {
+		assert.True(t, slices.Contains(got82, id), "missing %s", id)
+	}
+
+	// Two 70-ancestor unvalidated chains still stop each path at 64 ancestors (2 + 64 + 64 = 130).
+	xLeaf, xAll := buildChain("x", 70)
+	yLeaf, yAll := buildChain("y", 70)
+	got130 := properties.ExpandCollections([]string{xLeaf, yLeaf}, func(id string) string { return parents[id] })
+	require.Len(t, got130, 130)
+	assert.True(t, slices.Contains(got130, xAll[70-properties.MaxCollectionAncestors]))
+	assert.False(t, slices.Contains(got130, xAll[70-properties.MaxCollectionAncestors-1]))
+	assert.True(t, slices.Contains(got130, yAll[70-properties.MaxCollectionAncestors]))
+	assert.False(t, slices.Contains(got130, yAll[70-properties.MaxCollectionAncestors-1]))
+
+	// Unequal diamond: deep branch reaches shared at hop 64 while shallow branch reaches shared at hop 1 -> shared's parent is at shortest hop 2 <= 64 and must be included.
+	parents["shared-top"] = ""
+	parents["shared-mid"] = "shared-top"
+	parents["shallow"] = "shared-mid"
+	dCur := "shared-mid"
+	for i := 1; i <= properties.MaxCollectionAncestors-1; i++ {
+		next := fmt.Sprintf("deep-%d", i)
+		parents[next] = dCur
+		dCur = next
+	}
+	gotDiamond := properties.ExpandCollections([]string{dCur, "shallow"}, func(id string) string { return parents[id] })
+	assert.True(t, slices.Contains(gotDiamond, "shared-top"), "shortest path to shared-top is 2 hops via shallow")
 }

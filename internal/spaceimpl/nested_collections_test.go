@@ -1005,3 +1005,63 @@ func TestNestedCollections_ParentRepeatRowKindsAndReadWindow(t *testing.T) {
 	assert.Equal(t, validParent, info.ParentId)
 	assert.Equal(t, validParent, sp.store.CollectionParent(winCol))
 }
+
+func TestNestedCollections_TwoDeepChainsMaterializeFullUnionAndGrants(t *testing.T) {
+	ctx := context.Background()
+	sp, _ := newOfflineSpace(t)
+
+	noteType, err := sp.Types().Create(ctx, space.TypeCreateParams{Name: "Note"})
+	require.NoError(t, err)
+
+	makeChain := func(prefix string, ancestors int) (rootId, leafId string) {
+		prev := ""
+		for i := 0; i <= ancestors; i++ {
+			id, cerr := sp.Collections().Create(ctx, space.CollectionCreateParams{
+				Name:     fmt.Sprintf("%s-%d", prefix, i),
+				ParentId: prev,
+			})
+			require.NoError(t, cerr)
+			if i == 0 {
+				rootId = id
+			}
+			prev = id
+		}
+		return rootId, prev
+	}
+
+	rootA, leafA := makeChain("A", 40)
+	rootB, leafB := makeChain("B", 40)
+	propA, err := sp.Collections().AddProperty(ctx, rootA, space.PropertyDraft{
+		Name: "TopATag", Kind: space.PropertyKindString,
+	})
+	require.NoError(t, err)
+	propB, err := sp.Collections().AddProperty(ctx, rootB, space.PropertyDraft{
+		Name: "TopBTag", Kind: space.PropertyKindString,
+	})
+	require.NoError(t, err)
+
+	objId, err := sp.Objects().Create(ctx, space.CreateObjectOpts{
+		Type:        noteType,
+		Collections: []string{leafA, leafB},
+	})
+	require.NoError(t, err)
+
+	row, err := sp.Objects().Get(ctx, objId)
+	require.NoError(t, err)
+	cols := stringSliceFromRow(row, anytype.TypeId, anytype.FieldCollections)
+	require.Len(t, cols, 82)
+	assert.Contains(t, cols, rootA)
+	assert.Contains(t, cols, rootB)
+
+	// Both top-ancestor collection queries and column write grants succeed.
+	for _, rootId := range []string{rootA, rootB} {
+		rows, qErr := sp.QueryObjects().Filter(map[string]any{"any.collections": rootId}).All(ctx)
+		require.NoError(t, qErr)
+		require.Len(t, rows, 1)
+		assert.Equal(t, objId, rows[0].GetString("id"))
+	}
+	_, err = sp.Properties().Set(ctx, objId, rootA, map[string]any{propA: "from-root-a"})
+	require.NoError(t, err)
+	_, err = sp.Properties().Set(ctx, objId, rootB, map[string]any{propB: "from-root-b"})
+	require.NoError(t, err)
+}

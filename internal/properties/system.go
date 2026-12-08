@@ -1096,17 +1096,19 @@ func (h *SystemPropertiesHandler) checkNamespaceUnsetScope(typeId string) *Valid
 	}
 }
 
-// MaxCollectionAncestors caps parent-collection BFS hops during membership expansion and hierarchy validation.
+// MaxCollectionAncestors caps per-collection ancestor chain depth during membership expansion and hierarchy validation.
 const MaxCollectionAncestors = 64
 
-// ExpandCollections returns direct collection IDs followed by unique ancestor IDs resolved via parentOf (cycle-safe).
+// ExpandCollections returns direct collection IDs followed by unique ancestor IDs within MaxCollectionAncestors hops of any direct collection (cycle-safe).
 func ExpandCollections(direct []string, parentOf func(string) string) []string {
 	if len(direct) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(direct)*2)
 	out := make([]string, 0, len(direct)*2)
-	add := func(id string) {
+	var depthsBuf [16]int
+	depths := depthsBuf[:0]
+	add := func(id string, depth int) {
 		if id == "" {
 			return
 		}
@@ -1115,16 +1117,20 @@ func ExpandCollections(direct []string, parentOf func(string) string) []string {
 		}
 		seen[id] = struct{}{}
 		out = append(out, id)
+		depths = append(depths, depth)
 	}
 	for _, id := range direct {
-		add(id)
+		add(id, 0)
 	}
 	if parentOf == nil {
 		return out
 	}
-	for i := 0; i < len(out) && len(out) < len(direct)+MaxCollectionAncestors; i++ {
+	for i := 0; i < len(out); i++ {
+		if depths[i] >= MaxCollectionAncestors {
+			continue
+		}
 		if p := parentOf(out[i]); p != "" {
-			add(p)
+			add(p, depths[i]+1)
 		}
 	}
 	return out

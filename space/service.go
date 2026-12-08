@@ -562,8 +562,8 @@ type AccountLimits struct {
 // owner's pool regardless of which member uploaded it — files this account
 // uploads as a participant in spaces owned by others draw from the owner's
 // pool rather than this one (so a participant's own Limits() can show free
-// space while an upload into another user's space is rejected with
-// ErrLimitExceeded if the owner's pool is full). On 1:1 spaces, each
+// space while an upload into another user's space enters FileStateLimited
+// ("limited") if the owner's pool is full). On 1:1 spaces, each
 // member's uploads are charged to their own pool. Transferring ownership of
 // a space moves its counted file usage to the new owner. The file nodes
 // account the pool on their own schedule, so a new grant, finished backup,

@@ -121,9 +121,9 @@ type App struct {
 	// tree-type allowlist. Empty = sync and materialize everything.
 	selectiveTreeTypes []string
 
-	// headless is cfg.Headless — embedded-backend mode. The flag itself
-	// only gates boot behavior in sdk.Open and the tech space's
-	// local-only marking; the enforcement lives in localOnly.
+	// headless is cfg.Headless — embedded-backend mode. Gates boot
+	// behavior in sdk.Open, the tech space's local-only marking, and
+	// skipping user-inbox components (subscribeclient/inboxclient).
 	headless bool
 
 	// localOnly pins spaces to this device — no node subscribe, no
@@ -298,7 +298,10 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(nodeconf.New()).
 		Register(secureservice.New())
 	registerTransports(a, globalEnabled)
-	inbox := inboxclient.New()
+	var inbox inboxclient.InboxClient
+	if !cfg.Headless {
+		inbox = inboxclient.New()
+	}
 	a.Register(peerservice.New()).
 		Register(server.New()).
 		Register(stream).
@@ -313,10 +316,19 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(tree).
 		Register(syncqueues.New()).
 		Register(commonspace.New()).
-		Register(aclclient.NewAclJoiningClient()).
-		Register(subscribeclient.New()).
-		Register(inbox).
-		Register(peerStore).
+		Register(aclclient.NewAclJoiningClient())
+	if !cfg.Headless {
+		// Headless brokers (e.g. filenode2 embedding the SDK with the node's own
+		// peerId) have no user inbox; skipping subscribeclient and inboxclient
+		// eliminates the continuous background NotifySubscribe stream collision
+		// with the host node's coordinatorclient on coordinator net.Pool.
+		// Note: periodic coordinator dials (StartDeletionReconciler, nodeconf
+		// refresh) still share PeerKey and can cause occasional evictions until
+		// headless mode uses a dedicated peer identity or shared pool (follow-up).
+		a.Register(subscribeclient.New()).
+			Register(inbox)
+	}
+	a.Register(peerStore).
 		Register(addrBook).
 		// The pubsub engine owns a private streampool; pubsubRpc puts
 		// its stream handler on the DRPC mux during Init (before the
@@ -391,12 +403,14 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// once it installs one via OnInboxMessage; until then pushes are
 	// dropped (the notifier's poll catches up). Set on `out` so the
 	// closure reads the same atomic the notifier writes.
-	if err := inbox.SetMessageReceiver(func(ev *coordinatorproto.NotifySubscribeEvent) {
-		if h := out.inboxReceiver.Load(); h != nil {
-			(*h)(ev)
+	if inbox != nil {
+		if err := inbox.SetMessageReceiver(func(ev *coordinatorproto.NotifySubscribeEvent) {
+			if h := out.inboxReceiver.Load(); h != nil {
+				(*h)(ev)
+			}
+		}); err != nil {
+			return nil, fmt.Errorf("anysyncx: set inbox receiver: %w", err)
 		}
-	}); err != nil {
-		return nil, fmt.Errorf("anysyncx: set inbox receiver: %w", err)
 	}
 
 	// Fields the pubsub adapters and inbound handlers read (a, nodeConf,
@@ -580,10 +594,8 @@ func (a *App) AclSnapshot(ctx context.Context, spaceId string) (list.AclList, er
 type InboxMessageHandler = func(*coordinatorproto.NotifySubscribeEvent)
 
 // InboxClient is the coordinator inbox transport (fetch / add-message).
-// Always non-nil in this build (the component is registered
-// unconditionally), but callers should treat a nil return as "inbox
-// unavailable" so a future coordinator-less deployment degrades to the
-// out-of-band 1-1 path.
+// Nil in headless mode (embedded server-side brokers have no user inbox);
+// callers treat a nil return as "inbox unavailable".
 func (a *App) InboxClient() inboxclient.InboxClient { return a.inbox }
 
 // OnInboxMessage installs the push callback invoked when the coordinator

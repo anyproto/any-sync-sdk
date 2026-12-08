@@ -63,8 +63,9 @@ type storedLimits struct {
 }
 
 // networkLimits reads the shared-spaces limit from the coordinator and
-// the storage pool from the file nodes. The pool is account-wide, so any
-// space reports it; the tech space is the one every account has.
+// the storage pool from the file nodes. Only the charged account (the
+// space owner on non-1:1 spaces) receives the account-pool view on
+// SpaceInfo, so we query the account's own tech space.
 type networkLimits struct {
 	app     *anysyncx.App
 	files   *broker.Client

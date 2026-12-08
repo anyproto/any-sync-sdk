@@ -1108,6 +1108,25 @@ func TestNestedCollections_DirectCollectionLimit(t *testing.T) {
 	})
 	require.ErrorIs(t, err, space.ErrTooManyCollections)
 
+	// RootProperties owners count toward the pre-mint limit on Bundles().Ensure too.
+	extraProp, err := sp.Collections().AddProperty(ctx, extra, space.PropertyDraft{
+		Name: "Tag", Kind: space.PropertyKindString,
+	})
+	require.NoError(t, err)
+	bundlePropId := "too-many-cols-props/v1"
+	_, _, err = sp.Bundles().Ensure(ctx, space.EnsureBundleRequest{
+		Id: bundlePropId, DerivedRoot: true, RootType: noteType,
+		RootCollections: cols64,
+		RootProperties:  map[string]map[string]any{extra: {extraProp: "v"}},
+	})
+	require.ErrorIs(t, err, space.ErrTooManyCollections)
+	assert.Equal(t, 1, strings.Count(err.Error(), space.ErrTooManyCollections.Error()))
+	bundleCanonicalId, err := sp.bundles.canonicalRootId(ctx, bundlePropId)
+	require.NoError(t, err)
+	hasBundleDerived, err := sp.store.HasTree(ctx, bundleCanonicalId)
+	require.NoError(t, err)
+	assert.False(t, hasBundleDerived, "refused Ensure must not mint a derived bundle root")
+
 	// Create with 64 succeeds; idempotent re-attach of existing collection passes; 65th attach/modify fails.
 	objId, err := sp.Objects().Create(ctx, space.CreateObjectOpts{Type: noteType, Collections: cols64})
 	require.NoError(t, err)

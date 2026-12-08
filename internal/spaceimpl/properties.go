@@ -402,6 +402,11 @@ func (p *propertiesAPI) membershipWrite(ctx context.Context, objectId string, op
 // package.
 func wrapSlotErr(err error) error {
 	switch {
+	case errors.Is(err, space.ErrWrongSlot),
+		errors.Is(err, space.ErrTypeRequired),
+		errors.Is(err, space.ErrMetaType),
+		errors.Is(err, space.ErrTooManyCollections):
+		return err
 	case errors.Is(err, properties.ErrWrongSlot):
 		return fmt.Errorf("%w: %w", space.ErrWrongSlot, err)
 	case errors.Is(err, properties.ErrTypeRequired):

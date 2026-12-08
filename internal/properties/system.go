@@ -516,7 +516,7 @@ func (h *SystemPropertiesHandler) PreValidate(ch *crdt.Change, before *anyenc.Va
 	if verr := h.checkReservedCarriers(ch, before, adds); verr != nil {
 		return verr
 	}
-	if verr := checkDirectCollectionLimit(ch, before); verr != nil {
+	if verr := checkDirectCollectionLimit(ch, before, adds); verr != nil {
 		return verr
 	}
 	pf := h.buildPreflight(ch, before, adds)
@@ -804,7 +804,7 @@ func (h *SystemPropertiesHandler) buildPreflight(ch *crdt.Change, before *anyenc
 				baseColls = append(baseColls, string(v.GetStringBytes()))
 			}
 		}
-		for _, id := range ExpandCollections(baseColls, h.ParentCollection) {
+		for _, id := range expandCollections(baseColls, h.ParentCollection, 0) {
 			members[id] = struct{}{}
 		}
 	}
@@ -816,7 +816,7 @@ func (h *SystemPropertiesHandler) buildPreflight(ch *crdt.Change, before *anyenc
 		for id := range adds.collections {
 			added = append(added, id)
 		}
-		for _, id := range ExpandCollections(added, h.ParentCollection) {
+		for _, id := range expandCollections(added, h.ParentCollection, 0) {
 			members[id] = struct{}{}
 		}
 	}
@@ -1107,10 +1107,17 @@ const MaxCollectionAncestors = 64
 
 // ExpandCollections returns up to MaxDirectCollections unique direct collection IDs followed by unique ancestor IDs within MaxCollectionAncestors hops of any admitted direct collection (cycle-safe).
 func ExpandCollections(direct []string, parentOf func(string) string) []string {
+	return expandCollections(direct, parentOf, MaxDirectCollections)
+}
+
+func expandCollections(direct []string, parentOf func(string) string, maxDirect int) []string {
 	if len(direct) == 0 {
 		return nil
 	}
-	initCap := min(len(direct), MaxDirectCollections) * 2
+	initCap := len(direct) * 2
+	if maxDirect > 0 {
+		initCap = min(len(direct), maxDirect) * 2
+	}
 	seen := make(map[string]struct{}, initCap)
 	out := make([]string, 0, initCap)
 	var depthsBuf [16]int
@@ -1133,7 +1140,7 @@ func ExpandCollections(direct []string, parentOf func(string) string) []string {
 		if _, dup := seen[id]; dup {
 			continue
 		}
-		if len(out) >= MaxDirectCollections {
+		if maxDirect > 0 && len(out) >= maxDirect {
 			break
 		}
 		add(id, 0)
@@ -1348,9 +1355,13 @@ func stringSliceEqualsArray(val *anyenc.Value, want []string) bool {
 	return true
 }
 
-func checkDirectCollectionLimit(ch *crdt.Change, before *anyenc.Value) *ValidationError {
+func checkDirectCollectionLimit(ch *crdt.Change, before *anyenc.Value, adds membershipAdds) *ValidationError {
+	if len(adds.collections) == 0 {
+		return nil
+	}
 	current := make(map[string]struct{})
-	if before != nil {
+	exists := before != nil && before.Get(crdt.DeletedAtField) == nil
+	if exists {
 		if dc := before.Get(anytype.TypeId, anytype.FieldDirectCollections); dc != nil {
 			addStringArrayElements(current, dc)
 		} else if legacy := before.Get(anytype.TypeId, anytype.FieldCollections); legacy != nil {
@@ -1359,11 +1370,17 @@ func checkDirectCollectionLimit(ch *crdt.Change, before *anyenc.Value) *Validati
 	}
 	touchedAdd := false
 	for ri := range ch.Records {
-		for oi := range ch.Records[ri].Ops {
-			op := &ch.Records[ri].Ops[oi]
+		rc := &ch.Records[ri]
+		if !exists && !rc.Upsert {
+			continue
+		}
+		exists = true
+		for oi := range rc.Ops {
+			op := &rc.Ops[oi]
 			switch {
 			case op.Type == crdt.OpDelete:
 				clear(current)
+				exists = false
 			case len(op.Path) == 0 && op.Type == crdt.OpSet:
 				if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
 					continue

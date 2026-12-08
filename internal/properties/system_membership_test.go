@@ -487,7 +487,7 @@ func TestPreValidate_DirectCollectionCapAndExpandBound(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorIs(t, h.PreValidate(&crdt.Change{
 		ObjectId: testObjectId, Dataset: properties.Dataset,
-		Records:  []crdt.RecordChange{{Id: testObjectId, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: dupPayload}}}},
+		Records:  []crdt.RecordChange{{Id: testObjectId, Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: dupPayload}}}},
 	}, nil), properties.ErrTooManyCollections)
 
 	// With 64 existing collections on before: idempotent $addToSet and pull+add swap pass; 65th $addToSet is refused.
@@ -517,11 +517,12 @@ func TestPreValidate_DirectCollectionCapAndExpandBound(t *testing.T) {
 		}}},
 	}, before64), properties.ErrTooManyCollections)
 
-	// An offline-merged row already carrying >64 direct collections still admits unrelated edits and $pull repairs.
+	// An offline-merged row already carrying >64 direct collections still admits edits across all namespaces and $pull repairs.
 	ids80 := make([]string, 80)
 	for i := range ids80 {
 		ids80[i] = fmt.Sprintf("merged-%02d", i)
 	}
+	ids80[79] = shelfC
 	before80 := a.NewObject()
 	any80 := a.NewObject()
 	any80.Set(anytype.FieldType, a.NewString(movieT))
@@ -532,6 +533,7 @@ func TestPreValidate_DirectCollectionCapAndExpandBound(t *testing.T) {
 		ObjectId: testObjectId, Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{Id: testObjectId, Ops: []crdt.Op{
 			{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("still-editable")},
+			{Type: crdt.OpSet, Path: []string{shelfC, propTitle}, Payload: a.NewString("past-64-namespace-writable")},
 		}}},
 	}, before80))
 	require.NoError(t, h.PreValidate(&crdt.Change{
@@ -540,6 +542,24 @@ func TestPreValidate_DirectCollectionCapAndExpandBound(t *testing.T) {
 			{Type: crdt.OpPull, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: a.NewString(ids80[0])},
 		}}},
 	}, before80))
+
+	// Replacing a 64-collection $set with [shelfC] in the same change deterministically grants shelfC,
+	// and a strict Upsert=false record on an absent row is ignored by the limit check.
+	require.NoError(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Upsert: true, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldType}, Payload: a.NewString(movieT)},
+			{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: makeArr(ids64)},
+			{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: makeArr([]string{shelfC})},
+			{Type: crdt.OpSet, Path: []string{shelfC, propTitle}, Payload: a.NewString("ok")},
+		}}},
+	}, nil))
+	require.NoError(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Upsert: false, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: makeArr(ids65)},
+		}}},
+	}, nil))
 
 	// ExpandCollections bounds unvalidated >64 direct inputs to MaxDirectCollections * (1 + MaxCollectionAncestors) = 4,160.
 	parents := make(map[string]string)

@@ -680,8 +680,8 @@ type CollectionPatch struct {
 // CollectionsAPI manages collection objects inside a space.
 //
 // A collection is what an object is filed UNDER: property definitions
-// and nothing else — no parts, no layout. An object belongs directly to any
-// number of collections (`any.directCollections`), with ancestors expanded
+// and nothing else — no parts, no layout. An object belongs directly to up to
+// 64 collections (`any.directCollections`), with ancestors expanded
 // into `any.collections`; a collection
 // object itself carries the reserved marker `__collection__` in
 // `any.type`. Values for an object live on the objects row under

@@ -516,6 +516,9 @@ func (h *SystemPropertiesHandler) PreValidate(ch *crdt.Change, before *anyenc.Va
 	if verr := h.checkReservedCarriers(ch, before, adds); verr != nil {
 		return verr
 	}
+	if verr := checkDirectCollectionLimit(ch, before); verr != nil {
+		return verr
+	}
 	pf := h.buildPreflight(ch, before, adds)
 	for ri := range ch.Records {
 		rc := &ch.Records[ri]
@@ -1096,16 +1099,20 @@ func (h *SystemPropertiesHandler) checkNamespaceUnsetScope(typeId string) *Valid
 	}
 }
 
+// MaxDirectCollections caps direct collection memberships per object.
+const MaxDirectCollections = 64
+
 // MaxCollectionAncestors caps per-collection ancestor chain depth during membership expansion and hierarchy validation.
 const MaxCollectionAncestors = 64
 
-// ExpandCollections returns direct collection IDs followed by unique ancestor IDs within MaxCollectionAncestors hops of any direct collection (cycle-safe).
+// ExpandCollections returns up to MaxDirectCollections unique direct collection IDs followed by unique ancestor IDs within MaxCollectionAncestors hops of any admitted direct collection (cycle-safe).
 func ExpandCollections(direct []string, parentOf func(string) string) []string {
 	if len(direct) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(direct)*2)
-	out := make([]string, 0, len(direct)*2)
+	initCap := min(len(direct), MaxDirectCollections) * 2
+	seen := make(map[string]struct{}, initCap)
+	out := make([]string, 0, initCap)
 	var depthsBuf [16]int
 	depths := depthsBuf[:0]
 	add := func(id string, depth int) {
@@ -1120,6 +1127,15 @@ func ExpandCollections(direct []string, parentOf func(string) string) []string {
 		depths = append(depths, depth)
 	}
 	for _, id := range direct {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if len(out) >= MaxDirectCollections {
+			break
+		}
 		add(id, 0)
 	}
 	if parentOf == nil {
@@ -1330,4 +1346,86 @@ func stringSliceEqualsArray(val *anyenc.Value, want []string) bool {
 		}
 	}
 	return true
+}
+
+func checkDirectCollectionLimit(ch *crdt.Change, before *anyenc.Value) *ValidationError {
+	current := make(map[string]struct{})
+	if before != nil {
+		if dc := before.Get(anytype.TypeId, anytype.FieldDirectCollections); dc != nil {
+			addStringArrayElements(current, dc)
+		} else if legacy := before.Get(anytype.TypeId, anytype.FieldCollections); legacy != nil {
+			addStringArrayElements(current, legacy)
+		}
+	}
+	touchedAdd := false
+	for ri := range ch.Records {
+		for oi := range ch.Records[ri].Ops {
+			op := &ch.Records[ri].Ops[oi]
+			switch {
+			case op.Type == crdt.OpDelete:
+				clear(current)
+			case len(op.Path) == 0 && op.Type == crdt.OpSet:
+				if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+					continue
+				}
+				obj, _ := op.Payload.Object()
+				obj.Visit(func(k []byte, v *anyenc.Value) {
+					if string(k) == directAnyCollectionsKey && v != nil && v.Type() == anyenc.TypeArray {
+						touchedAdd = true
+						clear(current)
+						addStringArrayElements(current, v)
+					}
+				})
+			case len(op.Path) == 0 && op.Type == crdt.OpUnset:
+				if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+					continue
+				}
+				obj, _ := op.Payload.Object()
+				obj.Visit(func(k []byte, _ *anyenc.Value) {
+					if key := string(k); key == directAnyCollectionsKey || key == anytype.TypeId {
+						clear(current)
+					}
+				})
+			case len(op.Path) == 1 && op.Path[0] == anytype.TypeId && op.Type == crdt.OpUnset:
+				clear(current)
+			case len(op.Path) == 2 && op.Path[0] == anytype.TypeId && op.Path[1] == anytype.FieldDirectCollections:
+				switch op.Type {
+				case crdt.OpSet:
+					if op.Payload != nil && op.Payload.Type() == anyenc.TypeArray {
+						touchedAdd = true
+						clear(current)
+						addStringArrayElements(current, op.Payload)
+					}
+				case crdt.OpUnset:
+					clear(current)
+				case crdt.OpAddToSet:
+					if op.Payload != nil && op.Payload.Type() == anyenc.TypeString {
+						touchedAdd = true
+						if s := string(op.Payload.GetStringBytes()); s != "" {
+							current[s] = struct{}{}
+						}
+					}
+				case crdt.OpPull:
+					if op.Payload != nil && op.Payload.Type() == anyenc.TypeString {
+						delete(current, string(op.Payload.GetStringBytes()))
+					}
+				}
+			}
+		}
+	}
+	if touchedAdd && len(current) > MaxDirectCollections {
+		return &ValidationError{Reason: ReasonTooManyCollections, ObjectId: ch.ObjectId}
+	}
+	return nil
+}
+
+func addStringArrayElements(dst map[string]struct{}, arrVal *anyenc.Value) {
+	items, _ := arrVal.Array()
+	for _, it := range items {
+		if it != nil && it.Type() == anyenc.TypeString {
+			if s := string(it.GetStringBytes()); s != "" {
+				dst[s] = struct{}{}
+			}
+		}
+	}
 }

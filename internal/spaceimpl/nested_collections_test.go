@@ -1065,3 +1065,70 @@ func TestNestedCollections_TwoDeepChainsMaterializeFullUnionAndGrants(t *testing
 	_, err = sp.Properties().Set(ctx, objId, rootB, map[string]any{propB: "from-root-b"})
 	require.NoError(t, err)
 }
+
+func TestNestedCollections_DirectCollectionLimit(t *testing.T) {
+	ctx := context.Background()
+	sp, _ := newOfflineSpace(t)
+
+	noteType, err := sp.Types().Create(ctx, space.TypeCreateParams{Name: "Note"})
+	require.NoError(t, err)
+
+	cols := make([]string, properties.MaxDirectCollections+1)
+	for i := range cols {
+		cid, cerr := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: fmt.Sprintf("C-%02d", i)})
+		require.NoError(t, cerr)
+		cols[i] = cid
+	}
+	cols64 := cols[:properties.MaxDirectCollections]
+	extra := cols[properties.MaxDirectCollections]
+
+	beforeRows, err := sp.QueryObjects().Filter(map[string]any{"any.type": noteType}).All(ctx)
+	require.NoError(t, err)
+	require.Empty(t, beforeRows)
+
+	// Create with 65 fails and leaves no orphan behind.
+	_, err = sp.Objects().Create(ctx, space.CreateObjectOpts{Type: noteType, Collections: cols})
+	require.ErrorIs(t, err, space.ErrTooManyCollections)
+	afterRefused, err := sp.QueryObjects().Filter(map[string]any{"any.type": noteType}).All(ctx)
+	require.NoError(t, err)
+	require.Empty(t, afterRefused)
+
+	// Derive and Bundles().Ensure with 65 fail before minting a permanent derived tree.
+	deriveSeed := []byte("too-many-collections-seed")
+	_, err = sp.Objects().Derive(ctx, space.DeriveObjectOpts{Seed: deriveSeed, Type: noteType, Collections: cols})
+	require.ErrorIs(t, err, space.ErrTooManyCollections)
+	derivedId, err := sp.store.DeriveId(ctx, spaceobjects.DeriveOpts{ChangeType: objectChangeType, ChangePayload: deriveSeed})
+	require.NoError(t, err)
+	hasDerived, err := sp.store.HasTree(ctx, derivedId)
+	require.NoError(t, err)
+	assert.False(t, hasDerived, "refused Derive must not mint an undeletable tree")
+
+	_, _, err = sp.Bundles().Ensure(ctx, space.EnsureBundleRequest{
+		Id: "too-many-cols/v1", DerivedRoot: true, RootType: noteType, RootCollections: cols,
+	})
+	require.ErrorIs(t, err, space.ErrTooManyCollections)
+
+	// Create with 64 succeeds; idempotent re-attach of existing collection passes; 65th attach/modify fails.
+	objId, err := sp.Objects().Create(ctx, space.CreateObjectOpts{Type: noteType, Collections: cols64})
+	require.NoError(t, err)
+
+	_, err = sp.Properties().AttachCollection(ctx, objId, cols64[0])
+	require.NoError(t, err)
+
+	_, err = sp.Properties().AttachCollection(ctx, objId, extra)
+	require.ErrorIs(t, err, space.ErrTooManyCollections)
+
+	_, err = sp.Modify(ctx, space.ModifyBatch{
+		ObjectId: objId, Dataset: properties.Dataset,
+		Records: []space.RecordModify{{Id: objId, Ops: []space.Op{
+			{Type: space.OpSet, Path: "any.directCollections", Value: cols},
+		}}},
+	})
+	require.ErrorIs(t, err, space.ErrTooManyCollections)
+
+	// Detaching one brings count to 63 so attaching extra succeeds at 64.
+	_, err = sp.Properties().DetachCollection(ctx, objId, cols64[0])
+	require.NoError(t, err)
+	_, err = sp.Properties().AttachCollection(ctx, objId, extra)
+	require.NoError(t, err)
+}

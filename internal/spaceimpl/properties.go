@@ -408,6 +408,8 @@ func wrapSlotErr(err error) error {
 		return fmt.Errorf("%w: %w", space.ErrTypeRequired, err)
 	case errors.Is(err, properties.ErrMetaType):
 		return fmt.Errorf("%w: %w", space.ErrMetaType, err)
+	case errors.Is(err, properties.ErrTooManyCollections):
+		return fmt.Errorf("%w: %w", space.ErrTooManyCollections, err)
 	}
 	return err
 }

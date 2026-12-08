@@ -119,6 +119,8 @@ var (
 	// ErrValidationMetaType — the write sets a meta id (`any`, `type`,
 	// `collection`, `spaceIndex`) as `any.type`.
 	ErrValidationMetaType = properties.ErrMetaType
+	// ErrValidationTooManyCollections — the write exceeds MaxDirectCollections on `any.directCollections`.
+	ErrValidationTooManyCollections = properties.ErrTooManyCollections
 )
 
 // ValidationReason is the machine-readable cause of a property-write
@@ -138,6 +140,7 @@ const (
 	ReasonWrongSlot          ValidationReason = properties.ReasonWrongSlot
 	ReasonTypeRequired       ValidationReason = properties.ReasonTypeRequired
 	ReasonMetaType           ValidationReason = properties.ReasonMetaType
+	ReasonTooManyCollections ValidationReason = properties.ReasonTooManyCollections
 )
 
 // ClassifyValidation maps a property-validation rejection to its cause

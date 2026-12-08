@@ -252,6 +252,19 @@ func (o *objectService) Derive(ctx context.Context, opts space.DeriveObjectOpts)
 			return "", fmt.Errorf("%w: DeriveObjectOpts.Type on an object with no type yet", space.ErrTypeRequired)
 		}
 	}
+	if len(opts.Collections) > 0 {
+		id, err := o.parent.store.DeriveId(ctx, derive)
+		if err != nil {
+			return "", err
+		}
+		members, err := o.parent.store.ObjectMembers(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if exceedsDirectCollections(members.DirectCollections, opts.Collections) {
+			return "", fmt.Errorf("%w (%d)", space.ErrTooManyCollections, properties.MaxDirectCollections)
+		}
+	}
 	obj, err := o.parent.store.Derive(ctx, derive)
 	if err != nil {
 		return "", err
@@ -494,4 +507,24 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}
 	return o.parent.modifyResult(ctx, res), nil
+}
+
+func exceedsDirectCollections(have, want []string) bool {
+	seen := make(map[string]struct{}, len(have)+len(want))
+	for _, id := range have {
+		if id != "" {
+			seen[id] = struct{}{}
+		}
+	}
+	added := false
+	for _, id := range want {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			added = true
+		}
+	}
+	return added && len(seen) > properties.MaxDirectCollections
 }

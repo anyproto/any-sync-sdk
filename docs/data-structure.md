@@ -250,8 +250,12 @@ known type id or marker added to `any.directCollections` (or legacy `fv = 1` `an
 hygiene. The meta ids `any`, `type`, `collection` and `spaceIndex` are
 never an object's type and are refused in `any.type` with `meta_type`
 (`space.ErrMetaType`); the one exception is the space's own spaceIndex
-object. The checks run in the handler pre-flight, so a raw `$set`
-through `Modify` is covered too.
+object. Direct collection memberships on an object are capped at 64
+(`too_many_collections` / `space.ErrTooManyCollections`), and
+`ExpandCollections` deterministically admits at most 64 unique direct
+collections before expanding each up to 64 ancestor hops. The checks run
+in the handler pre-flight, so a raw `$set` through `Modify` is covered
+too.
 
 Inbound apply has **no membership guard**. `any.type` and
 `any.directCollections` are themselves concurrent CRDT values, so gating

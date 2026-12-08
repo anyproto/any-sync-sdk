@@ -34,10 +34,11 @@ var ErrTypeRegistered = errors.New("space: definition is registered — its decl
 // a type object. The shared property-definition methods accept either.
 // Client errors → 4xx.
 var (
-	ErrNotAType        = errors.New("space: the id names a collection, not a type")
-	ErrNotACollection  = errors.New("space: the id names a type, not a collection")
-	ErrCollectionCycle = errors.New("space: collection parent creates a cycle")
-	ErrCollectionDepth = errors.New("space: collection parent exceeds max ancestor depth")
+	ErrNotAType           = errors.New("space: the id names a collection, not a type")
+	ErrNotACollection     = errors.New("space: the id names a type, not a collection")
+	ErrCollectionCycle    = errors.New("space: collection parent creates a cycle")
+	ErrCollectionDepth    = errors.New("space: collection parent exceeds max ancestor depth")
+	ErrTooManyCollections = errors.New("space: object exceeds max direct collections")
 )
 
 // ErrWrongSlot is returned by the membership writes (SetType /

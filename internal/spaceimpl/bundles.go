@@ -290,6 +290,7 @@ func (b *bundlesAPI) validateEnsureRequest(req space.EnsureBundleRequest, system
 	if properties.IsMetaType(req.RootType) {
 		return fmt.Errorf("spaceimpl: %w: RootType %q", space.ErrMetaType, req.RootType)
 	}
+	seenCols := make(map[string]struct{}, len(req.RootCollections))
 	for _, c := range req.RootCollections {
 		if c == "" {
 			return fmt.Errorf("spaceimpl: %w: RootCollections: empty id", space.ErrBundleBadRequest)
@@ -297,6 +298,10 @@ func (b *bundlesAPI) validateEnsureRequest(req space.EnsureBundleRequest, system
 		if c == typetype.MetaTypeMarker || c == collectiontype.MetaMarker || c == anytype.TypeId {
 			return fmt.Errorf("spaceimpl: %w: RootCollections names %q", space.ErrBundleBadRequest, c)
 		}
+		seenCols[c] = struct{}{}
+	}
+	if len(seenCols) > properties.MaxDirectCollections {
+		return fmt.Errorf("spaceimpl: %w (%d)", space.ErrTooManyCollections, properties.MaxDirectCollections)
 	}
 	if len(req.Layout) > 0 {
 		// Probed here so a bad layout fails before any root is minted,

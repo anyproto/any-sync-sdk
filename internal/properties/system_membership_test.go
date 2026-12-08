@@ -438,3 +438,121 @@ func TestExpandCollections_PerPathDepthCapAcrossMultipleDirectChains(t *testing.
 	require.Len(t, gotDiamond, properties.MaxCollectionAncestors+3)
 	assert.True(t, slices.Contains(gotDiamond, "shared-top"), "shortest path to shared-top is 2 hops via shallow")
 }
+
+func TestPreValidate_DirectCollectionCapAndExpandBound(t *testing.T) {
+	h := properties.New(membersRegistry())
+	a := &anyenc.Arena{}
+
+	makeArr := func(ids []string) *anyenc.Value {
+		arr := a.NewArray()
+		for i, id := range ids {
+			arr.SetArrayItem(i, a.NewString(id))
+		}
+		return arr
+	}
+	ids64 := make([]string, properties.MaxDirectCollections)
+	for i := range ids64 {
+		ids64[i] = fmt.Sprintf("col-%02d", i)
+	}
+	ids65 := append(slices.Clone(ids64), "col-64")
+
+	// 64 unique direct collections pass via both single-path and multi-field $set.
+	require.NoError(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Upsert: true, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldType}, Payload: a.NewString(movieT)},
+			{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: makeArr(ids64)},
+		}}},
+	}, nil))
+
+	// 65 unique direct collections are refused with ErrTooManyCollections.
+	err := h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Upsert: true, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldType}, Payload: a.NewString(movieT)},
+			{Type: crdt.OpSet, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: makeArr(ids65)},
+		}}},
+	}, nil)
+	require.ErrorIs(t, err, properties.ErrTooManyCollections)
+
+	// Duplicate raw anyenc key where the second key sets 65 collections is refused too.
+	smallObj := a.NewObject()
+	smallObj.Set("any.directCollections", makeArr(ids64[:1]))
+	largeObj := a.NewObject()
+	largeObj.Set("any.directCollections", makeArr(ids65))
+	rawSmall, rawLarge := smallObj.MarshalTo(nil), largeObj.MarshalTo(nil)
+	rawDup := append([]byte(nil), rawSmall[:len(rawSmall)-1]...)
+	rawDup = append(rawDup, rawLarge[1:]...)
+	dupPayload, err := anyenc.Parse(rawDup)
+	require.NoError(t, err)
+	require.ErrorIs(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records:  []crdt.RecordChange{{Id: testObjectId, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: dupPayload}}}},
+	}, nil), properties.ErrTooManyCollections)
+
+	// With 64 existing collections on before: idempotent $addToSet and pull+add swap pass; 65th $addToSet is refused.
+	before64 := a.NewObject()
+	any64 := a.NewObject()
+	any64.Set(anytype.FieldType, a.NewString(movieT))
+	any64.Set(anytype.FieldDirectCollections, makeArr(ids64))
+	before64.Set(typeAny, any64)
+
+	require.NoError(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Ops: []crdt.Op{
+			{Type: crdt.OpAddToSet, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: a.NewString(ids64[0])},
+		}}},
+	}, before64))
+	require.NoError(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Ops: []crdt.Op{
+			{Type: crdt.OpPull, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: a.NewString(ids64[0])},
+			{Type: crdt.OpAddToSet, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: a.NewString("col-64")},
+		}}},
+	}, before64))
+	require.ErrorIs(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Ops: []crdt.Op{
+			{Type: crdt.OpAddToSet, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: a.NewString("col-64")},
+		}}},
+	}, before64), properties.ErrTooManyCollections)
+
+	// An offline-merged row already carrying >64 direct collections still admits unrelated edits and $pull repairs.
+	ids80 := make([]string, 80)
+	for i := range ids80 {
+		ids80[i] = fmt.Sprintf("merged-%02d", i)
+	}
+	before80 := a.NewObject()
+	any80 := a.NewObject()
+	any80.Set(anytype.FieldType, a.NewString(movieT))
+	any80.Set(anytype.FieldDirectCollections, makeArr(ids80))
+	before80.Set(typeAny, any80)
+
+	require.NoError(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("still-editable")},
+		}}},
+	}, before80))
+	require.NoError(t, h.PreValidate(&crdt.Change{
+		ObjectId: testObjectId, Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: testObjectId, Ops: []crdt.Op{
+			{Type: crdt.OpPull, Path: []string{typeAny, anytype.FieldDirectCollections}, Payload: a.NewString(ids80[0])},
+		}}},
+	}, before80))
+
+	// ExpandCollections bounds unvalidated >64 direct inputs to MaxDirectCollections * (1 + MaxCollectionAncestors) = 4,160.
+	parents := make(map[string]string)
+	roots100 := make([]string, 100)
+	for r := range roots100 {
+		cur := fmt.Sprintf("r%d-top", r)
+		for d := 1; d <= properties.MaxCollectionAncestors; d++ {
+			next := fmt.Sprintf("r%d-%d", r, d)
+			parents[next] = cur
+			cur = next
+		}
+		roots100[r] = cur
+	}
+	expanded := properties.ExpandCollections(roots100, func(id string) string { return parents[id] })
+	assert.Len(t, expanded, properties.MaxDirectCollections*(1+properties.MaxCollectionAncestors))
+}

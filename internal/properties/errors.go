@@ -27,6 +27,7 @@ const (
 	ReasonTypeRequired       = "type_required"
 	ReasonMetaType           = "meta_type"
 	ReasonInvalidValue       = "invalid_value"
+	ReasonTooManyCollections = "too_many_collections"
 )
 
 // OwnerKind classifies a definition id for the slot rule: a type
@@ -58,6 +59,7 @@ var (
 	ErrTypeRequired       = errors.New("property write rejected: an object needs a type — any.type cannot be cleared")
 	ErrMetaType           = errors.New("property write rejected: any, type, collection and spaceIndex are not an object's type")
 	ErrInvalidValue       = errors.New("property write rejected: invalid property value")
+	ErrTooManyCollections = errors.New("property write rejected: object exceeds max direct collections")
 )
 
 // reasonErr maps a Reason discriminant to its sentinel. Unknown reasons
@@ -86,6 +88,8 @@ func reasonErr(reason string) error {
 		return ErrMetaType
 	case ReasonInvalidValue:
 		return ErrInvalidValue
+	case ReasonTooManyCollections:
+		return ErrTooManyCollections
 	}
 	return nil
 }
@@ -171,6 +175,11 @@ func (e *ValidationError) Error() (msg string) {
 	case ReasonInvalidValue:
 		return fmt.Sprintf("property write rejected: property %s on type %s has invalid value: %s",
 			e.propLabel(), e.typeLabel(), e.Detail)
+	case ReasonTooManyCollections:
+		if e.ObjectId != "" {
+			return fmt.Sprintf("property write rejected: object %s exceeds max direct collections (%d)", e.ObjectId, MaxDirectCollections)
+		}
+		return fmt.Sprintf("property write rejected: object exceeds max direct collections (%d)", MaxDirectCollections)
 	}
 	return fmt.Sprintf("property write rejected: %s.%s", e.TypeId, e.PropId)
 }

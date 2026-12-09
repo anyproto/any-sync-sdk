@@ -34,16 +34,19 @@ var ErrTypeRegistered = errors.New("space: definition is registered — its decl
 // a type object. The shared property-definition methods accept either.
 // Client errors → 4xx.
 var (
-	ErrNotAType       = errors.New("space: the id names a collection, not a type")
-	ErrNotACollection = errors.New("space: the id names a type, not a collection")
+	ErrNotAType           = errors.New("space: the id names a collection, not a type")
+	ErrNotACollection     = errors.New("space: the id names a type, not a collection")
+	ErrCollectionCycle    = errors.New("space: collection parent creates a cycle")
+	ErrCollectionDepth    = errors.New("space: collection parent exceeds max ancestor depth")
+	ErrTooManyCollections = errors.New("space: object exceeds max direct collections")
 )
 
 // ErrWrongSlot is returned by the membership writes (SetType /
 // AttachCollection / Objects().Create / Derive / Bundles().Ensure) and
 // by a raw Modify on the objects row when a known collection id is set
-// as `any.type` or a known type id is added to `any.collections`. An
+// as `any.type` or a known type id is added to `any.directCollections`. An
 // id this device cannot resolve passes. A client error → 4xx.
-var ErrWrongSlot = errors.New("space: a type goes in any.type, a collection in any.collections")
+var ErrWrongSlot = errors.New("space: a type goes in any.type, a collection in any.directCollections")
 
 // ErrMetaType is returned by the same writes when `any.type` is set to
 // a meta id: `any`, `type`, `collection` or `spaceIndex`. Types().List
@@ -643,6 +646,7 @@ type CollectionInfo struct {
 	Description string
 	IconCID     string
 	XKey        string
+	ParentId    string
 	Meta        map[string]any
 	Hidden      bool
 	// BuiltIn marks the synthetic `collection` meta-type and every
@@ -656,6 +660,7 @@ type CollectionCreateParams struct {
 	Description string
 	IconCID     string
 	XKey        string
+	ParentId    string
 	Hidden      bool
 	Meta        map[string]any
 }
@@ -667,6 +672,7 @@ type CollectionPatch struct {
 	Name        *string
 	Description *string
 	IconCID     *string
+	ParentId    *string
 	Hidden      *bool
 	Meta        map[string]any
 }
@@ -674,8 +680,9 @@ type CollectionPatch struct {
 // CollectionsAPI manages collection objects inside a space.
 //
 // A collection is what an object is filed UNDER: property definitions
-// and nothing else — no parts, no layout. An object belongs to any
-// number of collections, listed in `any.collections`; a collection
+// and nothing else — no parts, no layout. An object belongs directly to up to
+// 64 collections (`any.directCollections`), with ancestors expanded
+// into `any.collections`; a collection
 // object itself carries the reserved marker `__collection__` in
 // `any.type`. Values for an object live on the objects row under
 // `<collectionId>.<propId>`, exactly like a type's. A query on

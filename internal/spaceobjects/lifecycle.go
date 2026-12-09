@@ -337,7 +337,7 @@ func deferIfSyncTree(tree objecttree.ObjectTree) {
 func objectsDatasetSchema() schema.Dataset {
 	fields := make([]schema.Field, 0, len(anytype.Properties))
 	for _, p := range anytype.Properties {
-		if p.Scope != schema.ScopeDerived {
+		if p.Scope != schema.ScopeDerived || p.Id == anytype.FieldCollections {
 			continue
 		}
 		fields = append(fields, schema.Field{
@@ -398,6 +398,7 @@ func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Contr
 // opened here — the live path opens the space one (SharedObjects), the
 // history replay path opens scratch ones (proposal §4.1).
 func (s *Store) buildRegs() (regs []crdt.HandlerReg, shared []string, err error) {
+	objH := s.objectsHandler()
 	regs = []crdt.HandlerReg{
 		// DynamicScopeByKey: undeclared heads (`any`, typeIds) carry
 		// per-PROPERTY scopes resolved from the type registry — the
@@ -405,7 +406,16 @@ func (s *Store) buildRegs() (regs []crdt.HandlerReg, shared []string, err error)
 		// the local/account routes. Declared derived heads (author /
 		// createdAt / spaceId) stay controller-enforced. Module
 		// namespaces are granted off the catalog's owner sets.
-		{Name: properties.Dataset, Handler: s.objectsHandler(), Schema: objectsDatasetSchema(), DynamicScopeByKey: true, Version: properties.LocalVersion},
+		{
+			Name:              properties.Dataset,
+			Handler:           objH,
+			Schema:            objectsDatasetSchema(),
+			DynamicScopeByKey: true,
+			Version:           properties.LocalVersion,
+			FormatVersion:     properties.FormatVersion,
+			NormalizeChange:   properties.NormalizeChange,
+			FinalizeRecord:    objH.FinalizeRecord,
+		},
 		// `properties` defs + `shortIds` carry content-addressed / dynamic
 		// keyspaces — declared Dynamic (synced).
 		{Name: typetype.DatasetPropertyDefs, Handler: typetype.PropertyHandler{}, Schema: schema.Dataset{Dynamic: true}, Version: typetype.PropertyHandlerLocalVersion},

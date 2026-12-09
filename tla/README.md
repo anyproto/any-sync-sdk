@@ -11,7 +11,9 @@ Formal TLA+ model of `internal/crdt` (`apply.go`, `versions.go`, `traces.go`, `c
 | `CRDTDAG.tla` | Causal-DAG (`PreviousIds`) delivery harness covering lifecycle (`upsert` / strict modify / `delete` / sticky tombstones / `_ver.id` / `_traces`) and commutative ops (`$inc`, `$addToSet`, `$set`, `$unset`, `$incGated`) |
 | `CursorWindowCheck.tla` | Replay window cursor (`{q, w: {t, ord}}`), multi-change `AddAll` batches, cross-batch `OrderId` inversions, skips, and three-part `_detached` row token (`Park`+cursor `WriteTx`, `ResetForReindex` unpark, `Drain` in-tx claim) |
 | `OrderedSetCheck4.tla` | Declared LWW-Element-Set (`sets.go`): baseline `.` version + per-element versions, non-deduplicating `$set` / `$unset`, `$addToSet` / `$pull`, intra-change mixes, 24-permutation convergence, and replay idempotence |
-| `crosscheck_test.go` | Go tests exercising the modeled convergence rules and known boundaries directly against `crdt.Controller` |
+| `NestedCollections3Peer.tla` | 3-peer distributed nested-collection authoring (`collection.parentId`), local `ValidLocalParent` cycle check, offline 2- & 3-cycles (`c1->c2->c3->c1`), online cycle breaking, out-of-order per-tree sync, and per-peer crash + `initCollectionParents` recovery |
+| `NestedCollectionsChunkedCrash.tla` | Multi-peer (`3–4` concurrent offline writes) nested-collection conflicts (`SetParent`, sticky `DeleteCol`, multi-collection `SetMember`), chunked member refinalize (`_meta` `dirty`/`acked`), inter-chunk `dispatchPassChangesUnlocked` lock release, and mid-chunk crashes under per-collection `tree.Lock` |
+| `crosscheck_test.go` | Go tests exercising the modeled convergence rules and known boundaries directly against `crdt.Controller` and `properties.FinalizeCollections` |
 
 ## Running
 
@@ -28,6 +30,10 @@ tlc -workers auto -cleanup -config DAGLifecycle.cfg CRDTDAG.tla
 tlc -workers auto -cleanup -config DAGLifecycleWire.cfg CRDTDAG.tla
 tlc -workers auto -cleanup -config CursorWindowCheck.cfg CursorWindowCheck.tla
 tlc -workers auto -cleanup -config OrderedSetCheck4.cfg OrderedSetCheck4.tla
+tlc -workers auto -cleanup -config NestedCollections3Peer.cfg NestedCollections3Peer.tla
+tlc -workers auto -cleanup -config NestedCollections3PeerCycleBreak.cfg NestedCollections3Peer.tla
+tlc -workers auto -cleanup -config NestedCollectionsChunkedCrash.cfg NestedCollectionsChunkedCrash.tla
+tlc -workers auto -cleanup -config NestedCollectionsChunkedCrash4.cfg NestedCollectionsChunkedCrash.tla
 
 # Boundary demos (each isolates one documented non-convergence / non-idempotence case):
 tlc -workers auto -cleanup -config DAGMixedSetAdd.cfg CRDTDAG.tla   # $set vs newer $addToSet
@@ -46,6 +52,7 @@ The model covers the core record-apply algorithm and leaves out:
 - **Handlers & schema validation:** no `SchemaHandler`, `SystemPropertiesHandler`, or custom hooks — TLC does not check `checkUnsetPath`, the objects-row nested-write rule, arrival-order-dependent `BeforeCreate`, or author-gated `BeforeDelete` (including wire-level `{upsert: true, delete}` on an author-gated dataset, which lowers `_ver.id` on a tombstone without running `BeforeDelete` while being rejected on a live or absent record; see `docs/crdt-spec.md §3.4`).
 - **Nested commutative ops:** `$inc`, `$incGated`, and `$addToSet` are modeled at top-level fields only.
 - **Set ordering:** `CRDTModel.tla`'s `SetVal` models undeclared `Dynamic` array `$addToSet`/`$pull` as unordered sets (`DAGDisjoint.cfg` checks set membership convergence). Declared `KindArray` fields use hashed per-element `_ver` nodes (`sets.go`) and are verified in `OrderedSetCheck4.tla` for exact stored-array order, duplicate-preserving `$set`, `$unset`, `$addToSet`, `$pull`, and replay idempotence.
+- **Nested-collection model bounds:** `NestedCollections3Peer.tla` and `NestedCollectionsChunkedCrash.tla` model 3 collections (`ExpandCollections` uncapped over `|Cols| = 3`, canonicalized direct sets, and `afterApply` holding collection `c`'s `tree.Lock` across its pass). Per-path `MaxCollectionAncestors` (`16`-hop) shortest-path BFS truncation and `A -> B -> A` `dirty`-flag recovery after a mid-pass abort are verified in the Go suites (`internal/properties/system_membership_test.go`, `internal/spaceobjects/collection_parents_extra_test.go`, and `tla/crosscheck_test.go`).
 
 ## Verified Suites (0 errors)
 
@@ -59,6 +66,12 @@ The model covers the core record-apply algorithm and leaves out:
 - **`DAGLifecycle.cfg`** (causal DAG delivery from absent record: `upsert`, strict modify requiring an `upsert` ancestor, SDK-style `delete` with `upsert = FALSE`, with the concurrent-delete metadata exceptions encoded explicitly): 58,944 states (40,920 distinct), 0 errors across user content, `_ver` lookup, `_ver.id`, `_traces`, replay idempotence, compaction losslessness, and sticky tombstones.
 - **`DAGLifecycleWire.cfg`** (same, also allowing wire-level `upsert = TRUE` on `delete`): 98,808 states (68,880 distinct), 0 errors — including `InvIdempotent` and `_ver.id` convergence for wire-level upsert deletes and blind deletes racing creates.
 - **`OrderedSetCheck4.cfg`** (declared LWW-Element-Set across `$set` with reversed orders and duplicates `<<"b","a","b">>`, `$unset`, `$addToSet`, `$pull`, and intra-change mixes across all 24 permutations of 4-change histories): 131,072 states (65,536 distinct), 0 errors on `InvAllPermutationsConverge4`, `InvReplayIdempotent4`, and `InvSetWithNoNewerElemOpUnchanged`.
+- **`NestedCollections3Peer.cfg` / `NestedCollections3PeerCycleBreak.cfg`** (3 peers `p1, p2, p3` across 3 collections `c1, c2, c3` with local cycle rejection, offline 2- & 3-cycle formation, online cycle breaking, multi-collection `directCollections`, arbitrary per-tree sync order, and 1 crash + `initCollectionParents` recovery per peer):
+  - `MaxColOps = 3, MaxMemOps = 1`: 55,951,486 states (26,080,156 distinct), 0 errors.
+  - `MaxColOps = 4, MaxMemOps = 0` (3-cycle formation + 4th-op cycle break): 39,310,963 states (18,520,843 distinct), 0 errors.
+- **`NestedCollectionsChunkedCrash.cfg` / `NestedCollectionsChunkedCrash4.cfg`** (multi-peer concurrent `SetParent`, sticky `DeleteCol`, and multi-collection `SetMember` across 3 collections and 2 chunked members with `_meta` `dirty`/`acked`, inter-chunk `collectionPassMu` release in `dispatchPassChangesUnlocked`, and up to 2 mid-chunk crashes under per-collection `tree.Lock`):
+  - `MaxEvents = 3, MaxCrashes = 2`: 497,623 states (149,256 distinct), 0 errors.
+  - `MaxEvents = 4, MaxCrashes = 2`: 21,772,869 states (4,972,328 distinct), 0 errors.
 
 ## Documented Boundaries (not convergent / not idempotent)
 

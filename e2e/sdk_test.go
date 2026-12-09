@@ -337,8 +337,9 @@ func TestSDK_TypesAndProperties(t *testing.T) {
 		"meta":   space.PropertyKindObject,
 	}, metaKinds)
 
-	// The `collection` meta-type carries the same slice minus layout —
-	// a collection describes a definition, not how objects render.
+	// The `collection` meta-type carries the same slice minus layout,
+	// plus parentId — a collection describes a definition, not how objects
+	// render.
 	collProps, err := sp.Collections().Properties(ctx, "collection")
 	require.NoError(t, err)
 	collKinds := map[string]space.PropertyKind{}
@@ -346,9 +347,10 @@ func TestSDK_TypesAndProperties(t *testing.T) {
 		collKinds[p.Id] = p.Kind
 	}
 	assert.Equal(t, map[string]space.PropertyKind{
-		"xkey":   space.PropertyKindString,
-		"hidden": space.PropertyKindBoolean,
-		"meta":   space.PropertyKindObject,
+		"xkey":     space.PropertyKindString,
+		"hidden":   space.PropertyKindBoolean,
+		"meta":     space.PropertyKindObject,
+		"parentId": space.PropertyKindString,
 	}, collKinds)
 
 	// Types.Get("any") returns the built-in.

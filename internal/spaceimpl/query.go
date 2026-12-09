@@ -650,6 +650,7 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 		Offset:      int(q.offset),
 		MailboxCap:  opts.MailboxCapacity,
 		DriftBudget: opts.DriftBudgetPercent,
+		SnapshotSeq: &snapSeq,
 		Refill: newRefill(refillSpec{
 			ctx:    refillCtx,
 			store:  q.store,

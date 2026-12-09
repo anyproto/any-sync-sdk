@@ -111,7 +111,7 @@ var (
 	// reserved module by attaching the type.
 	ErrValidationReservedCarrier = properties.ErrReservedCarrier
 	// ErrValidationWrongSlot — the write puts a known collection id in
-	// `any.type` or a known type id in `any.collections`.
+	// `any.type` or a known type id in `any.directCollections`.
 	ErrValidationWrongSlot = properties.ErrWrongSlot
 	// ErrValidationTypeRequired — the write clears `any.type`; every
 	// object has exactly one type.
@@ -119,6 +119,8 @@ var (
 	// ErrValidationMetaType — the write sets a meta id (`any`, `type`,
 	// `collection`, `spaceIndex`) as `any.type`.
 	ErrValidationMetaType = properties.ErrMetaType
+	// ErrValidationTooManyCollections — the write exceeds MaxDirectCollections on `any.directCollections`.
+	ErrValidationTooManyCollections = properties.ErrTooManyCollections
 )
 
 // ValidationReason is the machine-readable cause of a property-write
@@ -138,6 +140,7 @@ const (
 	ReasonWrongSlot          ValidationReason = properties.ReasonWrongSlot
 	ReasonTypeRequired       ValidationReason = properties.ReasonTypeRequired
 	ReasonMetaType           ValidationReason = properties.ReasonMetaType
+	ReasonTooManyCollections ValidationReason = properties.ReasonTooManyCollections
 )
 
 // ClassifyValidation maps a property-validation rejection to its cause
@@ -581,9 +584,8 @@ type Module struct {
 	Properties []PropertyDecl
 
 	// New builds the registration for one instance: Handler (nil for
-	// the generic schema handler), Schema, FormatVersion, NormalizeChange,
-	// FinalizeRecord, Indexes, ReadTracking, SkipHistory,
-	// DisableFilteredReplay. Name and DataVersion on the
+	// the generic schema handler), Schema, Indexes, ReadTracking,
+	// SkipHistory, DisableFilteredReplay. Name and DataVersion on the
 	// returned value are ignored — the SDK fills them from the instance.
 	// The handler must be safe to share across controllers: the SDK
 	// builds one per collection per catalog snapshot and reuses it,

@@ -57,6 +57,9 @@ func newSpace(id string, app *anysyncx.App, tsp *techspace.Service, store *space
 	s.objects = newObjectService(s)
 	s.types = newTypesAPI(s)
 	s.collections = newCollectionsAPI(s, s.types)
+	if store != nil {
+		store.SetParentValidator(s.collections.validateParentCollection)
+	}
 	s.properties = newPropertiesAPI(s)
 	s.acl = newACLAPI(s)
 	s.members = newMembersAPI(s)

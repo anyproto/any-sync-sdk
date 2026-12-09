@@ -60,6 +60,12 @@ func (r *Registry[T]) Add(cb func(T)) (cancel func()) {
 // Dispatch fans ev out to every callback registered at snapshot time,
 // synchronously on the calling goroutine.
 func (r *Registry[T]) Dispatch(ev T) {
+	r.DispatchIf(ev, nil)
+}
+
+// DispatchIf fans ev out like Dispatch, re-checking keep immediately before
+// invoking each snapshotted callback and stopping early if keep returns false.
+func (r *Registry[T]) DispatchIf(ev T, keep func() bool) {
 	r.mu.Lock()
 	if len(r.subs) == 0 {
 		r.mu.Unlock()
@@ -71,6 +77,9 @@ func (r *Registry[T]) Dispatch(ev T) {
 	}
 	r.mu.Unlock()
 	for _, cb := range cbs {
+		if keep != nil && !keep() {
+			return
+		}
 		cb(ev)
 	}
 }

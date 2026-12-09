@@ -168,3 +168,88 @@ func TestAppliedEvent_MultiAfterElementOpKeepsKey(t *testing.T) {
 	require.Len(t, ev.Records, 1)
 	require.Equal(t, `$set tags=["a"]; $set ={"tags":["a"]}`, eventOpsString(ev.Records[0].Ops))
 }
+
+func TestEngine_SnapshotGate(t *testing.T) {
+	openAt := func(t *testing.T, obj string, rowSeq, cfgSeq uint64) (*Engine, *Sub, *anyenc.Arena) {
+		eng := New("test")
+		t.Cleanup(func() { _ = eng.Close() })
+		arena := newArena()
+		r := makeRow(arena, obj, 1, map[string]any{"name": "init"})
+		if rowSeq > 0 {
+			r.d.Set("_applySeq", arena.NewNumberInt(int(rowSeq)))
+		}
+		cfg := SubConfig{
+			Scope:      Scope{ObjectId: obj, Dataset: ObjectsDataset},
+			MailboxCap: minMailboxCap, DriftBudget: defaultDriftBudgetPercent,
+		}
+		if cfgSeq > 0 {
+			cfg.SnapshotSeq = &cfgSeq
+		}
+		sub, err := eng.Subscribe(cfg, snapshotFromRows([]row{r}))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sub.Close() })
+		return eng, sub, arena
+	}
+
+	sendPass := func(eng *Engine, arena *anyenc.Arena, obj string, seq uint64, name string) {
+		doc := makeRow(arena, obj, 1, map[string]any{"name": name}).d
+		eng.OnApplyLazy(EventScope{Dataset: ObjectsDataset, ObjectId: obj}, func() (Event, PostValueFn) {
+			return Event{
+				SpaceId: "test", ObjectId: obj, Dataset: ObjectsDataset, ApplySeq: seq,
+				Records: []EventRecord{{Id: obj, Ops: []space.EventOp{{Type: crdt.OpSet, Path: []string{"name"}}}}},
+			}, func(int) (*anyenc.Value, error) { return doc, nil }
+		})
+	}
+
+	t.Run("row_seq_drops_older_and_equal_pass", func(t *testing.T) {
+		eng, sub, arena := openAt(t, "o1", 10, 0)
+		sendPass(eng, arena, "o1", 9, "stale")
+		waitNone(t, sub)
+		sendPass(eng, arena, "o1", 10, "at-snapshot")
+		waitNone(t, sub)
+		sendPass(eng, arena, "o1", 11, "fresh")
+		ev, err := waitOne(t, sub)
+		require.NoError(t, err)
+		require.Len(t, ev.Updated, 1)
+		require.Equal(t, "fresh", string(ev.Updated[0].Doc.GetStringBytes("name")))
+	})
+
+	t.Run("config_seq_drops_older_and_equal_pass", func(t *testing.T) {
+		eng, sub, arena := openAt(t, "o1", 0, 10)
+		sendPass(eng, arena, "o1", 9, "stale")
+		waitNone(t, sub)
+		sendPass(eng, arena, "o1", 10, "at-snapshot")
+		waitNone(t, sub)
+		sendPass(eng, arena, "o1", 11, "fresh")
+		ev, err := waitOne(t, sub)
+		require.NoError(t, err)
+		require.Len(t, ev.Updated, 1)
+		require.Equal(t, "fresh", string(ev.Updated[0].Doc.GetStringBytes("name")))
+	})
+
+	t.Run("delete_below_snapshot_delivered", func(t *testing.T) {
+		eng, sub, _ := openAt(t, "o1", 0, 10)
+		eng.NotifyDelete(DeleteNotice{SpaceId: "test", Dataset: ObjectsDataset, ObjectId: "o1", ApplySeq: 9})
+		ev, err := waitOne(t, sub)
+		require.NoError(t, err)
+		require.Equal(t, []string{"o1"}, removedIdsOf(ev.Removed))
+	})
+
+	t.Run("pass_above_snapshot_delivered_after_newer_write", func(t *testing.T) {
+		eng, sub, arena := openAt(t, "o1", 5, 0)
+		docWrite := makeRow(arena, "o1", 1, map[string]any{"name": "after"}).d
+		eng.OnApply(Event{
+			SpaceId: "test", ObjectId: "o1", Dataset: ObjectsDataset, VersionId: "v2", ApplySeq: 12,
+			Records: []EventRecord{{Id: "o1", Ops: []space.EventOp{{Type: crdt.OpSet, Path: []string{"name"}}}}},
+		}, func(int) (*anyenc.Value, error) { return docWrite, nil })
+		ev1, err := waitOne(t, sub)
+		require.NoError(t, err)
+		require.Equal(t, uint64(12), ev1.ApplySeq)
+
+		// Pass event at seq=10 (> snapSeq=5) still delivers so ops-only mirrors receive any.collections.
+		sendPass(eng, arena, "o1", 10, "after")
+		ev2, err := waitOne(t, sub)
+		require.NoError(t, err)
+		require.Equal(t, uint64(10), ev2.ApplySeq)
+	})
+}

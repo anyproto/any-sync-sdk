@@ -1,6 +1,7 @@
 package spaceobjects
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/subscribe"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
+	collectiontype "github.com/anyproto/any-sync-sdk/internal/types/collection"
 	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
@@ -305,6 +308,9 @@ func (s *Store) afterApplyFor() object.AfterApply {
 			}
 		}
 
+		if obj.DeferOrConsumeParentSync(ch.Dataset == properties.Dataset && s.mayAffectCollectionParent(ch)) {
+			s.syncCollectionParentFromRow(ctx, ch.ObjectId)
+		}
 		if len(s.datasetVersions) > 0 {
 			if ch.Dataset == properties.Dataset && s.catalogHasType(ch.ObjectId) {
 				s.refreshType(ctx, ch.ObjectId)
@@ -334,6 +340,52 @@ func (s *Store) afterApplyFor() object.AfterApply {
 			s.drainer.Notify(types.DataVersionPair{TypeId: ch.ObjectId, ShortId: id})
 		}
 	}
+}
+
+var collectionMarkerBytes = []byte(collectiontype.MetaMarker)
+
+const (
+	collectionParentDotKey = collectiontype.TypeId + "." + collectiontype.FieldParentIdProp
+	anyTypeDotKey          = anytype.TypeId + "." + anytype.FieldType
+)
+
+func (s *Store) mayAffectCollectionParent(ch *crdt.Change) (affected bool) {
+	if s == nil || ch == nil || ch.ObjectId == "" {
+		return false
+	}
+	if s.CollectionParent(ch.ObjectId) != "" {
+		return true
+	}
+	for i := range ch.Records {
+		for _, op := range ch.Records[i].Ops {
+			if len(op.Path) > 0 {
+				if op.Path[0] == collectiontype.TypeId {
+					return true
+				}
+				if op.Path[0] == anytype.TypeId && op.Payload != nil {
+					if len(op.Path) >= 2 && op.Path[1] == anytype.FieldType &&
+						bytes.Equal(op.Payload.GetStringBytes(), collectionMarkerBytes) {
+						return true
+					}
+					if len(op.Path) == 1 && op.Type == crdt.OpSet && op.Payload.Type() == anyenc.TypeObject &&
+						bytes.Equal(op.Payload.GetStringBytes(anytype.FieldType), collectionMarkerBytes) {
+						return true
+					}
+				}
+				continue
+			}
+			if op.Type == crdt.OpSet && op.Payload != nil && op.Payload.Type() == anyenc.TypeObject {
+				if op.Payload.Get(collectionParentDotKey) != nil || op.Payload.Get(collectiontype.TypeId) != nil {
+					return true
+				}
+				if bytes.Equal(op.Payload.GetStringBytes(anyTypeDotKey), collectionMarkerBytes) ||
+					bytes.Equal(op.Payload.GetStringBytes(anytype.TypeId, anytype.FieldType), collectionMarkerBytes) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 type pendingStampEntry struct {

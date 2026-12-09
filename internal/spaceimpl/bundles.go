@@ -323,6 +323,9 @@ func (b *bundlesAPI) validateEnsureRequest(req space.EnsureBundleRequest, system
 			}
 		}
 	}
+	if len(installRootMembers(req).Collections) > properties.MaxDirectCollections {
+		return fmt.Errorf("spaceimpl: %w (%d)", space.ErrTooManyCollections, properties.MaxDirectCollections)
+	}
 	if err := b.validateBundleParts(req.Parts, systemInstall); err != nil {
 		return err
 	}
@@ -1043,7 +1046,7 @@ func (b *bundlesAPI) stampRoot(ctx context.Context, rootId string, req space.Ens
 	}
 	var missing []string
 	for _, c := range want.Collections {
-		if !slices.Contains(have.Collections, c) {
+		if !slices.Contains(have.DirectCollections, c) {
 			missing = append(missing, c)
 		}
 	}
@@ -1062,7 +1065,7 @@ func (b *bundlesAPI) stampRoot(ctx context.Context, rootId string, req space.Ens
 		ops = append(ops, crdt.Op{Type: crdt.OpSet, Path: []string{anytype.TypeId, anytype.FieldType}, Payload: arena.NewString(setType)})
 	}
 	for _, c := range missing {
-		ops = append(ops, crdt.Op{Type: crdt.OpAddToSet, Path: []string{anytype.TypeId, anytype.FieldCollections}, Payload: arena.NewString(c)})
+		ops = append(ops, crdt.Op{Type: crdt.OpAddToSet, Path: []string{anytype.TypeId, anytype.FieldDirectCollections}, Payload: arena.NewString(c)})
 	}
 	payload := arena.NewObject()
 	payloadKeys := 0

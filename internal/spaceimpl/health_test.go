@@ -51,7 +51,7 @@ func TestSpaceHealth_MarksAndParked(t *testing.T) {
 
 	obj, err := sp.store.Get(ctx, objId)
 	require.NoError(t, err)
-	assert.Equal(t, 1, obj.Controller().FormatVersion(properties.Dataset))
+	assert.Equal(t, properties.FormatVersion, obj.Controller().FormatVersion(properties.Dataset))
 	require.NoError(t, obj.ApplyDecoded(ctx, roundTripWireChange(t, crdt.Change{
 		SpaceId: sp.id, ObjectId: objId, Dataset: properties.Dataset, FormatVersion: 5,
 		VersionId: "~0050", ChangeId: "future-fv5",
@@ -68,7 +68,7 @@ func TestSpaceHealth_MarksAndParked(t *testing.T) {
 		Dataset: properties.Dataset,
 	}))
 
-	want := map[string]int{properties.Dataset: 1}
+	want := map[string]int{properties.Dataset: properties.FormatVersion}
 	oh, err := sp.ObjectHealth(ctx, objId)
 	require.NoError(t, err)
 	assert.True(t, oh.NeedsClientUpgrade())

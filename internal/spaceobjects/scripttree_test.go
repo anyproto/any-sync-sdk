@@ -128,13 +128,18 @@ func (sp *scriptSpace) markDeleted(id string) {
 	sp.deleted[id] = true
 }
 
-// serve points store's object cache at the scripted trees.
-func (sp *scriptSpace) serve(t *testing.T, store *Store) {
-	t.Helper()
+// attach wires store's object cache to the scripted trees without registering a test cleanup.
+func (sp *scriptSpace) attach(store *Store) {
 	_ = store.cache.Close()
 	store.cache = ocache.New(func(ctx context.Context, id string) (ocache.Object, error) {
 		return sp.load(ctx, store, id)
 	})
+}
+
+// serve points store's object cache at the scripted trees.
+func (sp *scriptSpace) serve(t *testing.T, store *Store) {
+	t.Helper()
+	sp.attach(store)
 	t.Cleanup(func() { _ = store.Close() })
 }
 

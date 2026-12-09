@@ -58,6 +58,11 @@ const collectionChangeType = "collection"
 // and flags under `collection`, and `any.type = "__collection__"` —
 // set in the same change so the local pre-flight grants the namespace.
 func (c *collectionsAPI) Create(ctx context.Context, params space.CollectionCreateParams) (string, error) {
+	if params.ParentId != "" {
+		if err := c.validateParentCollection(ctx, "", params.ParentId); err != nil {
+			return "", err
+		}
+	}
 	obj, err := c.parent.store.Create(ctx, spaceobjects.CreateOpts{ChangeType: collectionChangeType})
 	if err != nil {
 		return "", err
@@ -77,6 +82,9 @@ func (c *collectionsAPI) Create(ctx context.Context, params space.CollectionCrea
 	}
 	if params.XKey != "" {
 		multi.Set(collectiontype.TypeId+"."+typetype.FieldXKeyProp, arena.NewString(params.XKey))
+	}
+	if params.ParentId != "" {
+		multi.Set(collectiontype.TypeId+"."+collectiontype.FieldParentIdProp, arena.NewString(params.ParentId))
 	}
 	if params.Hidden {
 		multi.Set(collectiontype.TypeId+"."+typetype.FieldHiddenProp, arena.NewTrue())
@@ -201,8 +209,14 @@ func (c *collectionsAPI) Patch(ctx context.Context, id string, patch space.Colle
 	if c.defs.staticType(id) {
 		return fmt.Errorf("%w: %q", space.ErrTypeRegistered, id)
 	}
-	if _, err := c.Get(ctx, id); err != nil {
+	curInfo, err := c.Get(ctx, id)
+	if err != nil {
 		return err
+	}
+	if patch.ParentId != nil && *patch.ParentId != "" && *patch.ParentId != curInfo.ParentId {
+		if err := c.validateParentCollection(ctx, id, *patch.ParentId); err != nil {
+			return err
+		}
 	}
 	arena := &anyenc.Arena{}
 	set := arena.NewObject()
@@ -220,6 +234,7 @@ func (c *collectionsAPI) Patch(ctx context.Context, id string, patch space.Colle
 	text("any.name", patch.Name)
 	text("any.description", patch.Description)
 	text("any.icon", patch.IconCID)
+	text(collectiontype.TypeId+"."+collectiontype.FieldParentIdProp, patch.ParentId)
 	if patch.Hidden != nil {
 		set.Set(collectiontype.TypeId+"."+typetype.FieldHiddenProp, arena.NewBool(*patch.Hidden))
 	}
@@ -292,6 +307,44 @@ func registeredCollectionInfo(c handler.Collection) space.CollectionInfo {
 	}
 }
 
+// validateParentCollection verifies parentId names an existing collection and introduces no cycle or depth overflow above selfId.
+func (c *collectionsAPI) validateParentCollection(ctx context.Context, selfId, parentId string) error {
+	if selfId != "" && parentId == selfId {
+		return fmt.Errorf("%w: %q", space.ErrCollectionCycle, selfId)
+	}
+	if properties.IsMetaType(parentId) {
+		return fmt.Errorf("%w: %q", space.ErrMetaType, parentId)
+	}
+	colInfo, err := c.Get(ctx, parentId)
+	if err != nil {
+		return err
+	}
+	if colInfo.BuiltIn {
+		return fmt.Errorf("%w: %q cannot be a parent collection", space.ErrTypeRegistered, parentId)
+	}
+	seen := map[string]struct{}{}
+	subDepth := 0
+	if selfId != "" {
+		seen[selfId] = struct{}{}
+		subDepth = c.parent.store.MaxCollectionSubtreeDepth(selfId)
+	}
+	hops := 0
+	for cur := parentId; cur != ""; cur = c.parent.store.CollectionParent(cur) {
+		if _, dup := seen[cur]; dup {
+			if selfId != "" && cur == selfId {
+				return fmt.Errorf("%w: %q -> %q", space.ErrCollectionCycle, selfId, parentId)
+			}
+			break
+		}
+		hops++
+		seen[cur] = struct{}{}
+	}
+	if hops+subDepth > properties.MaxCollectionAncestors {
+		return fmt.Errorf("%w (%d): %q", space.ErrCollectionDepth, properties.MaxCollectionAncestors, parentId)
+	}
+	return nil
+}
+
 // collectionInfoFromRow decodes a `__collection__` row.
 func collectionInfoFromRow(rec *anyenc.Value) space.CollectionInfo {
 	return space.CollectionInfo{
@@ -300,6 +353,7 @@ func collectionInfoFromRow(rec *anyenc.Value) space.CollectionInfo {
 		Description: rec.GetString("any", "description"),
 		IconCID:     rec.GetString("any", "icon"),
 		XKey:        rec.GetString(collectiontype.TypeId, typetype.FieldXKeyProp),
+		ParentId:    rec.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp),
 		Hidden:      rec.GetBool(collectiontype.TypeId, typetype.FieldHiddenProp),
 		Meta:        types.DecodeXFormat(rec.Get(collectiontype.TypeId, typetype.FieldMetaProp)),
 	}

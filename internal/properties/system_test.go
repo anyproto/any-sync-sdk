@@ -283,9 +283,10 @@ const propUserT = "userT" // a non-universal user type for membership tests
 func preflightRegistry() *types.StubRegistry {
 	r := defaultRegistry() // any: p-name(string), p-rating(number), p-tags(array)
 	// The membership fields are real built-in props: one type in a
-	// scalar slot, many collections in an array.
+	// scalar slot, direct collections synced, effective collections derived.
 	r.Set(typeAny, anytype.FieldType, schema.KindString)
-	r.Set(typeAny, anytype.FieldCollections, schema.KindArray)
+	r.Set(typeAny, anytype.FieldDirectCollections, schema.KindArray)
+	r.SetScoped(typeAny, anytype.FieldCollections, schema.KindArray, schema.ScopeDerived)
 	r.Set(propUserT, "p1", schema.KindString)
 	return r
 }
@@ -408,7 +409,7 @@ func TestPreValidate_AttachAndWriteInSameChange(t *testing.T) {
 
 	// Same, with userT arriving as a collection via $addToSet.
 	attach := singlePathChange(crdt.OpAddToSet,
-		[]string{typeAny, anytype.FieldCollections}, a.NewString(propUserT))
+		[]string{typeAny, anytype.FieldDirectCollections}, a.NewString(propUserT))
 	attach.Records[0].Ops = append(attach.Records[0].Ops,
 		crdt.Op{Type: crdt.OpSet, Path: []string{propUserT, "p1"}, Payload: a.NewString("v")})
 	require.NoError(t, h.PreValidate(attach, nil))

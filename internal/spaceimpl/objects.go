@@ -51,8 +51,12 @@ func uniqueOwners(opts space.CreateObjectOpts) []string {
 
 // dataVersionForOwners encodes a multi-owner DataVersion using the
 // registry's latest shortId per owner (a type or a collection). Skips
-// owners with no important changes — their pair is omitted; returns ""
-// when no owner has a shortId (no schema constraint).
+// owners with no important changes — their pair is omitted (an absent
+// owner contributes nothing to the gate).
+//
+// Empty result (no owner known to the registry) falls back to the
+// hardcoded handler version, which the gate treats as "no schema
+// constraint".
 func dataVersionForOwners(ctx context.Context, reg *types.LiveRegistry, ownerIds []string) (string, error) {
 	if reg == nil || len(ownerIds) == 0 {
 		return "", nil
@@ -248,6 +252,19 @@ func (o *objectService) Derive(ctx context.Context, opts space.DeriveObjectOpts)
 			return "", fmt.Errorf("%w: DeriveObjectOpts.Type on an object with no type yet", space.ErrTypeRequired)
 		}
 	}
+	if len(opts.Collections) > 0 {
+		id, err := o.parent.store.DeriveId(ctx, derive)
+		if err != nil {
+			return "", err
+		}
+		members, err := o.parent.store.ObjectMembers(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if exceedsDirectCollections(members.DirectCollections, opts.Collections) {
+			return "", fmt.Errorf("%w (%d)", space.ErrTooManyCollections, properties.MaxDirectCollections)
+		}
+	}
 	obj, err := o.parent.store.Derive(ctx, derive)
 	if err != nil {
 		return "", err
@@ -291,8 +308,8 @@ func (o *objectService) missingMembers(ctx context.Context, objectId, wantType s
 		}
 		setType = wantType
 	}
-	have := make(map[string]struct{}, len(current.Collections)+len(wantCollections))
-	for _, t := range current.Collections {
+	have := make(map[string]struct{}, len(current.DirectCollections)+len(wantCollections))
+	for _, t := range current.DirectCollections {
 		have[t] = struct{}{}
 	}
 	out := make([]string, 0, len(wantCollections))
@@ -330,7 +347,7 @@ func (o *objectService) attachMembers(ctx context.Context, objectId, setType str
 	for _, t := range collections {
 		ops = append(ops, crdt.Op{
 			Type:    crdt.OpAddToSet,
-			Path:    []string{anytype.TypeId, anytype.FieldCollections},
+			Path:    []string{anytype.TypeId, anytype.FieldDirectCollections},
 			Payload: arena.NewString(t),
 		})
 	}
@@ -422,7 +439,7 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 		for i, t := range opts.Collections {
 			arr.SetArrayItem(i, arena.NewString(t))
 		}
-		membership.Set(anytype.TypeId+"."+anytype.FieldCollections, arr)
+		membership.Set(anytype.TypeId+"."+anytype.FieldDirectCollections, arr)
 	}
 	if opts.Type != "" || len(opts.Collections) > 0 {
 		ops = append(ops, crdt.Op{Type: crdt.OpSet, Payload: membership})
@@ -436,7 +453,7 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 		var stamp *anyenc.Value
 		n := 0
 		for propId, val := range kv {
-			if typeId == anytype.TypeId && (propId == anytype.FieldType || propId == anytype.FieldCollections) {
+			if typeId == anytype.TypeId && (propId == anytype.FieldType || propId == anytype.FieldCollections || propId == anytype.FieldDirectCollections) {
 				// Membership has one source, Type / Collections: a value
 				// here would make the pre-flight check one type and the
 				// apply write another.
@@ -490,4 +507,24 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}
 	return o.parent.modifyResult(ctx, res), nil
+}
+
+func exceedsDirectCollections(have, want []string) bool {
+	seen := make(map[string]struct{}, len(have)+len(want))
+	for _, id := range have {
+		if id != "" {
+			seen[id] = struct{}{}
+		}
+	}
+	added := false
+	for _, id := range want {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			added = true
+		}
+	}
+	return added && len(seen) > properties.MaxDirectCollections
 }

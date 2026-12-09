@@ -253,7 +253,7 @@ never an object's type and are refused in `any.type` with `meta_type`
 object. Direct collection memberships on an object are capped at 64
 (`too_many_collections` / `space.ErrTooManyCollections`), and
 `ExpandCollections` deterministically admits at most 64 unique direct
-collections before expanding each up to 64 ancestor hops. The checks run
+collections before expanding each up to 16 ancestor hops. The checks run
 in the handler pre-flight, so a raw `$set` through `Modify` is covered
 too.
 
@@ -299,7 +299,7 @@ Delete(ctx, collectionId) error                     // members keep the id; buil
 `collection.{xkey,parentId,hidden,meta}` and `any.type = "__collection__"` in one
 change. Built-in and registered collections cannot be set as `ParentId`
 (`ErrTypeRegistered`), meta IDs answer `ErrMetaType`, and the same parent
-existence, cycle, and 64-ancestor depth rules are enforced on local
+existence, cycle, and 16-ancestor depth rules are enforced on local
 `Properties().Set` and `Space.Modify` writes that set or change
 `collection.parentId` via `PreValidate` (repeating a `parentId` already stored
 on the row is admitted so other metadata edits stay possible; inbound CRDT

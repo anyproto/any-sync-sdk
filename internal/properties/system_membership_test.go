@@ -399,32 +399,32 @@ func TestExpandCollections_PerPathDepthCapAcrossMultipleDirectChains(t *testing.
 		return cur, all
 	}
 
-	// Two valid 40-ancestor chains yield 2 + 40 + 40 = 82 IDs (not 2 + 64 = 66).
-	aLeaf, aAll := buildChain("a", 40)
-	bLeaf, bAll := buildChain("b", 40)
-	got82 := properties.ExpandCollections([]string{aLeaf, bLeaf}, func(id string) string { return parents[id] })
-	require.Len(t, got82, 82)
+	// Two valid 12-ancestor chains yield 2 + 12 + 12 = 26 IDs (not 2 + 16 = 18).
+	aLeaf, aAll := buildChain("a", 12)
+	bLeaf, bAll := buildChain("b", 12)
+	got26 := properties.ExpandCollections([]string{aLeaf, bLeaf}, func(id string) string { return parents[id] })
+	require.Len(t, got26, 26)
 	for _, id := range aAll {
-		assert.True(t, slices.Contains(got82, id), "missing %s", id)
+		assert.True(t, slices.Contains(got26, id), "missing %s", id)
 	}
 	for _, id := range bAll {
-		assert.True(t, slices.Contains(got82, id), "missing %s", id)
+		assert.True(t, slices.Contains(got26, id), "missing %s", id)
 	}
 
-	// Two 70-ancestor unvalidated chains still stop each path at 64 ancestors (2 + 64 + 64 = 130).
-	xLeaf, xAll := buildChain("x", 70)
-	yLeaf, yAll := buildChain("y", 70)
-	got130 := properties.ExpandCollections([]string{xLeaf, yLeaf}, func(id string) string { return parents[id] })
-	require.Len(t, got130, 130)
-	assert.True(t, slices.Contains(got130, xAll[70-properties.MaxCollectionAncestors]))
-	assert.False(t, slices.Contains(got130, xAll[70-properties.MaxCollectionAncestors-1]))
-	assert.True(t, slices.Contains(got130, yAll[70-properties.MaxCollectionAncestors]))
-	assert.False(t, slices.Contains(got130, yAll[70-properties.MaxCollectionAncestors-1]))
+	// Two 20-ancestor unvalidated chains still stop each path at 16 ancestors (2 + 16 + 16 = 34).
+	xLeaf, xAll := buildChain("x", 20)
+	yLeaf, yAll := buildChain("y", 20)
+	got34 := properties.ExpandCollections([]string{xLeaf, yLeaf}, func(id string) string { return parents[id] })
+	require.Len(t, got34, 34)
+	assert.True(t, slices.Contains(got34, xAll[20-properties.MaxCollectionAncestors]))
+	assert.False(t, slices.Contains(got34, xAll[20-properties.MaxCollectionAncestors-1]))
+	assert.True(t, slices.Contains(got34, yAll[20-properties.MaxCollectionAncestors]))
+	assert.False(t, slices.Contains(got34, yAll[20-properties.MaxCollectionAncestors-1]))
 
-	// Unequal diamond: deep branch reaches shared-mid at hop 64 (so shared-top is hop 65 via deep alone),
-	// while shallow branch reaches shared-mid at hop 1 (shared-top at shortest hop 2 <= 64).
-	// Putting dCur first distinguishes shortest-hop BFS (67 entries including shared-top) from both
-	// first-visit DFS (which marks shared-mid visited at depth 64 and drops shared-top) and a total-64 cap (66 entries).
+	// Unequal diamond: deep branch reaches shared-mid at hop MaxCollectionAncestors (so shared-top is hop +1 via deep alone),
+	// while shallow branch reaches shared-mid at hop 1 (shared-top at shortest hop 2 <= MaxCollectionAncestors).
+	// Putting dCur first distinguishes shortest-hop BFS (MaxCollectionAncestors+3 entries including shared-top) from both
+	// first-visit DFS (which marks shared-mid visited at MaxCollectionAncestors and drops shared-top) and a total-ancestor cap.
 	parents["shared-top"] = ""
 	parents["shared-mid"] = "shared-top"
 	parents["shallow"] = "shared-mid"
@@ -561,7 +561,7 @@ func TestPreValidate_DirectCollectionCapAndExpandBound(t *testing.T) {
 		}}},
 	}, nil))
 
-	// ExpandCollections bounds unvalidated >64 direct inputs to MaxDirectCollections * (1 + MaxCollectionAncestors) = 4,160.
+	// ExpandCollections bounds unvalidated >64 direct inputs to MaxDirectCollections * (1 + MaxCollectionAncestors) = 1,088.
 	parents := make(map[string]string)
 	roots100 := make([]string, 100)
 	for r := range roots100 {

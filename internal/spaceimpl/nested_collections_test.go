@@ -457,7 +457,7 @@ func TestNestedCollections_CallbackWriteDuringPass_AndDepthCapError(t *testing.T
 	assert.Equal(t, "after", lastName)
 	assert.Zero(t, sub.Sub.Events().Len())
 
-	// Depth cap boundary: exactly MaxCollectionAncestors is allowed; 65th is refused; subtree depth counts on Patch.
+	// Depth cap boundary: exactly MaxCollectionAncestors is allowed; +1 is refused; subtree depth counts on Patch.
 	prev := ""
 	var chain []string
 	for i := range properties.MaxCollectionAncestors + 1 {
@@ -734,7 +734,7 @@ func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *test
 	_, err = sp.Properties().Set(ctx, colA, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: "template"})
 	require.ErrorIs(t, err, space.ErrTypeRegistered)
 
-	// Depth cap above a foreign inbound cycle: 64 ancestors (including the two cycle members once) fit; 65th is refused.
+	// Depth cap above a foreign inbound cycle: MaxCollectionAncestors (including the two cycle members once) fit; +1 is refused.
 	fx, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "FX"})
 	require.NoError(t, err)
 	fy, err := sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "FY", ParentId: fx})
@@ -769,8 +769,8 @@ func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *test
 		fChain = append(fChain, cid)
 		cur = cid
 	}
-	fitsForeign := fChain[len(fChain)-2] // 62 + 2 = 64 ancestors
-	overForeign := fChain[len(fChain)-1] // 63 + 2 = 65 ancestors
+	fitsForeign := fChain[len(fChain)-2] // MaxCollectionAncestors-2 + 2 = MaxCollectionAncestors
+	overForeign := fChain[len(fChain)-1] // MaxCollectionAncestors-1 + 2 = MaxCollectionAncestors+1
 	_, err = sp.Properties().Set(ctx, colC, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: fitsForeign})
 	require.NoError(t, err)
 	_, err = sp.Properties().Set(ctx, colC, collectiontype.TypeId, map[string]any{collectiontype.FieldParentIdProp: overForeign})
@@ -1029,8 +1029,8 @@ func TestNestedCollections_TwoDeepChainsMaterializeFullUnionAndGrants(t *testing
 		return rootId, prev
 	}
 
-	rootA, leafA := makeChain("A", 40)
-	rootB, leafB := makeChain("B", 40)
+	rootA, leafA := makeChain("A", 12)
+	rootB, leafB := makeChain("B", 12)
 	propA, err := sp.Collections().AddProperty(ctx, rootA, space.PropertyDraft{
 		Name: "TopATag", Kind: space.PropertyKindString,
 	})
@@ -1049,7 +1049,7 @@ func TestNestedCollections_TwoDeepChainsMaterializeFullUnionAndGrants(t *testing
 	row, err := sp.Objects().Get(ctx, objId)
 	require.NoError(t, err)
 	cols := stringSliceFromRow(row, anytype.TypeId, anytype.FieldCollections)
-	require.Len(t, cols, 82)
+	require.Len(t, cols, 26)
 	assert.Contains(t, cols, rootA)
 	assert.Contains(t, cols, rootB)
 

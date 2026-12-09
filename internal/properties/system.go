@@ -1103,7 +1103,7 @@ func (h *SystemPropertiesHandler) checkNamespaceUnsetScope(typeId string) *Valid
 const MaxDirectCollections = 64
 
 // MaxCollectionAncestors caps per-collection ancestor chain depth during membership expansion and hierarchy validation.
-const MaxCollectionAncestors = 64
+const MaxCollectionAncestors = 16
 
 // ExpandCollections returns up to MaxDirectCollections unique direct collection IDs followed by unique ancestor IDs within MaxCollectionAncestors hops of any admitted direct collection (cycle-safe).
 func ExpandCollections(direct []string, parentOf func(string) string) []string {

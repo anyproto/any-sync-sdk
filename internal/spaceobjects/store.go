@@ -399,11 +399,17 @@ type Store struct {
 	// (guest rows) and updated by the per-space ACL mirror on role
 	// changes. Inbound apply / local-set paths are never gated.
 	writeGateErr atomic.Pointer[error]
+	// upgradeGateErr rejects user-authored synced writes in this space
+	// when _meta.uv records changes from a newer SDK version. Kept
+	// separate from writeGateErr so ACL role updates never clear it.
+	upgradeGateErr atomic.Pointer[error]
+	onUpgrade      atomic.Pointer[func()]
 	// globalGate, when set, is consulted by CheckWrite next to
 	// writeGateErr: an account-wide refusal (the CRDT version mark
 	// moved past what this SDK supports) that no per-space state may
 	// clear.
-	globalGate atomic.Pointer[func() error]
+	globalGate           atomic.Pointer[func() error]
+	accountScopedUpgrade bool
 }
 
 // objectCacheTTL is the idle window before a cached Object is
@@ -507,6 +513,9 @@ type StoreConfig struct {
 	// no history surface (the tech space).
 	DisableHistory bool
 
+	// AccountScopedUpgrade omits SpaceId on upgrade-gate refusals (tech space).
+	AccountScopedUpgrade bool
+
 	// SelectiveTypes is the selective-sync tree-type allowlist, set by
 	// spaceimpl for regular spaces; the tech space leaves it unset so all
 	// internal trees sync unconditionally. See selective.go.
@@ -543,6 +552,82 @@ func (s *Store) SetGlobalGate(fn func() error) {
 	s.globalGate.Store(&fn)
 }
 
+// SetUpgradeHook registers a callback fired whenever the store's per-space upgrade gate flips.
+func (s *Store) SetUpgradeHook(fn func()) {
+	if fn == nil {
+		s.onUpgrade.Store(nil)
+		return
+	}
+	s.onUpgrade.Store(&fn)
+}
+
+// UpgradeRequired reports whether this space has unsatisfied CRDT upgrade marks.
+func (s *Store) UpgradeRequired() bool {
+	return s != nil && s.upgradeGateErr.Load() != nil
+}
+
+// InitUpgradeGate loads persisted space:<spaceId> _meta.uv marks, prunes any now-satisfied entries, and arms the per-space upgrade write gate.
+func (s *Store) InitUpgradeGate(ctx context.Context) error {
+	if s == nil || s.db == nil || s.spaceId == "" {
+		return nil
+	}
+	metaColl, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		s.setUpgradeLocked(false)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	storedUV, err := crdt.LoadSpaceUpgradeMarks(ctx, metaColl, s.spaceId)
+	if err != nil {
+		return err
+	}
+	spec, err := s.staleSpec()
+	if err != nil {
+		return err
+	}
+	unsat := crdt.UnsatisfiedUpgradeMarks(storedUV, spec.ProtoVersion, spec.FormatVersions)
+	if len(unsat) != len(storedUV) {
+		if rerr := crdt.ReplaceSpaceUpgradeMarks(ctx, metaColl, s.spaceId, unsat); rerr != nil {
+			return rerr
+		}
+	}
+	s.setUpgradeLocked(len(unsat) > 0)
+	return nil
+}
+
+func (s *Store) setUpgradeLocked(locked bool) (changed bool) {
+	if !locked {
+		prev := s.upgradeGateErr.Swap(nil)
+		return prev != nil
+	}
+	if s.upgradeGateErr.Load() != nil {
+		return false
+	}
+	spaceId := s.spaceId
+	stored := 0
+	if s.accountScopedUpgrade {
+		spaceId = ""
+		stored = space.CRDTVersion + 1
+	}
+	var err error = &space.CRDTVersionNewerError{
+		SpaceId:   spaceId,
+		Stored:    stored,
+		Supported: space.CRDTVersion,
+	}
+	prev := s.upgradeGateErr.Swap(&err)
+	return prev == nil
+}
+
+func (s *Store) onObjectUpgradeMark() {
+	if s.setUpgradeLocked(true) {
+		if fn := s.onUpgrade.Load(); fn != nil {
+			(*fn)()
+		}
+	}
+}
+
 // CheckWrite applies the gates; nil = writable. Exposed for write entry
 // points that mutate outside the store's own DAG-write funnel (tree
 // deletion, file-node uploads).
@@ -551,6 +636,9 @@ func (s *Store) CheckWrite() error {
 		if err := (*p)(); err != nil {
 			return err
 		}
+	}
+	if p := s.upgradeGateErr.Load(); p != nil {
+		return *p
 	}
 	if p := s.writeGateErr.Load(); p != nil {
 		return *p
@@ -574,18 +662,19 @@ func moduleInfoOf(m handler.Module) types.ModuleInfo {
 // built and started here — it lives until Close.
 func NewStore(cfg StoreConfig) *Store {
 	s := &Store{
-		gaps:           NewGapSet(),
-		app:            cfg.App,
-		db:             cfg.DB,
-		signKey:        cfg.SignKey,
-		alloc:          cfg.Alloc,
-		spaceId:        cfg.SpaceId,
-		engine:         subscribe.New(cfg.SpaceId),
-		changeSubs:     fanout.New[ObjectChange](),
-		rowEvents:      fanout.New[RowEvent](),
-		indexBuilds:    fanout.New[IndexBuild](),
-		disableHistory: cfg.DisableHistory,
-		sweeper:        cfg.Sweeper,
+		gaps:                 NewGapSet(),
+		app:                  cfg.App,
+		db:                   cfg.DB,
+		signKey:              cfg.SignKey,
+		alloc:                cfg.Alloc,
+		spaceId:              cfg.SpaceId,
+		engine:               subscribe.New(cfg.SpaceId),
+		changeSubs:           fanout.New[ObjectChange](),
+		rowEvents:            fanout.New[RowEvent](),
+		indexBuilds:          fanout.New[IndexBuild](),
+		disableHistory:       cfg.DisableHistory,
+		accountScopedUpgrade: cfg.AccountScopedUpgrade,
+		sweeper:              cfg.Sweeper,
 	}
 	if len(cfg.DatasetVersions) > 0 {
 		s.datasetVersions = maps.Clone(cfg.DatasetVersions)

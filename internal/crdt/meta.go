@@ -80,7 +80,7 @@ const (
 )
 
 // CurrentCRDTBaseline is the persisted one-time whole-DB CRDT baseline version in _meta.
-const CurrentCRDTBaseline = 1
+const CurrentCRDTBaseline = 2
 
 // metaIndexes are the indexes every opener of the _meta collection ensures.
 var metaIndexes = []anystore.IndexInfo{
@@ -572,6 +572,7 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	} else {
 		c.upgradeVersions = make(map[string]int)
 	}
+	c.refreshUnsatisfiedUV()
 	if !row.Deleted && (row.ReindexPending || len(row.ReindexLeaves) > 0) {
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
@@ -638,6 +639,75 @@ func LoadSpaceDeletedGate(ctx context.Context, coll anystore.Collection, spaceId
 type SpaceDeletedGate struct {
 	Head    string
 	Version int
+}
+
+// LoadSpaceUpgradeMarks reads persisted _meta.uv marks off space:<spaceId>.
+func LoadSpaceUpgradeMarks(ctx context.Context, coll anystore.Collection, spaceId string) (map[string]int, error) {
+	if coll == nil || spaceId == "" {
+		return nil, nil
+	}
+	doc, err := coll.FindId(ctx, SpaceMetaKey(spaceId))
+	if err != nil {
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	uv := doc.Value().Get(metaUpgradeVersionsKey)
+	if uv == nil || uv.Type() != anyenc.TypeObject {
+		return nil, nil
+	}
+	out := make(map[string]int)
+	decodeHandlerVersionsInto(uv, out)
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// RecordSpaceUpgradeMarks merges marks into space:<spaceId>'s _meta.uv map while preserving q, gen, dh, and dv.
+func RecordSpaceUpgradeMarks(ctx context.Context, coll anystore.Collection, spaceId string, marks map[string]int) error {
+	if coll == nil || spaceId == "" || len(marks) == 0 {
+		return nil
+	}
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		applyUpgradeMarks(a, v, marks, false)
+		return v, true, nil
+	})
+	_, err := coll.UpsertId(ctx, SpaceMetaKey(spaceId), mod)
+	return err
+}
+
+// ReplaceSpaceUpgradeMarks overwrites space:<spaceId>'s _meta.uv map with marks (deleting uv when marks is empty).
+func ReplaceSpaceUpgradeMarks(ctx context.Context, coll anystore.Collection, spaceId string, marks map[string]int) error {
+	if coll == nil || spaceId == "" {
+		return nil
+	}
+	key := SpaceMetaKey(spaceId)
+	if len(marks) == 0 {
+		mod := query.ModifyFunc(func(_ *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+			if v.Get(metaUpgradeVersionsKey) == nil {
+				return v, false, nil
+			}
+			v.Del(metaUpgradeVersionsKey)
+			return v, true, nil
+		})
+		_, err := coll.UpdateId(ctx, key, mod)
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return nil
+		}
+		return err
+	}
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		uv := a.NewObject()
+		for k, ver := range marks {
+			uv.Set(k, a.NewNumberInt(ver))
+		}
+		v.Set(metaUpgradeVersionsKey, uv)
+		return v, true, nil
+	})
+	_, err := coll.UpsertId(ctx, key, mod)
+	return err
 }
 
 // PersistSpaceDeletedGate writes the deletion-reconcile gate, preserving q and gen on the space:<id> row.
@@ -883,7 +953,10 @@ func UpgradeBaseline(ctx context.Context, db anystore.DB) (upgraded bool, err er
 		_ = tx.Rollback()
 		return false, fmt.Errorf("crdt: iter meta for baseline: %w", err)
 	}
-	var objectIds []string
+	var (
+		objectIds []string
+		spaceIds  []string
+	)
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
@@ -893,7 +966,13 @@ func UpgradeBaseline(ctx context.Context, db anystore.DB) (upgraded bool, err er
 		}
 		v := doc.Value()
 		id := v.GetString(IdField)
-		if id == "" || id == metaBaselineRowId || strings.HasPrefix(id, spaceMetaKeyPrefix) || strings.HasPrefix(id, collParentMetaPrefix) || v.GetBool(metaDeletedKey) {
+		if id == "" || id == metaBaselineRowId || strings.HasPrefix(id, collParentMetaPrefix) || v.GetBool(metaDeletedKey) {
+			continue
+		}
+		if strings.HasPrefix(id, spaceMetaKeyPrefix) {
+			if v.Get(metaAddSeqKey) != nil {
+				spaceIds = append(spaceIds, id)
+			}
 			continue
 		}
 		objectIds = append(objectIds, id)
@@ -904,6 +983,20 @@ func UpgradeBaseline(ctx context.Context, db anystore.DB) (upgraded bool, err er
 		return false, ierr
 	}
 	_ = iter.Close()
+
+	for _, id := range spaceIds {
+		mod := query.ModifyFunc(func(_ *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+			if v.Get(metaAddSeqKey) == nil {
+				return v, false, nil
+			}
+			v.Del(metaAddSeqKey)
+			return v, true, nil
+		})
+		if _, uerr := metaColl.UpdateId(txCtx, id, mod); uerr != nil && !errors.Is(uerr, anystore.ErrDocNotFound) {
+			_ = tx.Rollback()
+			return false, fmt.Errorf("crdt: reset space watermark on %s: %w", id, uerr)
+		}
+	}
 
 	mark := map[string]int{ProtoUpgradeKey: 0}
 	for _, id := range objectIds {
@@ -923,7 +1016,7 @@ func UpgradeBaseline(ctx context.Context, db anystore.DB) (upgraded bool, err er
 	if err = tx.Commit(); err != nil {
 		return false, fmt.Errorf("crdt: commit baseline tx: %w", err)
 	}
-	return len(objectIds) > 0, nil
+	return len(objectIds) > 0 || len(spaceIds) > 0, nil
 }
 
 func stampBaselineRow(ctx context.Context, metaColl anystore.Collection) error {

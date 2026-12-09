@@ -74,7 +74,7 @@ type RecordChange struct {
 }
 
 // SupportedProtoVersion is the highest wire Change.ProtoVersion ("p") this build understands.
-const SupportedProtoVersion = 1
+const SupportedProtoVersion = 2
 
 // ProtoUpgradeKey is the wildcard _meta.uv key recorded when a change's wire format or ProtoVersion exceeds SupportedProtoVersion.
 const ProtoUpgradeKey = "*"

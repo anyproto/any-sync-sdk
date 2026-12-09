@@ -63,12 +63,19 @@ const CRDTVersion = 3
 var ErrCRDTVersionNewer = errors.New("space: account CRDT version is newer than this SDK supports")
 
 // CRDTVersionNewerError carries the versions behind ErrCRDTVersionNewer.
+// SpaceId is non-empty when the refusal is scoped to one space whose tree
+// carries changes written by a newer SDK version; empty means the account's
+// tech-space CRDTVersion mark is newer (Stored > Supported).
 type CRDTVersionNewerError struct {
+	SpaceId   string
 	Stored    int
 	Supported int
 }
 
 func (e *CRDTVersionNewerError) Error() string {
+	if e.SpaceId != "" && e.Stored == 0 {
+		return fmt.Sprintf("space: space %s CRDT format is newer than this SDK supports (supported %d)", e.SpaceId, e.Supported)
+	}
 	return fmt.Sprintf("%v (stored %d, supported %d)", ErrCRDTVersionNewer, e.Stored, e.Supported)
 }
 

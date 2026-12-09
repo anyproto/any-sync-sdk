@@ -367,6 +367,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// handle yet", which only this spot provides. Best-effort, never
 	// fails Open.
 	spaces.SweepOrphanCollections(ctx)
+	spaces.ReconcileUpgradeFlags(ctx)
 	// Guest-identity resolver for guest-mode (public-access) spaces:
 	// loadSpaceForCache opens a space whose row carries a guest key with
 	// an account-service override, signing as that shared identity. Must

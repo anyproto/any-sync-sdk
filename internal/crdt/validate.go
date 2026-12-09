@@ -16,6 +16,122 @@ var ErrInvalidPath = errors.New("crdt: invalid path")
 // ErrUnknownOpType is returned when an op carries an unrecognized OpType.
 var ErrUnknownOpType = errors.New("crdt: unknown op type")
 
+// MaxLocalNestingDepth bounds combined path + container nesting depth on local
+// writes so authored changes stay well below any-store's 511-level document cap.
+const MaxLocalNestingDepth = 64
+
+// STOPGAP: match any-store's max-nesting error text until any-store exports a typed sentinel.
+func isStorageDepthErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "nested deeper than ")
+}
+
+func validateOpLocalDepth(op Op) error {
+	switch op.Type {
+	case OpDelete:
+		return nil
+	case OpSet:
+		if len(op.Path) == 0 {
+			if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+				return nil
+			}
+			obj, _ := op.Payload.Object()
+			var firstErr error
+			obj.Visit(func(k []byte, v *anyenc.Value) {
+				if firstErr != nil {
+					return
+				}
+				segLen := strings.Count(string(k), ".") + 1
+				rem := MaxLocalNestingDepth - segLen
+				if rem < 0 || valueContainerDepth(v, rem) > rem {
+					firstErr = fmt.Errorf("%w: key %q exceeds max nesting depth %d", ErrInvalidPath, string(k), MaxLocalNestingDepth)
+				}
+			})
+			return firstErr
+		}
+		rem := MaxLocalNestingDepth - len(op.Path)
+		if rem < 0 || valueContainerDepth(op.Payload, rem) > rem {
+			return fmt.Errorf("%w: op exceeds max nesting depth %d", ErrInvalidPath, MaxLocalNestingDepth)
+		}
+		return nil
+	case OpUnset:
+		if len(op.Path) == 0 {
+			if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+				return nil
+			}
+			obj, _ := op.Payload.Object()
+			var firstErr error
+			obj.Visit(func(k []byte, _ *anyenc.Value) {
+				if firstErr != nil {
+					return
+				}
+				if strings.Count(string(k), ".")+1 > MaxLocalNestingDepth {
+					firstErr = fmt.Errorf("%w: key %q exceeds max nesting depth %d", ErrInvalidPath, string(k), MaxLocalNestingDepth)
+				}
+			})
+			return firstErr
+		}
+		if len(op.Path) > MaxLocalNestingDepth {
+			return fmt.Errorf("%w: path exceeds max nesting depth %d", ErrInvalidPath, MaxLocalNestingDepth)
+		}
+		return nil
+	case OpAddToSet, OpPull:
+		rem := MaxLocalNestingDepth - len(op.Path) - 1
+		if rem < 0 || valueContainerDepth(op.Payload, rem) > rem {
+			return fmt.Errorf("%w: op exceeds max nesting depth %d", ErrInvalidPath, MaxLocalNestingDepth)
+		}
+		return nil
+	case OpInc, OpIncGated:
+		if len(op.Path) > MaxLocalNestingDepth {
+			return fmt.Errorf("%w: path exceeds max nesting depth %d", ErrInvalidPath, MaxLocalNestingDepth)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func valueContainerDepth(v *anyenc.Value, limit int) int {
+	if v == nil {
+		return 0
+	}
+	switch v.Type() {
+	case anyenc.TypeObject:
+		if limit < 0 {
+			return 1
+		}
+		obj, _ := v.Object()
+		if obj == nil {
+			return 1
+		}
+		maxChild := 0
+		obj.Visit(func(_ []byte, child *anyenc.Value) {
+			if 1+maxChild > limit {
+				return
+			}
+			if d := valueContainerDepth(child, limit-1); d > maxChild {
+				maxChild = d
+			}
+		})
+		return 1 + maxChild
+	case anyenc.TypeArray:
+		if limit < 0 {
+			return 1
+		}
+		maxChild := 0
+		for _, child := range v.GetArray() {
+			if d := valueContainerDepth(child, limit-1); d > maxChild {
+				maxChild = d
+			}
+			if 1+maxChild > limit {
+				break
+			}
+		}
+		return 1 + maxChild
+	default:
+		return 0
+	}
+}
+
 // validateOpPaths checks that `op` targets a legal field path. Called
 // during the pre-apply validation pass (alongside handler.Validate); a
 // failure drops the entire change.

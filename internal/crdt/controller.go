@@ -159,13 +159,14 @@ type Controller struct {
 	// HandlerReg at registration. versions feeds the persisted _meta
 	// handler-version map; indexes are ensured when the dataset's
 	// collection is first opened.
-	versions        map[string]int
-	formatVersions  map[string]int
-	touchedVersions map[string]int
-	upgradeVersions map[string]int
-	normalizers     map[string]func(*Change) (Change, bool)
-	finalizers      map[string]func(*anyenc.Arena, *anyenc.Value) []LandedOp
-	indexes         map[string][]anystore.IndexInfo
+	versions         map[string]int
+	formatVersions   map[string]int
+	touchedVersions  map[string]int
+	upgradeVersions  map[string]int
+	hasUnsatisfiedUV bool
+	normalizers      map[string]func(*Change) (Change, bool)
+	finalizers       map[string]func(*anyenc.Arena, *anyenc.Value) []LandedOp
+	indexes          map[string][]anystore.IndexInfo
 	// prunePrefixes: dataset → name prefix under which indexes is the
 	// whole set (HandlerReg.PruneIndexPrefix).
 	prunePrefixes map[string]string
@@ -252,6 +253,9 @@ type Controller struct {
 	// postDocFilter reports whether ApplyChangeWithOptions should clone
 	// post-apply documents onto AppliedRecord.PostDoc for live subscribers.
 	postDocFilter func(dataset, objectId string) bool
+
+	// onUpgradeMark fires outside WriteTx whenever unsatisfied _meta.uv marks commit.
+	onUpgradeMark func()
 
 	// Pools for the per-RecordChange hot path. Both are scoped to this
 	// Controller to keep contention bounded; the apply loop is single-
@@ -411,18 +415,23 @@ func (c *Controller) MarkUpgradeInTx(txCtx context.Context, mark UpgradeMark) er
 		return nil
 	}
 	if c.metaColl != nil {
+		marks := map[string]int{mark.Key: mark.Version}
 		if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 			ObjectId:     c.objectId,
 			SpaceId:      c.spaceId,
 			MaxAddSeq:    c.maxAddSeq,
 			MaxApplySeq:  c.maxApplySeq.Load(),
 			Window:       c.replayWindow,
-			UpgradeMarks: map[string]int{mark.Key: mark.Version},
+			UpgradeMarks: marks,
 		}); err != nil {
+			return err
+		}
+		if err := c.recordSpaceUnsatisfiedInTx(txCtx, marks); err != nil {
 			return err
 		}
 	}
 	c.recordUpgradeMark(mark.Key, mark.Version)
+	c.notifyUnsatisfiedUpgrade()
 	return nil
 }
 
@@ -433,6 +442,7 @@ func (c *Controller) recordUpgradeMark(key string, ver int) {
 	if cur, ok := c.upgradeVersions[key]; !ok || ver < cur {
 		c.upgradeVersions[key] = ver
 	}
+	c.refreshUnsatisfiedUV()
 }
 
 // UpgradeVersions returns a copy of the persisted _meta.uv upgrade marks on this controller.
@@ -451,6 +461,7 @@ func (c *Controller) recordBatchUpgradeMark(key string, ver int) {
 	if !had || ver < prev {
 		c.batchUVUndo = append(c.batchUVUndo, hvUndoEntry{ds: key, prev: prev, had: had})
 		c.upgradeVersions[key] = ver
+		c.refreshUnsatisfiedUV()
 	}
 	c.batchMetaDirty = true
 	c.batchTouchedUV = true
@@ -494,6 +505,10 @@ func (c *Controller) advanceCursorInternal(ctx context.Context, pos CursorPos, m
 			_ = tx.Rollback()
 			return fmt.Errorf("crdt: persist cursor: %w", err)
 		}
+		if err = c.recordSpaceUnsatisfiedInTx(txCtx, marks); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("crdt: persist space upgrade mark: %w", err)
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("crdt: commit cursor: %w", err)
@@ -502,6 +517,9 @@ func (c *Controller) advanceCursorInternal(ctx context.Context, pos CursorPos, m
 	c.replayWindow = cloneReplayWindow(pos.Window)
 	for k, v := range marks {
 		c.recordUpgradeMark(k, v)
+	}
+	if len(marks) > 0 {
+		c.notifyUnsatisfiedUpgrade()
 	}
 	return nil
 }
@@ -603,6 +621,7 @@ func (c *Controller) restoreBatchSnap(s batchSnap) {
 		}
 	}
 	c.batchUVUndo = c.batchUVUndo[:s.uvUndoLen]
+	c.refreshUnsatisfiedUV()
 	for i := range c.objectStampers {
 		if i < 64 {
 			c.objectStampers[i].absent = (s.absentMask & (1 << i)) != 0
@@ -761,6 +780,16 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 			c.batchUVUndo = c.batchUVUndo[:0]
 			return 0, fmt.Errorf("crdt: persist batch meta: %w", mErr)
 		}
+		if touchedUV {
+			if sErr := c.recordSpaceUnsatisfiedInTx(metaCtx, uv); sErr != nil {
+				txDone = true
+				_ = tx.Rollback()
+				c.restoreBatchSnap(startSnap)
+				c.batchHVUndo = c.batchHVUndo[:0]
+				c.batchUVUndo = c.batchUVUndo[:0]
+				return 0, fmt.Errorf("crdt: persist batch space upgrade mark: %w", sErr)
+			}
+		}
 	}
 	txDone = true
 	if cErr := tx.Commit(); cErr != nil {
@@ -773,6 +802,9 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 	c.publishBatchColls()
 	c.batchHVUndo = c.batchHVUndo[:0]
 	c.batchUVUndo = c.batchUVUndo[:0]
+	if touchedUV {
+		c.notifyUnsatisfiedUpgrade()
+	}
 	return stepsDone, fnErr
 }
 
@@ -889,6 +921,7 @@ func (c *Controller) registerHandler(ctx context.Context, reg HandlerReg) (err e
 	// Zero-value scopes are resolved once here (stamps → derived, rest →
 	// synced) so field-class enforcement never sees an unset scope.
 	c.schemas[name] = reg.Schema.Normalized()
+	c.refreshUnsatisfiedUV()
 	c.setRules[name] = newSetPathRules(c.schemas[name], reg.Handler, !c.schemas[name].Dynamic)
 	if reg.SchemaRev != "" {
 		if c.schemaRevs == nil {
@@ -973,6 +1006,60 @@ func (c *Controller) FormatVersion(dataset string) int {
 // PreserveDataVersion reports whether non-schema-ref DataVersion labels stay on the wire for dataset.
 func (c *Controller) PreserveDataVersion(dataset string) bool {
 	return c != nil && c.preserveDataVer[dataset]
+}
+
+// SetUpgradeHook wires a post-commit notification fired whenever unsatisfied _meta.uv marks are recorded.
+func (c *Controller) SetUpgradeHook(fn func()) {
+	if c == nil {
+		return
+	}
+	c.onUpgradeMark = fn
+}
+
+func (c *Controller) recordSpaceUnsatisfiedInTx(txCtx context.Context, marks map[string]int) error {
+	if c == nil || c.metaColl == nil || c.spaceId == "" || len(marks) == 0 {
+		return nil
+	}
+	unsat := UnsatisfiedUpgradeMarks(marks, SupportedProtoVersion, c.formatVersions)
+	if len(unsat) == 0 {
+		return nil
+	}
+	return RecordSpaceUpgradeMarks(txCtx, c.metaColl, c.spaceId, unsat)
+}
+
+func (c *Controller) notifyUnsatisfiedUpgrade() {
+	if c != nil && c.onUpgradeMark != nil && c.HasUnsatisfiedUpgradeMarks() {
+		c.onUpgradeMark()
+	}
+}
+
+// HasUnsatisfiedUpgradeMarks reports whether this object's _meta.uv holds any mark unsatisfied by this build.
+func (c *Controller) HasUnsatisfiedUpgradeMarks() bool {
+	return c != nil && c.hasUnsatisfiedUV
+}
+
+func (c *Controller) refreshUnsatisfiedUV() {
+	if c == nil {
+		return
+	}
+	for key, minSupported := range c.upgradeVersions {
+		if key == ProtoUpgradeKey {
+			if SupportedProtoVersion <= minSupported {
+				c.hasUnsatisfiedUV = true
+				return
+			}
+			continue
+		}
+		curFV, ok := c.formatVersions[key]
+		if !ok || curFV <= 0 {
+			curFV = 1
+		}
+		if curFV <= minSupported {
+			c.hasUnsatisfiedUV = true
+			return
+		}
+	}
+	c.hasUnsatisfiedUV = false
 }
 
 // UnsatisfiedUpgradeMarks returns a copy of _meta.uv marks that this build does not yet satisfy.
@@ -1070,6 +1157,9 @@ func (c *Controller) ValidateChange(ch Change) (err error) {
 		}
 		for _, op := range rc.Ops {
 			if err := rules.contentValid(op); err != nil {
+				return errors.Join(ErrValidation, fmt.Errorf("record index %d op %s: %w", i, op.Type, err))
+			}
+			if err := validateOpLocalDepth(op); err != nil {
 				return errors.Join(ErrValidation, fmt.Errorf("record index %d op %s: %w", i, op.Type, err))
 			}
 		}

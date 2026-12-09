@@ -64,7 +64,9 @@ type RefillRead struct {
 	// displaced.
 	Lookup func(id string) (*anyenc.Value, error)
 	// Close ends the read.
-	Close func()
+	Close      func()
+	ApplySeq   uint64
+	StoreEpoch string
 }
 
 // SnapshotFn is the caller-supplied populator. It runs UNDER engine.mu
@@ -97,12 +99,14 @@ var ErrLimitWithoutSort = errors.New("subscribe: Limit > 0 requires Sort")
 type Engine struct {
 	spaceId string
 
-	mu      sync.Mutex
-	subs    map[uint64]*querySub
-	scope   scopeIndex
-	nextId  atomic.Uint64
-	counter atomic.Int64 // live sub count; reads gate the apply hook
-	closed  atomic.Bool
+	mu          sync.Mutex
+	subs        map[uint64]*querySub
+	scope       scopeIndex
+	nextId      atomic.Uint64
+	counter     atomic.Int64 // live sub count; reads gate the apply hook
+	subscribing atomic.Int32 // in-flight Subscribe snapshot count
+	summary     atomic.Pointer[scopeSummary]
+	closed      atomic.Bool
 
 	scratch []*querySub // OnApply reuses to avoid per-event allocation
 }
@@ -124,6 +128,34 @@ func (e *Engine) SpaceId() string { return e.spaceId }
 // afterApply.
 func (e *Engine) HasSubscribers() bool {
 	return e.counter.Load() > 0
+}
+
+// EventScope identifies the (Dataset, ObjectId) routing key of an apply before an Event is constructed.
+type EventScope struct {
+	Dataset  string
+	ObjectId string
+}
+
+// MayMatch reports lock-free whether any registered or in-flight subscription may cover (dataset, objectId).
+func (e *Engine) MayMatch(dataset, objectId string) bool {
+	if e == nil || e.closed.Load() || e.counter.Load() == 0 {
+		return false
+	}
+	if e.subscribing.Load() > 0 {
+		return true
+	}
+	sum := e.summary.Load()
+	if sum == nil {
+		return false
+	}
+	if dataset == ObjectsDataset && sum.hasShared {
+		return true
+	}
+	if _, ok := sum.allObjDatasets[dataset]; ok {
+		return true
+	}
+	_, ok := sum.objDatasets[scopePair{objectId: objectId, dataset: dataset}]
+	return ok
 }
 
 // Subscribe registers a new querySub. The snapshot callback runs
@@ -157,10 +189,12 @@ func (e *Engine) Subscribe(cfg SubConfig, snapshot SnapshotFn) (*Sub, error) {
 		return nil, ErrEngineClosed
 	}
 
+	e.subscribing.Add(1)
 	e.counter.Add(1)
 	sub := newSub(cfg)
 	if err := snapshot(sub.appendInitial); err != nil {
 		e.counter.Add(-1)
+		e.subscribing.Add(-1)
 		return nil, err
 	}
 	if cfg.Limit > 0 {
@@ -174,6 +208,8 @@ func (e *Engine) Subscribe(cfg SubConfig, snapshot SnapshotFn) (*Sub, error) {
 	sub.engine = e
 	e.subs[sub.id] = sub
 	e.scope.add(sub)
+	e.summary.Store(e.scope.summary())
+	e.subscribing.Add(-1)
 	return &Sub{querySub: sub}, nil
 }
 
@@ -224,6 +260,36 @@ func (e *Engine) OnApply(ev Event, postValue PostValueFn) {
 	clear(e.scratch)
 }
 
+// OnApplyLazy matches scope under Engine.mu and invokes build only when at least one live subscription covers it.
+func (e *Engine) OnApplyLazy(scope EventScope, build func() (Event, PostValueFn)) {
+	if e == nil || e.closed.Load() || e.counter.Load() == 0 || build == nil {
+		return
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.scratch = e.scope.matchesKey(scope.Dataset, scope.ObjectId, e.scratch[:0])
+	if len(e.scratch) == 0 {
+		return
+	}
+	ev, postValue := build()
+	if len(ev.Records) == 0 {
+		clear(e.scratch)
+		return
+	}
+	if postValue == nil {
+		postValue = noPostValue
+	}
+	for _, sub := range e.scratch {
+		if sub.closed {
+			continue
+		}
+		sub.apply(ev, postValue)
+	}
+	clear(e.scratch)
+}
+
 // Resync re-reads the windows an object's rebuild may have left behind:
 // every window on objectId (one that cannot re-read closes), and every
 // shared window that was deferred or holds the object's row, the latter
@@ -254,47 +320,51 @@ func (e *Engine) Resync(objectId string, source any) {
 	}
 }
 
-// NotifyDeleted emits a synthetic delete event for objectId in the
-// given dataset scope, so live subscriptions drop the row and report
-// RemoveDeleted — without an underlying CRDT apply.
-//
-// The delete-callback path (spaceobjects.Store.DeleteTree, fired when
-// any-sync catches a settings-tree deletion) uses this: it removes the
-// materialized row directly, device-local, instead of writing a CRDT
-// tombstone into the tree that is being reclaimed. There is no
-// post-value lookup: a deleted record carries no post-apply doc, and
-// applyRecord never reads one for a Deleted record.
-//
-// The emitted SubscriptionEvent carries an empty VersionId (there is no
-// underlying DAG change to draw an orderId from). A Removed{RemoveDeleted}
-// therefore cannot be version-fenced — consumers must not drop a Removed
-// via the VersionId replay fence; act on it directly.
-func (e *Engine) NotifyDeleted(spaceId, dataset, objectId string) {
+// DeleteNotice describes synthetic record deletions emitted during an object purge without a CRDT apply.
+type DeleteNotice struct {
+	SpaceId    string
+	Dataset    string
+	ObjectId   string
+	Ids        []string
+	ApplySeq   uint64
+	StoreEpoch string
+}
+
+// NotifyDelete emits synthetic delete events with empty VersionId for n.Ids (or n.ObjectId when Ids is empty).
+func (e *Engine) NotifyDelete(n DeleteNotice) {
+	var records []EventRecord
+	if len(n.Ids) == 0 {
+		if n.ObjectId == "" {
+			return
+		}
+		records = []EventRecord{{Id: n.ObjectId, Deleted: true}}
+	} else {
+		records = make([]EventRecord, len(n.Ids))
+		for i, id := range n.Ids {
+			records[i] = EventRecord{Id: id, Deleted: true}
+		}
+	}
 	e.OnApply(Event{
-		SpaceId:  spaceId,
-		Dataset:  dataset,
-		ObjectId: objectId,
-		Records:  []EventRecord{{Id: objectId, Deleted: true}},
+		SpaceId:    n.SpaceId,
+		Dataset:    n.Dataset,
+		ObjectId:   n.ObjectId,
+		ApplySeq:   n.ApplySeq,
+		StoreEpoch: n.StoreEpoch,
+		Records:    records,
 	}, nil)
 }
 
-// NotifyRecordsDeleted emits a synthetic delete for records ids of
-// (objectId, dataset): the rows a purge removed from a shared dataset's
-// collection. Like NotifyDeleted, the event carries no VersionId.
+// NotifyDeleted emits a synthetic delete event for objectId in dataset with empty VersionId.
+func (e *Engine) NotifyDeleted(spaceId, dataset, objectId string) {
+	e.NotifyDelete(DeleteNotice{SpaceId: spaceId, Dataset: dataset, ObjectId: objectId})
+}
+
+// NotifyRecordsDeleted emits a synthetic delete for records ids of (objectId, dataset) with empty VersionId.
 func (e *Engine) NotifyRecordsDeleted(spaceId, dataset, objectId string, ids []string) {
 	if len(ids) == 0 {
 		return
 	}
-	records := make([]EventRecord, len(ids))
-	for i, id := range ids {
-		records[i] = EventRecord{Id: id, Deleted: true}
-	}
-	e.OnApply(Event{
-		SpaceId:  spaceId,
-		Dataset:  dataset,
-		ObjectId: objectId,
-		Records:  records,
-	}, nil)
+	e.NotifyDelete(DeleteNotice{SpaceId: spaceId, Dataset: dataset, ObjectId: objectId, Ids: ids})
 }
 
 // CloseObject closes every per-object subscription on objectId, across
@@ -338,6 +408,7 @@ func (e *Engine) closeSub(s *querySub) {
 	s.release()
 	delete(e.subs, s.id)
 	e.scope.remove(s)
+	e.summary.Store(e.scope.summary())
 	e.counter.Add(-1)
 }
 
@@ -357,6 +428,7 @@ func (e *Engine) Close() error {
 	}
 	e.subs = map[uint64]*querySub{}
 	e.scope = newScopeIndex()
+	e.summary.Store(nil)
 	e.counter.Store(0)
 	return nil
 }

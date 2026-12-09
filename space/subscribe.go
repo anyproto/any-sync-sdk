@@ -94,38 +94,51 @@ type RemovedRecord struct {
 	Reason RemoveReason
 }
 
-// SubscriptionEvent is one batch of windowed transitions delivered to
-// a QuerySubscription. It groups every record-level change observed
-// during one CRDT apply: records that entered the visible window
-// (Added), records already in the window whose state changed
-// (Updated), and records that left the visible window (Removed).
+// SubscriptionEvent is one batch of windowed transitions delivered to a
+// QuerySubscription after commit: records entering the window (Added), records
+// in the window whose state changed (Updated), and records leaving the window
+// (Removed). Branch on RemovedRecord.Reason: RemoveDeleted means the row is
+// gone from the database, whereas RemoveFilteredOut and RemoveDisplaced mean it
+// left this window but still exists in storage (see RemoveReason). Total is
+// intentionally absent; call Snapshot for a refreshed count.
 //
-// Removed carries every id that left the visible window between apply
-// ticks, each tagged with a RemoveReason. Branch on RemoveDeleted to
-// tell "the object is gone" (drop it for good) from RemoveFilteredOut /
-// RemoveDisplaced ("it left your result set but still exists" — a
-// Snapshot or Query.One would still return it). See RemoveReason.
+// An event with an empty VersionId is a storage window refill or a purge/rebuild
+// removal, never an own write: its records carry Doc and no Ops.
 //
-// VersionId carries the per-change DAG order of the underlying CRDT
-// apply this event was derived from. Useful for consumers that want
-// fence-and-replay semantics (e.g. "I've already processed up to
-// version X — discard anything ≤ X"). Note VersionIds are
-// locally-scoped: each peer assigns its own; don't compare across
-// peers.
+// Client reconciliation rules (never drop whole events by VersionId <= lastSeen,
+// because concurrent peers and out-of-order replays legitimately land older
+// VersionIds on untouched paths):
+//  1. Own-write echo match: correlate optimistic mutations via TraceIds (or
+//     ChangeId for synced writes), while still applying window side effects
+//     (promoted/displaced rows).
+//  2. Snapshot / refill ordering: compare ApplySeq only when StoreEpoch matches;
+//     if StoreEpoch changes, treat the local store as rebuilt and resubscribe.
+//  3. Per-path optimistic rebase: compare field versions via record._ver, never
+//     whole-event VersionId.
 //
-// An own write's event also carries the rows the change moved into or
-// out of view, so apply every event; its records with Ops are the
-// write's own. An event with an empty VersionId is a re-read of the
-// window from storage, or an object deletion: its records carry Doc
-// and no Ops, and it is never an own write.
-//
-// Total is intentionally absent — the live counter is not maintained.
-// Callers who need a refreshed count call Snapshot.
+// Non-standard event shapes to account for:
+//   - Account-scope writes return carrier IDs with ApplySeq == 0 until mirrored;
+//     mirrored InjectedSet events carry no ChangeId or TraceIds.
+//   - Object purges and shared-dataset rebuild wipes emit Removed{Reason:
+//     RemoveDeleted} with empty VersionId and the deletion transaction's
+//     committed ApplySeq.
+//   - Writes where zero ops land leave the target dataset's _applySeq untouched
+//     and emit no Updated event on that dataset; ModifyResult.ApplySeq is 0
+//     unless a synced write on another dataset advanced the object's shared
+//     `objects` row (modifiedAt/modifiedBy), which allocates an ApplySeq and
+//     emits an `objects` Updated event.
+//   - Events across distinct objects may arrive out of ApplySeq order.
+//   - Transport retries of $inc / $addToSet / $pull are not idempotent unless
+//     deduplicated by the caller.
 type SubscriptionEvent struct {
-	VersionId crdt.VersionId
-	Added     []SubRecord
-	Updated   []SubRecord
-	Removed   []RemovedRecord
+	VersionId  crdt.VersionId
+	ChangeId   string
+	TraceIds   []string
+	ApplySeq   uint64
+	StoreEpoch string
+	Added      []SubRecord
+	Updated    []SubRecord
+	Removed    []RemovedRecord
 }
 
 // SubRecord is one record's worth of state inside a SubscriptionEvent.

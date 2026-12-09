@@ -358,7 +358,7 @@ type ChangedObjectsQuery struct {
 
 // QueryChangedObjects returns objects in q.SpaceId with applySeq > q.Since in ascending order.
 // Page with the last ApplySeq; space: rows are excluded.
-func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q ChangedObjectsQuery) ([]ObjectSeq, error) {
+func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q ChangedObjectsQuery) (out []ObjectSeq, err error) {
 	if q.Since >= uint64(math.MaxInt) {
 		return nil, nil
 	}
@@ -375,7 +375,6 @@ func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q Change
 		return nil, fmt.Errorf("crdt: changed-objects iter: %w", err)
 	}
 	defer iter.Close()
-	var out []ObjectSeq
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
@@ -624,6 +623,31 @@ func PersistDeletionMark(ctx context.Context, coll anystore.Collection, mark Del
 	return err
 }
 
+// ApplySeqBump specifies an in-tx monotonic _meta.as advance for an object in a space.
+type ApplySeqBump struct {
+	ObjectId string
+	SpaceId  string
+	ApplySeq uint64
+}
+
+// BumpMetaApplySeq upserts b.ObjectId's _meta row, setting sp when absent and raising as monotonically without altering deletion or cursor fields.
+func BumpMetaApplySeq(ctx context.Context, coll anystore.Collection, b ApplySeqBump) error {
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		changed := false
+		if b.ApplySeq > uint64(v.GetInt(metaApplySeqKey)) {
+			v.Set(metaApplySeqKey, a.NewNumberInt(int(b.ApplySeq)))
+			changed = true
+		}
+		if b.SpaceId != "" && v.GetString(metaSpaceIdKey) == "" {
+			v.Set(metaSpaceIdKey, a.NewString(b.SpaceId))
+			changed = true
+		}
+		return v, changed, nil
+	})
+	_, err := coll.UpsertId(ctx, b.ObjectId, mod)
+	return err
+}
+
 // MetaStatus reports whether a space-scoped per-object _meta row exists and carries the deletion mark.
 func MetaStatus(ctx context.Context, coll anystore.Collection, objectId, spaceId string) (exists, deleted bool, err error) {
 	doc, err := coll.FindId(ctx, objectId)
@@ -638,6 +662,18 @@ func MetaStatus(ctx context.Context, coll anystore.Collection, objectId, spaceId
 		return false, false, nil
 	}
 	return true, v.GetBool(metaDeletedKey), nil
+}
+
+// ReadGeneration reads the persisted per-space rebuild epoch without minting a row when absent.
+func ReadGeneration(ctx context.Context, coll anystore.Collection, spaceId string) (string, error) {
+	doc, err := coll.FindId(ctx, SpaceMetaKey(spaceId))
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return doc.Value().GetString(metaGenerationKey), nil
 }
 
 // LoadOrInitGeneration returns the per-space rebuild epoch on the

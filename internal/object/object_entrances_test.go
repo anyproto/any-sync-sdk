@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
+	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -614,4 +617,231 @@ func TestReplay_ApplyErrorInsideSharedAddSeqBatchResumesWindow(t *testing.T) {
 	require.NoError(t, o.ColdRestore(f.ctx))
 	assert.Equal(t, m, h.mark())
 	requireBlocks(t, o, 1, 2, 3, 4, 5)
+}
+
+func TestApplyClaimedBatch_SavepointIsolatesFailedItem(t *testing.T) {
+	f := newRealFixture(t)
+	ids := f.authorN(3)
+	f.storeEach(ids...)
+	h := newHooks()
+	for _, id := range ids {
+		h.hold[id] = true
+	}
+	ctrl := f.controller()
+	o := f.load(h.config(ctrl))
+	require.Len(t, h.parked, 3)
+
+	detColl, err := f.sdkDB.Collection(f.ctx, "_test_detached")
+	require.NoError(t, err)
+	for _, p := range h.parked {
+		require.NoError(t, detColl.UpsertOne(f.ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%q}`, p.env.ChangeId))))
+	}
+
+	buildBatch := func() []ClaimedChange {
+		out := make([]ClaimedChange, len(h.parked))
+		for i, p := range h.parked {
+			ch, derr := NewCodec().Decode(p.raw)
+			require.NoError(t, derr)
+			ch.SpaceId, ch.ObjectId, ch.ChangeId = p.env.SpaceId, p.env.ObjectId, p.env.ChangeId
+			ch.AddSeq, ch.VersionId, ch.Timestamp = p.env.AddSeq, p.env.VersionId, p.env.Timestamp
+			cid := ch.ChangeId
+			out[i] = ClaimedChange{
+				Change: ch,
+				ClaimInTx: func(txCtx context.Context) (bool, error) {
+					doc, ferr := detColl.FindId(txCtx, cid)
+					if ferr != nil {
+						return false, nil
+					}
+					if doc == nil {
+						return false, nil
+					}
+					return true, detColl.DeleteId(txCtx, cid)
+				},
+			}
+		}
+		return out
+	}
+
+	failApplies(ctrl, map[string]int{ids[1]: 1})
+	committed, berr := o.ApplyClaimedBatch(f.ctx, buildBatch())
+	require.ErrorContains(t, berr, "disk")
+	assert.Equal(t, 1, committed)
+	assert.Equal(t, []string{ids[0]}, h.appliedIds(0))
+	requireBlocks(t, o, 1)
+	requireNoBlocks(t, o, 2, 3)
+
+	// Failed item's savepoint rolled back its _detached delete and halted later items so strict updates cannot overtake it.
+	_, err = detColl.FindId(f.ctx, ids[0])
+	require.Error(t, err)
+	doc1, err := detColl.FindId(f.ctx, ids[1])
+	require.NoError(t, err)
+	require.NotNil(t, doc1)
+	doc2, err := detColl.FindId(f.ctx, ids[2])
+	require.NoError(t, err)
+	require.NotNil(t, doc2)
+
+	committed, berr = o.ApplyClaimedBatch(f.ctx, buildBatch())
+	require.NoError(t, berr)
+	assert.Equal(t, 2, committed)
+	assert.Equal(t, []string{ids[0], ids[1], ids[2]}, h.appliedIds(0))
+	requireBlocks(t, o, 1, 2, 3)
+}
+
+func TestApplyClaimedBatch_CancelledStepEmitsNoEvent(t *testing.T) {
+	f := newRealFixture(t)
+	ids := f.authorN(4)
+	f.storeEach(ids...)
+	h := newHooks()
+	for _, id := range ids {
+		h.hold[id] = true
+	}
+	ctrl := f.controller()
+	o := f.load(h.config(ctrl))
+	require.Len(t, h.parked, 4)
+
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	items := make([]ClaimedChange, len(h.parked))
+	for i, p := range h.parked {
+		ch, err := NewCodec().Decode(p.raw)
+		require.NoError(t, err)
+		ch.SpaceId, ch.ObjectId, ch.ChangeId = p.env.SpaceId, p.env.ObjectId, p.env.ChangeId
+		ch.AddSeq, ch.VersionId, ch.Timestamp = p.env.AddSeq, p.env.VersionId, p.env.Timestamp
+		idx := i
+		items[i] = ClaimedChange{
+			Change: ch,
+			ClaimInTx: func(context.Context) (bool, error) {
+				if idx == 2 {
+					cancel()
+					return false, context.Canceled
+				}
+				return true, nil
+			},
+		}
+	}
+
+	committed, err := o.ApplyClaimedBatch(ctx, items)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 2, committed)
+	assert.Equal(t, []string{ids[0], ids[1]}, h.appliedIds(0), "cancelled step and remaining steps emit no AfterApply event")
+	requireBlocks(t, o, 1, 2)
+	requireNoBlocks(t, o, 3, 4)
+}
+
+var errInjectedTopCommit = errors.New("object: injected top-level commit failure")
+
+type failCommitDB struct {
+	anystore.DB
+	mu    sync.Mutex
+	depth int
+	armed bool
+}
+
+func (d *failCommitDB) setArmed(v bool) {
+	d.mu.Lock()
+	d.armed = v
+	d.mu.Unlock()
+}
+
+type failCommitTx struct {
+	anystore.WriteTx
+	db   *failCommitDB
+	fail bool
+	done bool
+}
+
+func (d *failCommitDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
+	tx, err := d.DB.WriteTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	top := d.depth == 0
+	d.depth++
+	fail := top && d.armed
+	if fail {
+		d.armed = false
+	}
+	d.mu.Unlock()
+	return &failCommitTx{WriteTx: tx, db: d, fail: fail}, nil
+}
+
+func (t *failCommitTx) finishOnce() {
+	if !t.done {
+		t.done = true
+		t.db.mu.Lock()
+		t.db.depth--
+		t.db.mu.Unlock()
+	}
+}
+
+func (t *failCommitTx) Commit() error {
+	t.finishOnce()
+	if t.fail {
+		_ = t.WriteTx.Rollback()
+		return errInjectedTopCommit
+	}
+	return t.WriteTx.Commit()
+}
+
+func (t *failCommitTx) Rollback() error {
+	t.finishOnce()
+	return t.WriteTx.Rollback()
+}
+
+func TestReplayAndClaimedBatch_FailedCommitNotifiesNothing(t *testing.T) {
+	f := newRealFixture(t)
+	fdb := &failCommitDB{DB: f.sdkDB}
+	f.sdkDB = fdb
+	ids := f.authorN(4)
+	f.store(ids...)
+
+	h := newHooks()
+	h.hold[ids[1]] = true
+	var parkedIds []string
+	cfg := h.config(f.controller())
+	baseGate := cfg.Gate
+	cfg.Gate = func(ctx context.Context, ch *crdt.Change, raw []byte) (GateVerdict, error) {
+		v, err := baseGate(ctx, ch, raw)
+		if v.Park {
+			cid := ch.ChangeId
+			v.OnParked = func(context.Context) { parkedIds = append(parkedIds, cid) }
+		}
+		return v, err
+	}
+	o := f.open(cfg)
+
+	fdb.setArmed(true)
+	require.ErrorIs(t, o.ColdRestore(f.ctx), errInjectedTopCommit)
+	assert.Empty(t, h.appliedIds(0))
+	assert.Empty(t, parkedIds)
+	assert.Equal(t, uint64(0), o.Controller().MaxAddSeq())
+	requireNoBlocks(t, o, 1, 2, 3, 4)
+
+	h.parked = nil
+	require.NoError(t, o.ColdRestore(f.ctx))
+	assert.Equal(t, []string{ids[0], ids[2], ids[3]}, h.appliedIds(0))
+	assert.Equal(t, []string{ids[1]}, parkedIds)
+	requireBlocks(t, o, 1, 3, 4)
+
+	// ApplyClaimedBatch also withholds AfterApply and rolls back state on top-level commit failure.
+	require.Len(t, h.parked, 1)
+	p := h.parked[0]
+	ch, err := NewCodec().Decode(p.raw)
+	require.NoError(t, err)
+	ch.SpaceId, ch.ObjectId, ch.ChangeId = p.env.SpaceId, p.env.ObjectId, p.env.ChangeId
+	ch.AddSeq, ch.VersionId, ch.Timestamp = p.env.AddSeq, p.env.VersionId, p.env.Timestamp
+	claimed := []ClaimedChange{{Change: ch}}
+	fdb.setArmed(true)
+	n, err := o.ApplyClaimedBatch(f.ctx, claimed)
+	require.Error(t, err)
+	assert.Equal(t, 0, n)
+	assert.Equal(t, []string{ids[0], ids[2], ids[3]}, h.appliedIds(0))
+	requireNoBlocks(t, o, 2)
+
+	n, err = o.ApplyClaimedBatch(f.ctx, claimed)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, []string{ids[0], ids[2], ids[3], ids[1]}, h.appliedIds(0))
+	requireBlocks(t, o, 1, 2, 3, 4)
 }

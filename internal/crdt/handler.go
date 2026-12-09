@@ -116,8 +116,9 @@ type Sibling struct {
 // reads/writes); sibling writes execute as separate UpsertIds in the same
 // transaction after the outer Modify returns.
 type Sink struct {
-	derived []Op
-	sibling []Sibling
+	derived  []Op
+	sibling  []Sibling
+	rejected []OpRejection
 }
 
 // Derive queues an op to apply on the same record, in the same Modify
@@ -164,7 +165,12 @@ func (s *Sink) HasProjectedOnce(dataset string) bool {
 	return false
 }
 
-// reset clears both slices for pool reuse without releasing capacity.
+// RejectOp records a per-op rejection during BeforeCreate while allowing remaining ops on the record to apply.
+func (s *Sink) RejectOp(opIndex int, err error) {
+	s.rejected = append(s.rejected, OpRejection{OpIndex: opIndex, Err: err})
+}
+
+// reset clears slices for pool reuse without releasing capacity.
 func (s *Sink) reset() {
 	for i := range s.derived {
 		s.derived[i] = Op{}
@@ -174,6 +180,10 @@ func (s *Sink) reset() {
 		s.sibling[i] = Sibling{}
 	}
 	s.sibling = s.sibling[:0]
+	for i := range s.rejected {
+		s.rejected[i] = OpRejection{}
+	}
+	s.rejected = s.rejected[:0]
 }
 
 // Handler is the lifecycle behavior for one dataset. Hooks fire inside
@@ -212,10 +222,9 @@ type TombstoneAbsorber interface {
 // ObjectStamper is an optional interface for the handler of a SHARED
 // dataset (row id = ObjectId, see SharedCollections). StampObject runs
 // once per applied synced change on any OTHER dataset of the same
-// object — inside the apply tx, after the change's records landed, and
-// only when the change wrote something: a record materialized, an op
-// applied, or a tombstone was written (a fully rejected change stamps
-// nothing, matching the handler's own BeforeModify gate). Ops queued
+// object — inside the apply tx, after the change's records ran, and
+// whenever at least one record created, deleted, or had an op accepted
+// by BeforeModify (a fully rejected change stamps nothing). Ops queued
 // on sink via Derive/DeriveOnce are applied to the object's row in the
 // stamper's dataset with the triggering change's VersionId, so the row
 // carries the "object changed" marks (modifiedAt / modifiedBy) that

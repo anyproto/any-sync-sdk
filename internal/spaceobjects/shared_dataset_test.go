@@ -2,6 +2,7 @@ package spaceobjects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -11,15 +12,21 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/handler"
+	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
+	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/subscribe"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // sharedDatasetStore boots a store whose catalog holds one shared
@@ -467,4 +474,382 @@ func TestSharedDataset_RegistrationVersion(t *testing.T) {
 	c2, err := store.newController(ctx, "obj2")
 	require.NoError(t, err)
 	assert.Empty(t, c2.StaleDatasets())
+}
+
+func TestSharedDataset_PurgeDeleteEventCarriesApplySeq(t *testing.T) {
+	ctx, store, samples, _ := sharedDatasetStore(t)
+	require.NoError(t, store.EnsureApplySeq(ctx))
+	epoch, err := store.Generation(ctx)
+	require.NoError(t, err)
+
+	c1, err := store.newController(ctx, "obj1")
+	require.NoError(t, err)
+	writeTitle(t, ctx, c1, "obj1", samples, "r1", "v1", "one")
+
+	coll, err := store.keyedCollection(ctx, samples)
+	require.NoError(t, err)
+	sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+
+	require.NoError(t, store.purgeObject(ctx, "obj1"))
+	ev, err := sub.Events().WaitOne(ctx)
+	require.NoError(t, err)
+	require.Len(t, ev.Removed, 1)
+	assert.Equal(t, "obj1/r1", ev.Removed[0].Id)
+	assert.Greater(t, ev.ApplySeq, uint64(0), "keyed shared-dataset purge notice must carry non-zero ApplySeq")
+	assert.Equal(t, epoch, ev.StoreEpoch)
+}
+
+func TestGeneration_RefreshesAfterPurgeSpaceMeta(t *testing.T) {
+	ctx, store, _, _ := sharedDatasetStore(t)
+	gen1, err := store.Generation(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, gen1)
+	assert.Equal(t, gen1, store.CachedStoreEpoch())
+
+	metaColl, err := store.metaCollection(ctx)
+	require.NoError(t, err)
+	require.NoError(t, crdt.PurgeSpaceMeta(ctx, metaColl, store.spaceId, nil))
+
+	gen2, err := store.Generation(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, gen2)
+	assert.NotEqual(t, gen1, gen2, "Generation must mint a new epoch after PurgeSpaceMeta")
+	assert.Equal(t, gen2, store.CachedStoreEpoch())
+}
+
+func TestSharedDataset_PurgeAndReconcileKeyedRemovalAboveSnapshotWatermark(t *testing.T) {
+	snapshotObj1 := func(t *testing.T, ctx context.Context, store *Store, dataset string) (uint64, int) {
+		t.Helper()
+		coll, err := store.keyedCollection(ctx, dataset)
+		require.NoError(t, err)
+		tx, err := store.ReadTx(ctx)
+		require.NoError(t, err)
+		defer func() { _ = tx.Commit() }()
+		_, w, err := store.CommittedWatermark(tx.Context())
+		require.NoError(t, err)
+		rows, err := coll.Find(crdt.KeyedRows("obj1")).Count(tx.Context())
+		require.NoError(t, err)
+		return w, rows
+	}
+
+	waitEv := func(t *testing.T, sub *subscribe.Sub) space.SubscriptionEvent {
+		t.Helper()
+		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ev, werr := sub.Events().WaitOne(wctx)
+		require.NoError(t, werr)
+		return ev
+	}
+
+	t.Run("purge_window", func(t *testing.T) {
+		ctx, store, samples, _ := sharedDatasetStore(t)
+		require.NoError(t, store.EnsureApplySeq(ctx))
+		c1, err := store.newController(ctx, "obj1")
+		require.NoError(t, err)
+		writeTitle(t, ctx, c1, "obj1", samples, "r1", "v1", "one")
+
+		coll, err := store.keyedCollection(ctx, samples)
+		require.NoError(t, err)
+		sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+		// Clear cached StoreEpoch so eventStoreEpoch exercises its Generation(ctx) fallback.
+		store.storeEpoch.Store("")
+
+		var liveFeed []ObjectChange
+		cancelFeed := store.SubscribeChanges(func(oc ObjectChange) { liveFeed = append(liveFeed, oc) })
+		defer cancelFeed()
+
+		var snapW uint64
+		var snapRows int
+		store.SetPurgeHook(func(hctx context.Context, objectId string) {
+			if objectId == "obj1" && snapRows == 0 {
+				snapW, snapRows = snapshotObj1(t, hctx, store, samples)
+			}
+		})
+		require.NoError(t, store.purgeObject(ctx, "obj1"))
+		require.Equal(t, 1, snapRows)
+
+		ev := waitEv(t, sub)
+		require.Len(t, ev.Removed, 1)
+		assert.Greater(t, ev.ApplySeq, snapW, "keyed removal must carry ApplySeq strictly above mid-purge snapshot watermark")
+		assert.NotEmpty(t, ev.StoreEpoch)
+
+		metaColl, err := store.metaCollection(ctx)
+		require.NoError(t, err)
+		metaRow, ok, err := crdt.ReadMetaRow(ctx, metaColl, "obj1")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.Equal(t, ev.ApplySeq, metaRow.MaxApplySeq, "_meta.as must match final keyed removal sequence")
+		require.Len(t, liveFeed, 1)
+		assert.Equal(t, ev.ApplySeq, liveFeed[0].ApplySeq)
+		pulled, err := store.ChangedObjects(ctx, liveFeed[0].ApplySeq, 0)
+		require.NoError(t, err)
+		assert.Empty(t, pulled, "consumer at live deletion sequence must not pull a duplicate deletion")
+	})
+
+	t.Run("reconcile_after_interrupted_reclaim", func(t *testing.T) {
+		ctx, store, samples, _ := sharedDatasetStore(t)
+		require.NoError(t, store.EnsureApplySeq(ctx))
+		c1, err := store.newController(ctx, "obj1")
+		require.NoError(t, err)
+		writeTitle(t, ctx, c1, "obj1", samples, "r1", "v1", "one")
+
+		shared, err := store.SharedObjects(ctx)
+		require.NoError(t, err)
+		metaColl, err := store.metaCollection(ctx)
+		require.NoError(t, err)
+		tx, err := store.db.WriteTx(ctx)
+		require.NoError(t, err)
+		_, err = store.purgeRowInTx(tx.Context(), shared, metaColl, "obj1")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+
+		snapW, snapRows := snapshotObj1(t, ctx, store, samples)
+		require.Equal(t, 1, snapRows)
+		coll, err := store.keyedCollection(ctx, samples)
+		require.NoError(t, err)
+		sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+
+		require.NoError(t, store.PurgeObjects(ctx, []string{"obj1"}))
+		ev := waitEv(t, sub)
+		require.Len(t, ev.Removed, 1)
+		assert.Greater(t, ev.ApplySeq, snapW, "reconcile keyed removal must carry ApplySeq strictly above snapshot watermark")
+		assert.NotEmpty(t, ev.StoreEpoch)
+	})
+
+	t.Run("reindex_wipe", func(t *testing.T) {
+		ctx, store, samples, _ := sharedDatasetStore(t)
+		require.NoError(t, store.EnsureApplySeq(ctx))
+		c1, err := store.newController(ctx, "obj1")
+		require.NoError(t, err)
+		writeTitle(t, ctx, c1, "obj1", samples, "r1", "v1", "one")
+
+		snapW, snapRows := snapshotObj1(t, ctx, store, samples)
+		require.Equal(t, 1, snapRows)
+		coll, err := store.keyedCollection(ctx, samples)
+		require.NoError(t, err)
+		sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
+
+		_, err = store.wipeMaterializedForReindex(ctx, "obj1", c1)
+		require.NoError(t, err)
+		ev := waitEv(t, sub)
+		require.Len(t, ev.Removed, 1)
+		assert.Greater(t, ev.ApplySeq, snapW, "reindex wipe keyed removal must carry non-zero ApplySeq above snapshot watermark")
+		assert.NotEmpty(t, ev.StoreEpoch)
+	})
+}
+
+func TestReadTracking_ZeroLandedSelfFrontierAdvancesStateSeq(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, t.TempDir()+"/readseq.db", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	tracked := []handler.Type{{Id: "t", Name: "T", Datasets: []handler.Dataset{{
+		Name: "msgs", DataVersion: "msgs-v1", Handler: handler.DefaultHandler{}, Schema: handler.Schema{Dynamic: true},
+		ReadTracking: &handler.ReadTracking{
+			Classify: func(*handler.ChangeCtx, *handler.RecordChange) handler.ReadClassification {
+				return handler.ReadClassification{Track: true, Tags: []string{"m"}}
+			},
+		},
+	}}}}
+	s := NewStore(StoreConfig{App: &anysyncx.App{}, DB: db, SpaceId: "spaceA", ExtTypes: tracked})
+	t.Cleanup(func() { _ = s.Close() })
+	s.selfIdentity = "self"
+	require.NoError(t, s.EnsureApplySeq(ctx))
+	ctrl, err := s.newController(ctx, "obj")
+	require.NoError(t, err)
+
+	a := &anyenc.Arena{}
+	apply := func(changeId, creator string, ver crdt.VersionId, prev ...string) crdt.ApplyResult {
+		res, aerr := ctrl.ApplyChangeWithResult(ctx, crdt.Change{
+			ObjectId: "obj", Dataset: "msgs", ChangeId: changeId, VersionId: ver, Creator: creator, DataVersion: "msgs-v1",
+			PrevIds: prev, Route: crdt.RouteSynced,
+			Records: []crdt.RecordChange{{Id: "r1", Upsert: len(prev) == 0, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"text"}, Payload: a.NewString(changeId)}}}},
+		})
+		require.NoError(t, aerr)
+		return res
+	}
+
+	res1 := apply("c1", "self", "v5")
+	require.NotZero(t, res1.ApplySeq)
+	rows, err := s.ReadState().ChangedSince(ctx, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	seq1 := rows[0].StateSeq
+
+	// Zero-landed self change advances the frontier and allocates a fresh StateSeq.
+	res2 := apply("c2", "self", "v2", "c1")
+	assert.Zero(t, res2.ApplySeq)
+	rows, err = s.ReadState().ChangedSince(ctx, seq1, 0)
+	require.NoError(t, err)
+	assert.Len(t, rows, 1)
+
+	// Zero-landed remote change creates no unread entry.
+	res3 := apply("c3", "peer", "v1", "c2")
+	assert.Zero(t, res3.ApplySeq)
+	entries, _, err := s.ReadState().UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestDrain_FailedStepPreservesStrictUpdateOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		midDS string
+	}{
+		{"catalog_split_subgroups", typetype.DatasetDefs},
+		{"single_subgroup", "blocks"},
+		{"row_by_row_after_decode_failure", "blocks"},
+		{"row_by_row_after_unknown_dataset", "ghost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "drain.db"), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+
+			store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+			t.Cleanup(func() { _ = store.Close() })
+			ctrl, err := crdt.NewController(ctx, "obj1", db,
+				crdt.HandlerReg{Name: "blocks", Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}},
+				crdt.HandlerReg{Name: typetype.DatasetDefs, Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}},
+			)
+			require.NoError(t, err)
+			failed := false
+			ctrl.SetApplyHook(func(_ context.Context, ch *crdt.Change, _ []string, _ *crdt.ApplyResult) error {
+				if ch.ChangeId == "c0" && !failed {
+					failed = true
+					return errors.New("injected transient error")
+				}
+				return nil
+			})
+			_ = store.cache.Close()
+			store.cache = ocache.New(func(_ context.Context, objectId string) (ocache.Object, error) {
+				return object.New(object.Config{SpaceId: "spaceA", Controller: ctrl},
+					func(updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
+						return &closableStubTree{stubTree{id: objectId}}, nil
+					})
+			})
+
+			type parkedSpec struct {
+				cid, ord, ds, recId string
+				upsert              bool
+				val                 string
+			}
+			a := &anyenc.Arena{}
+			parkOne := func(p parkedSpec) {
+				ch := crdt.Change{Dataset: p.ds, DataVersion: "v1", Records: []crdt.RecordChange{{
+					Id: p.recId, Upsert: p.upsert, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"name"}, Payload: a.NewString(p.val)}},
+				}}}
+				raw, eerr := object.NewCodec().Encode(&ch)
+				require.NoError(t, eerr)
+				require.NoError(t, store.Park(ctx, DetachedRow{
+					ChangeId: p.cid, SpaceId: "spaceA", ObjectId: "obj1", AddSeq: 1, OrderId: p.ord, Payload: raw,
+				}))
+			}
+			parkOne(parkedSpec{"c0", "!!00001", "blocks", "r1", true, "x"})
+			parkOne(parkedSpec{"c1", "!!00002", tc.midDS, "r9", true, "z"})
+			parkOne(parkedSpec{"c2", "!!00003", "blocks", "r1", false, "y"})
+			if tc.name == "row_by_row_after_decode_failure" {
+				require.NoError(t, store.Park(ctx, DetachedRow{
+					ChangeId: "c3", SpaceId: "spaceA", ObjectId: "obj1", AddSeq: 1, OrderId: "!!00004", Payload: []byte{0xff, 0xfe, 0x01},
+				}))
+			}
+
+			require.NoError(t, store.Drain(ctx))
+			if tc.name == "row_by_row_after_unknown_dataset" {
+				require.NoError(t, store.Unpark(ctx, "c1"))
+			}
+			require.NoError(t, store.Drain(ctx))
+
+			coll, err := db.OpenCollection(ctx, "obj1_blocks")
+			require.NoError(t, err)
+			doc, err := coll.FindId(ctx, "r1")
+			require.NoError(t, err)
+			assert.Equal(t, "y", doc.Value().GetString("name"))
+		})
+	}
+}
+
+func TestPurgeObjects_MultiChunkKeyedRowsAndAscendingDeletionOrder(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "batch_purge.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedSharedDatasetDefs(t, ctx, db, catTypeId, "samples", "a")
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	t.Cleanup(func() { _ = store.Close() })
+	require.NoError(t, store.EnsureApplySeq(ctx))
+
+	dsName := types.CollectionName(catTypeId, "samples")
+	keyedColl, err := store.keyedCollection(ctx, dsName)
+	require.NoError(t, err)
+	objColl, err := store.SharedObjects(ctx)
+	require.NoError(t, err)
+
+	a := &anyenc.Arena{}
+	for _, id := range []string{"obj1", "obj2", "obj3"} {
+		a.Reset()
+		doc := a.NewObject()
+		doc.Set(crdt.IdField, a.NewString(id))
+		require.NoError(t, objColl.Insert(ctx, doc))
+	}
+
+	insertKeyed := func(objectId string, n int) {
+		if n == 0 {
+			return
+		}
+		tx, terr := db.WriteTx(ctx)
+		require.NoError(t, terr)
+		for i := 0; i < n; i++ {
+			a.Reset()
+			doc := a.NewObject()
+			doc.Set(crdt.IdField, a.NewString(fmt.Sprintf("%s/r%d", objectId, i)))
+			doc.Set(crdt.ObjectIdField, a.NewString(objectId))
+			require.NoError(t, keyedColl.Insert(tx.Context(), doc))
+		}
+		require.NoError(t, tx.Commit())
+	}
+	// obj1 has 2 keyed rows (1 chunk), obj2 has keyedPurgeChunk+1 rows (2 chunks), obj3 has 0 keyed rows.
+	insertKeyed("obj1", 2)
+	insertKeyed("obj2", keyedPurgeChunk+1)
+
+	var live []ObjectChange
+	cancel := store.SubscribeChanges(func(ev ObjectChange) {
+		live = append(live, ev)
+	})
+	defer cancel()
+
+	require.NoError(t, store.PurgeObjects(ctx, []string{"obj1", "obj2", "obj3"}))
+	require.Len(t, live, 3)
+
+	// Live events must arrive in strictly ascending ApplySeq order: obj3 (no keyed rows), then obj1 (1 chunk), then obj2 (2nd chunk).
+	assert.Equal(t, "obj3", live[0].ObjectId)
+	assert.Equal(t, "obj1", live[1].ObjectId)
+	assert.Equal(t, "obj2", live[2].ObjectId)
+	assert.Less(t, live[0].ApplySeq, live[1].ApplySeq)
+	assert.Less(t, live[1].ApplySeq+1, live[2].ApplySeq, "obj2 must carry the highest chunk sequence, not the first chunk's")
+
+	metaColl, err := store.metaCollection(ctx)
+	require.NoError(t, err)
+	for _, ev := range live {
+		assert.True(t, ev.Deleted)
+		row, ok, rerr := crdt.ReadMetaRow(ctx, metaColl, ev.ObjectId)
+		require.NoError(t, rerr)
+		require.True(t, ok)
+		assert.Equal(t, row.MaxApplySeq, ev.ApplySeq, ev.ObjectId)
+	}
+
+	// Cursor after each live event catches every remaining deletion and never re-pulls an already-delivered one.
+	for i, ev := range live {
+		pulled, cerr := store.ChangedObjects(ctx, ev.ApplySeq, 0)
+		require.NoError(t, cerr)
+		require.Len(t, pulled, len(live)-1-i)
+		for j, p := range pulled {
+			assert.Equal(t, live[i+1+j].ObjectId, p.ObjectId)
+			assert.Equal(t, live[i+1+j].ApplySeq, p.ApplySeq)
+		}
+	}
 }

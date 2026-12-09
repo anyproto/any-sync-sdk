@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -91,14 +92,16 @@ type PlaintextSpec struct {
 
 // Object binds one any-sync object tree to one crdt.Controller; all apply and write paths serialize under tree.Lock.
 type Object struct {
-	signKey     crypto.PrivKey
-	codec       *Codec
-	alloc       *VersionAllocator
-	ctrl        *crdt.Controller
-	spaceId     string
-	gate        ApplyGate
-	afterApply  AfterApply
-	afterReplay AfterReplay
+	signKey       crypto.PrivKey
+	codec         *Codec
+	alloc         *VersionAllocator
+	ctrl          *crdt.Controller
+	spaceId       string
+	gate          ApplyGate
+	warmGate      func(ctx context.Context, ch *crdt.Change)
+	catalogChange func(dataset string) bool
+	afterApply    AfterApply
+	afterReplay   AfterReplay
 	// replaying is true while replayLocked iterates a batch. Read by
 	// the AfterApply hook (same lock) to tell a bulk replay from a
 	// single local write. See Replaying.
@@ -147,12 +150,14 @@ type Object struct {
 // Config carries the dependencies object.New wires onto a new
 // Object. Gate and AfterApply are optional (nil = disabled).
 type Config struct {
-	SpaceId    string
-	SignKey    crypto.PrivKey
-	Controller *crdt.Controller
-	Allocator  *VersionAllocator
-	Gate       ApplyGate
-	AfterApply AfterApply
+	SpaceId       string
+	SignKey       crypto.PrivKey
+	Controller    *crdt.Controller
+	Allocator     *VersionAllocator
+	Gate          ApplyGate
+	WarmGate      func(ctx context.Context, ch *crdt.Change)
+	CatalogChange func(dataset string) bool
+	AfterApply    AfterApply
 	// AfterReplay runs once per replay batch after its applies (see
 	// the AfterReplay type). Optional.
 	AfterReplay AfterReplay
@@ -212,6 +217,8 @@ func New(cfg Config, treeFunc TreeFunc) (*Object, error) {
 		ctrl:           cfg.Controller,
 		spaceId:        cfg.SpaceId,
 		gate:           cfg.Gate,
+		warmGate:       cfg.WarmGate,
+		catalogChange:  cfg.CatalogChange,
 		afterApply:     cfg.AfterApply,
 		afterReplay:    cfg.AfterReplay,
 		applyGap:       cfg.ApplyGap,
@@ -426,6 +433,27 @@ func (o *Object) setListenerNilLocked() {
 	}
 }
 
+// ReplayBatchChunk bounds the number of stored changes replayed per WriteTx chunk.
+const ReplayBatchChunk = 64
+
+type deferredAfterApply struct {
+	ch  crdt.Change
+	res crdt.ApplyResult
+}
+
+func (o *Object) isCatalogChange(dataset string) bool {
+	if o.catalogChange != nil {
+		return o.catalogChange(dataset)
+	}
+	return dataset == "properties" || dataset == "datasets" || dataset == "bundles"
+}
+
+// ClaimedChange pairs a pre-decoded parked Change with its in-transaction _detached claim callback.
+type ClaimedChange struct {
+	Change    crdt.Change
+	ClaimInTx func(txCtx context.Context) (bool, error)
+}
+
 // ApplyDecoded applies a pre-stamped Change to the controller without advancing the replay cursor.
 func (o *Object) ApplyDecoded(ctx context.Context, ch crdt.Change) error {
 	return o.ApplyClaimed(ctx, ch, nil)
@@ -435,20 +463,143 @@ func (o *Object) ApplyDecoded(ctx context.Context, ch crdt.Change) error {
 func (o *Object) ApplyClaimed(ctx context.Context, ch crdt.Change, claimInTx func(txCtx context.Context) (bool, error)) error {
 	o.tree.Lock()
 	defer o.tree.Unlock()
+	_, err := o.applyClaimedLocked(ctx, ClaimedChange{Change: ch, ClaimInTx: claimInTx})
+	return err
+}
+
+func (o *Object) applyClaimedLocked(ctx context.Context, item ClaimedChange) (bool, error) {
 	if o.closed {
-		return ErrClosed
+		return false, ErrClosed
 	}
 	if o.deleted {
-		return ErrDeleted
+		return false, ErrDeleted
 	}
-	if err := checkPlaintextDataset(o.plaintextSpecFor(o.tree), ch.Dataset); err != nil {
-		return err
+	if err := checkPlaintextDataset(o.plaintextSpecFor(o.tree), item.Change.Dataset); err != nil {
+		return false, err
 	}
-	_, _, err := o.applyWithOptionsLocked(ctx, ch, crdt.ApplyOptions{
+	_, applied, err := o.applyWithOptionsLocked(ctx, item.Change, crdt.ApplyOptions{
 		PreserveCursor: true,
-		ClaimInTx:      claimInTx,
+		ClaimInTx:      item.ClaimInTx,
 	})
-	return err
+	return applied, err
+}
+
+// ApplyClaimedBatch applies parked Changes for this object in savepoint-isolated WriteTx chunks under tree.Lock.
+func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (committedTotal int, err error) {
+	o.tree.Lock()
+	defer o.tree.Unlock()
+	if o.closed {
+		return 0, ErrClosed
+	}
+	if o.deleted {
+		return 0, ErrDeleted
+	}
+	if len(items) == 0 {
+		return 0, nil
+	}
+	spec := o.plaintextSpecFor(o.tree)
+	for start := 0; start < len(items); {
+		end := min(start+ReplayBatchChunk, len(items))
+		actualEnd := start
+		for actualEnd < end {
+			actualEnd++
+			if o.isCatalogChange(items[actualEnd-1].Change.Dataset) {
+				break
+			}
+		}
+		if actualEnd-start == 1 {
+			applied, cErr := o.applyClaimedLocked(ctx, items[start])
+			switch {
+			case cErr == nil:
+				if applied {
+					committedTotal++
+				}
+			case errors.Is(cErr, crdt.ErrInvalidChange):
+				if items[start].ClaimInTx != nil {
+					if cerr := o.ctrl.AdvanceCursor(ctx, crdt.CursorPos{
+						MaxAddSeq: o.ctrl.MaxAddSeq(),
+						Window:    o.ctrl.ReplayWindow(),
+					}, func(txCtx context.Context) error {
+						_, cerr := items[start].ClaimInTx(txCtx)
+						return cerr
+					}); cerr != nil {
+						return committedTotal, cerr
+					}
+				}
+			default:
+				return committedTotal, cErr
+			}
+			start = actualEnd
+			continue
+		}
+		chunk := make([]ClaimedChange, actualEnd-start)
+		for i := range chunk {
+			chunk[i] = items[start+i]
+			o.stampObjectMeta(&chunk[i].Change)
+		}
+		var deferred []deferredAfterApply
+		chunkApplied := 0
+		committed, batchErr := o.ctrl.RunBatch(ctx, func(step func(crdt.BatchStepFn) error) error {
+			for i := range chunk {
+				var (
+					stepApply  *deferredAfterApply
+					didApplyIt bool
+				)
+				sErr := step(func(stepCtx context.Context) error {
+					ch := chunk[i].Change
+					if ch.VersionId == "" {
+						return errors.New("object: ApplyClaimedBatch requires pre-stamped VersionId")
+					}
+					if pErr := checkPlaintextDataset(spec, ch.Dataset); pErr != nil {
+						return pErr
+					}
+					res, applied, aErr := o.ctrl.ApplyChangeWithOptions(stepCtx, ch, crdt.ApplyOptions{
+						PreserveCursor: true,
+						ClaimInTx:      chunk[i].ClaimInTx,
+					})
+					if errors.Is(aErr, crdt.ErrInvalidChange) {
+						if chunk[i].ClaimInTx != nil {
+							_, cerr := chunk[i].ClaimInTx(stepCtx)
+							return cerr
+						}
+						return nil
+					}
+					if aErr != nil {
+						return aErr
+					}
+					if applied {
+						didApplyIt = true
+						if o.afterApply != nil {
+							stepApply = &deferredAfterApply{ch: ch, res: res}
+						}
+					}
+					return nil
+				})
+				if sErr != nil {
+					return sErr
+				}
+				if didApplyIt {
+					chunkApplied++
+				}
+				if stepApply != nil {
+					deferred = append(deferred, *stepApply)
+				}
+			}
+			return nil
+		})
+		if committed > 0 {
+			committedTotal += chunkApplied
+			notifyCtx := context.WithoutCancel(ctx)
+			for i := range deferred {
+				o.afterApply(notifyCtx, o, &deferred[i].ch, &deferred[i].res)
+			}
+		}
+		if batchErr != nil {
+			return committedTotal, batchErr
+		}
+		start = actualEnd
+	}
+	return committedTotal, nil
 }
 
 // applyDecodedLocked is the unified per-change apply primitive.
@@ -614,9 +765,8 @@ type WriteResult struct {
 	ChangeId   string
 	RecordIds  []string
 	Rejections []crdt.OpRejection
-	// ApplySeq is the per-space apply sequence the change stamped on the
-	// records it wrote (their _applySeq).
-	ApplySeq uint64
+	ApplySeq   uint64
+	TraceIds   []string
 }
 
 // LocalWrite applies a CRDT batch as a new tree change. Encodes the
@@ -829,6 +979,7 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		RecordIds:  recordIds,
 		Rejections: applyRes.Rejections,
 		ApplySeq:   applyRes.ApplySeq,
+		TraceIds:   slices.Clone(ch.TraceIds),
 	}, nil
 }
 
@@ -880,6 +1031,7 @@ func (o *Object) localSetLocked(ctx context.Context, ch crdt.Change, keepReindex
 		RecordIds:  recordIds,
 		Rejections: res.Rejections,
 		ApplySeq:   res.ApplySeq,
+		TraceIds:   slices.Clone(ch.TraceIds),
 	}, nil
 }
 
@@ -931,6 +1083,7 @@ func (o *Object) InjectedSet(ctx context.Context, ch crdt.Change) (WriteResult, 
 		RecordIds:  recordIds,
 		Rejections: res.Rejections,
 		ApplySeq:   res.ApplySeq,
+		TraceIds:   slices.Clone(ch.TraceIds),
 	}, nil
 }
 
@@ -1054,14 +1207,17 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 		return true
 	}
 
-	// applyItem processes one item inside a canonical-order window, advancing the cursor to nextPos on apply, park, or permanent skip.
-	applyItem := func(item *replayItem, nextPos crdt.CursorPos) {
-		decoded, decodeErr := o.codec.Decode(item.raw)
+	type preparedItem struct {
+		item      *replayItem
+		nextPos   crdt.CursorPos
+		decoded   crdt.Change
+		decodeErr error
+	}
+
+	prepareReplayItem := func(codec *Codec, item *replayItem, nextPos crdt.CursorPos) preparedItem {
+		decoded, decodeErr := codec.Decode(item.raw)
 		if decodeErr != nil {
-			if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
-				fatalErr = fmt.Errorf("object: skip decode %s: %w", item.changeId, err)
-			}
-			return
+			return preparedItem{item: item, nextPos: nextPos, decodeErr: decodeErr}
 		}
 		decoded.SpaceId = o.spaceId
 		decoded.ObjectId = rootId
@@ -1069,6 +1225,25 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 		decoded.AddSeq = item.addSeq
 		decoded.Timestamp = item.timestamp
 		decoded.VersionId = crdt.VersionId(item.orderId)
+		if checkPlaintextDataset(spec, decoded.Dataset) == nil {
+			o.stampObjectMetaFromTree(&decoded, tree)
+			if o.warmGate != nil {
+				o.warmGate(ctx, &decoded)
+			}
+		}
+		return preparedItem{item: item, nextPos: nextPos, decoded: decoded}
+	}
+
+	// applyPreparedSingle runs one prepared item in its own WriteTx (single-change fast path and batch fallback).
+	applyPreparedSingle := func(prep preparedItem) {
+		item, nextPos := prep.item, prep.nextPos
+		if prep.decodeErr != nil {
+			if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
+				fatalErr = fmt.Errorf("object: skip decode %s: %w", item.changeId, err)
+			}
+			return
+		}
+		decoded := prep.decoded
 		if err := checkPlaintextDataset(spec, decoded.Dataset); err != nil {
 			log.Warn("skipping inbound change on plaintext object",
 				zap.String("objectId", rootId),
@@ -1079,7 +1254,6 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 			}
 			return
 		}
-		o.stampObjectMetaFromTree(&decoded, tree)
 
 		var verdict GateVerdict
 		if o.gate != nil {
@@ -1107,10 +1281,15 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 			}
 		}
 
-		if _, _, applyErr := o.applyWithOptionsLocked(ctx, decoded, crdt.ApplyOptions{
+		if decoded.VersionId == "" {
+			fatalErr = fmt.Errorf("object: apply %s: empty VersionId", item.changeId)
+			return
+		}
+		res, didApply, applyErr := o.ctrl.ApplyChangeWithOptions(ctx, decoded, crdt.ApplyOptions{
 			Cursor:       &nextPos,
 			BeforeMetaTx: verdict.BeforeApplyTx,
-		}); applyErr != nil {
+		})
+		if applyErr != nil {
 			if errors.Is(applyErr, crdt.ErrInvalidChange) {
 				log.Warn("skipping invalid inbound change",
 					zap.String("objectId", rootId),
@@ -1125,6 +1304,9 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 			fatalErr = fmt.Errorf("object: apply %s: %w", item.changeId, applyErr)
 			return
 		}
+		if didApply && o.afterApply != nil {
+			o.afterApply(context.WithoutCancel(ctx), o, &decoded, &res)
+		}
 		applied++
 	}
 
@@ -1135,10 +1317,8 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 		incomplete bool
 	}
 
-	applyWindow := func(items []*replayItem, spec windowSpec) {
-		if len(items) == 0 {
-			return
-		}
+	computeWindowPositions := func(items []*replayItem, wspec windowSpec) []crdt.CursorPos {
+		positions := make([]crdt.CursorPos, len(items))
 		sufMin := make([]uint64, len(items))
 		sufMin[len(items)-1] = items[len(items)-1].addSeq
 		for i := len(items) - 2; i >= 0; i-- {
@@ -1148,42 +1328,192 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) e
 				sufMin[i] = sufMin[i+1]
 			}
 		}
-		maxDone := spec.baseSeq
-		if spec.resumed {
-			maxDone = spec.targetSeq
+		maxDone := wspec.baseSeq
+		if wspec.resumed {
+			maxDone = wspec.targetSeq
 		}
 		for i, item := range items {
-			if fatalErr != nil {
-				return
-			}
-			items[i] = nil
 			if item.addSeq > maxDone {
 				maxDone = item.addSeq
 			}
-			var nextPos crdt.CursorPos
 			switch {
-			case i == len(items)-1 && !spec.incomplete:
-				nextPos = crdt.CursorPos{MaxAddSeq: spec.targetSeq}
+			case i == len(items)-1 && !wspec.incomplete:
+				positions[i] = crdt.CursorPos{MaxAddSeq: wspec.targetSeq}
 			case i < len(items)-1:
-				completed := spec.baseSeq
-				if !spec.incomplete && sufMin[i+1] > 0 && sufMin[i+1]-1 > completed {
+				completed := wspec.baseSeq
+				if !wspec.incomplete && sufMin[i+1] > 0 && sufMin[i+1]-1 > completed {
 					completed = sufMin[i+1] - 1
 				}
-				if maxDone <= completed && !spec.incomplete {
-					nextPos = crdt.CursorPos{MaxAddSeq: completed}
+				if maxDone <= completed && !wspec.incomplete {
+					positions[i] = crdt.CursorPos{MaxAddSeq: completed}
 				} else {
-					nextPos = crdt.CursorPos{
+					positions[i] = crdt.CursorPos{
 						MaxAddSeq: completed,
-						Window:    &crdt.ReplayWindow{Target: spec.targetSeq, OrderId: item.orderId},
+						Window:    &crdt.ReplayWindow{Target: wspec.targetSeq, OrderId: item.orderId},
 					}
 				}
 			default:
-				nextPos = crdt.CursorPos{
-					MaxAddSeq: spec.baseSeq,
-					Window:    &crdt.ReplayWindow{Target: spec.targetSeq, OrderId: item.orderId},
+				positions[i] = crdt.CursorPos{
+					MaxAddSeq: wspec.baseSeq,
+					Window:    &crdt.ReplayWindow{Target: wspec.targetSeq, OrderId: item.orderId},
 				}
 			}
-			applyItem(item, nextPos)
+		}
+		return positions
+	}
+
+	applyWindow := func(items []*replayItem, wspec windowSpec) {
+		if len(items) == 0 {
+			return
+		}
+		positions := computeWindowPositions(items, wspec)
+		if len(items) == 1 {
+			prep := prepareReplayItem(o.codec, items[0], positions[0])
+			items[0] = nil
+			applyPreparedSingle(prep)
+			return
+		}
+
+		for start := 0; start < len(items) && fatalErr == nil; {
+			end := min(start+ReplayBatchChunk, len(items))
+			prepared := make([]preparedItem, 0, end-start)
+			chunkCodecs := make([]*Codec, 0, end-start)
+			chunkRawLens := make([]int, 0, end-start)
+			for k := start; k < end; k++ {
+				c := AcquireCodec()
+				p := prepareReplayItem(c, items[k], positions[k])
+				prepared = append(prepared, p)
+				chunkCodecs = append(chunkCodecs, c)
+				chunkRawLens = append(chunkRawLens, len(items[k].raw))
+				if p.decodeErr == nil && o.isCatalogChange(p.decoded.Dataset) {
+					break
+				}
+			}
+			actualEnd := start + len(prepared)
+			if len(prepared) == 1 {
+				items[start] = nil
+				applyPreparedSingle(prepared[0])
+				ReleaseCodec(chunkCodecs[0], chunkRawLens[0])
+				start = actualEnd
+				continue
+			}
+
+			var (
+				deferredApplies []deferredAfterApply
+				deferredParks   []func(context.Context)
+				chunkApplied    int
+			)
+			committed, batchErr := o.ctrl.RunBatch(ctx, func(step func(crdt.BatchStepFn) error) error {
+				for i := range prepared {
+					var (
+						stepApply  *deferredAfterApply
+						stepParked func(context.Context)
+						didApply   bool
+					)
+					sErr := step(func(stepCtx context.Context) error {
+						p := &prepared[i]
+						item, nextPos := p.item, p.nextPos
+						if p.decodeErr != nil {
+							if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); err != nil {
+								return fmt.Errorf("object: skip decode %s: %w", item.changeId, err)
+							}
+							return nil
+						}
+						decoded := p.decoded
+						if checkPlaintextDataset(spec, decoded.Dataset) != nil {
+							log.Warn("skipping inbound change on plaintext object",
+								zap.String("objectId", rootId),
+								zap.String("changeId", item.changeId),
+								zap.String("dataset", decoded.Dataset))
+							if cerr := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); cerr != nil {
+								return fmt.Errorf("object: skip plaintext %s: %w", item.changeId, cerr)
+							}
+							return nil
+						}
+						var verdict GateVerdict
+						if o.gate != nil {
+							var gateErr error
+							verdict, gateErr = o.gate(stepCtx, &decoded, item.raw)
+							if gateErr != nil {
+								return fmt.Errorf("object: gate %s: %w", item.changeId, gateErr)
+							}
+							if verdict.Park {
+								if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, verdict.ParkInTx); err != nil {
+									return fmt.Errorf("object: park %s: %w", item.changeId, err)
+								}
+								stepParked = verdict.OnParked
+								return nil
+							}
+							if verdict.Skip {
+								if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, verdict.BeforeApplyTx); err != nil {
+									return fmt.Errorf("object: skip %s: %w", item.changeId, err)
+								}
+								return nil
+							}
+						}
+						if decoded.VersionId == "" {
+							return fmt.Errorf("object: apply %s: empty VersionId", item.changeId)
+						}
+						res, appliedItem, applyErr := o.ctrl.ApplyChangeWithOptions(stepCtx, decoded, crdt.ApplyOptions{
+							Cursor:       &nextPos,
+							BeforeMetaTx: verdict.BeforeApplyTx,
+						})
+						if applyErr != nil {
+							if errors.Is(applyErr, crdt.ErrInvalidChange) {
+								log.Warn("skipping invalid inbound change",
+									zap.String("objectId", rootId),
+									zap.String("changeId", item.changeId),
+									zap.String("dataset", decoded.Dataset),
+									zap.Error(applyErr))
+								if cerr := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); cerr != nil {
+									return fmt.Errorf("object: skip invalid %s: %w", item.changeId, cerr)
+								}
+								return nil
+							}
+							return fmt.Errorf("object: apply %s: %w", item.changeId, applyErr)
+						}
+						if appliedItem && o.afterApply != nil {
+							stepApply = &deferredAfterApply{ch: decoded, res: res}
+						}
+						didApply = true
+						return nil
+					})
+					if sErr != nil {
+						return sErr
+					}
+					if stepParked != nil {
+						deferredParks = append(deferredParks, stepParked)
+					}
+					if stepApply != nil {
+						deferredApplies = append(deferredApplies, *stepApply)
+					}
+					if didApply {
+						chunkApplied++
+					}
+				}
+				return nil
+			})
+			for k := start; k < start+committed && k < actualEnd; k++ {
+				items[k] = nil
+			}
+			if committed > 0 {
+				applied += chunkApplied
+				for _, onParked := range deferredParks {
+					onParked(ctx)
+				}
+				notifyCtx := context.WithoutCancel(ctx)
+				for i := range deferredApplies {
+					o.afterApply(notifyCtx, o, &deferredApplies[i].ch, &deferredApplies[i].res)
+				}
+			}
+			for i, c := range chunkCodecs {
+				ReleaseCodec(c, chunkRawLens[i])
+			}
+			if batchErr != nil {
+				fatalErr = batchErr
+				break
+			}
+			start = actualEnd
 		}
 	}
 

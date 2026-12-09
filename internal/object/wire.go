@@ -6,6 +6,7 @@ package object
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 
@@ -68,8 +69,27 @@ type Codec struct {
 	scratch []byte
 }
 
+const maxPooledCodecRawLen = 32 << 10
+
+var codecPool = sync.Pool{
+	New: func() any { return NewCodec() },
+}
+
 // NewCodec returns a fresh codec.
 func NewCodec() *Codec { return &Codec{} }
+
+// AcquireCodec borrows a reusable Codec from the package pool.
+func AcquireCodec() *Codec {
+	return codecPool.Get().(*Codec)
+}
+
+// ReleaseCodec returns c to the package pool when rawLen is within the pooled size cap.
+func ReleaseCodec(c *Codec, rawLen int) {
+	if c == nil || rawLen > maxPooledCodecRawLen || cap(c.scratch) > maxPooledCodecRawLen {
+		return
+	}
+	codecPool.Put(c)
+}
 
 // Encode serialises the caller-supplied portion of a Change into
 // wire bytes. Reuses the codec's arena across calls.

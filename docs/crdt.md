@@ -69,12 +69,12 @@ Client workflow:
 
 1. `Query(objectId, dataset).Filter(...).Sort(...).Limit(n).Subscribe(ctx,
    opts)` is a windowed live query returning `*QueryResult{Initial, Total,
-   Sub}`; live deltas arrive on `Sub.Events()`. `Snapshot(ctx, opts)` returns
-   the same shape once.
+   HasNext, ApplySeq, StoreEpoch, Sub}`; live deltas arrive on `Sub.Events()`.
+   `Snapshot(ctx, opts)` returns the same shape once.
 2. `Modify(ctx, ModifyBatch)` → `ModifyResult{VersionId, ChangeId, RecordIds,
-   Rejections, ApplySeq}`: one batch of ops, one versionId. A record whose
-   only op is `OpDelete` is tombstoned by the same change, so one batch can
-   create, update and delete atomically.
+   Rejections, ApplySeq, StoreEpoch, TraceIds}`: one batch of ops, one versionId.
+   A record whose only op is `OpDelete` is tombstoned by the same change, so
+   one batch can create, update and delete atomically.
 3. `Delete(ctx, DeleteBatch)` writes sticky tombstones.
 
 ### Conditional writes
@@ -84,9 +84,13 @@ its `(ObjectId, Dataset)`, tombstones included, carries an `_applySeq` above
 the given value — the highest `_applySeq` the caller read. The check runs
 under the object's write lock, which every local write and every synced
 apply takes, so nothing lands between it and the write. A dataset that
-changed is `ErrPreconditionFailed` with nothing written. `ModifyResult.ApplySeq`
-is the `_applySeq` the write stamped, the value for the next conditional
-write against its result. Otherwise take the value from a read that includes
+changed is `ErrPreconditionFailed` with nothing written. When non-zero,
+`ModifyResult.ApplySeq` is the `_applySeq` the write allocated — the value for
+the next conditional write against its result; when `ModifyResult.ApplySeq == 0`
+(nothing mutated in storage, including on any shared `objects` row, so the
+dataset's `_applySeq` did not advance), keep the previous `ApplySeq` token
+rather than passing `0`. Otherwise take the value
+from a read that includes
 tombstones (`ProjectionOpts{IncludeDeleted: true}`): `Snapshot` and
 `Subscribe` skip them, so a value read there stays below a later delete's
 stamp. Any apply that stamps a record counts, device-local writes and
@@ -240,10 +244,15 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   window at offset 0 refills from storage when rows leave it, so it
   drifts only when a refill fails; a row the engine cannot read closes
   it at once when no refill can settle it.
-- **Own writes** arrive as events too; callers recognize them by the
-  `VersionId` returned from the write. Per-session suppression is not
-  supported. An event with no `VersionId` is a re-read of storage or an
-  object deletion, never an own write.
+- **Own writes & client reconciliation.** Callers receive their own writes on
+  subscriptions too; never drop whole events by `event.VersionId <= lastVersionId`,
+  because concurrent peer changes and out-of-order replays legitimately land
+  older `VersionId`s on untouched paths. Instead: (1) correlate optimistic
+  writes via `TraceIds` (or `ChangeId` on synced writes), while still applying
+  window side effects; (2) compare `ApplySeq` against snapshot/refill watermarks
+  only when `StoreEpoch` matches (resubscribing if `StoreEpoch` changes); and
+  (3) rebase optimistic field state per path against `record._ver`. See spec
+  §13.6 for the five non-standard event cases.
 - **Ordering.** Events follow apply order; cross-object order is not
   guaranteed.
 

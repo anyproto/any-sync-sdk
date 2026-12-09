@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -14,7 +15,6 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 
 	"github.com/anyproto/any-sync-sdk/internal/anyencx"
-	"github.com/anyproto/any-sync-sdk/internal/crdt"
 )
 
 // querySub is the per-subscription state. Mutated only under
@@ -181,16 +181,18 @@ func (s *querySub) sentinel() *entry {
 // first-touch order, each row's view before the apply and after the
 // records, what the records did to each, and why a refill dropped a row.
 type subPending struct {
-	source     any // Event.Source, handed to the refill
-	order      []string
-	before     map[string]bool
-	mid        map[string]midState // each id's view after the records; nil until a refill starts
-	refilled   bool                // a refill reconciled the held set
-	recs       map[string]*recOutcome
-	gone       map[string]space.RemoveReason // why a refill dropped a held row
-	departed   int                           // held rows that left a window with matches past its edge
-	moved      int                           // held rows whose key grew while the window held an unranked row
-	unreadable int                           // records whose post value could not be read
+	source      any // Event.Source, handed to the refill
+	order       []string
+	before      map[string]bool
+	mid         map[string]midState // each id's view after the records; nil until a refill starts
+	refilled    bool                // a refill reconciled the held set
+	recs        map[string]*recOutcome
+	gone        map[string]space.RemoveReason // why a refill dropped a held row
+	departed    int                           // held rows that left a window with matches past its edge
+	moved       int                           // held rows whose key grew while the window held an unranked row
+	unreadable  int                           // records whose post value could not be read
+	refillSeq   uint64                        // committed applySeq from RefillRead
+	refillEpoch string                        // StoreEpoch from RefillRead
 }
 
 // midState is a row's view after the apply's records, before a refill.
@@ -284,7 +286,7 @@ func (s *querySub) apply(ev Event, postValue PostValueFn) {
 		return
 	}
 
-	own, resync := s.emit(ev.VersionId, &p)
+	own, resync := s.emit(ev, &p)
 	if !s.deliver(own) || !s.deliver(resync) {
 		return
 	}
@@ -307,7 +309,7 @@ func (s *querySub) resync(source any) {
 	}
 	s.refilled()
 	p.refilled = true
-	_, resync := s.emit("", &p)
+	_, resync := s.emit(Event{}, &p)
 	if s.deliver(resync) {
 		s.checkDrift()
 	}
@@ -335,6 +337,7 @@ func (s *querySub) resettleRow(id string, source any) {
 		return
 	}
 	doc, err := read.Lookup(id)
+	refillSeq, refillEpoch := read.ApplySeq, read.StoreEpoch
 	read.Close()
 	if err != nil {
 		s.readFailed(err)
@@ -354,12 +357,13 @@ func (s *querySub) resettleRow(id string, source any) {
 		return
 	}
 	p := newPending(source)
+	p.refillSeq, p.refillEpoch = refillSeq, refillEpoch
 	p.beginRefill(s)
 	p.touch(id, true)
 	p.gone = map[string]space.RemoveReason{id: reason}
 	s.removeEntry(s.entries[id])
 	p.refilled = true
-	_, resync := s.emit("", &p)
+	_, resync := s.emit(Event{}, &p)
 	s.deliver(resync)
 }
 
@@ -529,11 +533,17 @@ func (s *querySub) ranks() bool {
 	return s.windowed() && s.canRefill() && !s.complete
 }
 
-// emit builds the change's own event (each id's transition from before
-// the apply to after its records, with ops) and the refill's resync
-// event (from there to now, no VersionId, no ops).
-func (s *querySub) emit(versionId crdt.VersionId, p *subPending) (own, resync space.SubscriptionEvent) {
-	own.VersionId = versionId
+// emit builds the change's own event and, when a refill ran, the resync event.
+func (s *querySub) emit(ev Event, p *subPending) (own, resync space.SubscriptionEvent) {
+	own.VersionId = ev.VersionId
+	own.ChangeId = ev.ChangeId
+	own.TraceIds = slices.Clone(ev.TraceIds)
+	own.ApplySeq = ev.ApplySeq
+	own.StoreEpoch = ev.StoreEpoch
+	if p.refilled {
+		resync.ApplySeq = p.refillSeq
+		resync.StoreEpoch = p.refillEpoch
+	}
 	sent := s.sentinel()
 	for _, id := range p.order {
 		was := p.before[id]
@@ -731,6 +741,7 @@ func (s *querySub) refillWindow(p *subPending) error {
 		return err
 	}
 	defer read.Close()
+	p.refillSeq, p.refillEpoch = read.ApplySeq, read.StoreEpoch
 	rows := make([]freshRow, 0, len(s.entries)+1)
 	err = read.Rows(func(id string, doc *anyenc.Value) {
 		if id == "" || doc == nil {

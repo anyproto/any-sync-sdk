@@ -233,9 +233,12 @@ type Store struct {
 	releaseStop    chan struct{}
 	releaseWG      sync.WaitGroup
 
-	mu         sync.Mutex
-	sharedColl anystore.Collection // per-space `objects` collection, lazy-opened
-	detached   anystore.Collection // per-space `_detached` collection, lazy-opened
+	mu          sync.Mutex
+	sharedColl  anystore.Collection // per-space `objects` collection, lazy-opened
+	detached    anystore.Collection // per-space `_detached` collection, lazy-opened
+	metaColl    anystore.Collection // shared `_meta` collection, lazy-opened
+	storeEpoch  atomic.Value        // cached string generation from `_meta`
+	deletedDefs sync.Map            // typeId -> true memo for deleted definitions
 	// keyedColls are the per-space collections of shared datasets, by
 	// dataset name, lazy-opened and handed to every controller.
 	keyedColls map[string]anystore.Collection

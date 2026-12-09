@@ -13,6 +13,9 @@ import (
 // with errors.Is(err, ErrValidation).
 var ErrInvalidPath = errors.New("crdt: invalid path")
 
+// ErrUnknownOpType is returned when an op carries an unrecognized OpType.
+var ErrUnknownOpType = errors.New("crdt: unknown op type")
+
 // validateOpPaths checks that `op` targets a legal field path. Called
 // during the pre-apply validation pass (alongside handler.Validate); a
 // failure drops the entire change.
@@ -52,8 +55,9 @@ func validateOpPaths(op Op) error {
 		return validatePath(op.Path)
 	case OpAddToSet, OpPull, OpInc, OpIncGated:
 		return validatePath(op.Path)
+	default:
+		return fmt.Errorf("%w: %q", ErrUnknownOpType, op.Type)
 	}
-	return nil
 }
 
 // validatePath enforces structural and reservation rules for a single op

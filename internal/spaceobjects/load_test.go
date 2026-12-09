@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/object"
 )
 
 // ltOnce is the probe count of ids each applied exactly once.
@@ -61,11 +62,11 @@ func (e *loadEnv) interrupt(t *testing.T, db, objectId string, at int) ltState {
 	return mid
 }
 
-// A batch of ltBatchN changes shares one AddSeq; ltBatchK of them commit
-// before an interruption.
+// A batch of ltBatchN changes shares one AddSeq; one ReplayBatchChunk of them
+// commits its WriteTx before an interruption hits the next chunk.
 const (
-	ltBatchN = 8
-	ltBatchK = 3
+	ltBatchK = object.ReplayBatchChunk
+	ltBatchN = ltBatchK + 6
 )
 
 // ltGroupRecords is the records batch changes from..to-1 create, sorted.

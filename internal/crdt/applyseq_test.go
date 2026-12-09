@@ -133,3 +133,104 @@ func TestApplySeqAllocator_SeedOnce(t *testing.T) {
 	assert.Equal(t, uint64(43), n2)
 	assert.Equal(t, 1, calls, "seedFn runs once")
 }
+
+func TestApplySeq_UntouchedWhenNothingLands(t *testing.T) {
+	ctrl, metaColl := newApplySeqController(t, 10)
+	arena := &anyenc.Arena{}
+
+	seed := applySeqChange("v5", "r1",
+		Op{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("live")},
+		Op{Type: OpSet, Path: []string{"tags"}, Payload: recordPayload(arena, map[string]any{})},
+	)
+	seed.Records[0].Ops[1] = Op{Type: OpAddToSet, Path: []string{"tags"}, Payload: arena.NewString("t1")}
+	seed.AddSeq = 5
+	res, err := ctrl.ApplyChangeWithResult(ctx, seed)
+	require.NoError(t, err)
+	require.Equal(t, uint64(11), res.ApplySeq)
+
+	// Gated-out older $set, duplicate $addToSet, absent $pull, and zero $inc on existing number.
+	_, err = ctrl.ApplyChangeWithResult(ctx, applySeqChange("v6", "r1",
+		Op{Type: OpSet, Path: []string{"count"}, Payload: arena.NewNumberInt(3)},
+	))
+	require.NoError(t, err)
+
+	for _, noop := range []Change{
+		{
+			ObjectId: "obj1", Dataset: testDS, VersionId: "v2", AddSeq: 9, DataVersion: testDataVersion,
+			Records: []RecordChange{{Id: "r1", Ops: []Op{{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("stale")}}}},
+		},
+		{
+			ObjectId: "obj1", Dataset: testDS, VersionId: "v7", AddSeq: 10, DataVersion: testDataVersion,
+			Records: []RecordChange{{Id: "r1", Ops: []Op{
+				{Type: OpAddToSet, Path: []string{"tags"}, Payload: arena.NewString("t1")},
+				{Type: OpPull, Path: []string{"tags"}, Payload: arena.NewString("absent")},
+				{Type: OpInc, Path: []string{"count"}, Payload: arena.NewNumberInt(0)},
+			}}},
+		},
+		{
+			ObjectId: "obj1", Dataset: testDS, VersionId: "v8", AddSeq: 11, DataVersion: testDataVersion,
+			Records: []RecordChange{{Id: "missing", Ops: []Op{{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("x")}}}},
+		},
+	} {
+		nres, nerr := ctrl.ApplyChangeWithResult(ctx, noop)
+		require.NoError(t, nerr)
+		assert.Zero(t, nres.ApplySeq)
+		assert.Empty(t, nres.Records[0].LandedOps)
+		assert.False(t, nres.Records[0].Wrote)
+	}
+
+	rec := ctrl.Get(ctx, testDS, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, 12, rec.GetInt(ApplySeqField))
+	assert.Equal(t, 5, rec.GetInt(AddSeqField))
+
+	metaRow, _, err := ReadMetaRow(ctx, metaColl, "obj1")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(12), metaRow.MaxApplySeq)
+	assert.Equal(t, uint64(11), metaRow.MaxAddSeq, "replay cursor still advances on synced no-op changes")
+
+	changed, err := ctrl.ChangedSince(ctx, testDS, 12)
+	require.NoError(t, err)
+	assert.False(t, changed)
+}
+
+func TestApplyHook_LazyStateSeqSkipsZeroLanded(t *testing.T) {
+	ctrl, _ := newApplySeqController(t, 20)
+	arena := &anyenc.Arena{}
+
+	var forceStateAlloc bool
+	ctrl.SetApplyHook(func(_ context.Context, _ *Change, _ []string, res *ApplyResult) error {
+		if forceStateAlloc {
+			res.EnsureStateSeq()
+		}
+		return nil
+	})
+
+	seed, err := ctrl.ApplyChangeWithResult(ctx, applySeqChange("v5", "r1",
+		Op{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("live")},
+	))
+	require.NoError(t, err)
+	assert.Equal(t, uint64(21), seed.ApplySeq)
+	assert.Equal(t, uint64(21), seed.StateSeq)
+
+	// Zero-landed change with hook installed does not burn a sequence number unless EnsureStateSeq is requested.
+	noop := Change{
+		ObjectId: "obj1", Dataset: testDS, VersionId: "v2", AddSeq: 2, DataVersion: testDataVersion,
+		Records: []RecordChange{{Id: "r1", Ops: []Op{{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("stale")}}}},
+	}
+	resNoop, err := ctrl.ApplyChangeWithResult(ctx, noop)
+	require.NoError(t, err)
+	assert.Zero(t, resNoop.ApplySeq)
+	assert.Zero(t, resNoop.StateSeq)
+
+	nextSeq, err := ctrl.applySeqs.Next(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(22), nextSeq, "zero-landed apply must not burn allocator sequence")
+
+	forceStateAlloc = true
+	noop.AddSeq = 3
+	resForced, err := ctrl.ApplyChangeWithResult(ctx, noop)
+	require.NoError(t, err)
+	assert.Zero(t, resForced.ApplySeq, "no CRDT record mutated")
+	assert.Equal(t, uint64(23), resForced.StateSeq, "hook-requested StateSeq allocated lazily")
+}

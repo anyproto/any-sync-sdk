@@ -27,9 +27,11 @@ Each record stores its fields plus `_ver`, a map from field path to the
 incomingVersionId` skip it; otherwise apply it and update `_ver[path]`.
 Out-of-order delivery is therefore safe.
 
-`_ver` is a tree: an entry is either a string version (covering everything
-at and below that path) or an object with per-key entries plus an optional
-`*` default for keys not listed.
+`_ver` is a tree: an entry is a string version (covering everything at and
+below that path), an object with per-key entries plus an optional `*` default
+for keys not listed, or — on declared array/set fields — a set node
+`{ ".": baseVersion, "<14-char-hash>": elemVersion }` tracking the baseline
+`$set`/`$unset` version plus per-element `$addToSet`/`$pull` versions.
 
 VersionIds are **peer-local**: each peer's any-sync assigns its own `orderId`
 for its view of the tree, and two peers may hold different versionIds for the
@@ -50,6 +52,12 @@ never across peers or trees.
 
 - **Supported:** `$set`, `$unset`, `$addToSet`, `$pull`, `$inc`, `$incGated`,
   `delete`. There are no list operations (`$push`).
+- **`$addToSet` / `$pull` on declared array fields** use hashed LWW-Element-Set
+  `_ver` nodes (`{ ".": base, "<hash>": elemVer }`), converging across
+  concurrent `$addToSet`, `$pull`, `$set`, and `$unset` in both membership and
+  stored element order. Undeclared array fields on `Dynamic` datasets keep
+  unversioned array semantics. For sets growing into thousands of members,
+  prefer a keyed dataset (one record per member) over rewriting one large array.
 - **`$inc`** is a commutative counter and doesn't touch `_ver`. **`$incGated`**
   is gated like `$set`; it is not convergent under arbitrary delivery order
   and exists for the LWW-on-result semantic.
@@ -213,8 +221,9 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 
 ## Conflict rules
 
-- **LWW by versionId** for every op except the commutative `$inc`,
-  `$addToSet` and `$pull`. A field takes either the commutative ops or
+- **LWW by versionId** for every op except the commutative `$inc` (and
+  `$addToSet` / `$pull` on undeclared `Dynamic` fields). Declared array fields
+  merge per element via LWW-Element-Set; counter fields take either `$inc` or
   `$set`, never both concurrently (spec §15.4, §17).
 - **Delete wins.** Tombstones are sticky: every modify on a tombstoned record
   is dropped regardless of version, and there is no resurrect. The drop is

@@ -56,10 +56,13 @@ type PropertiesAPI interface {
 	// (ErrWrongSlot), and so is a meta id (ErrMetaType).
 	SetType(ctx context.Context, objectId, typeId string) (ModifyResult, error)
 
-	// AttachCollection adds the object to a collection ($addToSet —
-	// idempotent). A known type id is refused (ErrWrongSlot).
+	// AttachCollection adds the object to a collection ($addToSet on the
+	// declared collections set; re-attaching an already-attached collection
+	// advances its element version, places it at its new version position, and emits an update).
+	// A known type id is refused (ErrWrongSlot).
 	AttachCollection(ctx context.Context, objectId, collectionId string) (ModifyResult, error)
-	// DetachCollection removes the object from a collection ($pull).
-	// Values in that namespace become orphan data, read-tolerant.
+	// DetachCollection removes the object from a collection ($pull on the
+	// declared collections set, recording an element removal version even if
+	// already absent). Values in that namespace become orphan data, read-tolerant.
 	DetachCollection(ctx context.Context, objectId, collectionId string) (ModifyResult, error)
 }

@@ -3,7 +3,7 @@ package spaceobjects
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -24,8 +24,8 @@ func ltOnce(ids []string) map[string]int {
 }
 
 func ltSorted(ids []string) []string {
-	out := append([]string(nil), ids...)
-	sort.Strings(out)
+	out := slices.Clone(ids)
+	slices.Sort(out)
 	return out
 }
 

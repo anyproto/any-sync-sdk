@@ -129,6 +129,7 @@ func cloneHeadVer(allocArena func() *anyenc.Arena, curVer *anyenc.Value, head st
 type recordApplyIn struct {
 	coll          anystore.Collection
 	handler       Handler
+	finalizer     func(*anyenc.Arena, *anyenc.Value) []LandedOp
 	setRules      setPathRules
 	pvc           *preVerCache
 	ch            *Change
@@ -340,7 +341,7 @@ func (c *Controller) applyObjectStamps(ctx context.Context, in objectStampIn) (s
 			c.sinkPool.Put(sink)
 			continue
 		}
-		ops := append([]Op(nil), sink.derived...)
+		ops := slices.Clone(sink.derived)
 		sink.reset()
 		c.sinkPool.Put(sink)
 
@@ -429,33 +430,35 @@ func droppedOnly(err error) bool {
 // pointers; after clear() the struct is garbage-free.
 type recordModifier struct {
 	handler   Handler
-	setRules  setPathRules
+	finalizer func(*anyenc.Arena, *anyenc.Value) []LandedOp
 	pvc       *preVerCache
 	ch        *Change
-	dataset   string
-	id        string
-	recVal    RecordChange
 	rec       *RecordChange
-	opIndices []int
 	sink      *Sink
 	ensureSeq func() uint64
-
-	// keyedObject is the object a row of a keyed dataset is stamped
-	// with (ObjectIdField); empty for every other dataset.
-	keyedObject string
 
 	// getter backs ChangeCtx.Get for the handler hooks; nil in sibling
 	// mode (siblings run no hooks).
 	getter func(dataset, id string) *anyenc.Value
 
-	// sibling mode: when true, the modifier is applying a Sibling.Record
-	// without invoking handler hooks.
-	siblingMode bool
-	siblingRec  *RecordChange
+	siblingRec *RecordChange
 
 	// recordedErr is the first error that aborted Modify; ApplyChange
 	// reads it after UpsertId returns.
 	recordedErr error
+
+	appliedDerivedArena *anyenc.Arena
+	postDoc             *anyenc.Value
+	doc                 *anyenc.Value
+	preVerDoc           *anyenc.Value
+	dataset             string
+	id                  string
+
+	// keyedObject is the object a row of a keyed dataset is stamped
+	// with (ObjectIdField); empty for every other dataset.
+	keyedObject string
+
+	opIndices []int
 
 	// rejections collects per-op handler errors during BeforeCreate /
 	// BeforeModify drops. Whole-record drops use recordedErr and
@@ -465,26 +468,30 @@ type recordModifier struct {
 	// appliedDerived collects the extra ops that landed on the record
 	// outside of rc.Ops: handler-emitted sink.derived stamps and the
 	// modifier's own auto-stamped record fields (_ver.id on create).
-	appliedDerived      []Op
-	appliedDerivedArena *anyenc.Arena
-	landedOps           []LandedOp
+	appliedDerived []Op
+
+	landedOps []LandedOp
+	takenOps  []Op
+	recVal    RecordChange
+	setRules  setPathRules
+
+	// siblingMode: when true, the modifier is applying siblingRec
+	// without invoking handler hooks.
+	siblingMode bool
 
 	captureDoc     bool
 	markStamp      bool
-	postDoc        *anyenc.Value
 	created        bool
 	deleted        bool
 	wrote          bool
 	stampEligible  bool
 	storedChanged  bool
-	takenOps       []Op
-	doc            *anyenc.Value
-	preVerDoc      *anyenc.Value
 	preVerCreating bool
 }
 
 func (m *recordModifier) set(in recordApplyIn, sink *Sink) {
 	m.handler = in.handler
+	m.finalizer = in.finalizer
 	m.setRules = in.setRules
 	m.pvc = in.pvc
 	m.ch = in.ch
@@ -536,6 +543,7 @@ func (m *recordModifier) stampObject(a *anyenc.Arena, doc *anyenc.Value) {
 
 func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() uint64) {
 	m.handler = nil
+	m.finalizer = nil
 	m.setRules = setPathRules{}
 	m.pvc = nil
 	m.ch = ch
@@ -571,6 +579,7 @@ func (m *recordModifier) setSibling(ch *Change, sib *Sibling, ensureSeq func() u
 
 func (m *recordModifier) clear() {
 	m.handler = nil
+	m.finalizer = nil
 	m.setRules = setPathRules{}
 	m.pvc = nil
 	m.ch = nil
@@ -621,8 +630,7 @@ func (m *recordModifier) takeLandedOps() []LandedOp {
 	if len(m.landedOps) == 0 {
 		return nil
 	}
-	out := make([]LandedOp, len(m.landedOps))
-	copy(out, m.landedOps)
+	out := slices.Clone(m.landedOps)
 	m.landedOps = m.landedOps[:0]
 	return out
 }
@@ -631,8 +639,7 @@ func (m *recordModifier) takeTakenOps() []Op {
 	if len(m.takenOps) == 0 {
 		return nil
 	}
-	out := make([]Op, len(m.takenOps))
-	copy(out, m.takenOps)
+	out := slices.Clone(m.takenOps)
 	m.takenOps = m.takenOps[:0]
 	return out
 }
@@ -646,8 +653,7 @@ func (m *recordModifier) takeRejections() []OpRejection {
 	if len(m.rejections) == 0 {
 		return nil
 	}
-	out := make([]OpRejection, len(m.rejections))
-	copy(out, m.rejections)
+	out := slices.Clone(m.rejections)
 	m.rejections = m.rejections[:0]
 	return out
 }
@@ -663,8 +669,7 @@ func (m *recordModifier) takeDerived() []Op {
 	if len(m.appliedDerived) == 0 {
 		return nil
 	}
-	out := make([]Op, len(m.appliedDerived))
-	copy(out, m.appliedDerived)
+	out := slices.Clone(m.appliedDerived)
 	m.appliedDerived = m.appliedDerived[:0]
 	return out
 }
@@ -827,6 +832,9 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		m.storedChanged = true
 	}
 
+	if m.finalizer != nil {
+		m.landedOps = append(m.landedOps, m.finalizer(a, existing)...)
+	}
 	stampAddSeq(a, existing, ch.AddSeq)
 	stampApplySeq(a, existing, m.resolveSeq())
 	compactVersions(existing)

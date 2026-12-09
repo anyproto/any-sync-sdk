@@ -312,12 +312,7 @@ func projectRecords(ch *crdt.Change, recordIds []string, derivedOps [][]crdt.Op,
 // hasRecordDelete reports whether ops contains a record-level delete.
 // Mirrors the apply-side helper of the same name.
 func hasRecordDelete(ops []crdt.Op) bool {
-	for _, op := range ops {
-		if op.Type == crdt.OpDelete {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(ops, func(op crdt.Op) bool { return op.Type == crdt.OpDelete })
 }
 
 // wholeRecordRejections indexes the records the apply dropped whole
@@ -393,9 +388,7 @@ func clonePath(path []string) []string {
 	if len(path) == 0 {
 		return nil
 	}
-	out := make([]string, len(path))
-	copy(out, path)
-	return out
+	return slices.Clone(path)
 }
 
 // lookupPath walks v one segment at a time and returns the value at

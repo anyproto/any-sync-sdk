@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"sync"
 	"time"
@@ -313,10 +314,7 @@ func (b *StatusBook) Flush() error {
 		b.mu.Unlock()
 		return nil
 	}
-	snapshot := statusFile{Version: statusFileVersion, Peers: make(map[string]PeerRecord, len(b.peers))}
-	for id, rec := range b.peers {
-		snapshot.Peers[id] = rec
-	}
+	snapshot := statusFile{Version: statusFileVersion, Peers: maps.Clone(b.peers)}
 	b.mu.Unlock()
 
 	err := writeFileSync(b.path, snapshot)

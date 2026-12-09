@@ -3,7 +3,7 @@ package crdt
 import (
 	"context"
 	"errors"
-	"sort"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -16,7 +16,7 @@ import (
 const metaTestBlocksVersion = 2
 
 // seededApplySeq reads the controller's in-memory applySeq watermark; the only unexported access in the _meta row tests.
-func seededApplySeq(c *Controller) uint64 { return c.maxApplySeq }
+func seededApplySeq(c *Controller) uint64 { return c.maxApplySeq.Load() }
 
 // objectMeta is the watermark part of a MetaWrite.
 type objectMeta struct {
@@ -148,7 +148,7 @@ func metaRowIds(t *testing.T, coll anystore.Collection) []string {
 		ids = append(ids, doc.Value().GetString(IdField))
 	}
 	require.NoError(t, iter.Err())
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids
 }
 

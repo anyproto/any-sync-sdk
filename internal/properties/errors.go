@@ -106,6 +106,24 @@ type ValidationError struct {
 	PropId   string
 	PropName string // display name when known
 
+	// Slot is the membership field the id was written to (wrong_slot).
+	Slot string
+
+	// ObjectId is the row the write targets (reserved_carrier,
+	// type_required, meta_type).
+	ObjectId string
+
+	// Detail holds value-validation details when Reason is ReasonInvalidValue.
+	Detail string
+
+	Known []types.PropInfo // declared properties of the type (unknown_property)
+
+	// Members is what the object is after the change — its type and
+	// its collections (type_not_implemented).
+	Members []string
+
+	Path []string // offending op path (invalid_path)
+
 	Expected schema.Kind // declared kind (kind_mismatch)
 	Got      schema.Kind // supplied value's kind (kind_mismatch)
 
@@ -114,23 +132,8 @@ type ValidationError struct {
 	DeclaredScope schema.Scope
 	WriteRoute    schema.Scope
 
-	Known []types.PropInfo // declared properties of the type (unknown_property)
-	// Members is what the object is after the change — its type and
-	// its collections (type_not_implemented).
-	Members []string
-	Path    []string // offending op path (invalid_path)
-
-	// Slot is the membership field the id was written to and Kind
-	// what the id names (wrong_slot).
-	Slot string
+	// Kind is what the id names (wrong_slot).
 	Kind OwnerKind
-
-	// ObjectId is the row the write targets (reserved_carrier,
-	// type_required, meta_type).
-	ObjectId string
-
-	// Detail holds value-validation details when Reason is ReasonInvalidValue.
-	Detail string
 }
 
 // Error renders an agent-readable, single-line rejection message.

@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/anyproto/any-sync/app"
@@ -52,7 +53,7 @@ func (b *AddrBook) SetLAN(peerId string, addrs []string) {
 	if len(addrs) == 0 {
 		delete(b.lan, peerId)
 	} else {
-		b.lan[peerId] = append([]string(nil), addrs...)
+		b.lan[peerId] = slices.Clone(addrs)
 	}
 	b.applyLocked(peerId)
 	b.mu.Unlock()

@@ -810,3 +810,255 @@ func TestPreValidate_ReservedCarrier(t *testing.T) {
 	bare := properties.New(preflightRegistry())
 	require.NoError(t, bare.PreValidate(setType(reservedT), nil))
 }
+
+func TestInboundCreate_PermitsUnsetOfNonSyncedScopeForConvergence(t *testing.T) {
+	ctx := context.Background()
+	a := &anyenc.Arena{}
+	h := properties.New(scopedRegistry())
+
+	t.Run("single_path", func(t *testing.T) {
+		require.ErrorIs(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propPin}, nil), nil), properties.ErrScopeMismatch)
+		require.ErrorIs(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propRead}, nil), nil), properties.ErrScopeMismatch)
+
+		ctrl := newPropsController(t, scopedRegistry())
+		res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, true,
+			crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+			crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, propPin}},
+			crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, propRead}},
+		))
+		require.NoError(t, err)
+		assert.Empty(t, res.Rejections)
+		rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+		require.NotNil(t, rec)
+		assert.Equal(t, "ok", rec.GetString(typeAny, propName))
+		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propPin))
+		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propRead))
+	})
+
+	t.Run("multi_field", func(t *testing.T) {
+		multi := a.NewObject()
+		multi.Set(typeAny+"."+propPin, a.NewNull())
+		multi.Set(typeAny+"."+propRating, a.NewNull())
+		require.ErrorIs(t, h.PreValidate(singlePathChange(crdt.OpUnset, nil, multi), nil), properties.ErrScopeMismatch)
+
+		ctrl := newPropsController(t, scopedRegistry())
+		res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, true,
+			crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+			crdt.Op{Type: crdt.OpUnset, Payload: multi},
+		))
+		require.NoError(t, err)
+		assert.Empty(t, res.Rejections)
+		rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+		require.NotNil(t, rec)
+		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propPin))
+		assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propRating))
+	})
+
+	t.Run("derived_still_rejected_inbound", func(t *testing.T) {
+		reg := scopedRegistry()
+		reg.SetScoped(typeAny, "createdAt", schema.KindNumber, schema.ScopeDerived)
+		multiOnly := a.NewObject()
+		multiOnly.Set(typeAny+".createdAt", a.NewNull())
+		multiMixed := a.NewObject()
+		multiMixed.Set(typeAny+".createdAt", a.NewNull())
+		multiMixed.Set(typeAny+"."+propRating, a.NewNull())
+
+		for _, upsert := range []bool{true, false} {
+			for _, tc := range []struct {
+				name      string
+				op        crdt.Op
+				hasRating bool
+			}{
+				{"path", crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, "createdAt"}}, false},
+				{"multi_only", crdt.Op{Type: crdt.OpUnset, Payload: multiOnly}, false},
+				{"multi_mixed", crdt.Op{Type: crdt.OpUnset, Payload: multiMixed}, true},
+			} {
+				ctrl := newPropsController(t, reg)
+				if !upsert {
+					require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v0", testObjectId, true,
+						crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("init")})))
+				}
+				res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, upsert,
+					crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+					tc.op,
+				))
+				require.NoError(t, err, tc.name)
+				require.Len(t, res.Rejections, 1, tc.name)
+				assert.ErrorIs(t, res.Rejections[0].Err, properties.ErrScopeMismatch, tc.name)
+				rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+				require.NotNil(t, rec, tc.name)
+				assert.Equal(t, "ok", rec.GetString(typeAny, propName), tc.name)
+				assert.Empty(t, crdt.GetRecordVersion(rec, typeAny, "createdAt"), tc.name)
+				if tc.hasRating {
+					assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, typeAny, propRating), tc.name)
+				}
+			}
+		}
+	})
+}
+
+func TestPreValidate_UnsetScopeErrorAndOneSegmentMultiField(t *testing.T) {
+	ctx := context.Background()
+	h := properties.New(scopedRegistry())
+	for _, c := range []struct {
+		prop  string
+		scope schema.Scope
+	}{{propPin, schema.ScopeLocal}, {propRead, schema.ScopeAccount}} {
+		err := h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, c.prop}, nil), nil)
+		require.ErrorIs(t, err, properties.ErrScopeMismatch, c.prop)
+		var ve *properties.ValidationError
+		require.True(t, errors.As(err, &ve), c.prop)
+		assert.Equal(t, properties.ReasonScopeMismatch, ve.Reason, c.prop)
+		assert.Equal(t, typeAny, ve.TypeId, c.prop)
+		assert.Equal(t, c.prop, ve.PropId, c.prop)
+		assert.Equal(t, c.scope, ve.DeclaredScope, c.prop)
+		assert.Equal(t, schema.ScopeSynced, ve.WriteRoute, c.prop)
+	}
+	require.NoError(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propName}, nil), nil))
+
+	a := &anyenc.Arena{}
+	require.NoError(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{"tX"}, nil), nil))
+	ns := a.NewObject()
+	ns.Set("tX", a.NewNull())
+	require.NoError(t, h.PreValidate(singlePathChange(crdt.OpUnset, nil, ns), nil))
+
+	ctrl := newPropsController(t, scopedRegistry())
+	res, err := ctrl.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, true,
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+		crdt.Op{Type: crdt.OpUnset, Payload: ns},
+	))
+	require.NoError(t, err)
+	assert.Empty(t, res.Rejections)
+	rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+	require.NotNil(t, rec)
+	assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(rec, "tX"))
+
+	for _, key := range []string{"", "." + propPin, typeAny + ".", "."} {
+		multi := a.NewObject()
+		multi.Set(key, a.NewNull())
+		require.ErrorIs(t, h.PreValidate(singlePathChange(crdt.OpUnset, nil, multi), nil), properties.ErrInvalidPath, key)
+		for _, upsert := range []bool{true, false} {
+			c2 := newPropsController(t, scopedRegistry())
+			if !upsert {
+				require.NoError(t, c2.ApplyChange(ctx, makeChange("v0", testObjectId, true,
+					crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")})))
+			}
+			r2, aerr := c2.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, upsert,
+				crdt.Op{Type: crdt.OpUnset, Payload: multi}))
+			require.NoError(t, aerr, key)
+			require.Len(t, r2.Rejections, 1, key)
+			assert.ErrorIs(t, r2.Rejections[0].Err, crdt.ErrInvalidPath, key)
+			var ve *properties.ValidationError
+			assert.False(t, errors.As(r2.Rejections[0].Err, &ve), key)
+		}
+		verr := newPropsController(t, scopedRegistry()).ValidateChange(makeChange("v2", testObjectId, true,
+			crdt.Op{Type: crdt.OpUnset, Payload: multi}))
+		assert.ErrorIs(t, verr, crdt.ErrInvalidPath, key)
+	}
+
+	// Broad namespace $unset is refused on local PreValidate when the namespace declares local or account
+	// properties (naming the lowest propId deterministically), while derived/synced-only namespaces pass
+	// and inbound/replay applies stay permissive so cross-device and Reindex state converges as types evolve.
+	pInfo := func(id, name string, sc schema.Scope) types.PropInfo {
+		return types.PropInfo{Id: id, Name: name, Kind: schema.KindString, Scope: sc}
+	}
+	mixedReg := types.NewLiveRegistry(nil, map[string]map[string]types.PropInfo{
+		typeAny: {
+			propName:   pInfo(propName, "Name", schema.ScopeSynced),
+			propRating: {Id: propRating, Name: "Rating", Kind: schema.KindNumber, Scope: schema.ScopeSynced},
+		},
+		"tS":    {"s": pInfo("s", "S", schema.ScopeSynced)},
+		"tDer":  {"s": pInfo("s", "S", schema.ScopeSynced), "d": pInfo("d", "D", schema.ScopeDerived)},
+		"tL":    {"s": pInfo("s", "S", schema.ScopeSynced), "l": pInfo("l", "LocalProp", schema.ScopeLocal)},
+		"tA":    {"s": pInfo("s", "S", schema.ScopeSynced), "a": pInfo("a", "AcctProp", schema.ScopeAccount)},
+		"tBoth": {"s": pInfo("s", "S", schema.ScopeSynced), "l": pInfo("l", "LocalProp", schema.ScopeLocal), "a": pInfo("a", "AcctProp", schema.ScopeAccount)},
+	})
+	hMixed := properties.New(mixedReg)
+	for _, allowedNs := range []string{"tS", "tDer", "unknownNs"} {
+		require.NoError(t, hMixed.PreValidate(singlePathChange(crdt.OpUnset, []string{allowedNs}, nil), nil), allowedNs)
+		nsAllowed := a.NewObject()
+		nsAllowed.Set(allowedNs, a.NewNull())
+		require.NoError(t, hMixed.PreValidate(singlePathChange(crdt.OpUnset, nil, nsAllowed), nil), allowedNs)
+	}
+
+	for _, tc := range []struct {
+		typeId string
+		prop   string
+		name   string
+		scope  schema.Scope
+	}{
+		{"tL", "l", "LocalProp", schema.ScopeLocal},
+		{"tA", "a", "AcctProp", schema.ScopeAccount},
+		{"tBoth", "a", "AcctProp", schema.ScopeAccount},
+	} {
+		nsObj := a.NewObject()
+		nsObj.Set(tc.typeId, a.NewNull())
+		for _, ch := range []*crdt.Change{
+			singlePathChange(crdt.OpUnset, []string{tc.typeId}, nil),
+			singlePathChange(crdt.OpUnset, nil, nsObj),
+		} {
+			err := hMixed.PreValidate(ch, nil)
+			require.ErrorIs(t, err, properties.ErrScopeMismatch, tc.typeId)
+			var ve *properties.ValidationError
+			require.True(t, errors.As(err, &ve), tc.typeId)
+			assert.Equal(t, properties.ReasonScopeMismatch, ve.Reason)
+			assert.Equal(t, tc.typeId, ve.TypeId)
+			assert.Equal(t, tc.prop, ve.PropId)
+			assert.Equal(t, tc.name, ve.PropName)
+			assert.Equal(t, tc.scope, ve.DeclaredScope)
+			assert.Equal(t, schema.ScopeSynced, ve.WriteRoute)
+		}
+
+		// One-character "t.p" key check on local/account scope.
+		oneCharReg := defaultRegistry()
+		oneCharReg.SetScoped("x", "p", schema.KindString, tc.scope)
+		oneCharObj := a.NewObject()
+		oneCharObj.Set("x.p", a.NewNull())
+		require.ErrorIs(t, properties.New(oneCharReg).PreValidate(singlePathChange(crdt.OpUnset, nil, oneCharObj), nil), properties.ErrScopeMismatch)
+
+		// Inbound / replay applies (BeforeCreate and BeforeModify) stay permissive on both broad namespace
+		// and 2-segment $unset so cross-tree arrival order and Reindex always converge.
+		for _, upsert := range []bool{true, false} {
+			for _, op := range []crdt.Op{
+				{Type: crdt.OpUnset, Path: []string{tc.typeId}},
+				{Type: crdt.OpUnset, Payload: nsObj},
+			} {
+				cm := newPropsController(t, mixedReg)
+				if !upsert {
+					require.NoError(t, cm.ApplyChange(ctx, makeChange("v0", testObjectId, true,
+						crdt.Op{Type: crdt.OpSet, Path: []string{tc.typeId, "s"}, Payload: a.NewString("before")})))
+				}
+				rm, merr := cm.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, upsert,
+					crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+					op,
+				))
+				require.NoError(t, merr, tc.typeId)
+				assert.Empty(t, rm.Rejections, tc.typeId)
+				gotRec := cm.Get(ctx, properties.Dataset, testObjectId)
+				require.NotNil(t, gotRec)
+				assert.Nil(t, gotRec.Get(tc.typeId, "s"))
+				assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(gotRec, tc.typeId))
+			}
+
+			mixedPayload := a.NewObject()
+			mixedPayload.Set(tc.typeId, a.NewNull())
+			mixedPayload.Set(tc.typeId+"."+tc.prop, a.NewNull())
+			require.ErrorIs(t, hMixed.PreValidate(singlePathChange(crdt.OpUnset, nil, mixedPayload), nil), properties.ErrScopeMismatch)
+			cm := newPropsController(t, mixedReg)
+			if !upsert {
+				require.NoError(t, cm.ApplyChange(ctx, makeChange("v0", testObjectId, true,
+					crdt.Op{Type: crdt.OpSet, Path: []string{tc.typeId, "s"}, Payload: a.NewString("before")})))
+			}
+			rm, merr := cm.ApplyChangeWithResult(ctx, makeChange("v1", testObjectId, upsert,
+				crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("ok")},
+				crdt.Op{Type: crdt.OpUnset, Payload: mixedPayload},
+			))
+			require.NoError(t, merr, tc.typeId)
+			assert.Empty(t, rm.Rejections, tc.typeId)
+			gotRec := cm.Get(ctx, properties.Dataset, testObjectId)
+			require.NotNil(t, gotRec)
+			assert.Nil(t, gotRec.Get(tc.typeId, "s"))
+			assert.Equal(t, crdt.VersionId("v1"), crdt.GetRecordVersion(gotRec, tc.typeId))
+		}
+	}
+}

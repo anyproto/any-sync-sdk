@@ -120,12 +120,7 @@ const (
 // handlers — only type objects actually write to this one.
 const DatasetPropertyDefs = "properties"
 
-// HandlerVersion is the DataVersion string stamped onto every change
-// this handler emits against the `properties` dataset of a type
-// object. Per docs/types-properties-proposal.md § "Change-level
-// DataVersion", this dataset uses a hardcoded handler-chosen
-// identifier (not a shortId) — bump the suffix if the validation
-// rules ever change in a way that must reject stale writers.
+// HandlerVersion is a legacy opaque DataVersion label retained for test fixtures (stripped on LocalWrite; wire evolution uses FormatVersion).
 const HandlerVersion = "typePropertyHandler-v1"
 
 // PropertyHandlerLocalVersion is this handler's LOCAL logic version

@@ -73,8 +73,7 @@ const (
 // syncItem is one queued tree. One per id: rounds that overlap queue
 // much the same trees, and each waits for the same item.
 type syncItem struct {
-	id   string
-	kind syncKind
+	id string
 	// peer is the one the tree is fetched from: the latest round's,
 	// until the fetch starts. peers are every round's, the ones a local
 	// tree is pinged with.
@@ -82,18 +81,21 @@ type syncItem struct {
 	peers []peer.Peer
 	// seq orders the items the way rounds queued them.
 	seq uint64
-	// busy: a worker is on it. first: the registry named it first.
-	busy, first bool
-	// fetched: the tree is in storage, not yet materialized; changeType
-	// is its root's. local: it was in storage before the pass looked —
-	// a tree the diff names as missing that this device holds as its
-	// root alone — so the peer may hold changes to pull.
-	fetched, local bool
-	changeType     string
+	// changeType is the root's change type once fetched.
+	changeType string
 	// done is closed when the item is handled: materialized, parked or
 	// skipped. finished says so.
 	done     chan struct{}
 	finished bool
+
+	kind syncKind
+	// busy: a worker is on it. first: the registry named it first.
+	busy, first bool
+	// fetched: the tree is in storage, not yet materialized (with
+	// changeType set). local: it was in storage before the pass looked —
+	// a tree the diff names as missing that this device holds as its
+	// root alone — so the peer may hold changes to pull.
+	fetched, local bool
 }
 
 type syncJob struct {

@@ -1740,25 +1740,23 @@ func TestUnknownDataset(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnknownDataset)
 }
 
-// Empty DataVersion is rejected before any validation or apply work runs.
-// See docs/types-properties-proposal.md § "Change-level DataVersion".
-func TestMissingDataVersion(t *testing.T) {
+// Empty DataVersion is accepted (optional runtime schema refs only).
+func TestEmptyDataVersionAllowed(t *testing.T) {
 	st := newTestController(t)
 	arena := &anyenc.Arena{}
 	err := st.ApplyChange(ctx, Change{
 		ObjectId:  "obj1",
 		Dataset:   testDS,
 		VersionId: "v1",
-		// DataVersion intentionally omitted.
+		AddSeq:    1,
 		Records: []RecordChange{{
 			Id: "r1", Upsert: true,
 			Ops: []Op{{Type: OpSet, Payload: recordPayload(arena, map[string]any{"name": "x"})}},
 		}},
 	})
-	require.ErrorIs(t, err, ErrMissingDataVersion)
-	// No side effects — watermark untouched, no record written.
-	assert.Equal(t, uint64(0), st.MaxAddSeq())
-	assert.Nil(t, st.Get(ctx, testDS, "r1"))
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), st.MaxAddSeq())
+	require.NotNil(t, st.Get(ctx, testDS, "r1"))
 }
 
 func TestSet_LiteralStarKeyInObjectPayloadConverges(t *testing.T) {

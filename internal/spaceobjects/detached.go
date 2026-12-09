@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -305,7 +306,7 @@ func decodeDetachedRow(v *anyenc.Value) DetachedRow {
 	if row.ChangeId == "" {
 		return DetachedRow{}
 	}
-	row.Payload = append([]byte(nil), v.GetBytes("payload")...)
+	row.Payload = slices.Clone(v.GetBytes("payload"))
 	return row
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"sort"
 	"testing"
 	"time"
 
@@ -139,7 +138,7 @@ func TestE2E_QuerySubscribe_ReplayRefillsThroughLoadingObject(t *testing.T) {
 		for _, v := range view {
 			out = append(out, v.GetString("text"))
 		}
-		sort.Strings(out)
+		slices.Sort(out)
 		return out
 	}
 	foldCtx, foldCancel := context.WithTimeout(ctx, 2*time.Minute)

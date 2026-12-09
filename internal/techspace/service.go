@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -104,10 +105,7 @@ func (s *Service) SetDatasetVersions(v map[string]int) {
 		s.datasetVersions = nil
 		return
 	}
-	s.datasetVersions = make(map[string]int, len(v))
-	for k, ver := range v {
-		s.datasetVersions[k] = ver
-	}
+	s.datasetVersions = maps.Clone(v)
 }
 
 // SetSweeper shares an external ReindexSweeper with the tech-space store before Open.
@@ -231,7 +229,7 @@ func (s *Service) systemDatasets() []spaceobjects.SystemDataset {
 func systemDatasetsWith(crdtVersion CRDTVersionHandler) []spaceobjects.SystemDataset {
 	return []spaceobjects.SystemDataset{
 		// The CRDT version mark — see crdtversion.go.
-		{Reg: crdt.HandlerReg{Name: CRDTVersionDataset, Handler: crdtVersion, Schema: CRDTVersionSchema()}, DataVersion: CRDTVersionHandlerVersion},
+		{Reg: crdt.HandlerReg{Name: CRDTVersionDataset, Handler: crdtVersion, Schema: CRDTVersionSchema(), PreserveDataVersion: true}, DataVersion: CRDTVersionHandlerVersion},
 		{Reg: crdt.HandlerReg{Name: SpaceIndexDataset, Handler: SpaceIndexHandler{}, Schema: SpaceIndexSchema(), Version: SpaceIndexLocalVersion}, DataVersion: HandlerVersion},
 		{Reg: crdt.HandlerReg{Name: ProfileDataset, Handler: ProfileHandler{}, Schema: ProfileSchema()}, DataVersion: ProfileHandlerVersion},
 		{Reg: crdt.HandlerReg{Name: InboxCursorDataset, Handler: InboxCursorHandler{}, Schema: InboxCursorSchema()}, DataVersion: InboxCursorHandlerVersion},

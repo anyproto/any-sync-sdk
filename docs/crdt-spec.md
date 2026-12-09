@@ -204,7 +204,7 @@ The CRDT Controller:
 - `MaxAddSeq()` returns the highest AddSeq the object has applied.
 - `SetMaxAddSeq(seq)` seeds the watermark on restore, once, before any `ApplyChange`.
 - `ApplyChange` raises the watermark monotonically. Replaying a lower AddSeq applies idempotently and doesn't lower it.
-- Zero means nothing observed yet. A change that fails as a whole (unknown dataset, empty `DataVersion`, empty-id rule) leaves the watermark alone. Op rejections don't fail a change: it commits and the watermark advances.
+- Zero means nothing observed yet. A change that fails as a whole (unknown dataset, unsupported protocol version, empty-id rule) leaves the watermark alone. Op rejections don't fail a change: it commits and the watermark advances.
 - The Controller persists the watermark inside the change's WriteTx, atomically with the records it covers, and stamps `_addSeq` on each written record.
 
 ### Restore / reindex contract
@@ -326,7 +326,7 @@ Change {
   spaceId:      string            // any-sync space id
   objectId:     string            // any-sync object tree id
   dataset:      string            // exactly one dataset per change
-  dataVersion:  string            // schema/handler version peers gate on; required
+  dataVersion:  string            // optional <typeId>:<shortId> runtime schema refs
   changeId:     string            // content-addressed DAG change id
   versionId:    string            // peer-local orderId (§4)
   addSeq:       uint64            // local delivery sequence (§4a)
@@ -346,7 +346,7 @@ Change {
 }
 ```
 
-An empty `dataVersion` fails with `ErrMissingDataVersion`; its meaning is defined in [types-properties-proposal.md](types-properties-proposal.md) § Change-level DataVersion.
+`dataVersion` (`v` on the wire) is optional and carries only runtime `<typeId>:<shortId>[;...]` schema references; compiled-in and module datasets evolve wire shape through integer `FormatVersion` (`fv`) and `ProtoVersion` (`p`) ([versioning.md](versioning.md)).
 
 `versionId` orders and gates. `changeId` is content-addressed: stable across peers and replays, with no coordination. It seeds empty-id derivation (§3.3) and must be set when any record has an empty id.
 
@@ -368,12 +368,12 @@ A change touches any number of records in exactly one dataset. There are no atom
 The payload is the `Data` of an any-sync tree change; any-sync signs and encrypts the outer change. The payload is an anyenc object with short keys:
 
 ```
-{ d: dataset, v: dataVersion, t?: [traceId, ...], r: [record, ...] }
+{ p?: protoVersion, d: dataset, fv?: formatVersion, v?: dataVersion, t?: [traceId, ...], r: [record, ...] }
 record: { i?: id, u?: upsert, o: [op, ...] }
 op:     { t: type, p?: [segment, ...], v?: payload }
 ```
 
-Payloads above a size threshold are S2-compressed; decoding accepts both forms. `versionId`, `changeId`, `addSeq`, the object and space ids, and the timestamp come from the any-sync envelope. Codec: `internal/object/wire.go`.
+`p` and `fv` are integers encoded via `NewNumberInt` when `>= 2` and omitted at baseline `1`; `v` is omitted when empty. Payloads above a size threshold are S2-compressed; decoding accepts both forms. `versionId`, `changeId`, `addSeq`, the object and space ids, and the timestamp come from the any-sync envelope. Codec: `internal/object/wire.go`.
 
 ---
 
@@ -382,8 +382,10 @@ Payloads above a size threshold are S2-compressed; decoding accepts both forms. 
 ```
 applyChange(change):
     // Whole-change failures: nothing applies, watermarks unchanged.
-    if change.dataVersion == "": fail ErrMissingDataVersion
+    if change.protoVersion > SupportedProtoVersion: fail ErrUnsupportedProtoVersion
     handler = handlers[change.dataset]                 // else ErrUnknownDataset
+    if change.originalFormatVersion < reg.formatVersion and reg.normalizeChange != nil:
+        change = reg.normalizeChange(change)
     ids = resolveRecordIds(change)                     // §3.3
 
     // Content gate (§7.2): path rules (§5.0) + field scope (§9).
@@ -517,7 +519,7 @@ The local writer is strict: `ValidateChange` rejects a fresh change with any str
 
 ## 8. Handlers
 
-A handler is per-dataset behavior: lifecycle hooks the apply path calls inside the write transaction (§7.2). The dataset's name, wire `DataVersion`, indexes, field schema and read-tracking opt-in are declared next to the handler at registration (§8.1), not implemented by it.
+A handler is per-dataset behavior: lifecycle hooks the apply path calls inside the write transaction (§7.2). The dataset's name, `FormatVersion`, `HandlerVersion`, indexes, field schema and read-tracking opt-in are declared next to the handler at registration (§8.1), not implemented by it.
 
 ```go
 type Handler interface {
@@ -555,7 +557,7 @@ Consumers register datasets at `sdk.Open` through `config.Config.Types`: each `h
 ```go
 handler.Dataset{
     Name:           "chat_messages",     // unique across the whole catalog
-    DataVersion:    "chat_messages-v2",  // stamped on every change; peers gate on it
+    FormatVersion:  2,                   // wire format version stamped on LocalWrite (0 means 1)
     HandlerVersion: 2,                   // local; a bump rebuilds materialized rows
     Handler:        messagesHandler{},   // nil with a declared Schema → generic schema handler
     Schema:         …,                   // field classes (§9); zero value = Dynamic
@@ -568,7 +570,7 @@ Internally, and for the tech space's system datasets, the same bundle is a `crdt
 
 The handler set isn't fixed at compile time. It can differ across app versions, and datasets defined at runtime on type objects register late: the store's catalog carries them, and a controller picks them up by being rebuilt (evicted and reloaded). A live Controller's handler maps never change.
 
-`config.Config.Modules` takes `handler.Module` entries, factories the store instantiates per collection. A module's canonical collection registers on every controller when the store opens, with the module's `DataVersion`. Each namespaced instance a type declares (`<typeId>_<key>`) is built by `Module.New(instance)` into its own `HandlerReg` when the catalog compiles the declaration, with the module's `HandlerVersion` composed in. One module, many registrations, identical behavior.
+`config.Config.Modules` takes `handler.Module` entries, factories the store instantiates per collection. A module's canonical collection registers on every controller when the store opens (`LocalWrite` strips non-pair `DataVersion` labels on the wire and wire format evolves via `FormatVersion`). Each namespaced instance a type declares (`<typeId>_<key>`) is built by `Module.New(instance)` into its own `HandlerReg` when the catalog compiles the declaration, with the module's `HandlerVersion` composed in. One module, many registrations, identical behavior.
 
 ### 8.2 Unknown Datasets
 

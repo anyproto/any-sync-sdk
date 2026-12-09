@@ -1,9 +1,10 @@
 package e2e
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,12 +75,15 @@ func keysOf(rows []labRow) []string {
 // sortedKeys lists the rows' ids in Sort("score", "id") order, or in
 // Sort("-score", "id") order when desc.
 func sortedKeys(rows []labRow, desc bool) []string {
-	sorted := append([]labRow(nil), rows...)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].score != sorted[j].score {
-			return (sorted[i].score < sorted[j].score) != desc
+	sorted := slices.Clone(rows)
+	slices.SortFunc(sorted, func(a, b labRow) int {
+		if a.score != b.score {
+			if desc {
+				return cmp.Compare(b.score, a.score)
+			}
+			return cmp.Compare(a.score, b.score)
 		}
-		return sorted[i].key() < sorted[j].key()
+		return cmp.Compare(a.key(), b.key())
 	})
 	return keysOf(sorted)
 }
@@ -474,7 +478,7 @@ func TestE2E_SharedDatasetsSpace_Aggregate(t *testing.T) {
 		for obj := range got {
 			objs = append(objs, obj)
 		}
-		sort.Strings(objs)
+		slices.Sort(objs)
 		assert.Equal(t, objs, idsOfInitial(rows), "$sort orders the groups")
 		n, err := sp.AggregateDataset(lab.samples, groupByObject).Count(ctx)
 		require.NoError(t, err)

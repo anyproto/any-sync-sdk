@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -904,7 +905,7 @@ func (t *typesAPI) RemoveDatasetField(ctx context.Context, typeId, fieldDefId st
 			}
 			if !def.Invalid {
 				remaining := defToDecl(def)
-				remaining.Fields = append(remaining.Fields[:j], remaining.Fields[j+1:]...)
+				remaining.Fields = slices.Delete(remaining.Fields, j, j+1)
 				if verr := schema.ValidateDatasetDecl(remaining); verr != nil {
 					return fmt.Errorf("typesAPI: removing field %q would invalidate dataset %q: %w", def.Fields[j].Key, def.Key, verr)
 				}

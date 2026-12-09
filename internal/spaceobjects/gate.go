@@ -126,7 +126,7 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 			AddSeq:    ch.AddSeq,
 			OrderId:   string(ch.VersionId),
 			Timestamp: ch.Timestamp,
-			Payload:   append([]byte(nil), raw...),
+			Payload:   slices.Clone(raw),
 			Pending:   missing,
 			Dataset:   ch.Dataset,
 		}
@@ -771,7 +771,7 @@ func (s *Store) Drain(ctx context.Context) error {
 				return true
 			}
 		}
-		row.Payload = append([]byte(nil), v.GetBytes("payload")...)
+		row.Payload = slices.Clone(v.GetBytes("payload"))
 		ready = append(ready, row)
 		return true
 	}); err != nil {
@@ -1254,11 +1254,8 @@ func (s *Store) restoreDeferredAfterDrain(ctx context.Context, obj *object.Objec
 // synthetic `_ver.id` stamp for this record — the unambiguous "this
 // change created the row" signal (see subscribe.projectRecords).
 func hasCreationMarker(derived []crdt.Op) bool {
-	for _, op := range derived {
-		if op.Type == crdt.OpSet && len(op.Path) == 2 &&
-			op.Path[0] == crdt.VersionsKey && op.Path[1] == crdt.IdField {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(derived, func(op crdt.Op) bool {
+		return op.Type == crdt.OpSet && len(op.Path) == 2 &&
+			op.Path[0] == crdt.VersionsKey && op.Path[1] == crdt.IdField
+	})
 }

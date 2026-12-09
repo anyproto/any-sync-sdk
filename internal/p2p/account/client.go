@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -147,10 +148,8 @@ func (c *Client) each(fn func(base *url.URL) error) []error {
 }
 
 func (c *Client) index(base *url.URL) int {
-	for i, u := range c.urls {
-		if u == base {
-			return i
-		}
+	if i := slices.Index(c.urls, base); i >= 0 {
+		return i
 	}
 	return 0
 }

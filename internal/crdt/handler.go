@@ -244,6 +244,12 @@ type ObjectStamper interface {
 	StampObject(ctx *ChangeCtx, sink *Sink)
 }
 
+// ChangeNormalizer rewrites a copy of ch when ch.OriginalFormatVersion < HandlerReg.FormatVersion.
+type ChangeNormalizer func(ch *Change) (Change, bool)
+
+// RecordFinalizer recomputes derived fields on a live record before _ver compaction and PostDoc capture.
+type RecordFinalizer func(a *anyenc.Arena, doc *anyenc.Value) []LandedOp
+
 // HandlerReg binds a dataset name to its handler behavior and the
 // metadata the Controller needs: the handler Version (persisted in _meta
 // for re-index decisions; defaults to 1) and any indexes to ensure on the
@@ -251,15 +257,35 @@ type ObjectStamper interface {
 // write-time concern owned by the caller (it stamps Change.DataVersion),
 // not the Controller — so it lives on the public handler.Dataset, not here.
 type HandlerReg struct {
-	Name    string
-	Version int
 	Handler Handler
-	Indexes []anystore.IndexInfo
+
+	// ReadTracking opts the dataset into read/unread tracking; nil =
+	// untracked. See readtracking.go.
+	ReadTracking *ReadTracking
+
+	// NormalizeChange rewrites a copy of ch when ch.OriginalFormatVersion < FormatVersion.
+	NormalizeChange ChangeNormalizer
+
+	// FinalizeRecord updates derived fields on live rows before _ver compaction and PostDoc capture.
+	FinalizeRecord RecordFinalizer
+
+	Name string
+
 	// PruneIndexPrefix, when set, makes Indexes the whole set under
 	// that name prefix: opening the dataset's per-object collection
 	// drops any other index named under it. For a dataset whose indexes
 	// are declared at runtime and can be removed.
 	PruneIndexPrefix string
+
+	// SchemaRev is an opaque fingerprint of the registered schema for
+	// runtime-defined datasets. The store compares a resident
+	// controller's rev against the current catalog rev to detect stale
+	// registrations (a field added/removed after construction) and
+	// evict lazily. Empty for static registrations.
+	SchemaRev string
+
+	Indexes []anystore.IndexInfo
+
 	// Schema is the dataset's required, JSON-Schema-compatible field
 	// declaration. Each field carries a class (Scope: synced/derived/
 	// local/account) the apply path enforces: derived fields are
@@ -268,19 +294,15 @@ type HandlerReg struct {
 	// the per-type `objects` namespace) set Schema.Dynamic.
 	Schema schema.Dataset
 
+	Version       int
+	FormatVersion int
+
 	// Keyed marks a dataset whose records from every object of a space
 	// live in one collection, supplied pre-opened through
 	// SharedCollections. A record is stored under the document id
 	// `<objectId>/<recordId>` and stamped with ObjectIdField; handlers
 	// keep seeing the record id the change carries.
 	Keyed bool
-
-	// SchemaRev is an opaque fingerprint of the registered schema for
-	// runtime-defined datasets. The store compares a resident
-	// controller's rev against the current catalog rev to detect stale
-	// registrations (a field added/removed after construction) and
-	// evict lazily. Empty for static registrations.
-	SchemaRev string
 
 	// DynamicScopeByKey marks a Dynamic dataset whose UNDECLARED field
 	// heads carry per-key scopes owned by the dataset's own layer (the
@@ -291,10 +313,6 @@ type HandlerReg struct {
 	// direction check is skipped for undeclared heads; DECLARED fields
 	// (e.g. the derived author/createdAt/spaceId) stay fully enforced.
 	DynamicScopeByKey bool
-
-	// ReadTracking opts the dataset into read/unread tracking; nil =
-	// untracked. See readtracking.go.
-	ReadTracking *ReadTracking
 
 	// DisableFilteredReplay opts the dataset out of the record-filtered
 	// history fast path (docs/version-history-proposal.md §4.2). The
@@ -311,6 +329,11 @@ type HandlerReg struct {
 	// DAG changes still retain everything — flipping the flag later
 	// just requires a backfill.
 	SkipHistory bool
+
+	// PreserveDataVersion keeps non-schema-ref Change.DataVersion ("v") on
+	// the wire so pre-v3 SDKs (which reject empty DataVersion before handler
+	// hooks) can decode and apply mixed-version barrier records.
+	PreserveDataVersion bool
 }
 
 // LocalPreValidator is an optional interface a Handler may implement

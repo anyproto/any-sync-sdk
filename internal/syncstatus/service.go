@@ -2,6 +2,7 @@ package syncstatus
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -597,20 +598,14 @@ func (s *Service) isResponsibleSender(spaceId, senderId string) bool {
 	if nodeFn == nil {
 		return true
 	}
-	for _, id := range nodeFn(spaceId) {
-		if id == senderId {
-			return true
-		}
+	if slices.Contains(nodeFn(spaceId), senderId) {
+		return true
 	}
 	// A connected direct peer (LAN or global) sharing this space is also
 	// a responsible sender — otherwise a space synced only over the LAN never drains
 	// pending heads and sync status is stuck "syncing" forever.
-	if localFn != nil {
-		for _, id := range localFn(spaceId) {
-			if id == senderId {
-				return true
-			}
-		}
+	if localFn != nil && slices.Contains(localFn(spaceId), senderId) {
+		return true
 	}
 	return false
 }

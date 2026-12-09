@@ -6,9 +6,11 @@ package object
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 )
@@ -21,10 +23,12 @@ import (
 // Structure:
 //
 //	{
-//	  d: <dataset>,           // string
-//	  v: <dataVersion>,       // string
-//	  t: [<traceIds...>],     // optional []string
-//	  r: [<record...>],       // []record
+//	  p?:  <protoVersion>,    // int >= 2 (omitted when 1)
+//	  d:   <dataset>,         // string
+//	  fv?: <formatVersion>,   // int >= 2 (omitted when 1)
+//	  v?:  <schemaRefs>,      // optional "<typeId>:<shortId>[;...]"
+//	  t?:  [<traceIds...>],   // optional []string
+//	  r:   [<record...>],     // []record
 //	}
 //	record: { i?:id, u?:upsert, o:[op...] }
 //	op:     { t:opType, p?:[path...], v?:payload }
@@ -37,10 +41,12 @@ import (
 // smaller ones fall back to plain MarshalTo. Decode goes through
 // anyenc.Parser which transparently handles both.
 const (
-	keyDataset     = "d"
-	keyDataVersion = "v"
-	keyTraceIds    = "t"
-	keyRecords     = "r"
+	keyProtoVersion  = "p"
+	keyDataset       = "d"
+	keyFormatVersion = "fv"
+	keyDataVersion   = "v"
+	keyTraceIds      = "t"
+	keyRecords       = "r"
 
 	keyRecordId     = "i"
 	keyRecordUpsert = "u"
@@ -54,6 +60,10 @@ const (
 // ErrEmptyPayload is returned by Decode when the wire bytes are empty
 // or the parsed top-level value is not an object.
 var ErrEmptyPayload = errors.New("object: empty or non-object change payload")
+
+// ErrNonCRDTPayload is returned by Decode when the wire bytes carry a valid
+// non-CRDT any-sync payload (e.g. a settings-tree SettingsData record).
+var ErrNonCRDTPayload = errors.New("object: non-CRDT change payload")
 
 // Codec encodes/decodes the change payload. Pools its own arena and
 // parser — both are cheap to reuse across many writes.
@@ -102,8 +112,14 @@ func (c *Codec) Encode(ch *crdt.Change) ([]byte, error) {
 	a := &c.arena
 
 	root := a.NewObject()
+	if ch.ProtoVersion >= 2 {
+		root.Set(keyProtoVersion, a.NewNumberInt(ch.ProtoVersion))
+	}
 	if ch.Dataset != "" {
 		root.Set(keyDataset, a.NewString(ch.Dataset))
+	}
+	if ch.FormatVersion >= 2 {
+		root.Set(keyFormatVersion, a.NewNumberInt(ch.FormatVersion))
 	}
 	if ch.DataVersion != "" {
 		root.Set(keyDataVersion, a.NewString(ch.DataVersion))
@@ -162,29 +178,64 @@ func encodeOp(a *anyenc.Arena, op *crdt.Op) *anyenc.Value {
 	return obj
 }
 
+func decodeWireVersion(root *anyenc.Value, key string) (ver int, err error) {
+	v := root.Get(key)
+	if v == nil {
+		return 1, nil
+	}
+	if v.Type() != anyenc.TypeNumber {
+		return 0, fmt.Errorf("%w: non-numeric wire %s", crdt.ErrInvalidChange, key)
+	}
+	f := v.GetFloat64()
+	if !(f >= 2 && f <= math.MaxInt32 && float64(int32(f)) == f) {
+		return 0, fmt.Errorf("%w: invalid wire %s", crdt.ErrInvalidChange, key)
+	}
+	return int(int32(f)), nil
+}
+
 // Decode parses wire bytes into the caller-portion of a crdt.Change.
-// The returned Change has Dataset, DataVersion, TraceIds, and Records
-// populated; the CRDT envelope fields stay zero — the caller fills
-// them in from the any-sync Change envelope before passing to
-// Controller.ApplyChange.
+// The returned Change has ProtoVersion, FormatVersion, OriginalFormatVersion,
+// Dataset, DataVersion, TraceIds, and Records populated; the CRDT envelope
+// fields stay zero — the caller fills them in from the any-sync Change
+// envelope before passing to Controller.ApplyChange.
 //
 // Op.Payload values point into the codec's parser arena. They remain
 // valid until the next Decode call. Callers that retain Records past
 // the next Decode must clone the payload bytes.
-func (c *Codec) Decode(raw []byte) (crdt.Change, error) {
+func (c *Codec) Decode(raw []byte) (out crdt.Change, err error) {
 	if len(raw) == 0 {
 		return crdt.Change{}, ErrEmptyPayload
 	}
 	root, err := c.parser.Parse(raw)
 	if err != nil {
+		if isSettingsPayload(raw) {
+			return crdt.Change{}, ErrNonCRDTPayload
+		}
 		return crdt.Change{}, fmt.Errorf("object: parse change payload: %w", err)
 	}
 	if root == nil || root.Type() != anyenc.TypeObject {
 		return crdt.Change{}, ErrEmptyPayload
 	}
-	out := crdt.Change{
-		Dataset:     root.GetString(keyDataset),
-		DataVersion: root.GetString(keyDataVersion),
+	p, err := decodeWireVersion(root, keyProtoVersion)
+	if err != nil {
+		return crdt.Change{}, err
+	}
+	if p > crdt.SupportedProtoVersion {
+		return crdt.Change{
+			ProtoVersion: p,
+			Dataset:      root.GetString(keyDataset),
+		}, nil
+	}
+	fv, err := decodeWireVersion(root, keyFormatVersion)
+	if err != nil {
+		return crdt.Change{}, err
+	}
+	out = crdt.Change{
+		ProtoVersion:          p,
+		FormatVersion:         fv,
+		OriginalFormatVersion: fv,
+		Dataset:               root.GetString(keyDataset),
+		DataVersion:           root.GetString(keyDataVersion),
 	}
 	if traces := root.GetArray(keyTraceIds); len(traces) > 0 {
 		out.TraceIds = make([]string, len(traces))
@@ -227,4 +278,15 @@ func decodeOp(v *anyenc.Value) crdt.Op {
 		op.Payload = p
 	}
 	return op
+}
+
+func isSettingsPayload(raw []byte) bool {
+	if len(raw) == 0 || (raw[0] != 0x0a && raw[0] != 0x12) {
+		return false
+	}
+	var sd spacesyncproto.SettingsData
+	if sd.UnmarshalVT(raw) != nil {
+		return false
+	}
+	return len(sd.Content) > 0 || sd.Snapshot != nil
 }

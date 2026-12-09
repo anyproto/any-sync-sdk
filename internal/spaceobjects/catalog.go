@@ -21,7 +21,9 @@ package spaceobjects
 import (
 	"context"
 	"errors"
-	"sort"
+	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -186,13 +188,9 @@ func (s *Store) refreshType(ctx context.Context, typeId string) {
 	s.catalog.mu.Lock()
 	prev := s.catalog.snap.Load()
 	byType := make(map[string]*types.CompiledType, len(prev.byType)+1)
-	for k, v := range prev.byType {
-		byType[k] = v
-	}
+	maps.Copy(byType, prev.byType)
 	xkeys := make(map[string]string, len(prev.xkeyByType)+1)
-	for k, v := range prev.xkeyByType {
-		xkeys[k] = v
-	}
+	maps.Copy(xkeys, prev.xkeyByType)
 	if compiled == nil || len(compiled.Datasets) == 0 {
 		delete(byType, typeId)
 		delete(xkeys, typeId)
@@ -403,6 +401,9 @@ func (s *Store) runtimeDatasetVersion(ds types.CompiledDataset, meta typeVersion
 // the generic schema handler over the module's schema.
 func moduleReg(m handler.Module, inst handler.ModuleInstance) (crdt.HandlerReg, error) {
 	d := m.New(inst)
+	if d.FormatVersion < 0 {
+		return crdt.HandlerReg{}, fmt.Errorf("negative FormatVersion %d", d.FormatVersion)
+	}
 	h := d.Handler
 	version := crdt.NormalizedVersion(m.HandlerVersion)
 	if h == nil {
@@ -413,12 +414,19 @@ func moduleReg(m handler.Module, inst handler.ModuleInstance) (crdt.HandlerReg, 
 		h = sh
 		version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, version)
 	}
+	formatVer := m.FormatVersion
+	if d.FormatVersion > formatVer {
+		formatVer = d.FormatVersion
+	}
 	return crdt.HandlerReg{
 		Name:                  inst.Collection,
 		Handler:               h,
 		Indexes:               d.Indexes,
 		Schema:                datasetSchema(d),
 		Version:               version,
+		FormatVersion:         formatVer,
+		NormalizeChange:       d.NormalizeChange,
+		FinalizeRecord:        d.FinalizeRecord,
 		ReadTracking:          d.ReadTracking,
 		SkipHistory:           d.SkipHistory,
 		DisableFilteredReplay: d.DisableFilteredReplay,
@@ -429,28 +437,12 @@ func moduleReg(m handler.Module, inst handler.ModuleInstance) (crdt.HandlerReg, 
 // names in stable order so controller reg sets are deterministic across
 // loads.
 func sortedCatalogNames(snap *catalogSnapshot) []string {
-	if len(snap.byName) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(snap.byName))
-	for name := range snap.byName {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
+	return slices.Sorted(maps.Keys(snap.byName))
 }
 
 // sortedOwners returns an owner set as a sorted slice.
 func sortedOwners(set map[string]struct{}) []string {
-	if len(set) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(set))
-	for id := range set {
-		out = append(out, id)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(set))
 }
 
 // catalogTypeIds scans the shared objects collection for live type

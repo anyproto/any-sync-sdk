@@ -3,6 +3,7 @@ package spaceobjects
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/anyproto/any-sync-sdk/handler"
@@ -143,12 +144,9 @@ func withBuiltInCollections(ext []handler.Collection) []handler.Collection {
 // isBuiltInCollectionId reports whether id names a collection the SDK
 // registers itself.
 func isBuiltInCollectionId(id string) bool {
-	for _, c := range BuiltInCollections() {
-		if c.Id == id {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(BuiltInCollections(), func(c handler.Collection) bool {
+		return c.Id == id
+	})
 }
 
 // ValidateExternalCollections checks the caller-supplied collections:
@@ -247,8 +245,8 @@ func ValidateExternalTypes(extTypes []handler.Type) error {
 				// per-object history collections.
 				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d]: name %q is reserved (\"_\" prefix)", i, t.Id, j, d.Name)
 			}
-			if d.DataVersion == "" {
-				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d] (%q): empty DataVersion", i, t.Id, j, d.Name)
+			if d.FormatVersion < 0 {
+				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d] (%q): negative FormatVersion %d", i, t.Id, j, d.Name, d.FormatVersion)
 			}
 			if _, dup := builtinDataVersions[d.Name]; dup {
 				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d]: name %q is reserved by a built-in", i, t.Id, j, d.Name)
@@ -338,6 +336,9 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 		if m.New == nil {
 			return fmt.Errorf("spaceobjects: module[%d] (%q): New is required", i, m.Name)
 		}
+		if m.FormatVersion < 0 {
+			return fmt.Errorf("spaceobjects: module[%d] (%q): negative FormatVersion %d", i, m.Name, m.FormatVersion)
+		}
 		if m.HandlerVersion < 0 || m.HandlerVersion > MaxModuleHandlerVersion {
 			return fmt.Errorf("spaceobjects: module[%d] (%q): HandlerVersion %d out of range [0, %d]", i, m.Name, m.HandlerVersion, MaxModuleHandlerVersion)
 		}
@@ -361,9 +362,6 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 				return fmt.Errorf("spaceobjects: module[%d] (%q): canonical %q is already a registered dataset", i, m.Name, m.Canonical)
 			}
 			datasets[m.Canonical] = struct{}{}
-			if m.DataVersion == "" {
-				return fmt.Errorf("spaceobjects: module[%d] (%q): empty DataVersion", i, m.Name)
-			}
 			if _, err := moduleReg(m, handler.ModuleInstance{Collection: m.Canonical, Canonical: true}); err != nil {
 				return fmt.Errorf("spaceobjects: module[%d] (%q): canonical instance: %w", i, m.Name, err)
 			}
@@ -396,10 +394,8 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 	// registered modules, and the namespaced collections they mint must
 	// not collide with anything else the catalog registers.
 	infos := make([]types.ModuleInfo, 0, len(modules))
-	byName := make(map[string]handler.Module, len(modules))
 	for _, m := range modules {
 		infos = append(infos, moduleInfoOf(m))
-		byName[m.Name] = m
 	}
 	catalog := types.NewModules(infos...)
 	for i, t := range extTypes {
@@ -410,12 +406,6 @@ func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) 
 		for _, md := range mods {
 			if md.canonical {
 				continue
-			}
-			if m, ok := byName[md.module]; ok && m.DataVersion == "" {
-				// A static instance has no declaring schema state to stamp
-				// (registered types mint no shortIds): the module's own
-				// version is what peers gate against.
-				return fmt.Errorf("spaceobjects: type[%d] (%q) part %q: module %q needs a DataVersion for a static namespaced instance", i, t.Id, md.partKey, md.module)
 			}
 			if _, dup := builtinDataVersions[md.collection]; dup {
 				return fmt.Errorf("spaceobjects: type[%d] (%q) part %q: collection %q is reserved by a built-in", i, t.Id, md.partKey, md.collection)

@@ -51,7 +51,8 @@ var ErrReadOnlySpace = errors.New("space: read-only")
 // 2: one type per object — `any.type` and `any.collections` replace
 // the `any.types` list; a release that reads the list sees every
 // object as typeless.
-const CRDTVersion = 2
+// 3: versioned wire envelope (`p`/`fv`) and hashed LWW-Element-Set `_ver` nodes.
+const CRDTVersion = 3
 
 // ErrCRDTVersionNewer: the account's data was written by a newer SDK
 // than this one — the tech space carries a CRDT version above
@@ -407,7 +408,7 @@ type Service interface {
 
 	// SetDevice upserts THIS device's row in the account's devices
 	// registry — a system dataset in the tech space, one row per device,
-	// synced account-wide (SYN-165). The row id is always the local peer
+	// synced account-wide. The row id is always the local peer
 	// id (SDK.PeerId()), never caller-supplied. Only non-empty fields are
 	// written; each Apps entry lands per-slug (nil value removes the
 	// slug), so writes touching different fields merge. At least one

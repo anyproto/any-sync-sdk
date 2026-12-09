@@ -104,8 +104,8 @@ generic schema handler, none for a bespoke handler) or module datasets
 - Module datasets enter the catalog as if a type object had declared
   them: a canonical one adds the type to that collection's owner
   set; a namespaced one registers `<typeId>_<key>` on every controller
-  with the module's `DataVersion` (registered types mint no schema state
-  to gate on). The module namespace on the objects row follows
+  with the higher of the module's and instance's `FormatVersion` plus the
+  module's `HandlerVersion` (registered types mint no schema state to gate on). The module namespace on the objects row follows
   (`Store.ModuleGrants`), and discovery lists them under
   `Owners = [typeId]`.
 - Static declarations are validated at `sdk.Open`
@@ -457,8 +457,8 @@ declarations reach them through a store-level **catalog**:
   `New(instance)` output otherwise, with the module's `HandlerVersion`
   composed in. A canonical dataset adds its type to that collection's
   owner set and registers nothing; the canonical
-  collection is on every controller from store open, with the module's
-  `DataVersion`.
+  collection is on every controller from store open, evolving wire format
+  via the higher of the module's and instance's `FormatVersion`.
 - **Eviction is lazy.** Schema apply evicts nothing. Each registration carries a `SchemaRev` fingerprint of
   its compiled declaration (for a module instance: the module and key,
   since the schema is the module's; for a per-object records dataset:
@@ -489,11 +489,11 @@ writer's schema state parks the data change until it has, so the
 detached-changes machinery handles schema and data arriving in either
 order.
 
-Changes on a module's canonical collection stamp the module's opaque
-`DataVersion`, like compiled-in datasets. The gate lets opaque strings
-through: one declaring type's state is the wrong gate for a collection
-several types own. Definition writes stamp the hardcoded
-`typeDatasetHandler-v1` and are never gated on their own state.
+Changes on a module's canonical collection, static datasets, and definition
+datasets carry an empty `DataVersion` (opaque labels are stripped on `LocalWrite`)
+and evolve wire format via `FormatVersion`: one declaring type's state is the
+wrong gate for a collection several types own, and definition writes are never
+gated on their own state.
 
 ## Generic batch upsert
 
@@ -713,7 +713,7 @@ PatchDatasetField(ctx, typeId, fieldDefId, DatasetDefPatch) error
 Datasets(ctx, typeId) ([]DatasetDef, error)               // flat, with Collection
 
 // modules (config.Config.Modules)
-handler.Module{Name, Canonical, CanonicalOnly, Reserved, NoCopy, DataVersion, HandlerVersion, Properties, New}
+handler.Module{Name, Canonical, CanonicalOnly, Reserved, NoCopy, DataVersion, FormatVersion, HandlerVersion, Properties, New}
 
 // static parts (config.Config.Types)
 handler.Type{…, Parts: []handler.Part{{Key, Name, Icon, Pos, Hidden, UI, Uses,

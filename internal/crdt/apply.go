@@ -2,6 +2,7 @@ package crdt
 
 import (
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -611,12 +612,9 @@ func HasDelete(ops []Op) bool {
 
 // hasDelete returns true if any op in the list is OpDelete.
 func hasDelete(ops []Op) bool {
-	for _, op := range ops {
-		if op.Type == OpDelete {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(ops, func(op Op) bool {
+		return op.Type == OpDelete
+	})
 }
 
 // ----------------------------------------------------------------------------

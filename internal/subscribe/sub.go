@@ -21,35 +21,36 @@ import (
 // Engine.mu — never lock-protected on its own. Read-side fields (mb,
 // err) are racy-safe via atomic.Value / mb's own concurrency.
 type querySub struct {
-	id     uint64
-	engine *Engine // parent; nil after Close
-	cfg    SubConfig
-
+	engine  *Engine // parent; nil after Close
+	cfg     SubConfig
 	entries map[string]*entry
 	minRef  *entry
 	maxRef  *entry
-	seq     uint64 // the last place handed out (entry.seq)
+	docBuf  *syncpool.DocBuffer
+	mb      *mb.MB[space.SubscriptionEvent]
+	err     atomic.Value // error sentinel for Sub.Err()
+
+	// unread: rows of an unbounded sub the next refill re-reads.
+	unread map[string]struct{}
+
+	id  uint64
+	seq uint64 // the last place handed out (entry.seq)
 
 	// Window state: complete, the window holds every match; edge, a key
 	// every match the window does not hold sorts at or past; unranked, a
 	// held row's rank against those matches is unknown; unrankedLoss,
 	// that state was counted once; lost*100 at lostLimit closes the sub.
-	complete     bool
 	edge         anyenc.Tuple
-	unranked     bool
-	unrankedLoss bool
 	lost         int
 	lostLimit    int
+	complete     bool
+	unranked     bool
+	unrankedLoss bool
+
 	// deferred: the last refill found storage not final, pending Resync.
-	// unread: rows of an unbounded sub the next refill re-reads.
 	deferred bool
-	unread   map[string]struct{}
 
-	docBuf *syncpool.DocBuffer
-
-	mb     *mb.MB[space.SubscriptionEvent]
-	closed bool         // guarded by engine.mu
-	err    atomic.Value // error sentinel for Sub.Err()
+	closed bool // guarded by engine.mu
 }
 
 func newSub(cfg SubConfig) *querySub {

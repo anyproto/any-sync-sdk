@@ -33,6 +33,9 @@ func (c *changeIndexAPI) ChangedSince(ctx context.Context, since uint64, limit i
 }
 
 func (c *changeIndexAPI) Subscribe(cb func(space.ObjectChange)) (cancel func()) {
+	if cb == nil {
+		return func() {}
+	}
 	return c.parent.store.SubscribeChanges(func(ev spaceobjects.ObjectChange) {
 		cb(space.ObjectChange(ev))
 	})

@@ -2,7 +2,7 @@ package schema
 
 import (
 	"encoding/json"
-	"sort"
+	"slices"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 )
@@ -398,8 +398,7 @@ func (d Dataset) Normalized() Dataset {
 		return d
 	}
 	out := d
-	out.Fields = make([]Field, len(d.Fields))
-	copy(out.Fields, d.Fields)
+	out.Fields = slices.Clone(d.Fields)
 	for i := range out.Fields {
 		f := &out.Fields[i]
 		if f.Stamp != StampNone {
@@ -486,7 +485,7 @@ func (d Dataset) MarshalJSON() ([]byte, error) {
 		"additionalProperties": d.Dynamic,
 	}
 	if len(required) > 0 {
-		sort.Strings(required)
+		slices.Sort(required)
 		doc["required"] = required
 	}
 	if d.DeleteBy != DeleteByAnyone {

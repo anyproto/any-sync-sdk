@@ -73,6 +73,41 @@ type ObjectDebug struct {
 	// cold-restore replay; surfaced here as a sanity check that
 	// the controller is keeping up with the tree.
 	MaxAddSeq uint64
+
+	// UpgradeMarks lists unsatisfied protocol ("*") or dataset FormatVersion marks recorded in _meta.uv.
+	UpgradeMarks map[string]int
+
+	// ParkedCount and OldestParkedAt summarize schema-gated changes currently waiting in _detached for this object.
+	ParkedCount    int
+	OldestParkedAt time.Time
+}
+
+// ObjectHealth reports read-only version-upgrade and schema-parked state for one object without loading its tree.
+type ObjectHealth struct {
+	ObjectId       string
+	UpgradeMarks   map[string]int
+	ParkedCount    int
+	OldestParkedAt time.Time
+}
+
+// NeedsClientUpgrade reports whether the object carries unsatisfied protocol or format upgrade marks.
+func (h ObjectHealth) NeedsClientUpgrade() bool {
+	return len(h.UpgradeMarks) > 0
+}
+
+// SpaceHealth summarizes unsatisfied version-upgrade marks and schema-parked changes across a space.
+type SpaceHealth struct {
+	SpaceId              string
+	UpgradeMarkedObjects int
+	UpgradeMarks         map[string]int
+	ParkedChanges        int
+	ParkedObjects        int
+	OldestParkedAt       time.Time
+}
+
+// NeedsClientUpgrade reports whether any object in the space carries unsatisfied protocol or format upgrade marks.
+func (h SpaceHealth) NeedsClientUpgrade() bool {
+	return h.UpgradeMarkedObjects > 0
 }
 
 // SpaceDebug is a point-in-time snapshot of this space's outbound

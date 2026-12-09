@@ -3,6 +3,7 @@ package payloads
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 )
@@ -72,7 +73,7 @@ func RowFromValue(v *anyenc.Value) (Row, error) {
 		Sealed:      true,
 	}
 	if ct := v.GetBytes(FieldEnc, EncKeyCiphertext); len(ct) > 0 {
-		r.encCt = append([]byte(nil), ct...)
+		r.encCt = slices.Clone(ct)
 	}
 	return r, nil
 }

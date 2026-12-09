@@ -20,7 +20,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,7 @@ import (
 	anystorev1 "github.com/anyproto/any-store"
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/query"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
@@ -63,18 +65,18 @@ var storeLog = logger.NewNamed("sdk.spaceobjects")
 // registration for (DatasetRegistered).
 var ErrUnknownDataset = space.ErrDatasetUnknown
 
-// builtinDataVersions is the dataset → DataVersion stamp for the
-// SDK's built-in handlers (always registered on every controller).
+// builtinDataVersions registers the SDK's built-in datasets (empty
+// DataVersion: built-in wire evolution uses FormatVersion, not schema refs).
 // External Registrations supplied via NewStore extend this map at
 // construction time; collisions with built-ins are rejected up front.
 var builtinDataVersions = map[string]string{
-	properties.Dataset:             properties.HandlerVersion,
-	typetype.DatasetPropertyDefs:   typetype.HandlerVersion,
-	typetype.ShortIdsDataset:       "shortIds-v1",
-	typetype.DatasetDefs:           typetype.DatasetDefsHandlerVersion,
-	payloads.Dataset:               payloads.HandlerVersion,
-	spaceindex.BundlesDataset:      spaceindex.BundlesHandlerVersion,
-	spaceindex.IdentityKeysDataset: spaceindex.IdentityKeysHandlerVersion,
+	properties.Dataset:             "",
+	typetype.DatasetPropertyDefs:   "",
+	typetype.ShortIdsDataset:       "",
+	typetype.DatasetDefs:           "",
+	payloads.Dataset:               "",
+	spaceindex.BundlesDataset:      "",
+	spaceindex.IdentityKeysDataset: "",
 }
 
 // plaintextSpecs declares the plaintext (node-readable) object
@@ -342,7 +344,7 @@ type Store struct {
 	// systemRegs are per-store type-less built-ins registered on every
 	// controller after the shared built-in set — the tech space's
 	// spaces/profile/devices/… datasets. Ungated like payloads/bundles:
-	// no owner, a hardcoded DataVersion stamp, rows only on the objects
+	// no owner, wire evolution via FormatVersion, rows only on the objects
 	// that write them by convention.
 	systemRegs []crdt.HandlerReg
 	// disableHistory keeps the history index closed for this store:
@@ -459,9 +461,10 @@ func (s *Store) load(ctx context.Context, objectId string) (ocache.Object, error
 }
 
 // SystemDataset is a per-store type-less built-in: a handler
-// registered on every controller of that store plus the hardcoded
-// DataVersion its writers stamp. The tech space registers its
-// spaces/profile/devices/… datasets this way.
+// registered on every controller of that store plus an optional legacy
+// DataVersion label (stripped on LocalWrite; wire evolution uses
+// FormatVersion). The tech space registers its spaces/profile/devices/…
+// datasets this way.
 type SystemDataset struct {
 	Reg         crdt.HandlerReg
 	DataVersion string
@@ -576,10 +579,7 @@ func NewStore(cfg StoreConfig) *Store {
 		sweeper:        cfg.Sweeper,
 	}
 	if len(cfg.DatasetVersions) > 0 {
-		s.datasetVersions = make(map[string]int, len(cfg.DatasetVersions))
-		for k, v := range cfg.DatasetVersions {
-			s.datasetVersions[k] = v
-		}
+		s.datasetVersions = maps.Clone(cfg.DatasetVersions)
 	}
 	s.spaceIndexObjId = s.deriveSpaceIndexId()
 	s.bundleIndexId = cfg.BundleIndexId
@@ -592,10 +592,7 @@ func NewStore(cfg StoreConfig) *Store {
 			s.selective[t] = struct{}{}
 		}
 	}
-	dv := make(map[string]string, len(builtinDataVersions))
-	for k, v := range builtinDataVersions {
-		dv[k] = v
-	}
+	dv := maps.Clone(builtinDataVersions)
 	owners := make(map[string]string)
 	for _, t := range cfg.ExtTypes {
 		for _, d := range t.Datasets {
@@ -611,7 +608,7 @@ func NewStore(cfg StoreConfig) *Store {
 	}
 	// Modules: the canonical collections register statically on every
 	// controller (so inbound changes apply without the declaring type's
-	// definitions), with the module's DataVersion; namespaced instances
+	// definitions), evolving wire format via FormatVersion; namespaced instances
 	// come from the catalog. The owner set of a canonical collection is
 	// catalog state, so it is absent from `owners` here.
 	s.modules = make(map[string]handler.Module, len(cfg.Modules))
@@ -715,7 +712,7 @@ func NewStore(cfg StoreConfig) *Store {
 	if s.signKey != nil {
 		s.selfIdentity = s.signKey.GetPublic().Account()
 	}
-	s.readTracking = buildReadTracking(s.extTypes, s.systemRegs, append(append([]crdt.HandlerReg(nil), s.canonicalRegs...), s.staticInstanceRegs...))
+	s.readTracking = buildReadTracking(s.extTypes, s.systemRegs, slices.Concat(s.canonicalRegs, s.staticInstanceRegs))
 	if len(s.readTracking) > 0 || s.modulesTracked {
 		s.readState = readstate.New(s.db, s.spaceId, s.applySeqs.Next, s.readResolver(), s.readLoader())
 		// Eager: the open takes any-store's write lock, and every
@@ -1014,7 +1011,7 @@ func (s *Store) ModuleGrants(members map[string]struct{}) []string {
 			}
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -1278,9 +1275,7 @@ func (s *Store) DataVersion(dataset string) (string, error) {
 // the static map for built-ins / config-registered datasets, and for
 // runtime datasets the owning type's latest shortId encoded as a
 // `typeId:shortId` pair — so peers gate the data change against the
-// writer's schema state (dataVersionForTypes model). Falls back to the
-// defs handler version when the type has no shortId rows yet (fresh
-// hand-built state; the string parse-fails and passes the gate).
+// writer's schema state (empty when the type has no shortId rows yet).
 func (s *Store) DataVersionFor(ctx context.Context, dataset string) (string, error) {
 	if v, ok := s.dataVersions[dataset]; ok {
 		return v, nil
@@ -1294,7 +1289,7 @@ func (s *Store) DataVersionFor(ctx context.Context, dataset string) (string, err
 		return "", err
 	}
 	if latest == "" {
-		return typetype.DatasetDefsHandlerVersion, nil
+		return "", nil
 	}
 	return types.EncodeDataVersion([]types.DataVersionPair{{TypeId: ds.TypeId, ShortId: latest}}), nil
 }
@@ -1846,4 +1841,160 @@ func (s *Store) SetGapSet(g *GapSet) {
 	if g != nil {
 		s.gaps = g
 	}
+}
+
+// Health returns unsatisfied upgrade marks and parked schema-gated change counts across the space without loading object trees.
+func (s *Store) Health(ctx context.Context) (out space.SpaceHealth, err error) {
+	out = space.SpaceHealth{SpaceId: s.spaceId}
+	spec, err := s.staleSpec()
+	if err != nil {
+		return out, err
+	}
+	if s.db != nil {
+		metaColl, mErr := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+		if mErr == nil {
+			iter, iErr := metaColl.Find(query.Key{
+				Path:   []string{"sp"},
+				Filter: query.NewComp(query.CompOpEq, s.spaceId),
+			}).Iter(ctx)
+			if iErr != nil {
+				return out, iErr
+			}
+			for iter.Next() {
+				doc, dErr := iter.Doc()
+				if dErr != nil {
+					_ = iter.Close()
+					return out, dErr
+				}
+				row := crdt.DecodeMetaRow(doc.Value())
+				if row.Deleted {
+					continue
+				}
+				unsat := crdt.UnsatisfiedUpgradeMarks(row.UpgradeVersions, spec.ProtoVersion, spec.FormatVersions)
+				if len(unsat) == 0 {
+					continue
+				}
+				out.UpgradeMarkedObjects++
+				if out.UpgradeMarks == nil {
+					out.UpgradeMarks = make(map[string]int, len(unsat))
+				}
+				for k, v := range unsat {
+					if prev, had := out.UpgradeMarks[k]; !had || v < prev {
+						out.UpgradeMarks[k] = v
+					}
+				}
+			}
+			iErr = iter.Err()
+			_ = iter.Close()
+			if iErr != nil {
+				return out, iErr
+			}
+		} else if !errors.Is(mErr, anystore.ErrCollectionNotFound) {
+			return out, mErr
+		}
+	}
+
+	detColl, dErr := s.detachedIfExists(ctx)
+	if dErr != nil {
+		return out, dErr
+	}
+	if detColl == nil {
+		return out, nil
+	}
+	iter, err := detColl.Find(nil).Iter(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer iter.Close()
+	parkedObjs := make(map[string]struct{})
+	var oldestSec int64
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return out, derr
+		}
+		v := doc.Value()
+		if v == nil {
+			continue
+		}
+		out.ParkedChanges++
+		if oid := v.GetString("objectId"); oid != "" {
+			parkedObjs[oid] = struct{}{}
+		}
+		if ts := int64(v.GetFloat64("timestamp")); ts > 0 && (oldestSec == 0 || ts < oldestSec) {
+			oldestSec = ts
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return out, err
+	}
+	out.ParkedObjects = len(parkedObjs)
+	if oldestSec > 0 {
+		out.OldestParkedAt = time.Unix(oldestSec, 0).UTC()
+	}
+	return out, nil
+}
+
+// ObjectHealth returns unsatisfied upgrade marks and parked schema-gated change counts for objectId without loading its tree.
+func (s *Store) ObjectHealth(ctx context.Context, objectId string) (out space.ObjectHealth, err error) {
+	if objectId == "" {
+		return out, errors.New("spaceobjects: objectId required")
+	}
+	out = space.ObjectHealth{ObjectId: objectId}
+	spec, err := s.staleSpec()
+	if err != nil {
+		return out, err
+	}
+	if s.db != nil {
+		metaColl, mErr := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+		if mErr == nil {
+			row, found, rErr := crdt.ReadMetaRow(ctx, metaColl, objectId)
+			if rErr != nil {
+				return out, rErr
+			}
+			if found && !row.Deleted && row.SpaceId == s.spaceId {
+				out.UpgradeMarks = crdt.UnsatisfiedUpgradeMarks(row.UpgradeVersions, spec.ProtoVersion, spec.FormatVersions)
+			}
+		} else if !errors.Is(mErr, anystore.ErrCollectionNotFound) {
+			return out, mErr
+		}
+	}
+
+	detColl, dErr := s.detachedIfExists(ctx)
+	if dErr != nil {
+		return out, dErr
+	}
+	if detColl == nil {
+		return out, nil
+	}
+	iter, err := detColl.Find(query.Key{
+		Path:   []string{"objectId"},
+		Filter: query.NewComp(query.CompOpEq, objectId),
+	}).Iter(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer iter.Close()
+	var oldestSec int64
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return out, derr
+		}
+		v := doc.Value()
+		if v == nil {
+			continue
+		}
+		out.ParkedCount++
+		if ts := int64(v.GetFloat64("timestamp")); ts > 0 && (oldestSec == 0 || ts < oldestSec) {
+			oldestSec = ts
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return out, err
+	}
+	if oldestSec > 0 {
+		out.OldestParkedAt = time.Unix(oldestSec, 0).UTC()
+	}
+	return out, nil
 }

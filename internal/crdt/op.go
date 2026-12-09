@@ -73,6 +73,12 @@ type RecordChange struct {
 	Upsert bool
 }
 
+// SupportedProtoVersion is the highest wire Change.ProtoVersion ("p") this build understands.
+const SupportedProtoVersion = 1
+
+// ProtoUpgradeKey is the wildcard _meta.uv key recorded when a change's wire format or ProtoVersion exceeds SupportedProtoVersion.
+const ProtoUpgradeKey = "*"
+
 // Change is one batch — exactly one any-sync DAG change. Every op in the batch
 // shares the same VersionId and targets the same Dataset inside the same
 // (SpaceId, ObjectId) tree.
@@ -91,12 +97,15 @@ type RecordChange struct {
 //     can efficiently ask any-sync "give me everything with seq > max" on
 //     restore or reindex.
 type Change struct {
-	SpaceId   string
-	ObjectId  string
-	Dataset   string
-	ChangeId  string
-	VersionId VersionId
-	AddSeq    uint64
+	SpaceId               string
+	ObjectId              string
+	Dataset               string
+	ChangeId              string
+	VersionId             VersionId
+	AddSeq                uint64
+	ProtoVersion          int
+	FormatVersion         int
+	OriginalFormatVersion int
 	// PrevIds are the DAG parents of this change (the any-sync change's
 	// PreviousIds), stamped by the apply pipeline next to Creator. Empty
 	// on Local/Injected changes (no DAG) and on hand-built test changes.
@@ -111,13 +120,7 @@ type Change struct {
 	// device-local writes). Zero when the Controller has no allocator.
 	ApplySeq uint64
 	Records  []RecordChange
-	// DataVersion pins the change to the schema or handler state its writer
-	// used: `typeId:shortId` pairs for schema state, or a handler version
-	// string. The per-dataset mapping is in
-	// docs/types-properties-proposal.md § "Change-level DataVersion".
-	//
-	// The string is opaque to the CRDT layer — only equality matters, not
-	// ordering. Empty is invalid and causes ApplyChange to reject the change.
+	// DataVersion carries optional runtime "<typeId>:<shortId>[;...]" schema references; empty when none apply.
 	DataVersion string
 	// Timestamp carried alongside the change for tombstones (delete writes a
 	// `deletedAt` field). The CRDT layer treats it as advisory metadata; it is

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,9 +17,9 @@ import (
 
 // Sentinel errors.
 var (
-	ErrMissingRecordId       = errors.New("crdt: RecordChange.Id is empty and Change.ChangeId is also empty")
-	ErrEmptyIdRequiresUpsert = errors.New("crdt: RecordChange.Id is empty but Upsert is false")
-	ErrMissingDataVersion    = errors.New("crdt: Change.DataVersion is empty")
+	ErrMissingRecordId         = errors.New("crdt: RecordChange.Id is empty and Change.ChangeId is also empty")
+	ErrEmptyIdRequiresUpsert   = errors.New("crdt: RecordChange.Id is empty but Upsert is false")
+	ErrUnsupportedProtoVersion = errors.New("crdt: Change.ProtoVersion exceeds SupportedProtoVersion")
 	// ErrInvalidChange wraps the change-level checks of ApplyChange that
 	// no retry and no later schema can pass: the change itself is
 	// malformed. The inbound replay skips such a change; a halt would
@@ -76,9 +76,10 @@ type AppliedRecord struct {
 // handler/auto-stamped DerivedOps, per-record AppliedRecord summaries, ApplySeq/StateSeq,
 // and shared-row ObjectStamps.
 type ApplyResult struct {
-	Rejections []OpRejection
-	DerivedOps [][]Op
-	Records    []AppliedRecord
+	Rejections       []OpRejection
+	DerivedOps       [][]Op
+	Records          []AppliedRecord
+	NormalizedChange *Change
 	// ApplySeq is the per-space apply sequence stamped on records modified by
 	// this change (0 when no record or sibling mutated, or when no allocator is wired).
 	ApplySeq uint64
@@ -159,7 +160,11 @@ type Controller struct {
 	// handler-version map; indexes are ensured when the dataset's
 	// collection is first opened.
 	versions        map[string]int
+	formatVersions  map[string]int
 	touchedVersions map[string]int
+	upgradeVersions map[string]int
+	normalizers     map[string]func(*Change) (Change, bool)
+	finalizers      map[string]func(*anyenc.Arena, *anyenc.Value) []LandedOp
 	indexes         map[string][]anystore.IndexInfo
 	// prunePrefixes: dataset → name prefix under which indexes is the
 	// whole set (HandlerReg.PruneIndexPrefix).
@@ -214,7 +219,8 @@ type Controller struct {
 	keyed map[string]struct{}
 	// scopeByKey marks datasets whose undeclared field heads carry
 	// per-key scopes (HandlerReg.DynamicScopeByKey).
-	scopeByKey map[string]bool
+	scopeByKey      map[string]bool
+	preserveDataVer map[string]bool
 	// objectStampers are the shared datasets whose handler implements
 	// ObjectStamper, in registration order. Consulted once per applied
 	// synced change on any other dataset (see applyObjectStamps).
@@ -222,15 +228,18 @@ type Controller struct {
 
 	metaColl     anystore.Collection // _meta — persisted maxAddSeq/maxApplySeq + handler versions
 	maxAddSeq    uint64
-	maxApplySeq  uint64
+	maxApplySeq  atomic.Uint64
 	replayWindow *ReplayWindow
 	// Batch transaction state guarded by caller's tree.Lock.
-	inBatch        bool
-	batchMetaDirty bool
-	batchTouchedHV bool
-	batchColls     map[string]anystore.Collection
-	batchOpened    []string
-	batchHVUndo    []hvUndoEntry
+	inBatch          bool
+	batchMaxApplySeq uint64
+	batchMetaDirty   bool
+	batchTouchedHV   bool
+	batchTouchedUV   bool
+	batchColls       map[string]anystore.Collection
+	batchOpened      []string
+	batchHVUndo      []hvUndoEntry
+	batchUVUndo      []hvUndoEntry
 	// applySeqs mints the per-space apply sequence (shared across the
 	// space's Controllers). nil disables applySeq stamping (unit
 	// tests, callers without a consumer feed).
@@ -277,7 +286,9 @@ func NewControllerWithShared(ctx context.Context, objectId string, db anystore.D
 		db:              db,
 		handlers:        make(map[string]Handler, len(regs)),
 		versions:        make(map[string]int, len(regs)),
+		formatVersions:  make(map[string]int, len(regs)),
 		touchedVersions: make(map[string]int),
+		upgradeVersions: make(map[string]int),
 		indexes:         make(map[string][]anystore.IndexInfo, len(regs)),
 		schemas:         make(map[string]schema.Dataset, len(regs)),
 		setRules:        make(map[string]setPathRules, len(regs)),
@@ -320,8 +331,35 @@ func NewControllerWithShared(ctx context.Context, objectId string, db anystore.D
 			}
 		}
 	}
-	c.staleDatasets = staleDatasets(stored, c.versions)
+	c.staleDatasets = mergeUniqueStrings(
+		staleDatasets(stored, c.versions),
+		StaleUpgradeMarks(c.upgradeVersions, SupportedProtoVersion, c.formatVersions),
+	)
 	return c, nil
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (c *Controller) ObjectId() string  { return c.objectId }
@@ -345,14 +383,91 @@ func (c *Controller) ReplayReady() bool {
 
 // AdvanceCursor persists pos on _meta (running inTx inside the same WriteTx when non-nil) and updates the controller's cursor.
 func (c *Controller) AdvanceCursor(ctx context.Context, pos CursorPos, inTx func(txCtx context.Context) error) error {
+	return c.advanceCursorInternal(ctx, pos, nil, inTx)
+}
+
+// UpgradeMark identifies a single _meta.uv upgrade mark (dataset name or ProtoUpgradeKey -> supported version).
+type UpgradeMark struct {
+	Key     string
+	Version int
+}
+
+// AdvanceCursorWithUpgradeMark persists pos and an _meta.uv upgrade mark atomically inside one WriteTx (or RunBatch savepoint).
+func (c *Controller) AdvanceCursorWithUpgradeMark(ctx context.Context, pos CursorPos, mark UpgradeMark, inTx func(txCtx context.Context) error) error {
+	var marks map[string]int
+	if mark.Key != "" {
+		marks = map[string]int{mark.Key: mark.Version}
+	}
+	return c.advanceCursorInternal(ctx, pos, marks, inTx)
+}
+
+// MarkUpgradeInTx records a _meta.uv mark inside an existing WriteTx or RunBatch step without moving the replay cursor.
+func (c *Controller) MarkUpgradeInTx(txCtx context.Context, mark UpgradeMark) error {
+	if mark.Key == "" {
+		return nil
+	}
+	if c.inBatch {
+		c.recordBatchUpgradeMark(mark.Key, mark.Version)
+		return nil
+	}
+	if c.metaColl != nil {
+		if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
+			ObjectId:     c.objectId,
+			SpaceId:      c.spaceId,
+			MaxAddSeq:    c.maxAddSeq,
+			MaxApplySeq:  c.maxApplySeq.Load(),
+			Window:       c.replayWindow,
+			UpgradeMarks: map[string]int{mark.Key: mark.Version},
+		}); err != nil {
+			return err
+		}
+	}
+	c.recordUpgradeMark(mark.Key, mark.Version)
+	return nil
+}
+
+func (c *Controller) recordUpgradeMark(key string, ver int) {
+	if c.upgradeVersions == nil {
+		c.upgradeVersions = make(map[string]int, 2)
+	}
+	if cur, ok := c.upgradeVersions[key]; !ok || ver < cur {
+		c.upgradeVersions[key] = ver
+	}
+}
+
+// UpgradeVersions returns a copy of the persisted _meta.uv upgrade marks on this controller.
+func (c *Controller) UpgradeVersions() map[string]int {
+	if len(c.upgradeVersions) == 0 {
+		return nil
+	}
+	return maps.Clone(c.upgradeVersions)
+}
+
+func (c *Controller) recordBatchUpgradeMark(key string, ver int) {
+	if c.upgradeVersions == nil {
+		c.upgradeVersions = make(map[string]int, 2)
+	}
+	prev, had := c.upgradeVersions[key]
+	if !had || ver < prev {
+		c.batchUVUndo = append(c.batchUVUndo, hvUndoEntry{ds: key, prev: prev, had: had})
+		c.upgradeVersions[key] = ver
+	}
+	c.batchMetaDirty = true
+	c.batchTouchedUV = true
+}
+
+func (c *Controller) advanceCursorInternal(ctx context.Context, pos CursorPos, marks map[string]int, inTx func(txCtx context.Context) error) (err error) {
 	if c.inBatch {
 		if inTx != nil {
-			if err := inTx(ctx); err != nil {
+			if err = inTx(ctx); err != nil {
 				return err
 			}
 		}
 		c.maxAddSeq = pos.MaxAddSeq
 		c.replayWindow = cloneReplayWindow(pos.Window)
+		for k, v := range marks {
+			c.recordBatchUpgradeMark(k, v)
+		}
 		c.batchMetaDirty = true
 		return nil
 	}
@@ -362,29 +477,32 @@ func (c *Controller) AdvanceCursor(ctx context.Context, pos CursorPos, inTx func
 	}
 	txCtx := tx.Context()
 	if inTx != nil {
-		if err := inTx(txCtx); err != nil {
+		if err = inTx(txCtx); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
 	}
-	// Persist _meta in the same WriteTx as record mutations so watermarks and rows never diverge on crash.
 	if c.metaColl != nil {
-		if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
-			ObjectId:    c.objectId,
-			SpaceId:     c.spaceId,
-			MaxAddSeq:   pos.MaxAddSeq,
-			MaxApplySeq: c.maxApplySeq,
-			Window:      pos.Window,
+		if err = WriteMetaRow(txCtx, c.metaColl, MetaWrite{
+			ObjectId:     c.objectId,
+			SpaceId:      c.spaceId,
+			MaxAddSeq:    pos.MaxAddSeq,
+			MaxApplySeq:  c.maxApplySeq.Load(),
+			Window:       pos.Window,
+			UpgradeMarks: marks,
 		}); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("crdt: persist cursor: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("crdt: commit cursor: %w", err)
 	}
 	c.maxAddSeq = pos.MaxAddSeq
 	c.replayWindow = cloneReplayWindow(pos.Window)
+	for k, v := range marks {
+		c.recordUpgradeMark(k, v)
+	}
 	return nil
 }
 
@@ -395,17 +513,19 @@ type hvUndoEntry struct {
 }
 
 type batchSnap struct {
-	maxAddSeq   uint64
-	hasWin      bool
-	winTarget   uint64
 	winOrderId  string
+	absentExtra []bool
+	maxAddSeq   uint64
+	winTarget   uint64
 	maxApplySeq uint64
-	metaDirty   bool
-	touchedHV   bool
 	openedLen   int
 	hvUndoLen   int
+	uvUndoLen   int
 	absentMask  uint64
-	absentExtra []bool
+	hasWin      bool
+	metaDirty   bool
+	touchedHV   bool
+	touchedUV   bool
 }
 
 // BatchStepFn runs one savepoint-isolated step inside Controller.RunBatch.
@@ -426,11 +546,13 @@ func isBatchTxCtx(ctx context.Context) bool {
 func (c *Controller) takeBatchSnap() batchSnap {
 	s := batchSnap{
 		maxAddSeq:   c.maxAddSeq,
-		maxApplySeq: c.maxApplySeq,
+		maxApplySeq: c.batchMaxApplySeq,
 		metaDirty:   c.batchMetaDirty,
 		touchedHV:   c.batchTouchedHV,
+		touchedUV:   c.batchTouchedUV,
 		openedLen:   len(c.batchOpened),
 		hvUndoLen:   len(c.batchHVUndo),
+		uvUndoLen:   len(c.batchUVUndo),
 	}
 	if c.replayWindow != nil {
 		s.hasWin = true
@@ -459,9 +581,10 @@ func (c *Controller) restoreBatchSnap(s batchSnap) {
 	} else {
 		c.replayWindow = nil
 	}
-	c.maxApplySeq = s.maxApplySeq
+	c.batchMaxApplySeq = s.maxApplySeq
 	c.batchMetaDirty = s.metaDirty
 	c.batchTouchedHV = s.touchedHV
+	c.batchTouchedUV = s.touchedUV
 	for i := len(c.batchHVUndo) - 1; i >= s.hvUndoLen; i-- {
 		u := c.batchHVUndo[i]
 		if u.had {
@@ -471,6 +594,15 @@ func (c *Controller) restoreBatchSnap(s batchSnap) {
 		}
 	}
 	c.batchHVUndo = c.batchHVUndo[:s.hvUndoLen]
+	for i := len(c.batchUVUndo) - 1; i >= s.uvUndoLen; i-- {
+		u := c.batchUVUndo[i]
+		if u.had {
+			c.upgradeVersions[u.ds] = u.prev
+		} else {
+			delete(c.upgradeVersions, u.ds)
+		}
+	}
+	c.batchUVUndo = c.batchUVUndo[:s.uvUndoLen]
 	for i := range c.objectStampers {
 		if i < 64 {
 			c.objectStampers[i].absent = (s.absentMask & (1 << i)) != 0
@@ -531,10 +663,13 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 	}
 	txCtx := context.WithValue(tx.Context(), batchTxCtxKey{}, true)
 	c.inBatch = true
+	c.batchMaxApplySeq = c.maxApplySeq.Load()
 	c.batchMetaDirty = false
 	c.batchTouchedHV = false
+	c.batchTouchedUV = false
 	c.batchOpened = c.batchOpened[:0]
 	c.batchHVUndo = c.batchHVUndo[:0]
+	c.batchUVUndo = c.batchUVUndo[:0]
 	if len(c.batchColls) > 0 {
 		clear(c.batchColls)
 	}
@@ -546,8 +681,10 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 			c.inBatch = false
 			c.batchMetaDirty = false
 			c.batchTouchedHV = false
+			c.batchTouchedUV = false
 			c.restoreBatchSnap(startSnap)
 			c.batchHVUndo = c.batchHVUndo[:0]
+			c.batchUVUndo = c.batchUVUndo[:0]
 		}
 	}()
 
@@ -584,15 +721,18 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 	fnErr := fn(step)
 	metaDirty := c.batchMetaDirty
 	touchedHV := c.batchTouchedHV
+	touchedUV := c.batchTouchedUV
 	c.inBatch = false
 	c.batchMetaDirty = false
 	c.batchTouchedHV = false
+	c.batchTouchedUV = false
 
 	if fnErr != nil && stepsDone == 0 {
 		txDone = true
 		_ = tx.Rollback()
 		c.restoreBatchSnap(startSnap)
 		c.batchHVUndo = c.batchHVUndo[:0]
+		c.batchUVUndo = c.batchUVUndo[:0]
 		return 0, fnErr
 	}
 	if metaDirty && c.metaColl != nil {
@@ -600,19 +740,25 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 		if touchedHV {
 			hv = c.touchedVersions
 		}
+		var uv map[string]int
+		if touchedUV {
+			uv = c.upgradeVersions
+		}
 		metaCtx := context.WithoutCancel(txCtx)
 		if mErr := WriteMetaRow(metaCtx, c.metaColl, MetaWrite{
 			ObjectId:        c.objectId,
 			SpaceId:         c.spaceId,
 			MaxAddSeq:       c.maxAddSeq,
-			MaxApplySeq:     c.maxApplySeq,
+			MaxApplySeq:     max(c.maxApplySeq.Load(), c.batchMaxApplySeq),
 			Window:          c.replayWindow,
 			HandlerVersions: hv,
+			UpgradeMarks:    uv,
 		}); mErr != nil {
 			txDone = true
 			_ = tx.Rollback()
 			c.restoreBatchSnap(startSnap)
 			c.batchHVUndo = c.batchHVUndo[:0]
+			c.batchUVUndo = c.batchUVUndo[:0]
 			return 0, fmt.Errorf("crdt: persist batch meta: %w", mErr)
 		}
 	}
@@ -620,10 +766,13 @@ func (c *Controller) RunBatch(ctx context.Context, fn func(step func(BatchStepFn
 	if cErr := tx.Commit(); cErr != nil {
 		c.restoreBatchSnap(startSnap)
 		c.batchHVUndo = c.batchHVUndo[:0]
+		c.batchUVUndo = c.batchUVUndo[:0]
 		return 0, fmt.Errorf("crdt: commit batch: %w", cErr)
 	}
+	c.RaiseMaxApplySeq(c.batchMaxApplySeq)
 	c.publishBatchColls()
 	c.batchHVUndo = c.batchHVUndo[:0]
+	c.batchUVUndo = c.batchUVUndo[:0]
 	return stepsDone, fnErr
 }
 
@@ -641,10 +790,16 @@ func (c *Controller) SetSpaceId(spaceId string) {
 // SetMaxAddSeq seeds the watermark from persisted storage on restore.
 func (c *Controller) SetMaxAddSeq(seq uint64) { c.maxAddSeq = seq }
 
-// RaiseMaxApplySeq advances the in-memory maxApplySeq watermark monotonically.
+// RaiseMaxApplySeq advances the in-memory maxApplySeq watermark monotonically and safely across goroutines.
 func (c *Controller) RaiseMaxApplySeq(seq uint64) {
-	if c != nil && seq > c.maxApplySeq {
-		c.maxApplySeq = seq
+	if c == nil {
+		return
+	}
+	for {
+		cur := c.maxApplySeq.Load()
+		if seq <= cur || c.maxApplySeq.CompareAndSwap(cur, seq) {
+			return
+		}
 	}
 }
 
@@ -711,6 +866,19 @@ func (c *Controller) registerHandler(ctx context.Context, reg HandlerReg) (err e
 	}
 	c.handlers[name] = reg.Handler
 	c.versions[name] = NormalizedVersion(reg.Version)
+	c.formatVersions[name] = NormalizedVersion(reg.FormatVersion)
+	if reg.NormalizeChange != nil {
+		if c.normalizers == nil {
+			c.normalizers = make(map[string]func(*Change) (Change, bool))
+		}
+		c.normalizers[name] = reg.NormalizeChange
+	}
+	if reg.FinalizeRecord != nil {
+		if c.finalizers == nil {
+			c.finalizers = make(map[string]func(*anyenc.Arena, *anyenc.Value) []LandedOp)
+		}
+		c.finalizers[name] = reg.FinalizeRecord
+	}
 	c.indexes[name] = reg.Indexes
 	if reg.PruneIndexPrefix != "" {
 		if c.prunePrefixes == nil {
@@ -733,6 +901,12 @@ func (c *Controller) registerHandler(ctx context.Context, reg HandlerReg) (err e
 			c.scopeByKey = make(map[string]bool)
 		}
 		c.scopeByKey[name] = true
+	}
+	if reg.PreserveDataVersion {
+		if c.preserveDataVer == nil {
+			c.preserveDataVer = make(map[string]bool)
+		}
+		c.preserveDataVer[name] = true
 	}
 	if reg.Keyed {
 		if _, supplied := c.shared[name]; !supplied {
@@ -760,7 +934,7 @@ func (c *Controller) registerHandler(ctx context.Context, reg HandlerReg) (err e
 		if err := ensureHandlerIndexes(ctx, reg.Indexes, coll); err != nil {
 			return fmt.Errorf("crdt: ensure indexes for %q: %w", name, err)
 		}
-		if err := ensureBuiltinIndexes(ctx, coll); err != nil {
+		if err := ensureBuiltinIndexes(ctx, coll, !c.IsShared(name) || c.IsKeyed(name)); err != nil {
 			return fmt.Errorf("crdt: ensure builtin indexes for %q: %w", name, err)
 		}
 	}
@@ -786,6 +960,27 @@ func (c *Controller) DatasetSchemaRev(dataset string) string {
 // DatasetVersion returns the normalized version the dataset registered with (0 if unknown).
 func (c *Controller) DatasetVersion(dataset string) int {
 	return c.versions[dataset]
+}
+
+// FormatVersion returns the normalized wire FormatVersion the dataset registered with (0 if unknown).
+func (c *Controller) FormatVersion(dataset string) int {
+	if c == nil {
+		return 0
+	}
+	return c.formatVersions[dataset]
+}
+
+// PreserveDataVersion reports whether non-schema-ref DataVersion labels stay on the wire for dataset.
+func (c *Controller) PreserveDataVersion(dataset string) bool {
+	return c != nil && c.preserveDataVer[dataset]
+}
+
+// UnsatisfiedUpgradeMarks returns a copy of _meta.uv marks that this build does not yet satisfy.
+func (c *Controller) UnsatisfiedUpgradeMarks() map[string]int {
+	if c == nil {
+		return nil
+	}
+	return UnsatisfiedUpgradeMarks(c.upgradeVersions, SupportedProtoVersion, c.formatVersions)
 }
 
 // NextLocalVersion returns the VersionId to stamp on a device-local
@@ -816,7 +1011,7 @@ func (c *Controller) NextLocalVersion(ctx context.Context, ch *Change) VersionId
 // otherwise do — without needing the change's final ChangeId or
 // any DB reads:
 //
-//   - DataVersion non-empty.
+//   - ProtoVersion supported and versions non-negative.
 //   - Dataset has a registered handler + collection.
 //   - ObjectId, when set, matches the controller.
 //   - Every op's path syntax legal.
@@ -834,9 +1029,12 @@ func (c *Controller) NextLocalVersion(ctx context.Context, ch *Change) VersionId
 // read.
 //
 // Safe to call concurrently; no state mutation.
-func (c *Controller) ValidateChange(ch Change) error {
-	if ch.DataVersion == "" {
-		return ErrMissingDataVersion
+func (c *Controller) ValidateChange(ch Change) (err error) {
+	if ch.ProtoVersion < 0 || ch.FormatVersion < 0 {
+		return fmt.Errorf("%w: negative wire version", ErrInvalidChange)
+	}
+	if NormalizedVersion(ch.ProtoVersion) > SupportedProtoVersion {
+		return fmt.Errorf("%w: %w", ErrInvalidChange, ErrUnsupportedProtoVersion)
 	}
 	if ch.ObjectId != "" && c.objectId != "" && ch.ObjectId != c.objectId {
 		return fmt.Errorf("crdt: change for object %q applied to controller for %q", ch.ObjectId, c.objectId)
@@ -847,6 +1045,19 @@ func (c *Controller) ValidateChange(ch Change) error {
 	route, err := ch.ResolveRoute()
 	if err != nil {
 		return err
+	}
+	// Unstamped local writes carry FormatVersion == 0 and validate against the
+	// current registered format (before LocalWriteIf stamps FormatVersion).
+	if route.IsSynced() && ch.FormatVersion > 0 && ch.FormatVersion < c.formatVersions[ch.Dataset] {
+		if norm := c.normalizers[ch.Dataset]; norm != nil {
+			if ch.OriginalFormatVersion <= 0 {
+				ch.OriginalFormatVersion = ch.FormatVersion
+			}
+			if nch, ok := norm(&ch); ok {
+				ch = nch
+				ch.Route = route
+			}
+		}
 	}
 	rules := fieldScopeRules{
 		ds:         c.schemas[ch.Dataset],
@@ -949,502 +1160,4 @@ func preValidateSetOps(ch *Change, rules setPathRules) error {
 		}
 	}
 	return nil
-}
-
-// ApplyChange is the simple entry point — wraps ApplyChangeWithResult
-// and discards the per-op rejection list. Existing callers that
-// don't need rejection info (tests, replay paths) keep the original
-// signature.
-func (c *Controller) ApplyChange(ctx context.Context, ch Change) error {
-	_, err := c.ApplyChangeWithResult(ctx, ch)
-	return err
-}
-
-// ApplyOptions customizes replay cursor updates and in-transaction callbacks (ClaimInTx and BeforeMetaTx run inside the apply WriteTx).
-type ApplyOptions struct {
-	Cursor           *CursorPos
-	PreserveCursor   bool
-	KeepReindexLocal bool
-	ClaimInTx        func(txCtx context.Context) (bool, error)
-	BeforeMetaTx     func(txCtx context.Context) error
-}
-
-// ApplyChangeWithResult applies a single change per spec §7 and returns per-op rejections.
-func (c *Controller) ApplyChangeWithResult(ctx context.Context, ch Change) (res ApplyResult, err error) {
-	res, _, err = c.ApplyChangeWithOptions(ctx, ch, ApplyOptions{})
-	return res, err
-}
-
-// ApplyChangeWithOptions applies ch inside a WriteTx, honoring opts for replay cursor advancement and _detached claiming.
-func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts ApplyOptions) (res ApplyResult, applied bool, err error) {
-	if ch.DataVersion == "" {
-		return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, ErrMissingDataVersion)
-	}
-	if ch.ObjectId != "" && c.objectId != "" && ch.ObjectId != c.objectId {
-		return res, false, fmt.Errorf("%w: change for object %q applied to controller for %q", ErrInvalidChange, ch.ObjectId, c.objectId)
-	}
-	handler, ok := c.handlers[ch.Dataset]
-	if !ok {
-		return res, false, ErrUnknownDataset
-	}
-	// A change on a shared dataset may create its row: forget that it
-	// was absent (see objectStamper.absent).
-	for i := range c.objectStampers {
-		if c.objectStampers[i].dataset == ch.Dataset {
-			c.objectStampers[i].absent = false
-		}
-	}
-	// Lazy-open the per-object collection on first write. Reads stay
-	// tolerant of "not yet materialised" — see collectionForRead.
-	coll, err := c.collectionForWrite(ctx, ch.Dataset)
-	if err != nil {
-		return res, false, err
-	}
-
-	// Resolve empty ids from ChangeId. For shared (per-space) datasets,
-	// every record write coalesces into a single row keyed by the
-	// change's ObjectId — collapse all resolved ids onto that.
-	resolvedIds, err := resolveRecordIds(ch)
-	if err != nil {
-		return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, err)
-	}
-	if c.IsShared(ch.Dataset) && ch.ObjectId != "" {
-		for i := range resolvedIds {
-			resolvedIds[i] = ch.ObjectId
-		}
-	}
-	var localLeafIds []string
-	if ch.Route == RouteLocal && !opts.KeepReindexLocal {
-		localLeafIds = append([]string(nil), resolvedIds...)
-	}
-	// A keyed dataset stores each record under the object's prefix;
-	// handlers keep seeing the record id the change carries.
-	c.StoreIds(ch.Dataset, resolvedIds)
-
-	// Field-class enforcement (the dataset schema is the source of truth):
-	//   - Derived fields are handler-only — no input op may write one;
-	//   - Local fields never sync — only RouteLocal may write one, and
-	//     RouteLocal may write ONLY Local fields (RouteInjected likewise
-	//     for ScopeAccount);
-	//   - on a non-Dynamic dataset, an undeclared field is rejected.
-	// This keeps the classes disjoint, so a local field's locally-allocated
-	// version never competes with a synced field's any-sync OrderId.
-	route, err := ch.ResolveRoute()
-	if err != nil {
-		return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, err)
-	}
-	ch.Route = route
-	origCh := ch
-	// Invalid ops are recorded in Rejections and dropped (salvaging valid
-	// multi-field keys) so a bad historical change never halts replay.
-	rules := fieldScopeRules{
-		ds:         c.schemas[ch.Dataset],
-		route:      route.scope(),
-		scopeByKey: c.scopeByKey[ch.Dataset],
-	}
-	recordsCopied := false
-	var (
-		filterArena anyenc.Arena // backs rewritten multi-field payloads; lives through apply
-		opIndices   [][]int
-	)
-	for i := range ch.Records {
-		ops := ch.Records[i].Ops
-		kept := ops
-		var keptIdx []int
-		filtered := false
-		for j, op := range ops {
-			outOp, rejErrs, drop := rules.filterOp(&filterArena, op)
-			for _, e := range rejErrs {
-				res.Rejections = append(res.Rejections, OpRejection{
-					RecordIndex: i,
-					OpIndex:     j,
-					RecordId:    resolvedIds[i],
-					Err:         errors.Join(ErrValidation, fmt.Errorf("op %s: %w", op.Type, e)),
-				})
-			}
-			if (drop || len(rejErrs) > 0) && !filtered {
-				kept = append([]Op(nil), ops[:j]...)
-				keptIdx = make([]int, j, len(ops))
-				for k := range j {
-					keptIdx[k] = k
-				}
-				filtered = true
-			}
-			if drop {
-				continue
-			}
-			if filtered {
-				kept = append(kept, outOp)
-				keptIdx = append(keptIdx, j)
-			}
-		}
-		if filtered {
-			if !recordsCopied {
-				ch.Records = append([]RecordChange(nil), ch.Records...)
-				recordsCopied = true
-			}
-			ch.Records[i].Ops = kept
-			if opIndices == nil {
-				opIndices = make([][]int, len(ch.Records))
-			}
-			opIndices[i] = keptIdx
-		}
-	}
-
-	var (
-		tx    anystore.WriteTx
-		txCtx = ctx
-	)
-	if !c.inBatch {
-		tx, err = c.db.WriteTx(ctx)
-		if err != nil {
-			return res, false, fmt.Errorf("crdt: begin tx: %w", err)
-		}
-		txCtx = tx.Context()
-	}
-	rollback := func() {
-		if tx != nil {
-			_ = tx.Rollback()
-		}
-	}
-
-	if opts.ClaimInTx != nil {
-		claimed, cerr := opts.ClaimInTx(txCtx)
-		if cerr != nil {
-			rollback()
-			return res, false, cerr
-		}
-		if !claimed {
-			rollback()
-			return ApplyResult{}, false, nil
-		}
-	}
-
-	if c.applySeqs != nil {
-		if err := c.applySeqs.Seed(txCtx); err != nil {
-			rollback()
-			return res, false, fmt.Errorf("crdt: seed applySeq: %w", err)
-		}
-	}
-	ensureSeq := func() uint64 {
-		if ch.ApplySeq == 0 && c.applySeqs != nil {
-			ch.ApplySeq = c.applySeqs.nextSeeded()
-		}
-		return ch.ApplySeq
-	}
-
-	captureDocs := c.postDocFilter != nil && c.postDocFilter(ch.Dataset, ch.ObjectId)
-	getter := c.RecordGetter(txCtx)
-	setRules := c.setRules[ch.Dataset]
-	pvc := c.pvcPool.Get().(*preVerCache)
-	defer func() {
-		pvc.reset()
-		c.pvcPool.Put(pvc)
-	}()
-	stampEligible := false
-	anyStoredWrite := false
-	touched := make([]string, 1, 3)
-	touched[0] = ch.Dataset
-	var projectedOnce map[siblingKey]struct{}
-	if len(ch.Records) > 0 {
-		res.Records = make([]AppliedRecord, len(ch.Records))
-	}
-	for i := range ch.Records {
-		id := resolvedIds[i]
-		var recIdx []int
-		if i < len(opIndices) {
-			recIdx = opIndices[i]
-		}
-		recOut, err := c.applyRecordChange(txCtx, recordApplyIn{
-			coll:          coll,
-			handler:       handler,
-			setRules:      setRules,
-			pvc:           pvc,
-			ch:            &ch,
-			id:            id,
-			rc:            &ch.Records[i],
-			opIndices:     recIdx,
-			getter:        getter,
-			ensureSeq:     ensureSeq,
-			projectedOnce: projectedOnce,
-			captureDoc:    captureDocs,
-		})
-		if err != nil {
-			rollback()
-			return res, false, err
-		}
-		if recOut.projectedOnce != nil {
-			projectedOnce = recOut.projectedOnce
-		}
-		if !recOut.wrote && i < len(localLeafIds) {
-			localLeafIds[i] = ""
-		}
-		stampEligible = stampEligible || recOut.stampEligible
-		anyStoredWrite = anyStoredWrite || recOut.storedChanged
-		touched = append(touched, recOut.siblings...)
-		if recOut.wrote {
-			res.Records[i] = AppliedRecord{
-				Id:        id,
-				Created:   recOut.created,
-				Deleted:   recOut.deleted,
-				Wrote:     true,
-				LandedOps: recOut.landedOps,
-				PostDoc:   recOut.postDoc,
-			}
-		}
-		for j := range recOut.rejections {
-			recOut.rejections[j].RecordIndex = i
-			recOut.rejections[j].RecordId = id
-		}
-		res.Rejections = append(res.Rejections, recOut.rejections...)
-		if recOut.derived != nil {
-			if res.DerivedOps == nil {
-				res.DerivedOps = make([][]Op, len(ch.Records))
-			}
-			res.DerivedOps[i] = recOut.derived
-		}
-	}
-
-	if stampEligible {
-		stampChanged, err := c.applyObjectStamps(txCtx, objectStampIn{
-			ch:        &ch,
-			pvc:       pvc,
-			getter:    getter,
-			ensureSeq: ensureSeq,
-			res:       &res,
-		})
-		if err != nil {
-			rollback()
-			return res, false, err
-		}
-		anyStoredWrite = anyStoredWrite || stampChanged
-		for i := range res.ObjectStamps {
-			touched = append(touched, res.ObjectStamps[i].Dataset)
-		}
-	}
-
-	if c.applyHook != nil {
-		res.StateSeq = ch.ApplySeq
-		origCh.ApplySeq = ch.ApplySeq
-		res.ensureState = func() uint64 {
-			seq := ensureSeq()
-			origCh.ApplySeq = seq
-			return seq
-		}
-		err := c.applyHook(txCtx, &origCh, resolvedIds, &res)
-		res.ensureState = nil
-		if err != nil {
-			rollback()
-			return res, false, fmt.Errorf("crdt: apply hook: %w", err)
-		}
-	}
-
-	if anyStoredWrite && ch.Route == RouteLocal && !opts.KeepReindexLocal {
-		if err := c.pruneReindexLocalInTx(txCtx, ch, localLeafIds); err != nil {
-			rollback()
-			return res, false, fmt.Errorf("crdt: prune reindex local: %w", err)
-		}
-	}
-
-	if opts.BeforeMetaTx != nil {
-		if err := opts.BeforeMetaTx(txCtx); err != nil {
-			rollback()
-			return res, false, err
-		}
-	}
-
-	newMaxAddSeq := c.maxAddSeq
-	nextWin := c.replayWindow
-	switch {
-	case opts.Cursor != nil:
-		newMaxAddSeq = opts.Cursor.MaxAddSeq
-		nextWin = opts.Cursor.Window
-	case opts.PreserveCursor || !route.IsSynced():
-		// Drained, local, and injected applies leave {MaxAddSeq, ReplayWindow} untouched.
-	default:
-		if c.replayWindow != nil {
-			rollback()
-			return res, false, errors.New("crdt: active replay window requires explicit cursor or PreserveCursor")
-		}
-		if ch.AddSeq > newMaxAddSeq {
-			newMaxAddSeq = ch.AddSeq
-		}
-		nextWin = nil
-	}
-	newMaxApplySeq := c.maxApplySeq
-	if anyStoredWrite && ch.ApplySeq > newMaxApplySeq {
-		newMaxApplySeq = ch.ApplySeq
-	}
-	if !c.inBatch {
-		nextHV := make(map[string]int, len(c.touchedVersions)+len(touched))
-		for k, v := range c.touchedVersions {
-			nextHV[k] = v
-		}
-		for _, ds := range touched {
-			if ver, ok := c.versions[ds]; ok {
-				nextHV[ds] = ver
-			}
-		}
-		if c.metaColl != nil {
-			err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
-				ObjectId:        c.objectId,
-				SpaceId:         c.spaceId,
-				MaxAddSeq:       newMaxAddSeq,
-				MaxApplySeq:     newMaxApplySeq,
-				Window:          nextWin,
-				HandlerVersions: nextHV,
-			})
-			if err != nil {
-				rollback()
-				return res, false, fmt.Errorf("crdt: persist meta: %w", err)
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return res, false, fmt.Errorf("crdt: commit: %w", err)
-		}
-		c.touchedVersions = nextHV
-	} else {
-		for _, ds := range touched {
-			if ver, ok := c.versions[ds]; ok {
-				if prev, had := c.touchedVersions[ds]; !had || prev != ver {
-					c.batchHVUndo = append(c.batchHVUndo, hvUndoEntry{ds: ds, prev: prev, had: had})
-					c.touchedVersions[ds] = ver
-				}
-			}
-		}
-		c.batchMetaDirty = true
-		c.batchTouchedHV = true
-	}
-
-	c.maxAddSeq = newMaxAddSeq
-	c.replayWindow = cloneReplayWindow(nextWin)
-	c.maxApplySeq = newMaxApplySeq
-	if anyStoredWrite {
-		res.ApplySeq = ch.ApplySeq
-		if res.StateSeq == 0 {
-			res.StateSeq = ch.ApplySeq
-		}
-	}
-	return res, true, nil
-}
-
-type fieldScopeRules struct {
-	ds         schema.Dataset
-	route      schema.Scope
-	scopeByKey bool
-}
-
-// classifyWrite enforces field-class scope rules; assumes validateOpPaths already ran.
-func (r fieldScopeRules) classifyWrite(field string) error {
-	sc, declared := r.ds.ScopeOf(field)
-	if !declared {
-		if !r.ds.Dynamic {
-			return fmt.Errorf("undeclared field on a non-dynamic dataset")
-		}
-		if r.scopeByKey {
-			return nil
-		}
-		sc = schema.ScopeSynced
-	}
-	if sc == schema.ScopeDerived {
-		return fmt.Errorf("derived field is handler-only, not writable by an input op")
-	}
-	if sc != r.route {
-		return fmt.Errorf("%s field is not writable by the %s route", sc, r.route)
-	}
-	return nil
-}
-
-func (r fieldScopeRules) contentValid(op Op) error {
-	if err := validateOpPaths(op); err != nil {
-		return err
-	}
-	for _, field := range opFieldHeads(op) {
-		if err := r.classifyWrite(field); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// filterOp validates op and salvages valid multi-field keys; out.Payload aliases arena and the input Change through apply.
-func (r fieldScopeRules) filterOp(arena *anyenc.Arena, op Op) (out Op, rejErrs []error, drop bool) {
-	isMultiField := (op.Type == OpSet || op.Type == OpUnset) && len(op.Path) == 0 &&
-		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject
-	if !isMultiField {
-		if err := r.contentValid(op); err != nil {
-			return op, []error{err}, true
-		}
-		return op, nil, false
-	}
-
-	kept := arena.NewObject()
-	survivors := 0
-	obj, _ := op.Payload.Object()
-	obj.Visit(func(k []byte, v *anyenc.Value) {
-		key := string(k)
-		segments := strings.Split(key, ".")
-		if err := validatePath(segments); err != nil {
-			rejErrs = append(rejErrs, fmt.Errorf("key %q: %w", key, err))
-			return
-		}
-		if err := r.classifyWrite(segments[0]); err != nil {
-			rejErrs = append(rejErrs, fmt.Errorf("key %q: %w", key, err))
-			return
-		}
-		kept.Set(key, v)
-		survivors++
-	})
-
-	if len(rejErrs) == 0 {
-		return op, nil, false
-	}
-	if survivors == 0 {
-		return op, rejErrs, true
-	}
-	out = op
-	out.Payload = kept
-	return out, rejErrs, false
-}
-
-// ResolveRecordIds replaces empty RecordChange.Ids with ChangeId-
-// derived values and returns the resolved id per record. First
-// empty-id gets `base58(xxh3-64(ChangeId))`; subsequent empty ids get
-// that seed with `:<index>` appended. Caller-supplied ids pass through
-// unchanged.
-//
-// The suffix separator is `:` (not `/`) so resolved ids are safe to
-// embed in REST URL path segments without extra encoding.
-//
-// Exposed so the write path can return the resolved record ids
-// alongside VersionId/ChangeId — useful for property creates where
-// the propId is the resolved (auto-derived) record id.
-func ResolveRecordIds(ch Change) ([]string, error) { return resolveRecordIds(ch) }
-
-func resolveRecordIds(ch Change) ([]string, error) {
-	out := make([]string, len(ch.Records))
-	emptySeen := 0
-	var seed string
-	for i, rc := range ch.Records {
-		if rc.Id != "" {
-			out[i] = rc.Id
-			continue
-		}
-		if !rc.Upsert {
-			return nil, fmt.Errorf("%w (record index %d)", ErrEmptyIdRequiresUpsert, i)
-		}
-		if ch.ChangeId == "" {
-			return nil, ErrMissingRecordId
-		}
-		if seed == "" {
-			seed = DeriveRecordId(ch.ChangeId)
-		}
-		if emptySeen == 0 {
-			out[i] = seed
-		} else {
-			out[i] = seed + ":" + strconv.Itoa(emptySeen)
-		}
-		emptySeen++
-	}
-	return out, nil
 }

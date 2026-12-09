@@ -268,9 +268,8 @@ func (m *accountMirror) mirrorRecord(ctx context.Context, objectId string, carri
 	}
 	for _, b := range batches {
 		if _, ierr := obj.InjectedSet(ctx, crdt.Change{
-			Dataset:     properties.Dataset,
-			DataVersion: properties.HandlerVersion,
-			VersionId:   b.VersionId,
+			Dataset:   properties.Dataset,
+			VersionId: b.VersionId,
 			Records: []crdt.RecordChange{{
 				Id:  objectId,
 				Ops: b.Ops,

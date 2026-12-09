@@ -195,7 +195,8 @@ func TestLocalWrite_CatchUpDispatchOutlivesRequestCtx(t *testing.T) {
 func TestUpdate_SkipsInvalidInboundChange(t *testing.T) {
 	o, tree := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
 	bad := setRecord(t, "rec-bad", "name", "x")
-	bad.DataVersion = ""
+	bad.Records[0].Id = ""
+	bad.Records[0].Upsert = false
 	storedInbound(t, o, tree, "ch-bad", 5, bad)
 	storedInbound(t, o, tree, "ch-ok", 6, setRecord(t, "rec-ok", "name", "peer"))
 

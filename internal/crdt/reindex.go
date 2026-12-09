@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -27,13 +27,11 @@ var reindexLocalIndexes = []anystore.IndexInfo{
 //
 // Each apply stamps the touched datasets' registered versions onto the
 // object's _meta.hv map (datasets the object never touched are omitted).
-// When a handler's compiled-in or configured version changes, the next
-// construction reports touched datasets stale so the store captures local
-// leaves into _reindex_local, wipes materialized rows, and replays the tree.
-//
-// The wire DataVersion peers gate against is a different counter and must
-// NOT be used for this: bumping it parks the dataset's changes on every
-// peer still running the old code.
+// When a handler's compiled-in or configured version changes — or when a
+// previously recorded _meta.uv upgrade mark is satisfied by a newer
+// FormatVersion / SupportedProtoVersion — the next construction reports the
+// object stale so the store captures local leaves into _reindex_local, wipes
+// materialized rows, and replays the tree.
 
 // staleDatasets lists datasets whose persisted handler version differs
 // from the registered one, sorted for deterministic logs and tests.
@@ -53,7 +51,55 @@ func staleDatasets(stored, registered map[string]int) []string {
 			out = append(out, name)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
+	return out
+}
+
+// StaleUpgradeMarks lists _meta.uv keys whose now-supported version strictly exceeds the recorded mark.
+func StaleUpgradeMarks(storedUV map[string]int, protoVer int, formatVers map[string]int) []string {
+	if len(storedUV) == 0 {
+		return nil
+	}
+	var out []string
+	for key, marked := range storedUV {
+		if key == ProtoUpgradeKey {
+			if protoVer > marked {
+				out = append(out, key)
+			}
+			continue
+		}
+		if curFV, ok := formatVers[key]; ok && curFV > marked {
+			out = append(out, key)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// UnsatisfiedUpgradeMarks returns a copy of _meta.uv entries that this build still does not satisfy (runningSupported <= marked).
+func UnsatisfiedUpgradeMarks(storedUV map[string]int, protoVer int, formatVers map[string]int) map[string]int {
+	if len(storedUV) == 0 {
+		return nil
+	}
+	var out map[string]int
+	for key, marked := range storedUV {
+		if key == ProtoUpgradeKey {
+			if protoVer <= marked {
+				if out == nil {
+					out = make(map[string]int, len(storedUV))
+				}
+				out[key] = marked
+			}
+			continue
+		}
+		curFV, ok := formatVers[key]
+		if !ok || curFV <= marked {
+			if out == nil {
+				out = make(map[string]int, len(storedUV))
+			}
+			out[key] = marked
+		}
+	}
 	return out
 }
 
@@ -283,13 +329,9 @@ func (c *Controller) pruneReindexLocalInTx(txCtx context.Context, ch Change, rec
 			kept = append(kept, leaf)
 			continue
 		}
-		drop := false
-		for _, tp := range touched {
-			if tp.recordId == leaf.RecordId && (len(tp.path) == 0 || pathsOverlap(leaf.Path, tp.path)) {
-				drop = true
-				break
-			}
-		}
+		drop := slices.ContainsFunc(touched, func(tp touchedPath) bool {
+			return tp.recordId == leaf.RecordId && (len(tp.path) == 0 || pathsOverlap(leaf.Path, tp.path))
+		})
 		if !drop {
 			kept = append(kept, leaf)
 		}
@@ -652,7 +694,7 @@ func (c *Controller) ResetForReindex(ctx context.Context, leaves []LocalLeaf) er
 }
 
 // ResetForReindexWith rewinds the replay cursor, stores local leaves in _reindex_local, and marks an un-wiped rebuild in one WriteTx alongside inTx.
-func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf, inTx func(txCtx context.Context) error) error {
+func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf, inTx func(txCtx context.Context) error) (err error) {
 	clean := filterReadableLeaves(leaves)
 	localColl, err := openReindexLocalForWrite(ctx, c.db, len(clean) > 0)
 	if err != nil {
@@ -674,12 +716,13 @@ func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf
 		return fmt.Errorf("crdt: write reindex local: %w", err)
 	}
 	if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
-		ObjectId:     c.objectId,
-		SpaceId:      c.spaceId,
-		MaxAddSeq:    0,
-		MaxApplySeq:  c.maxApplySeq,
-		LocalAction:  ReindexLocalClear,
-		ReindexState: ReindexMetaReset,
+		ObjectId:             c.objectId,
+		SpaceId:              c.spaceId,
+		MaxAddSeq:            0,
+		MaxApplySeq:          c.maxApplySeq.Load(),
+		ClearUpgradeVersions: true,
+		LocalAction:          ReindexLocalClear,
+		ReindexState:         ReindexMetaReset,
 	}); err != nil {
 		_ = tx.Rollback()
 		return err
@@ -691,6 +734,7 @@ func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf
 	c.replayWindow = nil
 	c.staleDatasets = nil
 	c.touchedVersions = make(map[string]int)
+	c.upgradeVersions = make(map[string]int)
 	c.reindexPending = true
 	c.reindexWiped = false
 	c.reindexLeaves = clean
@@ -714,7 +758,7 @@ func (c *Controller) MarkReindexWipedWithPreserved(ctx context.Context, preserve
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
-		MaxApplySeq:     c.maxApplySeq,
+		MaxApplySeq:     c.maxApplySeq.Load(),
 		Window:          c.replayWindow,
 		HandlerVersions: nextHV,
 		ReplaceVersions: true,
@@ -734,7 +778,7 @@ func (c *Controller) PersistVersions(ctx context.Context) error {
 }
 
 // PersistVersionsWithDeferred stamps watermarks and touched handler versions, clears rp/rw, and retains only deferred local leaves.
-func (c *Controller) PersistVersionsWithDeferred(ctx context.Context, deferred []LocalLeaf) error {
+func (c *Controller) PersistVersionsWithDeferred(ctx context.Context, deferred []LocalLeaf) (err error) {
 	clean := filterReadableLeaves(deferred)
 	localColl, err := openReindexLocalForWrite(ctx, c.db, len(clean) > 0)
 	if err != nil {
@@ -753,7 +797,7 @@ func (c *Controller) PersistVersionsWithDeferred(ctx context.Context, deferred [
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
-		MaxApplySeq:     c.maxApplySeq,
+		MaxApplySeq:     c.maxApplySeq.Load(),
 		Window:          c.replayWindow,
 		HandlerVersions: c.touchedVersions,
 		ReplaceVersions: true,
@@ -787,7 +831,7 @@ func (c *Controller) LocalFields(dataset string) []string {
 			out = append(out, f.Id)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -798,28 +842,39 @@ func (c *Controller) RegisteredDatasets() []string {
 	for name := range c.handlers {
 		out = append(out, name)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
-// StaleObjects returns the ids of objects in spaceId whose persisted
-// handler versions differ from `registered`, plus those whose rebuild
-// was interrupted (captured leaves still on the row) — the sweep's work
-// list. Purged objects are skipped: their rows are already gone and a
-// rebuild must never resurrect them.
-//
-// One scan of the space's _meta rows, bounded by its object count. The
-// hv map is small (one entry per dataset the object wrote), so the
-// per-row compare is cheap.
+// StaleSpec bundles the running handler, format, and protocol versions consulted by StaleObjectsWithSpec.
+type StaleSpec struct {
+	HandlerVersions map[string]int
+	FormatVersions  map[string]int
+	ProtoVersion    int
+}
+
+// StaleObjects lists objects in spaceId needing rebuild against registered handler versions and SupportedProtoVersion.
 func StaleObjects(ctx context.Context, coll anystore.Collection, spaceId string, registered map[string]int) ([]string, error) {
+	return StaleObjectsWithSpec(ctx, coll, spaceId, StaleSpec{
+		HandlerVersions: registered,
+		ProtoVersion:    SupportedProtoVersion,
+	})
+}
+
+// StaleObjectsWithSpec lists objects in spaceId needing rebuild from hv mismatch, repaired uv marks, or interrupted rebuild state.
+func StaleObjectsWithSpec(ctx context.Context, coll anystore.Collection, spaceId string, spec StaleSpec) (out []string, err error) {
+	protoVer := spec.ProtoVersion
+	if protoVer <= 0 {
+		protoVer = SupportedProtoVersion
+	}
 	filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
 	iter, err := coll.Find(filter).Iter(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("crdt: stale-objects iter: %w", err)
 	}
 	defer iter.Close()
-	var out []string
 	stored := make(map[string]int, 8)
+	storedUV := make(map[string]int, 4)
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
@@ -833,13 +888,21 @@ func StaleObjects(ctx context.Context, coll anystore.Collection, spaceId string,
 			out = append(out, v.GetString(IdField))
 			continue
 		}
+		if uv := v.Get(metaUpgradeVersionsKey); uv != nil && uv.Type() == anyenc.TypeObject {
+			clear(storedUV)
+			decodeHandlerVersionsInto(uv, storedUV)
+			if len(StaleUpgradeMarks(storedUV, protoVer, spec.FormatVersions)) > 0 {
+				out = append(out, v.GetString(IdField))
+				continue
+			}
+		}
 		hv := v.Get(metaHandlerVersionsKey)
 		if hv == nil || hv.Type() != anyenc.TypeObject {
 			continue
 		}
 		clear(stored)
 		decodeHandlerVersionsInto(hv, stored)
-		if len(staleDatasets(stored, registered)) > 0 {
+		if len(staleDatasets(stored, spec.HandlerVersions)) > 0 {
 			out = append(out, v.GetString(IdField))
 		}
 	}

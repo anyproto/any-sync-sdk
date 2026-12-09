@@ -781,12 +781,7 @@ func (a *App) IsLocalOnly(spaceId string) bool { return a.localOnly.has(spaceId)
 // spaceId in the exchange. The SpacePush handler uses it to bound
 // which spaces a peer may seed onto this device.
 func (a *App) LocalPeerHasSpace(peerId, spaceId string) bool {
-	for _, id := range a.peerStore.SpaceIds(peerId) {
-		if id == spaceId {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(a.peerStore.SpaceIds(peerId), spaceId)
 }
 
 // MarkSpaceLocalOnly pins spaceId to this device: its peer manager

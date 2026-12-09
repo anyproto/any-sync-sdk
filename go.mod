@@ -3,9 +3,9 @@ module github.com/anyproto/any-sync-sdk
 go 1.26.2
 
 require (
-	github.com/anyproto/any-store v1.0.3
+	github.com/anyproto/any-store v1.0.4
 	github.com/anyproto/any-store/v2 v2.6.1
-	github.com/anyproto/any-sync v0.13.11
+	github.com/anyproto/any-sync v0.13.12
 	github.com/anyproto/anytype-push-server/pushclient v0.0.0-20261014142855-af71aa8b1662
 	github.com/anyproto/go-slip10 v1.0.1
 	github.com/anyproto/go-sqlite v1.4.2-any
@@ -28,7 +28,7 @@ require (
 	golang.org/x/crypto v0.59.0
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
-	storj.io/drpc v1.1.0
+	storj.io/drpc v1.1.1
 )
 
 require (

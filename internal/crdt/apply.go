@@ -218,7 +218,7 @@ func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *any
 		nobj, _ := newVal.Object()
 		nobj.Visit(func(kb []byte, nv *anyenc.Value) {
 			k := string(kb)
-			if ver.child(k).kind() != verEmpty {
+			if k != defaultKey && ver.child(k).kind() != verEmpty {
 				return
 			}
 			outVal.Set(k, cloneInto(arena, nv))
@@ -429,6 +429,11 @@ func cloneInto(arena *anyenc.Arena, v *anyenc.Value) *anyenc.Value {
 		return nil
 	}
 	return anyencutil.Copy(arena, v)
+}
+
+// HasDelete reports whether any op in ops is OpDelete.
+func HasDelete(ops []Op) bool {
+	return hasDelete(ops)
 }
 
 // hasDelete returns true if any op in the list is OpDelete.

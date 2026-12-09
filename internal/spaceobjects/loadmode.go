@@ -6,6 +6,8 @@ const (
 	loadFlagRebuilding uint32 = 1 << iota
 	loadFlagSkipReadTrack
 	loadFlagSkipHistory
+	loadFlagStaleInTx
+	loadFlagMarkedStale
 )
 
 type loadState struct {

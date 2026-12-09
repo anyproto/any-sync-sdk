@@ -53,15 +53,15 @@ const DatasetDefsHandlerVersion = "typeDatasetHandler-v1"
 // v4: parts. A head is keyed (`key`, pinned) and bound to a part and a
 // module (`part`, `module`, `shared`, pinned); the `collection` field
 // is gone — the collection is computed at compile.
+// v5: duplicate creates and tombstoned records project shortIds so
+// shortIds converge across replay orders.
 //
 // Index records (`def: index`) moved no version: a build that predates
-// them drops them at apply, and recovering them on such a device after
-// its upgrade would cost a rebuild of every object on every device — the
-// `datasets` handler is registered on every controller, so its version
-// is stored on every object's _meta row. Such a device holds no index
-// until its type object is next rebuilt; an index changes no apply
-// verdict, so nothing else differs.
-const DatasetDefsLocalVersion = 4
+// them drops them at apply, and recovering them on upgrade rebuilds every
+// type object touching `datasets` (where `hv["datasets"]` is stored).
+// Such a device holds no index until its type object is next rebuilt;
+// an index changes no apply verdict, so nothing else differs.
+const DatasetDefsLocalVersion = 5
 
 // Discriminator values of the pinned `def` field.
 const (
@@ -247,31 +247,43 @@ func (DatasetDefsHandler) Init(_ context.Context) error { return nil }
 // BeforeCreate validates a definition record's creation shape and
 // projects the "added" shortId row.
 func (DatasetDefsHandler) BeforeCreate(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
-	defKind, ok := extractField(rec.Ops, DefFieldDef)
+	defKind, err := validateDatasetDefCreate(rec.Ops)
+	if err != nil {
+		return err
+	}
+	if defKind != DefKindIndex {
+		sink.ProjectOnce(ShortIdsDataset, datasetShortIdRow(ctx.Change.ChangeId, rec.Id))
+	}
+	return nil
+}
+
+func validateDatasetDefCreate(ops []crdt.Op) (string, error) {
+	defKind, ok := extractField(ops, DefFieldDef)
 	if !ok {
-		return fmt.Errorf("%w: %w: missing `def` discriminator", crdt.ErrValidation, ErrBadDatasetDef)
+		return "", fmt.Errorf("%w: %w: missing `def` discriminator", crdt.ErrValidation, ErrBadDatasetDef)
 	}
 	switch defKind {
 	case DefKindPart:
-		if err := validatePartCreate(rec.Ops); err != nil {
-			return err
-		}
+		return defKind, validatePartCreate(ops)
 	case DefKindDataset:
-		if err := validateHeadCreate(rec.Ops); err != nil {
-			return err
-		}
+		return defKind, validateHeadCreate(ops)
 	case DefKindField:
-		if err := validateFieldCreate(rec.Ops); err != nil {
-			return err
-		}
+		return defKind, validateFieldCreate(ops)
 	case DefKindIndex:
 		// No shortId row: see the type comment.
-		return validateIndexCreate(rec.Ops)
+		return defKind, validateIndexCreate(ops)
 	default:
-		return fmt.Errorf("%w: %w: unknown `def` %q", crdt.ErrValidation, ErrBadDatasetDef, defKind)
+		return "", fmt.Errorf("%w: %w: unknown `def` %q", crdt.ErrValidation, ErrBadDatasetDef, defKind)
 	}
-	sink.Project(ShortIdsDataset, datasetShortIdRow(ctx.Change.ChangeId, rec.Id))
-	return nil
+}
+
+func projectDatasetDefUpsertShortId(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) {
+	if !rec.Upsert || sink.HasProjectedOnce(ShortIdsDataset) {
+		return
+	}
+	if defKind, err := validateDatasetDefCreate(rec.Ops); err == nil && defKind != DefKindIndex {
+		sink.ProjectOnce(ShortIdsDataset, datasetShortIdRow(ctx.Change.ChangeId, rec.Id))
+	}
 }
 
 // ValidateKey checks a part or dataset key: the slug rules. Shared by
@@ -444,7 +456,8 @@ func extractStrings(ops []crdt.Op, field string) []string {
 // BeforeModify rejects edits to pinned dataset-def state; the mutable
 // display fields pass through and the search leaves must keep their
 // wire shapes (scalar strings; `text` also accepts a key array).
-func (DatasetDefsHandler) BeforeModify(_ *crdt.ChangeCtx, _ *crdt.RecordChange, op *crdt.Op, _ *crdt.Sink) error {
+func (DatasetDefsHandler) BeforeModify(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, op *crdt.Op, sink *crdt.Sink) error {
+	projectDatasetDefUpsertShortId(ctx, rec, sink)
 	if len(op.Path) == 0 {
 		return rejectIfMultiFieldTouchesDefPinned(op)
 	}
@@ -563,6 +576,15 @@ func rejectIfMultiFieldTouchesDefPinned(op *crdt.Op) error {
 // Record data under a removed dataset is not cleaned up in v1 — the
 // RemoveProperty stance.
 func (DatasetDefsHandler) BeforeDelete(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
-	sink.Project(ShortIdsDataset, datasetRemovalShortIdRow(ctx.Change.ChangeId, rec.Id))
+	sink.ProjectOnce(ShortIdsDataset, datasetRemovalShortIdRow(ctx.Change.ChangeId, rec.Id))
 	return nil
+}
+
+// OnTombstoneAbsorbed projects shortId rows for absorbed deletes and creation-shaped upserts.
+func (DatasetDefsHandler) OnTombstoneAbsorbed(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) {
+	if crdt.HasDelete(rec.Ops) {
+		sink.ProjectOnce(ShortIdsDataset, datasetRemovalShortIdRow(ctx.Change.ChangeId, rec.Id))
+		return
+	}
+	projectDatasetDefUpsertShortId(ctx, rec, sink)
 }

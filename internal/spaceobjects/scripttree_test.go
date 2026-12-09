@@ -154,30 +154,61 @@ func (sp *scriptSpace) load(ctx context.Context, s *Store, id string) (ocache.Ob
 		return nil, err
 	}
 	stale := ctrl.StaleDatasets()
-	resume := len(stale) == 0 && ctrl.ReindexPending()
+	pending := ctrl.ReindexPending()
+	needWipe := len(stale) > 0 || (pending && !ctrl.ReindexWiped())
+	resume := !needWipe && pending
+	rebuilding := needWipe || resume
+	wasGapped := s.gaps != nil && s.gaps.Has(id)
+	if rebuilding && s.gaps != nil {
+		s.gaps.Set(id, true)
+	}
+	var onGap func(bool)
+	if s.gaps != nil {
+		onGap = func(gap bool) { s.gaps.Set(id, gap) }
+	}
 	obj, err := object.New(object.Config{
 		SpaceId:     s.spaceId,
 		Controller:  ctrl,
 		Gate:        s.gateFor(id, ctrl),
 		AfterApply:  s.afterApplyFor(),
 		AfterReplay: s.afterReplayFor(),
+		ApplyGap:    wasGapped,
+		OnGap:       onGap,
 	}, func(updatelistener.UpdateListener) (objecttree.ObjectTree, error) { return tree, nil })
 	if err != nil {
+		if s.gaps != nil && !wasGapped && !ctrl.ReindexPending() {
+			s.gaps.Set(id, false)
+		}
 		return nil, err
 	}
 	var leaves []localLeaf
-	if len(stale) > 0 {
+	if needWipe {
 		if leaves, err = s.reindexPrepare(ctx, id, ctrl, stale); err != nil {
+			hasGap := obj.HasApplyGap()
+			_ = obj.Close()
+			if !wasGapped && !ctrl.ReindexPending() && !hasGap && s.gaps != nil {
+				s.gaps.Set(id, false)
+			}
 			return nil, err
 		}
 	} else if resume {
 		leaves = ctrl.ReindexLocalLeaves()
 	}
 	if err := obj.ColdRestore(ctx); err != nil {
+		_ = obj.Close()
+		if ctrl.ReindexPending() && ctx.Err() != nil {
+			s.enqueueObjectForSweep(id)
+		}
 		return nil, err
 	}
-	if len(stale) > 0 || resume {
-		s.reindexFinish(ctx, obj, ctrl, leaves)
+	if rebuilding {
+		if err := s.reindexFinish(ctx, obj, ctrl, leaves); err != nil {
+			_ = obj.Close()
+			return nil, err
+		}
+		if s.gaps != nil && !obj.HasApplyGap() {
+			s.gaps.Set(id, false)
+		}
 	}
 	return obj, nil
 }

@@ -18,9 +18,11 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
+	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
 const reindexNotes = "notes"
@@ -59,7 +61,10 @@ func reindexStore(t *testing.T) (context.Context, *Store, *crdt.Controller) {
 	s.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
 		return nil, fmt.Errorf("unexpected load %s", id)
 	})
-	t.Cleanup(func() { _ = s.cache.Close() })
+	t.Cleanup(func() {
+		s.stopSweep()
+		_ = s.cache.Close()
+	})
 
 	shared, err := s.SharedObjects(ctx)
 	require.NoError(t, err)
@@ -268,9 +273,12 @@ func TestReindex_SweepLoadsStaleObjectsOnly(t *testing.T) {
 		mu.Unlock()
 		return nil, fmt.Errorf("load stub %s", id)
 	})
-	t.Cleanup(func() { _ = s.cache.Close() })
+	t.Cleanup(func() {
+		s.stopSweep()
+		_ = s.cache.Close()
+	})
 
-	defer swapSweepPacing(time.Millisecond, time.Millisecond)()
+	defer swapSweepPacing(time.Millisecond)()
 	s.StartReindexSweep()
 
 	require.Eventually(t, func() bool {
@@ -289,10 +297,10 @@ func TestReindex_SweepLoadsStaleObjectsOnly(t *testing.T) {
 
 // swapSweepPacing shortens the sweep's timers for the duration of a test
 // and returns the restore func.
-func swapSweepPacing(start, pace time.Duration) func() {
-	oldStart, oldPace := reindexSweepStartDelay, reindexSweepPace
-	reindexSweepStartDelay, reindexSweepPace = start, pace
-	return func() { reindexSweepStartDelay, reindexSweepPace = oldStart, oldPace }
+func swapSweepPacing(start time.Duration) func() {
+	oldStart := reindexSweepStartDelay
+	reindexSweepStartDelay = start
+	return func() { reindexSweepStartDelay = oldStart }
 }
 
 // A wipe that cannot even enumerate the object's collections must fail
@@ -333,9 +341,12 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 		<-release
 		return nil, fmt.Errorf("load stub %s", id)
 	})
-	t.Cleanup(func() { _ = s.cache.Close() })
+	t.Cleanup(func() {
+		s.stopSweep()
+		_ = s.cache.Close()
+	})
 
-	defer swapSweepPacing(time.Millisecond, time.Millisecond)()
+	defer swapSweepPacing(time.Millisecond)()
 	s.StartReindexSweep()
 
 	select {
@@ -423,4 +434,482 @@ func TestReindex_PropertiesVersionBumpRebuildsRow(t *testing.T) {
 	require.NotNil(t, row)
 	assert.Equal(t, "acct-a", row.GetString("modifiedBy"), "the replay lands the stamp")
 	assert.Empty(t, open(properties.LocalVersion).StaleDatasets(), "the replay re-stamps the handler version")
+}
+
+func TestReindex_SharedSweeperSurvivesSingleStoreClose(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "shared_sweeper.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	sweeper := NewReindexSweeperWithWorkers(4)
+	t.Cleanup(func() { _ = sweeper.Close() })
+
+	sys := func(ver int) []SystemDataset {
+		return []SystemDataset{{
+			DataVersion: "notes-v1",
+			Reg: crdt.HandlerReg{
+				Name: reindexNotes, Version: ver, Handler: crdt.DefaultHandler{},
+				Schema: schema.Dataset{Dynamic: true},
+			},
+		}}
+	}
+	storeA := NewStore(StoreConfig{DB: db, SpaceId: "spaceA", Sweeper: sweeper, SystemDatasets: sys(2)})
+	storeB := NewStore(StoreConfig{DB: db, SpaceId: "spaceB", Sweeper: sweeper, SystemDatasets: sys(2)})
+	t.Cleanup(func() { _ = storeB.Close() })
+
+	require.NoError(t, storeA.Close(), "closing one store must not shut down a shared sweeper")
+
+	metaColl, err := storeB.metaCollection(ctx)
+	require.NoError(t, err)
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "stale-b", SpaceId: "spaceB", MaxAddSeq: 1, MaxApplySeq: 1,
+		HandlerVersions: map[string]int{reindexNotes: 1},
+	}))
+
+	loaded := make(chan string, 1)
+	_ = storeB.cache.Close()
+	storeB.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+		loaded <- id
+		return nil, fmt.Errorf("load stub %s", id)
+	})
+
+	defer swapSweepPacing(time.Millisecond)()
+	storeB.StartReindexSweep()
+
+	select {
+	case id := <-loaded:
+		assert.Equal(t, "stale-b", id)
+	case <-time.After(5 * time.Second):
+		t.Fatal("shared sweeper stopped dispatching after storeA closed")
+	}
+}
+
+func TestReindex_StaleObjectsIncludesActiveReplayWindow(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "win_stale.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "win-obj", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 2,
+		Window:          &crdt.ReplayWindow{Target: 10, OrderId: "0002"},
+		HandlerVersions: map[string]int{reindexNotes: 2},
+	}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "clean-obj", SpaceId: "spaceA", MaxAddSeq: 10, MaxApplySeq: 2,
+		HandlerVersions: map[string]int{reindexNotes: 2},
+	}))
+
+	stale, err := crdt.StaleObjects(ctx, metaColl, "spaceA", map[string]int{reindexNotes: 2})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"win-obj"}, stale, "active replay window must stay sweep-eligible")
+}
+
+func TestReindex_DeferredLocalLeafSurvivesParkedRecordCreateAndSecondRebuild(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "deferred_local.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	shortIdsColl, err := db.Collection(ctx, "typeT_shortIds")
+	require.NoError(t, err)
+	putShortId := func() {
+		a := &anyenc.Arena{}
+		doc := a.NewObject()
+		doc.Set("id", a.NewString("shortS"))
+		require.NoError(t, shortIdsColl.UpsertOne(ctx, doc))
+	}
+	putShortId()
+
+	sp := newScriptSpace()
+	a := &anyenc.Arena{}
+	sp.tree("obj1").add(t, crdt.Change{
+		ChangeId: "c-create", Dataset: reindexNotes, DataVersion: "typeT:shortS",
+		Records: []crdt.RecordChange{{
+			Id: "rec-1", Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"title"}, Payload: a.NewString("hello")}},
+		}},
+	})
+
+	openStore := func(ver int, gaps *GapSet) *Store {
+		dsSchema := schema.Dataset{
+			IdRule: schema.IdUser,
+			Fields: []schema.Field{
+				{Id: "title", Schema: schema.Leaf(schema.KindString)},
+				{Id: "localPin", Scope: schema.ScopeLocal, Schema: schema.Leaf(schema.KindString)},
+			},
+		}
+		sh, shErr := crdt.NewSchemaHandler(dsSchema)
+		require.NoError(t, shErr)
+		st := NewStore(StoreConfig{
+			DB: db, SpaceId: "spaceA",
+			SystemDatasets: []SystemDataset{{
+				DataVersion: "notes-v1",
+				Reg: crdt.HandlerReg{
+					Name: reindexNotes, Version: ver,
+					Handler: sh,
+					Schema:  dsSchema,
+				},
+			}},
+		})
+		st.SetGapSet(gaps)
+		sp.serve(t, st)
+		return st
+	}
+
+	stV1 := openStore(1, NewGapSet())
+	objV1, err := stV1.Get(ctx, "obj1")
+	require.NoError(t, err)
+	_, err = objV1.LocalSet(ctx, crdt.Change{
+		Dataset: reindexNotes, DataVersion: "notes-v1",
+		Records: []crdt.RecordChange{{
+			Id:  "rec-1",
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"localPin"}, Payload: a.NewString("pinned")}},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, stV1.Close())
+
+	// Simulate typeT wiping its shortIds concurrently while obj1 rebuilds under v2:
+	// c-create parks in _detached, so rec-1's local leaf must stay deferred in _reindex_local.
+	require.NoError(t, shortIdsColl.DeleteId(ctx, "shortS"))
+
+	gapsV2 := NewGapSet()
+	stV2 := openStore(2, gapsV2)
+	objV2, err := stV2.Get(ctx, "obj1")
+	require.NoError(t, err)
+	assert.False(t, objV2.Controller().ReindexPending())
+	assert.Zero(t, gapsV2.Count(), "completed load-path rebuild must clear GapSet")
+	assert.Nil(t, objV2.Controller().Get(ctx, reindexNotes, "rec-1"))
+
+	// A second rebuild (both Store.Reindex and version bump to v3) before Drain must preserve deferred leaves.
+	require.NoError(t, stV2.Reindex(ctx, "obj1"))
+	require.NoError(t, stV2.Close())
+
+	gapsV3 := NewGapSet()
+	stV3 := openStore(3, gapsV3)
+	t.Cleanup(func() { _ = stV3.Close() })
+	objV3, err := stV3.Get(ctx, "obj1")
+	require.NoError(t, err)
+	assert.Zero(t, gapsV3.Count())
+
+	deferred, err := crdt.ReadReindexLocalLeaves(ctx, db, "obj1")
+	require.NoError(t, err)
+	require.Len(t, deferred, 1, "deferred leaf preserved across Store.Reindex and version-bump rebuilds")
+
+	// Once shortS is restored and Drain replays c-create, deferred localPin lands automatically.
+	putShortId()
+	require.NoError(t, stV3.Drain(ctx))
+
+	rec := objV3.Controller().Get(ctx, reindexNotes, "rec-1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "hello", rec.GetString("title"))
+	assert.Equal(t, "pinned", rec.GetString("localPin"))
+
+	remaining, err := crdt.ReadReindexLocalLeaves(ctx, db, "obj1")
+	require.NoError(t, err)
+	assert.Empty(t, remaining, "_reindex_local cleared after Drain restores deferred leaf")
+}
+
+func TestReindexSweep_ReleasesRebuiltObject(t *testing.T) {
+	ctx, s, _ := reindexStore(t)
+
+	metaColl, err := s.metaCollection(ctx)
+	require.NoError(t, err)
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "stale-rel", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1,
+		HandlerVersions: map[string]int{reindexNotes: 1},
+	}))
+	s.systemRegs = []crdt.HandlerReg{{
+		Name: reindexNotes, Version: 2, Handler: crdt.DefaultHandler{},
+		Schema: schema.Dataset{Dynamic: true},
+	}}
+
+	_ = s.cache.Close()
+	s.cache = ocache.New(func(_ context.Context, _ string) (ocache.Object, error) {
+		return &object.Object{}, nil
+	})
+
+	defer swapSweepPacing(time.Millisecond)()
+	s.StartReindexSweep()
+
+	require.Eventually(t, func() bool {
+		return slices.Contains(releasedIds(s), "stale-rel")
+	}, 5*time.Second, 10*time.Millisecond, "sweep must mark rebuilt objects for fast Release eviction")
+}
+
+func TestReindexSweep_SkipsReleaseForAlreadyResidentObject(t *testing.T) {
+	ctx, s, _ := reindexStore(t)
+
+	_ = s.cache.Close()
+	s.cache = ocache.New(func(_ context.Context, _ string) (ocache.Object, error) {
+		return &object.Object{}, nil
+	})
+	_, err := s.Get(ctx, "resident-obj")
+	require.NoError(t, err)
+	require.Empty(t, releasedIds(s))
+
+	sweeper := NewReindexSweeperWithWorkers(1)
+	defer func() { _ = sweeper.Close() }()
+	s.sweeper = sweeper
+	s.enqueueObjectForSweep("resident-obj")
+
+	require.Eventually(t, func() bool {
+		sweeper.mu.Lock()
+		defer sweeper.mu.Unlock()
+		return sweeper.stores[s] == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Empty(t, releasedIds(s), "sweep visit on an already-resident object must not mark it for Release")
+}
+
+func TestReindex_InterruptedRebuildPreservesUnregisteredDatasetLocalLeaves(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "reindex-preserved.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	sp := newScriptSpace()
+	a := &anyenc.Arena{}
+	const (
+		runtimeDs = "typeT_items"
+		sysDs     = "sys_notes"
+		objId     = "obj-preserved"
+	)
+
+	runtimeSchema := schema.Dataset{
+		IdRule: schema.IdUser,
+		Fields: []schema.Field{
+			{Id: "title", Schema: schema.Leaf(schema.KindString)},
+			{Id: "pin", Schema: schema.Leaf(schema.KindNumber), Scope: schema.ScopeLocal},
+		},
+	}
+	sysSchema := schema.Dataset{
+		IdRule: schema.IdUser,
+		Fields: []schema.Field{
+			{Id: "note", Schema: schema.Leaf(schema.KindString)},
+		},
+	}
+
+	tree := sp.tree(objId)
+	itemPayload := a.NewObject()
+	itemPayload.Set("title", a.NewString("hello"))
+	tree.add(t, crdt.Change{
+		ChangeId: "c-item", Dataset: runtimeDs, DataVersion: "items-v1",
+		Records: []crdt.RecordChange{{Id: "r1", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: itemPayload}}}},
+	})
+	notePayload := a.NewObject()
+	notePayload.Set("note", a.NewString("n1"))
+	tree.add(t, crdt.Change{
+		ChangeId: "c-note", Dataset: sysDs, DataVersion: "sys-v1",
+		Records: []crdt.RecordChange{{Id: "n1", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: notePayload}}}},
+	})
+
+	openStore := func(sysVer int, withRuntime bool, beforeSysApply func()) *Store {
+		shSys, err := crdt.NewSchemaHandler(sysSchema)
+		require.NoError(t, err)
+		var sysHandler crdt.Handler = shSys
+		if beforeSysApply != nil {
+			sysHandler = hookBeforeCreateHandler{Handler: shSys, fn: beforeSysApply}
+		}
+		datasets := []SystemDataset{{
+			DataVersion: "sys-v1",
+			Reg:         crdt.HandlerReg{Name: sysDs, Version: sysVer, Handler: sysHandler, Schema: sysSchema},
+		}}
+		if withRuntime {
+			shRt, err := crdt.NewSchemaHandler(runtimeSchema)
+			require.NoError(t, err)
+			datasets = append(datasets, SystemDataset{
+				DataVersion: "items-v1",
+				Reg:         crdt.HandlerReg{Name: runtimeDs, Version: 1, Handler: shRt, Schema: runtimeSchema},
+			})
+		}
+		closedSweeper := NewReindexSweeperWithWorkers(1)
+		_ = closedSweeper.Close()
+		st := NewStore(StoreConfig{
+			DB: db, SpaceId: "spaceA",
+			SystemDatasets: datasets,
+			Sweeper:        closedSweeper,
+		})
+		sp.serve(t, st)
+		return st
+	}
+
+	// Boot 1: materialize both datasets and write a local value on runtimeDs.
+	st1 := openStore(1, true, nil)
+	obj1, err := st1.Get(ctx, objId)
+	require.NoError(t, err)
+	_, err = obj1.LocalSet(ctx, crdt.Change{
+		Dataset: runtimeDs, DataVersion: "items-v1",
+		Records: []crdt.RecordChange{{
+			Id:  "r1",
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"pin"}, Payload: a.NewNumberInt(5)}},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, st1.Close())
+
+	// Boot 2: runtimeDs temporarily unregistered while sysDs bumps 1 -> 2; cancel mid-replay after wipe.
+	cctx, cancel := context.WithCancel(ctx)
+	st2 := openStore(2, false, cancel)
+	_, err = st2.Get(cctx, objId)
+	require.ErrorIs(t, err, context.Canceled)
+	cancel()
+	require.NoError(t, st2.Close())
+
+	// Boot 3: runtimeDs registered again; resuming the interrupted rebuild must capture and restore pin=5.
+	st3 := openStore(2, true, nil)
+	t.Cleanup(func() { _ = st3.Close() })
+	obj3, err := st3.Get(ctx, objId)
+	require.NoError(t, err)
+	rec := obj3.Controller().Get(ctx, runtimeDs, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "hello", rec.GetString("title"))
+	assert.Equal(t, 5, rec.GetInt("pin"))
+}
+
+type hookBeforeCreateHandler struct {
+	crdt.Handler
+	fn func()
+}
+
+func (h hookBeforeCreateHandler) BeforeCreate(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
+	if h.fn != nil {
+		h.fn()
+	}
+	return h.Handler.BeforeCreate(ctx, rec, sink)
+}
+
+func TestReindex_KeyedDatasetPreservesDeferredLocalLeafWhileCreateParked(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "keyed-local.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	sp := newScriptSpace()
+	const (
+		objId   = "obj-keyed-local"
+		typeId  = "type-keyed-local"
+		keyedDs = "keyed_notes"
+		shortId = "s-keyed"
+	)
+
+	keyedSchema := schema.Dataset{
+		IdRule: schema.IdUser,
+		Fields: []schema.Field{
+			{Id: "title", Schema: schema.Leaf(schema.KindString)},
+			{Id: "pin", Schema: schema.Leaf(schema.KindNumber), Scope: schema.ScopeLocal},
+		},
+	}
+	sh, err := crdt.NewSchemaHandler(keyedSchema)
+	require.NoError(t, err)
+
+	gaps := NewGapSet()
+	st := NewStore(StoreConfig{
+		DB:      db,
+		SpaceId: "spaceA",
+		SystemDatasets: []SystemDataset{{
+			DataVersion: "keyed-v1",
+			Reg:         crdt.HandlerReg{Name: keyedDs, Version: 1, Handler: sh, Schema: keyedSchema, Keyed: true},
+		}},
+	})
+	st.SetGapSet(gaps)
+	sp.serve(t, st)
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Materialize r1 via a known DataVersion, write local pin=9, then replace the DAG change's DataVersion so Reindex parks the create.
+	a := &anyenc.Arena{}
+	p := a.NewObject()
+	p.Set("title", a.NewString("note-1"))
+	dv := types.EncodeDataVersion([]types.DataVersionPair{{TypeId: typeId, ShortId: shortId}})
+	shortColl, err := db.Collection(ctx, typeId+"_"+typetype.ShortIdsDataset)
+	require.NoError(t, err)
+	require.NoError(t, shortColl.UpsertOne(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%q,"_ver":{"id":"v1"}}`, shortId))))
+
+	tree := sp.tree(objId)
+	tree.add(t, crdt.Change{
+		ChangeId: "c-keyed-1", Dataset: keyedDs, DataVersion: dv,
+		Records: []crdt.RecordChange{{Id: "r1", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: p}}}},
+	})
+
+	obj, err := st.Get(ctx, objId)
+	require.NoError(t, err)
+	_, err = obj.LocalSet(ctx, crdt.Change{
+		Dataset: keyedDs, DataVersion: "keyed-v1",
+		Records: []crdt.RecordChange{{
+			Id:  "r1",
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"pin"}, Payload: a.NewNumberInt(9)}},
+		}},
+	})
+	require.NoError(t, err)
+
+	// Drop shortId so Reindex parks c-keyed-1 and defers pin=9 as ErrStrictSkipAbsent.
+	require.NoError(t, shortColl.DeleteId(ctx, shortId))
+	require.NoError(t, st.Reindex(ctx, objId))
+	require.Len(t, countDetached(t, ctx, st), 1)
+	deferred, err := crdt.ReadReindexLocalLeaves(ctx, db, objId)
+	require.NoError(t, err)
+	require.Len(t, deferred, 1, "keyed dataset local leaf must stay deferred while create is parked")
+	assert.Equal(t, "r1", deferred[0].RecordId)
+
+	// Restore shortId and Drain: both the parked create and deferred local pin=9 land.
+	require.NoError(t, shortColl.UpsertOne(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%q,"_ver":{"id":"v1"}}`, shortId))))
+	require.NoError(t, st.Drain(ctx))
+
+	objAfter, err := st.Get(ctx, objId)
+	require.NoError(t, err)
+	rec := objAfter.Controller().Get(ctx, keyedDs, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "note-1", rec.GetString("title"))
+	assert.Equal(t, 9, rec.GetInt("pin"))
+	deferred, err = crdt.ReadReindexLocalLeaves(ctx, db, objId)
+	require.NoError(t, err)
+	assert.Empty(t, deferred)
+}
+
+type failOnceWriteTxDB struct {
+	anystore.DB
+	failErr error
+}
+
+func (f *failOnceWriteTxDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
+	if f.failErr != nil {
+		err := f.failErr
+		f.failErr = nil
+		return nil, err
+	}
+	return f.DB.WriteTx(ctx)
+}
+
+func TestReindex_FailedPrepareDoesNotStickApplyGap(t *testing.T) {
+	env := newLoadEnv(t, "devA")
+	s1 := env.open(t, "sdk", 1)
+	objectId, _ := s1.createWithHistory(1)
+	require.False(t, s1.st.gaps.Has(objectId))
+	s1.close()
+
+	rawDB, err := anystore.Open(env.ctx, filepath.Join(env.dir, "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawDB.Close() })
+
+	fdb := &failOnceWriteTxDB{DB: rawDB}
+	closedSweeper := NewReindexSweeperWithWorkers(1)
+	_ = closedSweeper.Close()
+	st := NewStore(StoreConfig{
+		App: env.app, DB: fdb, SignKey: env.signKey, SpaceId: env.spaceId,
+		Alloc: object.NewVersionAllocator(""), ExtTypes: ltTypes(2, env.probe),
+		Sweeper: closedSweeper,
+	})
+	t.Cleanup(func() { _ = st.Close() })
+	require.NoError(t, st.EnsureApplySeq(env.ctx))
+
+	gaps := NewGapSet()
+	st.SetGapSet(gaps)
+	fdb.failErr = fmt.Errorf("simulated ResetForReindexWith write tx failure")
+
+	_, err = st.Get(env.ctx, objectId)
+	require.Error(t, err)
+	assert.False(t, gaps.Has(objectId), "failed pre-rewind loadObject must restore clean GapSet state")
 }

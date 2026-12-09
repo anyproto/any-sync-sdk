@@ -87,6 +87,10 @@ func (s *Store) Park(ctx context.Context, row DetachedRow) error {
 	if err != nil {
 		return err
 	}
+	return parkInColl(ctx, coll, row)
+}
+
+func parkInColl(ctx context.Context, coll anystore.Collection, row DetachedRow) error {
 	a := &anyenc.Arena{}
 	doc := a.NewObject()
 	doc.Set("id", a.NewString(row.ChangeId))
@@ -113,13 +117,24 @@ func (s *Store) Unpark(ctx context.Context, changeId string) error {
 	if err != nil {
 		return err
 	}
-	if err := coll.DeleteId(ctx, changeId); err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) {
-			return nil
-		}
+	return unparkInColl(ctx, coll, changeId)
+}
+
+func unparkInColl(ctx context.Context, coll anystore.Collection, changeId string) error {
+	if err := coll.DeleteId(ctx, changeId); err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
 		return err
 	}
 	return nil
+}
+
+func claimDetachedInColl(ctx context.Context, coll anystore.Collection, changeId string) (bool, error) {
+	if err := coll.DeleteId(ctx, changeId); err != nil {
+		if errors.Is(err, anystore.ErrDocNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // detachedIfExists is Detached without the create: nil when the space
@@ -159,9 +174,28 @@ func (s *Store) UnparkObject(ctx context.Context, objectId string) error {
 	if err != nil || coll == nil {
 		return err
 	}
+	return unparkObjectInColl(ctx, coll, objectId)
+}
+
+func unparkObjectInColl(ctx context.Context, coll anystore.Collection, objectId string) error {
 	filter := query.Key{Path: []string{"objectId"}, Filter: query.NewComp(query.CompOpEq, objectId)}
-	_, err = coll.Find(filter).Delete(ctx)
+	_, err := coll.Find(filter).Delete(ctx)
 	return err
+}
+
+func (s *Store) hasDetachedForObject(ctx context.Context, objectId string) (bool, error) {
+	coll, err := s.detachedIfExists(ctx)
+	if err != nil || coll == nil {
+		return false, err
+	}
+	filter := query.Key{Path: []string{"objectId"}, Filter: query.NewComp(query.CompOpEq, objectId)}
+	iter, err := coll.Find(filter).Limit(1).Iter(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer iter.Close()
+	has := iter.Next()
+	return has, iter.Err()
 }
 
 // ParkedObjects returns the ids of the objects with a parked change —
@@ -198,6 +232,16 @@ func (s *Store) ParkedObjects(ctx context.Context) (map[string]struct{}, error) 
 // skipped with the rest still visited). Stops early on fn returning
 // false.
 func (s *Store) IterDetached(ctx context.Context, fn func(row DetachedRow) bool) error {
+	return s.iterDetachedValues(ctx, func(v *anyenc.Value) bool {
+		row := decodeDetachedRow(v)
+		if row.ChangeId == "" {
+			return true
+		}
+		return fn(row)
+	})
+}
+
+func (s *Store) iterDetachedValues(ctx context.Context, fn func(v *anyenc.Value) bool) error {
 	coll, err := s.Detached(ctx)
 	if err != nil {
 		return err
@@ -212,11 +256,7 @@ func (s *Store) IterDetached(ctx context.Context, fn func(row DetachedRow) bool)
 		if err != nil {
 			continue
 		}
-		row := decodeDetachedRow(doc.Value())
-		if row.ChangeId == "" {
-			continue
-		}
-		if !fn(row) {
+		if !fn(doc.Value()) {
 			return nil
 		}
 	}
@@ -226,17 +266,29 @@ func (s *Store) IterDetached(ctx context.Context, fn func(row DetachedRow) bool)
 // decodeDetachedRow extracts a DetachedRow from the on-disk anyenc
 // value. Returns the zero value if the row is malformed.
 func decodeDetachedRow(v *anyenc.Value) DetachedRow {
+	row := decodeDetachedHeader(v)
+	if row.ChangeId == "" {
+		return DetachedRow{}
+	}
+	row.Payload = append([]byte(nil), v.GetBytes("payload")...)
+	return row
+}
+
+func decodeDetachedHeader(v *anyenc.Value) DetachedRow {
 	if v == nil {
 		return DetachedRow{}
 	}
+	id := v.GetString("id")
+	if id == "" {
+		return DetachedRow{}
+	}
 	row := DetachedRow{
-		ChangeId:  v.GetString("id"),
+		ChangeId:  id,
 		SpaceId:   v.GetString("spaceId"),
 		ObjectId:  v.GetString("objectId"),
 		AddSeq:    uint64(v.GetInt("addSeq")),
 		OrderId:   v.GetString("orderId"),
 		Timestamp: int64(v.GetInt("timestamp")),
-		Payload:   append([]byte(nil), v.GetBytes("payload")...),
 		Dataset:   v.GetString("dataset"),
 	}
 	if pending := v.GetArray("pending"); len(pending) > 0 {

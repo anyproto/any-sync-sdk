@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
+	"github.com/anyproto/any-sync-sdk/internal/types"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -98,6 +99,9 @@ func (s *Store) purgeAndDrop(ctx context.Context, objectId string) error {
 	defer s.purgeMu.Unlock()
 	if err := s.purgeObject(ctx, objectId); err != nil {
 		return err
+	}
+	if s.gaps != nil {
+		s.gaps.Set(objectId, false)
 	}
 	s.Drop(objectId)
 	return nil
@@ -204,6 +208,7 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 		s.purgeHistoryRows(ctx, objectId)
 	}
 	s.unparkObject(ctx, objectId)
+	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectId)
 	_ = s.unmarkSkipped(ctx, objectId)
 	// A deleted TYPE object must leave the runtime catalog, or its
 	// dataset names stay occupied forever (blocking e.g. a bundle
@@ -215,6 +220,9 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 		s.refreshType(ctx, objectId)
 	}
 	s.fireDeletionEvents(objectId, res)
+	if det, _ := s.detachedIfExists(ctx); det != nil {
+		s.drainer.Notify(types.DataVersionPair{TypeId: objectId})
+	}
 	return nil
 }
 
@@ -247,6 +255,9 @@ type purgeResult struct {
 func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Collection, objectId string) (res purgeResult, err error) {
 	if rerr := readstate.PurgeObject(txCtx, s.db, objectId); rerr != nil {
 		return res, fmt.Errorf("spaceobjects: purge read state %s: %w", objectId, rerr)
+	}
+	if lerr := crdt.PurgeObjectReindexLocalInTx(txCtx, s.db, objectId); lerr != nil {
+		return res, fmt.Errorf("spaceobjects: purge reindex local %s: %w", objectId, lerr)
 	}
 	if _, ferr := coll.FindId(txCtx, objectId); ferr == nil {
 		if derr := coll.DeleteId(txCtx, objectId); derr != nil {
@@ -285,6 +296,9 @@ func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Coll
 
 // fireDeletionEvents emits post-purge notifications; subscribers observe Removed before CloseObject(ErrObjectDeleted).
 func (s *Store) fireDeletionEvents(objectId string, res purgeResult) {
+	if s.readState != nil {
+		s.readState.EvictCache(objectId)
+	}
 	if res.removed {
 		if s.engine != nil {
 			s.engine.NotifyDeleted(s.spaceId, properties.Dataset, objectId)
@@ -332,6 +346,8 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 	if len(objectIds) == 0 {
 		return nil
 	}
+	s.purgeMu.Lock()
+	defer s.purgeMu.Unlock()
 	// One pass per object: a repeated id would find what its first
 	// occurrence removed and stamped, and announce nothing.
 	seen := make(map[string]struct{}, len(objectIds))
@@ -353,6 +369,9 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 	}
 
 	for _, id := range objectIds {
+		if s.gaps != nil {
+			s.gaps.Set(id, false)
+		}
 		s.markCachedDeleted(ctx, id)
 	}
 	tx, err := s.db.WriteTx(ctx)
@@ -410,12 +429,16 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		}
 		s.fireDeletionEvents(id, p)
 	}
+	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectIds...)
 	if s.SelectiveMode() {
 		// Skip markers exist for ids that never materialized, so sweep
 		// the full input list, not just the purged rows.
 		for _, id := range objectIds {
 			_ = s.unmarkSkipped(ctx, id)
 		}
+	}
+	if len(parked) > 0 || perr != nil {
+		s.drainer.Notify(types.DataVersionPair{})
 	}
 	return nil
 }

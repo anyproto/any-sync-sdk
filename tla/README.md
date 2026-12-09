@@ -9,6 +9,7 @@ Formal TLA+ model of `internal/crdt` (`apply.go`, `versions.go`, `traces.go`, `c
 | `CRDTModel.tla` | Pure functional TLA+ specification of the record CRDT (`_ver` tree, `*` defaults, `mergeReplace`, `compactVersions`, materializing `unsetNested`, min-rule `newTombstone`, `lowerCreationMarker`, `_traces` GC, `$set`, `$unset`, `$inc`, `$incGated`, `$addToSet`, `$pull`, `delete`) |
 | `CRDTConvergence.tla` | Exhaustive delivery-order permutation harness for concurrent children of an existing record (nested `$set` / `$unset`, compaction losslessness, replay idempotence) |
 | `CRDTDAG.tla` | Causal-DAG (`PreviousIds`) delivery harness covering lifecycle (`upsert` / strict modify / `delete` / sticky tombstones / `_ver.id` / `_traces`) and commutative ops (`$inc`, `$addToSet`, `$set`, `$unset`, `$incGated`) |
+| `CursorWindowCheck.tla` | Replay window cursor (`{q, w: {t, ord}}`), multi-change `AddAll` batches, cross-batch `OrderId` inversions, skips, and three-part `_detached` row token (`Park`+cursor `WriteTx`, `ResetForReindex` unpark, `Drain` in-tx claim) |
 | `crosscheck_test.go` | Go tests exercising the modeled convergence rules and known boundaries directly against `crdt.Controller` |
 
 ## Running

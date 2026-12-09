@@ -195,7 +195,6 @@ func (f *defFixture) eventuallyApplied() {
 
 // A change naming a definition already deleted when it arrives applies.
 func TestGateDeletedDefinition_AppliesWhenDeletedAtArrival(t *testing.T) {
-	t.Skip("waits for a deleted definition to be terminal at the gate; on 2d15447 the change parks (pending [coll-gone <shortId>]) and the member gets no row")
 	f := newDefFixture(t)
 	f.materializeCollection()
 	f.deleteCollection()
@@ -210,7 +209,6 @@ func TestGateDeletedDefinition_AppliesWhenDeletedAtArrival(t *testing.T) {
 // A change parked on a definition not known yet applies once the
 // definition is deleted: the purge wakes the drainer.
 func TestGateDeletedDefinition_ParkedRowDrainsWhenDefinitionPurged(t *testing.T) {
-	t.Skip("waits for a definition's purge to drain changes parked on it; on 2d15447 the row stays parked (pending [coll-gone <shortId>]) and the member gets no row")
 	f := newDefFixture(t)
 	f.materializeCollection()
 	// A later definition change of the collection this device never got.
@@ -226,7 +224,6 @@ func TestGateDeletedDefinition_ParkedRowDrainsWhenDefinitionPurged(t *testing.T)
 // A row parked by an earlier run on a definition deleted since drains
 // on the drain kick that follows the store's start.
 func TestGateDeletedDefinition_ParkedRowDrainsOnStartKick(t *testing.T) {
-	t.Skip("waits for Drain to treat a deleted definition as ready; on 2d15447 the start kick leaves the row parked (pending [coll-gone <shortId>]) and the member gets no row")
 	f := newDefFixture(t)
 	f.materializeCollection()
 	f.deleteCollection()
@@ -251,7 +248,6 @@ func TestGateDeletedDefinition_ParkedRowDrainsOnStartKick(t *testing.T) {
 // The applied change keeps the type, the collections, the name and the
 // live type's property.
 func TestGateDeletedDefinition_AppliedRowKeepsItsValues(t *testing.T) {
-	t.Skip("waits for a deleted definition to be terminal at the gate; on 2d15447 the change parks and the member gets no row")
 	f := newDefFixture(t)
 	f.materializeCollection()
 	f.deleteCollection()
@@ -334,4 +330,47 @@ func TestGateDeletedDefinition_DeletedObjectTakesItsParkedRows(t *testing.T) {
 	require.NoError(t, f.store.Drain(f.ctx))
 	assert.Empty(t, f.parked())
 	assert.Nil(t, f.memberRow(), "the deleted object stays deleted")
+}
+
+func TestGateDeletedDefinition_UnregisteredDatasetOfDeletedTypeUnparksOnDrain(t *testing.T) {
+	f := newDefFixture(t)
+	f.materializeCollection()
+	require.NoError(t, f.store.Park(f.ctx, DetachedRow{
+		ChangeId:  "c-dead-runtime",
+		SpaceId:   defSpace,
+		ObjectId:  memberObj,
+		Dataset:   types.CollectionName(goneColl, "notes"),
+		AddSeq:    1,
+		OrderId:   "0001",
+		Timestamp: 100,
+		Payload:   []byte("opaque"),
+		Pending:   []types.DataVersionPair{{TypeId: goneColl, ShortId: "short-later"}},
+	}))
+	require.Len(t, f.parked(), 1)
+
+	f.deleteCollection()
+	require.NoError(t, f.store.Drain(f.ctx))
+	assert.Empty(t, f.parked(), "unregistered runtime dataset of a deleted definition must unpark on Drain")
+}
+
+func TestGateDeletedDefinition_UnregisteredDatasetOfDeletedTypeSkipsOnReplay(t *testing.T) {
+	f := newDefFixture(t)
+	f.materializeCollection()
+	f.deleteCollection()
+
+	a := &anyenc.Arena{}
+	f.space.tree(memberObj).add(t, crdt.Change{
+		ChangeId:    "c-dead-runtime-replay",
+		Dataset:     types.CollectionName(goneColl, "notes"),
+		DataVersion: goneColl + ":" + crdt.DeriveRecordId(collPropChange),
+		Records: []crdt.RecordChange{{
+			Id: "rec-1", Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"title"}, Payload: a.NewString("stale")}},
+		}},
+	})
+	f.space.tree(memberObj).add(t, memberChange(crdt.DeriveRecordId(collPropChange), nil))
+
+	f.loadMember()
+	assert.Empty(t, f.parked(), "deleted owner runtime dataset skips cleanly without parking or wedging replay")
+	require.NotNil(t, f.memberRow())
 }

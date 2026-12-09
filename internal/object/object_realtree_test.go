@@ -3,6 +3,7 @@ package object
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -346,16 +348,22 @@ func newHooks() *hooks { return &hooks{hold: map[string]bool{}} }
 func (h *hooks) config(ctrl *crdt.Controller) Config {
 	return Config{
 		Controller: ctrl,
-		Gate: func(_ context.Context, ch *crdt.Change, raw []byte) (bool, error) {
+		Gate: func(_ context.Context, ch *crdt.Change, raw []byte) (GateVerdict, error) {
 			h.offered = append(h.offered, ch.ChangeId)
 			if !h.hold[ch.ChangeId] {
-				return true, nil
+				return GateVerdict{}, nil
 			}
-			h.parked = append(h.parked, parkedChange{raw: append([]byte(nil), raw...), env: crdt.Change{
+			p := parkedChange{raw: append([]byte(nil), raw...), env: crdt.Change{
 				SpaceId: ch.SpaceId, ObjectId: ch.ObjectId, ChangeId: ch.ChangeId,
 				AddSeq: ch.AddSeq, VersionId: ch.VersionId, Timestamp: ch.Timestamp,
-			}})
-			return false, nil
+			}}
+			return GateVerdict{
+				Park: true,
+				ParkInTx: func(context.Context) error {
+					h.parked = append(h.parked, p)
+					return nil
+				},
+			}, nil
 		},
 		AfterApply: func(_ context.Context, o *Object, ch *crdt.Change, res *crdt.ApplyResult) {
 			h.applies = append(h.applies, applyEvent{
@@ -395,4 +403,126 @@ func drain(ctx context.Context, o *Object, p parkedChange) error {
 	ch.SpaceId, ch.ObjectId, ch.ChangeId = p.env.SpaceId, p.env.ObjectId, p.env.ChangeId
 	ch.AddSeq, ch.VersionId, ch.Timestamp = p.env.AddSeq, p.env.VersionId, p.env.Timestamp
 	return o.ApplyDecoded(ctx, ch)
+}
+
+type treeIterFaultDB struct {
+	anystore1.DB
+	armed     atomic.Bool
+	failAfter int
+	iterErr   error
+}
+
+func (d *treeIterFaultDB) Collection(ctx context.Context, name string) (anystore1.Collection, error) {
+	c, err := d.DB.Collection(ctx, name)
+	if err != nil || name != objecttree.CollName {
+		return c, err
+	}
+	return &treeIterFaultColl{Collection: c, db: d}, nil
+}
+
+func (d *treeIterFaultDB) OpenCollection(ctx context.Context, name string) (anystore1.Collection, error) {
+	c, err := d.DB.OpenCollection(ctx, name)
+	if err != nil || name != objecttree.CollName {
+		return c, err
+	}
+	return &treeIterFaultColl{Collection: c, db: d}, nil
+}
+
+type treeIterFaultColl struct {
+	anystore1.Collection
+	db *treeIterFaultDB
+}
+
+func (c *treeIterFaultColl) Find(qry any) anystore1.Query {
+	return &treeIterFaultQuery{Query: c.Collection.Find(qry), db: c.db}
+}
+
+type treeIterFaultQuery struct {
+	anystore1.Query
+	db *treeIterFaultDB
+}
+
+func (q *treeIterFaultQuery) Sort(fields ...any) anystore1.Query {
+	return &treeIterFaultQuery{Query: q.Query.Sort(fields...), db: q.db}
+}
+
+func (q *treeIterFaultQuery) Iter(ctx context.Context) (anystore1.Iterator, error) {
+	it, err := q.Query.Iter(ctx)
+	if err != nil || !q.db.armed.Load() {
+		return it, err
+	}
+	return &treeIterFaultIter{Iterator: it, remaining: q.db.failAfter, iterErr: q.db.iterErr}, nil
+}
+
+type treeIterFaultIter struct {
+	anystore1.Iterator
+	iterErr   error
+	remaining int
+	failed    bool
+}
+
+func (it *treeIterFaultIter) Next() bool {
+	if it.failed {
+		return false
+	}
+	if it.remaining <= 0 {
+		it.failed = true
+		return false
+	}
+	it.remaining--
+	return it.Iterator.Next()
+}
+
+func (it *treeIterFaultIter) Err() error {
+	if it.failed {
+		return it.iterErr
+	}
+	return it.Iterator.Err()
+}
+
+// A mid-scan Iterator.Err() inside a shared-AddSeq batch keeps the replay window open so a healthy retry materializes every sibling.
+func TestReplay_StorageIteratorErrInsideSharedAddSeqBatchResumesWindow(t *testing.T) {
+	f := newRealFixture(t)
+	ids := f.authorN(3)
+	f.store(ids...)
+	batchSeq := f.addSeqOf(ids[0])
+	require.Equal(t, batchSeq, f.addSeqOf(ids[1]))
+	require.Equal(t, batchSeq, f.addSeqOf(ids[2]))
+
+	injected := errors.New("injected tree changes iterator error")
+	faultDB := &treeIterFaultDB{
+		DB:        f.treeDB,
+		failAfter: 1,
+		iterErr:   injected,
+	}
+	f.treeDB = faultDB
+
+	h := newHooks()
+	ctrl := f.controller()
+	o := f.open(h.config(ctrl))
+
+	faultDB.armed.Store(true)
+	o.Tree().Lock()
+	err := o.Update(o.Tree())
+	o.Tree().Unlock()
+	require.ErrorIs(t, err, injected)
+	assert.Equal(t, []bool{true}, h.gaps)
+	assert.Equal(t, uint64(0), ctrl.MaxAddSeq(), "incomplete scan must not close shared-AddSeq batch")
+	require.NotNil(t, ctrl.ReplayWindow())
+	assert.Equal(t, batchSeq, ctrl.ReplayWindow().Target)
+	requireBlocks(t, o, 1)
+	assert.Nil(t, ctrl.Get(f.ctx, "blocks", recId(2)))
+	assert.Nil(t, ctrl.Get(f.ctx, "blocks", recId(3)))
+
+	faultDB.armed.Store(false)
+	m := h.mark()
+	o.Tree().Lock()
+	err = o.Update(o.Tree())
+	o.Tree().Unlock()
+	require.NoError(t, err)
+	assert.Equal(t, ids[1:3], h.appliedIds(m.applied))
+	assert.Equal(t, []bool{true, false}, h.gaps)
+	assert.Nil(t, ctrl.ReplayWindow())
+	assert.Equal(t, batchSeq, ctrl.MaxAddSeq())
+	requireBlocks(t, o, 1, 2, 3)
 }

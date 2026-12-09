@@ -301,7 +301,7 @@ func TestConvergence_ExhaustiveNestedSetUnset(t *testing.T) {
 		rec := newRecord(a, "r1", "v0")
 		for _, i := range order {
 			applyOp(a, rec, Change{VersionId: versions[i]}, ops[scenario[i]])
-			compactVersions(a, rec)
+			compactVersions(rec)
 		}
 		out := fmt.Sprint(canonicalRecord(rec))
 		for _, path := range lookups {

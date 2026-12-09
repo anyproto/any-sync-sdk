@@ -66,12 +66,12 @@ func TestApply_SyncedRejectsLocalField(t *testing.T) {
 	}
 }
 
-// A Change.Local may only write Local-class fields.
+// A RouteLocal change may only write Local-class fields.
 func TestApply_LocalRejectsSyncedField(t *testing.T) {
 	st := newClassController(t)
 	arena := &anyenc.Arena{}
 	ch := makeUpsert("v1", "r1", Op{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("x")})
-	ch.Local = true
+	ch.Route = RouteLocal
 	assertFieldClassDropped(t, st, ch)
 }
 
@@ -116,7 +116,7 @@ func TestApply_LocalSetIsolatedFromSynced(t *testing.T) {
 		Op{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("Alpha")})))
 
 	lch := Change{
-		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, Local: true,
+		ObjectId: "obj1", Dataset: testDS, DataVersion: testDataVersion, Route: RouteLocal,
 		Records: []RecordChange{{Id: id, Ops: []Op{
 			{Type: OpSet, Path: []string{"status"}, Payload: arena.NewString("offloaded")},
 		}}},
@@ -217,7 +217,7 @@ func TestApply_ScopeByKeyAllowsLocalOnUndeclared(t *testing.T) {
 
 	ch := makeUpsert("v2", "r1",
 		Op{Type: OpSet, Path: []string{"someType", "pinProp"}, Payload: arena.NewTrue()})
-	ch.Local = true
+	ch.Route = RouteLocal
 	require.NoError(t, st.ApplyChange(ctx, ch))
 
 	rec := st.Get(ctx, testDS, "r1")
@@ -262,7 +262,7 @@ func TestApply_InjectedRouteClassification(t *testing.T) {
 
 	// Injected change writes it, at the supplied (tech) version.
 	ch := makeUpsert("tech-v7", "r1", Op{Type: OpSet, Path: []string{"read"}, Payload: arena.NewTrue()})
-	ch.Injected = true
+	ch.Route = RouteInjected
 	require.NoError(t, st.ApplyChange(ctx, ch))
 	rec := st.Get(ctx, testDS, "r1")
 	require.NotNil(t, rec)
@@ -271,20 +271,19 @@ func TestApply_InjectedRouteClassification(t *testing.T) {
 
 	// Injected change cannot write the synced field — op dropped on apply.
 	ch2 := makeUpsert("tech-v8", "r1", Op{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("x")})
-	ch2.Injected = true
+	ch2.Route = RouteInjected
 	assertFieldClassDropped(t, st, ch2)
 
 	// A stale injected replay gates to a no-op (idempotent mirror).
 	ch3 := makeUpsert("tech-v3", "r1", Op{Type: OpSet, Path: []string{"read"}, Payload: arena.NewFalse()})
-	ch3.Injected = true
+	ch3.Route = RouteInjected
 	require.NoError(t, st.ApplyChange(ctx, ch3))
 	rec = st.Get(ctx, testDS, "r1")
 	assert.True(t, rec.GetBool("read"), "older injected version gated out")
 
-	// Local+Injected is a contradiction.
+	// Unknown WriteRoute is rejected.
 	ch4 := makeUpsert("v9", "r1", Op{Type: OpSet, Path: []string{"read"}, Payload: arena.NewTrue()})
-	ch4.Local = true
-	ch4.Injected = true
+	ch4.Route = WriteRoute(99)
 	require.Error(t, st.ApplyChange(ctx, ch4))
 }
 
@@ -299,7 +298,7 @@ func TestApply_InjectedOnScopeByKeyDataset(t *testing.T) {
 
 	ch := makeUpsert("tech-v2", "r1",
 		Op{Type: OpSet, Path: []string{"movie", "read"}, Payload: arena.NewTrue()})
-	ch.Injected = true
+	ch.Route = RouteInjected
 	require.NoError(t, st.ApplyChange(ctx, ch))
 
 	rec := st.Get(ctx, testDS, "r1")

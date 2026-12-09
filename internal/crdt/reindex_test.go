@@ -73,7 +73,13 @@ func reindexDB(t *testing.T, storedVersion int) anystore.DB {
 	t.Cleanup(func() { _ = db.Close() })
 	coll, err := db.Collection(ctx, MetaCollectionName)
 	require.NoError(t, err)
-	require.NoError(t, PersistMeta(ctx, coll, "obj1", 55, 55, map[string]int{"blocks": storedVersion}, "spaceA"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{
+		ObjectId:        "obj1",
+		SpaceId:         "spaceA",
+		MaxAddSeq:       55,
+		MaxApplySeq:     55,
+		HandlerVersions: map[string]int{"blocks": storedVersion},
+	}))
 	return db
 }
 
@@ -108,10 +114,10 @@ func TestReindex_ResetRewindsAndKeepsTriggerArmed(t *testing.T) {
 	// The rewind is durable BEFORE the wipe, so a crash mid-wipe replays.
 	coll, err := db.Collection(ctx, MetaCollectionName)
 	require.NoError(t, err)
-	seq, _, hv, err := LoadMeta(ctx, coll, "obj1")
+	row, _, err := ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Zero(t, seq)
-	assert.Equal(t, map[string]int{"blocks": 1}, hv,
+	assert.Zero(t, row.MaxAddSeq)
+	assert.Equal(t, map[string]int{"blocks": 1}, row.HandlerVersions,
 		"stored versions stay stale until a replay re-applies something")
 
 	// A fresh controller on the same DB — the crash-restart case — still
@@ -190,12 +196,12 @@ func TestReindex_StaleObjectsScan(t *testing.T) {
 	db, coll := openMetaColl(t)
 	_ = db
 
-	require.NoError(t, PersistMeta(ctx, coll, "fresh", 1, 1, map[string]int{"blocks": 2}, "spaceA"))
-	require.NoError(t, PersistMeta(ctx, coll, "stale", 1, 1, map[string]int{"blocks": 1}, "spaceA"))
-	require.NoError(t, PersistMeta(ctx, coll, "otherSpace", 1, 1, map[string]int{"blocks": 1}, "spaceB"))
-	require.NoError(t, PersistMeta(ctx, coll, "unwritten", 1, 1, nil, "spaceA"))
-	require.NoError(t, PersistMeta(ctx, coll, "purged", 1, 1, map[string]int{"blocks": 1}, "spaceA"))
-	require.NoError(t, PersistDeletionMark(ctx, coll, "purged", "spaceA", 9))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "fresh", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{"blocks": 2}}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "stale", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{"blocks": 1}}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "otherSpace", SpaceId: "spaceB", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{"blocks": 1}}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "unwritten", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1}))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "purged", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1, HandlerVersions: map[string]int{"blocks": 1}}))
+	require.NoError(t, PersistDeletionMark(ctx, coll, DeletionMark{ObjectId: "purged", SpaceId: "spaceA", ApplySeq: 9}))
 
 	ids, err := StaleObjects(ctx, coll, "spaceA", map[string]int{"blocks": 2})
 	require.NoError(t, err)
@@ -244,9 +250,9 @@ func TestReindex_ResetKeepsApplySeqWatermark(t *testing.T) {
 
 	coll, err := db.Collection(ctx, MetaCollectionName)
 	require.NoError(t, err)
-	_, applySeq, _, err := LoadMeta(ctx, coll, "obj1")
+	row, _, err := ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(55), applySeq, "the stored applySeq watermark survives the rewind")
+	assert.Equal(t, uint64(55), row.MaxApplySeq, "the stored applySeq watermark survives the rewind")
 	seed, err := MaxObjectApplySeq(ctx, coll, "spaceA")
 	require.NoError(t, err)
 	assert.Equal(t, uint64(55), seed, "the allocator seeds at or above every stamp on disk")
@@ -261,9 +267,9 @@ func TestReindex_ResetKeepsApplySeqWatermark(t *testing.T) {
 
 	// A replay that re-applied nothing ends with the watermark intact.
 	require.NoError(t, next.PersistVersions(ctx))
-	_, applySeq, _, err = LoadMeta(ctx, coll, "obj1")
+	row, _, err = ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(55), applySeq)
+	assert.Equal(t, uint64(55), row.MaxApplySeq)
 }
 
 // A purge stamps the row from outside the controller; a rebuild that
@@ -273,15 +279,15 @@ func TestReindex_ResetNeverLowersApplySeqWatermark(t *testing.T) {
 	ctrl := reindexCtrl(t, db, 2)
 	coll, err := db.Collection(ctx, MetaCollectionName)
 	require.NoError(t, err)
-	require.NoError(t, PersistDeletionMark(ctx, coll, "obj1", "spaceA", 99))
+	require.NoError(t, PersistDeletionMark(ctx, coll, DeletionMark{ObjectId: "obj1", SpaceId: "spaceA", ApplySeq: 99}))
 
 	require.NoError(t, ctrl.ResetForReindex(ctx, nil))
-	_, applySeq, _, err := LoadMeta(ctx, coll, "obj1")
+	row, _, err := ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(99), applySeq)
+	assert.Equal(t, uint64(99), row.MaxApplySeq)
 
 	require.NoError(t, ctrl.PersistVersions(ctx))
-	_, applySeq, _, err = LoadMeta(ctx, coll, "obj1")
+	row, _, err = ReadMetaRow(ctx, coll, "obj1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(99), applySeq)
+	assert.Equal(t, uint64(99), row.MaxApplySeq)
 }

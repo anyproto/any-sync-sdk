@@ -30,7 +30,7 @@ func BenchmarkCompact_NoopCanonical(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		compactVersions(arena, rec)
+		compactVersions(rec)
 	}
 }
 
@@ -48,7 +48,7 @@ func BenchmarkCompact_NoopFlatUnique(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		compactVersions(arena, rec)
+		compactVersions(rec)
 	}
 }
 
@@ -66,7 +66,7 @@ func BenchmarkCompact_NoopFlatLarge(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		compactVersions(arena, rec)
+		compactVersions(rec)
 	}
 }
 
@@ -83,7 +83,7 @@ func BenchmarkCompact_Tombstone(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		compactVersions(arena, rec)
+		compactVersions(rec)
 	}
 }
 
@@ -101,7 +101,7 @@ func BenchmarkCompact_SharedVersionSiblings(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		compactVersions(arena, rec)
+		compactVersions(rec)
 	}
 }
 
@@ -308,7 +308,7 @@ func BenchmarkCompact_SubtreeCollapse(b *testing.B) {
 		}
 		b.StartTimer()
 		for j := 0; j < k; j++ {
-			compactVersions(arena, recs[j])
+			compactVersions(recs[j])
 		}
 	}
 }

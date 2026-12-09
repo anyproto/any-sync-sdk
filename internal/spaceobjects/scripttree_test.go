@@ -1,0 +1,183 @@
+package spaceobjects
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+
+	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/lexid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/object"
+)
+
+// scriptOrderIds mints order ids the way any-sync's tree storage does.
+var scriptOrderIds = lexid.Must(lexid.CharsAllNoEscape, 4, 100)
+
+// scriptTree is an object tree whose stored changes are scripted; a
+// replay reads them through IterateAfterAddSeq.
+type scriptTree struct {
+	closableStubTree
+	changesMu sync.Mutex
+	changes   []objecttree.Change
+	lastOrder string
+}
+
+func newScriptTree(id string) *scriptTree {
+	return &scriptTree{closableStubTree: closableStubTree{stubTree{id: id}}}
+}
+
+// add stores ch as the tree's next change, giving it the next order id
+// and add seq.
+func (s *scriptTree) add(t *testing.T, ch crdt.Change) {
+	t.Helper()
+	raw, err := object.NewCodec().Encode(&ch)
+	require.NoError(t, err)
+	s.changesMu.Lock()
+	defer s.changesMu.Unlock()
+	s.lastOrder = scriptOrderIds.Next(s.lastOrder)
+	if ch.Timestamp == 0 {
+		ch.Timestamp = int64(1000 + len(s.changes))
+	}
+	s.changes = append(s.changes, objecttree.Change{
+		Id: ch.ChangeId, AddSeq: uint64(len(s.changes) + 1), OrderId: s.lastOrder,
+		Timestamp: ch.Timestamp, Data: raw,
+	})
+}
+
+// stored returns the i-th stored change.
+func (s *scriptTree) stored(i int) objecttree.Change {
+	s.changesMu.Lock()
+	defer s.changesMu.Unlock()
+	return s.changes[i]
+}
+
+// orderOf returns the order id of the stored change changeId.
+func (s *scriptTree) orderOf(changeId string) string {
+	s.changesMu.Lock()
+	defer s.changesMu.Unlock()
+	for _, c := range s.changes {
+		if c.Id == changeId {
+			return c.OrderId
+		}
+	}
+	return ""
+}
+
+func (s *scriptTree) IterateAfterAddSeq(_ context.Context, addSeq uint64, convert objecttree.ChangeConvertFunc, iterate objecttree.ChangeIterateFunc) error {
+	s.changesMu.Lock()
+	stored := append([]objecttree.Change(nil), s.changes...)
+	s.changesMu.Unlock()
+	for i := range stored {
+		c := &stored[i]
+		if c.AddSeq <= addSeq {
+			continue
+		}
+		model, err := convert(c, c.Data)
+		if err != nil {
+			return err
+		}
+		c.Model = model
+		if !iterate(c) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (s *scriptTree) GetChange(string) (*objecttree.Change, error) {
+	return nil, errors.New("scriptTree: no signed change")
+}
+
+// scriptSpace serves a store's object loads from scripted trees: the
+// load path of Store.loadObject (controller, gate, rebuild of a stale
+// object, cold restore) without an any-sync space.
+type scriptSpace struct {
+	mu      sync.Mutex
+	trees   map[string]*scriptTree
+	deleted map[string]bool
+}
+
+func newScriptSpace() *scriptSpace {
+	return &scriptSpace{trees: map[string]*scriptTree{}, deleted: map[string]bool{}}
+}
+
+// tree returns the scripted tree of id, creating it empty.
+func (sp *scriptSpace) tree(id string) *scriptTree {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	tr, ok := sp.trees[id]
+	if !ok {
+		tr = newScriptTree(id)
+		sp.trees[id] = tr
+	}
+	return tr
+}
+
+// markDeleted makes later loads of id fail as a deleted tree does.
+func (sp *scriptSpace) markDeleted(id string) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	sp.deleted[id] = true
+}
+
+// serve points store's object cache at the scripted trees.
+func (sp *scriptSpace) serve(t *testing.T, store *Store) {
+	t.Helper()
+	_ = store.cache.Close()
+	store.cache = ocache.New(func(ctx context.Context, id string) (ocache.Object, error) {
+		return sp.load(ctx, store, id)
+	})
+	t.Cleanup(func() { _ = store.Close() })
+}
+
+func (sp *scriptSpace) load(ctx context.Context, s *Store, id string) (ocache.Object, error) {
+	sp.mu.Lock()
+	tree, ok := sp.trees[id]
+	deleted := sp.deleted[id]
+	sp.mu.Unlock()
+	if deleted {
+		return nil, treeOpenError("BuildTree", id, spacestorage.ErrTreeStorageAlreadyDeleted)
+	}
+	if !ok {
+		return nil, treeOpenError("BuildTree", id, treestorage.ErrUnknownTreeId)
+	}
+	ctrl, err := s.newController(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	stale := ctrl.StaleDatasets()
+	resume := len(stale) == 0 && ctrl.ReindexPending()
+	obj, err := object.New(object.Config{
+		SpaceId:     s.spaceId,
+		Controller:  ctrl,
+		Gate:        s.gateFor(id, ctrl),
+		AfterApply:  s.afterApplyFor(),
+		AfterReplay: s.afterReplayFor(),
+	}, func(updatelistener.UpdateListener) (objecttree.ObjectTree, error) { return tree, nil })
+	if err != nil {
+		return nil, err
+	}
+	var leaves []localLeaf
+	if len(stale) > 0 {
+		if leaves, err = s.reindexPrepare(ctx, id, ctrl, stale); err != nil {
+			return nil, err
+		}
+	} else if resume {
+		leaves = ctrl.ReindexLocalLeaves()
+	}
+	if err := obj.ColdRestore(ctx); err != nil {
+		return nil, err
+	}
+	if len(stale) > 0 || resume {
+		s.reindexFinish(ctx, obj, ctrl, leaves)
+	}
+	return obj, nil
+}

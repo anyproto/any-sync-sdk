@@ -64,11 +64,11 @@ func (r *readStateAPI) UnreadSince(ctx context.Context, cur space.ReadCursor, li
 	if r.engine() == nil {
 		return nil, space.ReadCursor{}, space.ErrReadTrackingDisabled
 	}
-	entries, gen, seq, err := r.parent.store.UnreadSince(ctx, cur.Generation, cur.StateSeq, limit)
+	entries, next, err := r.parent.store.UnreadSince(ctx, cur, limit)
 	if err != nil {
 		return nil, space.ReadCursor{}, err
 	}
-	return unreadChanges(entries), space.ReadCursor{Generation: gen, StateSeq: seq}, nil
+	return unreadChanges(entries), next, nil
 }
 
 func unreadChanges(entries []readstate.Entry) []space.UnreadChange {

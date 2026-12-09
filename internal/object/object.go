@@ -792,7 +792,7 @@ func (o *Object) LocalSet(ctx context.Context, ch crdt.Change) (WriteResult, err
 	if o.deleted {
 		return WriteResult{}, ErrDeleted
 	}
-	ch.Local = true
+	ch.Route = crdt.RouteLocal
 	ch.SpaceId = o.spaceId
 	ch.ObjectId = o.tree.Id()
 	ch.Timestamp = ts(ch.Timestamp)
@@ -841,7 +841,7 @@ func (o *Object) InjectedSet(ctx context.Context, ch crdt.Change) (WriteResult, 
 	if o.deleted {
 		return WriteResult{}, ErrDeleted
 	}
-	ch.Injected = true
+	ch.Route = crdt.RouteInjected
 	ch.SpaceId = o.spaceId
 	ch.ObjectId = o.tree.Id()
 	ch.Timestamp = ts(ch.Timestamp)
@@ -865,7 +865,7 @@ func (o *Object) InjectedSet(ctx context.Context, ch crdt.Change) (WriteResult, 
 // already held — we must NOT re-lock here.
 //
 // The tree must be opened with SetDeferredUpdater(true) — see
-// spaceobjects/store.go:openTree. Without it, any-sync's default
+// spaceobjects/lifecycle.go:openTree. Without it, any-sync's default
 // AddRawChangesWithUpdater order fires this listener BEFORE
 // storage.AddAll, so replayLocked's IterateAfterAddSeq scan finds
 // nothing new in storage and silently no-ops; tree heads advance

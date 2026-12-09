@@ -467,7 +467,27 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	s.mu.Lock()
 	s.allocs[spaceId] = alloc
 	s.mu.Unlock()
-	st := spaceobjects.NewStore(s.app, s.db, s.app.AccountKeys().SignKey, spaceId, alloc, s.extTypes, s.extCollections, s.modules)
+	var (
+		selectiveTypes []string
+		signKey        crypto.PrivKey
+	)
+	if s.app != nil {
+		selectiveTypes = s.app.SelectiveTreeTypes()
+		if keys := s.app.AccountKeys(); keys != nil {
+			signKey = keys.SignKey
+		}
+	}
+	st := spaceobjects.NewStore(spaceobjects.StoreConfig{
+		App:            s.app,
+		DB:             s.db,
+		SignKey:        signKey,
+		SpaceId:        spaceId,
+		Alloc:          alloc,
+		ExtTypes:       s.extTypes,
+		ExtCollections: s.extCollections,
+		Modules:        s.modules,
+		SelectiveTypes: selectiveTypes,
+	})
 	st.SetGapSet(s.gapSetFor(spaceId))
 	// Account-wide gate: once the tech space carries a CRDT version
 	// above this SDK's, every synced write fails with

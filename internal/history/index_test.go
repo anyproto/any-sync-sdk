@@ -237,9 +237,9 @@ func TestIndexSkips(t *testing.T) {
 	// SkipHistory dataset
 	indexOne(t, ix, idxChange(1, "presence", "p1"))
 	// local / injected / no DAG identity
-	local := idxChange(2, "notes", "n1", func(c *crdt.Change) { c.Local = true })
+	local := idxChange(2, "notes", "n1", func(c *crdt.Change) { c.Route = crdt.RouteLocal })
 	indexOne(t, ix, local)
-	injected := idxChange(3, "notes", "n2", func(c *crdt.Change) { c.Injected = true })
+	injected := idxChange(3, "notes", "n2", func(c *crdt.Change) { c.Route = crdt.RouteInjected })
 	indexOne(t, ix, injected)
 	noId := idxChange(4, "notes", "n3", func(c *crdt.Change) { c.ChangeId = "" })
 	indexOne(t, ix, noId)

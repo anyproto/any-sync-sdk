@@ -154,7 +154,7 @@ func TestCatalog_StaticParts(t *testing.T) {
 	mods := []handler.Module{testModule()}
 	require.NoError(t, ValidateExternalTypes(extTypes))
 	require.NoError(t, ValidateExternalModules(extTypes, mods))
-	store := NewStore(nil, db, nil, "spaceA", nil, extTypes, nil, mods)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA", ExtTypes: extTypes, Modules: mods})
 	t.Cleanup(func() { _ = store.Close() })
 
 	// Ownership before any runtime type exists.

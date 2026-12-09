@@ -21,7 +21,7 @@ func TestApplySeq_SeedCoversReadState(t *testing.T) {
 
 	metaColl, err := s.metaCollection(ctx)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "obj1", 10, 100, nil, s.spaceId))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "obj1", SpaceId: s.spaceId, MaxAddSeq: 10, MaxApplySeq: 100}))
 
 	rs := readstate.New(s.db, s.spaceId, func(context.Context) (uint64, error) { return 250, nil }, nil, nil)
 	require.NoError(t, rs.Open(ctx))

@@ -63,17 +63,18 @@ func applySet(arena *anyenc.Arena, rec *anyenc.Value, ch Change, op Op) {
 		obj, _ := op.Payload.Object()
 		obj.Visit(func(k []byte, v *anyenc.Value) {
 			path := strings.Split(string(k), ".")
-			gatedSet(arena, rec, ch.VersionId, path, v)
+			gatedSet(arena, rec, ch.VersionId, Op{Path: path, Payload: v})
 		})
 		return
 	}
 	if op.Payload == nil {
 		return
 	}
-	gatedSet(arena, rec, ch.VersionId, op.Path, op.Payload)
+	gatedSet(arena, rec, ch.VersionId, op)
 }
 
-func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path []string, value *anyenc.Value) {
+func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, op Op) {
+	path, value := op.Path, op.Payload
 	gate, subtree := gateVersion(rec, path)
 	if subtree == nil {
 		if gate >= version {
@@ -83,10 +84,12 @@ func gatedSet(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path []
 		SetRecordVersion(arena, rec, version, path...)
 		return
 	}
-	// Finer-grained _ver entries exist below the path: a broad write has
-	// no single gate. Merge per-leaf — newer leaves survive, older parts
-	// are replaced, and a `*` default claims everything unenumerated.
-	merged, mergedVer, changed := mergeReplace(arena, rec.Get(path...), subtree, value, version)
+	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
+		oldVal: rec.Get(path...),
+		rawVer: subtree,
+		newVal: value,
+		ver:    version,
+	})
 	if !changed {
 		return
 	}
@@ -123,9 +126,11 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 		SetRecordVersion(arena, rec, version, path...)
 		return
 	}
-	// Broad unset over finer-grained entries: same per-leaf merge as
-	// gatedSet, with no incoming value.
-	merged, mergedVer, changed := mergeReplace(arena, rec.Get(path...), subtree, nil, version)
+	merged, mergedVer, changed := mergeReplace(arena, mergeInput{
+		oldVal: rec.Get(path...),
+		rawVer: subtree,
+		ver:    version,
+	})
 	if !changed {
 		return
 	}
@@ -137,35 +142,20 @@ func gatedUnset(arena *anyenc.Arena, rec *anyenc.Value, version VersionId, path 
 	setVersionNodeAt(arena, rec, mergedVer, path)
 }
 
-// mergeReplace computes the result of a broad $set (newVal != nil) or
-// $unset (newVal == nil) at version v over a position whose `_ver` entry
-// is an object — finer-grained writes exist below the target path, so
-// the write has no single gate and must merge per-leaf:
-//
-//   - existing parts whose version >= v survive with their values;
-//   - existing parts whose version < v are replaced by the incoming
-//     value (or removed when the incoming value doesn't cover them);
-//   - the merged `_ver` node carries `*: v`, claiming every path not
-//     explicitly enumerated, so a late-arriving older write to a key
-//     this peer never saw gates against the broad write's authority;
-//   - when nothing survives, the write takes whole-subtree authority:
-//     the value is replaced outright and `_ver` collapses to string v.
-//
-// A non-object incoming value lands only when nothing survives —
-// surviving newer leaves keep the position an object, mirroring how a
-// finer newer write splits a collapsed older ancestor, so both delivery
-// orders agree on the final shape.
-//
-// Returns the merged value (nil = position removed), the merged `_ver`
-// node (string or object), and changed=false when the write was fully
-// gated — callers must then leave the record untouched.
-func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v VersionId) (*anyenc.Value, *anyenc.Value, bool) {
-	if def := verNode.Get(defaultKey); def != nil && def.Type() == anyenc.TypeString {
-		if VersionId(def.GetStringBytes()) >= v {
-			// The whole position is already claimed at >= v (explicit
-			// entries are never older than their level's default).
-			return oldVal, verNode, false
-		}
+type mergeInput struct {
+	oldVal *anyenc.Value
+	rawVer *anyenc.Value
+	newVal *anyenc.Value
+	ver    VersionId
+}
+
+// mergeReplace merges a broad $set or $unset at in.ver over a _ver map subtree.
+// Nil mergedVal removes the position; when changed is false callers must leave the record untouched.
+func mergeReplace(arena *anyenc.Arena, in mergeInput) (mergedVal, mergedVer *anyenc.Value, changed bool) {
+	oldVal, rawVer, newVal, v := in.oldVal, in.rawVer, in.newVal, in.ver
+	ver := wrapVer(rawVer)
+	if def, ok := ver.defaultScalar(); ok && def >= v {
+		return oldVal, rawVer, false
 	}
 	newIsObj := newVal != nil && newVal.Type() == anyenc.TypeObject
 
@@ -174,7 +164,7 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 	outVer.Set(defaultKey, arena.NewString(string(v)))
 	survivors := 0
 
-	verObj, _ := verNode.Object()
+	verObj, _ := rawVer.Object()
 	verObj.Visit(func(kb []byte, entry *anyenc.Value) {
 		k := string(kb)
 		if k == defaultKey {
@@ -184,10 +174,10 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 		if newIsObj {
 			incoming = newVal.Get(k)
 		}
-		switch entry.Type() {
-		case anyenc.TypeString:
-			if VersionId(entry.GetStringBytes()) >= v {
-				// Survivor: keeps its current value and version.
+		ev := wrapVer(entry)
+		switch ev.kind() {
+		case verScalar:
+			if ev.scalar() >= v {
 				if oldVal != nil {
 					if ov := oldVal.Get(k); ov != nil {
 						outVal.Set(k, ov)
@@ -197,23 +187,25 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 				survivors++
 				return
 			}
-			// Superseded: the incoming value replaces it when present;
-			// the new `*` covers the version either way.
 			if incoming != nil {
 				outVal.Set(k, cloneInto(arena, incoming))
 			}
-		case anyenc.TypeObject:
+		case verMap:
 			var childOld *anyenc.Value
 			if oldVal != nil {
 				childOld = oldVal.Get(k)
 			}
-			cv, cver, _ := mergeReplace(arena, childOld, entry, incoming, v)
+			cv, cver, _ := mergeReplace(arena, mergeInput{
+				oldVal: childOld,
+				rawVer: entry,
+				newVal: incoming,
+				ver:    v,
+			})
 			if cv != nil {
 				outVal.Set(k, cv)
 			}
 			if cver != nil {
-				if cver.Type() == anyenc.TypeString && VersionId(cver.GetStringBytes()) == v {
-					// Fully replaced child — covered by the new `*`.
+				if cvn := wrapVer(cver); cvn.kind() == verScalar && cvn.scalar() == v {
 					return
 				}
 				outVer.Set(k, cver)
@@ -222,14 +214,12 @@ func mergeReplace(arena *anyenc.Arena, oldVal, verNode, newVal *anyenc.Value, v 
 		}
 	})
 
-	// Incoming keys without an explicit `_ver` entry were covered by the
-	// old default, which is < v here — they land, covered by the new `*`.
 	if newIsObj {
 		nobj, _ := newVal.Object()
 		nobj.Visit(func(kb []byte, nv *anyenc.Value) {
 			k := string(kb)
-			if verNode.Get(k) != nil {
-				return // handled above
+			if ver.child(k).kind() != verEmpty {
+				return
 			}
 			outVal.Set(k, cloneInto(arena, nv))
 		})

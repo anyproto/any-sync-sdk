@@ -26,12 +26,16 @@ const spaceId = "space.test"
 type rowFact struct{ durable, exists bool }
 
 type fakeRows struct {
-	m         map[string]rowFact
-	intents   map[string][]string // ownerId/rootCid → resolvable fileIds
-	onResolve func()              // runs inside ResolveIntent when set
+	m            map[string]rowFact
+	intents      map[string][]string // ownerId/rootCid → resolvable fileIds
+	onResolve    func()              // runs inside ResolveIntent when set
+	onSpaceFiles func()              // runs inside SpaceFiles when set
 }
 
 func (f *fakeRows) SpaceFiles(_ context.Context, _ string) (map[string]bool, error) {
+	if f.onSpaceFiles != nil {
+		f.onSpaceFiles()
+	}
 	out := map[string]bool{}
 	for id, e := range f.m {
 		if e.exists {
@@ -477,5 +481,35 @@ func TestSweep_HealEnqueueCallbackCanReenterFreeUp(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "Sweep deadlocked when heal enqueue callback called FreeUp")
+	}
+}
+
+func TestSweep_SpaceFilesCallbackCanReenterFreeUp(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	_ = addFile(t, st, 32_000, "f1")
+
+	var svc *Service
+	var reentered bool
+	rows := &fakeRows{
+		m: map[string]rowFact{"f1": {durable: true, exists: true}},
+	}
+	rows.onSpaceFiles = func() {
+		if !reentered {
+			reentered = true
+			_, err := svc.FreeUp(ctx, 16_000)
+			assert.NoError(t, err)
+		}
+	}
+	svc = New(st, rows, nil)
+
+	done := make(chan error, 1)
+	go func() { done <- svc.Sweep(ctx) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+		assert.True(t, reentered)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Sweep deadlocked when SpaceFiles triggered re-entrant FreeUp")
 	}
 }

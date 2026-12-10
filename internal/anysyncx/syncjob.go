@@ -143,11 +143,11 @@ type syncJob struct {
 	passCancel   context.CancelFunc
 	wake         chan struct{}
 	drainCh      chan struct{}
+	drainSem     chan struct{}
 	items        map[string]*syncItem
 	seq          uint64
 	roundActive  int
 	inlineActive int
-	drainMu      sync.Mutex
 	mu           sync.Mutex
 	running      bool
 	paused       bool
@@ -167,6 +167,7 @@ func newSyncJob(t *treeSyncerAdapter) *syncJob {
 		inlineCancel: inlineCancel,
 		waitCancel:   waitCancel,
 		wake:         make(chan struct{}, 1),
+		drainSem:     make(chan struct{}, 1),
 		items:        map[string]*syncItem{},
 	}
 }
@@ -314,7 +315,11 @@ func (j *syncJob) drainForEvict(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	j.drainMu.Lock()
+	select {
+	case j.drainSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 
 	j.mu.Lock()
 	if !j.closed {
@@ -346,7 +351,7 @@ func (j *syncJob) drainForEvict(ctx context.Context) (func(), error) {
 			}
 		}
 		j.mu.Unlock()
-		j.drainMu.Unlock()
+		<-j.drainSem
 	}
 
 	if err := j.waitDrain(ctx, func() bool {

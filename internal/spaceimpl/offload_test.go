@@ -597,8 +597,13 @@ func TestStoreOnceCtx_FailsFastDuringOffloadAndRechecksAllowBuild(t *testing.T) 
 	resCh := make(chan error, 1)
 	go func() {
 		st, err := s.storeOnceCtx(ctx, "a", storeOnceOpts{
-			allowBuild: func() bool { return allowed },
-			build:      func(id string, _ bool) *spaceobjects.Store { return bare(id) },
+			checkBuild: func() error {
+				if !allowed {
+					return errSpaceOffloading
+				}
+				return nil
+			},
+			build: func(id string, _ bool) *spaceobjects.Store { return bare(id) },
 		})
 		if st != nil {
 			_ = st.Close()
@@ -613,6 +618,27 @@ func TestStoreOnceCtx_FailsFastDuringOffloadAndRechecksAllowBuild(t *testing.T) 
 	s.mu.Lock()
 	assert.Nil(t, s.stores["a"])
 	s.mu.Unlock()
+}
+
+func TestCheckSpaceStoreBuild_AllowsUnopenedTechSpaceAndHonoursContext(t *testing.T) {
+	s, bare := newStoreOnceService(t)
+	s.tsp = &techspace.Service{} // unopened: Lookup returns "service not open"
+
+	// Boot-window Lookup error must allow the build rather than masquerading as ErrSpaceClosing.
+	require.NoError(t, s.checkSpaceStoreBuild(t.Context(), "sp1"))
+	st, err := s.storeOnceCtx(t.Context(), "sp1", storeOnceOpts{
+		checkBuild:      func() error { return s.checkSpaceStoreBuild(t.Context(), "sp1") },
+		build:           func(id string, _ bool) *spaceobjects.Store { return bare(id) },
+		failFastOffload: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, st)
+	_ = st.Close()
+
+	// Cancelled caller ctx must return context.Canceled, not ErrSpaceClosing.
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, s.checkSpaceStoreBuild(cctx, "sp2"), context.Canceled)
 }
 
 func TestOffloadSpaceAndEvict_RejectMalformedSpaceIds(t *testing.T) {

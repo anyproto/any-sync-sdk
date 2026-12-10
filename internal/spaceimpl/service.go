@@ -97,7 +97,7 @@ func replicationKeyFromSpaceId(spaceId string) uint64 {
 var errSpaceOffloading = anysyncx.ErrSpaceClosing
 
 type storeOnceOpts struct {
-	allowBuild      func() bool
+	checkBuild      func() error
 	build           func(spaceId string, closing bool) *spaceobjects.Store
 	failFastOffload bool
 }
@@ -382,7 +382,7 @@ func (s *Service) storeFor(spaceId string) *spaceobjects.Store {
 
 func (s *Service) storeForSync(ctx context.Context, spaceId string) (*spaceobjects.Store, error) {
 	return s.storeOnceCtx(ctx, spaceId, storeOnceOpts{
-		allowBuild:      func() bool { return s.allowSpaceStoreBuild(ctx, spaceId) },
+		checkBuild:      func() error { return s.checkSpaceStoreBuild(ctx, spaceId) },
 		build:           s.buildStore,
 		failFastOffload: true,
 	})
@@ -440,12 +440,20 @@ func (s *Service) storeOnceCtx(ctx context.Context, spaceId string, opts storeOn
 		closing := s.closing
 		s.mu.Unlock()
 
-		if opts.allowBuild != nil && (closing || !opts.allowBuild()) {
-			s.mu.Lock()
-			delete(s.building, spaceId)
-			close(done)
-			s.mu.Unlock()
-			return nil, errSpaceOffloading
+		if opts.checkBuild != nil {
+			var buildErr error
+			if closing {
+				buildErr = errSpaceOffloading
+			} else {
+				buildErr = opts.checkBuild()
+			}
+			if buildErr != nil {
+				s.mu.Lock()
+				delete(s.building, spaceId)
+				close(done)
+				s.mu.Unlock()
+				return nil, buildErr
+			}
 		}
 
 		st := s.runBuild(spaceId, done, closing, opts.build)
@@ -2705,27 +2713,33 @@ func (s *Service) isClosingOrOffloading(spaceId string) bool {
 	return busy
 }
 
-func (s *Service) allowSpaceStoreBuild(ctx context.Context, spaceId string) bool {
-	if ctx.Err() != nil || s.isClosingOrOffloading(spaceId) {
-		return false
+func (s *Service) checkSpaceStoreBuild(ctx context.Context, spaceId string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.isClosingOrOffloading(spaceId) {
+		return errSpaceOffloading
 	}
 	if s.app != nil && !s.app.SpaceExists(spaceId) {
-		return false
+		return errSpaceOffloading
 	}
 	if s.tsp != nil && spaceId != s.tsp.SpaceId() {
-		rec, ok, err := s.tsp.Lookup(context.WithoutCancel(ctx), spaceId)
+		rec, ok, err := s.tsp.Lookup(ctx, spaceId)
 		if err != nil {
-			return false
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return nil
 		}
 		if ok && rec.IsDeleted() && !rec.JoinEnded() {
-			return false
+			return errSpaceOffloading
 		}
 	}
-	return true
+	return nil
 }
 
 func (s *Service) canRetryClosedStore(ctx context.Context, spaceId string, prev *spaceobjects.Store) (*spaceobjects.Store, bool) {
-	if !s.allowSpaceStoreBuild(ctx, spaceId) {
+	if s.checkSpaceStoreBuild(ctx, spaceId) != nil {
 		return nil, false
 	}
 	next, err := s.storeForSync(ctx, spaceId)

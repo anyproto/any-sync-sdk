@@ -465,3 +465,65 @@ func TestEvictSpace_DrainsOnRoundCallbackReenteringGetSpace(t *testing.T) {
 	_, ok := a.PeekSpace("sp")
 	assert.False(t, ok)
 }
+
+func TestEvictSpace_ConcurrentCallerHonoursContextDeadline(t *testing.T) {
+	ctx := context.Background()
+	inFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var fetchOnce sync.Once
+
+	reg := &scriptedRegistry{firstTypes: []string{"type"}}
+	fetcher := &scriptedFetcher{
+		onFetch: func(_ context.Context, _ string) {
+			fetchOnce.Do(func() {
+				close(inFetch)
+				<-releaseFetch
+			})
+		},
+	}
+	a := &App{
+		sync:       newSpaceSyncHandler(),
+		tree:       &treeManagerAdapter{registry: reg},
+		syncStatus: syncstatus.NewService(),
+		treeLimits: newPeerLimits(),
+		syncers:    map[string]*treeSyncerAdapter{},
+	}
+	var sw *spaceWrapper
+	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+		ts := a.buildTreeSyncerForSpace(id)
+		ts.fetcher = fetcher
+		a.registerTreeSyncer(id, ts)
+		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
+		return sw, nil
+	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
+	t.Cleanup(func() { _ = a.spaceCache.Close() })
+
+	_, err := a.GetSpace(ctx, "sp")
+	require.NoError(t, err)
+
+	roundDone := make(chan error, 1)
+	go func() {
+		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01"})
+	}()
+	<-inFetch
+
+	firstEvict := make(chan error, 1)
+	go func() {
+		firstEvict <- a.EvictSpace(ctx, "sp")
+	}()
+	require.Eventually(t, func() bool {
+		return len(sw.ts.job.drainSem) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// A second concurrent EvictSpace with a short deadline must time out promptly
+	// on drainSem rather than blocking until firstEvict finishes.
+	shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.ErrorIs(t, a.EvictSpace(shortCtx, "sp"), context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), time.Second)
+
+	close(releaseFetch)
+	require.NoError(t, <-firstEvict)
+	require.NoError(t, <-roundDone)
+}

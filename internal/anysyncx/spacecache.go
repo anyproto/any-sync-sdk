@@ -81,7 +81,9 @@ func (s *spaceWrapper) Close() error {
 }
 
 // TryClose forwards to commonspace.Space — it knows whether the space
-// has unfinished sync work and refuses to close while busy.
+// has unfinished sync work and refuses to close while busy. Unused while
+// spaceLoaderTTL == 0; enabling background TTL eviction requires draining
+// s.ts.job outside ocache's closing state before TryClose can abort it.
 func (s *spaceWrapper) TryClose(ttl time.Duration) (bool, error) {
 	closed, err := s.cs.TryClose(ttl)
 	if closed {

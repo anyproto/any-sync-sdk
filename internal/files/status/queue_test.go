@@ -523,3 +523,45 @@ func TestBlockSpace_PreventsDispatchAndDoesNotStarveOtherSpacesPastDueBatch(t *t
 		return len(launched) == 2 && launched[1] == "sp-offload/after-unblock"
 	})
 }
+
+func TestQueue_WriteLockNotHeldAcrossQMuDuringConcurrentWriteTxAndBlockSpace(t *testing.T) {
+	ctx := context.Background()
+	db := mustDB(t)
+	q, err := NewQueue(ctx, db, func(context.Context, Job) error { return nil }, nil)
+	require.NoError(t, err)
+
+	// Hold the SQLite WriteTx while a background Enqueue on spA blocks waiting
+	// for the DB writer: BlockSpace on spB and Enqueue on tx.Context() must both
+	// complete without inverting on q.mu.
+	tx, err := db.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	enqDone := make(chan error, 1)
+	go func() {
+		enqDone <- q.Enqueue(ctx, KindDurable, "spA", "f1")
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	blockDone := make(chan func(), 1)
+	go func() {
+		blockDone <- q.BlockSpace("spB")
+	}()
+	var unblockB func()
+	select {
+	case unblockB = <-blockDone:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "BlockSpace on unrelated space blocked behind waiting DB writer")
+	}
+	defer unblockB()
+
+	require.NoError(t, q.Enqueue(tx.Context(), KindPin, "spC", "f-in-tx"))
+	require.NoError(t, tx.Commit())
+
+	select {
+	case err := <-enqDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "concurrent Enqueue did not finish after WriteTx commit")
+	}
+}

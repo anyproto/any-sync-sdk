@@ -20,6 +20,7 @@ package gc
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -151,6 +152,7 @@ func (s *Service) CacheSize(ctx context.Context) (int64, error) {
 // evictAction is one planned reclamation (collected while streaming,
 // applied after the iteration closes — no writes under an open iter).
 type evictAction struct {
+	seenRefs   []string
 	spaceId    string
 	root       cid.Cid
 	size       int64
@@ -163,9 +165,6 @@ type evictAction struct {
 // the bytes actually freed — less than want when nothing else is
 // evictable.
 func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var (
 		planned    int64
 		candidates []store.Info
@@ -202,7 +201,11 @@ func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err erro
 			}
 		}
 		actions = append(actions, evictAction{
-			spaceId: info.SpaceId, root: info.Root, size: info.Size, referenced: referenced,
+			seenRefs:   slices.Clone(info.Refs),
+			spaceId:    info.SpaceId,
+			root:       info.Root,
+			size:       info.Size,
+			referenced: referenced,
 		})
 		planned += info.Size
 		if planned >= want {
@@ -210,33 +213,51 @@ func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err erro
 		}
 	}
 	for _, a := range actions {
-		if a.referenced {
-			err = s.store.Offload(ctx, a.spaceId, a.root)
-		} else {
-			err = s.store.Delete(ctx, a.spaceId, a.root)
+		if ctx.Err() != nil {
+			return freed, ctx.Err()
 		}
-		if err != nil {
-			log.Warn("evict failed", zap.String("root", a.root.String()), zap.Error(err))
-			err = nil
-			continue
-		}
-		freed += a.size
+		freed += s.applyEvict(ctx, a, now)
 	}
 	return freed, nil
 }
 
+func (s *Service) applyEvict(ctx context.Context, a evictAction, now time.Time) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := s.store.Info(ctx, a.spaceId, a.root)
+	if err != nil {
+		return 0
+	}
+	if hasUnexpectedRef(cur.Refs, a.seenRefs) {
+		return 0
+	}
+	if a.referenced {
+		err = s.store.Offload(ctx, a.spaceId, a.root)
+	} else {
+		if now.Sub(cur.LastAccess) <= UnreferencedGrace {
+			return 0
+		}
+		if intents, kerr := s.store.Intents(ctx, a.spaceId, a.root); kerr != nil || len(intents) > 0 {
+			return 0
+		}
+		err = s.store.Delete(ctx, a.spaceId, a.root)
+	}
+	if err != nil {
+		log.Warn("evict failed", zap.String("root", a.root.String()), zap.Error(err))
+		return 0
+	}
+	return a.size
+}
+
 // sweepAction is one planned safety-GC mutation.
 type sweepAction struct {
+	seenRefs  []string
+	deadRefs  []string // refs whose rows are gone → prune
+	intents   []store.Intent
 	spaceId   string
 	root      cid.Cid
-	deadRefs  []string // refs whose rows are gone → prune
-	remove    bool     // unreferenced past grace → delete the CAR + row
-	stalePart bool     // durable partial past TTL → offload
-	// intents is set (instead of remove) for an unreferenced CAR
-	// carrying attach-intent markers past grace: resolve each owner's
-	// rows and re-link the crash-orphaned ones or, when no owner has a
-	// row, clear the markers and delete the CAR.
-	intents []store.Intent
+	remove    bool // unreferenced past grace → delete the CAR + row
+	stalePart bool // durable partial past TTL → offload
 }
 
 // Sweep is the automatic safety pass: prune refs whose rows are gone,
@@ -244,9 +265,6 @@ type sweepAction struct {
 // durable partials past the TTL. Never touches referenced complete
 // CARs and never drops non-durable bytes.
 func (s *Service) Sweep(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	now := time.Now()
 	var infos []store.Info
 	err := s.store.IterateAll(ctx, func(info store.Info) (bool, error) {
@@ -270,7 +288,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 			continue // conservative: unresolvable space retains
 		}
 		var (
-			act        = sweepAction{spaceId: info.SpaceId, root: info.Root}
+			act        = sweepAction{seenRefs: slices.Clone(info.Refs), spaceId: info.SpaceId, root: info.Root}
 			live       int
 			allDurable = true
 		)
@@ -304,25 +322,48 @@ func (s *Service) Sweep(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		s.applySweepAction(ctx, act, now)
+	}
+	return nil
+}
+
+func (s *Service) applySweepAction(ctx context.Context, act sweepAction, now time.Time) {
+	if len(act.deadRefs) > 0 {
+		s.mu.Lock()
 		for _, fileId := range act.deadRefs {
 			if _, err := s.store.RemoveRef(ctx, act.spaceId, act.root, fileId); err != nil {
 				log.Warn("ref prune failed", zap.String("root", act.root.String()), zap.Error(err))
 			}
 		}
-		switch {
-		case len(act.intents) > 0:
-			s.healIntents(ctx, act.spaceId, act.root, act.intents)
-		case act.remove:
-			if err := s.store.Delete(ctx, act.spaceId, act.root); err != nil {
-				log.Warn("gc delete failed", zap.String("root", act.root.String()), zap.Error(err))
-			}
-		case act.stalePart:
-			if err := s.store.Offload(ctx, act.spaceId, act.root); err != nil {
-				log.Warn("gc stale-partial offload failed", zap.String("root", act.root.String()), zap.Error(err))
-			}
+		s.mu.Unlock()
+	}
+	switch {
+	case len(act.intents) > 0:
+		s.healIntents(ctx, act.spaceId, act.root, act.intents)
+	case act.remove:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur, err := s.store.Info(ctx, act.spaceId, act.root)
+		if err != nil || len(cur.Refs) > 0 || now.Sub(cur.LastAccess) <= UnreferencedGrace {
+			return
+		}
+		if left, kerr := s.store.Intents(ctx, act.spaceId, act.root); kerr != nil || len(left) > 0 {
+			return
+		}
+		if err := s.store.Delete(ctx, act.spaceId, act.root); err != nil {
+			log.Warn("gc delete failed", zap.String("root", act.root.String()), zap.Error(err))
+		}
+	case act.stalePart:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur, err := s.store.Info(ctx, act.spaceId, act.root)
+		if err != nil || cur.State != store.StatePartial || hasUnexpectedRef(cur.Refs, act.seenRefs) {
+			return
+		}
+		if err := s.store.Offload(ctx, act.spaceId, act.root); err != nil {
+			log.Warn("gc stale-partial offload failed", zap.String("root", act.root.String()), zap.Error(err))
 		}
 	}
-	return nil
 }
 
 // healIntents resolves a root's stale attach intents: the process died
@@ -347,24 +388,16 @@ func (s *Service) healIntents(ctx context.Context, spaceId string, root cid.Cid,
 		fileIds = append(fileIds, ids...)
 	}
 	if s.enqueue != nil && len(fileIds) > 0 {
-		var enqueueErr error
-		var failedId string
-		func() {
-			s.mu.Unlock()
-			defer s.mu.Lock()
-			for _, fileId := range fileIds {
-				if err := s.enqueue(ctx, spaceId, fileId); err != nil {
-					enqueueErr = err
-					failedId = fileId
-					break
-				}
+		for _, fileId := range fileIds {
+			if err := s.enqueue(ctx, spaceId, fileId); err != nil {
+				log.Warn("intent heal: enqueue failed", zap.String("fileId", fileId), zap.Error(err))
+				return
 			}
-		}()
-		if enqueueErr != nil {
-			log.Warn("intent heal: enqueue failed", zap.String("fileId", failedId), zap.Error(enqueueErr))
-			return
 		}
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.store.AddRefs(ctx, spaceId, root, fileIds...); err != nil {
 		log.Warn("intent heal: re-ref failed", zap.String("root", root.String()), zap.Error(err))
 		return
@@ -382,6 +415,10 @@ func (s *Service) healIntents(ctx context.Context, spaceId string, root cid.Cid,
 		return
 	}
 	if len(fileIds) > 0 {
+		return
+	}
+	cur, err := s.store.Info(ctx, spaceId, root)
+	if err != nil || len(cur.Refs) > 0 {
 		return
 	}
 	// An attach that marked the root since the sweep listed it pins it.
@@ -413,4 +450,13 @@ func (s *Service) classify(ctx context.Context, cache *rowsCache, info store.Inf
 		}
 	}
 	return true, live > 0, nil
+}
+
+func hasUnexpectedRef(current, seen []string) bool {
+	for _, ref := range current {
+		if !slices.Contains(seen, ref) {
+			return true
+		}
+	}
+	return false
 }

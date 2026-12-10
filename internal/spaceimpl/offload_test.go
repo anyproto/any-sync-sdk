@@ -597,13 +597,15 @@ func TestStoreOnceCtx_FailsFastDuringOffloadAndRechecksAllowBuild(t *testing.T) 
 	resCh := make(chan error, 1)
 	go func() {
 		st, err := s.storeOnceCtx(ctx, "a", storeOnceOpts{
-			checkBuild: func() error {
+			checkBuild: func() (storeBuildMeta, error) {
 				if !allowed {
-					return errSpaceOffloading
+					return storeBuildMeta{}, errSpaceOffloading
 				}
-				return nil
+				return storeBuildMeta{}, nil
 			},
-			build: func(id string, _ bool) *spaceobjects.Store { return bare(id) },
+			build: func(id string, _ storeBuildMeta) *spaceobjects.Store {
+				return bare(id)
+			},
 		})
 		if st != nil {
 			_ = st.Close()
@@ -620,25 +622,47 @@ func TestStoreOnceCtx_FailsFastDuringOffloadAndRechecksAllowBuild(t *testing.T) 
 	s.mu.Unlock()
 }
 
-func TestCheckSpaceStoreBuild_AllowsUnopenedTechSpaceAndHonoursContext(t *testing.T) {
+func TestCheckSpaceStoreBuild_SurfacesLookupErrorWithoutCachingOrClosingMisclassification(t *testing.T) {
 	s, bare := newStoreOnceService(t)
 	s.tsp = &techspace.Service{} // unopened: Lookup returns "service not open"
 
-	// Boot-window Lookup error must allow the build rather than masquerading as ErrSpaceClosing.
-	require.NoError(t, s.checkSpaceStoreBuild(t.Context(), "sp1"))
+	// Lookup errors must surface as retryable errors (never ErrSpaceClosing and
+	// never admitting/caching a store build over a potentially tombstoned space).
+	_, err := s.checkSpaceStoreBuild(t.Context(), "sp1")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errSpaceOffloading)
+
 	st, err := s.storeOnceCtx(t.Context(), "sp1", storeOnceOpts{
-		checkBuild:      func() error { return s.checkSpaceStoreBuild(t.Context(), "sp1") },
-		build:           func(id string, _ bool) *spaceobjects.Store { return bare(id) },
+		checkBuild:      func() (storeBuildMeta, error) { return s.checkSpaceStoreBuild(t.Context(), "sp1") },
+		build:           func(id string, _ storeBuildMeta) *spaceobjects.Store { return bare(id) },
 		failFastOffload: true,
 	})
-	require.NoError(t, err)
-	require.NotNil(t, st)
-	_ = st.Close()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errSpaceOffloading)
+	assert.Nil(t, st)
+	s.mu.Lock()
+	assert.Nil(t, s.stores["sp1"], "failed lookup must not cache a Store")
+	s.mu.Unlock()
 
 	// Cancelled caller ctx must return context.Canceled, not ErrSpaceClosing.
 	cctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, s.checkSpaceStoreBuild(cctx, "sp2"), context.Canceled)
+	_, err = s.checkSpaceStoreBuild(cctx, "sp2")
+	require.ErrorIs(t, err, context.Canceled)
+
+	// A ReadTx caller ctx passed to storeForSync must not poison the shared Store's
+	// one-off applySeq backfill WriteTx.
+	s2, _ := newStoreOnceService(t)
+	rtx, err := s2.db.ReadTx(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = rtx.Commit() }()
+	built, err := s2.storeForSync(rtx.Context(), "sp-readtx")
+	require.NoError(t, err)
+	require.NotNil(t, built)
+	gen, err := built.Generation(t.Context())
+	require.NoError(t, err)
+	assert.NotEmpty(t, gen)
+	_ = built.Close()
 }
 
 func TestOffloadSpaceAndEvict_RejectMalformedSpaceIds(t *testing.T) {

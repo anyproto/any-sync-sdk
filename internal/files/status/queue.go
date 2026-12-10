@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,6 +62,10 @@ var ErrNoFileNodes = errors.New("filestatus: no file nodes in the network")
 // refusing new or dispatched file jobs.
 var ErrSpaceBlocked = errors.New("filestatus: space is offloading")
 
+// ErrWriteTxContext refuses queue mutations called inside an open any-store
+// WriteTx so q.mu and the DB writer lock maintain a strict q.mu -> WriteTx order.
+var ErrWriteTxContext = errors.New("filestatus: context carries an open write transaction")
+
 // Runner executes one job. Success removes the job; ErrLimited parks
 // it on the slow cadence; ErrNoFileNodes parks it uncounted; any other
 // error backs off exponentially.
@@ -114,14 +117,10 @@ type Queue struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu             sync.Mutex
-	running        map[string]context.CancelFunc // job id → cancel of its attempt
-	blocked        map[string]int
-	inflightWrites map[string]int
-	removing       map[string]int
-	writeDrainCh   chan struct{}
-	lastKind       string
-	removeSeq      uint64
+	mu       sync.Mutex
+	running  map[string]context.CancelFunc // job id → cancel of its attempt
+	blocked  map[string]int
+	lastKind string
 }
 
 // NewQueue opens the queue over the shared files DB. Call Run to start
@@ -133,17 +132,15 @@ func NewQueue(ctx context.Context, db anystore.DB, runner Runner, onChange OnCha
 	}
 	qctx, cancel := context.WithCancel(context.Background())
 	return &Queue{
-		coll:           coll,
-		runner:         runner,
-		onChange:       onChange,
-		kick:           make(chan struct{}, 1),
-		slots:          make(chan struct{}, workers),
-		running:        map[string]context.CancelFunc{},
-		blocked:        map[string]int{},
-		inflightWrites: map[string]int{},
-		removing:       map[string]int{},
-		ctx:            qctx,
-		cancel:         cancel,
+		coll:     coll,
+		runner:   runner,
+		onChange: onChange,
+		kick:     make(chan struct{}, 1),
+		slots:    make(chan struct{}, workers),
+		running:  map[string]context.CancelFunc{},
+		blocked:  map[string]int{},
+		ctx:      qctx,
+		cancel:   cancel,
 	}, nil
 }
 
@@ -191,16 +188,6 @@ func (q *Queue) BlockSpace(spaceId string) func() {
 		q.blocked = make(map[string]int)
 	}
 	q.blocked[spaceId]++
-	for q.inflightWrites[spaceId] > 0 {
-		ch := q.writeDrainCh
-		if ch == nil {
-			ch = make(chan struct{})
-			q.writeDrainCh = ch
-		}
-		q.mu.Unlock()
-		<-ch
-		q.mu.Lock()
-	}
 	q.mu.Unlock()
 
 	var released atomic.Bool
@@ -217,33 +204,6 @@ func (q *Queue) BlockSpace(spaceId string) func() {
 		q.mu.Unlock()
 		q.Kick()
 	}
-}
-
-func (q *Queue) beginSpaceWrite(spaceId string) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.blocked[spaceId] > 0 {
-		return ErrSpaceBlocked
-	}
-	if q.inflightWrites == nil {
-		q.inflightWrites = make(map[string]int)
-	}
-	q.inflightWrites[spaceId]++
-	return nil
-}
-
-func (q *Queue) endSpaceWrite(spaceId string) {
-	q.mu.Lock()
-	if n := q.inflightWrites[spaceId] - 1; n > 0 {
-		q.inflightWrites[spaceId] = n
-	} else {
-		delete(q.inflightWrites, spaceId)
-		if q.writeDrainCh != nil {
-			close(q.writeDrainCh)
-			q.writeDrainCh = nil
-		}
-	}
-	q.mu.Unlock()
 }
 
 // Enqueue adds (or refreshes) a job due immediately. Re-enqueueing an
@@ -298,17 +258,22 @@ func (q *Queue) EnqueueDelayed(ctx context.Context, kind, spaceId, fileId string
 // upsert validates the job identity, applies mod, and notifies. Shared
 // by Enqueue / EnqueueDelayed.
 func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error {
+	if err := rejectWriteTx(ctx); err != nil {
+		return err
+	}
 	if job.Kind != KindDurable && job.Kind != KindPin {
 		return fmt.Errorf("filestatus: unknown job kind %q", job.Kind)
 	}
 	if job.SpaceId == "" || job.FileId == "" {
 		return errors.New("filestatus: spaceId and fileId required")
 	}
-	if err := q.beginSpaceWrite(job.SpaceId); err != nil {
-		return err
+	q.mu.Lock()
+	if q.blocked[job.SpaceId] > 0 {
+		q.mu.Unlock()
+		return ErrSpaceBlocked
 	}
 	_, err := q.coll.UpsertId(ctx, job.id(), mod)
-	q.endSpaceWrite(job.SpaceId)
+	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -319,31 +284,16 @@ func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error
 // Remove drops a job (its work became unnecessary — e.g. the file was
 // deleted) and cancels its attempt when one is running.
 func (q *Queue) Remove(ctx context.Context, kind, spaceId, fileId string) error {
+	if err := rejectWriteTx(ctx); err != nil {
+		return err
+	}
 	job := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}
-	id := job.id()
 	q.mu.Lock()
-	if q.removing == nil {
-		q.removing = make(map[string]int)
-	}
-	q.removing[id]++
-	cancel := q.running[id]
-	q.mu.Unlock()
-	if cancel != nil {
+	err := q.coll.DeleteId(ctx, job.id())
+	if cancel := q.running[job.id()]; cancel != nil {
 		cancel()
 	}
-	err := q.coll.DeleteId(ctx, id)
-	q.mu.Lock()
-	q.removeSeq++
-	if n := q.removing[id] - 1; n > 0 {
-		q.removing[id] = n
-	} else {
-		delete(q.removing, id)
-	}
-	cancel = q.running[id]
 	q.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
 	if err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
 		return err
 	}
@@ -368,17 +318,22 @@ func (q *Queue) Get(ctx context.Context, kind, spaceId, fileId string) (Job, boo
 // KickJob makes one job due immediately (manual retry) and wakes the
 // worker. False when no such job is pending.
 func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool, error) {
+	if err := rejectWriteTx(ctx); err != nil {
+		return false, err
+	}
 	id := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}.id()
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(fieldNext, a.NewNumberFloat64(0))
 		v.Del(fieldLimited)
 		return v, true, nil
 	})
-	if err := q.beginSpaceWrite(spaceId); err != nil {
-		return false, err
+	q.mu.Lock()
+	if q.blocked[spaceId] > 0 {
+		q.mu.Unlock()
+		return false, ErrSpaceBlocked
 	}
 	_, err := q.coll.UpdateId(ctx, id, mod)
-	q.endSpaceWrite(spaceId)
+	q.mu.Unlock()
 	if err != nil {
 		if errors.Is(err, anystore.ErrDocNotFound) {
 			return false, nil
@@ -392,6 +347,9 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 // RemoveSpace drops every pending job of a space (space deletion —
 // nothing left to drive).
 func (q *Queue) RemoveSpace(ctx context.Context, spaceId string) error {
+	if err := rejectWriteTx(ctx); err != nil {
+		return err
+	}
 	jobs, err := q.ListSpace(ctx, spaceId)
 	if err != nil {
 		return err
@@ -424,29 +382,6 @@ func (q *Queue) ListSpace(ctx context.Context, spaceId string) ([]Job, error) {
 		return nil, err
 	}
 	return out, nil
-}
-
-// Row field keys.
-const (
-	fieldKind    = "kind"
-	fieldSpace   = "sp"
-	fieldFile    = "fid"
-	fieldAtt     = "att"
-	fieldNext    = "next"
-	fieldLastErr = "lastErr"
-	fieldLimited = "lim"
-)
-
-func jobFromValue(v *anyenc.Value) Job {
-	return Job{
-		Kind:     string(v.GetStringBytes(fieldKind)),
-		SpaceId:  string(v.GetStringBytes(fieldSpace)),
-		FileId:   string(v.GetStringBytes(fieldFile)),
-		Attempts: v.GetInt(fieldAtt),
-		NextAt:   time.Unix(int64(v.GetFloat64(fieldNext)), 0),
-		LastErr:  string(v.GetStringBytes(fieldLastErr)),
-		Limited:  v.GetBool(fieldLimited),
-	}
 }
 
 // loop is the dispatcher: hand every due job to a worker, then sleep
@@ -497,68 +432,35 @@ func (q *Queue) dispatchDue() {
 	}
 }
 
-func jobTimeout(kind string) time.Duration {
-	if kind == KindDurable {
-		return durableTimeout
-	}
-	return pinTimeout
-}
-
 func (q *Queue) hasDue() bool {
-	for {
-		due, seq := q.scanDue()
-		if len(due) == 0 {
-			return false
-		}
-		q.mu.Lock()
-		if q.removeSeq != seq {
-			q.mu.Unlock()
-			continue
-		}
-		_, ok := q.selectDueLocked(due)
-		q.mu.Unlock()
-		return ok
-	}
-}
-
-// claimNextDue picks a due job that is neither running, removing, nor blocked
-// and registers its cancel function under q.mu without holding q.mu across DB reads.
-func (q *Queue) claimNextDue() (claimedJob, bool) {
-	for {
-		due, seq := q.scanDue()
-		if len(due) == 0 {
-			return claimedJob{}, false
-		}
-		q.mu.Lock()
-		if q.removeSeq != seq {
-			q.mu.Unlock()
-			continue
-		}
-		job, ok := q.selectDueLocked(due)
-		if !ok {
-			q.mu.Unlock()
-			return claimedJob{}, false
-		}
-		ctx, cancel := context.WithTimeout(q.ctx, jobTimeout(job.Kind))
-		q.running[job.id()] = cancel
-		q.lastKind = job.Kind
-		q.mu.Unlock()
-		return claimedJob{ctx: ctx, cancel: cancel, job: job}, true
-	}
-}
-
-func (q *Queue) scanDue() ([]Job, uint64) {
 	q.mu.Lock()
-	seq := q.removeSeq
-	blocked := maps.Clone(q.blocked)
-	removing := maps.Clone(q.removing)
-	q.mu.Unlock()
+	defer q.mu.Unlock()
+	_, ok := q.pickDueLocked()
+	return ok
+}
 
+// claimNextDue picks a due job that is neither running nor blocked and
+// registers its cancel function under the same q.mu hold. Kinds alternate
+// when both are due, so a backlog of one never starves the other.
+func (q *Queue) claimNextDue() (claimedJob, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	job, ok := q.pickDueLocked()
+	if !ok {
+		return claimedJob{}, false
+	}
+	ctx, cancel := context.WithTimeout(q.ctx, jobTimeout(job.Kind))
+	q.running[job.id()] = cancel
+	q.lastKind = job.Kind
+	return claimedJob{ctx: ctx, cancel: cancel, job: job}, true
+}
+
+func (q *Queue) pickDueLocked() (Job, bool) {
 	now := float64(time.Now().Unix())
 	filter := query.Key{Path: []string{fieldNext}, Filter: query.NewComp(query.CompOpLte, now)}
 	iter, err := q.coll.Find(filter).Iter(q.ctx)
 	if err != nil {
-		return nil, seq
+		return Job{}, false
 	}
 	var due []Job
 	for len(due) < dueBatch && iter.Next() {
@@ -567,23 +469,16 @@ func (q *Queue) scanDue() ([]Job, uint64) {
 			break
 		}
 		job := jobFromValue(doc.Value())
-		if blocked[job.SpaceId] > 0 || removing[job.id()] > 0 {
+		if q.blocked[job.SpaceId] > 0 {
 			continue
 		}
 		due = append(due, job)
 	}
 	_ = iter.Close()
-	return due, seq
-}
 
-func (q *Queue) selectDueLocked(due []Job) (Job, bool) {
 	var pick *Job
 	for i := range due {
-		id := due[i].id()
-		if q.blocked[due[i].SpaceId] > 0 || q.removing[id] > 0 {
-			continue
-		}
-		if _, busy := q.running[id]; busy {
+		if _, busy := q.running[due[i].id()]; busy {
 			continue
 		}
 		if due[i].Kind != q.lastKind {
@@ -662,4 +557,43 @@ func (q *Queue) notify(job Job, done bool) {
 	if q.onChange != nil {
 		q.onChange(job, done)
 	}
+}
+
+// Row field keys.
+const (
+	fieldKind    = "kind"
+	fieldSpace   = "sp"
+	fieldFile    = "fid"
+	fieldAtt     = "att"
+	fieldNext    = "next"
+	fieldLastErr = "lastErr"
+	fieldLimited = "lim"
+)
+
+func jobFromValue(v *anyenc.Value) Job {
+	return Job{
+		Kind:     string(v.GetStringBytes(fieldKind)),
+		SpaceId:  string(v.GetStringBytes(fieldSpace)),
+		FileId:   string(v.GetStringBytes(fieldFile)),
+		Attempts: v.GetInt(fieldAtt),
+		NextAt:   time.Unix(int64(v.GetFloat64(fieldNext)), 0),
+		LastErr:  string(v.GetStringBytes(fieldLastErr)),
+		Limited:  v.GetBool(fieldLimited),
+	}
+}
+
+func jobTimeout(kind string) time.Duration {
+	if kind == KindDurable {
+		return durableTimeout
+	}
+	return pinTimeout
+}
+
+func rejectWriteTx(ctx context.Context) error {
+	if tx, ok := anystore.TxFromContext(ctx); ok {
+		if _, isWrite := tx.(anystore.WriteTx); isWrite && !tx.Done() {
+			return ErrWriteTxContext
+		}
+	}
+	return nil
 }

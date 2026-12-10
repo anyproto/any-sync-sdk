@@ -96,9 +96,16 @@ func replicationKeyFromSpaceId(spaceId string) uint64 {
 // twice.
 var errSpaceOffloading = anysyncx.ErrSpaceClosing
 
+type storeBuildMeta struct {
+	rec       techspace.SpaceIndexRecord
+	hasLookup bool
+	recFound  bool
+	closing   bool
+}
+
 type storeOnceOpts struct {
-	checkBuild      func() error
-	build           func(spaceId string, closing bool) *spaceobjects.Store
+	checkBuild      func() (storeBuildMeta, error)
+	build           func(spaceId string, meta storeBuildMeta) *spaceobjects.Store
 	failFastOffload bool
 }
 
@@ -382,8 +389,8 @@ func (s *Service) storeFor(spaceId string) *spaceobjects.Store {
 
 func (s *Service) storeForSync(ctx context.Context, spaceId string) (*spaceobjects.Store, error) {
 	return s.storeOnceCtx(ctx, spaceId, storeOnceOpts{
-		checkBuild:      func() error { return s.checkSpaceStoreBuild(ctx, spaceId) },
-		build:           s.buildStore,
+		checkBuild:      func() (storeBuildMeta, error) { return s.checkSpaceStoreBuild(ctx, spaceId) },
+		build:           s.buildStoreWithMeta,
 		failFastOffload: true,
 	})
 }
@@ -396,7 +403,9 @@ func (s *Service) storeForSync(ctx context.Context, spaceId string) (*spaceobjec
 // proceeds.
 func (s *Service) storeOnce(spaceId string, build func(spaceId string, closing bool) *spaceobjects.Store) *spaceobjects.Store {
 	st, _ := s.storeOnceCtx(context.Background(), spaceId, storeOnceOpts{
-		build: build,
+		build: func(id string, meta storeBuildMeta) *spaceobjects.Store {
+			return build(id, meta.closing)
+		},
 	})
 	return st
 }
@@ -440,12 +449,13 @@ func (s *Service) storeOnceCtx(ctx context.Context, spaceId string, opts storeOn
 		closing := s.closing
 		s.mu.Unlock()
 
+		var meta storeBuildMeta
 		if opts.checkBuild != nil {
 			var buildErr error
 			if closing {
 				buildErr = errSpaceOffloading
 			} else {
-				buildErr = opts.checkBuild()
+				meta, buildErr = opts.checkBuild()
 			}
 			if buildErr != nil {
 				s.mu.Lock()
@@ -456,7 +466,10 @@ func (s *Service) storeOnceCtx(ctx context.Context, spaceId string, opts storeOn
 			}
 		}
 
-		st := s.runBuild(spaceId, done, closing, opts.build)
+		meta.closing = closing
+		st := s.runBuild(spaceId, done, func() *spaceobjects.Store {
+			return opts.build(spaceId, meta)
+		})
 
 		s.mu.Lock()
 		closed := s.closing
@@ -492,7 +505,7 @@ func (s *Service) storeOnceCtx(ctx context.Context, spaceId string, opts storeOn
 // runBuild runs build for spaceId. A panicking build drops its
 // building entry and closes done, so its waiters rebuild instead of
 // waiting forever; the panic propagates to the builder's caller.
-func (s *Service) runBuild(spaceId string, done chan struct{}, closing bool, build func(spaceId string, closing bool) *spaceobjects.Store) *spaceobjects.Store {
+func (s *Service) runBuild(spaceId string, done chan struct{}, build func() *spaceobjects.Store) *spaceobjects.Store {
 	built := false
 	defer func() {
 		if built {
@@ -503,7 +516,7 @@ func (s *Service) runBuild(spaceId string, done chan struct{}, closing bool, bui
 		close(done)
 		s.mu.Unlock()
 	}()
-	st := build(spaceId, closing)
+	st := build()
 	built = true
 	return st
 }
@@ -567,6 +580,10 @@ func (s *Service) awaitOffloadLocked(spaceId string) {
 // s.mu (storeOnce). closing hands back the store with only the global
 // gate set; storeOnce closes it on publish.
 func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
+	return s.buildStoreWithMeta(spaceId, storeBuildMeta{closing: closing})
+}
+
+func (s *Service) buildStoreWithMeta(spaceId string, meta storeBuildMeta) *spaceobjects.Store {
 	alloc := object.NewVersionAllocator("")
 	s.mu.Lock()
 	if s.allocs == nil {
@@ -605,7 +622,7 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	if s.tsp != nil {
 		st.SetGlobalGate(s.tsp.WriteGate)
 	}
-	if closing {
+	if meta.closing {
 		return st
 	}
 	// Read-only gate on every user-authored synced write
@@ -614,7 +631,16 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	// seeds once here; ACL role changes (reader) are maintained
 	// event-driven by the per-space ACL mirror (mirrorWriteGate).
 	if s.tsp != nil {
-		if rec, ok := s.tsp.Get(context.Background(), spaceId); ok && rec.GuestKey != "" {
+		var (
+			rec techspace.SpaceIndexRecord
+			ok  bool
+		)
+		if meta.hasLookup {
+			rec, ok = meta.rec, meta.recFound
+		} else {
+			rec, ok = s.tsp.Get(context.Background(), spaceId)
+		}
+		if ok && rec.GuestKey != "" {
 			st.SetWriteGateErr(space.ErrReadOnlySpace)
 		}
 	}
@@ -2713,33 +2739,34 @@ func (s *Service) isClosingOrOffloading(spaceId string) bool {
 	return busy
 }
 
-func (s *Service) checkSpaceStoreBuild(ctx context.Context, spaceId string) error {
+func (s *Service) checkSpaceStoreBuild(ctx context.Context, spaceId string) (storeBuildMeta, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return storeBuildMeta{}, err
 	}
 	if s.isClosingOrOffloading(spaceId) {
-		return errSpaceOffloading
+		return storeBuildMeta{}, errSpaceOffloading
 	}
 	if s.app != nil && !s.app.SpaceExists(spaceId) {
-		return errSpaceOffloading
+		return storeBuildMeta{}, errSpaceOffloading
 	}
 	if s.tsp != nil && spaceId != s.tsp.SpaceId() {
 		rec, ok, err := s.tsp.Lookup(ctx, spaceId)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return storeBuildMeta{}, ctx.Err()
 			}
-			return nil
+			return storeBuildMeta{}, err
 		}
 		if ok && rec.IsDeleted() && !rec.JoinEnded() {
-			return errSpaceOffloading
+			return storeBuildMeta{}, errSpaceOffloading
 		}
+		return storeBuildMeta{rec: rec, hasLookup: true, recFound: ok}, nil
 	}
-	return nil
+	return storeBuildMeta{}, nil
 }
 
 func (s *Service) canRetryClosedStore(ctx context.Context, spaceId string, prev *spaceobjects.Store) (*spaceobjects.Store, bool) {
-	if s.checkSpaceStoreBuild(ctx, spaceId) != nil {
+	if _, err := s.checkSpaceStoreBuild(ctx, spaceId); err != nil {
 		return nil, false
 	}
 	next, err := s.storeForSync(ctx, spaceId)

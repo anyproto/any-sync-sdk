@@ -271,7 +271,10 @@ func (s *spaceImpl) upsertReadPage(ctx context.Context, objectId, dataset string
 		return nil, err
 	}
 	ctrl := obj.Controller()
-	coll := ctrl.Collection(ctx, dataset)
+	coll, err := ctrl.OpenForRead(ctx, dataset)
+	if err != nil {
+		return nil, err
+	}
 	if coll == nil {
 		return nil, nil
 	}

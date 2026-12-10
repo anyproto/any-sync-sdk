@@ -233,7 +233,7 @@ func (c *Controller) openForRead(ctx context.Context, dataset string) (anystore.
 		return nil, nil
 	}
 	coll, err := c.db.OpenCollection(ctx, c.objectId+"_"+dataset)
-	if errors.Is(err, anystore.ErrCollectionNotFound) {
+	if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
 		return nil, nil
 	}
 	if err != nil {
@@ -370,7 +370,7 @@ func (c *Controller) PeekCollection(ctx context.Context, dataset string) (anysto
 		return nil, nil
 	}
 	coll, err := c.db.OpenCollection(ctx, c.objectId+"_"+dataset)
-	if errors.Is(err, anystore.ErrCollectionNotFound) {
+	if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
 		return nil, nil
 	}
 	if err != nil {

@@ -336,31 +336,63 @@ func newRosterCache(db anystore.DB, keptSpaces map[string]struct{}) *rosterCache
 // contains reports whether any kept space's roster has an objectId row.
 // Open/read errors count as membership — never drop on uncertainty.
 func (r *rosterCache) contains(ctx context.Context, objectId string) bool {
+	claimed, _ := r.containsChecked(ctx, objectId)
+	return claimed
+}
+
+// containsChecked is contains reporting real DB/ctx failures while
+// tolerating a sibling space concurrently dropping its `<spaceId>_objects`
+// collection (reopening once on ErrCollectionClosed).
+func (r *rosterCache) containsChecked(ctx context.Context, objectId string) (bool, error) {
 	for _, spaceId := range r.spaces {
 		coll, ok := r.colls[spaceId]
 		if !ok {
-			opened, err := r.db.OpenCollection(ctx, spaceId+"_"+spaceobjects.SpaceObjectsCollection)
+			opened, err := r.openRoster(ctx, spaceId)
 			if err != nil {
-				if !errors.Is(err, anystore.ErrCollectionNotFound) {
-					gcLog.Warn("open objects roster", zap.String("spaceId", spaceId), zap.Error(err))
-					return true
-				}
-				opened = nil // roster never created — remember the miss
+				return true, err
 			}
-			r.colls[spaceId] = opened
 			coll = opened
 		}
 		if coll == nil {
 			continue
 		}
-		if _, err := coll.FindId(ctx, objectId); err == nil {
-			return true
-		} else if !errors.Is(err, anystore.ErrDocNotFound) {
+		_, err := coll.FindId(ctx, objectId)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, anystore.ErrCollectionClosed) {
+			reopened, oErr := r.openRoster(ctx, spaceId)
+			if oErr != nil {
+				return true, oErr
+			}
+			if reopened == nil {
+				continue
+			}
+			_, err = reopened.FindId(ctx, objectId)
+			if err == nil {
+				return true, nil
+			}
+		}
+		if !errors.Is(err, anystore.ErrDocNotFound) {
 			gcLog.Warn("read objects roster", zap.String("spaceId", spaceId), zap.Error(err))
-			return true
+			return true, err
 		}
 	}
-	return false
+	return false, nil
+}
+
+func (r *rosterCache) openRoster(ctx context.Context, spaceId string) (anystore.Collection, error) {
+	opened, err := r.db.OpenCollection(ctx, spaceId+"_"+spaceobjects.SpaceObjectsCollection)
+	if err != nil {
+		if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
+			r.colls[spaceId] = nil
+			return nil, nil
+		}
+		gcLog.Warn("open objects roster", zap.String("spaceId", spaceId), zap.Error(err))
+		return nil, err
+	}
+	r.colls[spaceId] = opened
+	return opened, nil
 }
 
 // ownerKind classifies a collection-name owner prefix.

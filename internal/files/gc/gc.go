@@ -232,15 +232,26 @@ type sweepAction struct {
 // CARs and never drops non-durable bytes.
 func (s *Service) Sweep(ctx context.Context) error {
 	now := time.Now()
-	cache := newRowsCache(s.rows)
-	var actions []sweepAction
+	var infos []store.Info
 	err := s.store.IterateAll(ctx, func(info store.Info) (bool, error) {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
+		infos = append(infos, info)
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	cache := newRowsCache(s.rows)
+	var actions []sweepAction
+	for _, info := range infos {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		files, rerr := cache.space(ctx, info.SpaceId)
 		if rerr != nil {
-			return true, nil // conservative: unresolvable space retains
+			continue // conservative: unresolvable space retains
 		}
 		var (
 			act        = sweepAction{spaceId: info.SpaceId, root: info.Root}
@@ -275,10 +286,6 @@ func (s *Service) Sweep(ctx context.Context) error {
 		if act.remove || act.stalePart || len(act.intents) > 0 || len(act.deadRefs) > 0 {
 			actions = append(actions, act)
 		}
-		return true, nil
-	})
-	if err != nil {
-		return err
 	}
 	for _, act := range actions {
 		if ctx.Err() != nil {

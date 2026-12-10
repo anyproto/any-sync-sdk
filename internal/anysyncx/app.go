@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -100,8 +101,10 @@ type App struct {
 	// from newTreeSyncerForSpace; never removed (adapter lives as
 	// long as the space stays in the spaceCache, and stats survive
 	// brief ocache evictions when the same id loads again).
-	syncersMu sync.Mutex
-	syncers   map[string]*treeSyncerAdapter
+	syncersMu       sync.Mutex
+	syncers         map[string]*treeSyncerAdapter
+	inFlightSyncers map[*treeSyncerAdapter]struct{}
+	syncersClosing  bool
 	// treeLimits is the per-peer request budget every space's tree
 	// syncer takes from: a peer caps a client's requests across all
 	// its spaces.
@@ -518,6 +521,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	a.CloseSyncJobs()
 	if a.spaceCache != nil {
 		_ = a.spaceCache.Close()
 	}
@@ -846,20 +850,47 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	ts.onFetched = func(peerId, treeId string, heads []string) {
 		a.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
+	a.syncersMu.Lock()
+	closing := a.syncersClosing
+	if !closing {
+		if a.inFlightSyncers == nil {
+			a.inFlightSyncers = make(map[*treeSyncerAdapter]struct{})
+		}
+		a.inFlightSyncers[ts] = struct{}{}
+	}
+	a.syncersMu.Unlock()
+	if closing {
+		ts.job.abort()
+	}
 	return ts
 }
 
 func (a *App) registerTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
 	a.syncersMu.Lock()
+	delete(a.inFlightSyncers, ts)
+	closing := a.syncersClosing
 	a.syncers[spaceId] = ts
 	a.syncersMu.Unlock()
+	if closing && ts != nil {
+		ts.job.abort()
+	}
 }
 
-func (a *App) unregisterTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
-	a.syncersMu.Lock()
-	if a.syncers[spaceId] == ts {
-		delete(a.syncers, spaceId)
+func (a *App) discardTreeSyncer(ts *treeSyncerAdapter) {
+	if ts == nil {
+		return
 	}
+	a.syncersMu.Lock()
+	delete(a.inFlightSyncers, ts)
+	a.syncersMu.Unlock()
+	ts.job.abort()
+}
+
+// ForgetSpaceSyncer drops any retained treeSyncerAdapter entry for spaceId
+// once OffloadSpace has wiped the space's local storage.
+func (a *App) ForgetSpaceSyncer(spaceId string) {
+	a.syncersMu.Lock()
+	delete(a.syncers, spaceId)
 	a.syncersMu.Unlock()
 }
 
@@ -909,13 +940,14 @@ func (a *App) CloseSyncJob(spaceId string) {
 	}
 }
 
-// CloseSyncJobs ends every space's sync job; see CloseSyncJob.
+// CloseSyncJobs ends every space's sync job, including syncers belonging
+// to loads currently in flight; see CloseSyncJob.
 func (a *App) CloseSyncJobs() {
 	a.syncersMu.Lock()
-	all := make([]*treeSyncerAdapter, 0, len(a.syncers))
-	for _, ts := range a.syncers {
-		all = append(all, ts)
-	}
+	a.syncersClosing = true
+	all := make([]*treeSyncerAdapter, 0, len(a.syncers)+len(a.inFlightSyncers))
+	all = slices.AppendSeq(all, maps.Values(a.syncers))
+	all = slices.AppendSeq(all, maps.Keys(a.inFlightSyncers))
 	a.syncersMu.Unlock()
 	for _, ts := range all {
 		ts.job.close()

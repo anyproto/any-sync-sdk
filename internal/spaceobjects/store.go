@@ -1826,10 +1826,10 @@ func (s *Store) HasTree(ctx context.Context, treeId string) (bool, error) {
 // classify identically and a peer can't relabel a tree into the result.
 //
 // Two-phase like the spacesync catch-up: collect ids while the
-// headstorage iterator is open, classify after. Trees whose root can't
-// be read are skipped — heads-only stubs (selective sync) have no
-// change rows by construction, and an unreadable root is not evidence
-// of the requested type.
+// headstorage iterator is open, classify after. Heads-only stubs
+// (selective sync) and concurrently removed trees have no change rows
+// by construction and are skipped; closed-DB, ctx, or I/O failures are
+// returned so callers never mistake a read failure for an empty space.
 func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]string, error) {
 	handle, err := s.app.GetSpace(ctx, s.spaceId)
 	if err != nil {
@@ -1853,11 +1853,17 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 	for _, id := range candidates {
 		ts, err := st.TreeStorage(ctx, id)
 		if err != nil {
-			continue
+			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrCollectionNotFound) {
+				continue
+			}
+			return nil, fmt.Errorf("spaceobjects: open tree storage %s: %w", id, err)
 		}
 		rootCh, err := ts.Root(ctx)
 		if err != nil {
-			continue
+			if errors.Is(err, treestorage.ErrUnknownTreeId) {
+				continue
+			}
+			return nil, fmt.Errorf("spaceobjects: read tree root %s: %w", id, err)
 		}
 		root, err := parseVerifiedRoot(rootCh.RawTreeChangeWithId())
 		if err != nil {

@@ -9,6 +9,8 @@ import (
 	"github.com/anyproto/any-sync/util/cidutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-sync-sdk/internal/payloads"
 )
 
 // rawRoot builds a cid-valid raw root change for the given changeType.
@@ -102,4 +104,37 @@ func TestShouldPullTree_Selected(t *testing.T) {
 	assert.True(t, s.ShouldPullTree(t.Context(), "tree", nil, nil))
 	forged := &treechangeproto.RawTreeChangeWithId{RawChange: []byte("junk"), Id: "bafyforged"}
 	assert.True(t, s.ShouldPullTree(t.Context(), "tree", forged, nil))
+}
+
+func TestTreeIdsByChangeType_SkipsStubsAndSurfacesStorageErrors(t *testing.T) {
+	env := newLoadEnv(t, "d1")
+	sess := env.open(t, "sdk", 1)
+
+	payObj, err := sess.st.Derive(env.ctx, DeriveOpts{
+		ChangeType:    payloads.ChangeType,
+		ChangePayload: []byte("seed-1"),
+		Unencrypted:   true,
+	})
+	require.NoError(t, err)
+
+	stubRaw := rawRoot(t, "object")
+	stubRoot, err := parseVerifiedRoot(stubRaw)
+	require.NoError(t, err)
+	require.NoError(t, sess.st.recordSkippedTree(env.ctx, stubRaw.Id, stubRoot, []string{stubRaw.Id}))
+
+	ids, err := sess.st.TreeIdsByChangeType(env.ctx, payloads.ChangeType)
+	require.NoError(t, err)
+	assert.Equal(t, []string{payObj.Id()}, ids)
+
+	// Closing the per-space DB underneath must surface an error on TreeStorage
+	// classification (and head iteration) rather than returning an empty slice.
+	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
+	require.NoError(t, err)
+	changesColl, err := handle.Inner().Storage().AnyStore().OpenCollection(env.ctx, "changes")
+	require.NoError(t, err)
+	require.NoError(t, changesColl.Close())
+	require.NoError(t, handle.Inner().Storage().AnyStore().Close())
+
+	_, err = sess.st.TreeIdsByChangeType(env.ctx, payloads.ChangeType)
+	require.Error(t, err)
 }

@@ -28,10 +28,14 @@ type rowFact struct{ durable, exists bool }
 type fakeRows struct {
 	m         map[string]rowFact
 	intents   map[string][]string // ownerId/rootCid → resolvable fileIds
-	onResolve func()              // runs inside ResolveIntent when set
+	onSpace   func(ctx context.Context, spaceId string)
+	onResolve func() // runs inside ResolveIntent when set
 }
 
-func (f *fakeRows) SpaceFiles(_ context.Context, _ string) (map[string]bool, error) {
+func (f *fakeRows) SpaceFiles(ctx context.Context, id string) (map[string]bool, error) {
+	if f.onSpace != nil {
+		f.onSpace(ctx, id)
+	}
 	out := map[string]bool{}
 	for id, e := range f.m {
 		if e.exists {
@@ -408,4 +412,28 @@ func TestSweep(t *testing.T) {
 	// Idempotent second pass.
 	require.NoError(t, svc.Sweep(ctx))
 	assert.Equal(t, store.StatePartial, stateOf(t, st, pinnedPart.Root))
+}
+
+func TestSweep_ReleasesIteratorBeforeSpaceFiles(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	info := addFile(t, st, 60_000, "flive")
+
+	rows := &fakeRows{
+		m: map[string]rowFact{"flive": {durable: true, exists: true}},
+		onSpace: func(ctx context.Context, id string) {
+			require.NoError(t, st.DeleteSpace(ctx, id))
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- New(st, rows, nil).Sweep(ctx)
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Sweep held file-store iterator across SpaceFiles")
+	}
+	assert.Equal(t, "gone", stateOf(t, st, info.Root))
 }

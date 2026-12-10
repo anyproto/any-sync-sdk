@@ -33,6 +33,8 @@ func takeoverDelay() time.Duration {
 	return takeoverBaseDelay + time.Duration(mrand.Int63n(int64(takeoverJitter)))
 }
 
+var errSpaceOffloading = errors.New("files: space is offloading or closing")
+
 // RunFileJob executes one queue job (the status.Runner wired by
 // sdk.Open). A job whose space or row disappeared (deleted) succeeds
 // vacuously so the queue drops it — it must never resurrect a deleted
@@ -40,6 +42,9 @@ func takeoverDelay() time.Duration {
 // exists (the accept-vs-cancel race) is not a delete: its jobs wait for
 // the join controller's reload, Get refusing the row meanwhile.
 func (s *Service) RunFileJob(ctx context.Context, job status.Job) error {
+	if s.isClosingOrOffloading(job.SpaceId) {
+		return errSpaceOffloading
+	}
 	if job.SpaceId != s.tsp.SpaceId() {
 		// The tech space has no registry row: it is the registry.
 		if rec, ok := s.tsp.Get(ctx, job.SpaceId); !ok || (rec.IsDeleted() && !rec.JoinEnded()) {
@@ -81,6 +86,9 @@ func (s *Service) RunFileJob(ctx context.Context, job status.Job) error {
 		root, err := cid.Decode(row.RootCid)
 		if err != nil {
 			return err
+		}
+		if s.isClosingOrOffloading(job.SpaceId) {
+			return errSpaceOffloading
 		}
 		if err := s.fetch.Fetch(ctx, fetchObject(job.SpaceId, root, row), job.FileId); err != nil {
 			return err
@@ -156,6 +164,9 @@ func (s *Service) OnFileJobChange(job status.Job, _ bool) {
 // every live file row of the space, one pass over its payloads
 // objects. An unloadable space is an error — GC retains on it.
 func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]bool, error) {
+	if s.isClosingOrOffloading(spaceId) {
+		return nil, errSpaceOffloading
+	}
 	impl, err := s.implFor(ctx, spaceId)
 	if err != nil {
 		return nil, err
@@ -182,6 +193,9 @@ func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]bo
 // ownerId whose rootCid is root (the attach crash window left them
 // without their CAR ref).
 func (s *Service) ResolveIntent(ctx context.Context, spaceId, ownerId string, root cid.Cid) ([]string, error) {
+	if s.isClosingOrOffloading(spaceId) {
+		return nil, errSpaceOffloading
+	}
 	impl, err := s.implFor(ctx, spaceId)
 	if err != nil {
 		return nil, err

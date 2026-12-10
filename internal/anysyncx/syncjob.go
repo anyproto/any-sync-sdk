@@ -120,21 +120,19 @@ func (p *passState) noteClosed(err error) bool {
 }
 
 type syncJob struct {
-	t *treeSyncerAdapter
-
-	// ctx is the job's lifetime, ended by close.
-	ctx    context.Context
-	cancel context.CancelFunc
-	// wake carries one token: the queue grew.
-	wake chan struct{}
-	// exited is closed when the loop returns.
-	exited          chan struct{}
-	inlineWG        sync.WaitGroup
-	running, closed bool
-
-	mu    sync.Mutex
-	items map[string]*syncItem
-	seq   uint64
+	ctx          context.Context
+	t            *treeSyncerAdapter
+	cancel       context.CancelFunc
+	wake         chan struct{}
+	drained      chan struct{}
+	items        map[string]*syncItem
+	seq          uint64
+	inlineActive int
+	mu           sync.Mutex
+	running      bool
+	closed       bool
+	aborted      bool
+	tryClosing   bool
 }
 
 func newSyncJob(t *treeSyncerAdapter) *syncJob {
@@ -144,7 +142,6 @@ func newSyncJob(t *treeSyncerAdapter) *syncJob {
 		ctx:    ctx,
 		cancel: cancel,
 		wake:   make(chan struct{}, 1),
-		exited: make(chan struct{}),
 		items:  map[string]*syncItem{},
 	}
 }
@@ -199,7 +196,7 @@ func (j *syncJob) add(p peer.Peer, existing, missing, parked []string) []*syncIt
 		out = append(out, it)
 	}
 	slices.SortFunc(out, func(a, b *syncItem) int { return int(a.seq - b.seq) })
-	if len(out) == 0 || j.closed {
+	if len(out) == 0 || j.closed || j.tryClosing {
 		return out
 	}
 	if !j.running {
@@ -240,33 +237,120 @@ func (j *syncJob) count() int {
 // materialized is in storage without being in the projection, and the
 // close-time watermark gate reads the count (App.SyncingTreeCount).
 func (j *syncJob) close() {
+	_ = j.closeCtx(context.Background())
+}
+
+// closeCtx cancels the job and waits for its worker loop and any inline
+// rounds to finish, or returns ctx.Err() if ctx expires first. If ctx is
+// already expired on entry, the job is left running untouched. Once abort()
+// has been called under ocache entryStateClosing, closeCtx returns without
+// blocking so commonspace teardown cannot deadlock an in-flight round.
+func (j *syncJob) closeCtx(ctx context.Context) error {
 	j.mu.Lock()
+	if j.aborted {
+		j.mu.Unlock()
+		j.cancel()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		j.mu.Unlock()
+		return err
+	}
 	j.closed = true
-	running := j.running
+	var wait <-chan struct{}
+	if j.running || j.inlineActive > 0 {
+		if j.drained == nil {
+			j.drained = make(chan struct{})
+		}
+		wait = j.drained
+	}
 	j.mu.Unlock()
 	j.cancel()
-	if running {
-		<-j.exited
+	if wait == nil {
+		return nil
 	}
-	j.inlineWG.Wait()
+	select {
+	case <-wait:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (j *syncJob) isClosed() bool {
+	j.mu.Lock()
+	closed := j.closed
+	j.mu.Unlock()
+	return closed
+}
+
+// abort marks the job closed and aborted, cancelling its context without
+// waiting on workers or inline rounds (used inside ocache Close callbacks
+// where blocking could deadlock a round calling GetSpace).
+func (j *syncJob) abort() {
+	j.mu.Lock()
+	j.closed = true
+	j.aborted = true
+	j.mu.Unlock()
+	j.cancel()
+}
+
+// beginTryClose fences new sync work while an idle TTL TryClose checks
+// whether commonspace can close; returns false immediately when a worker
+// or inline round is active so ocache restores entryStateActive without
+// blocking in-flight rounds.
+func (j *syncJob) beginTryClose() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.running || j.inlineActive > 0 || j.tryClosing {
+		return false
+	}
+	j.tryClosing = true
+	return true
+}
+
+func (j *syncJob) endTryClose(closed bool) {
+	j.mu.Lock()
+	j.tryClosing = false
+	if closed {
+		j.closed = true
+	}
+	j.mu.Unlock()
+	if closed {
+		j.cancel()
+	}
 }
 
 func (j *syncJob) enterInline() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.closed {
+	if j.closed || j.tryClosing {
 		return false
 	}
-	j.inlineWG.Add(1)
+	j.inlineActive++
 	return true
 }
 
 func (j *syncJob) leaveInline() {
-	j.inlineWG.Done()
+	j.mu.Lock()
+	j.inlineActive--
+	if j.inlineActive == 0 && !j.running && j.drained != nil {
+		close(j.drained)
+		j.drained = nil
+	}
+	j.mu.Unlock()
 }
 
 func (j *syncJob) loop() {
-	defer close(j.exited)
+	defer func() {
+		j.mu.Lock()
+		j.running = false
+		if j.inlineActive == 0 && j.drained != nil {
+			close(j.drained)
+			j.drained = nil
+		}
+		j.mu.Unlock()
+	}()
 	for j.ctx.Err() == nil {
 		if j.pass() {
 			continue

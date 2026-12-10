@@ -152,7 +152,7 @@ func (s *Service) offloadDeletedOneToOnes(ctx context.Context, rows []techspace.
 		}
 		if s.app.SpaceExists(r.Id) {
 			delLog.Info("offloading marker-deleted space", zap.String("spaceId", r.Id))
-			s.OffloadSpace(ctx, r.Id)
+			_ = s.OffloadSpace(ctx, r.Id)
 		}
 	}
 }
@@ -235,7 +235,7 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 			return
 		}
 		delLog.Info("offloading remotely-deleted space", zap.String("spaceId", row.Id))
-		s.OffloadSpace(ctx, row.Id)
+		_ = s.OffloadSpace(ctx, row.Id)
 	}
 }
 

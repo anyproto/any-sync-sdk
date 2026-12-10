@@ -177,10 +177,10 @@ func TestE2E_BrokerEmbed(t *testing.T) {
 	// OffloadSpace = close + drop all local SDK CRDT collections and per-space
 	// DB; re-Track + Get must re-bootstrap cleanly without closed collection handles.
 	off, ok := sdkB.Spaces().(interface {
-		OffloadSpace(ctx context.Context, spaceId string)
+		OffloadSpace(ctx context.Context, spaceId string) error
 	})
 	require.True(t, ok, "Spaces() must expose OffloadSpace")
-	off.OffloadSpace(ctx, sp.Id())
+	require.NoError(t, off.OffloadSpace(ctx, sp.Id()))
 	require.NoError(t, sdkB.Spaces().Track(ctx, sp.Id()))
 	spB, err = sdkB.Spaces().Get(ctx, sp.Id())
 	require.NoError(t, err, "Get after OffloadSpace must re-bootstrap")

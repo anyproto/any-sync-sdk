@@ -300,12 +300,12 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, p peer.Peer, existin
 			}
 			seen[id] = struct{}{}
 			_, wasMissing := isMissing[id]
-			if storeClosedErr != nil {
-				t.failPending(id, wasMissing, storeClosedErr)
-				continue
-			}
 			if t.isBackedOff(id, t.nowTime()) {
 				t.markPending(id, wasMissing)
+				continue
+			}
+			if storeClosedErr != nil {
+				t.failPending(id, wasMissing, storeClosedErr)
 				continue
 			}
 			if roundCtx.Err() != nil {

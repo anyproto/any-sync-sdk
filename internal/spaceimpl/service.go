@@ -17,6 +17,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
@@ -516,6 +517,9 @@ func (s *Service) awaitOffloadLocked(spaceId string) {
 func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	alloc := object.NewVersionAllocator("")
 	s.mu.Lock()
+	if s.allocs == nil {
+		s.allocs = make(map[string]*object.VersionAllocator)
+	}
 	s.allocs[spaceId] = alloc
 	dsVersions := s.datasetVersions
 	s.mu.Unlock()
@@ -546,7 +550,9 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	// Account-wide gate: once the tech space carries a CRDT version
 	// above this SDK's, every synced write fails with
 	// space.ErrCRDTVersionNewer (techspace.Service.WriteGate).
-	st.SetGlobalGate(s.tsp.WriteGate)
+	if s.tsp != nil {
+		st.SetGlobalGate(s.tsp.WriteGate)
+	}
 	if closing {
 		return st
 	}
@@ -555,8 +561,10 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	// store's lifetime — a key refresh tears the runtime down — so it
 	// seeds once here; ACL role changes (reader) are maintained
 	// event-driven by the per-space ACL mirror (mirrorWriteGate).
-	if rec, ok := s.tsp.Get(context.Background(), spaceId); ok && rec.GuestKey != "" {
-		st.SetWriteGateErr(space.ErrReadOnlySpace)
+	if s.tsp != nil {
+		if rec, ok := s.tsp.Get(context.Background(), spaceId); ok && rec.GuestKey != "" {
+			st.SetWriteGateErr(space.ErrReadOnlySpace)
+		}
 	}
 	st.SetUpgradeHook(func() {
 		s.kickAclMirror(spaceId)
@@ -620,6 +628,9 @@ func (s *Service) ApplyGapCount(spaceId string) int {
 func (s *Service) gapSetFor(spaceId string) *spaceobjects.GapSet {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.gapSets == nil {
+		s.gapSets = make(map[string]*spaceobjects.GapSet)
+	}
 	g, ok := s.gapSets[spaceId]
 	if !ok {
 		g = spaceobjects.NewGapSet()
@@ -1403,7 +1414,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.OneToOneDeletedStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark 1-1 deleted: %w", err)
 		}
-		s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadSpace(ctx, spaceId)
 		// No coordinator kick: a 1-1 is never node-deleted. Other devices
 		// offload via their own reconciler when the synced marker arrives.
 		return nil
@@ -1416,7 +1427,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.GuestDeletedRemoteStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark guest space deleted: %w", err)
 		}
-		s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadSpace(ctx, spaceId)
 		return nil
 	case ok && rec.Derived:
 		return space.ErrIsDerivedSpace
@@ -1428,7 +1439,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusDeleted); err != nil {
 		return fmt.Errorf("spaceimpl: mark deleted: %w", err)
 	}
-	s.OffloadSpace(ctx, spaceId)
+	_ = s.OffloadSpace(ctx, spaceId)
 	s.kickDeletionReconciler()
 	return nil
 }
@@ -2358,7 +2369,9 @@ func (s *Service) JoinGuest(ctx context.Context, invite string) (space.Space, er
 			// objects/trees) still signs and decrypts as the old
 			// identity; tear it all down so the next load rebuilds with
 			// the fresh key. Disk state stays.
-			s.closeSpaceRuntime(ctx, inv.SpaceId)
+			if err := s.closeSpaceRuntime(ctx, inv.SpaceId); err != nil {
+				return nil, fmt.Errorf("spaceimpl: JoinGuest: reset runtime: %w", err)
+			}
 		}
 		if rejoin {
 			// Un-delete AFTER the loading marker is durable, mirroring
@@ -2627,6 +2640,39 @@ func (s *Service) KickProfiles() {
 // owns its own one-tree index) and regular spaces (which route
 // through their per-space Store).
 
+func (s *Service) isClosing() bool {
+	s.mu.Lock()
+	closing := s.closing
+	s.mu.Unlock()
+	return closing
+}
+
+func (s *Service) isClosingOrOffloading(spaceId string) bool {
+	s.mu.Lock()
+	busy := s.closing || s.offloading[spaceId] != nil
+	s.mu.Unlock()
+	return busy
+}
+
+func (s *Service) canRetryClosedStore(ctx context.Context, spaceId string, prev *spaceobjects.Store) (*spaceobjects.Store, bool) {
+	if s.isClosingOrOffloading(spaceId) {
+		return nil, false
+	}
+	if cur := s.peekStore(spaceId); cur != nil && cur != prev {
+		return cur, true
+	}
+	if s.app != nil && !s.app.SpaceExists(spaceId) {
+		return nil, false
+	}
+	if s.tsp != nil {
+		if rec, ok := s.tsp.Get(ctx, spaceId); ok && rec.IsDeleted() {
+			return nil, false
+		}
+	}
+	next := s.storeFor(spaceId)
+	return next, next != prev
+}
+
 // GetTree resolves a tree by (spaceId, treeId). Tech-space lookups
 // route to techspace.Service; everything else loads via the
 // per-space Store, which builds the listener-bound *object.Object
@@ -2637,6 +2683,11 @@ func (s *Service) GetTree(ctx context.Context, spaceId, treeId string) (objecttr
 	}
 	store := s.storeFor(spaceId)
 	obj, err := store.Get(ctx, treeId)
+	if errors.Is(err, ocache.ErrClosed) {
+		if next, ok := s.canRetryClosedStore(ctx, spaceId, store); ok {
+			obj, err = next.Get(ctx, treeId)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

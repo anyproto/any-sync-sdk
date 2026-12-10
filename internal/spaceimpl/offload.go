@@ -3,12 +3,12 @@ package spaceimpl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/app/logger"
-	"github.com/anyproto/any-sync/app/ocache"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
@@ -38,47 +38,46 @@ var offloadLog = logger.NewNamed("sdk.spaceoffload")
 // independent of the sweep and always run — notably the file-job
 // removal, since an orphaned job would retry against the deleted space
 // forever.
-func (s *Service) OffloadSpace(ctx context.Context, spaceId string) {
+func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
 	// 0. Claim the any-sync store before the space closes: a load racing
 	// the teardown (inbound sync, a follower pass) would otherwise reopen
-	// it between the eviction and the removal. A failed claim means the
-	// store is already being deleted, or the SDK is closing.
-	claim, claimErr := s.app.ClaimSpaceStorage(ctx, spaceId)
-	if claimErr != nil {
-		offloadLog.Warn("claim storage", zap.String("spaceId", spaceId), zap.Error(claimErr))
+	// it between the eviction and the removal. A failed claim means
+	// another offload already owns the deletion, ctx expired, or the SDK
+	// is closing — abort rather than dropping collections under a live or
+	// reopening space without a storage claim.
+	var claim anysyncx.SpaceStorageClaim
+	if s.app != nil {
+		var claimErr error
+		claim, claimErr = s.app.ClaimSpaceStorage(ctx, spaceId)
+		if claimErr != nil {
+			offloadLog.Warn("claim storage; aborting offload", zap.String("spaceId", spaceId), zap.Error(claimErr))
+			return fmt.Errorf("spaceimpl: OffloadSpace %s: claim storage: %w", spaceId, claimErr)
+		}
 	}
 
-	// 1–5. Evict the any-sync space and stop watchers before taking the
+	// 1–6. Evict the any-sync space and stop watchers before taking the
 	// Store, then hold the per-space offload barrier across Store.Close,
-	// the CRDT collection sweep, and the per-space DB removal so no
-	// concurrent storeOnce load can reopen collections mid-drop.
-	ctx = s.offloadSpaceStorage(ctx, spaceId, claim)
-
-	// 6. Drop the space's file CARs + metadata wholesale (the per-space
-	// store layout exists for exactly this one recursive remove), and
-	// its pending file jobs — an orphaned job would retry against the
-	// deleted space forever.
-	if s.fstore != nil {
-		if err := s.fstore.DeleteSpace(ctx, spaceId); err != nil {
-			offloadLog.Warn("delete file store", zap.String("spaceId", spaceId), zap.Error(err))
-		}
-	}
-	if s.fqueue != nil {
-		if err := s.fqueue.RemoveSpace(ctx, spaceId); err != nil {
-			offloadLog.Warn("drop file jobs", zap.String("spaceId", spaceId), zap.Error(err))
-		}
+	// the CRDT collection sweep, the file store/job cleanup, and the
+	// per-space DB removal so no concurrent storeOnce load or SDK shutdown
+	// can race them.
+	cleanupCtx, evicted, offloadErr := s.offloadSpaceStorage(ctx, spaceId, claim)
+	if !evicted {
+		return offloadErr
 	}
 
 	// 7. Drop the account-values carrier tree in tech space.
-	if err := s.tsp.DropAccountValues(ctx, spaceId); err != nil {
-		offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
-	}
+	if s.tsp != nil {
+		if err := s.tsp.DropAccountValues(cleanupCtx, spaceId); err != nil {
+			offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
+		}
 
-	// 8. Prune this space from the identities directory so spaceIds keeps
-	// reflecting live memberships.
-	if err := s.tsp.RemoveSpaceFromIdentities(ctx, spaceId); err != nil {
-		offloadLog.Debug("prune identities", zap.String("spaceId", spaceId), zap.Error(err))
+		// 8. Prune this space from the identities directory so spaceIds keeps
+		// reflecting live memberships.
+		if err := s.tsp.RemoveSpaceFromIdentities(cleanupCtx, spaceId); err != nil {
+			offloadLog.Debug("prune identities", zap.String("spaceId", spaceId), zap.Error(err))
+		}
 	}
+	return offloadErr
 }
 
 // Evict closes a space without deleting anything: watchers stop, the
@@ -95,15 +94,21 @@ func (s *Service) Evict(ctx context.Context, spaceId string) error {
 	if spaceId == s.tsp.SpaceId() {
 		return errors.New("spaceimpl: Evict: cannot evict the tech space")
 	}
-	s.closeSpaceRuntime(ctx, spaceId)
-	return nil
+	return s.closeSpaceRuntime(ctx, spaceId)
 }
 
 // offloadSpaceStorage evicts the live space runtime, then holds the
 // per-space offload barrier while closing its Store, sweeping its CRDT
-// collections, and deleting (or releasing) its claimed any-sync DB.
-func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim anysyncx.SpaceStorageClaim) context.Context {
-	s.evictSpaceActors(ctx, spaceId)
+// collections, deleting (or releasing) its claimed any-sync DB, and
+// pruning its local file store and file jobs.
+func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim anysyncx.SpaceStorageClaim) (cleanupCtx context.Context, evicted bool, offloadErr error) {
+	if err := s.evictSpaceActors(ctx, spaceId); err != nil {
+		offloadLog.Warn("evict space; aborting offload", zap.String("spaceId", spaceId), zap.Error(err))
+		if claim != nil {
+			claim.Release()
+		}
+		return ctx, false, fmt.Errorf("spaceimpl: OffloadSpace %s: evict space: %w", spaceId, err)
+	}
 	store, endOffload := s.beginOffloadRuntime(spaceId)
 	defer endOffload()
 
@@ -114,8 +119,10 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 	}
 	s.dropGapSet(spaceId)
 	// The space's sync status stops being polled and emitted.
-	if ss := s.app.SyncStatus(); ss != nil {
-		ss.Forget(spaceId)
+	if s.app != nil {
+		if ss := s.app.SyncStatus(); ss != nil {
+			ss.Forget(spaceId)
+		}
 	}
 
 	// Drop every SDK CRDT collection for the space from the shared DB
@@ -123,62 +130,92 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 	sweepErr := s.dropSpaceCollections(ctx, spaceId)
 	if sweepErr != nil {
 		offloadLog.Warn("drop collections; storage kept for retry", zap.String("spaceId", spaceId), zap.Error(sweepErr))
+		offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: drop collections: %w", spaceId, sweepErr)
 	}
 
-	// Remove the any-sync per-space DB file only when the sweep fully
-	// committed: the file is the retry gate, and removing it over a
-	// partial sweep would leak the remaining collections permanently.
+	cleanupCtx = ctx
+	if !s.isClosing() {
+		cleanupCtx = context.WithoutCancel(ctx)
+	}
+
+	// Drop the space's file CARs + metadata wholesale and its pending file
+	// jobs under both the offload barrier and the storage claim so neither
+	// a concurrent reopen nor SDK.Close can race them, and an expired ctx
+	// still removes orphaned file jobs.
+	if s.fstore != nil {
+		if err := s.fstore.DeleteSpace(cleanupCtx, spaceId); err != nil {
+			offloadLog.Warn("delete file store", zap.String("spaceId", spaceId), zap.Error(err))
+		}
+	}
+	if s.fqueue != nil {
+		if err := s.fqueue.RemoveSpace(cleanupCtx, spaceId); err != nil {
+			offloadLog.Warn("drop file jobs", zap.String("spaceId", spaceId), zap.Error(err))
+		}
+	}
+
+	// Remove the any-sync per-space DB file LAST, only when the sweep fully
+	// committed: the file is the retry gate, and keeping the claim held
+	// until the end prevents any concurrent GetSpace from reopening the DB
+	// while file-store/job cleanup is still running.
 	if claim != nil {
 		if sweepErr == nil {
-			ctx = context.WithoutCancel(ctx)
-			if err := claim.Delete(ctx); err != nil {
+			if err := claim.Delete(cleanupCtx); err != nil {
 				offloadLog.Warn("delete storage", zap.String("spaceId", spaceId), zap.Error(err))
+				offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: delete storage: %w", spaceId, err)
 			}
 		} else {
 			claim.Release()
 		}
 	}
-	return ctx
+	return cleanupCtx, true, offloadErr
 }
 
 // closeSpaceRuntime tears down the in-memory side of one space — used
 // by Evict (which stops here, preserving disk state):
 //
-//  1. stop this space's watchers, sync job/inline rounds, pubsub, and
-//     evict the any-sync commonspace handle so nothing calls back into
-//     the Store after it is removed;
-//  2. forget and close the per-space Store and its allocator/wiring.
+//  1. evict the any-sync commonspace handle and stop this space's
+//     watchers and pubsub;
+//  2. forget and close the per-space Store and its allocator/wiring;
+//  3. evict any commonspace handle a dying watcher or Store worker
+//     reopened before step 2 completed.
 //
-// Idempotent and best-effort: every step tolerates already-gone state,
-// so re-running on a closed (or never-opened) space is a no-op. Errors
-// are logged, not propagated.
-func (s *Service) closeSpaceRuntime(ctx context.Context, spaceId string) {
-	s.evictSpaceActors(ctx, spaceId)
+// If EvictSpace fails (e.g. ctx expires while a load is still in flight),
+// the live/loading space and its sync job and Store are left untouched.
+func (s *Service) closeSpaceRuntime(ctx context.Context, spaceId string) error {
+	if err := s.evictSpaceActors(ctx, spaceId); err != nil {
+		return err
+	}
 	store := s.takeSpaceRuntime(spaceId)
 	if store != nil {
 		if err := store.Close(); err != nil {
 			offloadLog.Warn("close store", zap.String("spaceId", spaceId), zap.Error(err))
 		}
 	}
+	if s.app != nil {
+		if err := s.app.EvictSpace(ctx, spaceId); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// evictSpaceActors stops spaceId's watchers, sync rounds, pubsub
-// subscriptions, and cached commonspace handle; it must not be called
-// from inside a sync round's goroutine.
-func (s *Service) evictSpaceActors(ctx context.Context, spaceId string) {
-	s.watchers.stopForSpace(spaceId)
-	// The sync job and inline sync rounds stop before the space evicts.
-	s.app.CloseSyncJob(spaceId)
-
-	// Drop pubsub subscriptions + remote interest before the space
-	// evicts. Deliberately here — the deliberate teardown funnel — and
-	// not in the cache eviction path, so a background eviction can
-	// never kill live subscriptions.
-	s.app.PubSubCloseSpace(spaceId)
-
-	if err := s.app.EvictSpace(ctx, spaceId); err != nil && !errors.Is(err, ocache.ErrNotExists) {
-		offloadLog.Warn("evict space", zap.String("spaceId", spaceId), zap.Error(err))
+// evictSpaceActors evicts spaceId's cached commonspace handle (whose
+// Close stops its own TreeSyncer job/inline rounds) first, then stops
+// its watchers and pubsub subscriptions; it must not be called from
+// inside a sync round's goroutine. Evicting the cache entry first
+// guarantees a timed-out eviction never kills the sync job or
+// subscriptions of a space that remains live in cache.
+func (s *Service) evictSpaceActors(ctx context.Context, spaceId string) error {
+	if s.app != nil {
+		if err := s.app.EvictSpace(ctx, spaceId); err != nil {
+			return err
+		}
 	}
+	s.watchers.stopForSpace(spaceId)
+	if s.app != nil {
+		s.app.PubSubCloseSpace(spaceId)
+	}
+	return nil
 }
 
 // beginOffloadRuntime arms spaceId's offload barrier (blocking
@@ -186,8 +223,10 @@ func (s *Service) evictSpaceActors(ctx context.Context, spaceId string) {
 // Store and per-space wiring, and returns the Store to close.
 func (s *Service) beginOffloadRuntime(spaceId string) (*spaceobjects.Store, func()) {
 	s.mu.Lock()
-	s.awaitOffloadLocked(spaceId)
-	s.awaitBuildLocked(spaceId)
+	for s.offloading[spaceId] != nil || s.building[spaceId] != nil {
+		s.awaitOffloadLocked(spaceId)
+		s.awaitBuildLocked(spaceId)
+	}
 	done := make(chan struct{})
 	if s.offloading == nil {
 		s.offloading = make(map[string]chan struct{})
@@ -199,7 +238,9 @@ func (s *Service) beginOffloadRuntime(spaceId string) (*spaceobjects.Store, func
 	return store, func() {
 		once.Do(func() {
 			s.mu.Lock()
-			delete(s.offloading, spaceId)
+			if s.offloading[spaceId] == done {
+				delete(s.offloading, spaceId)
+			}
 			close(done)
 			s.mu.Unlock()
 		})
@@ -213,8 +254,10 @@ func (s *Service) beginOffloadRuntime(spaceId string) (*spaceobjects.Store, func
 func (s *Service) takeSpaceRuntime(spaceId string) *spaceobjects.Store {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.awaitOffloadLocked(spaceId)
-	s.awaitBuildLocked(spaceId)
+	for s.offloading[spaceId] != nil || s.building[spaceId] != nil {
+		s.awaitOffloadLocked(spaceId)
+		s.awaitBuildLocked(spaceId)
+	}
 	return s.deleteSpaceRuntimeLocked(spaceId)
 }
 
@@ -426,33 +469,59 @@ func (s *Service) purgeReadStateChunk(ctx context.Context, spaceId string) error
 }
 
 // spaceObjectIds reads the ids of every object in the space from its
-// `<spaceId>_objects` collection. Returns nil (no error) when the
-// collection was never created.
+// `<spaceId>_objects` roster AND `_meta` (`sp == spaceId`, which also
+// covers roster-less derived objects such as `<P>_payloads`). Returns
+// nil (no error) when neither collection exists.
 func (s *Service) spaceObjectIds(ctx context.Context, spaceId string) (map[string]struct{}, error) {
+	var ids map[string]struct{}
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if ids == nil {
+			ids = make(map[string]struct{})
+		}
+		ids[id] = struct{}{}
+	}
+
 	collName := spaceId + "_" + spaceobjects.SpaceObjectsCollection
 	coll, err := s.db.OpenCollection(ctx, collName)
-	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return nil, nil
-		}
+	if err != nil && !errors.Is(err, anystore.ErrCollectionNotFound) {
 		return nil, err
 	}
-	iter, err := coll.Find(nil).Iter(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer iter.Close()
-	ids := make(map[string]struct{})
-	for iter.Next() {
-		doc, derr := iter.Doc()
-		if derr != nil {
-			continue
+	if coll != nil {
+		iter, ierr := coll.Find(nil).Iter(ctx)
+		if ierr != nil {
+			return nil, ierr
 		}
-		if id := doc.Value().GetString("id"); id != "" {
-			ids[id] = struct{}{}
+		for iter.Next() {
+			doc, derr := iter.Doc()
+			if derr != nil {
+				continue
+			}
+			add(doc.Value().GetString("id"))
+		}
+		iterErr := iter.Err()
+		_ = iter.Close()
+		if iterErr != nil {
+			return ids, iterErr
 		}
 	}
-	return ids, iter.Err()
+
+	metaColl, merr := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+	if merr != nil && !errors.Is(merr, anystore.ErrCollectionNotFound) {
+		return ids, merr
+	}
+	if metaColl != nil {
+		metaIds, sErr := crdt.SpaceMetaObjectIds(ctx, metaColl, spaceId)
+		for _, id := range metaIds {
+			add(id)
+		}
+		if sErr != nil {
+			return ids, sErr
+		}
+	}
+	return ids, nil
 }
 
 // dropCollection opens and drops one collection. A not-found is the

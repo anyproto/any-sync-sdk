@@ -12,6 +12,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-sync-sdk/internal/syncstatus"
 )
 
 type fakeSpace struct{ id string }
@@ -146,4 +148,79 @@ func TestGetSpaceCreating_ReloadsAfterAForeignFailure(t *testing.T) {
 	_, err := (&App{spaceCache: cache}).GetSpace(ctx, "sp")
 	require.ErrorIs(t, err, spacesyncproto.ErrSpaceMissing)
 	require.Equal(t, 1, cache.calls)
+}
+
+func TestEvictSpace_TimeoutDuringLoadPreservesSpaceAndSyncer(t *testing.T) {
+	ctx := context.Background()
+	reg := &scriptedRegistry{}
+	a := &App{
+		tree:       &treeManagerAdapter{registry: reg},
+		syncStatus: syncstatus.NewService(),
+		treeLimits: newPeerLimits(),
+		syncers:    map[string]*treeSyncerAdapter{},
+	}
+
+	loading := make(chan struct{})
+	release := make(chan struct{})
+	var built *treeSyncerAdapter
+	a.spaceCache = ocache.New(func(ctx context.Context, id string) (ocache.Object, error) {
+		built = a.buildTreeSyncerForSpace(id)
+		close(loading)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		a.registerTreeSyncer(id, built)
+		return &fakeSpace{id: id}, nil
+	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
+	t.Cleanup(func() { _ = a.spaceCache.Close() })
+
+	loadDone := make(chan error, 1)
+	go func() {
+		_, err := a.GetSpace(ctx, "sp")
+		loadDone <- err
+	}()
+	<-loading
+
+	// A timed-out eviction returns DeadlineExceeded while the load stays live
+	// and has not registered its syncer in a.syncers yet.
+	evictCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, a.EvictSpace(evictCtx, "sp"), context.DeadlineExceeded)
+	require.Empty(t, a.syncers, "in-flight load must not expose its syncer before Init succeeds")
+
+	close(release)
+	require.NoError(t, <-loadDone)
+	_, ok := a.PeekSpace("sp")
+	require.True(t, ok, "space publishes once the load finishes")
+
+	// Selective-sync inline rounds on the published space still execute and materialize trees.
+	require.NoError(t, built.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"payloads-1"}))
+	require.Equal(t, []string{"payloads-1"}, reg.got())
+}
+
+func TestEvictSpace_ReturnsNilWhenInFlightLoadFails(t *testing.T) {
+	ctx := context.Background()
+	loading := make(chan struct{})
+	release := make(chan struct{})
+	a := &App{}
+	a.spaceCache = ocache.New(func(_ context.Context, _ string) (ocache.Object, error) {
+		close(loading)
+		<-release
+		return nil, errStorageDeleting
+	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
+	t.Cleanup(func() { _ = a.spaceCache.Close() })
+
+	go func() { _, _ = a.GetSpace(ctx, "sp") }()
+	<-loading
+
+	evictDone := make(chan error, 1)
+	go func() { evictDone <- a.EvictSpace(ctx, "sp") }()
+	close(release)
+	require.NoError(t, <-evictDone, "a failed load leaves no cached entry behind")
+
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	require.NoError(t, a.EvictSpace(cancelledCtx, "absent"), "absent entry must return nil even with a cancelled ctx")
 }

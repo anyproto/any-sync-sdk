@@ -663,7 +663,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// offloading here would discard a member's local copy.
 		if rec.IsDeleted() {
 			if s.app.SpaceExists(rec.Id) && !rec.JoinEnded() {
-				s.spaces.OffloadSpace(ctx, rec.Id)
+				_ = s.spaces.OffloadSpace(ctx, rec.Id)
 			}
 			continue
 		}

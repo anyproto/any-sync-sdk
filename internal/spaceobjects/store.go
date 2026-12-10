@@ -1964,7 +1964,7 @@ func (s *Store) loadSkippedNonMatchingIds(ctx context.Context, changeType string
 		v := doc.Value()
 		id := v.GetString("id")
 		skippedType := v.GetString(skiplistTypeKey)
-		if id != "" && skippedType != "" && skippedType != changeType {
+		if id != "" && skippedType != changeType {
 			out[id] = struct{}{}
 		}
 	}
@@ -1989,7 +1989,7 @@ func (s *Store) isMissingTreeUnresolved(
 			doc, fErr := coll.FindId(ctx, id)
 			switch {
 			case fErr == nil:
-				if skippedType := doc.Value().GetString(skiplistTypeKey); skippedType != "" && skippedType != changeType {
+				if doc.Value().GetString(skiplistTypeKey) != changeType {
 					return false, nil
 				}
 			case errors.Is(fErr, anystore.ErrDocNotFound):

@@ -153,6 +153,11 @@ func TestTreeIdsByChangeType_SkipsStubsAndDamagedRootWhileSurfacingMidScanErrors
 	require.NoError(t, err)
 	require.NoError(t, sess.st.recordSkippedTree(env.ctx, stubRaw.Id, stubRoot, []string{stubRaw.Id}))
 
+	emptyTypeStubRaw := rawRoot(t, "")
+	emptyTypeStubRoot, err := parseVerifiedRoot(emptyTypeStubRaw)
+	require.NoError(t, err)
+	require.NoError(t, sess.st.recordSkippedTree(env.ctx, emptyTypeStubRaw.Id, emptyTypeStubRoot, []string{emptyTypeStubRaw.Id}))
+
 	// One damaged root (payObj2) is skipped so healthy listings keep working (S9).
 	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
 	require.NoError(t, err)
@@ -219,6 +224,11 @@ func TestInspectTreeIdsByChangeType_SurfacesDamagedAndMissingRootsWithoutFlaggin
 	stubRoot, err := parseVerifiedRoot(stubRaw)
 	require.NoError(t, err)
 	require.NoError(t, sess.st.recordSkippedTree(env.ctx, stubRaw.Id, stubRoot, []string{stubRaw.Id}))
+
+	emptyTypeStubRaw := rawRoot(t, "")
+	emptyTypeStubRoot, err := parseVerifiedRoot(emptyTypeStubRaw)
+	require.NoError(t, err)
+	require.NoError(t, sess.st.recordSkippedTree(env.ctx, emptyTypeStubRaw.Id, emptyTypeStubRoot, []string{emptyTypeStubRaw.Id}))
 
 	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
 	require.NoError(t, err)

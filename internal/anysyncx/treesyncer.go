@@ -8,8 +8,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	anystorev1 "github.com/anyproto/any-store"
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
@@ -33,6 +36,18 @@ var tsLog = logger.NewNamed("anysyncx.treesyncer")
 // spaces replaying side by side. A var so a store with another writer
 // model can widen it, and so tests can pin the order.
 var treeSyncWorkers = 1
+
+// getTreeRetries is how often a round asks again for a tree the peer
+// turned away as busy, and getTreeBackoff the first wait, doubled per
+// attempt. parkedRetryBase and parkedRetryMax bound cross-round retries
+// of parked trees on repeated or closed-store failures. Vars so tests
+// don't wait on them.
+var (
+	getTreeRetries  = 4
+	getTreeBackoff  = 50 * time.Millisecond
+	parkedRetryBase = 5 * time.Second
+	parkedRetryMax  = 5 * time.Minute
+)
 
 // ErrTreeTypeSkipped is a tree fetch declined by selective sync before
 // any tree-storage write. The registry records a heads-only stub in its
@@ -86,6 +101,24 @@ type PeerRoundCallback func(peerId string, newCount, changedCount int, err error
 // in sync with that peer by construction.
 type TreeFetchedCallback func(peerId, treeId string, heads []string)
 
+type parkedTree struct {
+	retryAt  time.Time
+	failures int
+	missing  bool
+}
+
+type syncOneOpts struct {
+	mayFetch bool
+	first    bool
+}
+
+type syncOneResult struct {
+	tree        objecttree.ObjectTree
+	storeClosed error
+	fetched     bool
+	handled     bool
+}
+
 type treeSyncerAdapter struct {
 	spaceId string
 	// registry is shared across all per-space treeSyncerAdapters; it
@@ -119,9 +152,10 @@ type treeSyncerAdapter struct {
 	// giving up would re-create the silent divergence, and the
 	// per-round Warn keeps a stuck id visible.
 	pendingMu sync.Mutex
-	// pending maps a parked id to whether it was missing locally when
-	// parked, so a recovered fetch still reports through onFetched.
-	pending map[string]bool
+	// pending maps a parked id to its retry state (missing locally when
+	// parked so a recovered fetch still reports through onFetched, plus
+	// failure count and next-retry deadline for exponential backoff).
+	pending map[string]parkedTree
 	// syncing counts the trees a round syncs inline right now; see
 	// syncingCount.
 	syncing atomic.Int64
@@ -137,6 +171,7 @@ type treeSyncerAdapter struct {
 	// until Init: rounds then sync one tree at a time, inline.
 	fetcher treeFetcher
 
+	now func() time.Time
 	log logger.CtxLogger
 }
 
@@ -150,7 +185,7 @@ func newTreeSyncer(spaceId string, registry SpaceRegistry, onRound PeerRoundCall
 		registry: registry,
 		stats:    map[string]PeerSyncSnapshot{},
 		onRound:  onRound,
-		pending:  map[string]bool{},
+		pending:  map[string]parkedTree{},
 		limits:   newPeerLimits(),
 		log:      tsLog,
 	}
@@ -231,22 +266,53 @@ func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, 
 // syncInline syncs a round's trees within the round, one at a time, in
 // groups: the trees the registry names first, the missing ones, the
 // changed ones, the retries. Once the round's context ends, the trees
-// not reached are parked for the next round.
+// not reached are parked for the next round; once the syncer itself
+// closes, the round exits immediately without parking.
 func (t *treeSyncerAdapter) syncInline(ctx context.Context, p peer.Peer, existing, missing []string) {
+	if !t.job.enterInline() {
+		return
+	}
+	defer t.job.leaveInline()
+
+	roundCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(t.job.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+
 	isMissing := make(map[string]struct{}, len(missing))
 	for _, id := range missing {
 		isMissing[id] = struct{}{}
 	}
 	pending := t.pendingIds()
 	seen := make(map[string]struct{}, len(missing)+len(existing)+len(pending))
+	var storeClosedErr error
+	stopped := false
 	handle := func(ids []string, first bool) {
 		for _, id := range ids {
+			if stopped || t.job.ctx.Err() != nil {
+				stopped = true
+				return
+			}
 			if _, dup := seen[id]; dup {
 				continue
 			}
 			seen[id] = struct{}{}
 			_, wasMissing := isMissing[id]
-			if ctx.Err() != nil {
+			if storeClosedErr != nil {
+				t.failPending(id, wasMissing, storeClosedErr)
+				continue
+			}
+			if t.isBackedOff(id, t.nowTime()) {
+				t.markPending(id, wasMissing)
+				continue
+			}
+			if roundCtx.Err() != nil {
+				if t.job.ctx.Err() != nil {
+					stopped = true
+					return
+				}
 				// Round budget exhausted: park everything unresolved for
 				// the next round instead of burning through the rest
 				// with guaranteed failures.
@@ -254,19 +320,30 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, p peer.Peer, existin
 				continue
 			}
 			t.syncing.Add(1)
-			tree, fetched, handled := t.syncOne(ctx, p, id, wasMissing || t.parkedMissing(id), first)
-			if !handled {
+			res := t.syncOne(roundCtx, p, id, syncOneOpts{
+				mayFetch: wasMissing || t.parkedMissing(id),
+				first:    first,
+			})
+			if !res.handled {
+				if t.job.ctx.Err() != nil {
+					// Keep the interrupted tree counted in syncing for the
+					// close-time watermark gate without parking it.
+					stopped = true
+					return
+				}
 				t.markPending(id, wasMissing)
-			} else if tree != nil {
-				t.synced(ctx, p, []peer.Peer{p}, id, tree, fetched)
+			} else if res.storeClosed != nil {
+				storeClosedErr = res.storeClosed
+			} else if res.tree != nil {
+				t.synced(roundCtx, p, []peer.Peer{p}, id, res.tree, res.fetched)
 			}
 			t.syncing.Add(-1)
 		}
 	}
 	// Asked again after an answer was handled: handling the first (the
 	// spaceIndex) can add to the second (the bundle roots it lists).
-	for i := 0; i < 2; i++ {
-		first := t.roundFirst(ctx, seen, missing, existing, pending)
+	for i := 0; i < 2 && !stopped; i++ {
+		first := t.roundFirst(roundCtx, seen, missing, existing, pending)
 		if len(first) == 0 {
 			break
 		}
@@ -278,26 +355,21 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, p peer.Peer, existin
 }
 
 // syncOne resolves one tree through the registry, which fetches it
-// when mayFetch says it is missing locally — on the budget's reserved
-// slot when first: a tree the registry names first (the spaceIndex of
-// a small space) must not wait behind the fetch stage of a large one —
-// and reports the tree and whether it was fetched from the peer (nil
-// when there is nothing to settle: the tree was skipped, deleted or
-// parked). A failure parks the id for the next round. handled is false
-// when ctx ended before the tree was handled either way. Safe to run
-// for several trees at once.
-func (t *treeSyncerAdapter) syncOne(ctx context.Context, p peer.Peer, id string, mayFetch, first bool) (tree objecttree.ObjectTree, fetched, handled bool) {
-	peerCtx := peer.CtxWithPeerId(ctx, p.Id())
+// when opts.mayFetch says it is missing locally — on the budget's
+// reserved slot when opts.first — and reports the tree and whether it
+// was fetched from the peer. A failure parks the id with backoff for a
+// future round; handled is false when ctx ended before the tree was
+// handled either way.
+func (t *treeSyncerAdapter) syncOne(ctx context.Context, p peer.Peer, id string, opts syncOneOpts) syncOneResult {
 	// The diff names as missing a tree this device holds as its root
 	// alone; the peer may hold changes to it.
 	local := false
-	if mayFetch {
+	if opts.mayFetch {
 		if has, err := t.registry.HasTree(ctx, t.spaceId, id); err == nil {
 			local = has
 		}
 	}
-	var err error
-	tree, err = t.getTree(ctx, peerCtx, p.Id(), id, mayFetch, first)
+	tree, err := t.getTree(ctx, p.Id(), id, opts)
 	switch {
 	case errors.Is(err, ErrTreeTypeSkipped):
 		// Declined by selective sync before any tree-storage
@@ -309,24 +381,28 @@ func (t *treeSyncerAdapter) syncOne(ctx context.Context, p peer.Peer, id string,
 				zap.String("spaceId", t.spaceId), zap.String("treeId", id),
 				zap.String("peerId", p.Id()))
 		}
-		return nil, false, true
+		return syncOneResult{handled: true}
 	case treeGone(err):
 		t.gone(p.Id(), id)
-		return nil, false, true
+		return syncOneResult{handled: true}
 	case err != nil:
 		if ctx.Err() != nil {
-			return nil, false, false
+			return syncOneResult{}
 		}
 		// See the pending field doc: the fetch may already have
 		// landed in storage, so this id may never show up in a
 		// diff again — park it or the controller replay is lost
 		// for the process lifetime.
-		t.markPending(id, mayFetch)
+		t.failPending(id, opts.mayFetch, err)
 		t.logParked(p.Id(), id, err)
-		return nil, false, true
+		var storeClosed error
+		if isClosedStoreErr(err) {
+			storeClosed = err
+		}
+		return syncOneResult{handled: true, storeClosed: storeClosed}
 	}
 	t.recovered(p.Id(), id)
-	return tree, mayFetch && !local, true
+	return syncOneResult{tree: tree, fetched: opts.mayFetch && !local, handled: true}
 }
 
 // synced settles a tree a round resolved: one fetched from p is
@@ -348,11 +424,6 @@ func (t *treeSyncerAdapter) synced(ctx context.Context, p peer.Peer, peers []pee
 	for _, q := range peers {
 		_ = st.SyncWithPeer(ctx, q)
 	}
-}
-
-// treeGone reports a tree deleted on this device: nothing to sync.
-func treeGone(err error) bool {
-	return errors.Is(err, spacestorage.ErrTreeStorageAlreadyDeleted)
 }
 
 // gone settles a tree deleted while it was queued: a park would retry
@@ -415,44 +486,6 @@ func (t *treeSyncerAdapter) logPass(msg string, n int, start time.Time, fields .
 	}
 }
 
-// eachOf runs fn over items, in order, on up to workers goroutines, and
-// returns when every call has returned.
-func eachOf[T any](items []T, workers int, fn func(T)) {
-	workers = min(workers, len(items))
-	if workers <= 1 {
-		for _, it := range items {
-			fn(it)
-		}
-		return
-	}
-	var (
-		wg   sync.WaitGroup
-		next atomic.Int64
-	)
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(next.Add(1)) - 1
-				if i >= len(items) {
-					return
-				}
-				fn(items[i])
-			}
-		}()
-	}
-	wg.Wait()
-}
-
-// getTreeRetries is how often a round asks again for a tree the peer
-// turned away as busy, and getTreeBackoff the first wait, doubled per
-// attempt. Vars so tests don't wait on them.
-var (
-	getTreeRetries = 4
-	getTreeBackoff = 50 * time.Millisecond
-)
-
 // askPeer runs ask under a slot of peerId's request budget, shared with
 // the rounds of every other space; first takes the budget's reserved
 // slot when the rest are in use (peerLimit.acquire). A peer that turns
@@ -490,11 +523,12 @@ func (t *treeSyncerAdapter) askPeer(ctx context.Context, peerId string, first bo
 // peer's request budget until it is fetched and replayed (the registry
 // does both in one step), the reserved slot when first; a tree known
 // to be local takes none.
-func (t *treeSyncerAdapter) getTree(ctx, peerCtx context.Context, peerId, id string, mayFetch, first bool) (tree objecttree.ObjectTree, err error) {
-	if !mayFetch {
+func (t *treeSyncerAdapter) getTree(ctx context.Context, peerId, id string, opts syncOneOpts) (tree objecttree.ObjectTree, err error) {
+	peerCtx := peer.CtxWithPeerId(ctx, peerId)
+	if !opts.mayFetch {
 		return t.registry.GetTree(peerCtx, t.spaceId, id)
 	}
-	err = t.askPeer(ctx, peerId, first, func() error {
+	err = t.askPeer(ctx, peerId, opts.first, func() error {
 		tree, err = t.registry.GetTree(peerCtx, t.spaceId, id)
 		return err
 	})
@@ -554,16 +588,27 @@ func (t *treeSyncerAdapter) roundFirst(ctx context.Context, seen map[string]stru
 	return out
 }
 
-// pendingIds snapshots the parked-tree set for a retry sweep.
+func (t *treeSyncerAdapter) nowTime() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
+// pendingIds snapshots the parked-tree ids eligible for retry right now
+// (no active backoff, or backoff elapsed).
 func (t *treeSyncerAdapter) pendingIds() []string {
+	now := t.nowTime()
 	t.pendingMu.Lock()
 	defer t.pendingMu.Unlock()
 	if len(t.pending) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(t.pending))
-	for id := range t.pending {
-		out = append(out, id)
+	for id, entry := range t.pending {
+		if entry.retryAt.IsZero() || !now.Before(entry.retryAt) {
+			out = append(out, id)
+		}
 	}
 	return out
 }
@@ -591,13 +636,49 @@ func (t *treeSyncerAdapter) syncingCount() int {
 func (t *treeSyncerAdapter) parkedMissing(id string) bool {
 	t.pendingMu.Lock()
 	defer t.pendingMu.Unlock()
-	return t.pending[id]
+	return t.pending[id].missing
 }
 
-// markPending parks id; a parked id already marked missing stays so.
+// isBackedOff reports whether id is currently parked with an active
+// retry backoff deadline after now.
+func (t *treeSyncerAdapter) isBackedOff(id string, now time.Time) bool {
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	cur, ok := t.pending[id]
+	return ok && !cur.retryAt.IsZero() && now.Before(cur.retryAt)
+}
+
+// markPending parks id without changing its failure count or backoff
+// (used when a round stops before reaching id, or when a diff re-offers
+// a backed-off id); an id already marked missing stays so.
 func (t *treeSyncerAdapter) markPending(id string, missing bool) {
 	t.pendingMu.Lock()
-	t.pending[id] = t.pending[id] || missing
+	cur := t.pending[id]
+	cur.missing = cur.missing || missing
+	t.pending[id] = cur
+	t.pendingMu.Unlock()
+}
+
+// failPending parks id after a fetch or materialization error, backing
+// off exponentially across rounds (immediately on closed-store errors,
+// from the second consecutive failure on transient errors).
+func (t *treeSyncerAdapter) failPending(id string, missing bool, err error) {
+	if errors.Is(err, list.ErrNoReadKey) {
+		t.pendingMu.Lock()
+		t.pending[id] = parkedTree{missing: t.pending[id].missing || missing}
+		t.pendingMu.Unlock()
+		return
+	}
+	closedStore := isClosedStoreErr(err)
+	now := t.nowTime()
+	t.pendingMu.Lock()
+	cur := t.pending[id]
+	cur.missing = cur.missing || missing
+	cur.failures++
+	if wait := parkedBackoff(cur.failures, closedStore); wait > 0 {
+		cur.retryAt = now.Add(wait)
+	}
+	t.pending[id] = cur
 	t.pendingMu.Unlock()
 }
 
@@ -607,11 +688,11 @@ func (t *treeSyncerAdapter) markPending(id string, missing bool) {
 func (t *treeSyncerAdapter) clearPending(id string) (recovered, missing bool) {
 	t.pendingMu.Lock()
 	defer t.pendingMu.Unlock()
-	missing, recovered = t.pending[id]
+	cur, recovered := t.pending[id]
 	if recovered {
 		delete(t.pending, id)
 	}
-	return recovered, missing
+	return recovered, cur.missing
 }
 
 // record stores the latest per-peer snapshot and fires the
@@ -626,7 +707,7 @@ func (t *treeSyncerAdapter) record(peerId string, newCount, changedCount int, er
 	t.pendingMu.Unlock()
 	snap := PeerSyncSnapshot{
 		PeerId:     peerId,
-		LastSyncAt: time.Now(),
+		LastSyncAt: t.nowTime(),
 		New:        newCount,
 		Changed:    changedCount,
 		Pending:    pendingCount,
@@ -655,4 +736,66 @@ func (t *treeSyncerAdapter) Stats() []PeerSyncSnapshot {
 		out = append(out, s)
 	}
 	return out
+}
+
+// treeGone reports a tree deleted on this device: nothing to sync.
+func treeGone(err error) bool {
+	return errors.Is(err, spacestorage.ErrTreeStorageAlreadyDeleted)
+}
+
+func isClosedStoreErr(err error) bool {
+	return errors.Is(err, anystore.ErrCollectionClosed) ||
+		errors.Is(err, anystore.ErrDBIsClosed) ||
+		errors.Is(err, anystorev1.ErrDBIsClosed) ||
+		errors.Is(err, ocache.ErrClosed) ||
+		errors.Is(err, errStorageDeleting) ||
+		errors.Is(err, errStorageClosed)
+}
+
+func parkedBackoff(failures int, closedStore bool) time.Duration {
+	step := failures - 2
+	if closedStore {
+		step = failures - 1
+	}
+	if step < 0 || parkedRetryBase <= 0 {
+		return 0
+	}
+	d := parkedRetryBase
+	for range step {
+		if d >= parkedRetryMax {
+			return parkedRetryMax
+		}
+		d *= 2
+	}
+	return min(d, parkedRetryMax)
+}
+
+// eachOf runs fn over items, in order, on up to workers goroutines, and
+// returns when every call has returned.
+func eachOf[T any](items []T, workers int, fn func(T)) {
+	workers = min(workers, len(items))
+	if workers <= 1 {
+		for _, it := range items {
+			fn(it)
+		}
+		return
+	}
+	var (
+		wg   sync.WaitGroup
+		next atomic.Int64
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(items) {
+					return
+				}
+				fn(items[i])
+			}
+		}()
+	}
+	wg.Wait()
 }

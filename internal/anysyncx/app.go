@@ -890,11 +890,13 @@ func (a *App) ParkedTreeCount(spaceId string) int {
 	return ts.pendingCount()
 }
 
-// CloseSyncJob ends spaceId's sync job and waits for its workers. The
-// SDK calls it before it closes the space's store: a job that outlives
-// the store would park every tree it still holds, and a load through
-// the registry would rebuild the store the teardown just closed. The
-// trees the job still holds stay counted (SyncingTreeCount).
+// CloseSyncJob ends spaceId's sync job and waits for its workers and
+// any inline sync rounds; it must not be called from inside a sync
+// round's goroutine. The SDK calls it before it closes the space's
+// store: a job that outlives the store would park every tree it still
+// holds, and a load through the registry would rebuild the store the
+// teardown just closed. The trees the job still holds stay counted
+// (SyncingTreeCount).
 func (a *App) CloseSyncJob(spaceId string) {
 	a.syncersMu.Lock()
 	ts := a.syncers[spaceId]

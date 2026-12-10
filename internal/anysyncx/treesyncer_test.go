@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	anystorev1 "github.com/anyproto/any-store"
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
@@ -377,6 +380,161 @@ func TestTreeSyncerBusyRetryStopsWithTheRound(t *testing.T) {
 	require.NoError(t, ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"t1", "t2"}))
 	require.Equal(t, 1, reg.gets["t1"])
 	require.Zero(t, reg.gets["t2"], "a finished round fetches nothing")
+}
+
+func TestTreeSyncerParkedRetriesBackOffExponentially(t *testing.T) {
+	prevBase, prevMax := parkedRetryBase, parkedRetryMax
+	parkedRetryBase, parkedRetryMax = 10*time.Second, 30*time.Second
+	t.Cleanup(func() { parkedRetryBase, parkedRetryMax = prevBase, prevMax })
+
+	now := time.Unix(1_000, 0)
+	reg := &scriptedRegistry{fail: map[string]error{"t1": errors.New("boom")}}
+	ts := newTreeSyncer("space1", reg, nil)
+	ts.now = func() time.Time { return now }
+	p := fakePeer{id: "peer1"}
+
+	// First failure: parked with one immediate retry allowed on the next round.
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
+	require.Equal(t, []string{"t1"}, reg.got())
+	require.Equal(t, 1, ts.pendingCount())
+
+	// Second consecutive failure arms parkedRetryBase (10s).
+	reg.calls = nil
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.Equal(t, []string{"t1"}, reg.got())
+	require.Equal(t, 1, ts.pendingCount())
+
+	// Rounds before retryAt skip the parked id even when the diff re-offers it.
+	reg.calls = nil
+	now = now.Add(9 * time.Second)
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
+	require.NoError(t, ts.SyncAll(context.Background(), p, []string{"t1"}, nil))
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.Empty(t, reg.got())
+	require.Equal(t, 1, ts.Stats()[0].Pending)
+
+	// At +10s the retry fires; third failure doubles backoff to 20s.
+	now = now.Add(time.Second)
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
+	require.Equal(t, []string{"t1"}, reg.got())
+
+	reg.calls = nil
+	now = now.Add(19 * time.Second)
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
+	require.Empty(t, reg.got())
+
+	// At +20s the retry succeeds and clears the parked state.
+	delete(reg.fail, "t1")
+	now = now.Add(time.Second)
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.Equal(t, []string{"t1"}, reg.got())
+	require.Zero(t, ts.pendingCount())
+}
+
+func TestTreeSyncerClosedStoreShortCircuitsAndBacksOffImmediately(t *testing.T) {
+	prevBase, prevMax := parkedRetryBase, parkedRetryMax
+	parkedRetryBase, parkedRetryMax = 10*time.Second, time.Minute
+	t.Cleanup(func() { parkedRetryBase, parkedRetryMax = prevBase, prevMax })
+
+	now := time.Unix(2_000, 0)
+	closedErr := fmt.Errorf("crdt: ensure builtin indexes for \"objects\": %w", anystore.ErrCollectionClosed)
+	ids := backlog(8)
+	fail := make(map[string]error, len(ids))
+	for _, id := range ids {
+		fail[id] = closedErr
+	}
+	reg := &scriptedRegistry{fail: fail}
+	ts := newTreeSyncer("space1", reg, nil)
+	ts.now = func() time.Time { return now }
+	core, logs := observer.New(zapcore.WarnLevel)
+	ts.log = logger.CtxLogger{Logger: zap.New(core)}
+	p := fakePeer{id: "peer1"}
+
+	// First round probes one tree, logs a single warning, and parks the
+	// whole batch with immediate backoff instead of hammering the closed store.
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
+	require.Equal(t, []string{"m01"}, reg.got())
+	require.Equal(t, len(ids), ts.pendingCount())
+	require.Len(t, logs.All(), 1)
+
+	// Both re-offered diffs and empty-diff rounds during backoff do zero
+	// registry probes and zero warnings.
+	reg.calls = nil
+	now = now.Add(5 * time.Second)
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
+	require.NoError(t, ts.SyncAll(context.Background(), p, ids, nil))
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.Empty(t, reg.got())
+	require.Len(t, logs.All(), 1)
+
+	// Once the store recovers and backoff elapses, all parked trees materialize.
+	reg.reset(nil)
+	now = now.Add(5 * time.Second)
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
+	require.ElementsMatch(t, ids, reg.got())
+	require.Zero(t, ts.pendingCount())
+
+	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", anystorev1.ErrDBIsClosed)))
+	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", errStorageDeleting)))
+	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", errStorageClosed)))
+}
+
+func TestTreeSyncerNoReadKeyDoesNotBackOff(t *testing.T) {
+	prevBase, prevMax := parkedRetryBase, parkedRetryMax
+	parkedRetryBase, parkedRetryMax = 10*time.Second, time.Minute
+	t.Cleanup(func() { parkedRetryBase, parkedRetryMax = prevBase, prevMax })
+
+	now := time.Unix(3_000, 0)
+	reg := &scriptedRegistry{fail: map[string]error{"t1": errors.New("transient")}}
+	ts := newTreeSyncer("space1", reg, nil)
+	ts.now = func() time.Time { return now }
+	p := fakePeer{id: "peer1"}
+
+	// Two transient failures arm a 10s backoff (failures=2).
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
+	now = now.Add(10 * time.Second)
+
+	// Switching to ErrNoReadKey clears the prior failure count and backoff.
+	reg.fail["t1"] = list.ErrNoReadKey
+	for range 3 {
+		reg.calls = nil
+		require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
+		require.Equal(t, []string{"t1"}, reg.got())
+	}
+
+	// A single new transient error after ErrNoReadKey starts fresh at failures=1
+	// (immediate next-round retry, no leftover backoff).
+	reg.fail["t1"] = errors.New("transient-after-key")
+	reg.calls = nil
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.Equal(t, []string{"t1"}, reg.got())
+
+	delete(reg.fail, "t1")
+	reg.calls = nil
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.Equal(t, []string{"t1"}, reg.got())
+	require.Zero(t, ts.pendingCount())
+}
+
+func TestTreeSyncerCloseStopsInlineRound(t *testing.T) {
+	started := make(chan struct{})
+	reg := &scriptedRegistry{fail: map[string]error{"m01": context.Canceled}}
+	reg.onGet = func(ctx context.Context, _ string) {
+		close(started)
+		<-ctx.Done()
+	}
+	ts := newTreeSyncer("space1", reg, nil)
+	done := make(chan error, 1)
+	go func() {
+		done <- ts.SyncAll(context.Background(), fakePeer{id: "peer1"}, nil, []string{"m01", "m02"})
+	}()
+	<-started
+	require.NoError(t, ts.Close(context.Background()))
+	require.NoError(t, <-done)
+	require.Equal(t, []string{"m01"}, reg.got())
+	require.Zero(t, ts.pendingCount(), "a closing syncer parks nothing")
+	require.Equal(t, 1, ts.syncingCount(), "interrupted inline tree stays counted for the watermark gate")
 }
 
 // busyRegistry refuses the first busy[id] fetches of a tree the way a

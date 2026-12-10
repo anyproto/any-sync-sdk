@@ -241,3 +241,123 @@ func TestTakeSpaceRuntime_WaitsForTheBuildAndTakesIt(t *testing.T) {
 	s.mu.Unlock()
 	require.False(t, present)
 }
+
+func TestBeginOffloadRuntime_BlocksStoreOnceAcrossCollectionSweep(t *testing.T) {
+	ctx := t.Context()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	s := &Service{
+		db:         db,
+		stores:     map[string]*spaceobjects.Store{},
+		building:   map[string]chan struct{}{},
+		offloading: map[string]chan struct{}{},
+	}
+	build := func(spaceId string, _ bool) *spaceobjects.Store {
+		st := spaceobjects.NewStore(spaceobjects.StoreConfig{
+			DB: db, SpaceId: spaceId, Alloc: object.NewVersionAllocator(""), DisableHistory: true,
+		})
+		t.Cleanup(func() { _ = st.Close() })
+		return st
+	}
+
+	first := s.storeOnce("a", build)
+	firstObjs, err := first.SharedObjects(ctx)
+	require.NoError(t, err)
+	seedDoc(t, ctx, firstObjs, "obj1")
+
+	taken, endOffload := s.beginOffloadRuntime("a")
+	require.Same(t, first, taken)
+	require.NoError(t, taken.Close())
+
+	// A concurrent load on the offloading space must wait until the sweep
+	// finishes instead of opening <spaceId>_objects mid-drop.
+	rebuilt := make(chan *spaceobjects.Store, 1)
+	rebuiltDone := make(chan struct{})
+	go func() {
+		rebuilt <- s.storeOnce("a", build)
+		close(rebuiltDone)
+	}()
+	requireBlocked(t, rebuiltDone, "storeOnce during offload")
+
+	// Sibling spaces continue building freely while "a" offloads.
+	siblingDone := make(chan struct{})
+	go func() {
+		_ = s.storeOnce("b", build)
+		close(siblingDone)
+	}()
+	requireReturned(t, siblingDone, "storeOnce(b)")
+
+	require.NoError(t, s.dropSpaceCollections(ctx, "a"))
+	endOffload()
+
+	requireReturned(t, rebuiltDone, "storeOnce after offload")
+	second := <-rebuilt
+	require.NotSame(t, first, second)
+
+	// The rebuilt store opens a fresh live <spaceId>_objects handle rather
+	// than holding a dropped handle from before the sweep.
+	secondObjs, err := second.SharedObjects(ctx)
+	require.NoError(t, err)
+	seedDoc(t, ctx, secondObjs, "obj2")
+}
+
+func TestCloseStores_WaitsForActiveOffloadAndPublishesClosedStore(t *testing.T) {
+	s, bare := newStoreOnceService(t)
+	_, endOffload := s.beginOffloadRuntime("a")
+
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
+
+	waiterDone := make(chan struct{})
+	var got *spaceobjects.Store
+	go func() {
+		got = s.storeOnce("a", func(id string, _ bool) *spaceobjects.Store { return bare(id) })
+		close(waiterDone)
+	}()
+	closeDone := make(chan struct{})
+	go func() {
+		s.closeStores()
+		close(closeDone)
+	}()
+
+	requireBlocked(t, waiterDone, "storeOnce during active offload while closing")
+	requireBlocked(t, closeDone, "closeStores during active offload")
+
+	endOffload()
+	requireReturned(t, closeDone, "closeStores after offload ends")
+	requireReturned(t, waiterDone, "storeOnce after offload ends")
+	requireClosed(t, got)
+	s.mu.Lock()
+	require.Same(t, got, s.stores["a"])
+	s.mu.Unlock()
+}
+
+func TestBeginOffloadRuntime_SerializesConcurrentOffloadsAndTakes(t *testing.T) {
+	s, bare := newStoreOnceService(t)
+	first := s.storeOnce("a", func(id string, _ bool) *spaceobjects.Store { return bare(id) })
+
+	taken1, end1 := s.beginOffloadRuntime("a")
+	require.Same(t, first, taken1)
+
+	secondOffloadDone := make(chan struct{})
+	go func() {
+		taken2, end2 := s.beginOffloadRuntime("a")
+		require.Nil(t, taken2)
+		end2()
+		close(secondOffloadDone)
+	}()
+	takeDone := make(chan struct{})
+	go func() {
+		require.Nil(t, s.takeSpaceRuntime("a"))
+		close(takeDone)
+	}()
+	requireBlocked(t, secondOffloadDone, "concurrent beginOffloadRuntime")
+	requireBlocked(t, takeDone, "concurrent takeSpaceRuntime")
+
+	end1()
+	requireReturned(t, secondOffloadDone, "concurrent beginOffloadRuntime")
+	requireReturned(t, takeDone, "concurrent takeSpaceRuntime")
+}

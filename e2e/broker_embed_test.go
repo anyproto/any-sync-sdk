@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,15 +16,15 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// TestE2E_BrokerEmbed covers SYN-42 end-to-end: the filenode-v2 broker
-// embedding surface. Account A (a regular member device) creates a
-// space and registers payload rows. Account B — a DIFFERENT account,
-// never a member and holding no keys — opens the SDK in Headless mode
-// with selective sync (payloads only), Tracks A's spaceId, Gets it (the
-// bare spaceId is enough: any-sync SpacePull bootstraps storage from
-// the responsible nodes), and reads the cleartext row fields through
-// the public PayloadsView. Then B Evicts the space (close WITHOUT
-// delete) and Gets it again — the rows reopen from local disk.
+// TestE2E_BrokerEmbed covers the headless broker embedding surface end-to-end.
+// Account A (a regular member device) creates a space and registers payload
+// rows. Account B — a different account, never a member and holding no keys —
+// opens the SDK in Headless mode with selective sync (payloads only), Tracks
+// A's spaceId, Gets it (any-sync SpacePull bootstraps storage from the
+// responsible nodes), and reads the cleartext row fields through the public
+// PayloadsView. Then B exercises both Evict (close without delete) and
+// OffloadSpace (drop all local collections and per-space storage) followed by
+// Get.
 func TestE2E_BrokerEmbed(t *testing.T) {
 	t.Parallel()
 	yaml, confPath, err := loadAnySyncNetwork()
@@ -47,12 +48,10 @@ func TestE2E_BrokerEmbed(t *testing.T) {
 	t.Cleanup(func() { _ = sdkA.Close() })
 
 	sp, err := sdkA.Spaces().Create(ctx, space.CreateRequest{Name: "BrokerSource"})
-	if err != nil {
-		if isNoNetworkErr(err) {
-			t.Skipf("network unreachable on space create: %v", err)
-		}
-		t.Fatalf("Create: %v", err)
+	if err != nil && isNoNetworkErr(err) {
+		t.Skipf("network unreachable on space create: %v", err)
 	}
+	require.NoError(t, err, "Create")
 
 	// The owner carries a type binding so its tree has content (see
 	// TestE2E_Payloads for why a root-only owner never reaches the node).
@@ -104,15 +103,13 @@ func TestE2E_BrokerEmbed(t *testing.T) {
 	require.NoError(t, sdkB.Spaces().Track(ctx, sp.Id()))
 	require.NoError(t, sdkB.Spaces().Track(ctx, sp.Id()), "Track must be idempotent")
 	var spB space.Space
-	if !waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
+	require.True(t, waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
 		spB, err = sdkB.Spaces().Get(ctx, sp.Id())
 		if err != nil {
 			t.Logf("broker Get not ready yet: %v", err)
 		}
 		return err == nil
-	}) {
-		t.Fatalf("broker never bootstrapped the tracked space: %v", err)
-	}
+	}), "broker never bootstrapped the tracked space: %v", err)
 
 	// The payloads object materializes (selected type) and both rows
 	// converge through the public read-only view. The child tree can
@@ -139,10 +136,10 @@ func TestE2E_BrokerEmbed(t *testing.T) {
 	}
 
 	var rows []space.PayloadRow
-	if !waitFor(ctx, 150*time.Second, 500*time.Millisecond, func() bool {
+	require.True(t, waitFor(ctx, 150*time.Second, 500*time.Millisecond, func() bool {
 		_ = spB.SyncHeads(ctx)
 		objIds, lerr := spB.Payloads().ListObjects(ctx)
-		if lerr != nil || !containsString(objIds, objId) {
+		if lerr != nil || !slices.Contains(objIds, objId) {
 			return false
 		}
 		rows, lerr = spB.Payloads().ListRows(ctx, objId)
@@ -151,9 +148,7 @@ func TestE2E_BrokerEmbed(t *testing.T) {
 			return false
 		}
 		return len(rows) == 2
-	}) {
-		t.Fatalf("broker never converged to 2 payloads rows (got %d)", len(rows))
-	}
+	}), "broker never converged to 2 payloads rows")
 	assertRows(rows)
 
 	// Selective sync held: A's content trees did not materialize.
@@ -177,5 +172,26 @@ func TestE2E_BrokerEmbed(t *testing.T) {
 	rows, err = spB.Payloads().ListRows(ctx, objId)
 	require.NoError(t, err)
 	require.Len(t, rows, 2, "rows must be readable after Evict + Get")
+	assertRows(rows)
+
+	// OffloadSpace = close + drop all local SDK CRDT collections and per-space
+	// DB; re-Track + Get must re-bootstrap cleanly without closed collection handles.
+	off, ok := sdkB.Spaces().(interface {
+		OffloadSpace(ctx context.Context, spaceId string)
+	})
+	require.True(t, ok, "Spaces() must expose OffloadSpace")
+	off.OffloadSpace(ctx, sp.Id())
+	require.NoError(t, sdkB.Spaces().Track(ctx, sp.Id()))
+	spB, err = sdkB.Spaces().Get(ctx, sp.Id())
+	require.NoError(t, err, "Get after OffloadSpace must re-bootstrap")
+	require.True(t, waitFor(ctx, 90*time.Second, 250*time.Millisecond, func() bool {
+		_ = spB.SyncHeads(ctx)
+		ids, lerr := spB.Payloads().ListObjects(ctx)
+		if lerr != nil || !slices.Contains(ids, objId) {
+			return false
+		}
+		rows, lerr = spB.Payloads().ListRows(ctx, objId)
+		return lerr == nil && len(rows) == 2
+	}), "broker must re-converge to 2 payloads rows after OffloadSpace + Get")
 	assertRows(rows)
 }

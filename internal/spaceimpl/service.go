@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,6 +137,10 @@ type Service struct {
 	// (storeOnce), closed when the build ends: the store is published,
 	// or the build panicked (runBuild).
 	building map[string]chan struct{}
+	// offloading holds the done channel of each space offload in flight
+	// (OffloadSpace), closed once its CRDT collections and per-space DB
+	// sweep finishes so storeOnce never builds into a mid-sweep drop.
+	offloading map[string]chan struct{}
 	// techSpace is the restricted handle over the tech space, built on
 	// first Get(techSpaceId). One instance per process: its bundles
 	// API holds per-id install locks.
@@ -281,6 +286,7 @@ func New(app *anysyncx.App, tsp *techspace.Service, indexer space.Indexer, db an
 		allocs:              make(map[string]*object.VersionAllocator),
 		gapSets:             make(map[string]*spaceobjects.GapSet),
 		building:            make(map[string]chan struct{}),
+		offloading:          make(map[string]chan struct{}),
 		derivations:         make(map[string]space.DeriveRequest),
 		spaceIndexIds:       make(map[string]string),
 		spaceIndexWatchers:  make(map[string]*spaceIndexWatcher),
@@ -381,6 +387,11 @@ func (s *Service) storeFor(spaceId string) *spaceobjects.Store {
 func (s *Service) storeOnce(spaceId string, build func(spaceId string, closing bool) *spaceobjects.Store) *spaceobjects.Store {
 	for {
 		s.mu.Lock()
+		if done, ok := s.offloading[spaceId]; ok {
+			s.mu.Unlock()
+			<-done
+			continue
+		}
 		if st, ok := s.stores[spaceId]; ok {
 			s.mu.Unlock()
 			return st
@@ -444,6 +455,17 @@ func (s *Service) runBuild(spaceId string, done chan struct{}, closing bool, bui
 	return st
 }
 
+// waitOffloads blocks until every space offload in flight at the call
+// has finished its collection sweep.
+func (s *Service) waitOffloads() {
+	s.mu.Lock()
+	offloading := slices.Collect(maps.Values(s.offloading))
+	s.mu.Unlock()
+	for _, done := range offloading {
+		<-done
+	}
+}
+
 // waitStoreBuilds blocks until every store build in flight at the call
 // has ended (published, or panicked). Builds that start later are not
 // covered.
@@ -465,6 +487,20 @@ func (s *Service) waitStoreBuilds() {
 func (s *Service) awaitBuildLocked(spaceId string) {
 	for {
 		done, ok := s.building[spaceId]
+		if !ok {
+			return
+		}
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
+}
+
+// awaitOffloadLocked returns once no offload of spaceId is in flight.
+// Called and returns with s.mu held; the lock is dropped while waiting.
+func (s *Service) awaitOffloadLocked(spaceId string) {
+	for {
+		done, ok := s.offloading[spaceId]
 		if !ok {
 			return
 		}
@@ -2538,6 +2574,7 @@ func (s *Service) closeStores() {
 		}()
 	}
 	wg.Wait()
+	s.waitOffloads()
 	s.waitStoreBuilds()
 }
 

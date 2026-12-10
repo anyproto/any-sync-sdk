@@ -162,6 +162,9 @@ func (s *Service) closeSpaceRuntime(ctx context.Context, spaceId string) {
 	}
 }
 
+// evictSpaceActors stops spaceId's watchers, sync rounds, pubsub
+// subscriptions, and cached commonspace handle; it must not be called
+// from inside a sync round's goroutine.
 func (s *Service) evictSpaceActors(ctx context.Context, spaceId string) {
 	s.watchers.stopForSpace(spaceId)
 	// The sync job and inline sync rounds stop before the space evicts.

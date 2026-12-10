@@ -3,6 +3,7 @@ package spaceimpl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -37,7 +38,7 @@ var offloadLog = logger.NewNamed("sdk.spaceoffload")
 // independent of the sweep and always run — notably the file-job
 // removal, since an orphaned job would retry against the deleted space
 // forever.
-func (s *Service) OffloadSpace(ctx context.Context, spaceId string) {
+func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
 	// 0. Claim the any-sync store before the space closes: a load racing
 	// the teardown (inbound sync, a follower pass) would otherwise reopen
 	// it between the eviction and the removal. A failed claim means
@@ -50,7 +51,7 @@ func (s *Service) OffloadSpace(ctx context.Context, spaceId string) {
 		claim, claimErr = s.app.ClaimSpaceStorage(ctx, spaceId)
 		if claimErr != nil {
 			offloadLog.Warn("claim storage; aborting offload", zap.String("spaceId", spaceId), zap.Error(claimErr))
-			return
+			return fmt.Errorf("spaceimpl: OffloadSpace %s: claim storage: %w", spaceId, claimErr)
 		}
 	}
 
@@ -59,21 +60,24 @@ func (s *Service) OffloadSpace(ctx context.Context, spaceId string) {
 	// the CRDT collection sweep, the file store/job cleanup, and the
 	// per-space DB removal so no concurrent storeOnce load or SDK shutdown
 	// can race them.
-	ctx, ok := s.offloadSpaceStorage(ctx, spaceId, claim)
-	if !ok {
-		return
+	cleanupCtx, evicted, offloadErr := s.offloadSpaceStorage(ctx, spaceId, claim)
+	if !evicted {
+		return offloadErr
 	}
 
 	// 7. Drop the account-values carrier tree in tech space.
-	if err := s.tsp.DropAccountValues(ctx, spaceId); err != nil {
-		offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
-	}
+	if s.tsp != nil {
+		if err := s.tsp.DropAccountValues(cleanupCtx, spaceId); err != nil {
+			offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
+		}
 
-	// 8. Prune this space from the identities directory so spaceIds keeps
-	// reflecting live memberships.
-	if err := s.tsp.RemoveSpaceFromIdentities(ctx, spaceId); err != nil {
-		offloadLog.Debug("prune identities", zap.String("spaceId", spaceId), zap.Error(err))
+		// 8. Prune this space from the identities directory so spaceIds keeps
+		// reflecting live memberships.
+		if err := s.tsp.RemoveSpaceFromIdentities(cleanupCtx, spaceId); err != nil {
+			offloadLog.Debug("prune identities", zap.String("spaceId", spaceId), zap.Error(err))
+		}
 	}
+	return offloadErr
 }
 
 // Evict closes a space without deleting anything: watchers stop, the
@@ -97,13 +101,13 @@ func (s *Service) Evict(ctx context.Context, spaceId string) error {
 // per-space offload barrier while closing its Store, sweeping its CRDT
 // collections, deleting (or releasing) its claimed any-sync DB, and
 // pruning its local file store and file jobs.
-func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim anysyncx.SpaceStorageClaim) (context.Context, bool) {
+func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim anysyncx.SpaceStorageClaim) (cleanupCtx context.Context, evicted bool, offloadErr error) {
 	if err := s.evictSpaceActors(ctx, spaceId); err != nil {
 		offloadLog.Warn("evict space; aborting offload", zap.String("spaceId", spaceId), zap.Error(err))
 		if claim != nil {
 			claim.Release()
 		}
-		return ctx, false
+		return ctx, false, fmt.Errorf("spaceimpl: OffloadSpace %s: evict space: %w", spaceId, err)
 	}
 	store, endOffload := s.beginOffloadRuntime(spaceId)
 	defer endOffload()
@@ -126,9 +130,10 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 	sweepErr := s.dropSpaceCollections(ctx, spaceId)
 	if sweepErr != nil {
 		offloadLog.Warn("drop collections; storage kept for retry", zap.String("spaceId", spaceId), zap.Error(sweepErr))
+		offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: drop collections: %w", spaceId, sweepErr)
 	}
 
-	cleanupCtx := ctx
+	cleanupCtx = ctx
 	if !s.isClosing() {
 		cleanupCtx = context.WithoutCancel(ctx)
 	}
@@ -156,12 +161,13 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 		if sweepErr == nil {
 			if err := claim.Delete(cleanupCtx); err != nil {
 				offloadLog.Warn("delete storage", zap.String("spaceId", spaceId), zap.Error(err))
+				offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: delete storage: %w", spaceId, err)
 			}
 		} else {
 			claim.Release()
 		}
 	}
-	return cleanupCtx, true
+	return cleanupCtx, true, offloadErr
 }
 
 // closeSpaceRuntime tears down the in-memory side of one space — used

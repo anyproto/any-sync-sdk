@@ -1414,7 +1414,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.OneToOneDeletedStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark 1-1 deleted: %w", err)
 		}
-		s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadSpace(ctx, spaceId)
 		// No coordinator kick: a 1-1 is never node-deleted. Other devices
 		// offload via their own reconciler when the synced marker arrives.
 		return nil
@@ -1427,7 +1427,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.GuestDeletedRemoteStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark guest space deleted: %w", err)
 		}
-		s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadSpace(ctx, spaceId)
 		return nil
 	case ok && rec.Derived:
 		return space.ErrIsDerivedSpace
@@ -1439,7 +1439,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusDeleted); err != nil {
 		return fmt.Errorf("spaceimpl: mark deleted: %w", err)
 	}
-	s.OffloadSpace(ctx, spaceId)
+	_ = s.OffloadSpace(ctx, spaceId)
 	s.kickDeletionReconciler()
 	return nil
 }

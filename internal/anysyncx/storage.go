@@ -388,7 +388,7 @@ func (s *storageProvider) releaseCloseHold(id string) {
 		return
 	}
 	e := s.stores[id]
-	if e == nil || e.pending != nil {
+	if e == nil || (!e.deleting && e.pending != nil) {
 		s.mu.Unlock()
 		return
 	}

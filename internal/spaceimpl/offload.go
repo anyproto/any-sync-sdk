@@ -260,7 +260,7 @@ func (s *Service) evictSpaceActors(ctx context.Context, spaceId string) error {
 // ErrSpaceClosing, forgets spaceId's Store and per-space wiring, and
 // returns the Store to close.
 func (s *Service) beginOffloadRuntime(spaceId string) (*spaceobjects.Store, func()) {
-	return s.beginSpaceBarrier(spaceId)
+	return s.beginSpaceBarrier(spaceId, true)
 }
 
 // beginEvictRuntime arms spaceId's runtime teardown barrier across
@@ -268,10 +268,10 @@ func (s *Service) beginOffloadRuntime(spaceId string) (*spaceobjects.Store, func
 // callbacks and concurrent loads fail fast with ErrSpaceClosing instead
 // of deadlocking.
 func (s *Service) beginEvictRuntime(spaceId string) (*spaceobjects.Store, func()) {
-	return s.beginSpaceBarrier(spaceId)
+	return s.beginSpaceBarrier(spaceId, false)
 }
 
-func (s *Service) beginSpaceBarrier(spaceId string) (*spaceobjects.Store, func()) {
+func (s *Service) beginSpaceBarrier(spaceId string, bumpOffload bool) (*spaceobjects.Store, func()) {
 	s.mu.Lock()
 	for s.offloading[spaceId] != nil || s.building[spaceId] != nil {
 		s.awaitOffloadLocked(spaceId)
@@ -282,6 +282,16 @@ func (s *Service) beginSpaceBarrier(spaceId string) (*spaceobjects.Store, func()
 		s.offloading = make(map[string]chan struct{})
 	}
 	s.offloading[spaceId] = done
+	if bumpOffload {
+		if s.offloadGen == nil {
+			s.offloadGen = make(map[string]uint64)
+		}
+		s.offloadGen[spaceId]++
+		if s.offloadActive == nil {
+			s.offloadActive = make(map[string]bool)
+		}
+		s.offloadActive[spaceId] = true
+	}
 	store := s.deleteSpaceRuntimeLocked(spaceId)
 	s.mu.Unlock()
 
@@ -296,6 +306,9 @@ func (s *Service) beginSpaceBarrier(spaceId string) (*spaceobjects.Store, func()
 				endAppClose()
 			}
 			s.mu.Lock()
+			if bumpOffload {
+				delete(s.offloadActive, spaceId)
+			}
 			if s.offloading[spaceId] == done {
 				delete(s.offloading, spaceId)
 			}

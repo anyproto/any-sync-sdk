@@ -748,3 +748,63 @@ func TestStoreOnceCtx_RechecksAllowBuildAfterWaiting(t *testing.T) {
 	assert.Nil(t, s.stores["a"])
 	s.mu.Unlock()
 }
+
+func TestOffloadSpace_RejectsLateFileJobEnqueueFromStaleHandle(t *testing.T) {
+	ctx := t.Context()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	s, _ := newStoreOnceService(t)
+	s.db = db
+
+	q, err := status.NewQueue(ctx, db, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+	s.SetFiles(nil, nil, nil, q)
+
+	const spaceId = "sp-late-pin"
+	store1, err := s.storeFor(ctx, spaceId)
+	require.NoError(t, err)
+	staleHandle := newSpace(spaceId, nil, nil, store1, s)
+
+	// Plain Evict keeps disk state and offload generation intact: an attach
+	// finishing its durable enqueue right after RAM eviction still lands.
+	require.NoError(t, s.Evict(ctx, spaceId))
+	evictJob := status.Job{Kind: status.KindDurable, SpaceId: spaceId, FileId: "f-after-evict"}
+	require.NoError(t, q.EnqueueIf(ctx, evictJob, func() error {
+		return staleHandle.allowFileJobEnqueue(ctx)
+	}))
+
+	// OffloadSpace runs to completion (releasing BlockSpace) and removes all
+	// queued jobs; even after a generation-2 Store is rebuilt, the generation-1
+	// stale handle cannot enqueue a ghost pin/durable job.
+	require.NoError(t, s.OffloadSpace(ctx, spaceId))
+	jobs, err := q.ListSpace(ctx, spaceId)
+	require.NoError(t, err)
+	assert.Empty(t, jobs)
+
+	store2, err := s.storeFor(ctx, spaceId)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store2.Close() })
+	freshHandle := newSpace(spaceId, nil, nil, store2, s)
+
+	ghostPin := status.Job{Kind: status.KindPin, SpaceId: spaceId, FileId: "f-stale"}
+	err = q.EnqueueIf(ctx, ghostPin, func() error {
+		return staleHandle.allowFileJobEnqueue(ctx)
+	})
+	require.ErrorIs(t, err, errSpaceOffloading)
+
+	jobs, err = q.ListSpace(ctx, spaceId)
+	require.NoError(t, err)
+	assert.Empty(t, jobs)
+
+	freshPin := status.Job{Kind: status.KindPin, SpaceId: spaceId, FileId: "f-fresh"}
+	require.NoError(t, q.EnqueueIf(ctx, freshPin, func() error {
+		return freshHandle.allowFileJobEnqueue(ctx)
+	}))
+	jobs, err = q.ListSpace(ctx, spaceId)
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	assert.Equal(t, "f-fresh", jobs[0].FileId)
+}

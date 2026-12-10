@@ -146,7 +146,9 @@ type Service struct {
 	building map[string]chan struct{}
 	// offloading holds the done channel of each space runtime barrier in
 	// flight (OffloadSpace or Evict), closed once teardown completes.
-	offloading map[string]chan struct{}
+	offloading    map[string]chan struct{}
+	offloadActive map[string]bool
+	offloadGen    map[string]uint64
 	// sweepMu serializes dropSpaceCollections across concurrent offloads so
 	// mutual-roster sibling spaces never leave shared per-object collections
 	// orphaned.
@@ -355,6 +357,9 @@ func (s *Service) hasLiveTree(spaceId, treeId string) bool {
 // from sdk.Open before any Space handle is handed out.
 func (s *Service) SetFiles(up *upload.Service, fe *fetch.Service, st *filestore.Store, q *status.Queue) {
 	s.files, s.fetch, s.fstore, s.fqueue = up, fe, st, q
+	if q != nil {
+		q.SetSpaceGate(s.allowFileJobEnqueue)
+	}
 }
 
 // SetDatasetVersions configures runtime dataset version overrides before spaces load.
@@ -569,6 +574,7 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	}
 	s.allocs[spaceId] = alloc
 	dsVersions := s.datasetVersions
+	offloadGen := s.offloadGen[spaceId]
 	s.mu.Unlock()
 	var (
 		selectiveTypes []string
@@ -592,6 +598,7 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 		SelectiveTypes:  selectiveTypes,
 		Sweeper:         s.sweeper,
 		DatasetVersions: dsVersions,
+		OffloadGen:      offloadGen,
 	})
 	st.SetGapSet(s.gapSetFor(spaceId))
 	// Account-wide gate: once the tech space carries a CRDT version
@@ -2747,6 +2754,38 @@ func (s *Service) isClosingOrOffloading(spaceId string) bool {
 		return true
 	}
 	return s.app != nil && s.app.IsSpaceClosing(spaceId)
+}
+
+func (s *Service) currentOffloadGen(spaceId string) uint64 {
+	s.mu.Lock()
+	gen := s.offloadGen[spaceId]
+	s.mu.Unlock()
+	return gen
+}
+
+func (s *Service) allowFileJobEnqueue(ctx context.Context, spaceId string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	busy := s.closing || s.offloadActive[spaceId]
+	s.mu.Unlock()
+	if busy {
+		return errSpaceOffloading
+	}
+	if s.app != nil && !s.app.SpaceExists(spaceId) {
+		return errSpaceOffloading
+	}
+	if s.tsp != nil && spaceId != s.tsp.SpaceId() {
+		rec, ok, err := s.tsp.Lookup(context.WithoutCancel(ctx), spaceId)
+		if err != nil {
+			return errSpaceOffloading
+		}
+		if ok && rec.IsDeleted() && !rec.JoinEnded() {
+			return errSpaceOffloading
+		}
+	}
+	return nil
 }
 
 func (s *Service) allowSpaceStoreBuild(ctx context.Context, spaceId string) bool {

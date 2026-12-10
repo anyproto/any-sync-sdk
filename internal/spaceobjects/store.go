@@ -410,6 +410,7 @@ type Store struct {
 	// moved past what this SDK supports) that no per-space state may
 	// clear.
 	globalGate           atomic.Pointer[func() error]
+	offloadGen           uint64
 	accountScopedUpgrade bool
 }
 
@@ -530,6 +531,9 @@ type StoreConfig struct {
 
 	// BundleIndexId overrides the object id holding the bundles dataset when different from spaceIndex (tech space).
 	BundleIndexId string
+
+	// OffloadGen stamps the space offload generation observed when this Store was built.
+	OffloadGen uint64
 }
 
 // SetWriteGateErr installs (non-nil) or clears (nil) the user-write
@@ -836,10 +840,19 @@ func NewStore(cfg StoreConfig) *Store {
 		ocache.WithGCPeriod(objectCacheGC),
 	)
 	s.passCond = sync.NewCond(&s.passStateMu)
+	s.offloadGen = cfg.OffloadGen
 	s.initCollectionParents(context.Background())
 	s.drainer = newDrainer(s)
 	s.drainer.Run()
 	return s
+}
+
+// OffloadGen returns the space offload generation stamped on this Store at build time.
+func (s *Store) OffloadGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.offloadGen
 }
 
 // Close shuts down per-Store background workers (release loop, drainer,

@@ -33,11 +33,12 @@ import (
 // first access — they're cheap structs that delegate back to the
 // store for actual work.
 type spaceImpl struct {
-	id     string
-	app    *anysyncx.App
-	tsp    *techspace.Service
-	store  *spaceobjects.Store
-	parent *Service
+	id         string
+	app        *anysyncx.App
+	tsp        *techspace.Service
+	store      *spaceobjects.Store
+	parent     *Service
+	offloadGen uint64
 	// techIndexId is set on the inner impl of the tech-space handle:
 	// the resident tech index object stands in for the per-space
 	// spaceIndex object (no derive, no index watcher wiring).
@@ -53,7 +54,14 @@ type spaceImpl struct {
 }
 
 func newSpace(id string, app *anysyncx.App, tsp *techspace.Service, store *spaceobjects.Store, parent *Service) *spaceImpl {
-	s := &spaceImpl{id: id, app: app, tsp: tsp, store: store, parent: parent}
+	var offloadGen uint64
+	switch {
+	case store != nil:
+		offloadGen = store.OffloadGen()
+	case parent != nil:
+		offloadGen = parent.currentOffloadGen(id)
+	}
+	s := &spaceImpl{id: id, app: app, tsp: tsp, store: store, parent: parent, offloadGen: offloadGen}
 	s.objects = newObjectService(s)
 	s.types = newTypesAPI(s)
 	s.collections = newCollectionsAPI(s, s.types)
@@ -68,6 +76,16 @@ func newSpace(id string, app *anysyncx.App, tsp *techspace.Service, store *space
 }
 
 func (s *spaceImpl) Id() string { return s.id }
+
+func (s *spaceImpl) allowFileJobEnqueue(ctx context.Context) error {
+	if s.parent == nil {
+		return nil
+	}
+	if s.parent.currentOffloadGen(s.id) != s.offloadGen {
+		return errSpaceOffloading
+	}
+	return s.parent.allowFileJobEnqueue(ctx, s.id)
+}
 
 // indexObjectId resolves this space's spaceIndex object: the tech
 // index on the tech handle's inner impl, otherwise the per-space

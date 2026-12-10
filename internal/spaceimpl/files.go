@@ -228,7 +228,11 @@ func (s *spaceImpl) scheduleTakeover(ctx context.Context, row payloads.Row) {
 	if err != nil || info.State != filestore.StateComplete || !s.canWrite(ctx) {
 		return
 	}
-	if err = q.EnqueueDelayed(ctx, status.KindDurable, s.id, row.Id, takeoverDelay()); err != nil {
+	job := status.Job{Kind: status.KindDurable, SpaceId: s.id, FileId: row.Id}
+	err = q.EnqueueDelayedIf(ctx, job, takeoverDelay(), func() error {
+		return s.allowFileJobEnqueue(ctx)
+	})
+	if err != nil && !errors.Is(err, errSpaceOffloading) && !errors.Is(err, status.ErrSpaceBlocked) {
 		filesLog.Warn("schedule durability takeover", zap.String("fileId", row.Id), zap.Error(err))
 	}
 }
@@ -503,10 +507,10 @@ func (f *filesAPI) Pin(ctx context.Context, fileId string) error {
 	if row.Inline() {
 		return nil // rides the row; nothing to fetch
 	}
-	if f.s.parent.isClosingOrOffloading(f.s.id) {
-		return errSpaceOffloading
-	}
-	return q.Enqueue(ctx, status.KindPin, f.s.id, fileId)
+	job := status.Job{Kind: status.KindPin, SpaceId: f.s.id, FileId: fileId}
+	return q.EnqueueIf(ctx, job, func() error {
+		return f.s.allowFileJobEnqueue(ctx)
+	})
 }
 
 // Retry makes the file's pending background work due immediately,
@@ -521,11 +525,14 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	if err != nil {
 		return err
 	}
-	kickedDurable, err := q.KickJob(ctx, status.KindDurable, f.s.id, fileId)
+	allow := func() error { return f.s.allowFileJobEnqueue(ctx) }
+	durableJob := status.Job{Kind: status.KindDurable, SpaceId: f.s.id, FileId: fileId}
+	kickedDurable, err := q.KickJobIf(ctx, durableJob, allow)
 	if err != nil {
 		return err
 	}
-	if _, err = q.KickJob(ctx, status.KindPin, f.s.id, fileId); err != nil {
+	pinJob := status.Job{Kind: status.KindPin, SpaceId: f.s.id, FileId: fileId}
+	if _, err = q.KickJobIf(ctx, pinJob, allow); err != nil {
 		return err
 	}
 	if kickedDurable || row.Inline() || row.NetworkSign != "" {
@@ -541,7 +548,7 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	if err != nil || info.State != filestore.StateComplete {
 		return nil // nothing local to upload; SYN-24 P2P may change this
 	}
-	return q.Enqueue(ctx, status.KindDurable, f.s.id, fileId)
+	return q.EnqueueIf(ctx, durableJob, allow)
 }
 
 // Offload drops the file's local bytes (refetchable-only). See
@@ -685,4 +692,15 @@ func (r payloadsRegistrar) FindRow(ctx context.Context, fileId string) (payloads
 
 func (r payloadsRegistrar) Row(ctx context.Context, ownerId, fileId string) (payloads.Row, error) {
 	return r.p.GetRow(ctx, ownerId, fileId)
+}
+
+func (r payloadsRegistrar) EnqueueDurable(ctx context.Context, fileId string) error {
+	q := r.p.s.parent.fqueue
+	if q == nil {
+		return nil
+	}
+	job := status.Job{Kind: status.KindDurable, SpaceId: r.p.s.id, FileId: fileId}
+	return q.EnqueueIf(ctx, job, func() error {
+		return r.p.s.allowFileJobEnqueue(ctx)
+	})
 }

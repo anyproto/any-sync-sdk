@@ -2,6 +2,7 @@ package anysyncx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -100,14 +101,8 @@ type App struct {
 	// from newTreeSyncerForSpace; never removed (adapter lives as
 	// long as the space stays in the spaceCache, and stats survive
 	// brief ocache evictions when the same id loads again).
-	syncersMu       sync.Mutex
-	syncers         map[string]*treeSyncerAdapter
-	inFlightSyncers map[*treeSyncerAdapter]struct{}
-	syncersClosing  bool
-
-	closingMu     sync.RWMutex
-	closingSpaces map[string]int
-	appClosing    atomic.Bool
+	syncersMu sync.Mutex
+	syncers   map[string]*treeSyncerAdapter
 	// treeLimits is the per-peer request budget every space's tree
 	// syncer takes from: a peer caps a client's requests across all
 	// its spaces.
@@ -139,8 +134,7 @@ type App struct {
 	// pubsub is the commonspace/pubsub engine (ephemeral, ACL-gated
 	// pub/sub). Registered as an app component; reached through the
 	// PubSub* pass-throughs.
-	pubsub      pubsub.Service
-	pubsubPeers *pubsubPeers
+	pubsub pubsub.Service
 }
 
 // New brings up the any-sync app. Order matters: keys first (provider
@@ -395,7 +389,6 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		headless:           cfg.Headless,
 		localOnly:          localOnly,
 		pubsub:             psvc,
-		pubsubPeers:        psPeers,
 	}
 	psPeers.app = out
 	psCrypto.app = out
@@ -522,11 +515,14 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	return out, nil
 }
 
+// ErrSpaceClosing reports that the target space is currently offloading or
+// shutting down and cannot serve background sync or readsync store loads.
+var ErrSpaceClosing = errors.New("anysyncx: space is closing")
+
 // Close stops the any-sync app and releases resources. The space
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
-	a.appClosing.Store(true)
 	a.CloseSyncJobs()
 	if a.spaceCache != nil {
 		_ = a.spaceCache.Close()
@@ -856,70 +852,18 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	ts.onFetched = func(peerId, treeId string, heads []string) {
 		a.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
-	a.syncersMu.Lock()
-	closing := a.syncersClosing
-	if a.inFlightSyncers == nil {
-		a.inFlightSyncers = make(map[*treeSyncerAdapter]struct{})
-	}
-	a.inFlightSyncers[ts] = struct{}{}
-	a.syncersMu.Unlock()
-	if closing {
-		ts.job.stopNewWork()
-	}
 	return ts
 }
 
 func (a *App) registerTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
 	a.syncersMu.Lock()
-	delete(a.inFlightSyncers, ts)
-	closing := a.syncersClosing
-	prev := a.syncers[spaceId]
 	a.syncers[spaceId] = ts
 	a.syncersMu.Unlock()
-	if prev != nil {
-		ts.inheritPending(prev)
-	}
-	if closing && ts != nil {
-		ts.job.stopNewWork()
-	}
 }
 
-func (a *App) discardTreeSyncer(ts *treeSyncerAdapter) {
-	if ts == nil {
-		return
-	}
+func (a *App) unregisterTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
 	a.syncersMu.Lock()
-	delete(a.inFlightSyncers, ts)
-	a.syncersMu.Unlock()
-	ts.job.stopNewWork()
-}
-
-// ForgetSpaceSyncer drops any retained treeSyncerAdapter entry for spaceId
-// once OffloadSpace has wiped the space's local storage.
-func (a *App) ForgetSpaceSyncer(spaceId string) {
-	a.syncersMu.Lock()
-	delete(a.syncers, spaceId)
-	a.syncersMu.Unlock()
-}
-
-// DeferSpaceStorageClose keeps spaceId's underlying per-space any-store v1
-// DB open after its commonspace handle closes until the returned release
-// function runs (so higher-level object/tree writers drain before sqlite
-// finalizes statements).
-func (a *App) DeferSpaceStorageClose(spaceId string) func() {
-	if a == nil || a.storage == nil {
-		return func() {}
-	}
-	return a.storage.deferClose(spaceId)
-}
-
-// ForgetSpaceSyncerIfClean drops spaceId's retained treeSyncerAdapter when
-// it holds no parked or unapplied job items, freeing per-space entries on
-// plain Evict without losing watermark-gate state.
-func (a *App) ForgetSpaceSyncerIfClean(spaceId string) {
-	a.syncersMu.Lock()
-	ts := a.syncers[spaceId]
-	if ts != nil && ts.pendingCount() == 0 && ts.syncingCount() == 0 {
+	if a.syncers[spaceId] == ts {
 		delete(a.syncers, spaceId)
 	}
 	a.syncersMu.Unlock()
@@ -971,33 +915,16 @@ func (a *App) CloseSyncJob(spaceId string) {
 	}
 }
 
-// CloseSyncJobs ends every space's sync job, including syncers belonging
-// to loads currently in flight; see CloseSyncJob.
+// CloseSyncJobs ends every space's sync job; see CloseSyncJob.
 func (a *App) CloseSyncJobs() {
-	closed := make(map[*treeSyncerAdapter]struct{})
-	for {
-		a.syncersMu.Lock()
-		a.syncersClosing = true
-		var pending []*treeSyncerAdapter
-		for _, ts := range a.syncers {
-			if _, seen := closed[ts]; !seen {
-				closed[ts] = struct{}{}
-				pending = append(pending, ts)
-			}
-		}
-		for ts := range a.inFlightSyncers {
-			if _, seen := closed[ts]; !seen {
-				closed[ts] = struct{}{}
-				pending = append(pending, ts)
-			}
-		}
-		a.syncersMu.Unlock()
-		if len(pending) == 0 {
-			return
-		}
-		for _, ts := range pending {
-			ts.job.close()
-		}
+	a.syncersMu.Lock()
+	all := make([]*treeSyncerAdapter, 0, len(a.syncers))
+	for _, ts := range a.syncers {
+		all = append(all, ts)
+	}
+	a.syncersMu.Unlock()
+	for _, ts := range all {
+		ts.job.close()
 	}
 }
 

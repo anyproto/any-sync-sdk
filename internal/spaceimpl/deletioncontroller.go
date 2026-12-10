@@ -145,10 +145,10 @@ func (s *Service) offloadDeletedOneToOnes(ctx context.Context, rows []techspace.
 		if ctx.Err() != nil {
 			return
 		}
-		regular := !r.Derived && r.RemoteStatus == techspace.StatusDeleted
 		oneToOne := r.Type == space.SpaceTypeOneToOne && r.RemoteStatus == techspace.OneToOneDeletedStatus
 		guest := r.GuestKey != "" && r.RemoteStatus == techspace.GuestDeletedRemoteStatus
-		if !regular && !oneToOne && !guest {
+		regularDeleted := !r.Derived && r.RemoteStatus == techspace.StatusDeleted
+		if !oneToOne && !guest && !regularDeleted {
 			continue
 		}
 		if s.app.SpaceExists(r.Id) {

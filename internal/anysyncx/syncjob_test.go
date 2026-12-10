@@ -609,8 +609,6 @@ func TestSyncJob_ConcurrentPeersDuringHandleAndAddAfterClose(t *testing.T) {
 	}()
 	<-inGet
 
-	// A second peer naming the same changed tree while handle is mid-flight
-	// appends to it.peers without racing handle's snapshot read.
 	done2 := make(chan error, 1)
 	go func() {
 		done2 <- ts.SyncAll(context.Background(), fakePeer{id: "peer2"}, []string{"c01"}, nil)
@@ -620,12 +618,6 @@ func TestSyncJob_ConcurrentPeersDuringHandleAndAddAfterClose(t *testing.T) {
 	require.NoError(t, <-done1)
 	require.NoError(t, <-done2)
 
-	// After Close drains and clears j.items, a late SyncAll must not panic on a nil map.
 	require.NoError(t, ts.Close(context.Background()))
-	// Re-arm a non-nil fetcher to force SyncAll down the job.add path after close.
-	ts.job.mu.Lock()
-	ts.fetcher = &scriptedFetcher{}
-	ts.job.mu.Unlock()
 	require.NoError(t, ts.SyncAll(context.Background(), fakePeer{id: "peer3"}, nil, []string{"late-1"}))
-	require.Zero(t, ts.syncingCount())
 }

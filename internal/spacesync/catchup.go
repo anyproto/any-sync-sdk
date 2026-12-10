@@ -63,11 +63,7 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	if err != nil {
 		return fmt.Errorf("spacesync: get space: %w", err)
 	}
-	storage, releaseStorage, ok := handle.HoldStorage()
-	if !ok || storage == nil {
-		return anysyncx.ErrSpaceClosing
-	}
-	defer releaseStorage()
+	storage := handle.Inner().Storage()
 	hs := storage.HeadStorage()
 	settingsId := storage.StateStorage().SettingsId()
 
@@ -157,12 +153,7 @@ func SnapshotWatermark(ctx context.Context, db anystore.DB, handle anysyncx.Spac
 	if err != nil {
 		return fmt.Errorf("spacesync: open _meta: %w", err)
 	}
-	storage, releaseStorage, ok := handle.HoldStorage()
-	if !ok || storage == nil {
-		return anysyncx.ErrSpaceClosing
-	}
-	defer releaseStorage()
-	snapshot, err := storage.HeadStorage().MaxLastAddSeq(ctx)
+	snapshot, err := handle.Inner().Storage().HeadStorage().MaxLastAddSeq(ctx)
 	if err != nil {
 		return fmt.Errorf("spacesync: MaxLastAddSeq: %w", err)
 	}

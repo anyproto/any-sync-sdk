@@ -76,12 +76,6 @@ type Enqueuer interface {
 	Enqueue(ctx context.Context, kind, spaceId, fileId string) error
 }
 
-// durableEnqueuer is an optional Registrar extension for handle-scoped
-// durable-job enqueue checks across concurrent space offloads.
-type durableEnqueuer interface {
-	EnqueueDurable(ctx context.Context, fileId string) error
-}
-
 // KindDurable is the drive-toward-durable job kind (mirrors the queue
 // package constant; declared here so upload does not import it).
 const KindDurable = "durable"
@@ -242,10 +236,10 @@ func (s *Service) addBound(ctx context.Context, reg Registrar, spaceId, ownerId 
 		return Result{}, false, err
 	}
 	durable := donor.NetworkSign != ""
-	if !durable {
+	if !durable && s.queue != nil {
 		// The donor's pending job signs only the donor's row; a row
 		// bound to a not-yet-durable donor needs its own drive.
-		if err = s.enqueueDurable(ctx, reg, spaceId, fileId); err != nil {
+		if err = s.queue.Enqueue(ctx, KindDurable, spaceId, fileId); err != nil {
 			return Result{}, false, err
 		}
 	}
@@ -326,24 +320,16 @@ func (s *Service) addFull(ctx context.Context, reg Registrar, spaceId, ownerId s
 	}
 
 	// The persisted job owns the durable phase; Enqueue wakes the worker.
-	if err = s.enqueueDurable(ctx, reg, spaceId, fileId); err != nil {
-		return Result{}, err
+	if s.queue != nil {
+		if err = s.queue.Enqueue(ctx, KindDurable, spaceId, fileId); err != nil {
+			return Result{}, err
+		}
 	}
 	// Row, ref and job all landed: the intent marker has done its job.
 	if err = s.store.DeleteKV(ctx, marker); err != nil {
 		return Result{}, err
 	}
 	return Result{FileId: fileId, RootCid: root.String(), Size: sp.Size()}, nil
-}
-
-func (s *Service) enqueueDurable(ctx context.Context, reg Registrar, spaceId, fileId string) error {
-	if s.queue == nil {
-		return nil
-	}
-	if de, ok := reg.(durableEnqueuer); ok {
-		return de.EnqueueDurable(ctx, fileId)
-	}
-	return s.queue.Enqueue(ctx, KindDurable, spaceId, fileId)
 }
 
 // dropUnregistered removes a finalized CAR that no row will reference,

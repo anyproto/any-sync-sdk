@@ -219,16 +219,6 @@ func (a *aggImpl) Iter(ctx context.Context) (space.Iterator, error) {
 		return emptyIterator{}, nil
 	}
 	it, err := a.buildAgg(coll).Iter(ctx)
-	if errors.Is(err, anystore.ErrCollectionClosed) {
-		coll2, rerr := a.collection(ctx)
-		if rerr != nil {
-			return nil, rerr
-		}
-		if coll2 == nil {
-			return emptyIterator{}, nil
-		}
-		it, err = a.buildAgg(coll2).Iter(ctx)
-	}
 	if err != nil {
 		return nil, classifyAggErr(err)
 	}
@@ -269,16 +259,6 @@ func (a *aggImpl) Count(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	n, err := a.buildAgg(coll).Count(ctx)
-	if errors.Is(err, anystore.ErrCollectionClosed) {
-		coll2, rerr := a.collection(ctx)
-		if rerr != nil {
-			return 0, rerr
-		}
-		if coll2 == nil {
-			return 0, nil
-		}
-		n, err = a.buildAgg(coll2).Count(ctx)
-	}
 	return n, classifyAggErr(err)
 }
 
@@ -296,16 +276,6 @@ func (a *aggImpl) Explain(ctx context.Context) (string, error) {
 		return "empty: dataset not materialised", nil
 	}
 	ex, err := a.buildAgg(coll).Explain(ctx)
-	if errors.Is(err, anystore.ErrCollectionClosed) {
-		coll2, rerr := a.collection(ctx)
-		if rerr != nil {
-			return "", rerr
-		}
-		if coll2 == nil {
-			return "empty: dataset not materialised", nil
-		}
-		ex, err = a.buildAgg(coll2).Explain(ctx)
-	}
 	if err != nil {
 		return "", classifyAggErr(err)
 	}

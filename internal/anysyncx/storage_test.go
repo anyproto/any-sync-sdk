@@ -385,34 +385,3 @@ func TestStorageProviderDeleteIgnoresCancelledCtx(t *testing.T) {
 	require.NoFileExists(t, p.dbPath(id))
 	require.NoError(t, held.Close(context.Background()))
 }
-
-func TestStorageProviderClaimDrainsImmediatelyOnReleaseCloseHold(t *testing.T) {
-	prev := storeDrainTimeout
-	storeDrainTimeout = 5 * time.Second
-	t.Cleanup(func() { storeDrainTimeout = prev })
-
-	p := newTestProvider(t)
-	ctx := context.Background()
-	const id = "space.closehold"
-	var opens atomic.Int32
-	held, err := p.acquire(ctx, id, false, countingOpen(t, p, id, &opens))
-	require.NoError(t, err)
-	db := refDB(held)
-
-	releaseHold := p.deferClose(id)
-	claim, err := p.ClaimSpaceStorage(ctx, id)
-	require.NoError(t, err)
-
-	// Evict releases the ref while Store still holds deferClose; releasing
-	// the close hold afterward must signal e.drained immediately rather than
-	// stalling until storeDrainTimeout.
-	require.NoError(t, held.Close(ctx))
-	requireDBOpen(t, db)
-
-	start := time.Now()
-	releaseHold()
-	require.NoError(t, claim.Delete(ctx))
-	assert.Less(t, time.Since(start), time.Second)
-	requireDBClosed(t, db)
-	require.NoFileExists(t, p.dbPath(id))
-}

@@ -233,7 +233,7 @@ func (c *Controller) openForRead(ctx context.Context, dataset string) (anystore.
 		return nil, nil
 	}
 	coll, err := c.db.OpenCollection(ctx, c.objectId+"_"+dataset)
-	if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
 		return nil, nil
 	}
 	if err != nil {
@@ -243,9 +243,6 @@ func (c *Controller) openForRead(ctx context.Context, dataset string) (anystore.
 		return coll, nil
 	}
 	if err := c.reconcileIndexes(ctx, dataset, coll); err != nil {
-		if errors.Is(err, anystore.ErrTxIsReadOnly) {
-			return coll, nil
-		}
 		return nil, err
 	}
 	c.collMu.Lock()
@@ -373,7 +370,7 @@ func (c *Controller) PeekCollection(ctx context.Context, dataset string) (anysto
 		return nil, nil
 	}
 	coll, err := c.db.OpenCollection(ctx, c.objectId+"_"+dataset)
-	if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
 		return nil, nil
 	}
 	if err != nil {

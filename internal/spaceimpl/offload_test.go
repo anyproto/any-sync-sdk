@@ -533,196 +533,62 @@ func TestCanRetryClosedStore_SkipsOffloadingAndAllowsEvictedReload(t *testing.T)
 	assert.Nil(t, s.stores["a"], "failed retry during offload must not populate s.stores")
 	s.mu.Unlock()
 
-	// Both OffloadSpace and plain Evict fail fast while their runtime
-	// barrier is active (never deadlocking synchronous subscribers or
-	// in-flight passes), and plain Evict allows rebuilding a fresh Store
-	// once endEvict() releases.
-	evictedStore, endEvict := s.beginEvictRuntime("a")
-	assert.Nil(t, evictedStore)
-	assert.True(t, s.isClosingOrOffloading("a"), "active Evict barrier must fail fast")
-
-	_, ok = s.canRetryClosedStore(ctx, "a", st1)
-	assert.False(t, ok, "retry during active Evict barrier must fail fast")
-	_, err := s.storeFor(ctx, "a")
-	require.ErrorIs(t, err, errSpaceOffloading)
-
-	endEvict()
-
-	got, ok := s.canRetryClosedStore(ctx, "a", st1)
+	// Plain Evict (takeSpaceRuntime, no offload barrier) allows rebuilding a
+	// fresh Store on demand (and returns an already-published replacement).
+	next, ok = s.canRetryClosedStore(ctx, "a", st1)
 	require.True(t, ok)
-	require.NotNil(t, got)
-	require.NotSame(t, st1, got)
-	t.Cleanup(func() { _ = got.Close() })
+	require.NotNil(t, next)
+	require.NotSame(t, st1, next)
+	t.Cleanup(func() { _ = next.Close() })
 
 	same, ok := s.canRetryClosedStore(ctx, "a", st1)
 	require.True(t, ok)
-	require.Same(t, got, same)
+	require.Same(t, next, same)
 }
 
-func TestOffloadSpace_RefusesEmptyAndTechSpace(t *testing.T) {
+func TestDropSpaceCollections_RetriesMetaOnlyPayloadsViaJournal(t *testing.T) {
 	ctx := context.Background()
-	s := &Service{}
-	require.Error(t, s.OffloadSpace(ctx, ""))
-	require.Error(t, s.Evict(ctx, ""))
-}
-
-func TestRosterCache_ToleratesConcurrentSiblingRosterDropAndSurfacesDBError(t *testing.T) {
-	ctx := context.Background()
-	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
-	require.NoError(t, err)
-	closed := false
-	defer func() {
-		if !closed {
-			_ = db.Close()
-		}
-	}()
-
-	collB := mustColl(t, ctx, db, "spaceB_"+spaceobjects.SpaceObjectsCollection)
-	seedDoc(t, ctx, collB, "objInB")
-
-	rc := newRosterCache(db, map[string]struct{}{"spaceB": {}})
-	claimed, err := rc.containsChecked(ctx, "objInB")
-	require.NoError(t, err)
-	assert.True(t, claimed)
-
-	// Sibling OffloadSpace(spaceB) concurrently drops spaceB_objects, closing
-	// rc's cached handle: subsequent lookups for spaceA's own objects must
-	// reopen once, observe ErrCollectionNotFound, and report (false, nil).
-	require.NoError(t, collB.Drop(ctx))
-	claimed, err = rc.containsChecked(ctx, "objInA")
-	require.NoError(t, err)
-	assert.False(t, claimed, "concurrently dropped sibling roster must not claim spaceA objects")
-
-	// A real DB error on an uncached space must report (true, non-nil err) so
-	// OffloadSpace preserves <spaceId>_objects and <spaceId>.db for retry.
-	rc2 := newRosterCache(db, map[string]struct{}{"spaceC": {}})
-	require.NoError(t, db.Close())
-	closed = true
-	claimed, err = rc2.containsChecked(ctx, "objInA")
-	require.Error(t, err)
-	assert.True(t, claimed)
-}
-
-func TestDropSpaceCollections_PreservesCrossSpaceRosterAndRetriesMetaOnlyPayloads(t *testing.T) {
-	ctx := context.Background()
-	// Open with ReadConcurrency: 1 to prove spaceObjectIds never holds an
-	// iterator across nested roster/meta reads.
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), &anystore.Config{ReadConcurrency: 1})
 	require.NoError(t, err)
 	defer db.Close()
 
-	spaceA := testCid(t, "spaceA") + ".1"
-	spaceB := testCid(t, "spaceB") + ".2"
-
-	// spaceA owns ownObj (in spaceA_objects) and payloadsA (only in _meta).
-	// search_objects is a consumer collection (not a space ID) listing ownObj —
-	// it must NOT be treated as a space roster.
-	// crossObj has _meta.sp == spaceA while belonging to spaceB_objects —
-	// offloading spaceA must preserve BOTH crossObj_blocks and _meta[crossObj].
-	// takenOver is in spaceA__offload from an interrupted offload, then spaceB
-	// materialized it (_meta[takenOver].sp = spaceB) — retry must NOT drop it.
+	const spaceA = "spaceA.1"
 	seedDoc(t, ctx, mustColl(t, ctx, db, spaceA+"_"+spaceobjects.SpaceObjectsCollection), "ownObj")
-	seedDoc(t, ctx, mustColl(t, ctx, db, "search_objects"), "ownObj")
-	seedDoc(t, ctx, mustColl(t, ctx, db, spaceB+"_"+spaceobjects.SpaceObjectsCollection), "crossObj")
 	seedDoc(t, ctx, mustColl(t, ctx, db, "ownObj_blocks"), "b1")
-	seedDoc(t, ctx, mustColl(t, ctx, db, "payloadsA_payloads"), "f1")
-	seedDoc(t, ctx, mustColl(t, ctx, db, "crossObj_blocks"), "b2")
-	seedDoc(t, ctx, mustColl(t, ctx, db, "takenOver_payloads"), "f2")
-
+	seedDoc(t, ctx, mustColl(t, ctx, db, "payloadsA_payloads"), "file1")
 	meta := mustColl(t, ctx, db, "_meta")
-	for _, entry := range []struct{ id, sp string }{
-		{"ownObj", spaceA},
-		{"payloadsA", spaceA},
-		{"crossObj", spaceA},
-	} {
+	for _, id := range []string{"ownObj", "payloadsA"} {
 		a := &anyenc.Arena{}
 		doc := a.NewObject()
-		doc.Set("id", a.NewString(entry.id))
-		doc.Set("sp", a.NewString(entry.sp))
+		doc.Set("id", a.NewString(id))
+		doc.Set("sp", a.NewString(spaceA))
 		require.NoError(t, meta.UpsertOne(ctx, doc))
 	}
-
-	// Simulate an interrupted sweep that fails right after purgeMetaChunk commits.
-	attempt1Ctx, cancel1 := context.WithCancel(ctx)
-	defer cancel1()
-	commits := 0
-	sweepChunkCommitted = func(_ int) {
-		commits++
-		if commits == 1 {
-			cancel1()
-		}
-	}
-	defer func() { sweepChunkCommitted = nil }()
 
 	s := &Service{db: db}
-	require.ErrorIs(t, s.dropSpaceCollections(attempt1Ctx, spaceA), context.Canceled)
-	sweepChunkCommitted = nil
+	// Simulate a crash right after purgeMetaChunk commits (so _meta[payloadsA]
+	// is already deleted before payloadsA_payloads drops), then verify the retry
+	// recovers payloadsA from <spaceA>__offload and drops both collections.
+	objectIds, metaOnlyIds, err := s.spaceObjectIds(ctx, spaceA)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"payloadsA"}, metaOnlyIds)
+	require.NoError(t, s.purgeMetaChunk(ctx, spaceA, objectIds, metaOnlyIds))
+	_, err = meta.FindId(ctx, "payloadsA")
+	require.ErrorIs(t, err, anystore.ErrDocNotFound)
 
-	// Foreign-rostered crossObj must retain its _meta watermark even after attempt 1's purgeMetaChunk.
-	_, err = meta.FindId(ctx, "crossObj")
-	require.NoError(t, err, "foreign-rostered object must keep its _meta watermark")
-
-	// Before retry, simulate an entry in spaceA__offload that spaceB has since materialized.
-	seedDoc(t, ctx, mustColl(t, ctx, db, spaceA+offloadPendingSuffix), "takenOver")
-	{
-		a := &anyenc.Arena{}
-		doc := a.NewObject()
-		doc.Set("id", a.NewString("takenOver"))
-		doc.Set("sp", a.NewString(spaceB))
-		require.NoError(t, meta.UpsertOne(ctx, doc))
-	}
-
-	// Retry finds payloadsA via <spaceA>__offload, drops payloadsA_payloads,
-	// skips takenOver (now sp == spaceB), and cleans up __offload.
 	require.NoError(t, s.dropSpaceCollections(ctx, spaceA))
-
 	names, err := db.GetCollectionNames(ctx)
 	require.NoError(t, err)
-	assert.NotContains(t, names, "ownObj_blocks", "consumer search_objects must not block dropping ownObj")
-	assert.NotContains(t, names, "payloadsA_payloads", "meta-only payloads collection must drop on retry")
-	assert.NotContains(t, names, spaceA+"_"+spaceobjects.SpaceObjectsCollection)
+	assert.NotContains(t, names, "ownObj_blocks")
+	assert.NotContains(t, names, "payloadsA_payloads", "journaled meta-only payloads collection must drop on retry")
 	assert.NotContains(t, names, spaceA+offloadPendingSuffix)
-	assert.Contains(t, names, "crossObj_blocks", "foreign-rostered object must survive")
-	assert.Contains(t, names, "takenOver_payloads", "object re-materialized by spaceB must survive retry")
-	assert.Contains(t, names, spaceB+"_"+spaceobjects.SpaceObjectsCollection)
-	_, err = meta.FindId(ctx, "takenOver")
-	require.NoError(t, err, "spaceB's _meta row for takenOver must survive retry")
-	_, err = meta.FindId(ctx, "crossObj")
-	require.NoError(t, err, "crossObj's _meta row must survive retry")
+	assert.NotContains(t, names, spaceA+"_"+spaceobjects.SpaceObjectsCollection)
 }
 
-func TestDropSpaceCollections_ConcurrentMutualRosterReclaimsSharedObject(t *testing.T) {
-	ctx := context.Background()
-	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
-	require.NoError(t, err)
-	defer db.Close()
-
-	spaceA := testCid(t, "mutualA") + ".1"
-	spaceB := testCid(t, "mutualB") + ".2"
-	sharedObj := testCid(t, "mutualObj")
-
-	seedDoc(t, ctx, mustColl(t, ctx, db, spaceA+"_"+spaceobjects.SpaceObjectsCollection), sharedObj)
-	seedDoc(t, ctx, mustColl(t, ctx, db, spaceB+"_"+spaceobjects.SpaceObjectsCollection), sharedObj)
-	seedDoc(t, ctx, mustColl(t, ctx, db, sharedObj+"_blocks"), "b1")
-
-	s := &Service{db: db}
-	errCh := make(chan error, 2)
-	go func() { errCh <- s.dropSpaceCollections(ctx, spaceA) }()
-	go func() { errCh <- s.dropSpaceCollections(ctx, spaceB) }()
-	require.NoError(t, <-errCh)
-	require.NoError(t, <-errCh)
-
-	names, err := db.GetCollectionNames(ctx)
-	require.NoError(t, err)
-	assert.NotContains(t, names, sharedObj+"_blocks", "serialized concurrent offloads must reclaim shared object once last roster drops")
-}
-
-func TestStoreOnceCtx_RechecksAllowBuildAfterWaiting(t *testing.T) {
+func TestStoreOnceCtx_FailsFastDuringOffloadAndRechecksAllowBuild(t *testing.T) {
 	s, bare := newStoreOnceService(t)
 	ctx := t.Context()
 
-	// Hold an offload barrier on "a": fail-fast callers reject immediately, and
-	// waiting callers re-check allowBuild after the barrier releases.
 	_, endOffload := s.beginOffloadRuntime("a")
 	_, fastErr := s.storeForSync(ctx, "a")
 	require.ErrorIs(t, fastErr, errSpaceOffloading)
@@ -749,62 +615,11 @@ func TestStoreOnceCtx_RechecksAllowBuildAfterWaiting(t *testing.T) {
 	s.mu.Unlock()
 }
 
-func TestOffloadSpace_RejectsLateFileJobEnqueueFromStaleHandle(t *testing.T) {
+func TestOffloadSpaceAndEvict_RejectMalformedSpaceIds(t *testing.T) {
 	ctx := t.Context()
-	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	s, _ := newStoreOnceService(t)
-	s.db = db
-
-	q, err := status.NewQueue(ctx, db, nil, nil)
-	require.NoError(t, err)
-	t.Cleanup(q.Close)
-	s.SetFiles(nil, nil, nil, q)
-
-	const spaceId = "sp-late-pin"
-	store1, err := s.storeFor(ctx, spaceId)
-	require.NoError(t, err)
-	staleHandle := newSpace(spaceId, nil, nil, store1, s)
-
-	// Plain Evict keeps disk state and offload generation intact: an attach
-	// finishing its durable enqueue right after RAM eviction still lands.
-	require.NoError(t, s.Evict(ctx, spaceId))
-	evictJob := status.Job{Kind: status.KindDurable, SpaceId: spaceId, FileId: "f-after-evict"}
-	require.NoError(t, q.EnqueueIf(ctx, evictJob, func() error {
-		return staleHandle.allowFileJobEnqueue(ctx)
-	}))
-
-	// OffloadSpace runs to completion (releasing BlockSpace) and removes all
-	// queued jobs; even after a generation-2 Store is rebuilt, the generation-1
-	// stale handle cannot enqueue a ghost pin/durable job.
-	require.NoError(t, s.OffloadSpace(ctx, spaceId))
-	jobs, err := q.ListSpace(ctx, spaceId)
-	require.NoError(t, err)
-	assert.Empty(t, jobs)
-
-	store2, err := s.storeFor(ctx, spaceId)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store2.Close() })
-	freshHandle := newSpace(spaceId, nil, nil, store2, s)
-
-	ghostPin := status.Job{Kind: status.KindPin, SpaceId: spaceId, FileId: "f-stale"}
-	err = q.EnqueueIf(ctx, ghostPin, func() error {
-		return staleHandle.allowFileJobEnqueue(ctx)
-	})
-	require.ErrorIs(t, err, errSpaceOffloading)
-
-	jobs, err = q.ListSpace(ctx, spaceId)
-	require.NoError(t, err)
-	assert.Empty(t, jobs)
-
-	freshPin := status.Job{Kind: status.KindPin, SpaceId: spaceId, FileId: "f-fresh"}
-	require.NoError(t, q.EnqueueIf(ctx, freshPin, func() error {
-		return freshHandle.allowFileJobEnqueue(ctx)
-	}))
-	jobs, err = q.ListSpace(ctx, spaceId)
-	require.NoError(t, err)
-	require.Len(t, jobs, 1)
-	assert.Equal(t, "f-fresh", jobs[0].FileId)
+	s := &Service{}
+	for _, bad := range []string{"", "..", "../spaces", "a/b", "not-a-cid.1", "bafyreia756bc7zleehqtrlusiluqayvwobzhj5qzvuy4gbfkfzbezm6wsy"} {
+		require.ErrorIs(t, s.OffloadSpace(ctx, bad), space.ErrBadSpaceId, "OffloadSpace(%q)", bad)
+		require.ErrorIs(t, s.Evict(ctx, bad), space.ErrBadSpaceId, "Evict(%q)", bad)
+	}
 }

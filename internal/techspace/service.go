@@ -608,8 +608,8 @@ func (s *Service) Get(ctx context.Context, spaceId string) (SpaceIndexRecord, bo
 	return rec, ok
 }
 
-// Lookup reads one space-index record and distinguishes an absent row
-// (ok == false, err == nil) from an unreadable tech-space store (err != nil).
+// Lookup returns one space-index record and distinguishes an absent row
+// from an unavailable tech-space store, I/O failure, or cancelled context.
 func (s *Service) Lookup(ctx context.Context, spaceId string) (rec SpaceIndexRecord, ok bool, err error) {
 	if !s.open.Load() {
 		return SpaceIndexRecord{}, false, errors.New("techspace: service not open")

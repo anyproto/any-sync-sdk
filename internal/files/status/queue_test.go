@@ -458,45 +458,68 @@ func TestQueueRunnerNilAfterJobContextEndedKeepsJob(t *testing.T) {
 	assert.Contains(t, job.LastErr, "context canceled")
 }
 
-func TestQueueBlockSpaceAndRemoveWhileWorkersSaturated(t *testing.T) {
+func TestBlockSpace_PreventsDispatchAndDoesNotStarveOtherSpacesPastDueBatch(t *testing.T) {
 	ctx := context.Background()
-	slotsFull := make(chan struct{}, workers)
-	releaseWorkers := make(chan struct{})
-	rec := &recorder{}
-	rec.err = func(job Job, _ int) error {
-		if job.SpaceId == "sp-busy" {
-			slotsFull <- struct{}{}
-			<-releaseWorkers
-		}
-		return nil
-	}
-	q, _ := newQueue(t, rec)
-	q.Run()
+	db := mustDB(t)
 
-	// Saturate all 4 worker slots so the dispatcher waits on q.slots.
+	busyStarted := make(chan struct{}, workers)
+	releaseBusy := make(chan struct{})
+	var (
+		mu       sync.Mutex
+		launched []string
+	)
+	q, err := NewQueue(ctx, db, func(jobCtx context.Context, job Job) error {
+		if job.SpaceId == "sp-busy" {
+			busyStarted <- struct{}{}
+			select {
+			case <-releaseBusy:
+			case <-jobCtx.Done():
+				return jobCtx.Err()
+			}
+			return nil
+		}
+		mu.Lock()
+		launched = append(launched, job.SpaceId+"/"+job.FileId)
+		mu.Unlock()
+		return nil
+	}, nil)
+	require.NoError(t, err)
+	q.Run()
+	t.Cleanup(q.Close)
+
 	for i := range workers {
 		require.NoError(t, q.Enqueue(ctx, KindDurable, "sp-busy", fmt.Sprintf("b-%d", i)))
 	}
 	for range workers {
-		<-slotsFull
+		<-busyStarted
 	}
 
-	// Enqueue a job for sp-offload so the dispatcher sees it as due while
-	// all slots are occupied, then block + RemoveSpace before freeing slots.
-	require.NoError(t, q.Enqueue(ctx, KindPin, "sp-offload", "victim"))
-	time.Sleep(25 * time.Millisecond)
+	// Queue more than dueBatch (64) jobs on sp-offload before sp-healthy's job
+	// so pickDueLocked must skip blocked rows rather than starving sp-healthy.
+	for i := range dueBatch + 16 {
+		require.NoError(t, q.Enqueue(ctx, KindPin, "sp-offload", fmt.Sprintf("v-%d", i)))
+	}
+	require.NoError(t, q.Enqueue(ctx, KindDurable, "sp-healthy", "ok-1"))
 
 	unblock := q.BlockSpace("sp-offload")
 	require.ErrorIs(t, q.Enqueue(ctx, KindPin, "sp-offload", "late-pin"), ErrSpaceBlocked)
+	_, kickErr := q.KickJob(ctx, KindPin, "sp-offload", "v-0")
+	require.ErrorIs(t, kickErr, ErrSpaceBlocked)
+	require.NoError(t, q.Remove(ctx, KindPin, "sp-offload", "v-0"))
+
+	close(releaseBusy)
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(launched) == 1 && launched[0] == "sp-healthy/ok-1"
+	})
+
 	require.NoError(t, q.RemoveSpace(ctx, "sp-offload"))
-
-	close(releaseWorkers)
-	time.Sleep(50 * time.Millisecond)
-	assert.Zero(t, rec.runCount("pin/sp-offload/victim"), "removed job must never launch after slots free")
-
 	unblock()
 	require.NoError(t, q.Enqueue(ctx, KindPin, "sp-offload", "after-unblock"))
 	waitFor(t, func() bool {
-		return rec.runCount("pin/sp-offload/after-unblock") == 1
+		mu.Lock()
+		defer mu.Unlock()
+		return len(launched) == 2 && launched[1] == "sp-offload/after-unblock"
 	})
 }

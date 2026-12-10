@@ -28,14 +28,10 @@ type rowFact struct{ durable, exists bool }
 type fakeRows struct {
 	m         map[string]rowFact
 	intents   map[string][]string // ownerId/rootCid → resolvable fileIds
-	onSpace   func(ctx context.Context, spaceId string)
-	onResolve func() // runs inside ResolveIntent when set
+	onResolve func()              // runs inside ResolveIntent when set
 }
 
-func (f *fakeRows) SpaceFiles(ctx context.Context, id string) (map[string]bool, error) {
-	if f.onSpace != nil {
-		f.onSpace(ctx, id)
-	}
+func (f *fakeRows) SpaceFiles(_ context.Context, _ string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for id, e := range f.m {
 		if e.exists {
@@ -414,31 +410,7 @@ func TestSweep(t *testing.T) {
 	assert.Equal(t, store.StatePartial, stateOf(t, st, pinnedPart.Root))
 }
 
-func TestSweep_ReleasesIteratorBeforeSpaceFiles(t *testing.T) {
-	ctx := context.Background()
-	st := newStore(t)
-	info := addFile(t, st, 60_000, "flive")
-
-	rows := &fakeRows{
-		m: map[string]rowFact{"flive": {durable: true, exists: true}},
-		onSpace: func(ctx context.Context, id string) {
-			require.NoError(t, st.DeleteSpace(ctx, id))
-		},
-	}
-	done := make(chan error, 1)
-	go func() {
-		done <- New(st, rows, nil).Sweep(ctx)
-	}()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "Sweep held file-store iterator across SpaceFiles")
-	}
-	assert.Equal(t, "gone", stateOf(t, st, info.Root))
-}
-
-func TestFreeUp_SingleReadSlotAndConcurrentSweepsDoNotDeadlockOrDeleteHealedFile(t *testing.T) {
+func TestFreeUpAndSweep_SingleReadSlotAndConcurrentSweeps(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	db, err := anystore.Open(ctx, filepath.Join(dir, "meta.db"), &anystore.Config{ReadConcurrency: 1})
@@ -457,8 +429,6 @@ func TestFreeUp_SingleReadSlotAndConcurrentSweepsDoNotDeadlockOrDeleteHealedFile
 	}
 	svc := New(st, rows, nil)
 
-	// FreeUp with ReadConcurrency: 1 calls SpaceFiles + Intents; holding
-	// IterateLRU across Intents would deadlock immediately.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -472,8 +442,6 @@ func TestFreeUp_SingleReadSlotAndConcurrentSweepsDoNotDeadlockOrDeleteHealedFile
 		require.FailNow(t, "FreeUp deadlocked with ReadConcurrency: 1")
 	}
 
-	// Two concurrent Sweeps must serialize rather than letting one sweep
-	// snapshot empty refs and delete the CAR after the other healed it.
 	errCh := make(chan error, 2)
 	for range 2 {
 		go func() { errCh <- svc.Sweep(ctx) }()
@@ -484,4 +452,30 @@ func TestFreeUp_SingleReadSlotAndConcurrentSweepsDoNotDeadlockOrDeleteHealedFile
 	healed, err := st.Info(ctx, spaceId, info.Root)
 	require.NoError(t, err, "concurrent sweeps must not delete a healed file")
 	assert.Equal(t, []string{"f1"}, healed.Refs)
+}
+
+func TestSweep_HealEnqueueCallbackCanReenterFreeUp(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	info := addOrphanCar(t, st, 80_000)
+	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "a1"), "owner1"))
+	setClocks(t, -time.Second, StalePartialTTL)
+
+	rows := &fakeRows{
+		m:       map[string]rowFact{"f1": {durable: false, exists: true}},
+		intents: map[string][]string{"owner1/" + info.Root.String(): {"f1"}},
+	}
+	var svc *Service
+	svc = New(st, rows, func(eCtx context.Context, _, _ string) error {
+		_, err := svc.FreeUp(eCtx, 1024)
+		return err
+	})
+	done := make(chan error, 1)
+	go func() { done <- svc.Sweep(ctx) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Sweep deadlocked when heal enqueue callback called FreeUp")
+	}
 }

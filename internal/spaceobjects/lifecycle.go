@@ -230,11 +230,6 @@ type openTreeParams struct {
 // (so storage.AddAll persists inbound changes before the listener scans via IterateAfterAddSeq).
 func (s *Store) openTree(ctx context.Context, p openTreeParams) (tree objecttree.ObjectTree, err error) {
 	handle, objectId, payload, listener := p.handle, p.objectId, p.payload, p.listener
-	_, releaseStorage, ok := handle.HoldStorage()
-	if !ok {
-		return nil, anysyncx.ErrSpaceClosing
-	}
-	defer releaseStorage()
 	tb := handle.Inner().TreeBuilder()
 	if payload != nil {
 		tree, err := tb.PutTree(ctx, *payload, listener)

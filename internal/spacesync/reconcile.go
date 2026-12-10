@@ -44,11 +44,7 @@ func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, 
 	if err != nil {
 		return fmt.Errorf("spacesync: reconcile get space: %w", err)
 	}
-	storage, releaseStorage, ok := handle.HoldStorage()
-	if !ok || storage == nil {
-		return anysyncx.ErrSpaceClosing
-	}
-	defer releaseStorage()
+	storage := handle.Inner().Storage()
 	hs := storage.HeadStorage()
 	settingsId := storage.StateStorage().SettingsId()
 

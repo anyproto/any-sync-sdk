@@ -113,11 +113,10 @@ type Queue struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu        sync.Mutex
-	spaceGate func(ctx context.Context, spaceId string) error
-	running   map[string]context.CancelFunc // job id → cancel of its attempt
-	blocked   map[string]int
-	lastKind  string
+	mu       sync.Mutex
+	running  map[string]context.CancelFunc // job id → cancel of its attempt
+	blocked  map[string]int
+	lastKind string
 }
 
 // NewQueue opens the queue over the shared files DB. Call Run to start
@@ -174,17 +173,6 @@ func (q *Queue) Kick() {
 	}
 }
 
-// SetSpaceGate registers an optional predicate checked under q.mu on every
-// Enqueue, EnqueueDelayed, and KickJob call.
-func (q *Queue) SetSpaceGate(gate func(ctx context.Context, spaceId string) error) {
-	if q == nil {
-		return
-	}
-	q.mu.Lock()
-	q.spaceGate = gate
-	q.mu.Unlock()
-}
-
 // BlockSpace fences spaceId against new Enqueue/EnqueueDelayed/KickJob calls
 // and worker dispatch until the returned release function runs.
 func (q *Queue) BlockSpace(spaceId string) func() {
@@ -217,22 +205,17 @@ func (q *Queue) BlockSpace(spaceId string) func() {
 // Enqueue adds (or refreshes) a job due immediately. Re-enqueueing an
 // existing job resets its schedule but keeps its attempt count.
 func (q *Queue) Enqueue(ctx context.Context, kind, spaceId, fileId string) error {
-	return q.EnqueueIf(ctx, Job{Kind: kind, SpaceId: spaceId, FileId: fileId}, nil)
-}
-
-// EnqueueIf adds (or refreshes) a job due immediately, verifying allow inside
-// the queue mutex so post-offload stale handles cannot enqueue ghost jobs.
-func (q *Queue) EnqueueIf(ctx context.Context, job Job, allow func() error) error {
+	job := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
-		v.Set(fieldKind, a.NewString(job.Kind))
-		v.Set(fieldSpace, a.NewString(job.SpaceId))
-		v.Set(fieldFile, a.NewString(job.FileId))
+		v.Set(fieldKind, a.NewString(kind))
+		v.Set(fieldSpace, a.NewString(spaceId))
+		v.Set(fieldFile, a.NewString(fileId))
 		v.Set(fieldNext, a.NewNumberFloat64(0)) // due now
 		v.Del(fieldLimited)
 		v.Del(fieldLastErr)
 		return v, true, nil
 	})
-	if err := q.upsert(ctx, job, mod, allow); err != nil {
+	if err := q.upsert(ctx, job, mod); err != nil {
 		return err
 	}
 	q.Kick()
@@ -247,17 +230,11 @@ func (q *Queue) EnqueueIf(ctx context.Context, job Job, allow func() error) erro
 // NetworkSign re-check — avoiding two devices uploading the same file
 // at once. The worker's periodic scan picks it up when due, so no Kick.
 func (q *Queue) EnqueueDelayed(ctx context.Context, kind, spaceId, fileId string, delay time.Duration) error {
-	return q.EnqueueDelayedIf(ctx, Job{Kind: kind, SpaceId: spaceId, FileId: fileId}, delay, nil)
-}
-
-// EnqueueDelayedIf schedules a delayed job while verifying allow inside q.mu.
-func (q *Queue) EnqueueDelayedIf(ctx context.Context, job Job, delay time.Duration, allow func() error) error {
 	if delay < 0 {
 		delay = 0
 	}
-	nextAt := time.Now().Add(delay)
-	next := float64(nextAt.Unix())
-	job.NextAt = nextAt
+	next := float64(time.Now().Add(delay).Unix())
+	job := Job{Kind: kind, SpaceId: spaceId, FileId: fileId, NextAt: time.Now().Add(delay)}
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		// Don't pull an already-due job forward or push it later: only
 		// set NextAt when creating the job. An existing durable job
@@ -265,18 +242,18 @@ func (q *Queue) EnqueueDelayedIf(ctx context.Context, job Job, delay time.Durati
 		if v.Get(fieldKind) != nil {
 			return v, false, nil
 		}
-		v.Set(fieldKind, a.NewString(job.Kind))
-		v.Set(fieldSpace, a.NewString(job.SpaceId))
-		v.Set(fieldFile, a.NewString(job.FileId))
+		v.Set(fieldKind, a.NewString(kind))
+		v.Set(fieldSpace, a.NewString(spaceId))
+		v.Set(fieldFile, a.NewString(fileId))
 		v.Set(fieldNext, a.NewNumberFloat64(next))
 		return v, true, nil
 	})
-	return q.upsert(ctx, job, mod, allow)
+	return q.upsert(ctx, job, mod)
 }
 
 // upsert validates the job identity, applies mod, and notifies. Shared
 // by Enqueue / EnqueueDelayed.
-func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc, allow func() error) error {
+func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error {
 	if job.Kind != KindDurable && job.Kind != KindPin {
 		return fmt.Errorf("filestatus: unknown job kind %q", job.Kind)
 	}
@@ -288,30 +265,12 @@ func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc, allow
 		q.mu.Unlock()
 		return ErrSpaceBlocked
 	}
-	if err := q.checkAllowedLocked(ctx, job.SpaceId, allow); err != nil {
-		q.mu.Unlock()
-		return err
-	}
 	_, err := q.coll.UpsertId(ctx, job.id(), mod)
 	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	q.notify(job, false)
-	return nil
-}
-
-func (q *Queue) checkAllowedLocked(ctx context.Context, spaceId string, allow func() error) error {
-	if allow != nil {
-		if err := allow(); err != nil {
-			return err
-		}
-	}
-	if q.spaceGate != nil {
-		if err := q.spaceGate(ctx, spaceId); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -349,25 +308,16 @@ func (q *Queue) Get(ctx context.Context, kind, spaceId, fileId string) (Job, boo
 // KickJob makes one job due immediately (manual retry) and wakes the
 // worker. False when no such job is pending.
 func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool, error) {
-	return q.KickJobIf(ctx, Job{Kind: kind, SpaceId: spaceId, FileId: fileId}, nil)
-}
-
-// KickJobIf makes one job due immediately while verifying allow inside q.mu.
-func (q *Queue) KickJobIf(ctx context.Context, job Job, allow func() error) (bool, error) {
-	id := job.id()
+	id := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}.id()
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(fieldNext, a.NewNumberFloat64(0))
 		v.Del(fieldLimited)
 		return v, true, nil
 	})
 	q.mu.Lock()
-	if q.blocked[job.SpaceId] > 0 {
+	if q.blocked[spaceId] > 0 {
 		q.mu.Unlock()
 		return false, ErrSpaceBlocked
-	}
-	if err := q.checkAllowedLocked(ctx, job.SpaceId, allow); err != nil {
-		q.mu.Unlock()
-		return false, err
 	}
 	_, err := q.coll.UpdateId(ctx, id, mod)
 	q.mu.Unlock()
@@ -522,25 +472,26 @@ func (q *Queue) claimNextDue() (claimedJob, bool) {
 func (q *Queue) pickDueLocked() (Job, bool) {
 	now := float64(time.Now().Unix())
 	filter := query.Key{Path: []string{fieldNext}, Filter: query.NewComp(query.CompOpLte, now)}
-	iter, err := q.coll.Find(filter).Limit(dueBatch).Iter(q.ctx)
+	iter, err := q.coll.Find(filter).Iter(q.ctx)
 	if err != nil {
 		return Job{}, false
 	}
 	var due []Job
-	for iter.Next() {
+	for len(due) < dueBatch && iter.Next() {
 		doc, err := iter.Doc()
 		if err != nil {
 			break
 		}
-		due = append(due, jobFromValue(doc.Value()))
+		job := jobFromValue(doc.Value())
+		if q.blocked[job.SpaceId] > 0 {
+			continue
+		}
+		due = append(due, job)
 	}
 	_ = iter.Close()
 
 	var pick *Job
 	for i := range due {
-		if q.blocked[due[i].SpaceId] > 0 {
-			continue
-		}
 		if _, busy := q.running[due[i].id()]; busy {
 			continue
 		}
@@ -610,10 +561,7 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 		}
 		return v, true, nil
 	})
-	if _, uerr := q.coll.UpdateId(settleCtx, job.id(), mod); uerr != nil {
-		if errors.Is(uerr, anystore.ErrDocNotFound) {
-			return
-		}
+	if _, uerr := q.coll.UpdateId(settleCtx, job.id(), mod); uerr != nil && !errors.Is(uerr, anystore.ErrDocNotFound) {
 		log.Warn("job update failed", zap.String("job", job.id()), zap.Error(uerr))
 	}
 	q.notify(job, false)

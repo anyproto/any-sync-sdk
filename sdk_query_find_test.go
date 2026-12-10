@@ -94,33 +94,20 @@ func TestQuery_FindWindowExcludesTombstones(t *testing.T) {
 	assert.Equal(t, 6, n)
 }
 
-func TestQuery_SurfacesOpenForReadErrors(t *testing.T) {
+func TestQuery_SnapshotAndSubscribeOnDroppedDatasetReturnEmpty(t *testing.T) {
 	dataDir := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	sdk, err := Open(ctx, wmConfig(t, dataDir), wmProvider(t, dataDir))
 	require.NoError(t, err)
-	closed := false
-	defer func() {
-		if !closed {
-			_ = sdk.Close()
-		}
-	}()
+	defer func() { _ = sdk.Close() }()
 
-	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "OpenForReadErrors"})
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "DroppedDataset"})
 	require.NoError(t, err)
 	objId, err := sp.Objects().Create(ctx, space.CreateObjectOpts{Type: "wm-blocks-type"})
 	require.NoError(t, err)
 
-	// Unmaterialized dataset returns empty without error.
-	rows, err := sp.Query(objId, wmDataset).All(ctx)
-	require.NoError(t, err)
-	assert.Empty(t, rows)
-
-	// Write a record, reopen cold so no collection handle is cached on the
-	// controller, load the object, then close sdk.db underneath and verify
-	// Query.All surfaces the DB error rather than returning empty.
 	_, err = sp.Modify(ctx, space.ModifyBatch{
 		ObjectId: objId,
 		Dataset:  wmDataset,
@@ -129,31 +116,25 @@ func TestQuery_SurfacesOpenForReadErrors(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, sdk.Close())
-	closed = true
 
-	sdk2, err := Open(ctx, wmConfig(t, dataDir), wmProvider(t, dataDir))
+	// Warm the Controller's cached collection handle, then drop the underlying
+	// per-object dataset collection to simulate an object purge racing Snapshot/Subscribe.
+	warm, err := sp.Query(objId, wmDataset).Snapshot(ctx, space.QueryOpts{IncludeTotal: true})
 	require.NoError(t, err)
-	closed2 := false
-	defer func() {
-		if !closed2 {
-			_ = sdk2.Close()
-		}
-	}()
-	sp2, err := sdk2.Spaces().Get(ctx, sp.Id())
-	require.NoError(t, err)
-	// Warm the object into ocache without warming its wmDataset collection handle.
-	_, err = sp2.Objects().Get(ctx, objId)
-	require.NoError(t, err)
+	require.Len(t, warm.Initial, 1)
 
-	cancelledCtx, cancelQuery := context.WithCancel(ctx)
-	cancelQuery()
-	_, err = sp2.Query(objId, wmDataset).All(cancelledCtx)
-	require.Error(t, err)
+	coll, err := sdk.db.OpenCollection(ctx, objId+"_"+wmDataset)
+	require.NoError(t, err)
+	require.NoError(t, coll.Drop(ctx))
 
-	require.NoError(t, sdk2.db.Close())
-	_, err = sp2.Query(objId, wmDataset).All(ctx)
-	require.Error(t, err, "closed sdk.db must surface an error rather than an empty result")
-	_ = sdk2.Close()
-	closed2 = true
+	snap, err := sp.Query(objId, wmDataset).Snapshot(ctx, space.QueryOpts{IncludeTotal: true})
+	require.NoError(t, err, "Snapshot on a dropped per-object collection must return empty, not ErrCollectionClosed")
+	assert.Empty(t, snap.Initial)
+	assert.Zero(t, snap.Total)
+
+	subRes, err := sp.Query(objId, wmDataset).Subscribe(ctx, space.QueryOpts{IncludeTotal: true})
+	require.NoError(t, err, "Subscribe on a dropped per-object collection must return empty, not ErrCollectionClosed")
+	t.Cleanup(func() { _ = subRes.Sub.Close() })
+	assert.Empty(t, subRes.Initial)
+	assert.Zero(t, subRes.Total)
 }

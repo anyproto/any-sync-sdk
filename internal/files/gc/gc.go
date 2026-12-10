@@ -65,12 +65,12 @@ type Enqueue func(ctx context.Context, spaceId, fileId string) error
 // Service owns cache accounting, the budget sweep and the safety GC.
 // One per SDK.
 type Service struct {
+	mu      sync.Mutex
 	store   *store.Store
 	rows    RowResolver
 	enqueue Enqueue
 	cancel  context.CancelFunc
 	done    chan struct{}
-	mu      sync.Mutex
 }
 
 // New builds the Service. Nothing runs automatically: reclamation is
@@ -166,7 +166,12 @@ func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var candidates []store.Info
+	var (
+		planned    int64
+		candidates []store.Info
+		actions    []evictAction
+	)
+	now := time.Now()
 	err = s.store.IterateLRU(ctx, func(info store.Info) (bool, error) {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -179,12 +184,6 @@ func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err erro
 	if err != nil {
 		return 0, err
 	}
-
-	var (
-		planned int64
-		actions []evictAction
-	)
-	now := time.Now()
 	cache := newRowsCache(s.rows)
 	for _, info := range candidates {
 		if ctx.Err() != nil {
@@ -196,13 +195,9 @@ func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err erro
 		}
 		if !referenced {
 			if now.Sub(info.LastAccess) <= UnreferencedGrace {
-				// A ref may be about to land (an Attach between the CAR
-				// finalize and the row write — the process can die
-				// between any two lines). The sweep reaps it after grace.
 				continue
 			}
 			if intents, kerr := s.store.Intents(ctx, info.SpaceId, info.Root); kerr != nil || len(intents) > 0 {
-				// An attach intent pins the root; Sweep owns healing it.
 				continue
 			}
 		}
@@ -299,9 +294,6 @@ func (s *Service) Sweep(ctx context.Context) error {
 			}
 		case info.State == store.StatePartial && live > 0 && allDurable &&
 			now.Sub(info.LastAccess) > StalePartialTTL:
-			// EVERY live ref must be refetchable: dropping bytes while
-			// one unsigned ref remains would strand that file (its own
-			// row gates the remote rung).
 			act.stalePart = true
 		}
 		if act.remove || act.stalePart || len(act.intents) > 0 || len(act.deadRefs) > 0 {
@@ -354,12 +346,23 @@ func (s *Service) healIntents(ctx context.Context, spaceId string, root cid.Cid,
 		}
 		fileIds = append(fileIds, ids...)
 	}
-	if s.enqueue != nil {
-		for _, fileId := range fileIds {
-			if err := s.enqueue(ctx, spaceId, fileId); err != nil {
-				log.Warn("intent heal: enqueue failed", zap.String("fileId", fileId), zap.Error(err))
-				return
+	if s.enqueue != nil && len(fileIds) > 0 {
+		var enqueueErr error
+		var failedId string
+		func() {
+			s.mu.Unlock()
+			defer s.mu.Lock()
+			for _, fileId := range fileIds {
+				if err := s.enqueue(ctx, spaceId, fileId); err != nil {
+					enqueueErr = err
+					failedId = fileId
+					break
+				}
 			}
+		}()
+		if enqueueErr != nil {
+			log.Warn("intent heal: enqueue failed", zap.String("fileId", failedId), zap.Error(enqueueErr))
+			return
 		}
 	}
 	if err := s.store.AddRefs(ctx, spaceId, root, fileIds...); err != nil {

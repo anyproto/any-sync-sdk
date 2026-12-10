@@ -44,10 +44,9 @@ var storeDrainTimeout = 10 * time.Second
 type storageProvider struct {
 	root string
 
-	mu         sync.Mutex
-	stores     map[string]*storeEntry
-	closeHolds map[string]int
-	closed     bool
+	mu     sync.Mutex
+	stores map[string]*storeEntry
+	closed bool
 
 	// onSetChange fires (async-safe, may be nil) after the set of
 	// stored spaces changes — create or delete. The p2p exchange uses
@@ -86,24 +85,6 @@ type storeRef struct {
 func (r *storeRef) Close(context.Context) (err error) {
 	r.once.Do(func() { err = r.p.release(r.e) })
 	return err
-}
-
-func (r *storeRef) hold() (release func(), ok bool) {
-	if r == nil || r.p == nil || r.e == nil {
-		return nil, false
-	}
-	r.p.mu.Lock()
-	if r.e.dbClosed || r.e.pending != nil || (r.e.deleting && r.e.refs == 0) {
-		r.p.mu.Unlock()
-		return nil, false
-	}
-	r.e.refs++
-	r.p.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() { _ = r.p.release(r.e) })
-	}, true
 }
 
 // loadScope collects the references one space load takes. any-sync's
@@ -349,54 +330,12 @@ func (s *storageProvider) openEntry(ctx context.Context, e *storeEntry, open fun
 	return s.newRef(ctx, e), nil
 }
 
-// release drops one reference and closes the DB when neither holders nor
-// deferred-close guards remain. A store being deleted is closed by the
-// delete instead.
+// release drops one reference and closes the DB with the last one. A
+// store being deleted is closed by the delete instead.
 func (s *storageProvider) release(e *storeEntry) error {
 	s.mu.Lock()
 	e.refs--
-	return s.maybeCloseLocked(e)
-}
-
-func (s *storageProvider) deferClose(id string) func() {
-	if s == nil || id == "" {
-		return func() {}
-	}
-	s.mu.Lock()
-	if s.closeHolds == nil {
-		s.closeHolds = make(map[string]int)
-	}
-	s.closeHolds[id]++
-	s.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() { s.releaseCloseHold(id) })
-	}
-}
-
-func (s *storageProvider) releaseCloseHold(id string) {
-	s.mu.Lock()
-	if n := s.closeHolds[id] - 1; n > 0 {
-		s.closeHolds[id] = n
-		s.mu.Unlock()
-		return
-	}
-	delete(s.closeHolds, id)
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	e := s.stores[id]
-	if e == nil || (!e.deleting && e.pending != nil) {
-		s.mu.Unlock()
-		return
-	}
-	_ = s.maybeCloseLocked(e)
-}
-
-func (s *storageProvider) maybeCloseLocked(e *storeEntry) error {
-	if e == nil || e.refs > 0 || s.closeHolds[e.id] > 0 || e.dbClosed {
+	if e.refs > 0 || e.dbClosed {
 		s.mu.Unlock()
 		return nil
 	}
@@ -542,7 +481,7 @@ func (c *storeClaim) Release() {
 	s, e := c.p, c.e
 	for {
 		s.mu.Lock()
-		if e.refs > 0 || s.closeHolds[e.id] > 0 || e.dbClosed {
+		if e.refs > 0 || e.dbClosed {
 			e.deleting = false
 			e.drained = nil
 			if e.dbClosed && s.stores[e.id] == e {
@@ -593,7 +532,7 @@ func (s *storageProvider) claimForDelete(ctx context.Context, id string) (*store
 		default:
 			e.deleting = true
 			e.pending = make(chan struct{})
-			if e.refs > 0 || s.closeHolds[id] > 0 {
+			if e.refs > 0 {
 				e.drained = make(chan struct{})
 			}
 			s.mu.Unlock()

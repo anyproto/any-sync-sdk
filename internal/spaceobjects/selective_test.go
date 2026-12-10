@@ -1,7 +1,9 @@
 package spaceobjects
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	anyencv1 "github.com/anyproto/any-store/anyenc"
@@ -13,6 +15,27 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/internal/payloads"
 )
+
+type cancelOnNthDoneCtx struct {
+	context.Context
+	closedCh chan struct{}
+	cancelAt int32
+	calls    atomic.Int32
+}
+
+func (c *cancelOnNthDoneCtx) Done() <-chan struct{} {
+	if c.calls.Add(1) >= c.cancelAt {
+		return c.closedCh
+	}
+	return c.Context.Done()
+}
+
+func (c *cancelOnNthDoneCtx) Err() error {
+	if c.calls.Load() >= c.cancelAt {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
 
 // rawRoot builds a cid-valid raw root change for the given changeType.
 func rawRoot(t *testing.T, changeType string) *treechangeproto.RawTreeChangeWithId {
@@ -107,13 +130,19 @@ func TestShouldPullTree_Selected(t *testing.T) {
 	assert.True(t, s.ShouldPullTree(t.Context(), "tree", forged, nil))
 }
 
-func TestTreeIdsByChangeType_SkipsStubsAndSurfacesStorageErrors(t *testing.T) {
+func TestTreeIdsByChangeType_SkipsStubsAndDamagedRootWhileSurfacingMidScanErrors(t *testing.T) {
 	env := newLoadEnv(t, "d1")
 	sess := env.open(t, "sdk", 1)
 
-	payObj, err := sess.st.Derive(env.ctx, DeriveOpts{
+	payObj1, err := sess.st.Derive(env.ctx, DeriveOpts{
 		ChangeType:    payloads.ChangeType,
 		ChangePayload: []byte("seed-1"),
+		Unencrypted:   true,
+	})
+	require.NoError(t, err)
+	payObj2, err := sess.st.Derive(env.ctx, DeriveOpts{
+		ChangeType:    payloads.ChangeType,
+		ChangePayload: []byte("seed-2"),
 		Unencrypted:   true,
 	})
 	require.NoError(t, err)
@@ -123,17 +152,12 @@ func TestTreeIdsByChangeType_SkipsStubsAndSurfacesStorageErrors(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sess.st.recordSkippedTree(env.ctx, stubRaw.Id, stubRoot, []string{stubRaw.Id}))
 
-	ids, err := sess.st.TreeIdsByChangeType(env.ctx, payloads.ChangeType)
-	require.NoError(t, err)
-	assert.Equal(t, []string{payObj.Id()}, ids)
-
-	// Corrupting the persisted root bytes ("r") of a materialized tree must
-	// fail closed rather than silently omitting the tree from SpaceFiles/GC.
+	// One damaged root (payObj2) is skipped so healthy listings keep working (S9).
 	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
 	require.NoError(t, err)
 	changesColl, err := handle.Inner().Storage().AnyStore().OpenCollection(env.ctx, "changes")
 	require.NoError(t, err)
-	rootDoc, err := changesColl.FindId(env.ctx, payObj.Id())
+	rootDoc, err := changesColl.FindId(env.ctx, payObj2.Id())
 	require.NoError(t, err)
 	origVal := rootDoc.Value().MarshalTo(nil)
 	arena := &anyencv1.Arena{}
@@ -142,18 +166,27 @@ func TestTreeIdsByChangeType_SkipsStubsAndSurfacesStorageErrors(t *testing.T) {
 	corruptDoc.Set("r", arena.NewBinary([]byte("corrupt-root-bytes")))
 	require.NoError(t, changesColl.UpsertOne(env.ctx, corruptDoc))
 
-	_, err = sess.st.TreeIdsByChangeType(env.ctx, payloads.ChangeType)
-	require.Error(t, err, "corrupt root must fail closed instead of skipping")
+	ids, err := sess.st.TreeIdsByChangeType(env.ctx, payloads.ChangeType)
+	require.NoError(t, err)
+	assert.Equal(t, []string{payObj1.Id()}, ids)
 
 	restoredDoc, err := anyencv1.Parse(origVal)
 	require.NoError(t, err)
 	require.NoError(t, changesColl.UpsertOne(env.ctx, restoredDoc))
 
-	// Closing the per-space DB underneath must surface an error on TreeStorage
-	// classification (and head iteration) rather than returning an empty slice.
-	require.NoError(t, changesColl.Close())
-	require.NoError(t, handle.Inner().Storage().AnyStore().Close())
+	// A storage/ctx failure AFTER HeadStorage().IterateEntries succeeds (inside
+	// st.TreeStorage / ts.Root loop) must fail closed instead of returning an
+	// incomplete slice as (partial, nil).
+	closedCh := make(chan struct{})
+	close(closedCh)
+	probe := &cancelOnNthDoneCtx{Context: env.ctx, closedCh: closedCh, cancelAt: 1_000_000}
+	_, err = sess.st.TreeIdsByChangeType(probe, payloads.ChangeType)
+	require.NoError(t, err)
+	totalChecks := probe.calls.Load()
+	require.Greater(t, totalChecks, int32(2))
 
-	_, err = sess.st.TreeIdsByChangeType(env.ctx, payloads.ChangeType)
+	midScanCtx := &cancelOnNthDoneCtx{Context: env.ctx, closedCh: closedCh, cancelAt: totalChecks}
+	_, err = sess.st.TreeIdsByChangeType(midScanCtx, payloads.ChangeType)
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "open tree storage")
 }

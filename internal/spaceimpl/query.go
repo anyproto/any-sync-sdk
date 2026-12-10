@@ -442,17 +442,7 @@ func (q *queryImpl) Snapshot(ctx context.Context, opts space.QueryOpts) (*space.
 
 	combined := withoutTombstones(q.scoped())
 	initial, err := q.page(tx.Context(), coll, combined)
-	if errors.Is(err, anystore.ErrCollectionClosed) && ctrl != nil {
-		coll2, pErr := ctrl.PeekCollection(tx.Context(), q.dataset)
-		if pErr != nil {
-			return nil, pErr
-		}
-		if coll2 != nil {
-			coll = coll2
-			initial, err = q.page(tx.Context(), coll, combined)
-		}
-	}
-	if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
 		total := -1
 		if opts.IncludeTotal {
 			total = 0
@@ -688,33 +678,20 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 		if coll == nil {
 			return nil
 		}
-		runWindow := func(c anystore.Collection) error {
-			return readWindow(txCtx, c, combined, q.sort, q.limit, q.offset, func(id string, v *anyenc.Value) {
-				// Every row the read returned counts toward the cap,
-				// including one skipped below.
-				yielded++
-				// Initial's copy of the visible rows, cloned off the
-				// iterator's reused buffer. The sentinel is the engine's
-				// alone, and an unbounded sub keeps no copy of its own.
-				if id != "" && (q.limit == 0 || len(snapshotRows) < int(q.limit)) {
-					snapshotRows = append(snapshotRows, anyencx.Clone(v))
-				}
-				yield(id, v)
-			})
-		}
 		snapshotColl = coll
-		rerr := runWindow(coll)
-		if yielded == 0 && errors.Is(rerr, anystore.ErrCollectionClosed) {
-			coll2, pErr := peekCollection(txCtx)
-			if pErr != nil {
-				return pErr
+		rerr := readWindow(txCtx, coll, combined, q.sort, q.limit, q.offset, func(id string, v *anyenc.Value) {
+			// Every row the read returned counts toward the cap,
+			// including one skipped below.
+			yielded++
+			// Initial's copy of the visible rows, cloned off the
+			// iterator's reused buffer. The sentinel is the engine's
+			// alone, and an unbounded sub keeps no copy of its own.
+			if id != "" && (q.limit == 0 || len(snapshotRows) < int(q.limit)) {
+				snapshotRows = append(snapshotRows, anyencx.Clone(v))
 			}
-			if coll2 != nil {
-				snapshotColl = coll2
-				rerr = runWindow(coll2)
-			}
-		}
-		if errors.Is(rerr, anystore.ErrCollectionNotFound) && !errors.Is(rerr, anystore.ErrCollectionClosed) {
+			yield(id, v)
+		})
+		if errors.Is(rerr, anystore.ErrCollectionNotFound) {
 			snapshotColl = nil
 			snapshotRows = nil
 			yielded = 0
@@ -857,17 +834,7 @@ func (q *queryImpl) Count(ctx context.Context) (int, error) {
 	if coll == nil {
 		return 0, nil
 	}
-	n, err := coll.Find(q.findFilter()).Count(ctx)
-	if errors.Is(err, anystore.ErrCollectionClosed) {
-		coll2, rerr := q.collection(ctx)
-		if rerr != nil {
-			return 0, rerr
-		}
-		if coll2 != nil {
-			return coll2.Find(q.findFilter()).Count(ctx)
-		}
-	}
-	return n, err
+	return coll.Find(q.findFilter()).Count(ctx)
 }
 
 // Iter opens a streaming iterator over the matching records.
@@ -884,18 +851,6 @@ func (q *queryImpl) Iter(ctx context.Context) (space.Iterator, error) {
 		return nil, err
 	}
 	asIter, err := built.Iter(ctx)
-	if errors.Is(err, anystore.ErrCollectionClosed) {
-		coll2, rerr := q.collection(ctx)
-		if rerr != nil {
-			return nil, rerr
-		}
-		if coll2 != nil {
-			if built, err = q.build(coll2); err != nil {
-				return nil, err
-			}
-			asIter, err = built.Iter(ctx)
-		}
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -950,14 +905,8 @@ func resolveCollection(ctx context.Context, store *spaceobjects.Store, objectId,
 		return nil, nil, err
 	}
 	// The controller that supplies the collection says how the object's
-	// rows are scoped in it (objectRows). OpenForRead surfaces I/O, ctx,
-	// and closed-store errors while returning (nil, nil) when no writer
-	// has materialized the dataset yet.
-	coll, err = ctrl.OpenForRead(ctx, dataset)
-	if err != nil {
-		return nil, nil, fmt.Errorf("query: %w", err)
-	}
-	return coll, ctrl, nil
+	// rows are scoped in it (objectRows).
+	return ctrl.Collection(ctx, dataset), ctrl, nil
 }
 
 // checkDataset refuses a read through ctrl of a dataset neither it nor

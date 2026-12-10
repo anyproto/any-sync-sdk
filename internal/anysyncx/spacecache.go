@@ -12,15 +12,10 @@ import (
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
-	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
 )
 
 var cacheLog = logger.NewNamed("anysyncx.spacecache")
-
-// ErrSpaceClosing reports that the target space is currently closing,
-// evicting, or offloading and cannot accept new loads or re-entrant lookups.
-var ErrSpaceClosing = errors.New("anysyncx: space is closing")
 
 // Space cache TTL is disabled: once a commonspace.Space is loaded it
 // stays loaded for the SDK lifetime. Loaded spaces own only headsync
@@ -48,10 +43,6 @@ const (
 type SpaceHandle interface {
 	Id() string
 	Inner() commonspace.Space
-	// HoldStorage acquires a reference on the space's underlying storage
-	// DB so concurrent eviction/offload waits until release() runs before
-	// closing sqlite handles.
-	HoldStorage() (st spacestorage.SpaceStorage, release func(), ok bool)
 	// SyncHeads forces an immediate head-sync (diff) round on this
 	// space, rather than waiting for the periodic timer. Blocks until
 	// the round completes and returns its error verbatim.
@@ -62,84 +53,45 @@ type SpaceHandle interface {
 // commonspace.Space and tags itself for sync-handler register /
 // unregister on load / close.
 type spaceWrapper struct {
-	guestKey crypto.PrivKey
-	cs       commonspace.Space
-	id       string
-	ts       *treeSyncerAdapter
-	app      *App
+	id  string
+	cs  commonspace.Space
+	ts  *treeSyncerAdapter
+	app *App
 }
 
 func (s *spaceWrapper) Id() string               { return s.id }
 func (s *spaceWrapper) Inner() commonspace.Space { return s.cs }
 
-func (s *spaceWrapper) HoldStorage() (st spacestorage.SpaceStorage, release func(), ok bool) {
-	if s.cs == nil {
-		return nil, nil, false
-	}
-	st = s.cs.Storage()
-	if st == nil {
-		return nil, nil, false
-	}
-	r, isRef := st.(*storeRef)
-	if !isRef {
-		return st, func() {}, true
-	}
-	release, ok = r.hold()
-	if !ok {
-		return nil, nil, false
-	}
-	return st, release, true
-}
-
 func (s *spaceWrapper) SyncHeads(ctx context.Context) error { return s.cs.SyncHeads(ctx) }
 
-// Close drains this space's sync job, unregisters its inbound sync
-// handler, and closes the commonspace while holding the fail-fast space
-// closing fence so re-entrant GetSpace/storeFor calls return ErrSpaceClosing
-// instead of blocking in ocache waitClose.
+// Close aborts this space's sync job without blocking under ocache's
+// closing state and unregisters it from the inbound sync handler before
+// closing the commonspace. EvictSpace and App.Close drain active sync
+// jobs beforehand while the cache entry is still reachable.
 func (s *spaceWrapper) Close() error {
-	endClose := s.app.BeginSpaceClose(s.id)
-	defer endClose()
 	if s.ts != nil {
-		s.ts.job.close()
+		s.ts.job.abort()
+		s.app.unregisterTreeSyncer(s.id, s.ts)
 	}
-	if s.app.sync != nil {
-		s.app.sync.UnregisterSpace(s.id)
-	}
-	s.app.snapshotClosingPubSubPeers(s.id)
+	s.app.sync.UnregisterSpace(s.id)
 	if s.app.global != nil {
 		s.app.global.SpaceUnloaded(s.id)
 	}
-	err := s.cs.Close()
-	if s.ts != nil {
-		s.ts.releaseClosed()
-	}
-	return err
+	return s.cs.Close()
 }
 
-// TryClose refuses idle TTL eviction while the space's sync job has an
-// active worker or inline round, and otherwise delegates to
-// commonspace.Space under the fail-fast space closing fence.
+// TryClose forwards to commonspace.Space — it knows whether the space
+// has unfinished sync work and refuses to close while busy.
 func (s *spaceWrapper) TryClose(ttl time.Duration) (bool, error) {
-	if s.ts != nil && !s.ts.job.beginTryClose() {
-		return false, nil
-	}
-	endClose := s.app.BeginSpaceClose(s.id)
-	defer endClose()
 	closed, err := s.cs.TryClose(ttl)
-	if s.ts != nil {
-		s.ts.job.endTryClose(closed)
-	}
 	if closed {
-		if s.app.sync != nil {
-			s.app.sync.UnregisterSpace(s.id)
+		if s.ts != nil {
+			s.ts.job.abort()
+			s.app.unregisterTreeSyncer(s.id, s.ts)
 		}
-		s.app.snapshotClosingPubSubPeers(s.id)
+		s.app.sync.UnregisterSpace(s.id)
 		if s.app.global != nil {
 			s.app.global.SpaceUnloaded(s.id)
-		}
-		if s.ts != nil {
-			s.ts.releaseClosed()
 		}
 	}
 	return closed, err
@@ -149,60 +101,6 @@ func (s *spaceWrapper) TryClose(ttl time.Duration) (bool, error) {
 type spaceCache interface {
 	ocache.OCache
 	ocache.Peeker
-}
-
-// loadToken tells a GetSpaceCreating call whether the space cache ran
-// the load on its ctx: the cache runs one load per id, on the ctx of the
-// caller that started it, and hands the result to every caller.
-type loadToken struct{ ran atomic.Bool }
-
-type loadTokenKey struct{}
-
-// BeginSpaceClose marks space id as closing until the returned release
-// function is called. Concurrent or re-entrant GetSpace calls for id fail
-// fast with ErrSpaceClosing while the fence is held.
-func (a *App) BeginSpaceClose(id string) func() {
-	if a == nil || id == "" {
-		return func() {}
-	}
-	a.closingMu.Lock()
-	if a.closingSpaces == nil {
-		a.closingSpaces = make(map[string]int)
-	}
-	a.closingSpaces[id]++
-	a.closingMu.Unlock()
-
-	var released atomic.Bool
-	return func() {
-		if !released.CompareAndSwap(false, true) {
-			return
-		}
-		a.closingMu.Lock()
-		if n := a.closingSpaces[id] - 1; n > 0 {
-			a.closingSpaces[id] = n
-		} else {
-			delete(a.closingSpaces, id)
-		}
-		a.closingMu.Unlock()
-	}
-}
-
-// IsSpaceClosing reports whether space id (or the whole App) is currently
-// tearing down.
-func (a *App) IsSpaceClosing(id string) bool {
-	if a == nil {
-		return false
-	}
-	if a.appClosing.Load() {
-		return true
-	}
-	if id == "" {
-		return false
-	}
-	a.closingMu.RLock()
-	closing := a.closingSpaces[id] > 0
-	a.closingMu.RUnlock()
-	return closing
 }
 
 // newSpaceCache builds the cache. The loader fully wires a space —
@@ -224,10 +122,6 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 	if tok, ok := ctx.Value(loadTokenKey{}).(*loadToken); ok {
 		tok.ran.Store(true)
 	}
-	if a.IsSpaceClosing(id) {
-		return nil, ErrSpaceClosing
-	}
-	a.pubsubPeers.clearClosingGlobalPeers(id)
 	// The Tracker is constructed lazily and reused across reloads of
 	// the same spaceId; we wire it as commonspace.Deps.SyncStatus so
 	// any-sync dispatches HeadsChange / ObjectReceive / HeadsApply
@@ -246,14 +140,12 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 	// network auth is peer-level; space-level identity is what the ACL
 	// checks. commonspace registers Deps.AccountService into the
 	// per-space app when set.
-	guestKey := a.guestKeyFor(id)
-	if guestKey != nil {
+	if guestKey := a.guestKeyFor(id); guestKey != nil {
 		deps.AccountService = newAccount(accountdata.New(a.keys.PeerKey, guestKey))
 	}
 	ctx, storeRefs := withLoadScope(ctx)
 	cs, err := a.spaceService.NewSpace(ctx, id, deps)
 	if err != nil {
-		a.discardTreeSyncer(ts)
 		storeRefs.releaseExcept(ctx, nil)
 		if errors.Is(err, spacestorage.ErrSpaceStorageMissing) {
 			return nil, fmt.Errorf("anysyncx: space %s not found locally: %w", id, err)
@@ -261,10 +153,14 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 		return nil, fmt.Errorf("anysyncx: NewSpace %s: %w", id, err)
 	}
 	// The space owns its storage reference; nothing else the load took
-	// has an owner.
+	// has an owner. Wire the StateStorage observer BEFORE cs.Init starts
+	// headsync's headUpdater goroutine, which reads the observer in SetHash.
 	storeRefs.releaseExcept(ctx, cs.Storage())
+	if state, stErr := cs.Storage().StateStorage().GetState(ctx); stErr == nil && state.NewHash != "" {
+		a.headCache.Set(id, state.NewHash)
+	}
+	cs.Storage().StateStorage().SetObserver(a.headCache.observerFor(id))
 	if err := cs.Init(ctx); err != nil {
-		a.discardTreeSyncer(ts)
 		// Bounded cleanup: the space app's Close can wedge under
 		// unreachable nodes — its deletion loop joins an in-flight
 		// delete call that ignores ctx (any-sync bug; pre-existing at
@@ -306,24 +202,14 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 		}
 	}
 
-	// Hash cache: seed from current state and subscribe to future
-	// changes. The observer is owned by the StateStorage and lives
-	// for the duration of the SpaceStorage instance — survives our
-	// spaceWrapper.Close (any-sync re-creates StateStorage on the
-	// next NewSpace).
-	if state, stErr := cs.Storage().StateStorage().GetState(ctx); stErr == nil && state.NewHash != "" {
-		a.headCache.Set(id, state.NewHash)
-	}
-	cs.Storage().StateStorage().SetObserver(a.headCache.observerFor(id))
-
 	// Global p2p follows the space's key-value records and publishes
 	// this device's own. Local-only spaces never reach the network and
 	// guest-mode spaces sign as a shared identity, so neither takes part.
-	if a.global != nil && !a.localOnly.has(id) && guestKey == nil {
+	if a.global != nil && !a.localOnly.has(id) && a.guestKeyFor(id) == nil {
 		a.global.SpaceLoaded(id, globalSpaceKV{cs: cs})
 	}
 
-	return &spaceWrapper{id: id, cs: cs, ts: ts, guestKey: guestKey, app: a}, nil
+	return &spaceWrapper{id: id, cs: cs, ts: ts, app: a}, nil
 }
 
 // GetSpace returns a handle for the given space id, loading it through
@@ -332,9 +218,6 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 	if a.spaceCache == nil {
 		return nil, errors.New("anysyncx: space cache not initialised")
-	}
-	if a.IsSpaceClosing(id) {
-		return nil, ErrSpaceClosing
 	}
 	v, err := a.spaceCache.Get(ctx, id)
 	if err != nil {
@@ -345,6 +228,13 @@ func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 
 // createLoadAttempts bounds the loads GetSpaceCreating runs.
 const createLoadAttempts = 3
+
+// loadToken tells a GetSpaceCreating call whether the space cache ran
+// the load on its ctx: the cache runs one load per id, on the ctx of the
+// caller that started it, and hands the result to every caller.
+type loadToken struct{ ran atomic.Bool }
+
+type loadTokenKey struct{}
 
 // GetSpaceCreating is GetSpace for a caller whose ctx carries the
 // space's create description (commonspace's AddSpaceCtxKey): Derive and
@@ -361,7 +251,7 @@ func (a *App) GetSpaceCreating(ctx context.Context, id string) (SpaceHandle, err
 	for attempt := 1; ; attempt++ {
 		tok := &loadToken{}
 		h, err := a.GetSpace(context.WithValue(ctx, loadTokenKey{}, tok), id)
-		if err == nil || tok.ran.Load() || attempt == createLoadAttempts || errors.Is(err, ocache.ErrClosed) || errors.Is(err, ErrSpaceClosing) || ctx.Err() != nil {
+		if err == nil || tok.ran.Load() || attempt == createLoadAttempts || errors.Is(err, ocache.ErrClosed) || ctx.Err() != nil {
 			return h, err
 		}
 	}
@@ -411,65 +301,67 @@ func (a *App) SyncHeads(ctx context.Context, id string) error {
 	return h.SyncHeads(ctx)
 }
 
-// LoadedGuestKeyMatches reports whether any currently resident space
-// wrapper for id was loaded with key (returns true only when id is absent
-// from cache; an in-flight PeekBusy load returns false so JoinGuest waits
-// it out or evicts it).
-func (a *App) LoadedGuestKeyMatches(id string, key crypto.PrivKey) bool {
-	if a.spaceCache == nil {
-		return true
-	}
-	val, state := a.spaceCache.Peek(id, false)
-	if state == ocache.PeekMiss {
-		return true
-	}
-	if state != ocache.PeekHit {
-		return false
-	}
-	sw, ok := val.(*spaceWrapper)
-	if !ok {
-		return true
-	}
-	if sw.guestKey == nil || key == nil {
-		return sw.guestKey == nil && key == nil
-	}
-	return sw.guestKey.Equals(key)
-}
-
-// EvictSpace closes and removes id from the space cache, returning nil
-// once no entry for id remains resident, loading, or closing. Re-entrant
-// GetSpace calls triggered while spaceWrapper.Close drains sync rounds or
-// commonspace components fail fast with ErrSpaceClosing instead of
-// deadlocking in ocache waitClose.
+// EvictSpace forces immediate close + remove from cache, returning nil
+// once no entry for id remains resident, loading, or closing in the
+// cache. Drains the space's sync job BEFORE entering ocache removal so
+// sync workers and selective-sync validators calling GetSpace never
+// deadlock on ocache's closing state. Returns an error when ctx expires
+// while an in-flight load, sync pass, or close is still active (leaving
+// a still-loaded cached space live), or when the cache itself is closed.
 func (a *App) EvictSpace(ctx context.Context, id string) error {
 	if a.spaceCache == nil {
 		return nil
 	}
 	for {
-		if _, st := a.spaceCache.Peek(id, false); st != ocache.PeekMiss {
+		val, state := a.spaceCache.Peek(id, false)
+		switch state {
+		case ocache.PeekMiss:
+			if _, err := a.spaceCache.RemoveSame(ctx, id, nil); errors.Is(err, ocache.ErrClosed) {
+				return err
+			}
+			if _, st := a.spaceCache.Peek(id, false); st == ocache.PeekMiss {
+				return nil
+			}
+			continue
+		case ocache.PeekHit:
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-		}
-		ok, err := a.spaceCache.Remove(ctx, id)
-		if ok {
-			if err != nil {
-				cacheLog.Warn("evict space: close", zap.String("spaceId", id), zap.Error(err))
-			}
-		} else if errors.Is(err, ocache.ErrClosed) {
-			return err
-		} else if errors.Is(err, ocache.ErrNotExists) {
-			return nil
-		} else if err != nil {
-			if cErr := ctx.Err(); cErr != nil {
-				if _, st := a.spaceCache.Peek(id, false); st != ocache.PeekMiss {
-					return cErr
+			var releaseDrain func()
+			if sw, ok := val.(*spaceWrapper); ok && sw.ts != nil {
+				var err error
+				releaseDrain, err = sw.ts.job.drainForEvict(ctx)
+				if err != nil {
+					return err
 				}
 			}
+			ok, err := a.spaceCache.RemoveSame(ctx, id, val)
+			if releaseDrain != nil {
+				releaseDrain()
+			}
+			if ok && err != nil {
+				cacheLog.Warn("evict space: close", zap.String("spaceId", id), zap.Error(err))
+			} else if !ok && errors.Is(err, ocache.ErrClosed) {
+				return err
+			}
+		case ocache.PeekBusy:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := a.spaceCache.WaitClosing(ctx, id); err != nil {
+				return err
+			}
+			_, err := a.spaceCache.Pick(ctx, id)
+			if errors.Is(err, ocache.ErrClosed) {
+				return err
+			}
+			if _, st := a.spaceCache.Peek(id, false); st == ocache.PeekMiss {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			continue
-		}
-		if err := a.spaceCache.WaitClosing(ctx, id); err != nil {
-			return err
 		}
 		if _, st := a.spaceCache.Peek(id, false); st == ocache.PeekMiss {
 			return nil

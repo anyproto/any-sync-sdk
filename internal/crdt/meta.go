@@ -850,7 +850,8 @@ func SpaceMetaObjectIds(ctx context.Context, coll anystore.Collection, spaceId s
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
-			continue
+			_ = iter.Close()
+			return nil, fmt.Errorf("crdt: space-meta doc: %w", derr)
 		}
 		if id := doc.Value().GetString("id"); id != "" {
 			ids = append(ids, id)
@@ -870,15 +871,6 @@ func PurgeSpaceMeta(ctx context.Context, coll anystore.Collection, spaceId strin
 	if err != nil {
 		return err
 	}
-	ids = append(ids, objectIds...)
-	return PurgeSpaceMetaExact(ctx, coll, spaceId, ids)
-}
-
-// PurgeSpaceMetaExact deletes only the vetted objectIds rows, space:<id>, and
-// collection-parent metadata rows belonging to spaceId, preserving _meta rows
-// of objects still rostered by another space.
-func PurgeSpaceMetaExact(ctx context.Context, coll anystore.Collection, spaceId string, objectIds []string) error {
-	ids := make([]string, 0, len(objectIds)+4)
 	ids = append(ids, objectIds...)
 	ids = append(ids, SpaceMetaKey(spaceId))
 	cpIter, cpErr := coll.Find(collParentMetaRows(spaceId)).Iter(ctx)

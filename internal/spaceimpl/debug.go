@@ -105,10 +105,19 @@ func (d *debugAPI) Object(ctx context.Context, objectId string) (space.ObjectDeb
 	return out, nil
 }
 
-// Space returns the per-peer headsync counters. In-memory only.
+// Space returns the per-peer headsync counters and syncer tree counts. In-memory only.
 func (d *debugAPI) Space() space.SpaceDebug {
+	// Read SyncingTreeCount before ParkedTreeCount so a concurrent syncing ->
+	// parked handoff (which inserts into pending before decrementing syncing)
+	// can never read back as 0 + 0.
+	syncing := d.app.SyncingTreeCount(d.spaceId)
+	parked := d.app.ParkedTreeCount(d.spaceId)
+	out := space.SpaceDebug{
+		SpaceId:      d.spaceId,
+		ParkedTrees:  parked,
+		SyncingTrees: syncing,
+	}
 	snaps := d.app.PeerSyncStats(d.spaceId)
-	out := space.SpaceDebug{SpaceId: d.spaceId}
 	if len(snaps) == 0 {
 		return out
 	}
@@ -119,6 +128,7 @@ func (d *debugAPI) Space() space.SpaceDebug {
 			LastSyncAt: s.LastSyncAt,
 			New:        s.New,
 			Changed:    s.Changed,
+			Pending:    s.Pending,
 			LastErr:    s.LastErr,
 		})
 	}

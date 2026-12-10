@@ -1831,49 +1831,181 @@ func (s *Store) HasTree(ctx context.Context, treeId string) (bool, error) {
 // change rows by construction, and an unreadable root is not evidence
 // of the requested type.
 func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]string, error) {
+	matched, _, err := s.inspectTreeIdsByChangeType(ctx, changeType, false)
+	return matched, err
+}
+
+// InspectTreeIdsByChangeType returns the ids of every materialized tree whose
+// root changeType equals changeType, together with any live non-system,
+// non-stub treeIds whose root change is missing or unverifiable.
+func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType string) (matched, unresolved []string, err error) {
+	return s.inspectTreeIdsByChangeType(ctx, changeType, true)
+}
+
+func (s *Store) inspectTreeIdsByChangeType(ctx context.Context, changeType string, collectUnresolved bool) (matched, unresolved []string, err error) {
 	handle, err := s.app.GetSpace(ctx, s.spaceId)
 	if err != nil {
-		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
+		return nil, nil, fmt.Errorf("spaceobjects: get space: %w", err)
 	}
 	st := handle.Inner().Storage()
 	if st == nil {
-		return nil, errors.New("spaceobjects: space storage unavailable")
+		return nil, nil, errors.New("spaceobjects: space storage unavailable")
+	}
+	var settingsId, aclId, kvId string
+	if collectUnresolved {
+		if stateStorage := st.StateStorage(); stateStorage != nil {
+			settingsId = stateStorage.SettingsId()
+			state, sErr := stateStorage.GetState(ctx)
+			if sErr != nil {
+				return nil, nil, fmt.Errorf("spaceobjects: read space state: %w", sErr)
+			}
+			if settingsId == "" {
+				settingsId = state.SettingsId
+			}
+			aclId = state.AclId
+		}
+		if kv := handle.Inner().KeyValue(); kv != nil && kv.DefaultStore() != nil {
+			kvId = kv.DefaultStore().Id()
+		}
 	}
 	var candidates []string
 	if err := st.HeadStorage().IterateEntries(ctx, headstorage.IterOpts{}, func(e headstorage.HeadsEntry) (bool, error) {
 		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted {
 			return true, nil
 		}
+		if collectUnresolved && (e.Id == settingsId || e.Id == aclId || e.Id == kvId) {
+			return true, nil
+		}
 		candidates = append(candidates, e.Id)
 		return true, nil
 	}); err != nil {
-		return nil, fmt.Errorf("spaceobjects: iterate heads entries: %w", err)
+		return nil, nil, fmt.Errorf("spaceobjects: iterate heads entries: %w", err)
 	}
-	var out []string
+	var (
+		skippedSet     map[string]struct{}
+		skiplistLoaded bool
+	)
 	for _, id := range candidates {
 		ts, err := st.TreeStorage(ctx, id)
 		if err != nil {
 			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrCollectionNotFound) {
+				if collectUnresolved {
+					if !skiplistLoaded {
+						skippedSet, err = s.loadSkippedNonMatchingIds(ctx, changeType)
+						if err != nil {
+							return nil, nil, err
+						}
+						skiplistLoaded = true
+					}
+					isUnres, cErr := s.isMissingTreeUnresolved(ctx, id, changeType, skippedSet)
+					if cErr != nil {
+						return nil, nil, cErr
+					}
+					if isUnres {
+						unresolved = append(unresolved, id)
+					}
+				}
 				continue
 			}
-			return nil, fmt.Errorf("spaceobjects: open tree storage %s: %w", id, err)
+			return nil, nil, fmt.Errorf("spaceobjects: open tree storage %s: %w", id, err)
 		}
 		rootCh, err := ts.Root(ctx)
 		if err != nil {
 			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrDocNotFound) {
+				if collectUnresolved {
+					deleted, dErr := s.TreeDeleted(ctx, id)
+					if dErr != nil {
+						return nil, nil, dErr
+					}
+					if !deleted {
+						unresolved = append(unresolved, id)
+					}
+				}
 				continue
 			}
-			return nil, fmt.Errorf("spaceobjects: read tree root %s: %w", id, err)
+			return nil, nil, fmt.Errorf("spaceobjects: read tree root %s: %w", id, err)
 		}
 		root, err := parseVerifiedRoot(rootCh.RawTreeChangeWithId())
 		if err != nil {
+			if collectUnresolved {
+				unresolved = append(unresolved, id)
+			}
 			continue
 		}
 		if root.ChangeType == changeType {
-			out = append(out, id)
+			matched = append(matched, id)
 		}
 	}
+	return matched, unresolved, nil
+}
+
+func (s *Store) loadSkippedNonMatchingIds(ctx context.Context, changeType string) (map[string]struct{}, error) {
+	if s.db == nil {
+		return nil, nil
+	}
+	coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+skiplistDataset)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	iter, err := coll.Find(nil).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]struct{})
+	for iter.Next() {
+		doc, dErr := iter.Doc()
+		if dErr != nil {
+			_ = iter.Close()
+			return nil, dErr
+		}
+		v := doc.Value()
+		id := v.GetString("id")
+		skippedType := v.GetString(skiplistTypeKey)
+		if id != "" && skippedType != changeType {
+			out[id] = struct{}{}
+		}
+	}
+	if err = errors.Join(iter.Err(), iter.Close()); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+func (s *Store) isMissingTreeUnresolved(
+	ctx context.Context,
+	id, changeType string,
+	skippedSet map[string]struct{},
+) (bool, error) {
+	if _, ok := skippedSet[id]; ok {
+		return false, nil
+	}
+	if s.db != nil {
+		coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+skiplistDataset)
+		switch {
+		case err == nil:
+			doc, fErr := coll.FindId(ctx, id)
+			switch {
+			case fErr == nil:
+				if doc.Value().GetString(skiplistTypeKey) != changeType {
+					return false, nil
+				}
+			case errors.Is(fErr, anystore.ErrDocNotFound):
+			default:
+				return false, fErr
+			}
+		case errors.Is(err, anystore.ErrCollectionNotFound):
+		default:
+			return false, err
+		}
+	}
+	deleted, err := s.TreeDeleted(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return !deleted, nil
 }
 
 // Derive makes a deterministic object on the space. Idempotent — a

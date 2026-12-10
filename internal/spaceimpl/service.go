@@ -709,6 +709,32 @@ func (s *Service) ApplyGapCount(spaceId string) int {
 	return g.Count()
 }
 
+// HasApplyGap reports whether objectId in spaceId currently has a stored
+// change that may be unapplied.
+func (s *Service) HasApplyGap(spaceId, objectId string) bool {
+	s.mu.Lock()
+	g := s.gapSets[spaceId]
+	s.mu.Unlock()
+	return g != nil && g.Has(objectId)
+}
+
+// ParkedTreeCount returns the number of trees in spaceId parked for retry or
+// currently syncing in its tree syncer, 0 when the space has none.
+func (s *Service) ParkedTreeCount(spaceId string) int {
+	if s.app == nil {
+		return 0
+	}
+	syncing := s.app.SyncingTreeCount(spaceId)
+	parked := s.app.ParkedTreeCount(spaceId)
+	return syncing + parked
+}
+
+// IsSpaceOffloadDraining reports whether spaceId currently holds a deletion
+// storage claim and its sync job is draining an active round for eviction.
+func (s *Service) IsSpaceOffloadDraining(spaceId string) bool {
+	return s.app != nil && s.app.IsSpaceOffloadDraining(spaceId)
+}
+
 // gapSetFor returns spaceId's gap set, creating it on first use.
 func (s *Service) gapSetFor(spaceId string) *spaceobjects.GapSet {
 	s.mu.Lock()

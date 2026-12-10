@@ -393,6 +393,13 @@ func (j *syncJob) close() {
 	})
 }
 
+func (j *syncJob) isDraining() bool {
+	j.mu.Lock()
+	draining := j.paused || j.closed
+	j.mu.Unlock()
+	return draining
+}
+
 func (j *syncJob) enterRound() (roundGate, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()

@@ -2,6 +2,7 @@ package anysyncx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -514,10 +515,15 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	return out, nil
 }
 
+// ErrSpaceClosing reports that the target space is currently offloading or
+// shutting down and cannot serve background sync or readsync store loads.
+var ErrSpaceClosing = errors.New("anysyncx: space is closing")
+
 // Close stops the any-sync app and releases resources. The space
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	a.CloseSyncJobs()
 	if a.spaceCache != nil {
 		_ = a.spaceCache.Close()
 	}

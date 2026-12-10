@@ -11,10 +11,18 @@ import (
 	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/syncstatus"
 )
+
+type stubCommonSpace struct {
+	commonspace.Space
+}
+
+func (stubCommonSpace) Close() error                       { return nil }
+func (stubCommonSpace) TryClose(time.Duration) (bool, error) { return true, nil }
 
 type fakeSpace struct{ id string }
 
@@ -223,4 +231,299 @@ func TestEvictSpace_ReturnsNilWhenInFlightLoadFails(t *testing.T) {
 	cancelledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	require.NoError(t, a.EvictSpace(cancelledCtx, "absent"), "absent entry must return nil even with a cancelled ctx")
+}
+
+func TestEvictSpace_DrainsInlineRoundReenteringGetSpaceWithoutDeadlock(t *testing.T) {
+	ctx := context.Background()
+	inRound := make(chan struct{})
+	releaseRound := make(chan struct{})
+	var reenterErr error
+
+	var a *App
+	reg := &scriptedRegistry{
+		onGet: func(_ context.Context, _ string) {
+			close(inRound)
+			<-releaseRound
+			// Selective-sync validator and park callbacks re-enter GetSpace with
+			// context.Background() while EvictSpace is draining this round.
+			_, reenterErr = a.GetSpace(context.Background(), "sp")
+		},
+	}
+	a = &App{
+		sync:       newSpaceSyncHandler(),
+		tree:       &treeManagerAdapter{registry: reg},
+		syncStatus: syncstatus.NewService(),
+		treeLimits: newPeerLimits(),
+		syncers:    map[string]*treeSyncerAdapter{},
+	}
+	var sw *spaceWrapper
+	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+		ts := a.buildTreeSyncerForSpace(id)
+		a.registerTreeSyncer(id, ts)
+		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
+		return sw, nil
+	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
+	t.Cleanup(func() { _ = a.spaceCache.Close() })
+
+	_, err := a.GetSpace(ctx, "sp")
+	require.NoError(t, err)
+	require.NotNil(t, sw)
+
+	roundDone := make(chan error, 1)
+	go func() {
+		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"non-payload-tree"})
+	}()
+	<-inRound
+
+	evictDone := make(chan error, 1)
+	go func() {
+		evictDone <- a.EvictSpace(ctx, "sp")
+	}()
+
+	// Wait until EvictSpace enters drainForEvict before ocache.RemoveSame so
+	// the cached space stays PeekHit while the round re-enters GetSpace.
+	require.Eventually(t, func() bool {
+		sw.ts.job.mu.Lock()
+		paused := sw.ts.job.paused
+		sw.ts.job.mu.Unlock()
+		return paused
+	}, 2*time.Second, 5*time.Millisecond)
+
+	close(releaseRound)
+
+	select {
+	case err := <-roundDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "inline round deadlocked re-entering GetSpace")
+	}
+	require.NoError(t, reenterErr, "GetSpace succeeds while drainForEvict waits ahead of ocache removal")
+
+	select {
+	case err := <-evictDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "EvictSpace did not complete after inline round drained")
+	}
+	_, ok := a.PeekSpace("sp")
+	assert.False(t, ok)
+}
+
+func TestEvictSpace_TimeoutDuringSyncPassResumesJob(t *testing.T) {
+	ctx := context.Background()
+	inFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var fetchOnce sync.Once
+
+	reg := &scriptedRegistry{firstTypes: []string{"type"}}
+	fetcher := &scriptedFetcher{
+		onFetch: func(_ context.Context, _ string) {
+			fetchOnce.Do(func() {
+				close(inFetch)
+				<-releaseFetch
+			})
+		},
+	}
+	a := &App{
+		sync:       newSpaceSyncHandler(),
+		tree:       &treeManagerAdapter{registry: reg},
+		syncStatus: syncstatus.NewService(),
+		treeLimits: newPeerLimits(),
+		syncers:    map[string]*treeSyncerAdapter{},
+	}
+	var sw *spaceWrapper
+	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+		ts := a.buildTreeSyncerForSpace(id)
+		ts.fetcher = fetcher
+		a.registerTreeSyncer(id, ts)
+		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
+		return sw, nil
+	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
+	t.Cleanup(func() { _ = a.spaceCache.Close() })
+
+	_, err := a.GetSpace(ctx, "sp")
+	require.NoError(t, err)
+
+	roundDone := make(chan error, 1)
+	go func() {
+		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01", "m02"})
+	}()
+	<-inFetch
+
+	shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, a.EvictSpace(shortCtx, "sp"), context.DeadlineExceeded)
+	_, ok := a.PeekSpace("sp")
+	assert.True(t, ok, "timed-out EvictSpace must leave the cached space resident")
+
+	close(releaseFetch)
+	require.NoError(t, <-roundDone)
+	assert.ElementsMatch(t, []string{"m01", "m02"}, reg.got(), "sync job must resume and finish queued items after timed-out eviction")
+}
+
+func TestEvictSpace_TimeoutDuringInlineSyncParksAndClearsSyncingCount(t *testing.T) {
+	ctx := context.Background()
+	inGet := make(chan struct{})
+	releaseGet := make(chan struct{})
+	var getOnce sync.Once
+
+	reg := &scriptedRegistry{
+		fail: map[string]error{"m01": context.Canceled},
+		onGet: func(_ context.Context, _ string) {
+			getOnce.Do(func() {
+				close(inGet)
+				<-releaseGet
+			})
+		},
+	}
+	a := &App{
+		sync:       newSpaceSyncHandler(),
+		tree:       &treeManagerAdapter{registry: reg},
+		syncStatus: syncstatus.NewService(),
+		treeLimits: newPeerLimits(),
+		syncers:    map[string]*treeSyncerAdapter{},
+	}
+	var sw *spaceWrapper
+	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+		ts := a.buildTreeSyncerForSpace(id)
+		a.registerTreeSyncer(id, ts)
+		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
+		return sw, nil
+	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
+	t.Cleanup(func() { _ = a.spaceCache.Close() })
+
+	_, err := a.GetSpace(ctx, "sp")
+	require.NoError(t, err)
+
+	roundDone := make(chan error, 1)
+	go func() {
+		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01", "m02"})
+	}()
+	<-inGet
+
+	shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, a.EvictSpace(shortCtx, "sp"), context.DeadlineExceeded)
+
+	close(releaseGet)
+	require.NoError(t, <-roundDone)
+	assert.Equal(t, 0, a.SyncingTreeCount("sp"), "timed-out eviction on inline sync must not leak syncing tree count")
+	assert.ElementsMatch(t, []string{"m01", "m02"}, sw.ts.pendingIds(), "interrupted and remaining inline trees must be parked for retry")
+}
+
+func TestEvictSpace_DrainsOnRoundCallbackReenteringGetSpace(t *testing.T) {
+	ctx := context.Background()
+	inRecord := make(chan struct{})
+	releaseRecord := make(chan struct{})
+	var reenterErr error
+
+	var a *App
+	a = &App{
+		sync:       newSpaceSyncHandler(),
+		tree:       &treeManagerAdapter{registry: &scriptedRegistry{}},
+		syncStatus: syncstatus.NewService(),
+		treeLimits: newPeerLimits(),
+		syncers:    map[string]*treeSyncerAdapter{},
+	}
+	var sw *spaceWrapper
+	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+		ts := newTreeSyncer(id, a.tree.registry, func(_ string, _, _ int, _ error) {
+			close(inRecord)
+			<-releaseRecord
+			_, reenterErr = a.GetSpace(context.Background(), id)
+		})
+		a.registerTreeSyncer(id, ts)
+		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
+		return sw, nil
+	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
+	t.Cleanup(func() { _ = a.spaceCache.Close() })
+
+	_, err := a.GetSpace(ctx, "sp")
+	require.NoError(t, err)
+
+	roundDone := make(chan error, 1)
+	go func() {
+		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, nil)
+	}()
+	<-inRecord
+
+	evictDone := make(chan error, 1)
+	go func() {
+		evictDone <- a.EvictSpace(ctx, "sp")
+	}()
+	require.Eventually(t, func() bool {
+		sw.ts.job.mu.Lock()
+		paused := sw.ts.job.paused
+		sw.ts.job.mu.Unlock()
+		return paused
+	}, 2*time.Second, 5*time.Millisecond)
+
+	close(releaseRecord)
+	require.NoError(t, <-roundDone)
+	require.NoError(t, reenterErr)
+	require.NoError(t, <-evictDone)
+	_, ok := a.PeekSpace("sp")
+	assert.False(t, ok)
+}
+
+func TestEvictSpace_ConcurrentCallerHonoursContextDeadline(t *testing.T) {
+	ctx := context.Background()
+	inFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var fetchOnce sync.Once
+
+	reg := &scriptedRegistry{firstTypes: []string{"type"}}
+	fetcher := &scriptedFetcher{
+		onFetch: func(_ context.Context, _ string) {
+			fetchOnce.Do(func() {
+				close(inFetch)
+				<-releaseFetch
+			})
+		},
+	}
+	a := &App{
+		sync:       newSpaceSyncHandler(),
+		tree:       &treeManagerAdapter{registry: reg},
+		syncStatus: syncstatus.NewService(),
+		treeLimits: newPeerLimits(),
+		syncers:    map[string]*treeSyncerAdapter{},
+	}
+	var sw *spaceWrapper
+	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+		ts := a.buildTreeSyncerForSpace(id)
+		ts.fetcher = fetcher
+		a.registerTreeSyncer(id, ts)
+		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
+		return sw, nil
+	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
+	t.Cleanup(func() { _ = a.spaceCache.Close() })
+
+	_, err := a.GetSpace(ctx, "sp")
+	require.NoError(t, err)
+
+	roundDone := make(chan error, 1)
+	go func() {
+		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01"})
+	}()
+	<-inFetch
+
+	firstEvict := make(chan error, 1)
+	go func() {
+		firstEvict <- a.EvictSpace(ctx, "sp")
+	}()
+	require.Eventually(t, func() bool {
+		return len(sw.ts.job.drainSem) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// A second concurrent EvictSpace with a short deadline must time out promptly
+	// on drainSem rather than blocking until firstEvict finishes.
+	shortCtx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.ErrorIs(t, a.EvictSpace(shortCtx, "sp"), context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), time.Second)
+
+	close(releaseFetch)
+	require.NoError(t, <-firstEvict)
+	require.NoError(t, <-roundDone)
 }

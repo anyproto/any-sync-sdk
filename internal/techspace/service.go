@@ -604,18 +604,25 @@ func (s *Service) SetGuestKey(ctx context.Context, spaceId, encodedKey string) (
 // the resident index object's controller; inbound changes are kept
 // current by the object's deferred-updater listener (no drain needed).
 func (s *Service) Get(ctx context.Context, spaceId string) (SpaceIndexRecord, bool) {
+	rec, ok, _ := s.Lookup(ctx, spaceId)
+	return rec, ok
+}
+
+// Lookup returns one space-index record and distinguishes an absent row
+// from an unavailable tech-space store, I/O failure, or cancelled context.
+func (s *Service) Lookup(ctx context.Context, spaceId string) (rec SpaceIndexRecord, ok bool, err error) {
 	if !s.open.Load() {
-		return SpaceIndexRecord{}, false
+		return SpaceIndexRecord{}, false, errors.New("techspace: service not open")
 	}
 	obj, err := s.indexObj(ctx)
 	if err != nil {
-		return SpaceIndexRecord{}, false
+		return SpaceIndexRecord{}, false, err
 	}
-	v := obj.Controller().Get(ctx, SpaceIndexDataset, spaceId)
-	if v == nil {
-		return SpaceIndexRecord{}, false
+	v, err := obj.Controller().Lookup(ctx, SpaceIndexDataset, spaceId)
+	if err != nil || v == nil {
+		return SpaceIndexRecord{}, false, err
 	}
-	return DecodeSpaceIndexRecord(v), true
+	return DecodeSpaceIndexRecord(v), true, nil
 }
 
 // List returns every live space-index record. Inbound head-sync

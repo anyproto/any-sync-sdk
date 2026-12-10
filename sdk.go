@@ -428,8 +428,8 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 			},
 			app.SpaceExists,
 			func(spaceId string) *readstate.Engine {
-				st := spaces.StoreFor(spaceId)
-				if st == nil {
+				st, err := spaces.StoreForReadSync(context.Background(), spaceId)
+				if err != nil || st == nil {
 					return nil
 				}
 				return st.ReadState()

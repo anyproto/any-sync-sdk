@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/app/logger"
 	"go.uber.org/zap"
 
@@ -39,6 +42,12 @@ var offloadLog = logger.NewNamed("sdk.spaceoffload")
 // removal, since an orphaned job would retry against the deleted space
 // forever.
 func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
+	if err := validateSpaceId(spaceId); err != nil {
+		return err
+	}
+	if s.tsp != nil && spaceId == s.tsp.SpaceId() {
+		return errors.New("spaceimpl: OffloadSpace: cannot offload the tech space")
+	}
 	// 0. Claim the any-sync store before the space closes: a load racing
 	// the teardown (inbound sync, a follower pass) would otherwise reopen
 	// it between the eviction and the removal. A failed claim means
@@ -88,10 +97,10 @@ func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
 //
 // The tech space is refused — it is the registry Get itself depends on.
 func (s *Service) Evict(ctx context.Context, spaceId string) error {
-	if spaceId == "" {
-		return errors.New("spaceimpl: Evict: spaceId required")
+	if err := validateSpaceId(spaceId); err != nil {
+		return err
 	}
-	if spaceId == s.tsp.SpaceId() {
+	if s.tsp != nil && spaceId == s.tsp.SpaceId() {
 		return errors.New("spaceimpl: Evict: cannot evict the tech space")
 	}
 	return s.closeSpaceRuntime(ctx, spaceId)
@@ -111,6 +120,10 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 	}
 	store, endOffload := s.beginOffloadRuntime(spaceId)
 	defer endOffload()
+	if s.fqueue != nil {
+		unblockQueue := s.fqueue.BlockSpace(spaceId)
+		defer unblockQueue()
+	}
 
 	if store != nil {
 		if err := store.Close(); err != nil {
@@ -138,27 +151,32 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 		cleanupCtx = context.WithoutCancel(ctx)
 	}
 
-	// Drop the space's file CARs + metadata wholesale and its pending file
-	// jobs under both the offload barrier and the storage claim so neither
-	// a concurrent reopen nor SDK.Close can race them, and an expired ctx
-	// still removes orphaned file jobs.
-	if s.fstore != nil {
-		if err := s.fstore.DeleteSpace(cleanupCtx, spaceId); err != nil {
-			offloadLog.Warn("delete file store", zap.String("spaceId", spaceId), zap.Error(err))
-		}
-	}
+	// Remove pending/running file jobs BEFORE DeleteSpace while BlockSpace
+	// prevents new dispatches, and preserve the storage DB file as the
+	// retry gate when either file cleanup step fails.
+	var fileCleanupErr error
 	if s.fqueue != nil {
 		if err := s.fqueue.RemoveSpace(cleanupCtx, spaceId); err != nil {
 			offloadLog.Warn("drop file jobs", zap.String("spaceId", spaceId), zap.Error(err))
+			fileCleanupErr = errors.Join(fileCleanupErr, fmt.Errorf("drop file jobs: %w", err))
 		}
 	}
+	if s.fstore != nil {
+		if err := s.fstore.DeleteSpace(cleanupCtx, spaceId); err != nil {
+			offloadLog.Warn("delete file store", zap.String("spaceId", spaceId), zap.Error(err))
+			fileCleanupErr = errors.Join(fileCleanupErr, fmt.Errorf("delete file store: %w", err))
+		}
+	}
+	if offloadErr == nil && fileCleanupErr != nil {
+		offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: %w", spaceId, fileCleanupErr)
+	}
 
-	// Remove the any-sync per-space DB file LAST, only when the sweep fully
-	// committed: the file is the retry gate, and keeping the claim held
-	// until the end prevents any concurrent GetSpace from reopening the DB
-	// while file-store/job cleanup is still running.
+	// Remove the any-sync per-space DB file LAST, only when both the CRDT
+	// sweep and file cleanup succeeded: the file is the retry gate, and
+	// keeping the claim held until the end prevents any concurrent
+	// GetSpace from reopening the DB mid-cleanup.
 	if claim != nil {
-		if sweepErr == nil {
+		if sweepErr == nil && fileCleanupErr == nil {
 			if err := claim.Delete(cleanupCtx); err != nil {
 				offloadLog.Warn("delete storage", zap.String("spaceId", spaceId), zap.Error(err))
 				offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: delete storage: %w", spaceId, err)
@@ -303,10 +321,13 @@ func (s *Service) deleteSpaceRuntimeLocked(spaceId string) *spaceobjects.Store {
 // `<spaceId>_objects` last. It returns the first chunk error (meta or
 // read-state purge, failed drop or commit, enumeration), leaving the
 // rest of the sweep for the next attempt.
+const offloadPendingSuffix = "__offload"
+
 func (s *Service) dropSpaceCollections(ctx context.Context, spaceId string) error {
-	objectIds, enumErr := s.spaceObjectIds(ctx, spaceId)
+	objectIds, metaOnlyIds, enumErr := s.spaceObjectIds(ctx, spaceId)
 	if enumErr != nil {
 		offloadLog.Warn("enumerate space objects", zap.String("spaceId", spaceId), zap.Error(enumErr))
+		return enumErr
 	}
 
 	names, err := s.db.GetCollectionNames(ctx)
@@ -315,10 +336,16 @@ func (s *Service) dropSpaceCollections(ctx context.Context, spaceId string) erro
 	}
 
 	objectsColl := spaceId + "_" + spaceobjects.SpaceObjectsCollection
+	offloadColl := spaceId + offloadPendingSuffix
 	spacePrefix := spaceId + "_"
+	hasOffloadColl := len(metaOnlyIds) > 0
 	toDrop := make([]string, 0, len(names))
 	for _, name := range names {
 		if name == objectsColl {
+			continue
+		}
+		if name == offloadColl {
+			hasOffloadColl = true
 			continue
 		}
 		if strings.HasPrefix(name, spacePrefix) || ownedByObject(name, objectIds) {
@@ -331,9 +358,11 @@ func (s *Service) dropSpaceCollections(ctx context.Context, spaceId string) erro
 	// its dropped collections makes a re-materialized space skip the
 	// cold-restore replay — synced trees, zero rows — while the reverse
 	// leak (meta purged, collections still present, then failure)
-	// re-flags the owner on the next attempt and converges. Own chunk,
-	// so its progress persists independently of later failures.
-	if pErr := s.purgeMetaChunk(ctx, spaceId, objectIds); pErr != nil {
+	// re-flags the owner on the next attempt and converges. Meta-only
+	// derived object ids (e.g. `<P>_payloads`) are persisted into
+	// `<spaceId>__offload` in the same tx so a crash after _meta is
+	// purged still drops their collections on retry.
+	if pErr := s.purgeMetaChunk(ctx, spaceId, objectIds, metaOnlyIds); pErr != nil {
 		return pErr
 	}
 	if pErr := s.purgeReindexLocalChunk(ctx, spaceId, objectIds); pErr != nil {
@@ -343,28 +372,20 @@ func (s *Service) dropSpaceCollections(ctx context.Context, spaceId string) erro
 		return pErr
 	}
 
-	// Chunked commits (see offloadDropChunk). On a ctx that already
-	// carries a caller tx, each chunk's WriteTx savepoint-joins it —
-	// chunking degrades to savepoints inside that tx and the caller
-	// keeps commit/rollback authority. A chunk failure returns
-	// immediately: prior chunks are durable, the remaining collections
-	// are left for the next attempt.
 	for start := 0; start < len(toDrop); start += offloadDropChunk {
 		if cErr := s.dropChunk(ctx, toDrop[start:min(start+offloadDropChunk, len(toDrop))]); cErr != nil {
 			return cErr
 		}
 	}
 
-	// `<spaceId>_objects` is the enumeration source for the per-object
-	// sweep, so it goes LAST — only when enumeration succeeded AND every
-	// prior chunk committed. A failure anywhere above (returned, so
-	// OffloadSpace keeps the retry gate armed) leaves the next attempt
-	// (re-offload or the startup orphan GC) able to re-enumerate instead
-	// of leaking the per-object collections permanently.
-	if enumErr != nil {
-		return enumErr
+	// `<spaceId>_objects` and `<spaceId>__offload` are the enumeration
+	// sources for the per-object sweep, so they go LAST — only when
+	// every prior chunk committed.
+	finalDrop := []string{objectsColl}
+	if hasOffloadColl {
+		finalDrop = append(finalDrop, offloadColl)
 	}
-	return s.dropChunk(ctx, []string{objectsColl})
+	return s.dropChunk(ctx, finalDrop)
 }
 
 // offloadDropChunk bounds how many collection drops share one WriteTx.
@@ -416,7 +437,7 @@ func (s *Service) dropChunk(ctx context.Context, names []string) error {
 // _meta collection is the already-gone case (nothing ever watermarked);
 // any other error is returned — leaving a stale watermark behind is
 // exactly the state offload must not commit to.
-func (s *Service) purgeMetaChunk(ctx context.Context, spaceId string, objectIds map[string]struct{}) error {
+func (s *Service) purgeMetaChunk(ctx context.Context, spaceId string, objectIds map[string]struct{}, metaOnlyIds []string) error {
 	metaColl, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
 	if err != nil {
 		if errors.Is(err, anystore.ErrCollectionNotFound) {
@@ -429,11 +450,24 @@ func (s *Service) purgeMetaChunk(ctx context.Context, spaceId string, objectIds 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	ids := make([]string, 0, len(objectIds))
-	for id := range objectIds {
-		ids = append(ids, id)
+	txCtx := tx.Context()
+	if len(metaOnlyIds) > 0 {
+		offloadColl, cErr := s.db.Collection(txCtx, spaceId+offloadPendingSuffix)
+		if cErr != nil {
+			return cErr
+		}
+		a := &anyenc.Arena{}
+		for _, id := range metaOnlyIds {
+			doc := a.NewObject()
+			doc.Set("id", a.NewString(id))
+			if uErr := offloadColl.UpsertOne(txCtx, doc); uErr != nil {
+				return uErr
+			}
+			a.Reset()
+		}
 	}
-	if pErr := crdt.PurgeSpaceMeta(tx.Context(), metaColl, spaceId, ids); pErr != nil {
+	ids := slices.Collect(maps.Keys(objectIds))
+	if pErr := crdt.PurgeSpaceMeta(txCtx, metaColl, spaceId, ids); pErr != nil {
 		return pErr
 	}
 	if cErr := tx.Commit(); cErr != nil {
@@ -446,10 +480,7 @@ func (s *Service) purgeMetaChunk(ctx context.Context, spaceId string, objectIds 
 }
 
 func (s *Service) purgeReindexLocalChunk(ctx context.Context, spaceId string, objectIds map[string]struct{}) error {
-	ids := make([]string, 0, len(objectIds))
-	for id := range objectIds {
-		ids = append(ids, id)
-	}
+	ids := slices.Collect(maps.Keys(objectIds))
 	return crdt.PurgeSpaceReindexLocal(ctx, s.db, spaceId, ids)
 }
 
@@ -468,60 +499,97 @@ func (s *Service) purgeReadStateChunk(ctx context.Context, spaceId string) error
 	return nil
 }
 
-// spaceObjectIds reads the ids of every object in the space from its
-// `<spaceId>_objects` roster AND `_meta` (`sp == spaceId`, which also
-// covers roster-less derived objects such as `<P>_payloads`). Returns
-// nil (no error) when neither collection exists.
-func (s *Service) spaceObjectIds(ctx context.Context, spaceId string) (map[string]struct{}, error) {
-	var ids map[string]struct{}
-	add := func(id string) {
+// spaceObjectIds reads the ids of every object in the space from
+// `<spaceId>_objects`, `<spaceId>__offload` (prior interrupted offload),
+// and `_meta` (`sp == spaceId`, covering roster-less derived objects
+// such as `<P>_payloads`). Every iterator is closed before follow-up
+// reads so single-reader DBs never deadlock.
+func (s *Service) spaceObjectIds(ctx context.Context, spaceId string) (ids map[string]struct{}, metaOnly []string, err error) {
+	add := func(id string) bool {
 		if id == "" {
-			return
+			return false
 		}
 		if ids == nil {
 			ids = make(map[string]struct{})
 		}
+		if _, exists := ids[id]; exists {
+			return false
+		}
 		ids[id] = struct{}{}
+		return true
 	}
 
-	collName := spaceId + "_" + spaceobjects.SpaceObjectsCollection
-	coll, err := s.db.OpenCollection(ctx, collName)
-	if err != nil && !errors.Is(err, anystore.ErrCollectionNotFound) {
-		return nil, err
-	}
-	if coll != nil {
-		iter, ierr := coll.Find(nil).Iter(ctx)
-		if ierr != nil {
-			return nil, ierr
-		}
-		for iter.Next() {
-			doc, derr := iter.Doc()
-			if derr != nil {
-				continue
+	collectCollIds := func(collName string) ([]string, error) {
+		coll, oErr := s.db.OpenCollection(ctx, collName)
+		if oErr != nil {
+			if errors.Is(oErr, anystore.ErrCollectionNotFound) {
+				return nil, nil
 			}
-			add(doc.Value().GetString("id"))
+			return nil, oErr
+		}
+		iter, iErr := coll.Find(nil).Iter(ctx)
+		if iErr != nil {
+			return nil, iErr
+		}
+		var out []string
+		for iter.Next() {
+			doc, dErr := iter.Doc()
+			if dErr != nil {
+				_ = iter.Close()
+				return nil, dErr
+			}
+			if id := doc.Value().GetString("id"); id != "" {
+				out = append(out, id)
+			}
 		}
 		iterErr := iter.Err()
 		_ = iter.Close()
-		if iterErr != nil {
-			return ids, iterErr
-		}
+		return out, iterErr
+	}
+
+	rosterIds, err := collectCollIds(spaceId + "_" + spaceobjects.SpaceObjectsCollection)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, id := range rosterIds {
+		add(id)
+	}
+
+	journalIds, err := collectCollIds(spaceId + offloadPendingSuffix)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	metaColl, merr := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
 	if merr != nil && !errors.Is(merr, anystore.ErrCollectionNotFound) {
-		return ids, merr
+		return ids, nil, merr
+	}
+	for _, id := range journalIds {
+		if metaColl != nil {
+			doc, fErr := metaColl.FindId(ctx, id)
+			if fErr != nil && !errors.Is(fErr, anystore.ErrDocNotFound) {
+				return ids, nil, fErr
+			}
+			if fErr == nil {
+				if owner := doc.Value().GetString("sp"); owner != "" && owner != spaceId {
+					continue
+				}
+			}
+		}
+		add(id)
 	}
 	if metaColl != nil {
 		metaIds, sErr := crdt.SpaceMetaObjectIds(ctx, metaColl, spaceId)
-		for _, id := range metaIds {
-			add(id)
-		}
 		if sErr != nil {
-			return ids, sErr
+			return ids, nil, sErr
+		}
+		for _, id := range metaIds {
+			if add(id) {
+				metaOnly = append(metaOnly, id)
+			}
 		}
 	}
-	return ids, nil
+	return ids, metaOnly, nil
 }
 
 // dropCollection opens and drops one collection. A not-found is the

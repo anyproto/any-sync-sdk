@@ -591,3 +591,33 @@ func TestSyncJobClosedStoreShortCircuitsAndHonorsBackoff(t *testing.T) {
 		require.Zero(t, ts.pendingCount())
 	})
 }
+
+func TestSyncJob_ConcurrentPeersDuringHandleAndAddAfterClose(t *testing.T) {
+	inGet := make(chan struct{})
+	releaseGet := make(chan struct{})
+	reg := &scriptedRegistry{
+		onGet: func(_ context.Context, _ string) {
+			close(inGet)
+			<-releaseGet
+		},
+	}
+	ts := jobSyncer(t, reg, &scriptedFetcher{})
+
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- ts.SyncAll(context.Background(), fakePeer{id: "peer1"}, []string{"c01"}, nil)
+	}()
+	<-inGet
+
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- ts.SyncAll(context.Background(), fakePeer{id: "peer2"}, []string{"c01"}, nil)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(releaseGet)
+	require.NoError(t, <-done1)
+	require.NoError(t, <-done2)
+
+	require.NoError(t, ts.Close(context.Background()))
+	require.NoError(t, ts.SyncAll(context.Background(), fakePeer{id: "peer3"}, nil, []string{"late-1"}))
+}

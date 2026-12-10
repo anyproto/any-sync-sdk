@@ -119,6 +119,13 @@ type syncOneResult struct {
 	handled     bool
 }
 
+type inlineRound struct {
+	activeCtx context.Context
+	peer      peer.Peer
+	existing  []string
+	missing   []string
+}
+
 type treeSyncerAdapter struct {
 	spaceId string
 	// registry is shared across all per-space treeSyncerAdapters; it
@@ -252,41 +259,50 @@ func (t *treeSyncerAdapter) ShouldPull(ctx context.Context, objectId string, roo
 // SDK boot ordering, and silently bypassing it would re-create the
 // listener-loss bug this method exists to fix.
 func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, missing []string) (err error) {
+	gate, ok := t.job.enterRound()
+	if !ok {
+		return nil
+	}
+	defer t.job.leaveRound()
 	defer func() { t.record(p.Id(), len(missing), len(existing), err) }()
 	if t.registry == nil {
 		return ErrSpaceRegistryUnset
 	}
 	if t.fetcher == nil || t.registry.PullFirstTypes(t.spaceId) == nil {
-		t.syncInline(ctx, p, existing, missing)
+		if !t.job.enterInline() {
+			return nil
+		}
+		defer t.job.leaveInline()
+		t.syncInline(ctx, inlineRound{
+			activeCtx: gate.inlineCtx,
+			peer:      p,
+			existing:  existing,
+			missing:   missing,
+		})
 		return nil
 	}
-	return t.job.wait(ctx, t.job.add(p, existing, missing, t.pendingIds()))
+	return t.job.wait(ctx, gate.waitCtx, t.job.add(p, existing, missing, t.pendingIds()))
 }
 
 // syncInline syncs a round's trees within the round, one at a time, in
 // groups: the trees the registry names first, the missing ones, the
-// changed ones, the retries. Once the round's context ends, the trees
-// not reached are parked for the next round; once the syncer itself
-// closes, the round exits immediately without parking.
-func (t *treeSyncerAdapter) syncInline(ctx context.Context, p peer.Peer, existing, missing []string) {
-	if !t.job.enterInline() {
-		return
-	}
-	defer t.job.leaveInline()
-
+// changed ones, the retries. Once the round's context ends (including
+// an eviction pause), unreached trees are parked for the next round;
+// once the syncer itself closes, the round exits immediately without parking.
+func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 	roundCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(t.job.ctx, cancel)
+	stop := context.AfterFunc(r.activeCtx, cancel)
 	defer func() {
 		stop()
 		cancel()
 	}()
 
-	isMissing := make(map[string]struct{}, len(missing))
-	for _, id := range missing {
+	isMissing := make(map[string]struct{}, len(r.missing))
+	for _, id := range r.missing {
 		isMissing[id] = struct{}{}
 	}
 	pending := t.pendingIds()
-	seen := make(map[string]struct{}, len(missing)+len(existing)+len(pending))
+	seen := make(map[string]struct{}, len(r.missing)+len(r.existing)+len(pending))
 	var storeClosedErr error
 	stopped := false
 	handle := func(ids []string, first bool) {
@@ -320,7 +336,7 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, p peer.Peer, existin
 				continue
 			}
 			t.syncing.Add(1)
-			res := t.syncOne(roundCtx, p, id, syncOneOpts{
+			res := t.syncOne(roundCtx, r.peer, id, syncOneOpts{
 				mayFetch: wasMissing || t.parkedMissing(id),
 				first:    first,
 			})
@@ -335,7 +351,7 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, p peer.Peer, existin
 			} else if res.storeClosed != nil {
 				storeClosedErr = res.storeClosed
 			} else if res.tree != nil {
-				t.synced(roundCtx, p, []peer.Peer{p}, id, res.tree, res.fetched)
+				t.synced(roundCtx, r.peer, []peer.Peer{r.peer}, id, res.tree, res.fetched)
 			}
 			t.syncing.Add(-1)
 		}
@@ -343,14 +359,14 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, p peer.Peer, existin
 	// Asked again after an answer was handled: handling the first (the
 	// spaceIndex) can add to the second (the bundle roots it lists).
 	for i := 0; i < 2 && !stopped; i++ {
-		first := t.roundFirst(roundCtx, seen, missing, existing, pending)
+		first := t.roundFirst(roundCtx, seen, r.missing, r.existing, pending)
 		if len(first) == 0 {
 			break
 		}
 		handle(first, true)
 	}
-	handle(missing, false)
-	handle(existing, false)
+	handle(r.missing, false)
+	handle(r.existing, false)
 	handle(pending, false)
 }
 
@@ -744,7 +760,8 @@ func treeGone(err error) bool {
 }
 
 func isClosedStoreErr(err error) bool {
-	return errors.Is(err, anystore.ErrCollectionClosed) ||
+	return errors.Is(err, ErrSpaceClosing) ||
+		errors.Is(err, anystore.ErrCollectionClosed) ||
 		errors.Is(err, anystore.ErrDBIsClosed) ||
 		errors.Is(err, anystorev1.ErrDBIsClosed) ||
 		errors.Is(err, ocache.ErrClosed) ||

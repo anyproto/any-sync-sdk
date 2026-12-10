@@ -1853,11 +1853,17 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 	for _, id := range candidates {
 		ts, err := st.TreeStorage(ctx, id)
 		if err != nil {
-			continue
+			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrCollectionNotFound) {
+				continue
+			}
+			return nil, fmt.Errorf("spaceobjects: open tree storage %s: %w", id, err)
 		}
 		rootCh, err := ts.Root(ctx)
 		if err != nil {
-			continue
+			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrDocNotFound) {
+				continue
+			}
+			return nil, fmt.Errorf("spaceobjects: read tree root %s: %w", id, err)
 		}
 		root, err := parseVerifiedRoot(rootCh.RawTreeChangeWithId())
 		if err != nil {

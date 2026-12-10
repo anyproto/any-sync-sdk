@@ -457,3 +457,87 @@ func TestQueueRunnerNilAfterJobContextEndedKeepsJob(t *testing.T) {
 	assert.Equal(t, 1, job.Attempts)
 	assert.Contains(t, job.LastErr, "context canceled")
 }
+
+func TestBlockSpace_PreventsDispatchAndDoesNotStarveOtherSpacesPastDueBatch(t *testing.T) {
+	ctx := context.Background()
+	db := mustDB(t)
+
+	busyStarted := make(chan struct{}, workers)
+	releaseBusy := make(chan struct{})
+	var (
+		mu       sync.Mutex
+		launched []string
+	)
+	q, err := NewQueue(ctx, db, func(jobCtx context.Context, job Job) error {
+		if job.SpaceId == "sp-busy" {
+			busyStarted <- struct{}{}
+			select {
+			case <-releaseBusy:
+			case <-jobCtx.Done():
+				return jobCtx.Err()
+			}
+			return nil
+		}
+		mu.Lock()
+		launched = append(launched, job.SpaceId+"/"+job.FileId)
+		mu.Unlock()
+		return nil
+	}, nil)
+	require.NoError(t, err)
+	q.Run()
+	t.Cleanup(q.Close)
+
+	for i := range workers {
+		require.NoError(t, q.Enqueue(ctx, KindDurable, "sp-busy", fmt.Sprintf("b-%d", i)))
+	}
+	for range workers {
+		<-busyStarted
+	}
+
+	// Queue more than dueBatch (64) jobs on sp-offload before sp-healthy's job
+	// so pickDueLocked must skip blocked rows rather than starving sp-healthy.
+	for i := range dueBatch + 16 {
+		require.NoError(t, q.Enqueue(ctx, KindPin, "sp-offload", fmt.Sprintf("v-%d", i)))
+	}
+	require.NoError(t, q.Enqueue(ctx, KindDurable, "sp-healthy", "ok-1"))
+
+	unblock := q.BlockSpace("sp-offload")
+	require.ErrorIs(t, q.Enqueue(ctx, KindPin, "sp-offload", "late-pin"), ErrSpaceBlocked)
+	_, kickErr := q.KickJob(ctx, KindPin, "sp-offload", "v-0")
+	require.ErrorIs(t, kickErr, ErrSpaceBlocked)
+	require.NoError(t, q.Remove(ctx, KindPin, "sp-offload", "v-0"))
+
+	close(releaseBusy)
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(launched) == 1 && launched[0] == "sp-healthy/ok-1"
+	})
+
+	require.NoError(t, q.RemoveSpace(ctx, "sp-offload"))
+	unblock()
+	require.NoError(t, q.Enqueue(ctx, KindPin, "sp-offload", "after-unblock"))
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(launched) == 2 && launched[1] == "sp-offload/after-unblock"
+	})
+}
+
+func TestQueue_RejectsWriteTxContext(t *testing.T) {
+	ctx := context.Background()
+	db := mustDB(t)
+	q, err := NewQueue(ctx, db, func(context.Context, Job) error { return nil }, nil)
+	require.NoError(t, err)
+
+	tx, err := db.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	require.ErrorIs(t, q.Enqueue(tx.Context(), KindDurable, "sp1", "f1"), ErrWriteTxContext)
+	require.ErrorIs(t, q.EnqueueDelayed(tx.Context(), KindPin, "sp1", "f1", time.Second), ErrWriteTxContext)
+	require.ErrorIs(t, q.Remove(tx.Context(), KindDurable, "sp1", "f1"), ErrWriteTxContext)
+	_, kickErr := q.KickJob(tx.Context(), KindDurable, "sp1", "f1")
+	require.ErrorIs(t, kickErr, ErrWriteTxContext)
+	require.ErrorIs(t, q.RemoveSpace(tx.Context(), "sp1"), ErrWriteTxContext)
+}

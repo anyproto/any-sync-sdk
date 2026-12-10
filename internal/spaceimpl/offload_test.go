@@ -545,3 +545,131 @@ func TestCanRetryClosedStore_SkipsOffloadingAndAllowsEvictedReload(t *testing.T)
 	require.True(t, ok)
 	require.Same(t, next, same)
 }
+
+func TestDropSpaceCollections_RetriesMetaOnlyPayloadsViaJournal(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), &anystore.Config{ReadConcurrency: 1})
+	require.NoError(t, err)
+	defer db.Close()
+
+	const spaceA = "spaceA.1"
+	seedDoc(t, ctx, mustColl(t, ctx, db, spaceA+"_"+spaceobjects.SpaceObjectsCollection), "ownObj")
+	seedDoc(t, ctx, mustColl(t, ctx, db, "ownObj_blocks"), "b1")
+	seedDoc(t, ctx, mustColl(t, ctx, db, "payloadsA_payloads"), "file1")
+	meta := mustColl(t, ctx, db, "_meta")
+	for _, id := range []string{"ownObj", "payloadsA"} {
+		a := &anyenc.Arena{}
+		doc := a.NewObject()
+		doc.Set("id", a.NewString(id))
+		doc.Set("sp", a.NewString(spaceA))
+		require.NoError(t, meta.UpsertOne(ctx, doc))
+	}
+
+	s := &Service{db: db}
+	// Simulate a crash right after purgeMetaChunk commits (so _meta[payloadsA]
+	// is already deleted before payloadsA_payloads drops), then verify the retry
+	// recovers payloadsA from <spaceA>__offload and drops both collections.
+	objectIds, metaOnlyIds, err := s.spaceObjectIds(ctx, spaceA)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"payloadsA"}, metaOnlyIds)
+	require.NoError(t, s.purgeMetaChunk(ctx, spaceA, objectIds, metaOnlyIds))
+	_, err = meta.FindId(ctx, "payloadsA")
+	require.ErrorIs(t, err, anystore.ErrDocNotFound)
+
+	require.NoError(t, s.dropSpaceCollections(ctx, spaceA))
+	names, err := db.GetCollectionNames(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, names, "ownObj_blocks")
+	assert.NotContains(t, names, "payloadsA_payloads", "journaled meta-only payloads collection must drop on retry")
+	assert.NotContains(t, names, spaceA+offloadPendingSuffix)
+	assert.NotContains(t, names, spaceA+"_"+spaceobjects.SpaceObjectsCollection)
+}
+
+func TestStoreOnceCtx_FailsFastDuringOffloadAndRechecksAllowBuild(t *testing.T) {
+	s, bare := newStoreOnceService(t)
+	ctx := t.Context()
+
+	_, endOffload := s.beginOffloadRuntime("a")
+	_, fastErr := s.storeForSync(ctx, "a")
+	require.ErrorIs(t, fastErr, errSpaceOffloading)
+
+	allowed := true
+	resCh := make(chan error, 1)
+	go func() {
+		st, err := s.storeOnceCtx(ctx, "a", storeOnceOpts{
+			checkBuild: func() (storeBuildMeta, error) {
+				if !allowed {
+					return storeBuildMeta{}, errSpaceOffloading
+				}
+				return storeBuildMeta{}, nil
+			},
+			build: func(id string, _ storeBuildMeta) *spaceobjects.Store {
+				return bare(id)
+			},
+		})
+		if st != nil {
+			_ = st.Close()
+		}
+		resCh <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	allowed = false
+	endOffload()
+
+	require.ErrorIs(t, <-resCh, errSpaceOffloading)
+	s.mu.Lock()
+	assert.Nil(t, s.stores["a"])
+	s.mu.Unlock()
+}
+
+func TestCheckSpaceStoreBuild_SurfacesLookupErrorWithoutCachingOrClosingMisclassification(t *testing.T) {
+	s, bare := newStoreOnceService(t)
+	s.tsp = &techspace.Service{} // unopened: Lookup returns "service not open"
+
+	// Lookup errors must surface as retryable errors (never ErrSpaceClosing and
+	// never admitting/caching a store build over a potentially tombstoned space).
+	_, err := s.checkSpaceStoreBuild(t.Context(), "sp1")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errSpaceOffloading)
+
+	st, err := s.storeOnceCtx(t.Context(), "sp1", storeOnceOpts{
+		checkBuild:      func() (storeBuildMeta, error) { return s.checkSpaceStoreBuild(t.Context(), "sp1") },
+		build:           func(id string, _ storeBuildMeta) *spaceobjects.Store { return bare(id) },
+		failFastOffload: true,
+	})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errSpaceOffloading)
+	assert.Nil(t, st)
+	s.mu.Lock()
+	assert.Nil(t, s.stores["sp1"], "failed lookup must not cache a Store")
+	s.mu.Unlock()
+
+	// Cancelled caller ctx must return context.Canceled, not ErrSpaceClosing.
+	cctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = s.checkSpaceStoreBuild(cctx, "sp2")
+	require.ErrorIs(t, err, context.Canceled)
+
+	// A ReadTx caller ctx passed to storeForSync must not poison the shared Store's
+	// one-off applySeq backfill WriteTx.
+	s2, _ := newStoreOnceService(t)
+	rtx, err := s2.db.ReadTx(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = rtx.Commit() }()
+	built, err := s2.storeForSync(rtx.Context(), "sp-readtx")
+	require.NoError(t, err)
+	require.NotNil(t, built)
+	gen, err := built.Generation(t.Context())
+	require.NoError(t, err)
+	assert.NotEmpty(t, gen)
+	_ = built.Close()
+}
+
+func TestOffloadSpaceAndEvict_RejectMalformedSpaceIds(t *testing.T) {
+	ctx := t.Context()
+	s := &Service{}
+	for _, bad := range []string{"", "..", "../spaces", "a/b", "not-a-cid.1", "bafyreia756bc7zleehqtrlusiluqayvwobzhj5qzvuy4gbfkfzbezm6wsy"} {
+		require.ErrorIs(t, s.OffloadSpace(ctx, bad), space.ErrBadSpaceId, "OffloadSpace(%q)", bad)
+		require.ErrorIs(t, s.Evict(ctx, bad), space.ErrBadSpaceId, "Evict(%q)", bad)
+	}
+}

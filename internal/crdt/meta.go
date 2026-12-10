@@ -850,7 +850,8 @@ func SpaceMetaObjectIds(ctx context.Context, coll anystore.Collection, spaceId s
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
-			continue
+			_ = iter.Close()
+			return nil, fmt.Errorf("crdt: space-meta doc: %w", derr)
 		}
 		if id := doc.Value().GetString("id"); id != "" {
 			ids = append(ids, id)

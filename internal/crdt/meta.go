@@ -839,12 +839,12 @@ func newObjectID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// PurgeSpaceMeta removes every _meta row belonging to spaceId, including its space:<id> row.
-func PurgeSpaceMeta(ctx context.Context, coll anystore.Collection, spaceId string, objectIds []string) error {
+// SpaceMetaObjectIds returns every object id scoped to spaceId in _meta.
+func SpaceMetaObjectIds(ctx context.Context, coll anystore.Collection, spaceId string) ([]string, error) {
 	filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
 	iter, err := coll.Find(filter).Iter(ctx)
 	if err != nil {
-		return fmt.Errorf("crdt: purge-meta iter: %w", err)
+		return nil, fmt.Errorf("crdt: space-meta iter: %w", err)
 	}
 	ids := make([]string, 0, 16)
 	for iter.Next() {
@@ -859,7 +859,16 @@ func PurgeSpaceMeta(ctx context.Context, coll anystore.Collection, spaceId strin
 	iterErr := iter.Err()
 	_ = iter.Close()
 	if iterErr != nil {
-		return fmt.Errorf("crdt: purge-meta scan: %w", iterErr)
+		return nil, fmt.Errorf("crdt: space-meta scan: %w", iterErr)
+	}
+	return ids, nil
+}
+
+// PurgeSpaceMeta removes every _meta row belonging to spaceId, including its space:<id> row.
+func PurgeSpaceMeta(ctx context.Context, coll anystore.Collection, spaceId string, objectIds []string) error {
+	ids, err := SpaceMetaObjectIds(ctx, coll, spaceId)
+	if err != nil {
+		return err
 	}
 	ids = append(ids, objectIds...)
 	ids = append(ids, SpaceMetaKey(spaceId))

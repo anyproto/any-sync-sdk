@@ -22,7 +22,7 @@ func newStoreOnceService(t *testing.T) (*Service, func(spaceId string) *spaceobj
 	db, err := anystore.Open(t.Context(), filepath.Join(t.TempDir(), "sdk.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	s := &Service{stores: map[string]*spaceobjects.Store{}, building: map[string]chan struct{}{}}
+	s := &Service{db: db, stores: map[string]*spaceobjects.Store{}, building: map[string]chan struct{}{}}
 	bare := func(spaceId string) *spaceobjects.Store {
 		st := spaceobjects.NewStore(spaceobjects.StoreConfig{
 			DB: db, SpaceId: spaceId, Alloc: object.NewVersionAllocator(""), DisableHistory: true,
@@ -360,4 +360,76 @@ func TestBeginOffloadRuntime_SerializesConcurrentOffloadsAndTakes(t *testing.T) 
 	end1()
 	requireReturned(t, secondOffloadDone, "concurrent beginOffloadRuntime")
 	requireReturned(t, takeDone, "concurrent takeSpaceRuntime")
+}
+
+func TestBeginOffloadRuntime_TwoOffloadsBehindOneBuildDoNotClobberBarrier(t *testing.T) {
+	s, bare := newStoreOnceService(t)
+	build, started, releaseBuild := blockingBuild(bare)
+
+	built := make(chan *spaceobjects.Store, 1)
+	go func() { built <- s.storeOnce("a", build) }()
+	<-started
+
+	// Queue two offloads behind the in-flight build so both enter awaitBuildLocked.
+	off1Ready := make(chan func(), 1)
+	off2Ready := make(chan func(), 1)
+	var taken1, taken2 *spaceobjects.Store
+	go func() {
+		st, end := s.beginOffloadRuntime("a")
+		taken1 = st
+		off1Ready <- end
+	}()
+	go func() {
+		st, end := s.beginOffloadRuntime("a")
+		taken2 = st
+		off2Ready <- end
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	// Release the build: exactly one offload acquires the barrier first while
+	// the second stays parked behind that barrier instead of overwriting it.
+	close(releaseBuild)
+	published := <-built
+
+	var (
+		firstEnd   func()
+		secondChan <-chan func()
+	)
+	select {
+	case firstEnd = <-off1Ready:
+		require.Same(t, published, taken1)
+		secondChan = off2Ready
+	case firstEnd = <-off2Ready:
+		require.Same(t, published, taken2)
+		secondChan = off1Ready
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "neither offload acquired the barrier after build completed")
+	}
+
+	select {
+	case <-secondChan:
+		require.FailNow(t, "second offload entered concurrently with the first offload")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// End the first offload so the second offload acquires its own barrier.
+	firstEnd()
+	var secondEnd func()
+	select {
+	case secondEnd = <-secondChan:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "second offload did not acquire the barrier after first finished")
+	}
+
+	// A storeOnce caller arriving while the second offload holds the barrier
+	// must block (would have bypassed immediately if firstEnd deleted second's barrier).
+	rebuiltDone := make(chan struct{})
+	go func() {
+		_ = s.storeOnce("a", func(id string, _ bool) *spaceobjects.Store { return bare(id) })
+		close(rebuiltDone)
+	}()
+	requireBlocked(t, rebuiltDone, "storeOnce during second offload")
+
+	secondEnd()
+	requireReturned(t, rebuiltDone, "storeOnce after both offloads finished")
 }

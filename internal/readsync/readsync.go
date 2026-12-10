@@ -412,20 +412,16 @@ func (s *Service) reconcile(ctx context.Context, onlySpaceId string) error {
 	// silently per key; one debug line per space keeps boot logs quiet
 	// even when a dead space left hundreds of frontier keys behind.
 	skipped := map[string]struct{}{}
-	// Merges run after Iterate returns. Iterate holds the store mutex
-	// across its callback, and merge takes the object lock that a
-	// concurrent mark holds while it publishes under that same mutex.
+	// Engine lookups and merges run AFTER Iterate returns: Iterate holds
+	// the tech-space KV store mutex across its callback, and engineFor
+	// reaches StoreFor -> storeOnce (which waits on active offloads,
+	// whose Store.Close drains reindex workers that call GetAll on that
+	// same KV store mutex), while merge takes the object lock that a
+	// concurrent mark holds while publishing under that mutex.
 	var jobs []mergeJob
 	err = store.Iterate(ctx, func(decryptor keyvaluestorage.Decryptor, key string, values []innerstorage.KeyValue) (bool, error) {
 		spaceId, objectId, ok := parseKey(key)
 		if !ok || (onlySpaceId != "" && spaceId != onlySpaceId) {
-			return true, nil
-		}
-		if s.engineFor(spaceId) == nil {
-			if _, seen := skipped[spaceId]; !seen {
-				skipped[spaceId] = struct{}{}
-				log.Debug("reconcile: no engine for space, skipping its keys", zap.String("spaceId", spaceId))
-			}
 			return true, nil
 		}
 		st := states[key]
@@ -458,9 +454,27 @@ func (s *Service) reconcile(ctx context.Context, onlySpaceId string) error {
 	if err != nil {
 		return err
 	}
+	engines := make(map[string]*readstate.Engine)
+	resolveEngine := func(spaceId string) *readstate.Engine {
+		if eng, cached := engines[spaceId]; cached {
+			return eng
+		}
+		eng := s.engineFor(spaceId)
+		engines[spaceId] = eng
+		if eng == nil {
+			if _, seen := skipped[spaceId]; !seen {
+				skipped[spaceId] = struct{}{}
+				log.Debug("reconcile: no engine for space, skipping its keys", zap.String("spaceId", spaceId))
+			}
+		}
+		return eng
+	}
 	for _, job := range jobs {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if resolveEngine(job.spaceId) == nil {
+			continue
 		}
 		s.merge(ctx, job)
 	}
@@ -468,12 +482,14 @@ func (s *Service) reconcile(ctx context.Context, onlySpaceId string) error {
 	// row has merged by now, so the published row is the converged union
 	// — and republishing writes to the same store Iterate was reading.
 	republished := 0
+	liveKeys := 0
 	for _, key := range order {
 		st := states[key]
-		eng := s.engineFor(st.spaceId)
+		eng := resolveEngine(st.spaceId)
 		if eng == nil {
 			continue
 		}
+		liveKeys++
 		heads, _, ferr := eng.Frontier(ctx, st.objectId)
 		if ferr != nil {
 			return ferr
@@ -490,7 +506,7 @@ func (s *Service) reconcile(ctx context.Context, onlySpaceId string) error {
 	}
 	if republished > 0 {
 		log.Info("reconcile: republished divergent frontiers",
-			zap.Int("republished", republished), zap.Int("keys", len(order)))
+			zap.Int("republished", republished), zap.Int("keys", liveKeys))
 	}
 	return nil
 }

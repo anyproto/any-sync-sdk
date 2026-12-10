@@ -55,6 +55,7 @@ type SpaceHandle interface {
 type spaceWrapper struct {
 	id  string
 	cs  commonspace.Space
+	ts  *treeSyncerAdapter
 	app *App
 }
 
@@ -63,10 +64,14 @@ func (s *spaceWrapper) Inner() commonspace.Space { return s.cs }
 
 func (s *spaceWrapper) SyncHeads(ctx context.Context) error { return s.cs.SyncHeads(ctx) }
 
-// Close unregisters this space from the inbound sync handler before
-// closing the commonspace. Called by ocache on Remove/shutdown and
-// after a successful TryClose.
+// Close stops this space's sync job/inline rounds and unregisters it
+// from the inbound sync handler before closing the commonspace. Called
+// by ocache on Remove/shutdown and after a successful TryClose.
 func (s *spaceWrapper) Close() error {
+	if s.ts != nil {
+		s.ts.job.close()
+		s.app.unregisterTreeSyncer(s.id, s.ts)
+	}
 	s.app.sync.UnregisterSpace(s.id)
 	if s.app.global != nil {
 		s.app.global.SpaceUnloaded(s.id)
@@ -79,6 +84,10 @@ func (s *spaceWrapper) Close() error {
 func (s *spaceWrapper) TryClose(ttl time.Duration) (bool, error) {
 	closed, err := s.cs.TryClose(ttl)
 	if closed {
+		if s.ts != nil {
+			s.ts.job.close()
+			s.app.unregisterTreeSyncer(s.id, s.ts)
+		}
 		s.app.sync.UnregisterSpace(s.id)
 		if s.app.global != nil {
 			s.app.global.SpaceUnloaded(s.id)
@@ -118,9 +127,10 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 	// straight into it.
 	tracker := a.syncStatus.For(id)
 
+	ts := a.buildTreeSyncerForSpace(id)
 	deps := commonspace.Deps{
 		SyncStatus: tracker,
-		TreeSyncer: a.newTreeSyncerForSpace(id),
+		TreeSyncer: ts,
 		Indexer:    a.newKVDispatcher(id),
 	}
 	// Guest-mode space: override the space app's account service so the
@@ -168,6 +178,7 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 		}
 		return nil, fmt.Errorf("anysyncx: Init %s: %w", id, err)
 	}
+	a.registerTreeSyncer(id, ts)
 	a.sync.RegisterSpace(id, cs)
 
 	// Register system trees the rollup must ignore. ACL fires only
@@ -202,7 +213,7 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 		a.global.SpaceLoaded(id, globalSpaceKV{cs: cs})
 	}
 
-	return &spaceWrapper{id: id, cs: cs, app: a}, nil
+	return &spaceWrapper{id: id, cs: cs, ts: ts, app: a}, nil
 }
 
 // GetSpace returns a handle for the given space id, loading it through
@@ -294,13 +305,29 @@ func (a *App) SyncHeads(ctx context.Context, id string) error {
 	return h.SyncHeads(ctx)
 }
 
-// EvictSpace forces immediate close + remove from cache. Used by
-// space-delete paths to drop the in-memory state right away rather
-// than waiting for TTL.
+// EvictSpace forces immediate close + remove from cache, returning nil
+// once no entry for id remains resident, loading, or closing in the
+// cache. Returns an error when ctx expires while an in-flight load or
+// close is still active (leaving the cached space live), or when the
+// cache itself is closed.
 func (a *App) EvictSpace(ctx context.Context, id string) error {
 	if a.spaceCache == nil {
 		return nil
 	}
-	_, err := a.spaceCache.Remove(ctx, id)
-	return err
+	for {
+		ok, err := a.spaceCache.Remove(ctx, id)
+		if ok {
+			if err != nil {
+				cacheLog.Warn("evict space: close", zap.String("spaceId", id), zap.Error(err))
+			}
+		} else if errors.Is(err, ocache.ErrClosed) {
+			return err
+		}
+		if _, state := a.spaceCache.Peek(id, false); state == ocache.PeekMiss {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 }

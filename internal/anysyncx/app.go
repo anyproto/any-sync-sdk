@@ -820,20 +820,12 @@ func (a *App) ClaimSpaceStorage(ctx context.Context, spaceId string) (SpaceStora
 // has a direct reference for its fast path.
 func (a *App) HeadCache() *HeadCache { return a.headCache }
 
-// newTreeSyncerForSpace returns a fresh TreeSyncer instance bound to
-// spaceId, ready to be passed into commonspace.Deps. One per space;
-// any-sync's commonspace wires it into the per-space app via
-// spacestate during NewSpace.
-//
-// Captures the SpaceRegistry currently set on the tree manager so the
-// per-space SyncAll can route through it (this is what hooks the
-// CRDT-controller listener onto inbound trees). Invoked from
-// loadSpaceForCache, which only runs after sdk.Open's SetSpaceRegistry
-// call, so the registry is reliably wired by then.
-//
-// The adapter is also indexed in a.syncers so PeerSyncStats(spaceId)
-// can read its per-peer counters for the debug surface.
-func (a *App) newTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
+// buildTreeSyncerForSpace constructs a fresh TreeSyncer bound to spaceId
+// for commonspace.Deps without publishing it into a.syncers yet; the
+// space cache calls registerTreeSyncer only once NewSpace + Init succeed
+// so a teardown racing an in-flight load cannot close a half-loaded
+// space's sync job before ocache publishes the space.
+func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	// onRound: a 0/0 success round against a responsible peer means
 	// the entire space is converged — sweep every tree the tracker
 	// has seen to Synced, and anchor lastAllSyncedAt so trees the
@@ -854,10 +846,21 @@ func (a *App) newTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	ts.onFetched = func(peerId, treeId string, heads []string) {
 		a.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
+	return ts
+}
+
+func (a *App) registerTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
 	a.syncersMu.Lock()
 	a.syncers[spaceId] = ts
 	a.syncersMu.Unlock()
-	return ts
+}
+
+func (a *App) unregisterTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
+	a.syncersMu.Lock()
+	if a.syncers[spaceId] == ts {
+		delete(a.syncers, spaceId)
+	}
+	a.syncersMu.Unlock()
 }
 
 // PeerSyncStats returns the latest per-peer SyncAll snapshots for

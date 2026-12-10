@@ -457,21 +457,38 @@ func TestTreeSyncerClosedStoreShortCircuitsAndBacksOffImmediately(t *testing.T) 
 	require.Equal(t, len(ids), ts.pendingCount())
 	require.Len(t, logs.All(), 1)
 
+	// Add one new closed-store tree alongside the already-backed-off batch:
+	// m09 probes and short-circuits, while m01..m08 keep failures=1 (10s deadline)
+	// rather than having their backoff pushed out without a retry.
+	reg.calls = nil
+	fail["m09"] = closedErr
+	now = now.Add(2 * time.Second)
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, append([]string{"m09"}, ids...)))
+	require.Equal(t, []string{"m09"}, reg.got())
+	ts.pendingMu.Lock()
+	require.Equal(t, 1, ts.pending["m01"].failures, "backed-off sibling must not advance failures on short-circuit")
+	ts.pendingMu.Unlock()
+
 	// Both re-offered diffs and empty-diff rounds during backoff do zero
 	// registry probes and zero warnings.
 	reg.calls = nil
-	now = now.Add(5 * time.Second)
+	now = now.Add(3 * time.Second)
 	require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
 	require.NoError(t, ts.SyncAll(context.Background(), p, ids, nil))
 	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
 	require.Empty(t, reg.got())
-	require.Len(t, logs.All(), 1)
+	require.Len(t, logs.All(), 2)
 
-	// Once the store recovers and backoff elapses, all parked trees materialize.
+	// Once the store recovers and the original 10s backoff elapses (+5s more;
+	// +7s puts us past m09's 10s deadline too), all parked trees materialize.
 	reg.reset(nil)
 	now = now.Add(5 * time.Second)
-	require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
-	require.ElementsMatch(t, ids, reg.got())
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.ElementsMatch(t, ids, reg.got(), "m01..m08 retry right at their original +10s deadline")
+	reg.calls = nil
+	now = now.Add(2 * time.Second)
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.Equal(t, []string{"m09"}, reg.got())
 	require.Zero(t, ts.pendingCount())
 
 	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", anystorev1.ErrDBIsClosed)))

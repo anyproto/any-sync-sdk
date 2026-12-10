@@ -137,7 +137,7 @@ func (r *fileSubs) hasSubs(spaceId string) bool {
 // status and push it to this space's subscribers. Best-effort — a
 // derivation failure drops the event; Status reads stay the truth.
 func (s *Service) OnFileJobChange(job status.Job, _ bool) {
-	if !s.fileStatusSubs.hasSubs(job.SpaceId) {
+	if s.isClosingOrOffloading(job.SpaceId) || !s.fileStatusSubs.hasSubs(job.SpaceId) {
 		return
 	}
 	ctx := context.Background()

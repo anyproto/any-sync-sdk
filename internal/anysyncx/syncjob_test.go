@@ -10,9 +10,14 @@ import (
 	"testing"
 	"time"
 
+	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // scriptedFetcher answers a fetch with the tree's changeType from types
@@ -499,4 +504,90 @@ func TestSyncJobIsNotUsedWithoutPullFirstTypes(t *testing.T) {
 	require.Equal(t, backlog(3), reg.got())
 	require.Empty(t, f.got())
 	require.Zero(t, ts.job.count())
+}
+
+func TestSyncJobClosedStoreShortCircuitsAndHonorsBackoff(t *testing.T) {
+	prevBase, prevMax := parkedRetryBase, parkedRetryMax
+	parkedRetryBase, parkedRetryMax = 10*time.Second, time.Minute
+	t.Cleanup(func() { parkedRetryBase, parkedRetryMax = prevBase, prevMax })
+
+	t.Run("during_materialize", func(t *testing.T) {
+		now := time.Unix(4_000, 0)
+		closedErr := fmt.Errorf("crdt: %w", anystore.ErrCollectionClosed)
+		ids := backlog(6)
+		fail := make(map[string]error, len(ids))
+		for _, id := range ids {
+			fail[id] = closedErr
+		}
+		reg := &scriptedRegistry{fail: fail}
+		f := &scriptedFetcher{types: map[string]string{"m01": "type"}}
+		ts := jobSyncer(t, reg, f)
+		ts.now = func() time.Time { return now }
+		core, logs := observer.New(zapcore.WarnLevel)
+		ts.log = logger.CtxLogger{Logger: zap.New(core)}
+		p := fakePeer{id: "peer1"}
+
+		// All 6 fetch into storage; the first materialize sees the closed store,
+		// logs one warning, and short-circuits the remaining 5 materializations.
+		require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
+		require.Equal(t, ids, f.got())
+		require.Equal(t, []string{"m01"}, reg.got())
+		require.Equal(t, len(ids), ts.pendingCount())
+		require.Len(t, logs.All(), 1)
+
+		// Re-offered diffs during backoff neither fetch nor probe the registry.
+		f.calls = nil
+		reg.calls = nil
+		now = now.Add(5 * time.Second)
+		require.NoError(t, ts.SyncAll(context.Background(), p, ids, nil))
+		require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+		require.Empty(t, f.got())
+		require.Empty(t, reg.got())
+		require.Len(t, logs.All(), 1)
+
+		// After backoff elapses, all 6 materialize from storage without re-fetching.
+		reg.reset(nil)
+		now = now.Add(5 * time.Second)
+		require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+		require.Empty(t, f.got())
+		require.ElementsMatch(t, ids, reg.got())
+		require.Zero(t, ts.pendingCount())
+	})
+
+	t.Run("during_pull_first_before_fetch", func(t *testing.T) {
+		now := time.Unix(5_000, 0)
+		closedErr := fmt.Errorf("storage: %w", errStorageDeleting)
+		ids := append([]string{"index"}, backlog(4)...)
+		reg := &scriptedRegistry{first: []string{"index"}, fail: map[string]error{"index": closedErr}}
+		f := &scriptedFetcher{}
+		ts := jobSyncer(t, reg, f)
+		ts.now = func() time.Time { return now }
+		core, logs := observer.New(zapcore.WarnLevel)
+		ts.log = logger.CtxLogger{Logger: zap.New(core)}
+		p := fakePeer{id: "peer1"}
+
+		// Pull-first fails with a closed store: the remaining missing trees skip
+		// fetching and park as missing with immediate backoff.
+		require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
+		require.Equal(t, []string{"index"}, reg.got())
+		require.Empty(t, f.got())
+		require.Equal(t, len(ids), ts.pendingCount())
+		require.Len(t, logs.All(), 1)
+
+		// Re-offered missing diff during backoff skips everything.
+		reg.calls = nil
+		now = now.Add(5 * time.Second)
+		require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
+		require.Empty(t, reg.got())
+		require.Empty(t, f.got())
+		require.Len(t, logs.All(), 1)
+
+		// Once backoff elapses and storage recovers, unfetched trees fetch and replay.
+		reg.reset(nil)
+		now = now.Add(5 * time.Second)
+		require.NoError(t, ts.SyncAll(context.Background(), p, nil, ids))
+		require.Equal(t, backlog(4), f.got())
+		require.ElementsMatch(t, ids, reg.got())
+		require.Zero(t, ts.pendingCount())
+	})
 }

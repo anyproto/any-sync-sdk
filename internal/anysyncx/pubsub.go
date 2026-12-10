@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -67,10 +68,59 @@ const pubsubKeyCacheLimit = 1024
 // (mirrors localPeerManager), so publishes on them deliver
 // loopback-only. Dial errors drop the peer silently: the engine only
 // logs peer-resolution failures and its resync loop retries.
+type closingPeersEntry struct {
+	at  time.Time
+	ids []string
+}
+
 type pubsubPeers struct {
 	app *App
 	// pool overrides the app's pool (tests).
 	pool pool.Pool
+
+	closingMu          sync.Mutex
+	closingGlobalPeers map[string]closingPeersEntry
+}
+
+func (p *pubsubPeers) rememberClosingGlobalPeers(spaceId string, ids []string) {
+	if p == nil || len(ids) == 0 {
+		return
+	}
+	now := time.Now()
+	p.closingMu.Lock()
+	for k, e := range p.closingGlobalPeers {
+		if now.Sub(e.at) > time.Minute {
+			delete(p.closingGlobalPeers, k)
+		}
+	}
+	if p.closingGlobalPeers == nil {
+		p.closingGlobalPeers = make(map[string]closingPeersEntry)
+	}
+	p.closingGlobalPeers[spaceId] = closingPeersEntry{
+		at:  now,
+		ids: slices.Clone(ids),
+	}
+	p.closingMu.Unlock()
+}
+
+func (p *pubsubPeers) clearClosingGlobalPeers(spaceId string) {
+	if p == nil {
+		return
+	}
+	p.closingMu.Lock()
+	delete(p.closingGlobalPeers, spaceId)
+	p.closingMu.Unlock()
+}
+
+func (p *pubsubPeers) takeClosingGlobalPeers(spaceId string) []string {
+	if p == nil {
+		return nil
+	}
+	p.closingMu.Lock()
+	entry := p.closingGlobalPeers[spaceId]
+	delete(p.closingGlobalPeers, spaceId)
+	p.closingMu.Unlock()
+	return entry.ids
 }
 
 func (p *pubsubPeers) poolOf() pool.Pool {
@@ -98,7 +148,15 @@ func (p *pubsubPeers) SpacePeers(ctx context.Context, spaceId string) ([]peer.Pe
 		}
 	}
 	if a.globalEnabled {
-		for _, id := range a.peerStore.GlobalPeerIds(spaceId) {
+		globalIds := a.peerStore.GlobalPeerIds(spaceId)
+		if extra := p.takeClosingGlobalPeers(spaceId); len(extra) > 0 {
+			for _, id := range extra {
+				if !slices.Contains(globalIds, id) {
+					globalIds = append(globalIds, id)
+				}
+			}
+		}
+		for _, id := range globalIds {
 			if gp, err := p2p.PickLive(ctx, pl, id); err == nil {
 				peers = append(peers, gp)
 			}
@@ -322,7 +380,19 @@ func (a *App) PubSubSubscribe(spaceId, pattern string, h pubsub.Handler) (cancel
 // funnel (evict/offload) — deliberately NOT from cache eviction, which
 // must not kill live subscriptions.
 func (a *App) PubSubCloseSpace(spaceId string) {
-	a.pubsub.CloseSpace(spaceId)
+	a.snapshotClosingPubSubPeers(spaceId)
+	if a.pubsub != nil {
+		a.pubsub.CloseSpace(spaceId)
+	}
+}
+
+func (a *App) snapshotClosingPubSubPeers(spaceId string) {
+	if a == nil || !a.globalEnabled || a.peerStore == nil || a.pubsubPeers == nil {
+		return
+	}
+	if ids := a.peerStore.GlobalPeerIds(spaceId); len(ids) > 0 {
+		a.pubsubPeers.rememberClosingGlobalPeers(spaceId, ids)
+	}
 }
 
 // PubSubRevalidate re-checks the engine's per-space membership state

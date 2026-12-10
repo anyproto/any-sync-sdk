@@ -437,3 +437,51 @@ func TestSweep_ReleasesIteratorBeforeSpaceFiles(t *testing.T) {
 	}
 	assert.Equal(t, "gone", stateOf(t, st, info.Root))
 }
+
+func TestFreeUp_SingleReadSlotAndConcurrentSweepsDoNotDeadlockOrDeleteHealedFile(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := anystore.Open(ctx, filepath.Join(dir, "meta.db"), &anystore.Config{ReadConcurrency: 1})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	st, err := store.New(ctx, filepath.Join(dir, "files"), db)
+	require.NoError(t, err)
+
+	info := addOrphanCar(t, st, 80_000)
+	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "a1"), "owner1"))
+	setClocks(t, -time.Second, StalePartialTTL)
+
+	rows := &fakeRows{
+		m:       map[string]rowFact{"f1": {durable: false, exists: true}},
+		intents: map[string][]string{"owner1/" + info.Root.String(): {"f1"}},
+	}
+	svc := New(st, rows, nil)
+
+	// FreeUp with ReadConcurrency: 1 calls SpaceFiles + Intents; holding
+	// IterateLRU across Intents would deadlock immediately.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		freed, ferr := svc.FreeUp(ctx, 1<<20)
+		assert.NoError(t, ferr)
+		assert.Zero(t, freed)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "FreeUp deadlocked with ReadConcurrency: 1")
+	}
+
+	// Two concurrent Sweeps must serialize rather than letting one sweep
+	// snapshot empty refs and delete the CAR after the other healed it.
+	errCh := make(chan error, 2)
+	for range 2 {
+		go func() { errCh <- svc.Sweep(ctx) }()
+	}
+	require.NoError(t, <-errCh)
+	require.NoError(t, <-errCh)
+
+	healed, err := st.Info(ctx, spaceId, info.Root)
+	require.NoError(t, err, "concurrent sweeps must not delete a healed file")
+	assert.Equal(t, []string{"f1"}, healed.Refs)
+}

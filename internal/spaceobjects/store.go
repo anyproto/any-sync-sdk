@@ -311,7 +311,8 @@ type Store struct {
 
 	// rowEvents notifies objects-row creations/deletions — the account
 	// mirror's replay and GC triggers. See SubscribeRowEvents.
-	rowEvents *fanout.Registry[RowEvent]
+	rowEvents          *fanout.Registry[RowEvent]
+	releaseStorageHold func()
 
 	// loads tracks per-object active load flags (rebuilding, skip read
 	// tracking, skip cold-restore history indexing) for in-flight loads.
@@ -676,6 +677,9 @@ func NewStore(cfg StoreConfig) *Store {
 		accountScopedUpgrade: cfg.AccountScopedUpgrade,
 		sweeper:              cfg.Sweeper,
 	}
+	if cfg.App != nil && cfg.SpaceId != "" {
+		s.releaseStorageHold = cfg.App.DeferSpaceStorageClose(cfg.SpaceId)
+	}
 	if len(cfg.DatasetVersions) > 0 {
 		s.datasetVersions = maps.Clone(cfg.DatasetVersions)
 	}
@@ -855,6 +859,9 @@ func (s *Store) Close() error {
 	s.closeCollectionPasses()
 	if s.engine != nil {
 		_ = s.engine.Close()
+	}
+	if s.releaseStorageHold != nil {
+		s.releaseStorageHold()
 	}
 	return derr
 }
@@ -1564,47 +1571,6 @@ func (s *Store) PutTreeFromPayload(ctx context.Context, payload treestorage.Tree
 	return s.getWithPayload(ctx, payload.RootRawChange.Id, &payload)
 }
 
-// headStorage returns the space's head storage; ok is false when the
-// space has no storage attached: the tree probes read that as "nothing
-// here", CheckDeriveParent as a refusal.
-func (s *Store) headStorage(ctx context.Context) (hs headstorage.HeadStorage, ok bool, err error) {
-	handle, err := s.app.GetSpace(ctx, s.spaceId)
-	if err != nil {
-		return nil, false, err
-	}
-	st := handle.Inner().Storage()
-	if st == nil {
-		return nil, false, nil
-	}
-	return st.HeadStorage(), true, nil
-}
-
-// TreeDeleted reports whether any-sync's head storage records treeId as
-// deleted — the permanent, cross-device-authoritative deletion flag
-// (set once, never cleared, no inbound path resurrects the tree). Lets
-// consumers tell a deleted object (whose local row was hard-removed)
-// apart from one that was never materialized.
-func (s *Store) TreeDeleted(ctx context.Context, treeId string) (bool, error) {
-	e, err := s.TreeEntry(ctx, treeId)
-	return e.Deleted, err
-}
-
-// TreeIsDerived reports whether treeId is a DERIVED object — the root's
-// IsDerived flag, mirrored into head storage at tree-storage creation
-// (see objecttree.createTreeStorage) — and whether the tree is present
-// in local storage. A tree absent locally reports (false, false, nil):
-// its class can't be read, so the caller can't classify it.
-//
-// Distinguishing a derived owner from a signed one is what lets its
-// payloads child pick a derivation: a derived object cannot be a tree
-// parent (objecttree.ErrDerivedParent, refused by deriveChildGate), so
-// a derived owner's payloads object is derived unparented (see
-// payloads.DerivedOwnerSeed) while a signed owner's stays parented.
-func (s *Store) TreeIsDerived(ctx context.Context, treeId string) (isDerived bool, present bool, err error) {
-	e, err := s.TreeEntry(ctx, treeId)
-	return e.Derived, e.Present, err
-}
-
 // TreeEntry is what head storage records for one tree.
 type TreeEntry struct {
 	// Present: head storage has an entry for the tree — a full tree, a
@@ -1617,13 +1583,45 @@ type TreeEntry struct {
 	Derived bool
 }
 
+// headStorage returns the space's head storage and a release guard that
+// keeps its underlying DB open across the caller's read; release is nil
+// when the space has no storage attached.
+func (s *Store) headStorage(ctx context.Context) (hs headstorage.HeadStorage, release func(), err error) {
+	handle, err := s.app.GetSpace(ctx, s.spaceId)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, releaseStorage, ok := handle.HoldStorage()
+	if !ok || st == nil {
+		return nil, nil, nil
+	}
+	return st.HeadStorage(), releaseStorage, nil
+}
+
+// TreeDeleted reports whether any-sync's head storage records treeId as
+// deleted — the permanent, cross-device-authoritative deletion flag
+// (set once, never cleared, no inbound path resurrects the tree).
+func (s *Store) TreeDeleted(ctx context.Context, treeId string) (bool, error) {
+	e, err := s.TreeEntry(ctx, treeId)
+	return e.Deleted, err
+}
+
+// TreeIsDerived reports whether treeId is a DERIVED object — the root's
+// IsDerived flag, mirrored into head storage at tree-storage creation —
+// and whether the tree is present in local storage.
+func (s *Store) TreeIsDerived(ctx context.Context, treeId string) (isDerived bool, present bool, err error) {
+	e, err := s.TreeEntry(ctx, treeId)
+	return e.Derived, e.Present, err
+}
+
 // TreeEntry reads treeId's head entry once: HasTree, TreeDeleted and
 // TreeIsDerived in one lookup. A tree absent here is the zero value.
 func (s *Store) TreeEntry(ctx context.Context, treeId string) (TreeEntry, error) {
-	hs, ok, err := s.headStorage(ctx)
-	if err != nil || !ok {
+	hs, releaseStorage, err := s.headStorage(ctx)
+	if err != nil || releaseStorage == nil {
 		return TreeEntry{}, err
 	}
+	defer releaseStorage()
 	return treeEntryOf(ctx, hs, treeId)
 }
 
@@ -1632,10 +1630,11 @@ func (s *Store) TreeEntry(ctx context.Context, treeId string) (TreeEntry, error)
 // only a loaded space — never loads one or waits on a load in flight —
 // and a space that is not loaded holds no tree it can vouch for.
 func (s *Store) HoldsTree(ctx context.Context, treeId string) bool {
-	st, resident := s.peekStorage()
+	st, releaseStorage, resident := s.peekStorage()
 	if !resident || st == nil {
 		return false
 	}
+	defer releaseStorage()
 	e, err := treeEntryOf(ctx, st.HeadStorage(), treeId)
 	if err != nil || !e.Present || e.Deleted {
 		return false
@@ -1644,19 +1643,19 @@ func (s *Store) HoldsTree(ctx context.Context, treeId string) bool {
 	return err == nil && !skipped
 }
 
-// peekStorage returns the storage of the space if it is already
-// loaded, without loading it or waiting on a load in flight. resident
-// is false while it is not; st is nil for a resident space that holds
-// no storage (closing, or not fully opened).
-func (s *Store) peekStorage() (st spacestorage.SpaceStorage, resident bool) {
+func (s *Store) peekStorage() (st spacestorage.SpaceStorage, release func(), resident bool) {
 	if s.app == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	handle, ok := s.app.PeekSpace(s.spaceId)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
-	return handle.Inner().Storage(), true
+	st, release, held := handle.HoldStorage()
+	if !held || st == nil {
+		return nil, nil, true
+	}
+	return st, release, true
 }
 
 // treeEntryOf reads one head entry; an absent tree is the zero value.
@@ -1684,13 +1683,14 @@ var ErrSpaceStorageUnavailable = errors.New("spaceobjects: space storage unavail
 // TreeEntry, a space without storage is an error, so a caller that
 // acts on absence never mistakes a closed space for trees not synced.
 func (s *Store) TreeEntries(ctx context.Context, treeIds []string) ([]TreeEntry, error) {
-	hs, ok, err := s.headStorage(ctx)
+	hs, releaseStorage, err := s.headStorage(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
+	if releaseStorage == nil {
 		return nil, ErrSpaceStorageUnavailable
 	}
+	defer releaseStorage()
 	out := make([]TreeEntry, len(treeIds))
 	for i, id := range treeIds {
 		if out[i], err = treeEntryOf(ctx, hs, id); err != nil {
@@ -1835,10 +1835,11 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 	if err != nil {
 		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
 	}
-	st := handle.Inner().Storage()
-	if st == nil {
+	st, releaseStorage, ok := handle.HoldStorage()
+	if !ok || st == nil {
 		return nil, errors.New("spaceobjects: space storage unavailable")
 	}
+	defer releaseStorage()
 	var candidates []string
 	if err := st.HeadStorage().IterateEntries(ctx, headstorage.IterOpts{}, func(e headstorage.HeadsEntry) (bool, error) {
 		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted {
@@ -1867,7 +1868,7 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 		}
 		root, err := parseVerifiedRoot(rootCh.RawTreeChangeWithId())
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("spaceobjects: parse tree root %s: %w", id, err)
 		}
 		if root.ChangeType == changeType {
 			out = append(out, id)
@@ -1927,13 +1928,14 @@ func (s *Store) Derive(ctx context.Context, opts DeriveOpts) (*object.Object, er
 // that must refuse before Derive (Objects.Derive with no type yet) runs
 // it first so a missing parent is reported as such.
 func (s *Store) CheckDeriveParent(ctx context.Context, childId, parentId string) (childPresent bool, err error) {
-	hs, ok, err := s.headStorage(ctx)
+	hs, releaseStorage, err := s.headStorage(ctx)
 	if err != nil {
 		return false, fmt.Errorf("spaceobjects: get space: %w", err)
 	}
-	if !ok {
+	if releaseStorage == nil {
 		return false, fmt.Errorf("spaceobjects: derive under %s: space storage unavailable", parentId)
 	}
+	defer releaseStorage()
 	return deriveChildGate(ctx, hs.GetEntry, childId, parentId)
 }
 

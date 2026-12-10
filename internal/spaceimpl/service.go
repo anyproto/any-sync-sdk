@@ -86,9 +86,9 @@ func replicationKeyFromSpaceId(spaceId string) uint64 {
 }
 
 type storeOnceOpts struct {
-	allowBuild  func() bool
-	build       func(spaceId string, closing bool) *spaceobjects.Store
-	waitOffload bool
+	allowBuild      func() bool
+	build           func(spaceId string, closing bool) *spaceobjects.Store
+	failFastClosing bool
 }
 
 // Service implements space.Service backed by the any-sync app and the
@@ -145,12 +145,12 @@ type Service struct {
 	// or the build panicked (runBuild).
 	building map[string]chan struct{}
 	// offloading holds the done channel of each space runtime barrier in
-	// flight (OffloadSpace or Evict), closed once teardown completes so
-	// storeOnce never builds into a mid-sweep drop or closes a replacement
-	// commonspace under a published Store. destructiveOffload marks the
-	// destructive OffloadSpace subset (disk state deleting).
-	offloading         map[string]chan struct{}
-	destructiveOffload map[string]bool
+	// flight (OffloadSpace or Evict), closed once teardown completes.
+	offloading map[string]chan struct{}
+	// sweepMu serializes dropSpaceCollections across concurrent offloads so
+	// mutual-roster sibling spaces never leave shared per-object collections
+	// orphaned.
+	sweepMu sync.Mutex
 	// techSpace is the restricted handle over the tech space, built on
 	// first Get(techSpaceId). One instance per process: its bundles
 	// API holds per-id install locks.
@@ -373,51 +373,51 @@ func (s *Service) SetDatasetVersions(v map[string]int) {
 func (s *Service) filesStore() *filestore.Store { return s.fstore }
 
 // storeFor returns the per-space spaceobjects.Store, building it on
-// first access. The allocator is also lazily created and shared
-// across all objects in this space. First-touch also triggers a
-// drain of the per-space _detached collection — picks up any
-// changes whose missing shortIds landed during a previous session.
-func (s *Service) storeFor(spaceId string) *spaceobjects.Store {
-	return s.storeOnce(spaceId, s.buildStore)
+// first access and failing fast with anysyncx.ErrSpaceClosing while the
+// space (or service) is tearing down.
+func (s *Service) storeFor(ctx context.Context, spaceId string) (*spaceobjects.Store, error) {
+	return s.storeOnceCtx(ctx, spaceId, storeOnceOpts{
+		build:           s.buildStore,
+		failFastClosing: true,
+	})
 }
 
 func (s *Service) storeForSync(ctx context.Context, spaceId string) (*spaceobjects.Store, error) {
 	return s.storeOnceCtx(ctx, spaceId, storeOnceOpts{
-		build:       s.buildStore,
-		waitOffload: true,
+		allowBuild:      func() bool { return s.allowSpaceStoreBuild(ctx, spaceId) },
+		build:           s.buildStore,
+		failFastClosing: true,
 	})
 }
 
 // storeOnce returns spaceId's Store, running build once on first
-// access. The build does DB work (the store constructor opens the
-// read-state collections, the applySeq backfill writes), so it runs
-// outside s.mu: one builder per space, callers for the same space
-// wait on its done channel (building), every other s.mu user
-// proceeds. The two teardown paths wait for a build in flight:
-// takeSpaceRuntime (awaitBuildLocked) before it acts on the map, so
-// an offload closes the store a build publishes; closeStores
-// (waitStoreBuilds) after its pass, so the builds in flight finish
-// their db work before Close returns. A store published while the
-// service is closing is closed before anyone sees it, with no
-// background work started: a sync message during app teardown
-// (callers dereference the result).
+// access. Retained for shutdown/post-close store inspection tests;
+// production callers use storeFor / StoreForCtx / StoreForReadSync /
+// storeForSync so teardown re-entries fail fast with ErrSpaceClosing.
 func (s *Service) storeOnce(spaceId string, build func(spaceId string, closing bool) *spaceobjects.Store) *spaceobjects.Store {
 	st, _ := s.storeOnceCtx(context.Background(), spaceId, storeOnceOpts{
-		build:       build,
-		waitOffload: true,
+		build: build,
 	})
 	return st
 }
 
 func (s *Service) storeOnceCtx(ctx context.Context, spaceId string, opts storeOnceOpts) (*spaceobjects.Store, error) {
 	for {
-		s.mu.Lock()
-		if done, ok := s.offloading[spaceId]; ok {
-			destructive := s.destructiveOffload[spaceId]
-			s.mu.Unlock()
-			if destructive && !opts.waitOffload {
+		if opts.failFastClosing {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if s.app != nil && s.app.IsSpaceClosing(spaceId) {
 				return nil, errSpaceOffloading
 			}
+		}
+		s.mu.Lock()
+		if opts.failFastClosing && (s.closing || s.offloading[spaceId] != nil) {
+			s.mu.Unlock()
+			return nil, errSpaceOffloading
+		}
+		if done, ok := s.offloading[spaceId]; ok {
+			s.mu.Unlock()
 			select {
 			case <-done:
 				continue
@@ -466,6 +466,9 @@ func (s *Service) storeOnceCtx(ctx context.Context, spaceId string, opts storeOn
 		close(done)
 		s.mu.Unlock()
 		if closed {
+			if opts.failFastClosing {
+				return nil, errSpaceOffloading
+			}
 			return st, nil
 		}
 		// Converge any pending re-index in the background instead of waiting
@@ -646,11 +649,35 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	return st
 }
 
-// StoreFor returns the per-space spaceobjects.Store, building it on
-// first access. Exposed for callers outside the package (e.g. the
-// spacesync catch-up driver invoked from SDK.Open) that need the
-// store handle without going through Get / Create / Derive.
-func (s *Service) StoreFor(spaceId string) *spaceobjects.Store { return s.storeFor(spaceId) }
+// StoreFor returns spaceId's Store (constructing a closed one after
+// Service.Close). Used by post-close lifecycle tests; live callers use
+// StoreForCtx or StoreForReadSync.
+func (s *Service) StoreFor(spaceId string) *spaceobjects.Store {
+	return s.storeOnce(spaceId, s.buildStore)
+}
+
+// StoreForCtx returns spaceId's per-space Store, failing fast with
+// anysyncx.ErrSpaceClosing if spaceId or the Service is tearing down.
+func (s *Service) StoreForCtx(ctx context.Context, spaceId string) (*spaceobjects.Store, error) {
+	return s.storeFor(ctx, spaceId)
+}
+
+// StoreForReadSync resolves spaceId's Store for readsync frontier merges,
+// re-verifying tech-space liveness and storage existence after reserving the
+// build slot so a concurrent OffloadSpace cannot be resurrected.
+func (s *Service) StoreForReadSync(ctx context.Context, spaceId string) (*spaceobjects.Store, error) {
+	return s.storeOnceCtx(ctx, spaceId, storeOnceOpts{
+		allowBuild: func() bool {
+			if !s.allowSpaceStoreBuild(ctx, spaceId) || s.tsp == nil {
+				return false
+			}
+			rec, ok, err := s.tsp.Lookup(context.WithoutCancel(ctx), spaceId)
+			return err == nil && ok && !rec.IsDeleted() && MaterializeBlock(rec) == nil
+		},
+		build:           s.buildStore,
+		failFastClosing: true,
+	})
+}
 
 // Sweeper returns the shared background ReindexSweeper across stores.
 func (s *Service) Sweeper() *spaceobjects.ReindexSweeper { return s.sweeper }
@@ -739,7 +766,10 @@ func (s *Service) ReconcileUpgradeFlags(ctx context.Context) {
 		if !rec.UpgradeRequired && len(storedUV) == 0 {
 			continue
 		}
-		st := s.StoreFor(rec.Id)
+		st, sErr := s.StoreForCtx(ctx, rec.Id)
+		if sErr != nil {
+			continue
+		}
 		if err := st.InitUpgradeGate(ctx); err != nil {
 			continue
 		}
@@ -1057,7 +1087,10 @@ func (s *Service) Create(ctx context.Context, req space.CreateRequest) (space.Sp
 	if _, err := s.app.GetSpace(ctx, spaceId); err != nil {
 		return nil, err
 	}
-	store := s.storeFor(spaceId)
+	store, err := s.storeFor(ctx, spaceId)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := s.ensureSpaceIndexWiring(ctx, spaceId); err != nil {
 		return nil, err
 	}
@@ -1187,7 +1220,10 @@ func (s *Service) load(ctx context.Context, spaceId string) (space.Space, error)
 	if _, err := s.app.GetSpace(ctx, spaceId); err != nil {
 		return nil, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err)
 	}
-	store := s.storeFor(spaceId)
+	store, err := s.storeFor(ctx, spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err)
+	}
 	if _, err := s.ensureSpaceIndexWiring(ctx, spaceId); err != nil {
 		return nil, err
 	}
@@ -1657,7 +1693,10 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 			return nil, fmt.Errorf("spaceimpl: flag derived row: %w", err)
 		}
 	}
-	store := s.storeFor(spaceId)
+	store, err := s.storeFor(ctx, spaceId)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := s.ensureSpaceIndexWiring(ctx, spaceId); err != nil {
 		return nil, err
 	}
@@ -2021,7 +2060,10 @@ func (s *Service) activateOneToOne(ctx context.Context, spaceId, peerIdentity st
 	}); err != nil {
 		return nil, fmt.Errorf("spaceimpl: write index entry: %w", err)
 	}
-	store := s.storeFor(spaceId)
+	store, err := s.storeFor(ctx, spaceId)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := s.ensureSpaceIndexWiring(ctx, spaceId); err != nil {
 		return nil, err
 	}
@@ -2699,32 +2741,41 @@ func (s *Service) isClosing() bool {
 
 func (s *Service) isClosingOrOffloading(spaceId string) bool {
 	s.mu.Lock()
-	busy := s.closing || s.destructiveOffload[spaceId]
+	busy := s.closing || s.offloading[spaceId] != nil
 	s.mu.Unlock()
-	return busy
+	if busy {
+		return true
+	}
+	return s.app != nil && s.app.IsSpaceClosing(spaceId)
+}
+
+func (s *Service) allowSpaceStoreBuild(ctx context.Context, spaceId string) bool {
+	if ctx.Err() != nil || s.isClosingOrOffloading(spaceId) {
+		return false
+	}
+	if s.app != nil && !s.app.SpaceExists(spaceId) {
+		return false
+	}
+	if s.tsp != nil && spaceId != s.tsp.SpaceId() {
+		rec, ok, err := s.tsp.Lookup(context.WithoutCancel(ctx), spaceId)
+		if err != nil {
+			return false
+		}
+		if ok && rec.IsDeleted() && !rec.JoinEnded() {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) canRetryClosedStore(ctx context.Context, spaceId string, prev *spaceobjects.Store) (*spaceobjects.Store, bool) {
-	allow := func() bool {
-		if s.isClosingOrOffloading(spaceId) {
-			return false
-		}
-		if s.app != nil && !s.app.SpaceExists(spaceId) {
-			return false
-		}
-		if s.tsp != nil {
-			if rec, ok := s.tsp.Get(ctx, spaceId); ok && rec.IsDeleted() {
-				return false
-			}
-		}
-		return true
-	}
-	if !allow() {
+	if !s.allowSpaceStoreBuild(ctx, spaceId) {
 		return nil, false
 	}
 	next, err := s.storeOnceCtx(ctx, spaceId, storeOnceOpts{
-		allowBuild: allow,
-		build:      s.buildStore,
+		allowBuild:      func() bool { return s.allowSpaceStoreBuild(ctx, spaceId) },
+		build:           s.buildStore,
+		failFastClosing: true,
 	})
 	if err != nil || next == nil {
 		return nil, false

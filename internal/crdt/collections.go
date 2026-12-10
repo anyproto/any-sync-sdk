@@ -243,6 +243,9 @@ func (c *Controller) openForRead(ctx context.Context, dataset string) (anystore.
 		return coll, nil
 	}
 	if err := c.reconcileIndexes(ctx, dataset, coll); err != nil {
+		if errors.Is(err, anystore.ErrTxIsReadOnly) {
+			return coll, nil
+		}
 		return nil, err
 	}
 	c.collMu.Lock()

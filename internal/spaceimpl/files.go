@@ -489,6 +489,9 @@ func (f *filesAPI) Stats(ctx context.Context) (space.FileStats, error) {
 
 // Pin schedules a persistent full background fetch. See space.Files.
 func (f *filesAPI) Pin(ctx context.Context, fileId string) error {
+	if f.s.parent.isClosingOrOffloading(f.s.id) {
+		return errSpaceOffloading
+	}
 	q := f.s.parent.fqueue
 	if q == nil {
 		return errors.New("files: not configured")
@@ -499,6 +502,9 @@ func (f *filesAPI) Pin(ctx context.Context, fileId string) error {
 	}
 	if row.Inline() {
 		return nil // rides the row; nothing to fetch
+	}
+	if f.s.parent.isClosingOrOffloading(f.s.id) {
+		return errSpaceOffloading
 	}
 	return q.Enqueue(ctx, status.KindPin, f.s.id, fileId)
 }

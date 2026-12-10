@@ -98,6 +98,15 @@ type syncItem struct {
 	fetched, local bool
 }
 
+type syncItemSnap struct {
+	primary peer.Peer
+	peers   []peer.Peer
+	kind    syncKind
+	first   bool
+	fetched bool
+	local   bool
+}
+
 type passState struct {
 	storeClosed error
 	mu          sync.Mutex
@@ -120,19 +129,19 @@ func (p *passState) noteClosed(err error) bool {
 }
 
 type syncJob struct {
-	ctx          context.Context
-	t            *treeSyncerAdapter
-	cancel       context.CancelFunc
-	wake         chan struct{}
-	drained      chan struct{}
-	items        map[string]*syncItem
-	seq          uint64
-	inlineActive int
-	mu           sync.Mutex
-	running      bool
-	closed       bool
-	aborted      bool
-	tryClosing   bool
+	ctx           context.Context
+	t             *treeSyncerAdapter
+	cancel        context.CancelFunc
+	wake          chan struct{}
+	drained       chan struct{}
+	items         map[string]*syncItem
+	seq           uint64
+	inlineActive  int
+	retainedCount int
+	mu            sync.Mutex
+	running       bool
+	closed        bool
+	tryClosing    bool
 }
 
 func newSyncJob(t *treeSyncerAdapter) *syncJob {
@@ -159,6 +168,12 @@ func (j *syncJob) add(p peer.Peer, existing, missing, parked []string) []*syncIt
 	now := j.t.nowTime()
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.closed {
+		return nil
+	}
+	if j.items == nil {
+		j.items = make(map[string]*syncItem)
+	}
 	seen := make(map[string]struct{}, len(existing)+len(missing)+len(parked))
 	queue := func(ids []string, kind syncKind) {
 		for _, id := range ids {
@@ -225,37 +240,19 @@ func (j *syncJob) wait(ctx context.Context, items []*syncItem) error {
 	return nil
 }
 
-// count reports the queued trees, the ones in flight included.
+// count reports the queued trees, the ones in flight and any retained
+// count from an interrupted job close included.
 func (j *syncJob) count() int {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return len(j.items)
+	return len(j.items) + j.retainedCount
 }
 
 // close ends the job and waits for its workers and any inline rounds.
-// Items left in the queue stay counted: a tree fetched and not
-// materialized is in storage without being in the projection, and the
-// close-time watermark gate reads the count (App.SyncingTreeCount).
+// Items left in the queue stay counted via retainedCount while their
+// peer/item pointers are released (App.SyncingTreeCount).
 func (j *syncJob) close() {
-	_ = j.closeCtx(context.Background())
-}
-
-// closeCtx cancels the job and waits for its worker loop and any inline
-// rounds to finish, or returns ctx.Err() if ctx expires first. If ctx is
-// already expired on entry, the job is left running untouched. Once abort()
-// has been called under ocache entryStateClosing, closeCtx returns without
-// blocking so commonspace teardown cannot deadlock an in-flight round.
-func (j *syncJob) closeCtx(ctx context.Context) error {
 	j.mu.Lock()
-	if j.aborted {
-		j.mu.Unlock()
-		j.cancel()
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		j.mu.Unlock()
-		return err
-	}
 	j.closed = true
 	var wait <-chan struct{}
 	if j.running || j.inlineActive > 0 {
@@ -266,31 +263,23 @@ func (j *syncJob) closeCtx(ctx context.Context) error {
 	}
 	j.mu.Unlock()
 	j.cancel()
-	if wait == nil {
-		return nil
+	if wait != nil {
+		<-wait
 	}
-	select {
-	case <-wait:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (j *syncJob) isClosed() bool {
 	j.mu.Lock()
-	closed := j.closed
+	if len(j.items) > 0 {
+		j.retainedCount += len(j.items)
+		j.items = nil
+	}
 	j.mu.Unlock()
-	return closed
 }
 
-// abort marks the job closed and aborted, cancelling its context without
-// waiting on workers or inline rounds (used inside ocache Close callbacks
-// where blocking could deadlock a round calling GetSpace).
-func (j *syncJob) abort() {
+// stopNewWork marks the job closed and cancels its context without
+// suppressing close()'s drain wait (used to pre-close syncers created
+// during shutdown while CloseSyncJobs joins their workers).
+func (j *syncJob) stopNewWork() {
 	j.mu.Lock()
 	j.closed = true
-	j.aborted = true
 	j.mu.Unlock()
 	j.cancel()
 }
@@ -314,6 +303,10 @@ func (j *syncJob) endTryClose(closed bool) {
 	j.tryClosing = false
 	if closed {
 		j.closed = true
+		if len(j.items) > 0 {
+			j.retainedCount += len(j.items)
+			j.items = nil
+		}
 	}
 	j.mu.Unlock()
 	if closed {
@@ -476,18 +469,33 @@ func (j *syncJob) finish(it *syncItem) {
 	close(it.done)
 }
 
+func (j *syncJob) snapshotItem(it *syncItem) syncItemSnap {
+	j.mu.Lock()
+	snap := syncItemSnap{
+		primary: it.peer,
+		peers:   slices.Clone(it.peers),
+		kind:    it.kind,
+		first:   it.first,
+		fetched: it.fetched,
+		local:   it.local,
+	}
+	j.mu.Unlock()
+	return snap
+}
+
 // handle syncs one tree in one step, the way a round did on its own:
 // fetched when missing, loaded and pinged otherwise.
 func (j *syncJob) handle(it *syncItem, ps *passState) {
-	mayFetch := it.kind == syncMissing || j.t.parkedMissing(it.id)
+	snap := j.snapshotItem(it)
+	mayFetch := snap.kind == syncMissing || j.t.parkedMissing(it.id)
 	if err := ps.closedErr(); err != nil {
 		j.t.failPending(it.id, mayFetch, err)
 		j.finish(it)
 		return
 	}
-	res := j.t.syncOne(j.ctx, it.peer, it.id, syncOneOpts{
+	res := j.t.syncOne(j.ctx, snap.primary, it.id, syncOneOpts{
 		mayFetch: mayFetch,
-		first:    it.first,
+		first:    snap.first,
 	})
 	if !res.handled {
 		return
@@ -495,7 +503,8 @@ func (j *syncJob) handle(it *syncItem, ps *passState) {
 	if res.storeClosed != nil {
 		ps.noteClosed(res.storeClosed)
 	} else if res.tree != nil {
-		j.t.synced(j.ctx, it.peer, it.peers, it.id, res.tree, res.fetched)
+		after := j.snapshotItem(it)
+		j.t.synced(j.ctx, after.primary, after.peers, it.id, res.tree, res.fetched || after.fetched)
 	}
 	j.finish(it)
 }
@@ -510,17 +519,18 @@ func (j *syncJob) fetch(it *syncItem, ps *passState) {
 		j.finish(it)
 		return
 	}
-	changeType, local, err := t.fetchTree(j.ctx, it.peer.Id(), it.id)
+	peerId := j.snapshotItem(it).primary.Id()
+	changeType, local, err := t.fetchTree(j.ctx, peerId, it.id)
 	if err != nil {
 		if j.ctx.Err() != nil {
 			return
 		}
 		if treeGone(err) {
-			t.gone(it.peer.Id(), it.id)
+			t.gone(peerId, it.id)
 		} else {
 			t.failPending(it.id, true, err)
 			if !isClosedStoreErr(err) || ps.noteClosed(err) {
-				t.logParked(it.peer.Id(), it.id, err)
+				t.logParked(peerId, it.id, err)
 			}
 		}
 		j.finish(it)
@@ -548,25 +558,29 @@ func (j *syncJob) materialize(it *syncItem, release bool, ps *passState) {
 		j.finish(it)
 		return
 	}
+	snap := j.snapshotItem(it)
+	peerId := snap.primary.Id()
 	tree, err := t.registry.GetTree(j.ctx, t.spaceId, it.id)
 	if err != nil {
 		if j.ctx.Err() != nil {
 			return
 		}
 		if treeGone(err) {
-			t.gone(it.peer.Id(), it.id)
+			t.gone(peerId, it.id)
 		} else {
 			t.failPending(it.id, false, err)
 			if !isClosedStoreErr(err) || ps.noteClosed(err) {
-				t.logParked(it.peer.Id(), it.id, err)
+				t.logParked(peerId, it.id, err)
 			}
 		}
 		j.finish(it)
 		return
 	}
-	t.recovered(it.peer.Id(), it.id)
-	t.synced(j.ctx, it.peer, it.peers, it.id, tree, !it.local)
-	if release && !it.local {
+	t.recovered(peerId, it.id)
+	after := j.snapshotItem(it)
+	wasFetched := !after.local && !snap.local
+	t.synced(j.ctx, after.primary, after.peers, it.id, tree, wasFetched)
+	if release && wasFetched {
 		t.registry.ReleaseTree(t.spaceId, it.id)
 	}
 	j.finish(it)

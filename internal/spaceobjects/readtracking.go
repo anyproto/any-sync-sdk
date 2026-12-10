@@ -109,13 +109,14 @@ func (s *Store) UnreadSince(ctx context.Context, cur space.ReadCursor, limit int
 // readLoader between transactions.
 func (s *Store) readResolver() readstate.Resolver {
 	return func(ctx context.Context, objectId, changeId string) ([]string, string, bool, error) {
-		st, resident := s.peekStorage()
+		st, releaseStorage, resident := s.peekStorage()
 		if !resident {
 			return nil, "", false, readstate.ErrSpaceNotResident
 		}
-		if st == nil {
+		if st == nil || releaseStorage == nil {
 			return nil, "", false, nil
 		}
+		defer releaseStorage()
 		if ts, err := st.TreeStorage(ctx, objectId); err == nil {
 			if sc, err := ts.Get(ctx, changeId); err == nil {
 				return sc.PrevIds, sc.OrderId, true, nil

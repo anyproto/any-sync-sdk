@@ -185,7 +185,12 @@ func (s *spaceImpl) TreeHeads(ctx context.Context) ([]space.TreeHeads, error) {
 	if err != nil {
 		return nil, err
 	}
-	hs := handle.Inner().Storage().HeadStorage()
+	st, releaseStorage, ok := handle.HoldStorage()
+	if !ok || st == nil {
+		return nil, anysyncx.ErrSpaceClosing
+	}
+	defer releaseStorage()
+	hs := st.HeadStorage()
 	var out []space.TreeHeads
 	if err = hs.IterateEntries(ctx, headstorage.IterOpts{}, func(e headstorage.HeadsEntry) (bool, error) {
 		out = append(out, space.TreeHeads{

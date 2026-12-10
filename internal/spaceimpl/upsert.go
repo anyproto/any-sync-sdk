@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/anyenc/anyencutil"
 	"github.com/anyproto/any-store/v2/query"
@@ -290,7 +291,18 @@ func (s *spaceImpl) upsertReadPage(ctx context.Context, objectId, dataset string
 	if len(vals) == 0 {
 		return nil, nil
 	}
-	iter, err := coll.Find(query.Key{Path: []string{crdt.IdField}, Filter: query.NewInValue(vals...)}).Iter(ctx)
+	inFilter := query.Key{Path: []string{crdt.IdField}, Filter: query.NewInValue(vals...)}
+	iter, err := coll.Find(inFilter).Iter(ctx)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		coll2, rerr := ctrl.OpenForRead(ctx, dataset)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if coll2 == nil {
+			return nil, nil
+		}
+		iter, err = coll2.Find(inFilter).Iter(ctx)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("spaceimpl: Upsert: read page: %w", err)
 	}

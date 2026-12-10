@@ -20,6 +20,7 @@ package gc
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -69,6 +70,7 @@ type Service struct {
 	enqueue Enqueue
 	cancel  context.CancelFunc
 	done    chan struct{}
+	mu      sync.Mutex
 }
 
 // New builds the Service. Nothing runs automatically: reclamation is
@@ -161,40 +163,56 @@ type evictAction struct {
 // the bytes actually freed — less than want when nothing else is
 // evictable.
 func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var candidates []store.Info
+	err = s.store.IterateLRU(ctx, func(info store.Info) (bool, error) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if info.State == store.StateComplete || info.State == store.StatePartial {
+			candidates = append(candidates, info)
+		}
+		return true, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
 	var (
 		planned int64
 		actions []evictAction
 	)
 	now := time.Now()
 	cache := newRowsCache(s.rows)
-	err = s.store.IterateLRU(ctx, func(info store.Info) (bool, error) {
-		if info.State != store.StateComplete && info.State != store.StatePartial {
-			return true, nil
+	for _, info := range candidates {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
 		}
 		evictable, referenced, rerr := s.classify(ctx, cache, info)
 		if rerr != nil || !evictable {
-			return true, nil
+			continue
 		}
 		if !referenced {
 			if now.Sub(info.LastAccess) <= UnreferencedGrace {
 				// A ref may be about to land (an Attach between the CAR
 				// finalize and the row write — the process can die
 				// between any two lines). The sweep reaps it after grace.
-				return true, nil
+				continue
 			}
 			if intents, kerr := s.store.Intents(ctx, info.SpaceId, info.Root); kerr != nil || len(intents) > 0 {
 				// An attach intent pins the root; Sweep owns healing it.
-				return true, nil
+				continue
 			}
 		}
 		actions = append(actions, evictAction{
 			spaceId: info.SpaceId, root: info.Root, size: info.Size, referenced: referenced,
 		})
 		planned += info.Size
-		return planned < want, nil
-	})
-	if err != nil {
-		return 0, err
+		if planned >= want {
+			break
+		}
 	}
 	for _, a := range actions {
 		if a.referenced {
@@ -231,6 +249,9 @@ type sweepAction struct {
 // durable partials past the TTL. Never touches referenced complete
 // CARs and never drops non-durable bytes.
 func (s *Service) Sweep(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	now := time.Now()
 	var infos []store.Info
 	err := s.store.IterateAll(ctx, func(info store.Info) (bool, error) {

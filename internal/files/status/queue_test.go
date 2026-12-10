@@ -457,3 +457,46 @@ func TestQueueRunnerNilAfterJobContextEndedKeepsJob(t *testing.T) {
 	assert.Equal(t, 1, job.Attempts)
 	assert.Contains(t, job.LastErr, "context canceled")
 }
+
+func TestQueueBlockSpaceAndRemoveWhileWorkersSaturated(t *testing.T) {
+	ctx := context.Background()
+	slotsFull := make(chan struct{}, workers)
+	releaseWorkers := make(chan struct{})
+	rec := &recorder{}
+	rec.err = func(job Job, _ int) error {
+		if job.SpaceId == "sp-busy" {
+			slotsFull <- struct{}{}
+			<-releaseWorkers
+		}
+		return nil
+	}
+	q, _ := newQueue(t, rec)
+	q.Run()
+
+	// Saturate all 4 worker slots so the dispatcher waits on q.slots.
+	for i := range workers {
+		require.NoError(t, q.Enqueue(ctx, KindDurable, "sp-busy", fmt.Sprintf("b-%d", i)))
+	}
+	for range workers {
+		<-slotsFull
+	}
+
+	// Enqueue a job for sp-offload so the dispatcher sees it as due while
+	// all slots are occupied, then block + RemoveSpace before freeing slots.
+	require.NoError(t, q.Enqueue(ctx, KindPin, "sp-offload", "victim"))
+	time.Sleep(25 * time.Millisecond)
+
+	unblock := q.BlockSpace("sp-offload")
+	require.ErrorIs(t, q.Enqueue(ctx, KindPin, "sp-offload", "late-pin"), ErrSpaceBlocked)
+	require.NoError(t, q.RemoveSpace(ctx, "sp-offload"))
+
+	close(releaseWorkers)
+	time.Sleep(50 * time.Millisecond)
+	assert.Zero(t, rec.runCount("pin/sp-offload/victim"), "removed job must never launch after slots free")
+
+	unblock()
+	require.NoError(t, q.Enqueue(ctx, KindPin, "sp-offload", "after-unblock"))
+	waitFor(t, func() bool {
+		return rec.runCount("pin/sp-offload/after-unblock") == 1
+	})
+}

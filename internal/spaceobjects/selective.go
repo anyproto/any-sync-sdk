@@ -155,10 +155,11 @@ func (s *Store) recordSkippedTree(ctx context.Context, treeId string, root *tree
 	if err != nil {
 		return fmt.Errorf("spaceobjects: selective get space: %w", err)
 	}
-	st := handle.Inner().Storage()
-	if st == nil {
+	st, releaseStorage, ok := handle.HoldStorage()
+	if !ok || st == nil {
 		return errors.New("spaceobjects: selective: space storage unavailable")
 	}
+	defer releaseStorage()
 	hs := st.HeadStorage()
 	if entry, gerr := hs.GetEntry(ctx, treeId); gerr == nil && entry.DeletedStatus != headstorage.DeletedStatusNotDeleted {
 		return nil

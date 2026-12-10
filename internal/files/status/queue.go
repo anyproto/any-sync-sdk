@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -57,6 +58,10 @@ var ErrLimited = errors.New("filestatus: storage limit exceeded")
 // for nodes to appear without counting a failure.
 var ErrNoFileNodes = errors.New("filestatus: no file nodes in the network")
 
+// ErrSpaceBlocked reports that the target space is currently offloading and
+// refusing new or dispatched file jobs.
+var ErrSpaceBlocked = errors.New("filestatus: space is offloading")
+
 // Runner executes one job. Success removes the job; ErrLimited parks
 // it on the slow cadence; ErrNoFileNodes parks it uncounted; any other
 // error backs off exponentially.
@@ -90,6 +95,12 @@ const (
 // limited or parked): those carry a lastErr.
 var triedJobs = query.Key{Path: []string{fieldLastErr}, Filter: query.NewComp(query.CompOpGt, "")}
 
+type claimedJob struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	job    Job
+}
+
 // Queue is the persistent work queue. One per SDK.
 type Queue struct {
 	coll     anystore.Collection
@@ -104,6 +115,7 @@ type Queue struct {
 
 	mu       sync.Mutex
 	running  map[string]context.CancelFunc // job id → cancel of its attempt
+	blocked  map[string]int
 	lastKind string
 }
 
@@ -122,6 +134,7 @@ func NewQueue(ctx context.Context, db anystore.DB, runner Runner, onChange OnCha
 		kick:     make(chan struct{}, 1),
 		slots:    make(chan struct{}, workers),
 		running:  map[string]context.CancelFunc{},
+		blocked:  map[string]int{},
 		ctx:      qctx,
 		cancel:   cancel,
 	}, nil
@@ -157,6 +170,35 @@ func (q *Queue) Kick() {
 	select {
 	case q.kick <- struct{}{}:
 	default:
+	}
+}
+
+// BlockSpace fences spaceId against new Enqueue/EnqueueDelayed/KickJob calls
+// and worker dispatch until the returned release function runs.
+func (q *Queue) BlockSpace(spaceId string) func() {
+	if q == nil || spaceId == "" {
+		return func() {}
+	}
+	q.mu.Lock()
+	if q.blocked == nil {
+		q.blocked = make(map[string]int)
+	}
+	q.blocked[spaceId]++
+	q.mu.Unlock()
+
+	var released atomic.Bool
+	return func() {
+		if !released.CompareAndSwap(false, true) {
+			return
+		}
+		q.mu.Lock()
+		if n := q.blocked[spaceId] - 1; n > 0 {
+			q.blocked[spaceId] = n
+		} else {
+			delete(q.blocked, spaceId)
+		}
+		q.mu.Unlock()
+		q.Kick()
 	}
 }
 
@@ -218,7 +260,14 @@ func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error
 	if job.SpaceId == "" || job.FileId == "" {
 		return errors.New("filestatus: spaceId and fileId required")
 	}
-	if _, err := q.coll.UpsertId(ctx, job.id(), mod); err != nil {
+	q.mu.Lock()
+	if q.blocked[job.SpaceId] > 0 {
+		q.mu.Unlock()
+		return ErrSpaceBlocked
+	}
+	_, err := q.coll.UpsertId(ctx, job.id(), mod)
+	q.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	q.notify(job, false)
@@ -229,8 +278,8 @@ func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error
 // deleted) and cancels its attempt when one is running.
 func (q *Queue) Remove(ctx context.Context, kind, spaceId, fileId string) error {
 	job := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}
-	err := q.coll.DeleteId(ctx, job.id())
 	q.mu.Lock()
+	err := q.coll.DeleteId(ctx, job.id())
 	if cancel := q.running[job.id()]; cancel != nil {
 		cancel()
 	}
@@ -265,7 +314,14 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 		v.Del(fieldLimited)
 		return v, true, nil
 	})
-	if _, err := q.coll.UpdateId(ctx, id, mod); err != nil {
+	q.mu.Lock()
+	if q.blocked[spaceId] > 0 {
+		q.mu.Unlock()
+		return false, ErrSpaceBlocked
+	}
+	_, err := q.coll.UpdateId(ctx, id, mod)
+	q.mu.Unlock()
+	if err != nil {
 		if errors.Is(err, anystore.ErrDocNotFound) {
 			return false, nil
 		}
@@ -351,12 +407,12 @@ func (q *Queue) loop() {
 }
 
 // dispatchDue starts due jobs until none is left, waiting for a free
-// worker when all are busy. Each pass re-queries, so a job re-enqueued
-// while running is observed.
+// worker when all are busy. Claiming the job and registering its cancel
+// share one q.mu critical section after acquiring a worker slot so a job
+// removed while all workers were busy can never launch.
 func (q *Queue) dispatchDue() {
 	for {
-		job, ok := q.nextDue()
-		if !ok {
+		if !q.hasDue() {
 			return
 		}
 		select {
@@ -364,18 +420,18 @@ func (q *Queue) dispatchDue() {
 		case <-q.ctx.Done():
 			return
 		}
-		ctx, cancel := context.WithTimeout(q.ctx, jobTimeout(job.Kind))
-		q.mu.Lock()
-		q.running[job.id()] = cancel
-		q.lastKind = job.Kind
-		q.mu.Unlock()
+		claimed, ok := q.claimNextDue()
+		if !ok {
+			<-q.slots
+			return
+		}
 		q.wg.Add(1)
 		go func() {
 			defer q.wg.Done()
-			q.runOne(ctx, job)
-			cancel()
+			q.runOne(claimed.ctx, claimed.job)
+			claimed.cancel()
 			q.mu.Lock()
-			delete(q.running, job.id())
+			delete(q.running, claimed.job.id())
 			q.mu.Unlock()
 			<-q.slots
 			q.Kick()
@@ -390,14 +446,30 @@ func jobTimeout(kind string) time.Duration {
 	return pinTimeout
 }
 
-// nextDue picks a due job that is not running. Kinds alternate when
-// both are due, so a backlog of one never starves the other.
-func (q *Queue) nextDue() (Job, bool) {
-	// The read and the running check share one critical section: a
-	// worker leaves q.running only after its job's row is settled, so a
-	// job read as due here is either still marked running or truly due.
+func (q *Queue) hasDue() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	_, ok := q.pickDueLocked()
+	return ok
+}
+
+// claimNextDue picks a due job that is neither running nor blocked and
+// registers its cancel function under the same q.mu hold. Kinds alternate
+// when both are due, so a backlog of one never starves the other.
+func (q *Queue) claimNextDue() (claimedJob, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	job, ok := q.pickDueLocked()
+	if !ok {
+		return claimedJob{}, false
+	}
+	ctx, cancel := context.WithTimeout(q.ctx, jobTimeout(job.Kind))
+	q.running[job.id()] = cancel
+	q.lastKind = job.Kind
+	return claimedJob{ctx: ctx, cancel: cancel, job: job}, true
+}
+
+func (q *Queue) pickDueLocked() (Job, bool) {
 	now := float64(time.Now().Unix())
 	filter := query.Key{Path: []string{fieldNext}, Filter: query.NewComp(query.CompOpLte, now)}
 	iter, err := q.coll.Find(filter).Limit(dueBatch).Iter(q.ctx)
@@ -416,6 +488,9 @@ func (q *Queue) nextDue() (Job, bool) {
 
 	var pick *Job
 	for i := range due {
+		if q.blocked[due[i].SpaceId] > 0 {
+			continue
+		}
 		if _, busy := q.running[due[i].id()]; busy {
 			continue
 		}
@@ -485,7 +560,10 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 		}
 		return v, true, nil
 	})
-	if _, uerr := q.coll.UpdateId(settleCtx, job.id(), mod); uerr != nil && !errors.Is(uerr, anystore.ErrDocNotFound) {
+	if _, uerr := q.coll.UpdateId(settleCtx, job.id(), mod); uerr != nil {
+		if errors.Is(uerr, anystore.ErrDocNotFound) {
+			return
+		}
 		log.Warn("job update failed", zap.String("job", job.id()), zap.Error(uerr))
 	}
 	q.notify(job, false)

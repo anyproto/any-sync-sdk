@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	anyencv1 "github.com/anyproto/any-store/anyenc"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/util/cidutil"
@@ -126,12 +127,30 @@ func TestTreeIdsByChangeType_SkipsStubsAndSurfacesStorageErrors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{payObj.Id()}, ids)
 
-	// Closing the per-space DB underneath must surface an error on TreeStorage
-	// classification (and head iteration) rather than returning an empty slice.
+	// Corrupting the persisted root bytes ("r") of a materialized tree must
+	// fail closed rather than silently omitting the tree from SpaceFiles/GC.
 	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
 	require.NoError(t, err)
 	changesColl, err := handle.Inner().Storage().AnyStore().OpenCollection(env.ctx, "changes")
 	require.NoError(t, err)
+	rootDoc, err := changesColl.FindId(env.ctx, payObj.Id())
+	require.NoError(t, err)
+	origVal := rootDoc.Value().MarshalTo(nil)
+	arena := &anyencv1.Arena{}
+	corruptDoc, err := anyencv1.Parse(origVal)
+	require.NoError(t, err)
+	corruptDoc.Set("r", arena.NewBinary([]byte("corrupt-root-bytes")))
+	require.NoError(t, changesColl.UpsertOne(env.ctx, corruptDoc))
+
+	_, err = sess.st.TreeIdsByChangeType(env.ctx, payloads.ChangeType)
+	require.Error(t, err, "corrupt root must fail closed instead of skipping")
+
+	restoredDoc, err := anyencv1.Parse(origVal)
+	require.NoError(t, err)
+	require.NoError(t, changesColl.UpsertOne(env.ctx, restoredDoc))
+
+	// Closing the per-space DB underneath must surface an error on TreeStorage
+	// classification (and head iteration) rather than returning an empty slice.
 	require.NoError(t, changesColl.Close())
 	require.NoError(t, handle.Inner().Storage().AnyStore().Close())
 

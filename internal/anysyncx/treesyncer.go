@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -220,7 +221,47 @@ func (t *treeSyncerAdapter) Run(_ context.Context) error { return nil }
 // CloseSyncJobs); a second close is a no-op.
 func (t *treeSyncerAdapter) Close(_ context.Context) error {
 	t.job.close()
+	t.releaseClosed()
 	return nil
+}
+
+func (t *treeSyncerAdapter) getFetcher() treeFetcher {
+	t.job.mu.Lock()
+	f := t.fetcher
+	t.job.mu.Unlock()
+	return f
+}
+
+func (t *treeSyncerAdapter) releaseClosed() {
+	t.job.mu.Lock()
+	t.fetcher = nil
+	t.job.mu.Unlock()
+}
+
+func (t *treeSyncerAdapter) inheritPending(prev *treeSyncerAdapter) {
+	if prev == nil || prev == t {
+		return
+	}
+	if retained := prev.syncingCount(); retained > 0 {
+		t.job.mu.Lock()
+		t.job.retainedCount += retained
+		t.job.mu.Unlock()
+	}
+	prev.pendingMu.Lock()
+	if len(prev.pending) == 0 {
+		prev.pendingMu.Unlock()
+		return
+	}
+	copied := maps.Clone(prev.pending)
+	prev.pendingMu.Unlock()
+
+	t.pendingMu.Lock()
+	for id, pt := range copied {
+		if _, exists := t.pending[id]; !exists {
+			t.pending[id] = pt
+		}
+	}
+	t.pendingMu.Unlock()
 }
 
 func (t *treeSyncerAdapter) StartSync()               {}
@@ -256,7 +297,7 @@ func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, 
 	if t.registry == nil {
 		return ErrSpaceRegistryUnset
 	}
-	if t.fetcher == nil || t.registry.PullFirstTypes(t.spaceId) == nil {
+	if t.getFetcher() == nil || t.registry.PullFirstTypes(t.spaceId) == nil {
 		t.syncInline(ctx, p, existing, missing)
 		return nil
 	}
@@ -539,10 +580,14 @@ func (t *treeSyncerAdapter) getTree(ctx context.Context, peerId, id string, opts
 // request budget and reports its root changeType, and whether it was
 // in storage already.
 func (t *treeSyncerAdapter) fetchTree(ctx context.Context, peerId, id string) (changeType string, local bool, err error) {
+	f := t.getFetcher()
+	if f == nil {
+		return "", false, ErrSpaceClosing
+	}
 	err = t.askPeer(ctx, peerId, false, func() error {
 		fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 		defer cancel()
-		changeType, local, err = t.fetcher.fetch(fctx, peerId, id)
+		changeType, local, err = f.fetch(fctx, peerId, id)
 		return err
 	})
 	return changeType, local, err
@@ -744,7 +789,8 @@ func treeGone(err error) bool {
 }
 
 func isClosedStoreErr(err error) bool {
-	return errors.Is(err, anystore.ErrCollectionClosed) ||
+	return errors.Is(err, ErrSpaceClosing) ||
+		errors.Is(err, anystore.ErrCollectionClosed) ||
 		errors.Is(err, anystore.ErrDBIsClosed) ||
 		errors.Is(err, anystorev1.ErrDBIsClosed) ||
 		errors.Is(err, ocache.ErrClosed) ||

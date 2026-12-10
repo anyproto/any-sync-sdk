@@ -10,6 +10,7 @@ import (
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
 	"github.com/anyproto/any-sync-sdk/internal/files/broker"
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
@@ -33,7 +34,7 @@ func takeoverDelay() time.Duration {
 	return takeoverBaseDelay + time.Duration(mrand.Int63n(int64(takeoverJitter)))
 }
 
-var errSpaceOffloading = errors.New("files: space is offloading or closing")
+var errSpaceOffloading = anysyncx.ErrSpaceClosing
 
 // RunFileJob executes one queue job (the status.Runner wired by
 // sdk.Open). A job whose space or row disappeared (deleted) succeeds

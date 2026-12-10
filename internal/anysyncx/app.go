@@ -3,7 +3,6 @@ package anysyncx
 import (
 	"context"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -105,6 +104,10 @@ type App struct {
 	syncers         map[string]*treeSyncerAdapter
 	inFlightSyncers map[*treeSyncerAdapter]struct{}
 	syncersClosing  bool
+
+	closingMu     sync.RWMutex
+	closingSpaces map[string]int
+	appClosing    atomic.Bool
 	// treeLimits is the per-peer request budget every space's tree
 	// syncer takes from: a peer caps a client's requests across all
 	// its spaces.
@@ -136,7 +139,8 @@ type App struct {
 	// pubsub is the commonspace/pubsub engine (ephemeral, ACL-gated
 	// pub/sub). Registered as an app component; reached through the
 	// PubSub* pass-throughs.
-	pubsub pubsub.Service
+	pubsub      pubsub.Service
+	pubsubPeers *pubsubPeers
 }
 
 // New brings up the any-sync app. Order matters: keys first (provider
@@ -391,6 +395,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		headless:           cfg.Headless,
 		localOnly:          localOnly,
 		pubsub:             psvc,
+		pubsubPeers:        psPeers,
 	}
 	psPeers.app = out
 	psCrypto.app = out
@@ -521,6 +526,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	a.appClosing.Store(true)
 	a.CloseSyncJobs()
 	if a.spaceCache != nil {
 		_ = a.spaceCache.Close()
@@ -852,15 +858,13 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	}
 	a.syncersMu.Lock()
 	closing := a.syncersClosing
-	if !closing {
-		if a.inFlightSyncers == nil {
-			a.inFlightSyncers = make(map[*treeSyncerAdapter]struct{})
-		}
-		a.inFlightSyncers[ts] = struct{}{}
+	if a.inFlightSyncers == nil {
+		a.inFlightSyncers = make(map[*treeSyncerAdapter]struct{})
 	}
+	a.inFlightSyncers[ts] = struct{}{}
 	a.syncersMu.Unlock()
 	if closing {
-		ts.job.abort()
+		ts.job.stopNewWork()
 	}
 	return ts
 }
@@ -869,10 +873,14 @@ func (a *App) registerTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
 	a.syncersMu.Lock()
 	delete(a.inFlightSyncers, ts)
 	closing := a.syncersClosing
+	prev := a.syncers[spaceId]
 	a.syncers[spaceId] = ts
 	a.syncersMu.Unlock()
+	if prev != nil {
+		ts.inheritPending(prev)
+	}
 	if closing && ts != nil {
-		ts.job.abort()
+		ts.job.stopNewWork()
 	}
 }
 
@@ -883,7 +891,7 @@ func (a *App) discardTreeSyncer(ts *treeSyncerAdapter) {
 	a.syncersMu.Lock()
 	delete(a.inFlightSyncers, ts)
 	a.syncersMu.Unlock()
-	ts.job.abort()
+	ts.job.stopNewWork()
 }
 
 // ForgetSpaceSyncer drops any retained treeSyncerAdapter entry for spaceId
@@ -891,6 +899,29 @@ func (a *App) discardTreeSyncer(ts *treeSyncerAdapter) {
 func (a *App) ForgetSpaceSyncer(spaceId string) {
 	a.syncersMu.Lock()
 	delete(a.syncers, spaceId)
+	a.syncersMu.Unlock()
+}
+
+// DeferSpaceStorageClose keeps spaceId's underlying per-space any-store v1
+// DB open after its commonspace handle closes until the returned release
+// function runs (so higher-level object/tree writers drain before sqlite
+// finalizes statements).
+func (a *App) DeferSpaceStorageClose(spaceId string) func() {
+	if a == nil || a.storage == nil {
+		return func() {}
+	}
+	return a.storage.deferClose(spaceId)
+}
+
+// ForgetSpaceSyncerIfClean drops spaceId's retained treeSyncerAdapter when
+// it holds no parked or unapplied job items, freeing per-space entries on
+// plain Evict without losing watermark-gate state.
+func (a *App) ForgetSpaceSyncerIfClean(spaceId string) {
+	a.syncersMu.Lock()
+	ts := a.syncers[spaceId]
+	if ts != nil && ts.pendingCount() == 0 && ts.syncingCount() == 0 {
+		delete(a.syncers, spaceId)
+	}
 	a.syncersMu.Unlock()
 }
 
@@ -943,14 +974,30 @@ func (a *App) CloseSyncJob(spaceId string) {
 // CloseSyncJobs ends every space's sync job, including syncers belonging
 // to loads currently in flight; see CloseSyncJob.
 func (a *App) CloseSyncJobs() {
-	a.syncersMu.Lock()
-	a.syncersClosing = true
-	all := make([]*treeSyncerAdapter, 0, len(a.syncers)+len(a.inFlightSyncers))
-	all = slices.AppendSeq(all, maps.Values(a.syncers))
-	all = slices.AppendSeq(all, maps.Keys(a.inFlightSyncers))
-	a.syncersMu.Unlock()
-	for _, ts := range all {
-		ts.job.close()
+	closed := make(map[*treeSyncerAdapter]struct{})
+	for {
+		a.syncersMu.Lock()
+		a.syncersClosing = true
+		var pending []*treeSyncerAdapter
+		for _, ts := range a.syncers {
+			if _, seen := closed[ts]; !seen {
+				closed[ts] = struct{}{}
+				pending = append(pending, ts)
+			}
+		}
+		for ts := range a.inFlightSyncers {
+			if _, seen := closed[ts]; !seen {
+				closed[ts] = struct{}{}
+				pending = append(pending, ts)
+			}
+		}
+		a.syncersMu.Unlock()
+		if len(pending) == 0 {
+			return
+		}
+		for _, ts := range pending {
+			ts.job.close()
+		}
 	}
 }
 

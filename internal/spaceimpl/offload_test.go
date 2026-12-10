@@ -533,33 +533,30 @@ func TestCanRetryClosedStore_SkipsOffloadingAndAllowsEvictedReload(t *testing.T)
 	assert.Nil(t, s.stores["a"], "failed retry during offload must not populate s.stores")
 	s.mu.Unlock()
 
-	// Plain Evict (beginEvictRuntime, non-destructive barrier) blocks the
-	// retry only until endEvict() releases, then builds a fresh Store.
+	// Both OffloadSpace and plain Evict fail fast while their runtime
+	// barrier is active (never deadlocking synchronous subscribers or
+	// in-flight passes), and plain Evict allows rebuilding a fresh Store
+	// once endEvict() releases.
 	evictedStore, endEvict := s.beginEvictRuntime("a")
 	assert.Nil(t, evictedStore)
-	assert.False(t, s.isClosingOrOffloading("a"), "plain Evict must not report destructive offloading")
+	assert.True(t, s.isClosingOrOffloading("a"), "active Evict barrier must fail fast")
 
-	type retryRes struct {
-		st *spaceobjects.Store
-		ok bool
-	}
-	retryCh := make(chan retryRes, 1)
-	go func() {
-		st, ok := s.canRetryClosedStore(ctx, "a", st1)
-		retryCh <- retryRes{st: st, ok: ok}
-	}()
-	time.Sleep(15 * time.Millisecond)
+	_, ok = s.canRetryClosedStore(ctx, "a", st1)
+	assert.False(t, ok, "retry during active Evict barrier must fail fast")
+	_, err := s.storeFor(ctx, "a")
+	require.ErrorIs(t, err, errSpaceOffloading)
+
 	endEvict()
 
-	got := <-retryCh
-	require.True(t, got.ok)
-	require.NotNil(t, got.st)
-	require.NotSame(t, st1, got.st)
-	t.Cleanup(func() { _ = got.st.Close() })
+	got, ok := s.canRetryClosedStore(ctx, "a", st1)
+	require.True(t, ok)
+	require.NotNil(t, got)
+	require.NotSame(t, st1, got)
+	t.Cleanup(func() { _ = got.Close() })
 
 	same, ok := s.canRetryClosedStore(ctx, "a", st1)
 	require.True(t, ok)
-	require.Same(t, got.st, same)
+	require.Same(t, got, same)
 }
 
 func TestOffloadSpace_RefusesEmptyAndTechSpace(t *testing.T) {
@@ -608,23 +605,29 @@ func TestRosterCache_ToleratesConcurrentSiblingRosterDropAndSurfacesDBError(t *t
 
 func TestDropSpaceCollections_PreservesCrossSpaceRosterAndRetriesMetaOnlyPayloads(t *testing.T) {
 	ctx := context.Background()
-	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
+	// Open with ReadConcurrency: 1 to prove spaceObjectIds never holds an
+	// iterator across nested roster/meta reads.
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), &anystore.Config{ReadConcurrency: 1})
 	require.NoError(t, err)
 	defer db.Close()
 
-	const (
-		spaceA = "spaceA.1"
-		spaceB = "spaceB.2"
-	)
+	spaceA := testCid(t, "spaceA") + ".1"
+	spaceB := testCid(t, "spaceB") + ".2"
 
 	// spaceA owns ownObj (in spaceA_objects) and payloadsA (only in _meta).
-	// crossObj has _meta.sp == spaceA (overwritten writer) while belonging to
-	// spaceB_objects's roster — offloading spaceA must NOT drop crossObj_blocks.
+	// search_objects is a consumer collection (not a space ID) listing ownObj —
+	// it must NOT be treated as a space roster.
+	// crossObj has _meta.sp == spaceA while belonging to spaceB_objects —
+	// offloading spaceA must preserve BOTH crossObj_blocks and _meta[crossObj].
+	// takenOver is in spaceA__offload from an interrupted offload, then spaceB
+	// materialized it (_meta[takenOver].sp = spaceB) — retry must NOT drop it.
 	seedDoc(t, ctx, mustColl(t, ctx, db, spaceA+"_"+spaceobjects.SpaceObjectsCollection), "ownObj")
+	seedDoc(t, ctx, mustColl(t, ctx, db, "search_objects"), "ownObj")
 	seedDoc(t, ctx, mustColl(t, ctx, db, spaceB+"_"+spaceobjects.SpaceObjectsCollection), "crossObj")
 	seedDoc(t, ctx, mustColl(t, ctx, db, "ownObj_blocks"), "b1")
 	seedDoc(t, ctx, mustColl(t, ctx, db, "payloadsA_payloads"), "f1")
 	seedDoc(t, ctx, mustColl(t, ctx, db, "crossObj_blocks"), "b2")
+	seedDoc(t, ctx, mustColl(t, ctx, db, "takenOver_payloads"), "f2")
 
 	meta := mustColl(t, ctx, db, "_meta")
 	for _, entry := range []struct{ id, sp string }{
@@ -655,35 +658,81 @@ func TestDropSpaceCollections_PreservesCrossSpaceRosterAndRetriesMetaOnlyPayload
 	require.ErrorIs(t, s.dropSpaceCollections(attempt1Ctx, spaceA), context.Canceled)
 	sweepChunkCommitted = nil
 
-	// After _meta was purged in attempt 1, retry must still find payloadsA via
-	// <spaceA>__offload and drop payloadsA_payloads, then clean up __offload.
+	// Foreign-rostered crossObj must retain its _meta watermark even after attempt 1's purgeMetaChunk.
+	_, err = meta.FindId(ctx, "crossObj")
+	require.NoError(t, err, "foreign-rostered object must keep its _meta watermark")
+
+	// Before retry, simulate an entry in spaceA__offload that spaceB has since materialized.
+	seedDoc(t, ctx, mustColl(t, ctx, db, spaceA+offloadPendingSuffix), "takenOver")
+	{
+		a := &anyenc.Arena{}
+		doc := a.NewObject()
+		doc.Set("id", a.NewString("takenOver"))
+		doc.Set("sp", a.NewString(spaceB))
+		require.NoError(t, meta.UpsertOne(ctx, doc))
+	}
+
+	// Retry finds payloadsA via <spaceA>__offload, drops payloadsA_payloads,
+	// skips takenOver (now sp == spaceB), and cleans up __offload.
 	require.NoError(t, s.dropSpaceCollections(ctx, spaceA))
 
 	names, err := db.GetCollectionNames(ctx)
 	require.NoError(t, err)
-	assert.NotContains(t, names, "ownObj_blocks")
+	assert.NotContains(t, names, "ownObj_blocks", "consumer search_objects must not block dropping ownObj")
 	assert.NotContains(t, names, "payloadsA_payloads", "meta-only payloads collection must drop on retry")
 	assert.NotContains(t, names, spaceA+"_"+spaceobjects.SpaceObjectsCollection)
 	assert.NotContains(t, names, spaceA+offloadPendingSuffix)
 	assert.Contains(t, names, "crossObj_blocks", "foreign-rostered object must survive")
+	assert.Contains(t, names, "takenOver_payloads", "object re-materialized by spaceB must survive retry")
 	assert.Contains(t, names, spaceB+"_"+spaceobjects.SpaceObjectsCollection)
+	_, err = meta.FindId(ctx, "takenOver")
+	require.NoError(t, err, "spaceB's _meta row for takenOver must survive retry")
+	_, err = meta.FindId(ctx, "crossObj")
+	require.NoError(t, err, "crossObj's _meta row must survive retry")
+}
+
+func TestDropSpaceCollections_ConcurrentMutualRosterReclaimsSharedObject(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
+	require.NoError(t, err)
+	defer db.Close()
+
+	spaceA := testCid(t, "mutualA") + ".1"
+	spaceB := testCid(t, "mutualB") + ".2"
+	sharedObj := testCid(t, "mutualObj")
+
+	seedDoc(t, ctx, mustColl(t, ctx, db, spaceA+"_"+spaceobjects.SpaceObjectsCollection), sharedObj)
+	seedDoc(t, ctx, mustColl(t, ctx, db, spaceB+"_"+spaceobjects.SpaceObjectsCollection), sharedObj)
+	seedDoc(t, ctx, mustColl(t, ctx, db, sharedObj+"_blocks"), "b1")
+
+	s := &Service{db: db}
+	errCh := make(chan error, 2)
+	go func() { errCh <- s.dropSpaceCollections(ctx, spaceA) }()
+	go func() { errCh <- s.dropSpaceCollections(ctx, spaceB) }()
+	require.NoError(t, <-errCh)
+	require.NoError(t, <-errCh)
+
+	names, err := db.GetCollectionNames(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, names, sharedObj+"_blocks", "serialized concurrent offloads must reclaim shared object once last roster drops")
 }
 
 func TestStoreOnceCtx_RechecksAllowBuildAfterWaiting(t *testing.T) {
 	s, bare := newStoreOnceService(t)
 	ctx := t.Context()
 
-	// Hold an offload barrier on "a", launch storeOnceCtx(waitOffload: true)
-	// with allowBuild turning false before the barrier releases, and verify no
-	// Store is built or published once the barrier ends.
+	// Hold an offload barrier on "a": fail-fast callers reject immediately, and
+	// waiting callers re-check allowBuild after the barrier releases.
 	_, endOffload := s.beginOffloadRuntime("a")
+	_, fastErr := s.storeForSync(ctx, "a")
+	require.ErrorIs(t, fastErr, errSpaceOffloading)
+
 	allowed := true
 	resCh := make(chan error, 1)
 	go func() {
 		st, err := s.storeOnceCtx(ctx, "a", storeOnceOpts{
-			allowBuild:  func() bool { return allowed },
-			build:       func(id string, _ bool) *spaceobjects.Store { return bare(id) },
-			waitOffload: true,
+			allowBuild: func() bool { return allowed },
+			build:      func(id string, _ bool) *spaceobjects.Store { return bare(id) },
 		})
 		if st != nil {
 			_ = st.Close()

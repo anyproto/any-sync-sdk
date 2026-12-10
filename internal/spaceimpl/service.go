@@ -522,6 +522,12 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	if rec, ok := s.tsp.Get(context.Background(), spaceId); ok && rec.GuestKey != "" {
 		st.SetWriteGateErr(space.ErrReadOnlySpace)
 	}
+	st.SetUpgradeHook(func() {
+		s.kickAclMirror(spaceId)
+	})
+	if err := st.InitUpgradeGate(context.Background()); err != nil {
+		storeLog.Warn("init upgrade gate failed", zap.String("spaceId", spaceId), zap.Error(err))
+	}
 	// A purged object's file leftovers (index entries, live file
 	// queries) clear with it.
 	st.SetPurgeHook(func(ctx context.Context, objectId string) {
@@ -599,6 +605,58 @@ func (s *Service) peekStore(spaceId string) *spaceobjects.Store {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stores[spaceId]
+}
+
+func (s *Service) kickAclMirror(spaceId string) {
+	s.mu.Lock()
+	w := s.aclMirrorWatchers[spaceId]
+	s.mu.Unlock()
+	if w != nil {
+		w.resetAndKick()
+	}
+}
+
+// ReconcileUpgradeFlags synchronizes device-local upgradeRequired flags on tech-space rows against persisted space:<id> _meta.uv marks at boot.
+func (s *Service) ReconcileUpgradeFlags(ctx context.Context) {
+	if s == nil || s.tsp == nil || s.db == nil {
+		return
+	}
+	recs, err := s.tsp.List(ctx)
+	if err != nil || len(recs) == 0 {
+		return
+	}
+	metaColl, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		for _, rec := range recs {
+			if rec.UpgradeRequired {
+				_, _ = s.tsp.SetUpgradeRequired(ctx, rec.Id, false)
+			}
+		}
+		return
+	}
+	if err != nil {
+		return
+	}
+	for _, rec := range recs {
+		if rec.IsDeleted() {
+			continue
+		}
+		storedUV, lerr := crdt.LoadSpaceUpgradeMarks(ctx, metaColl, rec.Id)
+		if lerr != nil {
+			continue
+		}
+		if !rec.UpgradeRequired && len(storedUV) == 0 {
+			continue
+		}
+		st := s.StoreFor(rec.Id)
+		if err := st.InitUpgradeGate(ctx); err != nil {
+			continue
+		}
+		want := st.UpgradeRequired()
+		if rec.UpgradeRequired != want {
+			_, _ = s.tsp.SetUpgradeRequired(ctx, rec.Id, want)
+		}
+	}
 }
 
 // SetOnSpaceBorn registers the successful-Create/Derive hook (see the
@@ -1150,21 +1208,26 @@ func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord
 	if typ == "" {
 		typ = s.headerTypeFromHeader(peekCtx, r.Id)
 	}
+	upgradeReq := r.UpgradeRequired
+	if st := s.peekStore(r.Id); st != nil && st.UpgradeRequired() {
+		upgradeReq = true
+	}
 	info := space.SpaceInfo{
-		Id:           r.Id,
-		Type:         typ,
-		SpaceType:    s.resolveSpaceType(peekCtx, r.Id, r.SpaceType),
-		AnySpaceType: r.AnySpaceType,
-		Author:       author,
-		Name:         r.Name,
-		Description:  r.Description,
-		IconCID:      r.IconCID,
-		Status:       mapStatus(r.Type, r.LocalStatus, r.RemoteStatus),
-		OwnRole:      r.OwnRole,
-		Settings:     r.Settings,
-		PushKeys:     r.PushKeys,
-		Derived:      r.Derived,
-		P2PAdvertise: r.P2PAdvertise,
+		Id:              r.Id,
+		Type:            typ,
+		SpaceType:       s.resolveSpaceType(peekCtx, r.Id, r.SpaceType),
+		AnySpaceType:    r.AnySpaceType,
+		Author:          author,
+		Name:            r.Name,
+		Description:     r.Description,
+		IconCID:         r.IconCID,
+		Status:          mapStatus(r.Type, r.LocalStatus, r.RemoteStatus),
+		OwnRole:         r.OwnRole,
+		Settings:        r.Settings,
+		PushKeys:        r.PushKeys,
+		Derived:         r.Derived,
+		P2PAdvertise:    r.P2PAdvertise,
+		UpgradeRequired: upgradeReq,
 	}
 	// A 1-1 has no space-set name; show the friend's resolved profile from
 	// the identities directory (the row's name/icon stays as an out-of-band

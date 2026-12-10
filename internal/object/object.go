@@ -119,7 +119,8 @@ type Object struct {
 	// exactly once from the close path (after the closed flag is set)
 	// — releases handles the controller doesn't own (the object's
 	// `__history` collection). Optional.
-	onClose func()
+	onClose              func()
+	accountScopedUpgrade bool
 
 	// tree's own lock (synctree.Lock) is the single mutex guarding
 	// all writes into the Controller: LocalWrite, replayLocked (via
@@ -185,6 +186,8 @@ type Config struct {
 	// released. The store hooks per-object resources the controller
 	// doesn't own (the `__history` collection handle). Optional.
 	OnClose func()
+	// AccountScopedUpgrade omits SpaceId on per-object CRDTVersionNewerError (tech space).
+	AccountScopedUpgrade bool
 }
 
 // TreeFunc constructs the any-sync ObjectTree for the new Object,
@@ -215,21 +218,22 @@ func New(cfg Config, treeFunc TreeFunc) (*Object, error) {
 		return nil, errors.New("object: New: nil TreeFunc")
 	}
 	o := &Object{
-		signKey:        cfg.SignKey,
-		codec:          NewCodec(),
-		alloc:          cfg.Allocator,
-		ctrl:           cfg.Controller,
-		spaceId:        cfg.SpaceId,
-		gate:           cfg.Gate,
-		warmGate:       cfg.WarmGate,
-		catalogChange:  cfg.CatalogChange,
-		afterApply:     cfg.AfterApply,
-		afterReplay:    cfg.AfterReplay,
-		applyGap:       cfg.ApplyGap,
-		onGap:          cfg.OnGap,
-		writeGate:      cfg.WriteGate,
-		plaintextSpecs: cfg.PlaintextSpecs,
-		onClose:        cfg.OnClose,
+		signKey:              cfg.SignKey,
+		codec:                NewCodec(),
+		alloc:                cfg.Allocator,
+		ctrl:                 cfg.Controller,
+		spaceId:              cfg.SpaceId,
+		gate:                 cfg.Gate,
+		warmGate:             cfg.WarmGate,
+		catalogChange:        cfg.CatalogChange,
+		afterApply:           cfg.AfterApply,
+		afterReplay:          cfg.AfterReplay,
+		applyGap:             cfg.ApplyGap,
+		onGap:                cfg.OnGap,
+		writeGate:            cfg.WriteGate,
+		plaintextSpecs:       cfg.PlaintextSpecs,
+		onClose:              cfg.OnClose,
+		accountScopedUpgrade: cfg.AccountScopedUpgrade,
 	}
 	tree, err := treeFunc(o)
 	if err != nil {
@@ -874,11 +878,16 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 
 	// Pre-validate against the controller's structural rules
 	// (dataset known, path syntax legal, record-id resolution viable).
-	// Stamp wire versions first so local writes validate at the
-	// dataset's current FormatVersion rather than legacy fv=1.
-	ch.ProtoVersion = crdt.SupportedProtoVersion
-	if fv := o.ctrl.FormatVersion(ch.Dataset); fv > 0 {
-		ch.FormatVersion = fv
+	// Barrier datasets (PreserveDataVersion) always ship in baseline
+	// wire form (p=1, fv=1) so every older release decodes them.
+	if o.ctrl != nil && o.ctrl.PreserveDataVersion(ch.Dataset) {
+		ch.ProtoVersion = 1
+		ch.FormatVersion = 1
+	} else {
+		ch.ProtoVersion = crdt.SupportedProtoVersion
+		if fv := o.ctrl.FormatVersion(ch.Dataset); fv > 0 {
+			ch.FormatVersion = fv
+		}
 	}
 	if err := o.ctrl.ValidateChange(ch); err != nil {
 		return WriteResult{}, fmt.Errorf("object: validate: %w", err)
@@ -915,6 +924,19 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 	if o.applyGap || o.ctrl.ReplayWindow() != nil {
 		if err := o.replayLocked(ctx, o.tree); err != nil {
 			return WriteResult{}, fmt.Errorf("object: catch up: %w", err)
+		}
+	}
+	if o.ctrl.HasUnsatisfiedUpgradeMarks() {
+		spaceId := o.spaceId
+		stored := 0
+		if o.accountScopedUpgrade {
+			spaceId = ""
+			stored = space.CRDTVersion + 1
+		}
+		return WriteResult{}, &space.CRDTVersionNewerError{
+			SpaceId:   spaceId,
+			Stored:    stored,
+			Supported: space.CRDTVersion,
 		}
 	}
 
@@ -1308,26 +1330,13 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 	applyPreparedSingle := func(prep preparedItem) {
 		item, nextPos := prep.item, prep.nextPos
 		if prep.decodeErr != nil {
-			if errors.Is(prep.decodeErr, ErrNonCRDTPayload) {
-				if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
-					fatalErr = fmt.Errorf("object: skip non-crdt %s: %w", item.changeId, err)
-				}
-				return
-			}
-			if errors.Is(prep.decodeErr, crdt.ErrInvalidChange) || errors.Is(prep.decodeErr, ErrEmptyPayload) {
+			if errors.Is(prep.decodeErr, crdt.ErrInvalidChange) {
 				log.Warn("skipping malformed inbound change envelope",
 					zap.String("objectId", rootId),
 					zap.String("changeId", item.changeId),
 					zap.Error(prep.decodeErr))
-				if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
-					fatalErr = fmt.Errorf("object: skip malformed %s: %w", item.changeId, err)
-				}
-				return
 			}
-			if err := o.ctrl.AdvanceCursorWithUpgradeMark(ctx, nextPos, crdt.UpgradeMark{
-				Key:     crdt.ProtoUpgradeKey,
-				Version: crdt.SupportedProtoVersion,
-			}, nil); err != nil {
+			if err := o.ctrl.AdvanceCursor(ctx, nextPos, nil); err != nil {
 				fatalErr = fmt.Errorf("object: skip decode %s: %w", item.changeId, err)
 			}
 			return
@@ -1516,26 +1525,13 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 						p := &prepared[i]
 						item, nextPos := p.item, p.nextPos
 						if p.decodeErr != nil {
-							if errors.Is(p.decodeErr, ErrNonCRDTPayload) {
-								if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); err != nil {
-									return fmt.Errorf("object: skip non-crdt %s: %w", item.changeId, err)
-								}
-								return nil
-							}
-							if errors.Is(p.decodeErr, crdt.ErrInvalidChange) || errors.Is(p.decodeErr, ErrEmptyPayload) {
+							if errors.Is(p.decodeErr, crdt.ErrInvalidChange) {
 								log.Warn("skipping malformed inbound change envelope",
 									zap.String("objectId", rootId),
 									zap.String("changeId", item.changeId),
 									zap.Error(p.decodeErr))
-								if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); err != nil {
-									return fmt.Errorf("object: skip malformed %s: %w", item.changeId, err)
-								}
-								return nil
 							}
-							if err := o.ctrl.AdvanceCursorWithUpgradeMark(stepCtx, nextPos, crdt.UpgradeMark{
-								Key:     crdt.ProtoUpgradeKey,
-								Version: crdt.SupportedProtoVersion,
-							}, nil); err != nil {
+							if err := o.ctrl.AdvanceCursor(stepCtx, nextPos, nil); err != nil {
 								return fmt.Errorf("object: skip decode %s: %w", item.changeId, err)
 							}
 							return nil

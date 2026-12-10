@@ -120,6 +120,10 @@ type SpaceIndexRecord struct {
 	// included) publishes this account's devices into the space's global
 	// p2p records.
 	P2PAdvertise bool
+
+	// UpgradeRequired mirrors per-space unsatisfied CRDT upgrade marks onto
+	// the device-local tech-space row (FieldUpgradeRequired, ScopeLocal).
+	UpgradeRequired bool
 }
 
 // IssuedInviteKey returns the custody entry for one issued-key kind,
@@ -153,6 +157,7 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		GuestKey:            v.GetString(FieldGuestKey),
 		Derived:             v.GetBool(FieldDerived),
 		P2PAdvertise:        v.Get(FieldP2PAdvertise) == nil || v.GetBool(FieldP2PAdvertise),
+		UpgradeRequired:     v.GetBool(FieldUpgradeRequired),
 		// The stamp is a TypeDateTime instant; rows written before that
 		// carried epoch seconds and read the old way until the re-index
 		// reaches them (anyencx.StampSeconds handles both).

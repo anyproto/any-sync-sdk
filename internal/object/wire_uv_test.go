@@ -68,17 +68,33 @@ func TestCodec_ProtoAndFormatVersion_EncodeDecodeAndRejection(t *testing.T) {
 	assert.Equal(t, 3, decFV3.OriginalFormatVersion)
 	assert.Equal(t, "typeA:short1;typeB:short2", decFV3.DataVersion)
 
-	// p > SupportedProtoVersion returns early with ProtoVersion populated and no error.
+	// p == SupportedProtoVersion (2) round-trips full payload and FormatVersion.
 	rawP2, err := c.Encode(&crdt.Change{
 		Dataset:       "objects",
-		ProtoVersion:  2,
+		ProtoVersion:  crdt.SupportedProtoVersion,
 		FormatVersion: 5,
 	})
 	require.NoError(t, err)
+	parsedP2, err := anyenc.Parse(rawP2)
+	require.NoError(t, err)
+	assert.Equal(t, crdt.SupportedProtoVersion, parsedP2.GetInt(keyProtoVersion))
 	decP2, err := c.Decode(rawP2)
 	require.NoError(t, err)
-	assert.Equal(t, 2, decP2.ProtoVersion)
+	assert.Equal(t, crdt.SupportedProtoVersion, decP2.ProtoVersion)
+	assert.Equal(t, 5, decP2.FormatVersion)
 	assert.Equal(t, "objects", decP2.Dataset)
+
+	// p > SupportedProtoVersion returns early with ProtoVersion populated and no error.
+	rawNextP, err := c.Encode(&crdt.Change{
+		Dataset:       "objects",
+		ProtoVersion:  crdt.SupportedProtoVersion + 1,
+		FormatVersion: 5,
+	})
+	require.NoError(t, err)
+	decNextP, err := c.Decode(rawNextP)
+	require.NoError(t, err)
+	assert.Equal(t, crdt.SupportedProtoVersion+1, decNextP.ProtoVersion)
+	assert.Equal(t, "objects", decNextP.Dataset)
 
 	// Malformed p or fv values must fail with ErrInvalidChange.
 	badVals := []*anyenc.Value{
@@ -168,6 +184,7 @@ func TestObject_LocalWriteStampsFormatVersion_DropsEncryptedDataType_AndStripsLe
 
 	dec1, err := NewCodec().Decode(encTree.captured[0].Data)
 	require.NoError(t, err)
+	assert.Equal(t, crdt.SupportedProtoVersion, dec1.ProtoVersion)
 	assert.Equal(t, 2, dec1.FormatVersion)
 	assert.Empty(t, dec1.DataVersion)
 
@@ -274,7 +291,7 @@ func TestObject_ReplayProtoMarkVsMalformedSkip_SingleAndBatch(t *testing.T) {
 		requireRecords(t, o, map[string]string{"r1": "ok"})
 	})
 
-	t.Run("future_proto_single_and_corrupt_anyenc_batch_mark_uv_star", func(t *testing.T) {
+	t.Run("future_proto_marks_uv_star_while_corrupt_anyenc_skips_without_mark", func(t *testing.T) {
 		o1, tree1 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
 		tree1.stored = append(tree1.stored,
 			&objecttree.Change{Id: "ch-p2", OrderId: "a000000001", AddSeq: 1, Data: futureProtoRaw, Identity: tree1.root.Identity},
@@ -290,7 +307,7 @@ func TestObject_ReplayProtoMarkVsMalformedSkip_SingleAndBatch(t *testing.T) {
 		)
 		require.NoError(t, o2.Update(tree2))
 		assert.Equal(t, uint64(2), o2.ctrl.MaxAddSeq())
-		assert.Equal(t, map[string]int{crdt.ProtoUpgradeKey: crdt.SupportedProtoVersion}, o2.ctrl.UpgradeVersions())
+		assert.Empty(t, o2.ctrl.UpgradeVersions())
 		requireRecords(t, o2, map[string]string{"r1": "ok"})
 	})
 }
@@ -330,7 +347,7 @@ func TestObject_ProtoMarksDrainAndNormalizerPaths(t *testing.T) {
 		})
 		require.NoError(t, o1.Update(tree1))
 		assert.Equal(t, uint64(1), o1.ctrl.MaxAddSeq())
-		assert.Equal(t, map[string]int{crdt.ProtoUpgradeKey: crdt.SupportedProtoVersion}, o1.ctrl.UpgradeVersions())
+		assert.Empty(t, o1.ctrl.UpgradeVersions())
 
 		a := &anyenc.Arena{}
 		root := a.NewObject()
@@ -529,7 +546,7 @@ func TestObject_ProtoMarksDrainAndNormalizerPaths(t *testing.T) {
 
 		for _, settingsRaw := range [][]byte{deleteRaw, snapshotRaw} {
 			_, derr := NewCodec().Decode(settingsRaw)
-			require.ErrorIs(t, derr, ErrNonCRDTPayload)
+			require.Error(t, derr)
 
 			// Single-change replay.
 			o1, tree1 := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})

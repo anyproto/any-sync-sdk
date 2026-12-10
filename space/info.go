@@ -103,6 +103,10 @@ type SpaceInfo struct {
 	// the account's discovery record either way. Synced account-wide;
 	// written via Space.SetP2PAdvertise.
 	P2PAdvertise bool
+	// UpgradeRequired reports whether this device observed changes in the
+	// space written by a newer SDK version; synced writes in the space fail
+	// with ErrCRDTVersionNewer until this device's SDK is upgraded.
+	UpgradeRequired bool
 }
 
 // PushKeys is the per-space key material a push RECEIVER needs,

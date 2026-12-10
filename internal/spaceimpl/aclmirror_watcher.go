@@ -100,6 +100,10 @@ func newAclMirrorWatcher(s *Service, spaceId string) *aclMirrorWatcher {
 // Non-blocking by construction. An external kick means fresh ACL
 // state, so it also resets the failed-pass retry budget.
 func (w *aclMirrorWatcher) UpdateAcl(list.AclList) {
+	w.resetAndKick()
+}
+
+func (w *aclMirrorWatcher) resetAndKick() {
 	w.retryMu.Lock()
 	w.attempts = 0
 	w.retryMu.Unlock()
@@ -188,6 +192,9 @@ func (w *aclMirrorWatcher) mirror() bool {
 	}
 
 	done := true
+	if !w.mirrorUpgradeRequired(ctx, cur) {
+		done = false
+	}
 	role, roleErr := w.s.ownRole(ctx, w.id)
 	if roleErr != nil {
 		aclMirrorLog.Debug("mirror own role failed", zap.String("spaceId", w.id), zap.Error(roleErr))
@@ -267,6 +274,22 @@ func (w *aclMirrorWatcher) mirrorOwnRole(ctx context.Context, cur techspace.Spac
 	}
 	if _, err := w.s.tsp.SetOwnRole(ctx, w.id, role); err != nil {
 		aclMirrorLog.Warn("mirror own role write failed", zap.String("spaceId", w.id), zap.Error(err))
+		return false
+	}
+	return true
+}
+
+func (w *aclMirrorWatcher) mirrorUpgradeRequired(ctx context.Context, cur techspace.SpaceIndexRecord) bool {
+	st := w.s.peekStore(w.id)
+	if st == nil {
+		return true
+	}
+	want := st.UpgradeRequired()
+	if cur.UpgradeRequired == want {
+		return true
+	}
+	if _, err := w.s.tsp.SetUpgradeRequired(ctx, w.id, want); err != nil {
+		aclMirrorLog.Warn("mirror upgradeRequired write failed", zap.String("spaceId", w.id), zap.Error(err))
 		return false
 	}
 	return true

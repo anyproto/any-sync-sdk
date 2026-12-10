@@ -99,7 +99,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			s.releaseHistoryHandle(objectId)
 			s.stampPending.Delete(objectId)
 		},
-		ApplyGap: wasGapped,
+		AccountScopedUpgrade: s.accountScopedUpgrade,
+		ApplyGap:             wasGapped,
 		OnGap: func(gap bool) {
 			if s.gaps == nil {
 				return
@@ -384,6 +385,7 @@ func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Contr
 		return nil, err
 	}
 	ctrl.SetSpaceId(s.spaceId)
+	ctrl.SetUpgradeHook(s.onObjectUpgradeMark)
 	ctrl.SetApplySeqAllocator(s.applySeqs)
 	ctrl.SetApplyHook(s.composedApplyHook(ctrl))
 	if s.engine != nil {

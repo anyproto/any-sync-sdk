@@ -95,7 +95,11 @@ func (s *spaceImpl) Info() space.SpaceInfo {
 	rec, ok := s.tsp.Get(ctx, s.id)
 	if !ok {
 		// the row is the only carrier of the switch; without it the default holds
-		return space.SpaceInfo{Id: s.id, P2PAdvertise: true}
+		return space.SpaceInfo{
+			Id:              s.id,
+			P2PAdvertise:    true,
+			UpgradeRequired: s.store != nil && s.store.UpgradeRequired(),
+		}
 	}
 	info := s.parent.recordToInfo(ctx, rec)
 	if (info.Status == space.StatusJoining || rec.JoinEnded()) && s.localIdentityActive(ctx) {

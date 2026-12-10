@@ -11,9 +11,9 @@ an older SDK from writing to an account a newer one has already shaped.
 |---|---|---|---|
 | `HandlerVersion` | dataset registration, this device only | the object's `_meta.hv` (touched datasets only) | wipe and replay the object |
 | `FormatVersion` (`fv`) | dataset wire format (`>= 1`) | the change (`fv >= 2`; omitted = 1) + `_meta.uv` | outdated peer applies known ops and records `uv[dataset] = supportedFV`; post-update `FormatVersion > uv[dataset]` wipes and replays the object |
-| `ProtoVersion` (`p`) | CRDT wire envelope / codec (`>= 1`) | the change (`p >= 2`; omitted = 1) + `_meta.uv["*"]` | outdated peer skips undecodable / newer-`p` change in-tx and records `uv["*"] = SupportedProtoVersion`; post-update rebuild replays the object |
+| `ProtoVersion` (`p`) | CRDT wire envelope / codec (`>= 1`) | the change (`p >= 2`; omitted = 1) + `_meta.uv["*"]` | outdated peer skips newer-`p` change in-tx and records `uv["*"] = SupportedProtoVersion`; post-update rebuild replays the object |
 | `SchemaRev` | runtime dataset registration | the registration | evict and rebuild the controller, no replay |
-| `DataVersion` (`v`) | runtime schema refs (`<typeId>:<shortId>[;...]`) | the change (omitted when none, except `PreserveDataVersion` barrier datasets like `crdtVersion`) | a peer parks the change in `_detached` until it has the referenced schema definitions |
+| `DataVersion` (`v`) | runtime schema refs (`<typeId>:<shortId>[;...]`) | the change (omitted when none, except `PreserveDataVersion` barrier datasets like `crdtVersion`, which always ship in baseline wire form keeping `v` and omitting `p` and `fv`) | a peer parks the change in `_detached` until it has the referenced schema definitions |
 | `space.CRDTVersion` | account | a tech-space system record | `Open` refuses; at runtime the account turns read-only |
 
 `Space.Reindex(ctx, objectId)` forces a whole-object rebuild under `tree.Lock`, and `Space.Health(ctx)` / `Space.ObjectHealth(ctx, objectId)` expose unsatisfied `_meta.uv` marks alongside parked `_detached` counts read-only.
@@ -181,6 +181,36 @@ Bump `space.CRDTVersion` when a release writes data the previous release
 cannot read or would corrupt by writing: a storage-model change, not a
 handler-logic fix (that is `HandlerVersion`). The gate protects only
 releases that carry it.
+
+## Per-space inbound wire gate
+
+Shared and 1-1 spaces cross accounts, so an older SDK can observe changes
+authored by a collaborator on a newer release without the account's own
+`crdtVersion` moving. Every CRDT wire envelope stays an `anyenc` object
+carrying `p` (omitted when 1), so `p` is the sole forward protocol signal;
+bytes that fail to parse as an `anyenc` object (corrupt payloads, settings
+protobuf records) skip without recording an upgrade mark so a malformed
+change cannot permanently lock a space.
+
+When an inbound or drained `anyenc` change carries an explicit newer wire
+signal (`p > SupportedProtoVersion` or `fv > SupportedFormatVersion`), the
+older SDK skips the change, records the unsatisfied version mark (`_meta.uv`)
+on both the object's `_meta` row and the device-local `space:<id>` `_meta`
+row, mirrors `upgradeRequired` (`ScopeLocal`) onto the space's tech-space
+row (`SpaceInfo.UpgradeRequired`), and refuses synced writes in that space
+with `space.ErrCRDTVersionNewer` (`CRDTVersionNewerError.SpaceId` set) while
+leaving untouched spaces writable. Upgrading to a release that satisfies the
+recorded marks clears `upgradeRequired` and unlocks the space automatically.
+
+- **Residual writer risk.** An authorized writer who deliberately authors a
+  reachable `anyenc` envelope with an unreachable `p` (e.g. `p: 99`) locks
+  that space read-only for every replica until a build supporting `p` exists.
+- **Nesting depth.** Local writes cap combined path and payload nesting at
+  `MaxLocalNestingDepth` (64). Inbound replay enforces only `any-store`'s
+  511-level storage ceiling (classified as `crdt.ErrInvalidChange` with full
+  transaction/savepoint rollback); releases whose internal `_ver` metadata
+  layout differs (such as hashed `_ver` nodes on declared arrays) can differ
+  by a couple of levels near the 511 ceiling, well above the 64 local cap.
 
 ## Source files
 

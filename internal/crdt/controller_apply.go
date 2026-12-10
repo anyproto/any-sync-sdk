@@ -92,10 +92,22 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		return ch.ApplySeq
 	}
 
+	var (
+		subSp anystore.WriteTx
+		opCtx = txCtx
+	)
+	if c.inBatch {
+		subSp, err = c.db.WriteTx(txCtx)
+		if err != nil {
+			return res, false, fmt.Errorf("crdt: begin step apply savepoint: %w", err)
+		}
+		opCtx = subSp.Context()
+	}
+
 	var touchedBuf [4]string
 	touched := touchedBuf[:1]
 	touched[0] = ch.Dataset
-	touched, anyStoredWrite, err := c.applyRecordsInTx(txCtx, touched, applyRecordsIn{
+	touched, anyStoredWrite, err := c.applyRecordsInTx(opCtx, touched, applyRecordsIn{
 		coll:         prep.coll,
 		handler:      prep.handler,
 		ch:           &ch,
@@ -105,9 +117,15 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		opIndices:    opIndices,
 	}, &res)
 	if err != nil {
+		if subSp != nil {
+			_ = subSp.Rollback()
+		}
+		if isStorageDepthErr(err) {
+			return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, err)
+		}
 		return res, false, err
 	}
-	if err := c.runPostApplyHooksInTx(txCtx, postApplyIn{
+	if err := c.runPostApplyHooksInTx(opCtx, postApplyIn{
 		ch:             &ch,
 		origCh:         origCh,
 		ensureSeq:      ensureSeq,
@@ -117,7 +135,19 @@ func (c *Controller) ApplyChangeWithOptions(ctx context.Context, ch Change, opts
 		anyStoredWrite: anyStoredWrite,
 		keepReindex:    opts.KeepReindexLocal,
 	}, &res); err != nil {
+		if subSp != nil {
+			_ = subSp.Rollback()
+		}
+		if isStorageDepthErr(err) {
+			return res, false, fmt.Errorf("%w: %w", ErrInvalidChange, err)
+		}
 		return res, false, err
+	}
+	if subSp != nil {
+		if err := subSp.Commit(); err != nil {
+			_ = subSp.Rollback()
+			return res, false, err
+		}
 	}
 	newMaxAddSeq, nextWin, err := c.resolveNextCursor(ch, prep.route, opts)
 	if err != nil {
@@ -503,6 +533,9 @@ func (c *Controller) commitChangeMeta(txCtx context.Context, touched []string, i
 			if err != nil {
 				return false, fmt.Errorf("crdt: persist meta: %w", err)
 			}
+			if err := c.recordSpaceUnsatisfiedInTx(txCtx, uvMarks); err != nil {
+				return false, fmt.Errorf("crdt: persist space upgrade mark: %w", err)
+			}
 		}
 		if err := in.tx.Commit(); err != nil {
 			return true, fmt.Errorf("crdt: commit: %w", err)
@@ -510,6 +543,7 @@ func (c *Controller) commitChangeMeta(txCtx context.Context, touched []string, i
 		c.touchedVersions = nextHV
 		if needUVMark {
 			c.recordUpgradeMark(in.dataset, in.regFV)
+			c.notifyUnsatisfiedUpgrade()
 		}
 	} else {
 		for _, ds := range touched {

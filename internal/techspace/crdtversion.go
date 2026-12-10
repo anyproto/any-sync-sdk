@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 
@@ -55,7 +56,8 @@ func CRDTVersionSchema() schema.Dataset {
 // service's hook for noticing a newer mark arriving through sync. It
 // never influences the verdict, so replicas stay deterministic.
 type CRDTVersionHandler struct {
-	OnVersion func(version int)
+	OnVersion   func(version int)
+	OnOutranked func(orderId crdt.VersionId)
 }
 
 func (CRDTVersionHandler) Init(_ context.Context) error { return nil }
@@ -94,6 +96,10 @@ func (h CRDTVersionHandler) BeforeModify(ctx *crdt.ChangeCtx, rec *crdt.RecordCh
 	}
 	if ctx != nil && ctx.Before != nil {
 		if cur := int(ctx.Before.GetFloat64(FieldCRDTVersion)); v < cur {
+			if h.OnOutranked != nil && ctx.Change != nil &&
+				ctx.Change.VersionId > crdt.GetRecordVersion(ctx.Before, FieldCRDTVersion) {
+				h.OnOutranked(ctx.Change.VersionId)
+			}
 			return fmt.Errorf("%w: crdtVersion: version %d is below the stored %d — the mark never decreases", crdt.ErrValidation, v, cur)
 		}
 	}
@@ -166,7 +172,51 @@ func crdtVersionVerdict(stored, supported int) (write bool, err error) {
 // crdtVersionHandler is the handler instance wired into this service's
 // store: admitted versions feed onCRDTVersion.
 func (s *Service) crdtVersionHandler() CRDTVersionHandler {
-	return CRDTVersionHandler{OnVersion: s.onCRDTVersion}
+	return CRDTVersionHandler{
+		OnVersion:   s.onCRDTVersion,
+		OnOutranked: s.onCRDTVersionOutranked,
+	}
+}
+
+func (s *Service) onCRDTVersionOutranked(orderId crdt.VersionId) {
+	if s.crdtVersionMB != nil {
+		_ = s.crdtVersionMB.TryAdd(orderId)
+	}
+}
+
+func (s *Service) runCRDTVersionReassert() {
+	defer close(s.crdtVersionDone)
+	for {
+		batch, err := s.crdtVersionMB.Wait(s.crdtVersionCtx)
+		if err != nil {
+			return
+		}
+		if len(batch) > 0 {
+			if maxOrder := slices.Max(batch); maxOrder != "" {
+				s.reassertCRDTVersion(s.crdtVersionCtx, maxOrder)
+			}
+		}
+	}
+}
+
+func (s *Service) reassertCRDTVersion(ctx context.Context, minOrder crdt.VersionId) {
+	if !s.open.Load() || s.CRDTVersion().Newer {
+		return
+	}
+	obj, err := s.indexObj(ctx)
+	if err != nil {
+		return
+	}
+	v := obj.Controller().Get(ctx, CRDTVersionDataset, CRDTVersionRecordId)
+	if v != nil && v.Get("_deletedAt") == nil {
+		if int(v.GetFloat64(FieldCRDTVersion)) > space.CRDTVersion {
+			return
+		}
+		if crdt.GetRecordVersion(v, FieldCRDTVersion) > minOrder {
+			return
+		}
+	}
+	_, _ = obj.LocalWrite(ctx, newCRDTVersionWriteChange(space.CRDTVersion))
 }
 
 // onCRDTVersion records the highest version any applied change
@@ -211,6 +261,12 @@ func (s *Service) EnsureCRDTVersion(ctx context.Context) error {
 		return fmt.Errorf("techspace: read crdt version: %w", err)
 	}
 	s.onCRDTVersion(stored)
+	if s.store != nil && s.store.UpgradeRequired() {
+		if stored <= space.CRDTVersion {
+			stored = space.CRDTVersion + 1
+		}
+		return &space.CRDTVersionNewerError{Stored: stored, Supported: space.CRDTVersion}
+	}
 	write, err := crdtVersionVerdict(stored, space.CRDTVersion)
 	if err != nil {
 		return err
@@ -251,10 +307,17 @@ func newCRDTVersionWriteChange(version int) crdt.Change {
 // newer, which is the read-only state.
 func (s *Service) CRDTVersion() space.CRDTVersionState {
 	stored := int(s.crdtVersionSeen.Load())
+	newer := stored > space.CRDTVersion
+	if s.store != nil && s.store.UpgradeRequired() {
+		newer = true
+		if stored <= space.CRDTVersion {
+			stored = space.CRDTVersion + 1
+		}
+	}
 	return space.CRDTVersionState{
 		Supported: space.CRDTVersion,
 		Stored:    stored,
-		Newer:     stored > space.CRDTVersion,
+		Newer:     newer,
 	}
 }
 

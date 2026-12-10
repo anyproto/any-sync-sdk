@@ -15,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/cheggaaa/mb/v3"
 
 	"github.com/anyproto/any-sync-sdk/internal/accountvalues"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
@@ -69,7 +70,11 @@ type Service struct {
 	// crdtVersionSeen is the highest CRDT version mark this replica has
 	// applied (crdtversion.go); above space.CRDTVersion the account is
 	// read-only.
-	crdtVersionSeen atomic.Int64
+	crdtVersionSeen   atomic.Int64
+	crdtVersionMB     *mb.MB[crdt.VersionId]
+	crdtVersionCtx    context.Context
+	crdtVersionCancel context.CancelFunc
+	crdtVersionDone   chan struct{}
 }
 
 // TechSpaceType is the on-the-wire SpaceType stamped into the
@@ -172,23 +177,30 @@ func (s *Service) Open(ctx context.Context) error {
 	}, nil); derr == nil {
 		bundleIndexId = idxRoot.Id
 	}
+	s.crdtVersionMB = mb.New[crdt.VersionId](64)
+	s.crdtVersionCtx, s.crdtVersionCancel = context.WithCancel(context.Background())
+	s.crdtVersionDone = make(chan struct{})
 	s.store = spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:             s.app,
-		DB:              s.db,
-		SignKey:         keys.SignKey,
-		SpaceId:         s.spaceId,
-		Alloc:           object.NewVersionAllocator(""),
-		SystemDatasets:  s.systemDatasets(),
-		DisableHistory:  true,
-		DatasetVersions: s.datasetVersions,
-		BundleIndexId:   bundleIndexId,
-		Sweeper:         s.sweeper,
+		App:                  s.app,
+		DB:                   s.db,
+		SignKey:              keys.SignKey,
+		SpaceId:              s.spaceId,
+		Alloc:                object.NewVersionAllocator(""),
+		SystemDatasets:       s.systemDatasets(),
+		DisableHistory:       true,
+		AccountScopedUpgrade: true,
+		DatasetVersions:      s.datasetVersions,
+		BundleIndexId:        bundleIndexId,
+		Sweeper:              s.sweeper,
 	})
 	s.store.StartReindexSweep()
 	// The CRDT version mark gates every user-authored synced write on
 	// this store too — the same account-wide gate spaceimpl installs
 	// on the regular spaces (WriteGate).
 	s.store.SetGlobalGate(s.WriteGate)
+	if err := s.store.InitUpgradeGate(ctx); err != nil {
+		return fmt.Errorf("techspace: init upgrade gate: %w", err)
+	}
 	// Gate is on: rows parked for a dataset that registers later (a
 	// bundle root's declarations) drain on first touch after restart.
 	s.store.NotifyDrainer(types.DataVersionPair{})
@@ -207,6 +219,7 @@ func (s *Service) Open(ctx context.Context) error {
 	s.indexId = obj.Id()
 
 	s.open.Store(true)
+	go s.runCRDTVersionReassert()
 	return nil
 }
 
@@ -446,6 +459,30 @@ func (s *Service) SetPushKeys(ctx context.Context, spaceId string, keys space.Pu
 func (s *Service) SetOwnRole(ctx context.Context, spaceId string, role space.Permission) (object.WriteResult, error) {
 	return s.setRowField(ctx, spaceId, FieldOwnRole, true, func(a *anyenc.Arena) *anyenc.Value {
 		return a.NewString(role.String())
+	})
+}
+
+// SetUpgradeRequired mirrors per-space CRDT upgrade-required state onto the device-local tech-space row, unsetting the field when false.
+func (s *Service) SetUpgradeRequired(ctx context.Context, spaceId string, required bool) (object.WriteResult, error) {
+	if required {
+		return s.setRowField(ctx, spaceId, FieldUpgradeRequired, true, func(a *anyenc.Arena) *anyenc.Value {
+			return a.NewTrue()
+		})
+	}
+	if !s.open.Load() {
+		return object.WriteResult{}, errors.New("techspace: service not open")
+	}
+	obj, err := s.indexObj(ctx)
+	if err != nil {
+		return object.WriteResult{}, err
+	}
+	return obj.LocalSet(ctx, crdt.Change{
+		Dataset:     SpaceIndexDataset,
+		DataVersion: HandlerVersion,
+		Records: []crdt.RecordChange{{
+			Id:  spaceId,
+			Ops: []crdt.Op{{Type: crdt.OpUnset, Path: []string{FieldUpgradeRequired}}},
+		}},
 	})
 }
 
@@ -1003,6 +1040,15 @@ var _ space.Indexer = (*Service)(nil)
 // space cleanup happens via the App's space cache on its own schedule.
 func (s *Service) Close(_ context.Context) error {
 	s.open.Store(false)
+	if s.crdtVersionCancel != nil {
+		s.crdtVersionCancel()
+	}
+	if s.crdtVersionMB != nil {
+		_ = s.crdtVersionMB.Close()
+	}
+	if s.crdtVersionDone != nil {
+		<-s.crdtVersionDone
+	}
 	if s.store != nil {
 		_ = s.store.Close()
 	}

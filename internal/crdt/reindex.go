@@ -735,6 +735,7 @@ func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf
 	c.staleDatasets = nil
 	c.touchedVersions = make(map[string]int)
 	c.upgradeVersions = make(map[string]int)
+	c.hasUnsatisfiedUV = false
 	c.reindexPending = true
 	c.reindexWiped = false
 	c.reindexLeaves = clean

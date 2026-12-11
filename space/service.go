@@ -28,6 +28,14 @@ var ErrSpaceNotAccepted = errors.New("space: not accepted; not materialized")
 // writes is terminal.
 var ErrSpaceDeleted = errors.New("space: deleted")
 
+// ErrSpaceNotAvailable is returned by Service.Get for a space the
+// account holds that this device cannot open: its local storage fails
+// to open, or, with no local storage, its pull from the nodes fails
+// (with no node reachable at all the pull waits for ctx instead). Not
+// permanent: a pending account deletion can be reverted, an unpushed
+// space can arrive. The cause stays in the chain.
+var ErrSpaceNotAvailable = errors.New("space: not available on this device")
+
 // ErrReadOnlySpace rejects synced writes into a space this account
 // cannot write to: any space opened via a guest key, and any space
 // where the ACL grants a role without write permission (reader /

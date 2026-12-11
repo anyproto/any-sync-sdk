@@ -9,9 +9,9 @@ import (
 // Typed file errors — match with errors.Is, never by message.
 var (
 	// ErrFileNotAvailable — the file's content is neither local nor
-	// fetchable right now: the file is not backed up yet (the P2P rung
-	// lands later), the network advertises no public read base, or a
-	// read hit a not-yet-fetched range while offline.
+	// fetchable right now: no reachable peer holds it, and the file is
+	// not backed up yet, the network advertises no public read base, or
+	// the public read cannot reach its host or gets a 429 or 5xx.
 	ErrFileNotAvailable = errors.New("space: file content not available")
 
 	// ErrFileNotBackedUp — Offload refused: the local bytes are the

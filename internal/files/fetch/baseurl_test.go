@@ -3,8 +3,11 @@ package fetch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
+	syncnet "github.com/anyproto/any-sync/net"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,13 +63,19 @@ func TestBaseURLErrorNotCached(t *testing.T) {
 	calls := 0
 	b := NewBaseURL(st, "net1", "", func(context.Context) (string, error) {
 		calls++
-		if calls == 1 {
-			return "", errors.New("node unreachable")
+		switch calls {
+		case 1:
+			return "", fmt.Errorf("pool: %w", syncnet.ErrUnableToConnect)
+		case 2:
+			return "", errors.New("node refused")
 		}
 		return "https://cdn.example", nil
 	})
 	_, err := b(ctx)
+	require.ErrorIs(t, err, ErrNotAvailable, "a base the network cannot be asked for is not available")
+	_, err = b(ctx)
 	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNotAvailable, "a refusal is not the network being unreachable")
 	got, err := b(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "https://cdn.example", got)

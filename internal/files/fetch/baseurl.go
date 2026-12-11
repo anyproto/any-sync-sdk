@@ -43,7 +43,7 @@ func NewBaseURL(st *store.Store, networkId, override string, info func(ctx conte
 		}
 		v, err := info(ctx)
 		if err != nil {
-			return "", err // not cached: resolve again next call
+			return "", unreachable(ctx, err) // not cached: resolve again next call
 		}
 		if v != "" {
 			if err = st.SetKV(ctx, key, v); err != nil {

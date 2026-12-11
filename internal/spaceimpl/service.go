@@ -1161,10 +1161,23 @@ func (s *Service) Get(ctx context.Context, spaceId string) (space.Space, error) 
 	// load would wait for a node to pull it from.
 	if req, ok := s.derivation(spaceId); ok && !s.app.SpaceExists(spaceId) {
 		if _, _, err := s.loadDerived(ctx, req); err != nil {
-			return nil, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err)
+			return nil, loadFailed(ctx, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err))
 		}
 	}
-	return s.load(ctx, spaceId)
+	sp, err := s.load(ctx, spaceId)
+	if err != nil {
+		return nil, loadFailed(ctx, err)
+	}
+	return sp, nil
+}
+
+// loadFailed marks a failed load in Get as space.ErrSpaceNotAvailable. A
+// cancelled caller and a newer CRDT version keep their own meaning.
+func loadFailed(ctx context.Context, err error) error {
+	if ctx.Err() != nil || errors.Is(err, space.ErrCRDTVersionNewer) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", space.ErrSpaceNotAvailable, err)
 }
 
 // techHandle returns the process-wide tech-space handle.

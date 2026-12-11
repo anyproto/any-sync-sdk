@@ -170,7 +170,8 @@ Every fetched block is verified and persisted into a sparse local CAR,
 so streaming, seeking and interrupted reads accrete toward a complete
 copy. A file that is neither local, durable, nor held by a reachable
 peer fails with `ErrFileNotAvailable`, as does a read whose only source
-is a peer that stops answering.
+is a peer that stops answering, or whose public read cannot reach its
+host or gets a 429 or 5xx.
 
 A peer that fails a dial or an availability check is skipped for 5 s,
 doubling per consecutive failure up to a minute, and asked again after

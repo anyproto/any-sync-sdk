@@ -340,7 +340,9 @@ other space members.
   (`remoteStatus=deleted`), never physically removed.
 - **Validation on open.** `Spaces().Get` refuses rows the account is not
   a member of (`ErrSpaceNotAccepted`) and deleted rows
-  (`ErrSpaceDeleted`).
+  (`ErrSpaceDeleted`). A row that passes but whose space fails to load
+  (local storage that does not open, or a failed pull from the nodes) is
+  `ErrSpaceNotAvailable`, with the cause in the chain.
 
 ## any-sync reference
 

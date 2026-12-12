@@ -218,7 +218,8 @@ type Service interface {
 	// is sticky and refused with ErrSpaceDeleted before anything reaches
 	// the network. An active member joining again gets ErrAlreadyMember;
 	// an active row the network ACL no longer grants, with the account's
-	// request pending, returns to StatusJoining.
+	// request pending, returns to StatusJoining. No reachable node is
+	// ErrNetworkUnavailable.
 	Join(ctx context.Context, req JoinRequest) (Space, error)
 
 	// CancelJoin withdraws this account's pending join request for
@@ -235,8 +236,8 @@ type Service interface {
 	// the row then). A request already gone from the chain with no
 	// membership behind it — withdrawn or declined elsewhere before the
 	// marker synced — is settled here: the row is marked ended, nil. A
-	// chain that cannot be read (offline) is reported as the transport
-	// error and the row is left as it is.
+	// chain that cannot be read (offline) is ErrNetworkUnavailable and
+	// the row is left as it is.
 	CancelJoin(ctx context.Context, spaceId string) error
 
 	// JoinGuest adds a space via a guest invite (InviteKindGuest): the
@@ -654,9 +655,12 @@ var (
 	// and RevertDeletion for an account the network has never
 	// registered: it holds nothing of the account.
 	ErrAccountNotOnNetwork = errors.New("space: account is not on the network")
-	// ErrNetworkUnavailable is returned by Account().RequestDeletion
-	// and RevertDeletion when the coordinator could not be reached or
-	// did not complete the call.
+	// ErrNetworkUnavailable is returned when the network could not be
+	// reached or did not complete the call: by Account().RequestDeletion
+	// and RevertDeletion for the coordinator, and by the ACL operations,
+	// Join, CancelJoin and Delete of a joining space for the coordinator
+	// or the space's nodes. A call cut mid-way may have landed: read the
+	// state before retrying.
 	ErrNetworkUnavailable = errors.New("space: network unavailable")
 )
 

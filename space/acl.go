@@ -73,7 +73,9 @@ var (
 //
 // Permissions: callers must hold the appropriate permission for each
 // op (most ops are admin/owner-only). Failures surface as the
-// underlying any-sync error.
+// underlying any-sync error, except an identity the ACL holds no
+// account for (ErrNotFound) and a network that could not be reached
+// (ErrNetworkUnavailable).
 //
 // Scope: only RequestToJoin invites are supported. AnyoneCanJoin is
 // deferred until any-sync ships v2 of that invite type.

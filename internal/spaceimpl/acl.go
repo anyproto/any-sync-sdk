@@ -587,9 +587,9 @@ func mapNoSuchRequest(err error) error {
 	return err
 }
 
-// aclFailed gives an ACL operation's failure its typed meaning: a member
-// the ACL does not hold is space.ErrNotFound, and a failure to reach the
-// nodes or the coordinator is space.ErrNetworkUnavailable.
+// aclFailed gives an ACL operation's failure its typed meaning: any-sync's
+// no-such-account refusal is space.ErrNotFound, and a failure to reach
+// the nodes or the coordinator is space.ErrNetworkUnavailable.
 func aclFailed(ctx context.Context, err error) error {
 	if errors.Is(err, list.ErrNoSuchAccount) {
 		return fmt.Errorf("%w: %w", space.ErrNotFound, err)

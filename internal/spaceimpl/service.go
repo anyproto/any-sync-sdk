@@ -2171,12 +2171,12 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 		if !member && exists && goneInviteRow(rec) && errors.Is(err, list.ErrNoSuchInvite) {
 			res := s.resolveJoin(ctx, inv.SpaceId)
 			if res.err != nil {
-				return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+				return nil, unreachable(ctx, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err))
 			}
 			member = res.granted
 		}
 		if !member || !exists {
-			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
+			return nil, unreachable(ctx, fmt.Errorf("spaceimpl: RequestJoin: %w", err))
 		}
 		// An active row is a member asking again.
 		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
@@ -2200,7 +2200,7 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 	if aclHeadId == "" && exists && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
 		res := s.resolveJoin(ctx, inv.SpaceId)
 		if res.err != nil {
-			return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+			return nil, unreachable(ctx, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err))
 		}
 		if res.granted {
 			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
@@ -2289,7 +2289,7 @@ func (s *Service) CancelJoin(ctx context.Context, spaceId string) error {
 		if errors.Is(err, list.ErrNoSuchRecord) {
 			return s.cancelJoinWithoutRequest(ctx, spaceId)
 		}
-		return fmt.Errorf("spaceimpl: CancelJoin: %w", err)
+		return unreachable(ctx, fmt.Errorf("spaceimpl: CancelJoin: %w", err))
 	}
 	// The cancel is on the chain. A waiter holding a head would read it
 	// as a decline on its next poll and stamp the same marker; stamp it
@@ -2329,7 +2329,7 @@ func (s *Service) cancelJoinWithoutRequest(ctx context.Context, spaceId string) 
 		// Nothing was decided: the row is left as it is (the waiter or
 		// the requesting device's synced verdict settles it) and the
 		// caller sees the transport failure, not a verdict.
-		return fmt.Errorf("spaceimpl: CancelJoin: space %q: read chain: %w", spaceId, res.err)
+		return unreachable(ctx, fmt.Errorf("spaceimpl: CancelJoin: space %q: read chain: %w", spaceId, res.err))
 	case res.granted:
 		s.stopJoinWaiter(spaceId)
 		s.startJoinLoad(spaceId)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
+	syncnet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/util/crypto"
 
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
@@ -52,7 +54,8 @@ func (a *aclAPI) client(ctx context.Context) (aclclient.AclSpaceClient, error) {
 // account can re-encode the same token — Members.Invites returns it
 // on the matching row. Persist failure fails the call: the ACL invite
 // stands, but an unrecoverable token defeats the contract; re-mint.
-func (a *aclAPI) CreateInvite(ctx context.Context) (space.Invite, error) {
+func (a *aclAPI) CreateInvite(ctx context.Context) (_ space.Invite, err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return space.Invite{}, err
 	}
@@ -172,7 +175,8 @@ func isSpaceNotPushedYet(err error) bool {
 	return strings.Contains(msg, "space not exists") || strings.Contains(msg, "space does not exist")
 }
 
-func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) error {
+func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	if inviteRecordId == "" {
 		return errors.New("acl: RevokeInvite: inviteRecordId required")
 	}
@@ -187,7 +191,8 @@ func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) error 
 	return nil
 }
 
-func (a *aclAPI) RevokeAllInvites(ctx context.Context) error {
+func (a *aclAPI) RevokeAllInvites(ctx context.Context) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -226,7 +231,8 @@ func (a *aclAPI) clearStaleMemberCustody(ctx context.Context) {
 	_ = a.s.clearIssuedKey(ctx, techspace.IssuedKeyMember)
 }
 
-func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm space.Permission) error {
+func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm space.Permission) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	if requestRecordId == "" {
 		return errors.New("acl: AcceptRequest: requestRecordId required")
 	}
@@ -240,7 +246,8 @@ func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm
 	}))
 }
 
-func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
+func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	pk, err := decodeIdentity(identity)
 	if err != nil {
 		return err
@@ -252,7 +259,8 @@ func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
 	return mapNoSuchRequest(cl.DeclineRequest(ctx, pk))
 }
 
-func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) error {
+func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	if len(changes) == 0 {
 		return errors.New("acl: ChangePermissions: empty changes")
 	}
@@ -274,7 +282,8 @@ func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.Permissi
 	return cl.ChangePermissions(ctx, list.PermissionChangesPayload{Changes: out})
 }
 
-func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) error {
+func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	if len(identities) == 0 {
 		return errors.New("acl: RemoveAccounts: empty identities")
 	}
@@ -300,7 +309,8 @@ func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) error 
 	})
 }
 
-func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) error {
+func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	if len(accounts) == 0 {
 		return errors.New("acl: AddAccounts: empty accounts")
 	}
@@ -356,7 +366,8 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	return nil
 }
 
-func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerPerm space.Permission) error {
+func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerPerm space.Permission) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	pk, err := decodeIdentity(newOwner)
 	if err != nil {
 		return err
@@ -368,7 +379,8 @@ func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerP
 	return cl.OwnershipChange(ctx, pk, toAclPermissions(oldOwnerPerm))
 }
 
-func (a *aclAPI) RequestSelfRemove(ctx context.Context) error {
+func (a *aclAPI) RequestSelfRemove(ctx context.Context) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -376,7 +388,8 @@ func (a *aclAPI) RequestSelfRemove(ctx context.Context) error {
 	return cl.RequestSelfRemove(ctx)
 }
 
-func (a *aclAPI) CancelJoinRequest(ctx context.Context) error {
+func (a *aclAPI) CancelJoinRequest(ctx context.Context) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -412,7 +425,8 @@ func (a *aclAPI) requireOwner(ctx context.Context, op string) error {
 // an orphaned guest identity would survive every future revocation:
 // RemoveAccounts re-encrypts the rotated key for remaining members,
 // guests included.
-func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
+func (a *aclAPI) CreateGuestKey(ctx context.Context) (_ space.Invite, err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	if err := a.requireOwner(ctx, "CreateGuestKey"); err != nil {
 		return space.Invite{}, err
 	}
@@ -462,7 +476,8 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
 // or orphaned — public access must end regardless of which device
 // minted what), rotating the read key, and clears the owner-side
 // custody — see space.ACL.RevokeGuestKey.
-func (a *aclAPI) RevokeGuestKey(ctx context.Context) error {
+func (a *aclAPI) RevokeGuestKey(ctx context.Context) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	if err := a.requireOwner(ctx, "RevokeGuestKey"); err != nil {
 		return err
 	}
@@ -530,7 +545,8 @@ func (a *aclAPI) removeAllGuestIdentities(ctx context.Context) error {
 	return nil
 }
 
-func (a *aclAPI) StopSharing(ctx context.Context) error {
+func (a *aclAPI) StopSharing(ctx context.Context) (err error) {
+	defer func() { err = aclFailed(ctx, err) }()
 	change, err := newReadKeyChange()
 	if err != nil {
 		return err
@@ -569,6 +585,33 @@ func mapNoSuchRequest(err error) error {
 		return fmt.Errorf("%w: %w", space.ErrAclRecordNotFound, err)
 	}
 	return err
+}
+
+// aclFailed gives an ACL operation's failure its typed meaning: any-sync's
+// no-such-account refusal is space.ErrNotFound, and a failure to reach
+// the nodes or the coordinator is space.ErrNetworkUnavailable.
+func aclFailed(ctx context.Context, err error) error {
+	if errors.Is(err, list.ErrNoSuchAccount) {
+		return fmt.Errorf("%w: %w", space.ErrNotFound, err)
+	}
+	return unreachable(ctx, err)
+}
+
+// unreachable marks a failure to reach the nodes or the coordinator as
+// space.ErrNetworkUnavailable. A cancelled caller and any other failure,
+// a node's refusal included, keep their own error.
+func unreachable(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil || !networkFailure(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", space.ErrNetworkUnavailable, err)
+}
+
+// networkFailure reports no node answering a dial, or a transport error
+// such as a timeout or a connection cut mid-call (net.ErrClosed).
+func networkFailure(err error) bool {
+	var ne net.Error
+	return errors.Is(err, syncnet.ErrUnableToConnect) || errors.As(err, &ne)
 }
 
 // decodeIdentity parses the SDK-facing identity string (StrKey account

@@ -184,6 +184,7 @@ A child the coordinator refuses to sign stays a local space: `Status` is
 | `RefusalParentInvalid` | `parent_invalid` | The parent is not an organization. | Nothing |
 | `RefusalParentPermissionDenied` | `parent_permission_denied` | The account is below Writer in the parent. | A role of Writer or above in the parent |
 | `RefusalChildLimitReached` | `child_limit_reached` | The parent's Owner is at its child spaces limit. | A higher limit of that account, or fewer children |
+| `RefusalSpaceLimitReached` | `space_limit_reached` | The account that pushes the child is at the network's limit of spaces for one account. | Fewer spaces of that account, or a higher limit |
 
 One more value is set on a deleted space, not on a child:
 `RefusalHasChildren` (`has_children`), see *Deleting a parent*.
@@ -222,7 +223,8 @@ err := sdk.Spaces().RetryPush(ctx, childId)
 | Result | Meaning |
 |---|---|
 | `nil` | Signed. `Refusal` is cleared and the space is pushed to the nodes in the background. |
-| `ErrParentSpaceNotAvailable`, `ErrParentSpaceDeleted`, `ErrParentSpaceInvalid`, `ErrParentPermissionDenied`, `ErrChildSpacesLimitReached` | Refused again. `Refusal` names that check. |
+| `ErrParentSpaceNotAvailable`, `ErrParentSpaceDeleted`, `ErrParentSpaceInvalid`, `ErrParentPermissionDenied`, `ErrChildSpacesLimitReached`, `ErrCoordinatorLimitReached` | Refused again. `Refusal` names that check; `ErrCoordinatorLimitReached` is the error of `RefusalSpaceLimitReached`. |
+| `ErrAccountDeleted` | The coordinator signs nothing for an account that is deleted or whose deletion is pending. No refusal is recorded. |
 | `ErrParentSpaceNotAvailable` with `Refusal` unchanged | The row of the parent shows the account as its Owner, or no role, and no tree node holds the parent: the call asked the nodes for it, and they answered that they miss it. The coordinator was not asked; the SDK asks when a node holds the parent. |
 | `ErrOffline` | The coordinator could not be reached, or a node was out of reach or gave no answer about such a parent. Nothing changed. |
 | `ErrNotChildSpace` | The space is not a child. |
@@ -233,8 +235,8 @@ A refused child is shared with nobody: no node holds it. On it
 and, when it does not know the child, return the error of the recorded
 refusal with no wait, the one `RetryPush` returns for it:
 `ErrParentSpaceNotAvailable`, `ErrParentSpaceDeleted`,
-`ErrParentSpaceInvalid`, `ErrParentPermissionDenied` or
-`ErrChildSpacesLimitReached`. When the
+`ErrParentSpaceInvalid`, `ErrParentPermissionDenied`,
+`ErrChildSpacesLimitReached` or `ErrCoordinatorLimitReached`. When the
 coordinator knows the child the calls go on, whatever the row still
 reads; offline they fail as on any space.
 

@@ -64,6 +64,11 @@ var (
 	// record that gives permissions to an account that had none or
 	// adds an invite. It admits removals, key changes, ownership
 	// changes, and the joiner's Join and CancelJoin.
+	//
+	// It is also the refusal to sign a child space for an account at
+	// the network's limit of spaces for one account
+	// (RefusalSpaceLimitReached): Service.RetryPush returns it, and
+	// CreateInvite and AddAccounts on a child refused that way.
 	ErrCoordinatorLimitReached = coordinatorproto.ErrSpaceLimitReached
 
 	// ErrCoordinatorSpaceDeleted is the coordinator refusing an ACL
@@ -96,7 +101,8 @@ var (
 // (SpaceInfo.Refusal) is not waited for: CreateInvite and AddAccounts
 // return the error of that refusal, one of ErrParentSpaceNotAvailable,
 // ErrParentSpaceDeleted, ErrParentSpaceInvalid,
-// ErrParentPermissionDenied and ErrChildSpacesLimitReached.
+// ErrParentPermissionDenied, ErrChildSpacesLimitReached and
+// ErrCoordinatorLimitReached.
 //
 // The caller's context bounds that wait and nothing after it: once the
 // wait is over, the caller's deadline does not cut the three calls.

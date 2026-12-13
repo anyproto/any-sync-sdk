@@ -262,9 +262,11 @@ type Service interface {
 	// is pushed to the nodes in the background. One of
 	// ErrParentSpaceNotAvailable, ErrParentSpaceDeleted,
 	// ErrParentSpaceInvalid, ErrParentPermissionDenied,
-	// ErrChildSpacesLimitReached: it refused again, and
-	// SpaceInfo.Refusal names that check. ErrOffline: it could not be
-	// reached and nothing changed.
+	// ErrChildSpacesLimitReached, ErrCoordinatorLimitReached: it
+	// refused again, and SpaceInfo.Refusal names that check.
+	// ErrAccountDeleted: it signs nothing for an account that is
+	// deleted or whose deletion is pending, and no refusal is recorded.
+	// ErrOffline: it could not be reached and nothing changed.
 	// ErrParentSpaceNotAvailable with no refusal recorded: the parent is
 	// the account's own, or not stored on this device, and no tree node
 	// holds it: the call asked the nodes for it, they answered that
@@ -915,7 +917,9 @@ var (
 	// Account().RevertDeletion when no deletion is pending.
 	ErrAccountDeletionNotPending = errors.New("space: account deletion is not pending")
 	// ErrAccountDeleted is returned by Account().RequestDeletion and
-	// RevertDeletion once the network has deleted the account.
+	// RevertDeletion once the network has deleted the account, and by
+	// Service.RetryPush when the coordinator signs nothing for the
+	// account: it is deleted, or its deletion is pending.
 	ErrAccountDeleted = errors.New("space: account is deleted")
 	// ErrAccountNotOnNetwork is returned by Account().RequestDeletion
 	// and RevertDeletion for an account the network has never

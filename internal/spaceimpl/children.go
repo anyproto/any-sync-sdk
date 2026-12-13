@@ -128,6 +128,8 @@ func refusalErr(refusal space.Refusal) error {
 		return space.ErrChildSpacesLimitReached
 	case space.RefusalParentDeleted:
 		return space.ErrParentSpaceDeleted
+	case space.RefusalSpaceLimitReached:
+		return space.ErrCoordinatorLimitReached
 	}
 	return nil
 }
@@ -165,7 +167,11 @@ func (s *Service) RetryPush(ctx context.Context, spaceId string) error {
 	if !s.app.SpaceExists(spaceId) {
 		return fmt.Errorf("spaceimpl: RetryPush: space %q: %w", spaceId, space.ErrSpaceNotStored)
 	}
-	return networkErr("RetryPush", s.app.SignSpace(ctx, spaceId))
+	err = s.app.SignSpace(ctx, spaceId)
+	if errors.Is(err, coordinatorproto.ErrAccountIsDeleted) {
+		return fmt.Errorf("spaceimpl: RetryPush: %w: %w", space.ErrAccountDeleted, err)
+	}
+	return networkErr("RetryPush", err)
 }
 
 // Children lists the children of parentSpaceId from the coordinator —

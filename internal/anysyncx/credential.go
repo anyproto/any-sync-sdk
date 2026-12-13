@@ -339,6 +339,8 @@ func refusalOf(err error) space.Refusal {
 		return space.RefusalChildLimitReached
 	case errors.Is(err, coordinatorproto.ErrParentSpaceDeleted):
 		return space.RefusalParentDeleted
+	case errors.Is(err, coordinatorproto.ErrSpaceLimitReached):
+		return space.RefusalSpaceLimitReached
 	}
 	return space.RefusalNone
 }

@@ -785,6 +785,7 @@ func TestSDK_ChildSpace_RefusalRecordedAndCleared(t *testing.T) {
 		{coordinatorproto.ErrParentSpaceInvalid, space.RefusalParentInvalid, space.ErrParentSpaceInvalid},
 		{coordinatorproto.ErrParentPermissionDenied, space.RefusalParentPermissionDenied, space.ErrParentPermissionDenied},
 		{coordinatorproto.ErrParentSpaceDeleted, space.RefusalParentDeleted, space.ErrParentSpaceDeleted},
+		{coordinatorproto.ErrSpaceLimitReached, space.RefusalSpaceLimitReached, space.ErrCoordinatorLimitReached},
 		{coordinatorproto.ErrChildSpacesLimitReached, space.RefusalChildLimitReached, space.ErrChildSpacesLimitReached},
 	}
 	for _, tc := range cases {
@@ -792,10 +793,17 @@ func TestSDK_ChildSpace_RefusalRecordedAndCleared(t *testing.T) {
 		require.ErrorIs(t, spaces.RetryPush(ctx, childId), tc.err)
 		info := child.Info()
 		assert.Equal(t, tc.want, info.Refusal)
+		assert.Equal(t, tc.want.String(), spaceInfoOf(t, ctx, sdk, childId).Refusal.String())
 		assert.Equal(t, space.StatusActive, info.Status, "a refused child stays a local space")
 	}
 	wmWrite(t, ctx, child, 1)
 	assert.Equal(t, space.RefusalNone, parent.Info().Refusal)
+
+	// An account the coordinator signs nothing for: a typed error, and
+	// the recorded reason stays.
+	coord.set(func() { coord.sign = func() error { return coordinatorproto.ErrAccountIsDeleted } })
+	require.ErrorIs(t, spaces.RetryPush(ctx, childId), space.ErrAccountDeleted)
+	assert.Equal(t, space.RefusalChildLimitReached, child.Info().Refusal)
 
 	// Out of reach again: the recorded reason stays.
 	coord.set(func() { coord.sign = nil })
@@ -3350,6 +3358,7 @@ func TestSDK_ChildSpace_SharingARefusedChild(t *testing.T) {
 		{coordinatorproto.ErrParentSpaceInvalid, space.ErrParentSpaceInvalid},
 		{coordinatorproto.ErrParentPermissionDenied, space.ErrParentPermissionDenied},
 		{coordinatorproto.ErrParentSpaceDeleted, space.ErrParentSpaceDeleted},
+		{coordinatorproto.ErrSpaceLimitReached, space.ErrCoordinatorLimitReached},
 		{coordinatorproto.ErrChildSpacesLimitReached, space.ErrChildSpacesLimitReached},
 	} {
 		net.coord.set(func() { net.coord.sign = func() error { return tc.answer } })

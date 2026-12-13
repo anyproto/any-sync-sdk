@@ -167,12 +167,17 @@ const (
 	// under way (ErrParentSpaceDeleted). The SDK asks again only on
 	// request (RetryPush).
 	RefusalParentDeleted
+	// RefusalSpaceLimitReached: the account that pushes the child is at
+	// the network's limit of spaces for one account
+	// (ErrCoordinatorLimitReached).
+	RefusalSpaceLimitReached
 )
 
 // String returns the canonical wire label for the refusal — "none" /
 // "parent_not_available" / "parent_invalid" /
 // "parent_permission_denied" / "child_limit_reached" / "has_children" /
-// "parent_deleted". Unknown values stringify as "none".
+// "parent_deleted" / "space_limit_reached". Unknown values stringify as
+// "none".
 func (r Refusal) String() string {
 	switch r {
 	case RefusalParentNotAvailable:
@@ -187,6 +192,8 @@ func (r Refusal) String() string {
 		return "has_children"
 	case RefusalParentDeleted:
 		return "parent_deleted"
+	case RefusalSpaceLimitReached:
+		return "space_limit_reached"
 	default:
 		return "none"
 	}
@@ -195,7 +202,7 @@ func (r Refusal) String() string {
 // ParseRefusal maps a canonical wire label back onto the enum. Unknown
 // labels (including "") parse as RefusalNone.
 func ParseRefusal(s string) Refusal {
-	for r := RefusalParentNotAvailable; r <= RefusalParentDeleted; r++ {
+	for r := RefusalParentNotAvailable; r <= RefusalSpaceLimitReached; r++ {
 		if r.String() == s {
 			return r
 		}

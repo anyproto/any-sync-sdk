@@ -113,6 +113,7 @@ func TestCredentialProvider_ChildRefusalNamesTheCheck(t *testing.T) {
 		{coordinatorproto.ErrParentPermissionDenied, space.RefusalParentPermissionDenied},
 		{coordinatorproto.ErrChildSpacesLimitReached, space.RefusalChildLimitReached},
 		{coordinatorproto.ErrParentSpaceDeleted, space.RefusalParentDeleted},
+		{coordinatorproto.ErrSpaceLimitReached, space.RefusalSpaceLimitReached},
 	}
 	for _, tc := range cases {
 		t.Run(tc.want.String(), func(t *testing.T) {
@@ -127,35 +128,40 @@ func TestCredentialProvider_ChildRefusalNamesTheCheck(t *testing.T) {
 }
 
 // While a child is refused, its pushes do not reach the coordinator:
-// the wait starts at signRetryMin and doubles up to signRetryMax.
+// the wait starts at signRetryMin and doubles up to signRetryMax. Both
+// limits wait that way.
 func TestCredentialProvider_RefusedChildWaits(t *testing.T) {
 	ctx := context.Background()
-	f := newSignFixture()
-	child := testSpaceHeader(t, "parent.1")
-	f.coord.err = coordinatorproto.ErrChildSpacesLimitReached
+	for _, refusal := range []error{coordinatorproto.ErrChildSpacesLimitReached, coordinatorproto.ErrSpaceLimitReached} {
+		t.Run(refusalOf(refusal).String(), func(t *testing.T) {
+			f := newSignFixture()
+			child := testSpaceHeader(t, "parent.1")
+			f.coord.err = refusal
 
-	// Head sync asks on every round and for every node.
-	push := func() {
-		for range 100 {
-			_, err := f.GetCredential(ctx, child)
-			require.ErrorIs(t, err, coordinatorproto.ErrChildSpacesLimitReached)
-		}
-	}
-	push()
-	assert.Equal(t, 1, f.coord.calls)
+			// Head sync asks on every round and for every node.
+			push := func() {
+				for range 100 {
+					_, err := f.GetCredential(ctx, child)
+					require.ErrorIs(t, err, refusal)
+				}
+			}
+			push()
+			assert.Equal(t, 1, f.coord.calls)
 
-	wait := signRetryMin
-	for calls := 2; calls <= 12; calls++ {
-		f.clock = f.clock.Add(wait - time.Second)
-		push()
-		assert.Equal(t, calls-1, f.coord.calls, "the wait of %v is not over", wait)
-		f.clock = f.clock.Add(time.Second)
-		push()
-		assert.Equal(t, calls, f.coord.calls, "one request after a wait of %v", wait)
-		wait = min(wait*2, signRetryMax)
+			wait := signRetryMin
+			for calls := 2; calls <= 12; calls++ {
+				f.clock = f.clock.Add(wait - time.Second)
+				push()
+				assert.Equal(t, calls-1, f.coord.calls, "the wait of %v is not over", wait)
+				f.clock = f.clock.Add(time.Second)
+				push()
+				assert.Equal(t, calls, f.coord.calls, "one request after a wait of %v", wait)
+				wait = min(wait*2, signRetryMax)
+			}
+			assert.Equal(t, signRetryMax, wait)
+			assert.Len(t, f.answers, f.coord.calls, "only an answer of the coordinator is reported")
+		})
 	}
-	assert.Equal(t, signRetryMax, wait)
-	assert.Len(t, f.answers, f.coord.calls, "only an answer of the coordinator is reported")
 }
 
 // onRequestOnly lists the refusals no wait ends: a parent that cannot be
@@ -226,22 +232,25 @@ func TestCredentialProvider_SignNowClearsTheRefusal(t *testing.T) {
 }
 
 // An error that names no check is no answer: nothing is recorded and
-// the next push asks again. That holds for a coordinator out of reach
-// and for a child the coordinator reports as deleted.
+// the next push asks again. That holds for a coordinator out of reach,
+// for a child the coordinator reports as deleted, and for an account it
+// signs nothing for.
 func TestCredentialProvider_UnreachableCoordinatorIsNoRefusal(t *testing.T) {
 	ctx := context.Background()
 	f := newSignFixture()
 	child := testSpaceHeader(t, "parent.1")
-	for _, noAnswer := range []error{
+	noAnswers := []error{
 		errors.New("unable to connect"),
 		coordinatorproto.ErrSpaceIsDeleted,
 		coordinatorproto.ErrSpaceDeletionPending,
-	} {
+		coordinatorproto.ErrAccountIsDeleted,
+	}
+	for _, noAnswer := range noAnswers {
 		f.coord.err = noAnswer
 		_, err := f.GetCredential(ctx, child)
 		require.ErrorIs(t, err, noAnswer)
 	}
-	assert.Equal(t, 3, f.coord.calls)
+	assert.Equal(t, len(noAnswers), f.coord.calls)
 	assert.Empty(t, f.answers)
 
 	// It does not shorten or end a wait either.
@@ -253,7 +262,7 @@ func TestCredentialProvider_UnreachableCoordinatorIsNoRefusal(t *testing.T) {
 	require.Error(t, err)
 	_, err = f.GetCredential(ctx, child)
 	require.ErrorIs(t, err, coordinatorproto.ErrChildSpacesLimitReached)
-	assert.Equal(t, 5, f.coord.calls)
+	assert.Equal(t, len(noAnswers)+2, f.coord.calls)
 }
 
 // A top-level space is signed as before: no wait, nothing reported.

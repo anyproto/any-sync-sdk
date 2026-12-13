@@ -39,6 +39,7 @@ func TestRefusalStringRoundTrip(t *testing.T) {
 		RefusalChildLimitReached:      "child_limit_reached",
 		RefusalHasChildren:            "has_children",
 		RefusalParentDeleted:          "parent_deleted",
+		RefusalSpaceLimitReached:      "space_limit_reached",
 	}
 	for r, label := range labels {
 		assert.Equal(t, label, r.String())
@@ -49,8 +50,8 @@ func TestRefusalStringRoundTrip(t *testing.T) {
 	assert.Equal(t, "none", Refusal(250).String())
 
 	// The values are appended: none is renumbered.
-	assert.Equal(t, []Refusal{0, 1, 2, 3, 4, 5, 6}, []Refusal{
+	assert.Equal(t, []Refusal{0, 1, 2, 3, 4, 5, 6, 7}, []Refusal{
 		RefusalNone, RefusalParentNotAvailable, RefusalParentInvalid, RefusalParentPermissionDenied,
-		RefusalChildLimitReached, RefusalHasChildren, RefusalParentDeleted,
+		RefusalChildLimitReached, RefusalHasChildren, RefusalParentDeleted, RefusalSpaceLimitReached,
 	})
 }

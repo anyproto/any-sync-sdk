@@ -121,9 +121,12 @@ created it, for example when parent and child were created offline, and
 every parent this device does not store, such as an organization another
 device of the account created or joined. Until a tree node holds the
 parent, the coordinator is not asked, `RetryPush` answers
-`ErrParentSpaceNotAvailable`, and no refusal is recorded: `Refusal`
-stays `RefusalNone`. The SDK pushes the child by itself once a tree node
-holds the parent. A device learns that in four ways:
+`ErrParentSpaceNotAvailable` when each responsible node answered that it
+misses the parent and `ErrOffline` for any other outcome, a node out of
+reach or one that gave no answer in its time, and no refusal is
+recorded: `Refusal` stays `RefusalNone`. The SDK pushes the child by
+itself once a tree node holds the parent. A device learns that in four
+ways:
 
 - the first push of a child that has to wait asks the nodes for the
   parent, once for each child in a run of the SDK. A parent they hold
@@ -206,8 +209,8 @@ err := sdk.Spaces().RetryPush(ctx, childId)
 |---|---|
 | `nil` | Signed. `Refusal` is cleared and the space is pushed to the nodes in the background. |
 | `ErrParentSpaceNotAvailable`, `ErrParentSpaceDeleted`, `ErrParentSpaceInvalid`, `ErrParentPermissionDenied`, `ErrChildSpacesLimitReached` | Refused again. `Refusal` names that check. |
-| `ErrParentSpaceNotAvailable` with `Refusal` unchanged | The row of the parent shows the account as its Owner, or no role, and no tree node holds the parent: the call asked the nodes for it. The coordinator was not asked; the SDK asks when a node holds the parent. |
-| `ErrOffline` | The coordinator could not be reached. Nothing changed. |
+| `ErrParentSpaceNotAvailable` with `Refusal` unchanged | The row of the parent shows the account as its Owner, or no role, and no tree node holds the parent: the call asked the nodes for it, and they answered that they miss it. The coordinator was not asked; the SDK asks when a node holds the parent. |
+| `ErrOffline` | The coordinator could not be reached, or a node was out of reach or gave no answer about such a parent. Nothing changed. |
 | `ErrNotChildSpace` | The space is not a child. |
 | `ErrSpaceNotStored` | This device has no copy of the space. A device that holds it retries the push. |
 

@@ -350,6 +350,13 @@ func (f *fakeNodeClient) answerHeaders(header func(spaceId string) (*spacesyncpr
 	f.set(func() { f.header, f.held = header, nil })
 }
 
+// missHeaders makes the fake nodes answer that they miss every space.
+func (f *fakeNodeClient) missHeaders() {
+	f.answerHeaders(func(string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
+		return nil, spacesyncproto.ErrSpaceMissing
+	})
+}
+
 // AclGetRecords answers as the coordinator behind the nodes does: the
 // node that stores a space creates the log of its ACL, so a space the
 // coordinator knows and no node holds has none.
@@ -1961,12 +1968,15 @@ func TestSDK_ChildSpace_DeletedOnAnotherDeviceIsNotAskedFor(t *testing.T) {
 // A parent and its child created with no network reach it together.
 // The child is not asked for before the network holds the parent, so
 // the coordinator's "parent not available" is never an answer nobody
-// caused. A child of a parent the account does not own is asked for at
+// caused. RetryPush reads "parent not available" only when the nodes
+// answered that they miss the parent, and offline when they did not
+// answer. A child of a parent the account does not own is asked for at
 // once.
 func TestSDK_ChildSpace_SignWaitsForItsOwnParent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	coord := &installFakeNetwork(t).coord
+	net := installFakeNetwork(t)
+	coord := &net.coord
 	coord.sign = func() error { return nil }
 	sdk := openChildTestSDK(t, ctx, t.TempDir())
 	defer func() { _ = sdk.Close() }()
@@ -1977,7 +1987,24 @@ func TestSDK_ChildSpace_SignWaitsForItsOwnParent(t *testing.T) {
 	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent.Id()})
 	require.NoError(t, err)
 
-	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrParentSpaceNotAvailable)
+	// No node is in reach.
+	err = spaces.RetryPush(ctx, child.Id())
+	require.ErrorIs(t, err, space.ErrOffline)
+	require.NotErrorIs(t, err, space.ErrParentSpaceNotAvailable)
+
+	// A node is reached and does not answer in its turn.
+	net.nodes.answerHeaders(func(string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
+		return nil, context.DeadlineExceeded
+	})
+	err = spaces.RetryPush(ctx, child.Id())
+	require.ErrorIs(t, err, space.ErrOffline)
+	require.NotErrorIs(t, err, space.ErrParentSpaceNotAvailable)
+
+	// The nodes answer, and miss the parent.
+	net.nodes.missHeaders()
+	err = spaces.RetryPush(ctx, child.Id())
+	require.ErrorIs(t, err, space.ErrParentSpaceNotAvailable)
+	require.NotErrorIs(t, err, space.ErrSpaceUnknown)
 	assert.Zero(t, coord.signs, "the coordinator is not asked")
 	assert.Equal(t, space.RefusalNone, child.Info().Refusal, "and no refusal is recorded")
 
@@ -2116,7 +2143,9 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 func TestSDK_ChildSpace_ParentDeletedIsAskedAboutOnRequestOnly(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	coord := &installFakeNetwork(t).coord
+	net := installFakeNetwork(t)
+	net.nodes.missHeaders()
+	coord := &net.coord
 	coord.sign = func() error { return coordinatorproto.ErrParentSpaceDeleted }
 	dataDir := t.TempDir()
 	sdk := openChildTestSDK(t, ctx, dataDir)
@@ -2181,7 +2210,9 @@ func TestSDK_ChildSpace_ParentDeletedIsAskedAboutOnRequestOnly(t *testing.T) {
 func TestSDK_ChildSpace_ParentDeletedOnTheRowEndsTheWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	coord := &installFakeNetwork(t).coord
+	net := installFakeNetwork(t)
+	net.nodes.missHeaders()
+	coord := &net.coord
 	coord.sign = func() error { return coordinatorproto.ErrParentSpaceDeleted }
 	sdk := openChildTestSDK(t, ctx, t.TempDir())
 	defer func() { _ = sdk.Close() }()

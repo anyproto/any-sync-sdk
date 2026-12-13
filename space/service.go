@@ -267,8 +267,10 @@ type Service interface {
 	// reached and nothing changed.
 	// ErrParentSpaceNotAvailable with no refusal recorded: the parent is
 	// the account's own, or not stored on this device, and no tree node
-	// holds it: the call asked the nodes for it, and the coordinator was
-	// not asked. The SDK asks when a node holds the parent.
+	// holds it: the call asked the nodes for it, they answered that
+	// they miss it, and the coordinator was not asked. The SDK asks
+	// when a node holds the parent. ErrOffline when a node was out of
+	// reach or gave no answer about that parent.
 	//
 	// ErrBadSpaceId for an id that is not a space id, ErrSpaceUnknown,
 	// ErrSpaceDeleted or ErrSpaceNotAccepted for a

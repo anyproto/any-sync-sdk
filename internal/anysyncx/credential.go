@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	anynet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/node/nodeclient"
 
 	"github.com/anyproto/any-sync-sdk/space"
@@ -141,9 +142,10 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 	}
 	// A child refused for a deleted parent does not wait for it: the
 	// coordinator answers for that parent.
-	if child && recorded != space.RefusalParentDeleted && c.awaitsParent(ctx, header.Id, hdr.ParentSpaceId, now) {
-		return nil, fmt.Errorf("anysyncx: space %s: the network does not hold its parent %s yet: %w",
-			header.Id, hdr.ParentSpaceId, coordinatorproto.ErrParentSpaceNotAvailable)
+	if child && recorded != space.RefusalParentDeleted {
+		if err := c.awaitsParent(ctx, header.Id, hdr.ParentSpaceId, now); err != nil {
+			return nil, fmt.Errorf("anysyncx: space %s: %w", header.Id, err)
+		}
 	}
 	if child && !now {
 		if err := c.waiting(header.Id, recorded, known); err != nil {
@@ -163,22 +165,24 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 	return receipt.MarshalVT()
 }
 
-// awaitsParent reports that the sign of the child spaceId waits for the
-// network to hold its parent, and notes the child for networkHolds. A
-// child that starts to wait, and a request made now, ask the nodes for
-// the parent first: one they hold is not waited for.
-func (c *credentialProvider) awaitsParent(ctx context.Context, spaceId, parentSpaceId string, now bool) bool {
+// awaitsParent returns the error the sign of the child spaceId fails
+// with while it waits for the network to hold its parent, nil when it
+// does not wait, and notes the child for networkHolds. A child that
+// starts to wait, and a request made now, ask the nodes for the parent
+// first: one they hold is not waited for, and nodes that give no answer
+// fail the sign with anynet.ErrUnableToConnect.
+func (c *credentialProvider) awaitsParent(ctx context.Context, spaceId, parentSpaceId string, now bool) error {
 	if c.holds(parentSpaceId) {
-		return false
+		return nil
 	}
 	own := c.own.Load()
 	if own == nil || !(*own)(parentSpaceId) {
-		return false
+		return nil
 	}
 	c.mu.Lock()
 	if _, ok := c.onNetwork[parentSpaceId]; ok {
 		c.mu.Unlock()
-		return false
+		return nil
 	}
 	children := c.awaiting[parentSpaceId]
 	if children == nil {
@@ -188,26 +192,37 @@ func (c *credentialProvider) awaitsParent(ctx context.Context, spaceId, parentSp
 	_, waited := children[spaceId]
 	children[spaceId] = struct{}{}
 	c.mu.Unlock()
-	if (now || !waited) && c.nodesHold(ctx, parentSpaceId) {
-		// This child is being signed: only the others get a round.
-		c.mu.Lock()
-		delete(c.awaiting[parentSpaceId], spaceId)
-		c.mu.Unlock()
-		c.networkHolds(parentSpaceId)
-		return false
+	if now || !waited {
+		switch err := c.askNodes(ctx, parentSpaceId); {
+		case err == nil:
+			// This child is being signed: only the others get a round.
+			c.mu.Lock()
+			delete(c.awaiting[parentSpaceId], spaceId)
+			c.mu.Unlock()
+			c.networkHolds(parentSpaceId)
+			return nil
+		case !errors.Is(err, spacesyncproto.ErrSpaceMissing):
+			return fmt.Errorf("no answer of the nodes for its parent %s: %w", parentSpaceId, err)
+		}
 	}
-	return true
+	return fmt.Errorf("the network does not hold its parent %s yet: %w",
+		parentSpaceId, coordinatorproto.ErrParentSpaceNotAvailable)
 }
 
-// nodesHold pulls spaceId from the nodes, as a joining device does, and
-// keeps nothing of the answer: true when one of them serves the space.
+// askNodes pulls spaceId from the nodes, as a joining device does, and
+// keeps nothing of the answer: nil when one of them serves the space,
+// spacesyncproto.ErrSpaceMissing when they answer that they miss it.
+// Any other outcome is no answer and reads anynet.ErrUnableToConnect.
 // Each node has its own time to answer (nodePullTimeout).
-func (c *credentialProvider) nodesHold(ctx context.Context, spaceId string) bool {
+func (c *credentialProvider) askNodes(ctx context.Context, spaceId string) error {
 	if c.nodes == nil {
-		return false
+		return spacesyncproto.ErrSpaceMissing
 	}
 	_, err := c.nodes.SpaceHeader(ctx, spaceId)
-	return err == nil
+	if err == nil || errors.Is(err, spacesyncproto.ErrSpaceMissing) || errors.Is(err, anynet.ErrUnableToConnect) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", anynet.ErrUnableToConnect, err)
 }
 
 func (c *credentialProvider) holds(spaceId string) bool {
@@ -347,7 +362,7 @@ func (a *App) SetOwnFn(fn func(spaceId string) bool) {
 // space. A parent this device does not store has no head-sync round to
 // tell.
 func (a *App) ProbeAwaitedParent(ctx context.Context, spaceId string) {
-	if a.cred.awaited(spaceId) && a.cred.nodesHold(ctx, spaceId) {
+	if a.cred.awaited(spaceId) && a.cred.askNodes(ctx, spaceId) == nil {
 		a.cred.networkHolds(spaceId)
 	}
 }

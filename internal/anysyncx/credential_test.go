@@ -11,6 +11,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	anynet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -469,15 +470,19 @@ func TestCredentialProvider_ForeignParentIsNotWaitedFor(t *testing.T) {
 }
 
 // headerNodes answers SpaceHeader for the spaces in held and lists the
-// requests.
+// requests. With unreachable no node answers.
 type headerNodes struct {
 	NodeClient
-	held  map[string]bool
-	asked []string
+	held        map[string]bool
+	asked       []string
+	unreachable bool
 }
 
 func (n *headerNodes) SpaceHeader(_ context.Context, spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
 	n.asked = append(n.asked, spaceId)
+	if n.unreachable {
+		return nil, anynet.ErrUnableToConnect
+	}
 	if !n.held[spaceId] {
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
@@ -572,6 +577,30 @@ func TestCredentialProvider_WaitingChildAsksTheNodesForItsParent(t *testing.T) {
 		assert.Equal(t, 1, f.coord.calls)
 		assert.Equal(t, [][]string{{early.Id}}, *kicked, "and the child that waited gets a round")
 	})
+}
+
+// Nodes that did not answer say nothing about the parent: the sign
+// fails with the connect error. "Parent not available" stands for nodes
+// that answered and miss the parent, and carries no error of an unknown
+// space.
+func TestCredentialProvider_NodesOutOfReachAreNotAMissingParent(t *testing.T) {
+	ctx := context.Background()
+	f, nodes, _ := waitFixture()
+	nodes.unreachable = true
+	child := testSpaceHeader(t, "parent.1")
+
+	for _, now := range []bool{false, true} {
+		_, err := f.sign(ctx, child, now)
+		require.ErrorIs(t, err, anynet.ErrUnableToConnect)
+		require.NotErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+	}
+
+	nodes.unreachable = false
+	_, err := f.sign(ctx, child, true)
+	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+	require.NotErrorIs(t, err, spacesyncproto.ErrSpaceMissing)
+	assert.Zero(t, f.coord.calls, "the coordinator is not asked")
+	assert.Empty(t, f.answers, "and no refusal is recorded")
 }
 
 // A child whose row holds the refusal for a deleted parent does not

@@ -283,8 +283,8 @@ func childSpacesCreateOffline(t *testing.T, net *childNet) {
 	child2 := owner.createChild(t, ctx, parent2.Id(), "Child of the offline parent")
 	parent2Note := writeNote(t, ctx, parent2, "written offline in the parent")
 	child2Note := writeNote(t, ctx, child2, "written offline in its child")
-	assert.ErrorIs(t, owner.spaces().RetryPush(offline(), child2.Id()), space.ErrParentSpaceNotAvailable,
-		"a child of an own parent the network does not hold is not asked for")
+	assert.ErrorIs(t, owner.spaces().RetryPush(offline(), child2.Id()), space.ErrOffline,
+		"no node answers about the own parent of the child")
 	for _, id := range []string{child.Id(), child2.Id()} {
 		row, _ := owner.row(ctx, id)
 		assert.Equal(t, space.RefusalNone, row.Refusal, "no refusal recorded offline for %s", id)

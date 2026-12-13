@@ -65,8 +65,8 @@ func (c *nodeClient) Init(a *app.App) error {
 // node has its own turn: one that does not answer in time is passed
 // over, and the next is asked. The error is
 // spacesyncproto.ErrSpaceMissing when each of them says the space is
-// missing, and anynet.ErrUnableToConnect when one of them is out of
-// reach.
+// missing, anynet.ErrUnableToConnect when one of them is out of reach,
+// and the error of a node that failed in another way.
 func (c *nodeClient) SpaceHeader(ctx context.Context, spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
 	nodeIds := c.nodeConf.NodeIds(spaceId)
 	var answer error

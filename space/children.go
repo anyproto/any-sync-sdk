@@ -75,8 +75,10 @@ var ErrNotChildSpace = errors.New("space: not a child space")
 var ErrSpaceNotStored = errors.New("space: not stored on this device")
 
 // ErrOffline is returned by the calls that need an answer from the
-// network when no coordinator or node could be reached. Nothing was
-// changed.
+// network when no coordinator or node answered. Nothing was written on
+// this device. A request that was sent can have been taken: Delete of
+// an organization whose answer was lost leaves its deletion pending on
+// the network.
 var ErrOffline = errors.New("space: network not reachable")
 
 // CreateChildRequest is the input to Service.CreateChild.

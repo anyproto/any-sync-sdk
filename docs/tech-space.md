@@ -152,6 +152,8 @@ under an SDK without the fields holds a row without them, also after it
 upgrades, until its tech index is next rebuilt from its changes
 (`versioning.md`). So every device of an account runs an SDK that
 declares them before the account uses organizations.
+docs/child-spaces.md § The two types says how these rows reach a
+device on such an SDK.
 
 **`aclHeadId`** — an ACL head at or after the account's current join
 request. The any-sync ACL waiter reports a decline only when the request

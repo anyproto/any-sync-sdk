@@ -33,16 +33,29 @@ An organization is otherwise a space like `any.space`: objects, files,
 members and invites work the same. Two things differ: it has children,
 and neither it nor a child has a guest role (*Members of a child*).
 
-A device whose SDK does not know the two types lists, joins and loads an
+A network switches organizations on, by a child spaces limit above zero
+(`childSpacesLimit`), only once its nodes do not accept protocol version
+13. A device on an older any-sync speaks that version and then syncs
+nothing through the nodes.
+
+A device on an older SDK still receives organizations and their spaces
+in two ways. A device on this SDK accepts protocol version 13, and
+syncs with it over LAN or p2p. And the limit gates children only: the
+coordinator signs an organization whatever the limit is, so the rows of
+an organization reach such a device through the nodes while they still
+accept it.
+
+That SDK does not know the two types: it lists, joins and loads an
 organization and its children as ordinary spaces, under these type
 strings. It creates no organization and no child.
 
-Such an SDK declares neither `parentSpaceId` nor `refusal` on the index
-row. It drops both fields when it applies a row, and holds the row
-without them, also after it upgrades, until its tech index is next
-rebuilt from its changes (docs/versioning.md): a child shows no parent
-and no refusal there. So every device of an account runs an SDK that
-knows the two types before the account uses organizations.
+It declares neither `parentSpaceId` nor `refusal` on the index row. It
+drops both fields when it applies a row, and holds the row without
+them: a child shows no parent and no refusal there. An update of the
+SDK alone does not bring them back; the next rebuild of its tech index
+from its changes does (docs/versioning.md). So every device of an
+account runs an SDK that knows the two types before the account uses
+organizations.
 
 ## The parent link
 
@@ -448,8 +461,9 @@ before its role is checked, and nothing is sent. A space of type
 
 `ErrNoGuestRole` is the coordinator's own refusal of a record that makes
 an account a guest in an organization or a child. A device whose SDK
-does not know the two types sends such a record and gets that refusal
-from the network, as an error its SDK has no sentinel for.
+does not know the two types sends such a record, while the nodes accept
+its protocol version, and gets that refusal from the network, as an
+error its SDK has no sentinel for.
 
 ## Deleting a parent
 
@@ -491,15 +505,18 @@ deletion before it writes anything:
   call broke off, or the coordinator failed or turned the request down
   for its rate.
 
-On `ErrSpaceHasChildren` and `ErrOffline` the call wrote nothing, and
-nothing repeats it: the application calls `Delete` again, once
-`Children` lists none or the network is back. A delete the coordinator
-did accept and whose answer was lost completes by itself: once the
-coordinator reports the space deleted, the deletion reconciler marks
-the row deleted and removes the local copy. While that deletion is
-pending the row and the copy stay (docs/space.md § Space Lifecycle); a
-repeated `Delete` gets the answer that the space is in deletion, and
-completes at once.
+On `ErrSpaceHasChildren` the coordinator took nothing and the call wrote
+nothing. On `ErrOffline` the call wrote nothing on this device, and what
+the network holds is not known: the coordinator can have taken the
+delete while its answer was lost, and the deletion is then pending
+there. Nothing repeats the call: the application calls `Delete` again,
+once `Children` lists none or the network is back. A repeated `Delete`
+of a space the coordinator holds in deletion gets that answer, and
+completes at once. Left alone, a delete the coordinator took completes
+by itself: once the coordinator reports the space deleted, the deletion
+reconciler marks the row deleted and removes the local copy. While that
+deletion is pending the row and the copy stay (docs/space.md § Space
+Lifecycle).
 
 An organization whose row shows the account in another role is deleted
 like any space the account does not own, with no network: `Delete`
@@ -561,4 +578,4 @@ account's own children are deleted with it.
 | `RemoveChildMembers`, `ChangeChildOwner` | `ErrOffline`. | One ACL record: accepted by the network or not written. |
 | `DeleteChild` | `ErrOffline`, nothing changes. | After the coordinator accepted: the deletion reconciler marks the account's row deleted and removes the local copy once the coordinator reports the child deleted. |
 | Rotation | Retried until published. | The pending state is ACL state: the next start of the SDK sees it. |
-| `Delete` of a parent | `ErrSpaceHasChildren` from the index alone for a child whose row names the parent; otherwise `ErrOffline`, with nothing written. | Before the coordinator answered: nothing is written. After it accepted: the deletion reconciler marks the row deleted and removes the local copy once the coordinator reports the space deleted. |
+| `Delete` of a parent | `ErrSpaceHasChildren` from the index alone for a child whose row names the parent; otherwise `ErrOffline`, with nothing written on this device. A request that was sent and not answered can be pending on the network. | Before the coordinator answered: nothing is written. After it accepted: the deletion reconciler marks the row deleted and removes the local copy once the coordinator reports the space deleted. |

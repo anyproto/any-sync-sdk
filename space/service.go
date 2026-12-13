@@ -627,12 +627,14 @@ type Service interface {
 	// one. An index that cannot be read for such a child fails the
 	// call with its own error, and the coordinator is not asked.
 	// ErrOffline for any other outcome of the signed delete: the
-	// coordinator was not reached, or failed. The call writes nothing
-	// in any of these cases; a delete the coordinator accepted whose
-	// answer was lost is completed by the deletion reconciler once the
-	// coordinator reports the space deleted. A deleted child counts
-	// until the coordinator has finished deleting it: Children lists
-	// it until then.
+	// coordinator was not reached, did not answer in time, or failed.
+	// The call writes nothing on this device in any of these cases.
+	// After ErrOffline what the network holds is not known: a delete
+	// the coordinator took whose answer was lost is pending there, a
+	// repeated Delete completes it, and so does the deletion
+	// reconciler once the coordinator reports the space deleted. A
+	// deleted child counts until the coordinator has finished deleting
+	// it: Children lists it until then.
 	//
 	// A deleted organization whose delete the coordinator refuses for
 	// children reads RefusalHasChildren until they are gone (Children,

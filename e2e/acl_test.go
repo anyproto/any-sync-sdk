@@ -25,6 +25,22 @@ func anySyncCryptoGenerate() (crypto.PrivKey, crypto.PubKey, error) {
 	return crypto.GenerateEd25519Key(rand.Reader)
 }
 
+// joinAnswer calls Join until it answers with an outcome rather than a
+// network error, for up to a minute, and returns that answer.
+func joinAnswer(ctx context.Context, sdk *anysyncsdk.SDK, token string) error {
+	deadline := time.Now().Add(time.Minute)
+	for {
+		_, err := sdk.Spaces().Join(ctx, space.JoinRequest{Invite: token})
+		settled := err == nil || errors.Is(err, space.ErrAlreadyMember) ||
+			errors.Is(err, space.ErrInviteNotFound) || errors.Is(err, space.ErrJoinPending) ||
+			errors.Is(err, space.ErrSpaceDeleted) || errors.Is(err, space.ErrUnsupported)
+		if settled || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 // TestSDK_ACL_OwnerSurface walks the owner-side ACL surface against a
 // freshly created space:
 //
@@ -168,12 +184,10 @@ func newRandomIdentity(t *testing.T) string {
 //     ACL record propagates via headsync, period ~30s).
 //  4. Owner calls ACL.AcceptRequest with PermissionWriter.
 //  5. Owner sees the joiner in Members.List with the granted perm.
+//  6. The joiner's row flips active; joining again, with the invite
+//     and after its revoke, is ErrAlreadyMember.
 //
-// The joiner side does not yet pull the space post-acceptance — that
-// loader is a follow-up. This test asserts the owner-side state
-// transitions only.
-//
-// Slow (~60-90s due to staging round-trips and a single headsync wait).
+// Slow on staging (several network round-trips and headsync waits).
 // Skips if staging is unreachable. Each Open uses a separate temp dir
 // and a fresh account key so the two SDKs are genuinely distinct.
 func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
@@ -184,7 +198,7 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	}
 
 	// Two contexts, generous timeouts — staging plus headsync waits.
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
 	mkSDK := func(name string) (*anysyncsdk.SDK, string) {
@@ -279,6 +293,14 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 		"Get on a pending join must refuse to materialize")
 	require.NoFileExists(t, filepath.Join(joinerDir, "anysync", sp.Id()+".db"),
 		"a pending join must not create any-sync space storage")
+
+	// A guest token over a pending member request reports the request.
+	guestKey, _, err := anySyncCryptoGenerate()
+	require.NoError(t, err)
+	guestToken, err := space.EncodeInvite(space.Invite{SpaceId: sp.Id(), InviteKey: guestKey, Kind: space.InviteKindGuest})
+	require.NoError(t, err)
+	_, err = joiner.Spaces().JoinGuest(ctx, guestToken)
+	require.ErrorIs(t, err, space.ErrJoinPending, "a guest token over a pending member request")
 
 	// 4. Owner polls JoinRequests until the joiner's request lands.
 	// The request arrives via the owner's per-space headsync pulling
@@ -496,6 +518,19 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	joinerSp, err := joiner.Spaces().Get(ctx, sp.Id())
 	require.NoError(t, err, "Get must succeed once the join is accepted")
 
+	// A node behind the accept still lists the request and answers
+	// pending; the row heals back to active once the accept is seen.
+	require.Eventually(t, func() bool {
+		err = joinAnswer(ctx, joiner, token)
+		return !errors.Is(err, space.ErrJoinPending)
+	}, time.Minute, time.Second, "a member joining again stayed pending")
+	require.ErrorIs(t, err, space.ErrAlreadyMember, "a member joining again")
+	require.Eventually(t, func() bool {
+		_, err = joiner.Spaces().JoinGuest(ctx, guestToken)
+		return !errors.Is(err, space.ErrJoinPending)
+	}, time.Minute, time.Second, "a guest token from a member stayed pending")
+	require.ErrorIs(t, err, space.ErrAlreadyMember, "a guest token from a member")
+
 	// Custody boundary: the invite key is recoverable only on the
 	// minting account's devices. The owner's listing carries it; the
 	// joiner sees the same record with Key nil — their account never
@@ -512,6 +547,17 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 	}, 60*time.Second, 2*time.Second, "joiner never saw the invite record")
 	assert.Equal(t, ownerInvs[0].RecordId, joinerInvs[0].RecordId)
 	assert.Nil(t, joinerInvs[0].Key, "non-minting account must not recover the invite key")
+
+	// A revoked invite from a member is ErrAlreadyMember, not ErrInviteNotFound.
+	// Waiting for the joiner to see the revoke keeps the join off the
+	// insufficient-permissions path.
+	require.NoError(t, sp.ACL().RevokeInvite(ctx, ownerInvs[0].RecordId))
+	require.Eventually(t, func() bool {
+		invs, iErr := joinerSp.Members().Invites(ctx)
+		return iErr == nil && len(invs) == 0
+	}, 60*time.Second, 500*time.Millisecond, "joiner never saw the revoke")
+	_, err = joiner.Spaces().Join(ctx, space.JoinRequest{Invite: token})
+	require.ErrorIs(t, err, space.ErrAlreadyMember, "a member joining again with a revoked invite")
 }
 
 // TestSDK_Spaces_Derive verifies the deterministic-derive surface:

@@ -2,10 +2,11 @@ package subscribe
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math/rand"
-	"sort"
+	"slices"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -63,11 +64,14 @@ func (m *storeModel) matching() []row {
 		}
 		out = append(out, row{id: id, d: d, n: d.GetInt("n")})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if c := bytes.Compare(m.sort.AppendKey(nil, out[i].d), m.sort.AppendKey(nil, out[j].d)); c != 0 {
-			return c < 0
+	slices.SortFunc(out, func(a, b row) int {
+		if c := bytes.Compare(m.sort.AppendKey(nil, a.d), m.sort.AppendKey(nil, b.d)); c != 0 {
+			return c
 		}
-		return (out[i].id < out[j].id) != m.tieDesc
+		if m.tieDesc {
+			return cmp.Compare(b.id, a.id)
+		}
+		return cmp.Compare(a.id, b.id)
 	})
 	return out
 }
@@ -220,12 +224,11 @@ func (v *clientView) ids(m *storeModel) []string {
 	for id := range v.docs {
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool {
-		di, dj := v.docs[ids[i]], v.docs[ids[j]]
-		if c := bytes.Compare(m.sort.AppendKey(nil, di), m.sort.AppendKey(nil, dj)); c != 0 {
-			return c < 0
+	slices.SortFunc(ids, func(a, b string) int {
+		if c := bytes.Compare(m.sort.AppendKey(nil, v.docs[a]), m.sort.AppendKey(nil, v.docs[b])); c != 0 {
+			return c
 		}
-		return ids[i] < ids[j]
+		return cmp.Compare(a, b)
 	})
 	return ids
 }
@@ -274,12 +277,12 @@ func agreesWithEngine(t *testing.T, sub *Sub, view *clientView, m *storeModel) {
 			held = append(held, id)
 		}
 	}
-	sort.Strings(held)
+	slices.Sort(held)
 	want := make([]string, 0, len(view.docs))
 	for id := range view.docs {
 		want = append(want, id)
 	}
-	sort.Strings(want)
+	slices.Sort(want)
 	require.Equal(t, want, held, "engine view vs client view")
 }
 
@@ -456,8 +459,8 @@ func TestRefill_InsertBelowCapacityIsRanked(t *testing.T) {
 }
 
 func sortedCopy(ids []string) []string {
-	out := append([]string(nil), ids...)
-	sort.Strings(out)
+	out := slices.Clone(ids)
+	slices.Sort(out)
 	return out
 }
 
@@ -896,7 +899,7 @@ func TestRefill_FailureMidwayChangesNothing(t *testing.T) {
 		for id := range sub.entries {
 			ids = append(ids, id)
 		}
-		sort.Strings(ids)
+		slices.Sort(ids)
 		return ids
 	}
 
@@ -1283,8 +1286,8 @@ func validWindow(t *testing.T, sub *Sub, view *clientView, m *storeModel) {
 	for _, id := range m.visible() {
 		want = append(want, m.rows[id].GetInt("n"))
 	}
-	sort.Ints(got)
-	sort.Ints(want)
+	slices.Sort(got)
+	slices.Sort(want)
 	require.Equal(t, want, got, "sort keys of client view vs fresh query")
 }
 
@@ -1348,7 +1351,7 @@ func randomizedRun(t *testing.T, regime string, seed int64, ties bool) {
 		for id := range m.rows {
 			ids = append(ids, id)
 		}
-		sort.Strings(ids)
+		slices.Sort(ids)
 		return ids
 	}
 
@@ -1537,7 +1540,7 @@ func randomizedRun(t *testing.T, regime string, seed int64, ties bool) {
 				for _, r := range m.window() {
 					read = append(read, r.n)
 				}
-				sort.Ints(held)
+				slices.Sort(held)
 				require.Equal(t, read, held, "step %d: sort keys of held set vs fresh read", step)
 			}
 		}

@@ -135,14 +135,7 @@ func unionTraces(group []ChangeMeta) []string {
 
 func unionStrings(dst, add []string) []string {
 	for _, s := range add {
-		found := false
-		for _, have := range dst {
-			if have == s {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(dst, s) {
 			dst = append(dst, s)
 		}
 	}

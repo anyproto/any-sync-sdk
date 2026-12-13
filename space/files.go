@@ -9,9 +9,9 @@ import (
 // Typed file errors — match with errors.Is, never by message.
 var (
 	// ErrFileNotAvailable — the file's content is neither local nor
-	// fetchable right now: the file is not backed up yet (the P2P rung
-	// lands later), the network advertises no public read base, or a
-	// read hit a not-yet-fetched range while offline.
+	// fetchable right now: no reachable peer holds it, and the file is
+	// not backed up yet, the network advertises no public read base, or
+	// the public read cannot reach its host or gets a 429 or 5xx.
 	ErrFileNotAvailable = errors.New("space: file content not available")
 
 	// ErrFileNotBackedUp — Offload refused: the local bytes are the
@@ -224,6 +224,15 @@ type FileInfo struct {
 	// RootCid is the content address of the encrypted file. Empty for
 	// inline-tier files (which live inside the row itself).
 	RootCid string
+	// Name is the user-facing file name (member-only; empty without
+	// the space key).
+	Name string
+	// Mime is the content-type hint (member-only).
+	Mime string
+	// Variant/VariantOf tag alternate representations (member-only;
+	// empty for originals and keyless readers).
+	Variant   Variant
+	VariantOf string
 	// Size is the plaintext byte size.
 	Size int64
 	// Inline reports the inline tier (no RootCid, no backup needed).
@@ -232,15 +241,6 @@ type FileInfo struct {
 	// verified custody receipt is recorded on the row). Inline files
 	// are durable by construction.
 	Durable bool
-	// Name is the user-facing file name (member-only; empty without
-	// the space key).
-	Name string
-	// Mime is the content-type hint (member-only).
-	Mime string
 	// Cached reports a complete local copy (always true for inline).
 	Cached bool
-	// Variant/VariantOf tag alternate representations (member-only;
-	// empty for originals and keyless readers).
-	Variant   Variant
-	VariantOf string
 }

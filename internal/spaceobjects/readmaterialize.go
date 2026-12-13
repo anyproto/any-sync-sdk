@@ -208,9 +208,8 @@ func (m *readMaterializer) processObject(ctx context.Context, objectId string) e
 		return nil
 	}
 	_, err = obj.LocalSet(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: properties.HandlerVersion,
-		Records:     []crdt.RecordChange{{Id: objectId, Ops: ops}},
+		Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: objectId, Ops: ops}},
 	})
 	return err
 }

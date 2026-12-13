@@ -63,9 +63,10 @@ Delivery order doesn't matter, and there is no multi-head or conflict state.
 - Reserved names are `id` and every top-level name starting with `_`: `_ver`, `_deletedAt`, `_traces`, `_addSeq`, `_applySeq`, `_objectId`. Input ops can't write them (§5.0).
 - All other fields belong to the dataset (schema and handler, §8).
 
-`_ver` is a tree. Each entry is either:
-- a **string** versionId: the path and everything below it share that version; or
-- an **object** of per-key entries plus an optional `*` default, the version of every key not listed. `*` can't be a field name (§5.0) and avoids anyenc's special empty-key encoding.
+`_ver` is a tree. Each entry is:
+- a **string** versionId: the path and everything below it share that version;
+- an **object** of per-key entries plus an optional `*` default, the version of every key not listed (`*` can't be a field name, §5.0); or
+- a **set node** `{ ".": baseVersion, "<14-char-hash>": elemVersion }` on declared array fields (§5.3–5.4), where `"."` holds the baseline `$set`/`$unset` version (`""` before any whole-field write; `.` can't appear in a field segment, §5.0) and each 14-char `base64url` key (`SHA-256(canon(elem))[:10]`) holds the latest `$addToSet`/`$pull` version strictly above `"."`. When a newer `$set` or `$unset` beats `"."` and every element entry, the set node collapses back to a plain string versionId.
 
 Lookup walks `_ver` along the path. If the walk leaves the enumerated keys, the `*` at the node where it left applies; with no `*`, the version is `""`, the "no version" sentinel that sorts below every real versionId. The node-local `*` is always enough because splitting a covered entry copies the inherited version onto every intermediate node it creates (§3.2).
 
@@ -88,6 +89,10 @@ Siblings that happen to share a version are never factored into a `*` or collaps
 
 When a finer write splits a collapsed or `*`-covered entry, the inherited version is copied as a `*` onto every intermediate object the split creates, so the broad write still covers unenumerated deeper siblings.
 
+**A landed nested write makes every ancestor an object.** A `$set` or `$unset` that lands at a nested path creates each missing ancestor as `{}` and replaces a non-object one, even when it leaves no value behind: `$unset a.y` on a record without `a` yields `a: {}`. Once a broad write and a leaf `$set` have both applied, the record no longer shows what the broad write was, so a leaf `$unset` that kept a scalar ancestor, or left a missing one missing, would depend on delivery order. A position whose `_ver` entry is an object therefore always holds an object.
+
+The rule comes without a handler-version bump (versioning.md), so a row applied by a release that lacks it keeps its shape until the object is rebuilt: there the ancestor of a nested `$unset` can still be absent or a scalar.
+
 ### 3.3 Auto-creation via Upsert
 
 There is no `insert` op. `RecordChange.upsert` controls creation:
@@ -97,7 +102,7 @@ There is no `insert` op. `RecordChange.upsert` controls creation:
 
 A create is usually `upsert: true` with a multi-field `$set` (§5.1). Concurrent creates of one id merge per field through gating. Handler hooks see only the first one a replica applies as a create (`BeforeCreate`); a later one runs `BeforeModify`, so a create-only rule depends on arrival order ([user-datasets.md](user-datasets.md) § The IdRule: user contract).
 
-`delete` ignores the flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen.
+`delete` needs no flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen. A delete that carries the flag also applies the creation-marker min rule when it reaches a tombstone (§3.4).
 
 #### Empty record id
 
@@ -127,23 +132,25 @@ Delete keeps the record as a tombstone:
 ```json
 { "id": "block_42", "_deletedAt": "2024-05-06T12:53:20Z", "_ver": { "id": "!A0", "*": "!C9" } }
 ```
-`_deletedAt` is a datetime taken from the change timestamp. Content fields are wiped. `_ver` shrinks to `id` (the preserved creation version, §3.5) and `*` (the delete version). `_traces` carry over as in §3.6. Sorting by `_ver.id` still places the tombstone at its creation point.
+`_deletedAt` is a datetime taken from the change timestamp. Content fields are wiped. `_ver` shrinks to `id` (the creation marker, §3.5) and `*` (the delete version). `_traces` carry over as in §3.6. A sort by `_ver.id` places the tombstone at its creation point, or lower when the delete is older than the create (§3.5).
 
 **Tombstones are sticky.** Every later modify on a tombstone is dropped regardless of version; the CRDT has no resurrection. An undelete feature belongs above the CRDT.
 
 The local writer sees the drop: a non-delete modify (upsert included) on a tombstone adds a whole-record rejection (`OpIndex -1`, `ErrRecordDeleted`, re-exported as `space.ErrRecordDeleted`) to the apply result. The creation-marker min rule still applies. Deleting a tombstone is not a rejection; repeated deletes are idempotent.
 
+Of two concurrent deletes, the one delivered first writes the tombstone. The other changes nothing, unless it carries `upsert` and is below the creation marker: it then lowers the marker and adds its `_traces` entry. So `_deletedAt`, `_ver.*` and `_traces` depend on which delete was delivered first and may differ between peers. A delete that reaches a tombstone can't be merged in: it skips `BeforeDelete`, whose author gate needs the creator stamp the tombstone no longer holds. For the same reason a delete carrying `upsert` lowers the marker of a tombstone even where `BeforeDelete` rejects it on a live or absent record, so under an author gate the marker then depends on delivery order. The SDK's writers send no delete with `upsert`.
+
 A dataset declared `DeleteBy: none` (user-datasets.md § Declaration vocabulary) never writes a tombstone: the local pre-flight refuses the delete with `ErrDatasetUndeletable` before the change exists, and apply drops one written elsewhere.
 
 ### 3.5 `_ver.id` creation-version marker
 
-`_ver.id` holds the version of the record's earliest upsert. Callers use it as an indexed creation-order key; chat datasets, for example, sort messages by `_ver.id` descending.
+`_ver.id` holds the lowest version among the record's upserts and the delete that wrote its tombstone. Callers use it as an indexed creation-order key; chat datasets, for example, sort messages by `_ver.id` descending.
 
-**Min rule.** Every upsert sets `_ver.id = min(current, incoming)`; the marker only moves down. Strict modifies leave it alone. Deleting a live record keeps its `_ver.id`; deleting an absent record seeds it with the delete version, which an older upsert can still lower. `min` is commutative and associative, so peers that receive concurrent upserts in different orders converge on the causally earliest one.
+**Min rule.** Every upsert sets `_ver.id = min(current, incoming)`; the marker only moves down. Strict modifies leave it alone. A delete that writes a tombstone applies the rule too: the tombstone takes `min(current, delete version)`, or the delete version when the record is absent, and an older upsert can still lower it. `min` is commutative and associative, so peers that receive concurrent upserts in different orders converge on the causally earliest one.
 
 **Not a default.** Looking up an unenumerated field never falls back to `_ver.id`; it returns `""` unless a `*` applies. Per-field gating stays intact.
 
-**Across delete.** A tombstone keeps `_ver.id`, so a deleted record sorts where it was created. An upsert that hits the tombstone is still dropped, but lowers the marker when older, so peers that saw the delete first agree with peers that saw the upsert first.
+**Across delete.** A delete above the marker keeps it, so the deleted record sorts where it was created. A delete below the marker, written by a peer that never saw the create, lowers it; a tombstone written by a release that lacks this rule keeps the create's version until the object is rebuilt (versioning.md). An upsert that hits the tombstone is still dropped, but lowers the marker when older, so peers that saw the delete first agree with peers that saw the upsert first. A delete without `upsert` that reaches a tombstone changes nothing (§3.4): when the lower of two concurrent deletes is such a delete and is below every upsert, the marker depends on which of the two was delivered first.
 
 ### 3.6 `_traces` — trace-id correlation map
 
@@ -171,7 +178,7 @@ Stamping runs in the same apply step, after the ops:
 
 The map stays bounded by the distinct versionIds live in `_ver`. When a later `$set` supersedes a field's version, that version's traces fall out unless another entry, typically `_ver.id`, still references it.
 
-`$addToSet`, `$pull` and `$inc` don't update `_ver`, so their traces are not kept on the record.
+`$inc` (and `$addToSet` / `$pull` on undeclared `Dynamic` fields) doesn't update `_ver`, so its traces are not kept on the record. On declared array fields, `$addToSet` and `$pull` stamp per-element versions in `_ver` and retain their `_traces` entries until superseded or collapsed.
 
 Delete copies `_traces` onto the tombstone; GC then keeps the entries for the creation marker and the delete itself, so history queries still find deleted records.
 
@@ -197,7 +204,7 @@ The CRDT Controller:
 - `MaxAddSeq()` returns the highest AddSeq the object has applied.
 - `SetMaxAddSeq(seq)` seeds the watermark on restore, once, before any `ApplyChange`.
 - `ApplyChange` raises the watermark monotonically. Replaying a lower AddSeq applies idempotently and doesn't lower it.
-- Zero means nothing observed yet. A change that fails as a whole (unknown dataset, empty `DataVersion`, empty-id rule) leaves the watermark alone. Op rejections don't fail a change: it commits and the watermark advances.
+- Zero means nothing observed yet. A change that fails as a whole (unknown dataset, unsupported protocol version, empty-id rule) leaves the watermark alone. Op rejections don't fail a change: it commits and the watermark advances.
 - The Controller persists the watermark inside the change's WriteTx, atomically with the records it covers, and stamps `_addSeq` on each written record.
 
 ### Restore / reindex contract
@@ -255,23 +262,21 @@ For each path: if `_ver[path] < versionId`, write the value and set `_ver[path] 
 ```json
 { "$unset": { "description": "" } }
 ```
-Gated like `$set`. When newer, removes the field and sets `_ver[path] = versionId`. The multi-field form takes an object whose keys are unset; values are ignored.
+Gated like `$set`. When newer, removes the field and sets `_ver[path] = versionId`. A nested `$unset` that lands leaves an object at every ancestor of its path (§3.2). The multi-field form takes an object whose keys are unset; values are ignored.
 
-### 5.3 `$addToSet` (commutative)
+### 5.3 `$addToSet`
 ```json
 { "$addToSet": { "tags": "urgent" } }
 ```
-- Skipped when `_ver[field] ≥ versionId`: a newer `$set`/`$unset` replaced the whole field.
-- Skipped when the field holds a non-array value.
-- Otherwise adds the element if absent. `_ver[field]` is not updated, so concurrent adds all land.
+- **Declared array fields (LWW-Element-Set):** Canonicalizes the element (`-0.0` normalized to `+0.0`, object keys UTF-8 sorted; `NaN`, duplicate object keys, and unknown `anyenc` tags are rejected with `ErrValidation`) and hashes it to a 14-char `base64url` key (`SHA-256[:10]`). Gated against the pre-change baseline `"."` and element version (`base >= versionId || elemVer >= versionId`); within one change, ops on the set path share the pre-change gate so `[$pull(x), $addToSet(x)]` yields `[x]` (whereas two whole-object `$set`/`$unset` ops on an ancestor path follow standard scalar gating where the first op stamps `versionId` on `_ver[ancestor]`, or its `"*"` floor when newer element versions survive). When newer, removes any existing canon-equal copies, stamps the element's version to `versionId`, and places element-op survivors after the baseline slice in ascending element `versionId` order (tie-broken by intra-change op order). Running `$addToSet(x)` when `x` is already present bumps `x`'s element version and places `x` at its new version position among element-op survivors (collapsing duplicate copies of `x` from an earlier `$set`). Cross-kind ops (`$inc`, `$incGated`, nested `$set`/`$unset` below the array path, non-array `$set`) are rejected. For sets growing into thousands of members, prefer a keyed dataset (one record per member).
+- **Undeclared `Dynamic` fields:** Skipped when `_ver[field] ≥ versionId` or when the field holds a non-array value; otherwise appends the element if absent (by value equality) without updating `_ver[field]`.
 
-### 5.4 `$pull` (commutative)
+### 5.4 `$pull`
 ```json
 { "$pull": { "tags": "urgent" } }
 ```
-Same checks as `$addToSet`; removes matching elements; doesn't update `_ver[field]`.
-
-Concurrent `$addToSet` and `$pull` of the same element have no per-element ordering, so the result depends on delivery order.
+- **Declared array fields (LWW-Element-Set):** Same canonical validation and `(base, elemVer)` gate as `$addToSet`. When newer, removes all canon-equal copies (materializing `[]` if the field was absent) and stamps `<hash>: versionId` in `_ver[field]` so older `$addToSet(x)` and `$set` containing `x` are suppressed until collapsed by a newer whole-field `$set` or `$unset`.
+- **Undeclared `Dynamic` fields:** Skipped when `_ver[field] ≥ versionId` or when the field holds a non-array value; removes matching elements (by value equality) without updating `_ver[field]`, so concurrent `$addToSet` and `$pull` on undeclared fields depend on delivery order.
 
 ### 5.5 `$inc` (commutative counter)
 ```json
@@ -290,8 +295,8 @@ Adds the delta. Skipped when `_ver[field] ≥ versionId` (a newer `$set` owns th
 No payload; the id comes from `RecordChange.id`.
 
 - Absent record → a tombstone with `_deletedAt` from the change timestamp and `_ver = { "id": versionId, "*": versionId }`.
-- Live record → replaced by a tombstone that keeps the existing `_ver.id`.
-- Tombstone → no-op.
+- Live record → replaced by a tombstone with `_ver.id = min(existing, versionId)` (§3.5).
+- Tombstone → no-op; with `upsert`, the min rule on `_ver.id` (§3.5).
 
 Tombstones are sticky (§3.4).
 
@@ -301,8 +306,8 @@ Tombstones are sticky (§3.4).
 |----|----------------------|----------------------|--------------|
 | `$set` | yes | yes | no (LWW) |
 | `$unset` | yes | yes | no (LWW) |
-| `$addToSet` | yes | no | yes (set merge) |
-| `$pull` | yes | no | yes (set merge) |
+| `$addToSet` | yes (`"."` + `<hash>` on declared arrays) | declared arrays: yes; dynamic: no | declared: LWW-Element-Set; dynamic: set merge |
+| `$pull` | yes (`"."` + `<hash>` on declared arrays) | declared arrays: yes; dynamic: no | declared: LWW-Element-Set; dynamic: set merge |
 | `$inc` | yes (against `$set`) | no | yes (counter) |
 | `$incGated` | yes | yes | no (LWW; not convergent, §15.6) |
 | `delete` | sticky tombstone | `_ver` becomes `{ "id": creation, "*": v }` | n/a, delete wins |
@@ -321,7 +326,7 @@ Change {
   spaceId:      string            // any-sync space id
   objectId:     string            // any-sync object tree id
   dataset:      string            // exactly one dataset per change
-  dataVersion:  string            // schema/handler version peers gate on; required
+  dataVersion:  string            // optional <typeId>:<shortId> runtime schema refs
   changeId:     string            // content-addressed DAG change id
   versionId:    string            // peer-local orderId (§4)
   addSeq:       uint64            // local delivery sequence (§4a)
@@ -341,7 +346,7 @@ Change {
 }
 ```
 
-An empty `dataVersion` fails with `ErrMissingDataVersion`; its meaning is defined in [types-properties-proposal.md](types-properties-proposal.md) § Change-level DataVersion.
+`dataVersion` (`v` on the wire) is optional and carries only runtime `<typeId>:<shortId>[;...]` schema references; compiled-in and module datasets evolve wire shape through integer `FormatVersion` (`fv`) and `ProtoVersion` (`p`) ([versioning.md](versioning.md)).
 
 `versionId` orders and gates. `changeId` is content-addressed: stable across peers and replays, with no coordination. It seeds empty-id derivation (§3.3) and must be set when any record has an empty id.
 
@@ -363,12 +368,12 @@ A change touches any number of records in exactly one dataset. There are no atom
 The payload is the `Data` of an any-sync tree change; any-sync signs and encrypts the outer change. The payload is an anyenc object with short keys:
 
 ```
-{ d: dataset, v: dataVersion, t?: [traceId, ...], r: [record, ...] }
+{ p?: protoVersion, d: dataset, fv?: formatVersion, v?: dataVersion, t?: [traceId, ...], r: [record, ...] }
 record: { i?: id, u?: upsert, o: [op, ...] }
 op:     { t: type, p?: [segment, ...], v?: payload }
 ```
 
-Payloads above a size threshold are S2-compressed; decoding accepts both forms. `versionId`, `changeId`, `addSeq`, the object and space ids, and the timestamp come from the any-sync envelope. Codec: `internal/object/wire.go`.
+`p` and `fv` are integers encoded via `NewNumberInt` when `>= 2` and omitted at baseline `1`; `v` is omitted when empty. Payloads above a size threshold are S2-compressed; decoding accepts both forms. `versionId`, `changeId`, `addSeq`, the object and space ids, and the timestamp come from the any-sync envelope. Codec: `internal/object/wire.go`.
 
 ---
 
@@ -377,8 +382,10 @@ Payloads above a size threshold are S2-compressed; decoding accepts both forms. 
 ```
 applyChange(change):
     // Whole-change failures: nothing applies, watermarks unchanged.
-    if change.dataVersion == "": fail ErrMissingDataVersion
+    if change.protoVersion > SupportedProtoVersion: fail ErrUnsupportedProtoVersion
     handler = handlers[change.dataset]                 // else ErrUnknownDataset
+    if change.originalFormatVersion < reg.formatVersion and reg.normalizeChange != nil:
+        change = reg.normalizeChange(change)
     ids = resolveRecordIds(change)                     // §3.3
 
     // Content gate (§7.2): path rules (§5.0) + field scope (§9).
@@ -396,11 +403,13 @@ applyChange(change):
 applyRecord(id, rc, change):
     rec = records[id]
     if rc has a delete op:
-        if rec is tombstone: return                    // idempotent
+        if rec is tombstone:                           // idempotent
+            if rc.upsert: rec._ver.id = min(rec._ver.id, change.v)
+            return
         handler.BeforeDelete                           // error → reject record
         records[id] = tombstone(
             _deletedAt = change.timestamp,
-            _ver       = { "id": rec?._ver.id or change.v, "*": change.v },
+            _ver       = { "id": min(rec?._ver.id, change.v), "*": change.v },
         )
         return
 
@@ -442,8 +451,11 @@ applyOp(rec, op, v):
             else:
                 gatedUnset(rec, v, op.path)
         case $addToSet, $pull:
-            if getOrder(rec, op.path) >= v or field is not an array: skip
-            add or remove the element                  // _ver NOT updated
+            if path is a declared array:
+                applySetElemOp(rec, preVer, v, op)     // hashed LWW-Element-Set (§5.3–5.4)
+            else:
+                if getOrder(rec, op.path) >= v or field is not an array: skip
+                add or remove the element              // _ver NOT updated
         case $inc:
             if getOrder(rec, op.path) >= v or field is not a number: skip
             rec[op.path] = (rec[op.path] or 0) + op.payload   // _ver NOT updated
@@ -478,6 +490,8 @@ mergeReplace(rec, path, verSubtree, value, v):         // value nil = unset
     // A non-object value lands only when nothing survives.
 ```
 
+`writeValue` and `removeValue` make every ancestor of `path` an object (§3.2).
+
 `gateVersion(rec, path)` walks `_ver` along the path and returns either one authoritative version (an explicit string, a collapsed ancestor, the local `*`, or `""` when untracked) or, when the entry at the path is an object, that subtree, meaning finer writes exist below and the per-leaf merge must run.
 
 `getOrder(rec, path)` gates the commutative ops and `$incGated`. It walks like `gateVersion`, but when the entry at the path is an object it returns the maximum version below it. The aggregate is safe here: a position with finer entries below holds an object, and these ops skip non-array or non-number values anyway.
@@ -505,7 +519,7 @@ The local writer is strict: `ValidateChange` rejects a fresh change with any str
 
 ## 8. Handlers
 
-A handler is per-dataset behavior: lifecycle hooks the apply path calls inside the write transaction (§7.2). The dataset's name, wire `DataVersion`, indexes, field schema and read-tracking opt-in are declared next to the handler at registration (§8.1), not implemented by it.
+A handler is per-dataset behavior: lifecycle hooks the apply path calls inside the write transaction (§7.2). The dataset's name, `FormatVersion`, `HandlerVersion`, indexes, field schema and read-tracking opt-in are declared next to the handler at registration (§8.1), not implemented by it.
 
 ```go
 type Handler interface {
@@ -534,7 +548,7 @@ Any hook may be a no-op; `DefaultHandler` is the embeddable no-op base. Errors f
 
 Fields a schema declares `derived` are writable only through `Sink`: the content gate rejects input ops on them.
 
-**ObjectStamper** is the reverse direction, for the handler of a shared dataset (the per-space `objects` row). `StampObject(ctx, sink)` runs once per applied synced change on any other dataset of the object, after its records landed and only if the change wrote something. The derived ops apply to the object's row with the change's versionId as a strict update; an absent or tombstoned row is left alone. This is how `modifiedAt` / `modifiedBy` track writes to editor blocks, chat messages and runtime datasets. Local and account-route changes never trigger it, because their versions belong to other domains. It is SDK-internal; consumer datasets can't declare one.
+**ObjectStamper** is the reverse direction, for the handler of a shared dataset (the per-space `objects` row). `StampObject(ctx, sink)` runs once per applied synced change on any other dataset of the object, after its records ran and whenever at least one record created, deleted, or had an op accepted by `BeforeModify` (a fully rejected change stamps nothing). The derived ops apply to the object's row with the change's versionId as a strict update; an absent or tombstoned row is left alone. This is how `modifiedAt` / `modifiedBy` track writes to editor blocks, chat messages and runtime datasets. Local and account-route changes never trigger it, because their versions belong to other domains. It is SDK-internal; consumer datasets can't declare one.
 
 ### 8.1 Registration
 
@@ -543,7 +557,7 @@ Consumers register datasets at `sdk.Open` through `config.Config.Types`: each `h
 ```go
 handler.Dataset{
     Name:           "chat_messages",     // unique across the whole catalog
-    DataVersion:    "chat_messages-v2",  // stamped on every change; peers gate on it
+    FormatVersion:  2,                   // wire format version stamped on LocalWrite (0 means 1)
     HandlerVersion: 2,                   // local; a bump rebuilds materialized rows
     Handler:        messagesHandler{},   // nil with a declared Schema → generic schema handler
     Schema:         …,                   // field classes (§9); zero value = Dynamic
@@ -556,11 +570,11 @@ Internally, and for the tech space's system datasets, the same bundle is a `crdt
 
 The handler set isn't fixed at compile time. It can differ across app versions, and datasets defined at runtime on type objects register late: the store's catalog carries them, and a controller picks them up by being rebuilt (evicted and reloaded). A live Controller's handler maps never change.
 
-`config.Config.Modules` takes `handler.Module` entries, factories the store instantiates per collection. A module's canonical collection registers on every controller when the store opens, with the module's `DataVersion`. Each namespaced instance a type declares (`<typeId>_<key>`) is built by `Module.New(instance)` into its own `HandlerReg` when the catalog compiles the declaration, with the module's `HandlerVersion` composed in. One module, many registrations, identical behavior.
+`config.Config.Modules` takes `handler.Module` entries, factories the store instantiates per collection. A module's canonical collection registers on every controller when the store opens (`LocalWrite` strips non-pair `DataVersion` labels on the wire and wire format evolves via `FormatVersion`). Each namespaced instance a type declares (`<typeId>_<key>`) is built by `Module.New(instance)` into its own `HandlerReg` when the catalog compiles the declaration, with the module's `HandlerVersion` composed in. One module, many registrations, identical behavior.
 
 ### 8.2 Unknown Datasets
 
-A change for a dataset with no registered handler is already accepted into the any-sync tree but is not applied to any-store. The space layer's apply gate parks it in the per-space detached-changes collection (`<spaceId>__detached`), the same machinery the DataVersion gate uses, and the drain replays it once a registration exists. A runtime definition applying refreshes the catalog and wakes the drainer, which evicts a stale resident controller so the rebuilt registration applies the row. Until then the dataset is invisible to queries, nothing is lost, and the object's replay doesn't stall. See [user-datasets.md](user-datasets.md) § Runtime registration. A raw Controller with no gate returns `ErrUnknownDataset`.
+A change for a dataset with no registered handler is already accepted into the any-sync tree but is not applied to any-store. The space layer's apply gate parks it in the per-space detached-changes collection (`<spaceId>__detached`), the same machinery the DataVersion gate uses, and the drain replays it once a registration exists. A runtime definition applying refreshes the catalog and wakes the drainer, which evicts a stale resident controller so the rebuilt registration applies the row. Until then a read of the dataset fails with `ErrDatasetUnknown` (§11), nothing is lost, and the object's replay doesn't stall. See [user-datasets.md](user-datasets.md) § Runtime registration. A raw Controller with no gate returns `ErrUnknownDataset`.
 
 ### 8.3 Validation
 
@@ -640,6 +654,8 @@ Terminals:
 
 `Filter` accepts whatever `query.ParseCondition` accepts: a built `query.Filter`, a JSON string, or a map with Mongo-style operators. `Sort` accepts `query.ParseSort` input: `"name"`, `"-_ver.id"` for descending, or a built `query.Sort`. Parse errors surface on the first terminal call. `Aggregate`, `AggregateObjects` and `AggregateDataset` run aggregation pipelines over the same collections, snapshot only.
 
+On an object the device holds, a terminal of `Query(objectId, dataset)` or `Aggregate(objectId, dataset, pipeline)` fails with `ErrDatasetUnknown` when the space has no registration for the dataset, as `Modify` does. A dataset the space has reads as empty on an object that holds no records of it, and an object still loaded keeps reading a dataset whose definition was removed. `Subscribe` on an object the device does not hold yet opens an empty window, whatever the dataset.
+
 ### 11.1 Projections
 
 Records come back verbatim, with `_ver` and `_traces`, in the shape the SDK stores. Values of every scope sit at their normal paths.
@@ -649,7 +665,7 @@ Tombstones are excluded by default. `Projection(ProjectionOpts{IncludeDeleted: t
 The `_ver` shape (§3.1–3.2) is the client contract; there is no separate accessor.
 
 ### 11.2 Record-level versionId
-No record-level version is returned. The greatest version in `_ver` moves whenever a gated op lands, but it misses `$addToSet`, `$pull` and `$inc`, which don't touch `_ver`.
+No record-level version is returned. The greatest version in `_ver` moves whenever a gated op (including `$addToSet` / `$pull` on declared arrays) lands, but it misses `$inc` (and `$addToSet` / `$pull` on undeclared `Dynamic` fields), which don't touch `_ver`.
 
 ---
 
@@ -670,9 +686,12 @@ type ModifyBatch struct {
 
 type ModifyResult struct {
     VersionId  VersionId     // this peer's version of the change (§4)
-    ChangeId   string        // DAG change id, stable across peers
+    ChangeId   string        // DAG change id, stable across peers ("" on local/injected)
     RecordIds  []string      // resolved ids, input order
     Rejections []OpRejection // ops and records that didn't land (§7.2)
+    ApplySeq   uint64        // per-space applySeq stamped on mutated records or shared `objects` row (0 if none mutated)
+    StoreEpoch string        // per-space rebuild epoch scoping ApplySeq
+    TraceIds   []string      // echoed caller correlation tokens
 }
 ```
 
@@ -709,7 +728,7 @@ QueryObjects().Filter(...).Sort(...).Limit(n).Subscribe(ctx, opts)
 QueryDataset(dataset).Filter(...).Sort(...).Limit(n).Subscribe(ctx, opts)
 ```
 
-`Subscribe` returns `*QueryResult{Initial, Total, HasNext, Sub}`, where `Sub` is the live `QuerySubscription`. `Snapshot(ctx, opts)` returns the same shape without `Sub`. `QueryOpts.IncludeTotal` requests a one-time count.
+`Subscribe` returns `*QueryResult{Initial, Total, HasNext, ApplySeq, StoreEpoch, Sub}`, where `Sub` is the live `QuerySubscription`. `Snapshot(ctx, opts)` returns the same shape without `Sub`. `QueryOpts.IncludeTotal` requests a one-time count.
 
 ### 13.1 Event Shape
 
@@ -717,10 +736,14 @@ A change that touches the subscription's scope produces one `SubscriptionEvent`,
 
 ```
 SubscriptionEvent {
-  versionId: string             // version of the change that produced the event
-  added:   [SubRecord, ...]     // records that entered the visible window
-  updated: [SubRecord, ...]     // records in the window that changed
-  removed: [RemovedRecord, ...] // records that left the visible window, with the reason
+  versionId:  string            // version of the change that produced the event ("" on refills/purges)
+  changeId:   string            // DAG change id on synced own events ("" on local/injected/refill/purge)
+  traceIds:   [string, ...]     // caller correlation tokens (synced and local own events)
+  applySeq:   uint64            // committed space applySeq stamped by the change or read by the refill
+  storeEpoch: string            // per-space rebuild generation scoping applySeq
+  added:      [SubRecord, ...]  // records that entered the visible window
+  updated:    [SubRecord, ...]  // records in the window that changed
+  removed:    [RemovedRecord, ...] // records that left the visible window, with the reason
 }
 
 SubRecord {
@@ -762,8 +785,20 @@ Account- and local-scope writes produce events like synced ones: one own event p
 - All record transitions of one change arrive in one event. What a re-read of storage found arrives in the event after it, with no `versionId`.
 - There is no ordering across objects.
 
-### 13.6 Own-write events
-Callers receive their own writes and recognize them by matching `ModifyResult.VersionId` with `SubscriptionEvent.VersionId`. The SDK doesn't suppress them. An own write's event also carries the rows the change moved into or out of view (the row promoted into the window when the write deleted one above it), so apply every event; within it, the records that carry `ops` are the write's own, and a record without `ops` is a row the write moved or one of its own whose row could not be read, with `doc` as the state. An event with an empty `versionId` is never an own write (§13.1).
+### 13.6 Own-write events & client reconciliation
+
+Callers receive their own writes on subscriptions; the SDK does not suppress them. Never discard whole events by `event.VersionId <= lastSeenVersionId`: concurrent peers and out-of-order DAG deliveries legitimately apply older `VersionId`s on paths with lower `_ver`. Reconcile client state using three rules:
+
+1. **Trace echo match (`traceIds` / `changeId`):** Match optimistic writes via `TraceIds` (available on both synced and local writes; `ScopeLocal` carries `TraceIds` in memory without persisting `_traces` on disk) or `ChangeId` on synced writes. Even on an own-write match, apply window transitions (`added` / `removed` for promoted or displaced rows).
+2. **Snapshot / refill ordering (`storeEpoch`, `applySeq`):** `QueryResult` (`Snapshot` and `Subscribe`) and refill `SubscriptionEvent`s report the committed `(StoreEpoch, ApplySeq)` of the read transaction. Compare `ApplySeq` only when `StoreEpoch` matches; if `StoreEpoch` differs, the local store was rebuilt and the client must resubscribe.
+3. **Per-path optimistic rebase (`_ver`):** Gate optimistic field overlays per path against `record._ver`, never by whole-event `VersionId`.
+
+Five non-standard cases to handle explicitly:
+1. **Account-scope writes (`Properties().Set` on `ScopeAccount`):** Return the carrier tree's `VersionId` and `ChangeId` with `ApplySeq == 0` until the account mirror runs `InjectedSet`; mirrored events carry the space's `ApplySeq` and `StoreEpoch`, with empty `ChangeId` and `TraceIds`.
+2. **Settings-tree object deletes and shared-dataset rebuild wipes:** Emit synthetic `Removed{Reason: RemoveDeleted}` events with empty `VersionId` and the committed `ApplySeq` of the purge transaction (or each keyed-row deletion chunk transaction on shared datasets).
+3. **Zero-landed writes:** When all ops in a write are rejected, lose their `_ver` gate, or leave target records unchanged, the target dataset's rows and `_applySeq` remain untouched and no `Updated` event is emitted on that dataset (note: on declared array/set fields, `$addToSet` of an already-present element or `$pull` of an absent element still writes an element `_ver` entry unless gated out by an equal or newer version, so it lands as a write, allocates an `ApplySeq`, and emits `Updated`). `ModifyResult.ApplySeq` is `0` unless a synced write on a non-`objects` dataset advanced the object's shared `objects` row (`modifiedAt` / `modifiedBy`), which allocates an `ApplySeq` and emits one `Updated` event on `objects`. Callers chaining `IfUnchangedSince` across writes keep their previous `ApplySeq` token when a write returns `ApplySeq == 0`.
+4. **Cross-object stream ordering:** Concurrent commits on distinct objects may arrive at `QuerySubscription` out of `ApplySeq` order.
+5. **Transport retries on non-idempotent ops:** Retrying a lost response on `$inc`, `$addToSet`, or `$pull` submits a distinct change unless deduplicated by the caller.
 
 ### 13.7 Backpressure + Recovery
 
@@ -812,17 +847,15 @@ Device A creates `block_42` with a multi-field `$set`. Device B, not having seen
 - `$set` has the lower versionId: it creates the record, then the delete replaces it with a tombstone.
 - The delete has the lower versionId: it writes a tombstone, and the later `$set` hits the sticky tombstone and is dropped entirely.
 
-Either way the delete wins.
+Either way the delete wins, and `_ver.id` is the lower of the two versions (§3.5).
 
 ### 15.4 `$addToSet` racing `$set` on the same field
-Device A at v20: `$addToSet(tags, "urgent")`
-Device B at v21: `$set(tags, ["done"])`
-Device C receives them out of order.
+On **declared array fields** (`KindArray` in dataset schema or property registry), `$set`, `$unset`, `$addToSet`, and `$pull` converge in every delivery order:
+- Device A at `v20`: `$set(tags, ["done"])`
+- Device B at `v21`: `$addToSet(tags, "urgent")`
+- Both delivery orders converge to `tags = ["done", "urgent"]` and `_ver.tags = { ".": "v20", "<hash(urgent)>": "v21" }` (preserving caller `$set` order and any repeated `$set` elements not overridden above `"."`). If the versions are swapped (`$addToSet` at `v20`, `$set` at `v21`), both orders collapse to `tags = ["done"]` and `_ver.tags = "v21"`.
 
-- A first: `tags = ["urgent"]`, `_ver.tags` untracked (`""`). Then B at v21 applies: `tags = ["done"]`, `_ver.tags = "v21"`.
-- B first: `tags = ["done"]`, `_ver.tags = "v21"`. Then A at v20 ≤ v21 is skipped.
-
-Both orders converge to `["done"]`.
+On **undeclared `Dynamic` fields**, `$addToSet` does not stamp `_ver`, so `$set` at `v20` racing `$addToSet` at `v21` diverges (`["done", "urgent"]` vs `["done"]`). Declare array fields in the schema whenever `$addToSet`/`$pull` may race `$set` or `$pull`.
 
 ### 15.5 Concurrent `$inc`
 ```
@@ -854,8 +887,8 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 ## 16. Out of Scope
 
 - **Text CRDT** — rich text with per-character merging.
-- **Per-element versions for sets** — concurrent `$addToSet` and `$pull` of one element depend on delivery order (§5.4).
-- **Ordered lists / CRDT arrays** — only commutative set operations exist.
+- **Per-element versions on undeclared `Dynamic` arrays** — per-element `_ver` nodes apply only to declared array fields (§5.3–5.4); undeclared `Dynamic` arrays remain unversioned.
+- **Ordered lists / positional CRDT arrays** — `$push` / index-insert operations do not exist.
 - **Atomic multi-dataset changes** (§6.3).
 - **Tombstone pruning** — record tombstones are kept.
 - **Own-write suppression** in events.
@@ -866,7 +899,7 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 
 1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
 
-2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case.
+2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. Declared array fields avoid this restriction via hashed LWW-Element-Set `_ver` nodes (§5.3–5.4); undeclared `Dynamic` arrays follow the same single-mode rule as `$inc` (§15.4).
 
 3. **`_ver.id` min-update is transactional.** `lowerCreationMarker` mutates the record even when every op is otherwise dropped (the sticky-tombstone case). It runs inside the change's `WriteTx`, so a crash can't persist the marker without the rest of the change.
 

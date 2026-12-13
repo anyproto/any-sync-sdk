@@ -55,9 +55,9 @@ func TestStoreChangedObjects_DelegatesToMeta(t *testing.T) {
 	ctx, s := feedStore(t)
 	coll, err := s.metaCollection(ctx)
 	require.NoError(t, err)
-	require.NoError(t, crdt.PersistMeta(ctx, coll, "o1", 5, 5, nil, "spaceA"))
-	require.NoError(t, crdt.PersistMeta(ctx, coll, "o2", 15, 15, nil, "spaceA"))
-	require.NoError(t, crdt.PersistMeta(ctx, coll, "other", 99, 99, nil, "spaceB"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, coll, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, coll, crdt.MetaWrite{ObjectId: "o2", SpaceId: "spaceA", MaxAddSeq: 15, MaxApplySeq: 15}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, coll, crdt.MetaWrite{ObjectId: "other", SpaceId: "spaceB", MaxAddSeq: 99, MaxApplySeq: 99}))
 
 	changed, err := s.ChangedObjects(ctx, 0, 0)
 	require.NoError(t, err)

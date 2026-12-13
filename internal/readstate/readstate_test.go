@@ -653,3 +653,484 @@ func TestUnreadSince_IndexServed(t *testing.T) {
 	}
 	assert.Equal(t, "idx__read_sp_ss", used, ex.Plan)
 }
+
+func TestTrack_LateDrainedAncestorOfFrontierBornRead(t *testing.T) {
+	f := newFixture(t)
+	// DAG: c1(parked) <- c2 <- c3; concurrent branch b1(parked, v015 < v03) off root.
+	f.changes["c1"] = fakeChange{prev: nil, v: "v01"}
+	f.changes["b1"] = fakeChange{prev: nil, v: "v015"}
+	f.track(t, mkTrack("obj", "c2", "v02", []string{"c1"}, "message"))
+	f.track(t, mkTrack("obj", "c3", "v03", []string{"c2"}, "message"))
+
+	_, err := f.MarkRead(ctx, "obj", []string{"c3"})
+	require.NoError(t, err)
+
+	// c1 drains late: causal ancestor of frontier head c3 -> born read.
+	f.track(t, mkTrack("obj", "c1", "v01", nil, "message"))
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+	counts, err := f.Counts(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, counts)
+
+	// b1 drains late with smaller OrderId ("v015" < "v03") on a concurrent branch -> stays unread.
+	f.track(t, mkTrack("obj", "b1", "v015", nil, "message"))
+	entries, _, err = f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "b1", entries[0].ChangeId)
+}
+
+func TestMarkRead_ClearsUnreadAncestorBehindFrontierHead(t *testing.T) {
+	f := newFixture(t)
+	// Simulate pre-existing unread entry c1 sitting behind frontier head c3,
+	// plus concurrent unread branch b1 (v015 < v03).
+	f.changes["c1"] = fakeChange{prev: nil, v: "v01"}
+	f.changes["c2"] = fakeChange{prev: []string{"c1"}, v: "v02"}
+	f.changes["c3"] = fakeChange{prev: []string{"c2"}, v: "v03"}
+	f.track(t, mkTrack("obj", "c1", "v01", nil, "message"))
+	f.track(t, mkTrack("obj", "b1", "v015", nil, "message"))
+	require.NoError(t, f.persistState(ctx, "obj", &objState{
+		frontier: map[string]struct{}{"c3": {}},
+		pending:  map[string]struct{}{},
+		counters: map[string]int{"message": 2},
+		stateSeq: 10,
+	}))
+
+	// Calling MarkRead with c3 (already in frontier) must walk past c3 to clear c1,
+	// while leaving concurrent branch b1 unread.
+	res, err := f.MarkRead(ctx, "obj", []string{"c3"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"c1"}, entryIds(res.Removed))
+
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "b1", entries[0].ChangeId)
+	counts, err := f.Counts(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"message": 1}, counts)
+}
+
+func TestMarkRead_SweptFrontierCacheAndChangedSinceOverflow(t *testing.T) {
+	f := newFixture(t)
+	f.changes["c1"] = fakeChange{prev: nil, v: "v01"}
+	f.changes["c2"] = fakeChange{prev: []string{"c1"}, v: "v02"}
+	f.changes["c3"] = fakeChange{prev: []string{"c2"}, v: "v03"}
+	f.changes["c4"] = fakeChange{prev: []string{"c3"}, v: "v04"}
+	f.track(t, mkTrack("obj", "c1", "v01", nil, "message"))
+	f.track(t, mkTrack("obj", "b1", "v015", nil, "message"))
+	require.NoError(t, f.persistState(ctx, "obj", &objState{
+		frontier: map[string]struct{}{"c3": {}},
+		pending:  map[string]struct{}{},
+		counters: map[string]int{"message": 2},
+		stateSeq: 10,
+	}))
+
+	before := f.resolves
+	_, err := f.MarkRead(ctx, "obj", []string{"c3"})
+	require.NoError(t, err)
+	assert.Greater(t, f.resolves, before, "first sweep walks c3 ancestors")
+
+	afterFirst := f.resolves
+	_, err = f.MarkRead(ctx, "obj", []string{"c3"})
+	require.NoError(t, err)
+	assert.Equal(t, afterFirst, f.resolves, "sweptFrontier cache skips repeat walk of c3")
+
+	f.track(t, mkTrack("obj", "c4", "v04", []string{"c3"}, "message"))
+	_, err = f.MarkRead(ctx, "obj", []string{"c4"})
+	require.NoError(t, err)
+	st, err := f.loadState(ctx, "obj")
+	require.NoError(t, err)
+	assert.False(t, f.isStateFrontierSwept("obj", st, "c3"), "superseded head c3 pruned from swept cache")
+	assert.True(t, f.isStateFrontierSwept("obj", st, "c4"), "new head c4 cached in swept cache")
+
+	f.EvictCache("obj")
+	assert.False(t, f.isStateFrontierSwept("obj", st, "c4"), "EvictCache drops cached object state")
+
+	dirty, err := f.ChangedSince(ctx, math.MaxUint64, 10)
+	require.NoError(t, err)
+	assert.Empty(t, dirty, "ChangedSince at MaxUint64 returns empty without int overflow")
+}
+
+func TestTrackAndMarkRead_LinearCostOnDeepHistoryAndOldUnreadBranch(t *testing.T) {
+	const n = 2000
+	f := newFixture(t)
+	id := func(i int) string { return fmt.Sprintf("c%06d", i) }
+	ver := func(i int) string { return fmt.Sprintf("v%06d", i) }
+	for i := 0; i < n; i++ {
+		var prev []string
+		if i > 0 {
+			prev = []string{id(i - 1)}
+		}
+		f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+	}
+	_, err := f.MarkRead(ctx, "obj", []string{id(n - 1)})
+	require.NoError(t, err)
+
+	// Late ancestor near head resolves only down to its depth, not to root.
+	f.resolves = 0
+	f.track(t, mkTrack("obj", id(n-5), ver(n-5), []string{id(n - 6)}, "message"))
+	assert.LessOrEqual(t, f.resolves, 10, "near-head ancestor expands only down to its version")
+
+	// Draining 100 oldest ancestors walks the chain once, not 100x.
+	f.resolves = 0
+	for k := 1; k <= 100; k++ {
+		f.track(t, mkTrack("obj", id(k), ver(k), []string{id(k - 1)}, "message"))
+	}
+	assert.LessOrEqual(t, f.resolves, n, "100 drained oldest ancestors reuse progressive frontier closure")
+
+	// Subsequent drained ancestors and low-version concurrent branches cost 0 resolves.
+	f.resolves = 0
+	f.track(t, mkTrack("obj", id(105), ver(105), []string{id(104)}, "message"))
+	f.changes["branch"] = fakeChange{prev: []string{id(10)}, v: ver(10) + "x"}
+	f.track(t, mkTrack("obj", "branch", ver(10)+"x", []string{id(10)}, "message"))
+	assert.Zero(t, f.resolves, "expanded frontier closure answers both covered and concurrent changes in O(1)")
+
+	// Reading new head messages while an old unread branch row sits far below stops at swept frontier.
+	for j := 0; j < 3; j++ {
+		cur := n + j
+		f.resolves = 0
+		f.track(t, mkTrack("obj", id(cur), ver(cur), []string{id(cur - 1)}, "message"))
+		_, err := f.MarkRead(ctx, "obj", []string{id(cur)})
+		require.NoError(t, err)
+		assert.Zero(t, f.resolves, "MarkRead stops immediately at swept frontier head")
+	}
+}
+
+func TestReadState_NotFoundGapAndIncompleteSweepDoNotStickInCache(t *testing.T) {
+	f := newFixture(t)
+	f.changes["c0"] = fakeChange{v: "v01"}
+	f.changes["c1"] = fakeChange{prev: []string{"c0"}, v: "v02"}
+	f.changes["c2"] = fakeChange{prev: []string{"c1"}, v: "v03"}
+	f.changes["c4"] = fakeChange{prev: []string{"c3"}, v: "v05"} // c3 missing initially
+
+	_, err := f.MarkRead(ctx, "obj", []string{"c4"})
+	require.NoError(t, err)
+
+	// c3 missing: c2 tracks unread, and c3 must not be permanently marked expanded.
+	f.track(t, mkTrack("obj", "c2", "v03", []string{"c1"}, "message"))
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	// Once c3 arrives, c1 is recognized as covered by frontier head c4 and MarkRead(c4) sweeps c2.
+	f.changes["c3"] = fakeChange{prev: []string{"c2"}, v: "v04"}
+	f.track(t, mkTrack("obj", "c1", "v02", []string{"c0"}, "message"))
+	_, err = f.MarkRead(ctx, "obj", []string{"c4"})
+	require.NoError(t, err)
+
+	entries, _, err = f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestReadState_RawTxRollbackInvalidatesCachedSweptHeads(t *testing.T) {
+	f := newFixture(t)
+	f.changes["r0"] = fakeChange{v: "v01"}
+	f.changes["r1"] = fakeChange{prev: []string{"r0"}, v: "v02"}
+	f.changes["a"] = fakeChange{prev: []string{"r1"}, v: "v03"}
+
+	_, err := f.MarkRead(ctx, "obj", []string{"a"})
+	require.NoError(t, err)
+
+	// Simulate a legacy unread row below frontier head "a" and a pending remote head "p".
+	require.NoError(t, f.insertEntry(ctx, mkTrack("obj", "r1", "v02", []string{"r0"}, "message")))
+	st, err := f.loadState(ctx, "obj")
+	require.NoError(t, err)
+	st.counters["message"] = 1
+	st.stateSeq = 2000
+	require.NoError(t, f.persistState(ctx, "obj", st))
+	f.ClearCache()
+
+	_, err = f.MergeHeads(ctx, "obj", []string{"p"})
+	require.NoError(t, err)
+	f.changes["p"] = fakeChange{prev: []string{"a"}, v: "v04"}
+
+	selfP := mkTrack("obj", "p", "v04", []string{"a"}, "message")
+	selfP.SelfAuthored = true
+	selfP.ApplySeq = 2001
+
+	tx, err := f.db.WriteTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, f.TrackChange(tx.Context(), selfP))
+	require.NoError(t, tx.Rollback())
+
+	selfP.ApplySeq = 2002
+	require.NoError(t, f.TrackChange(ctx, selfP))
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries, "replayed pending head after raw tx rollback must still sweep r1")
+}
+
+func TestReadState_WarmCacheSurvivesConcurrentReaderSupersedeAndSelfAdvance(t *testing.T) {
+	f := newFixture(t)
+	const n = 2_000
+	id := func(i int) string { return fmt.Sprintf("c%05d", i) }
+	ver := func(i int) string { return fmt.Sprintf("v%05d0", i) }
+	for i := 0; i < n; i++ {
+		var prev []string
+		if i > 0 {
+			prev = []string{id(i - 1)}
+		}
+		f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+	}
+	head := id(n - 1)
+	_, err := f.SeedFrontier(ctx, "obj", []string{head})
+	require.NoError(t, err)
+	f.changes["old"] = fakeChange{prev: []string{id(10)}, v: ver(10) + "5"}
+	f.track(t, mkTrack("obj", "old", ver(10)+"5", []string{id(10)}, "message"))
+	_, err = f.MarkRead(ctx, "obj", []string{head})
+	require.NoError(t, err)
+	f.track(t, mkTrack("obj", id(1), ver(1), []string{id(0)}, "message"))
+
+	// Concurrent committed-state reader during an open WriteTx keeps both closure and swept heads.
+	f.resolves = 0
+	f.changes["m0"] = fakeChange{prev: []string{id(n - 2)}, v: ver(n-2) + "5"}
+	require.NoError(t, f.WriteTx(ctx, func(txCtx context.Context) error {
+		if err := f.TrackChange(txCtx, mkTrack("obj", "m0", ver(n-2)+"5", []string{id(n - 2)}, "message")); err != nil {
+			return err
+		}
+		_, _, err := f.UnreadEntries(ctx, "obj")
+		return err
+	}))
+	_, err = f.MarkRead(ctx, "obj", []string{head})
+	require.NoError(t, err)
+	f.track(t, mkTrack("obj", id(2), ver(2), []string{id(1)}, "message"))
+	assert.Zero(t, f.resolves)
+
+	// Keyed supersede keeps the warm closure and swept heads intact.
+	f.changes["k1"] = fakeChange{prev: []string{id(n - 2)}, v: ver(n-2) + "6"}
+	f.changes["k2"] = fakeChange{prev: []string{"k1"}, v: ver(n-2) + "7"}
+	tk1 := mkTrack("obj", "k1", ver(n-2)+"6", []string{id(n - 2)}, "message")
+	tk1.Key = "edit:1"
+	tk2 := mkTrack("obj", "k2", ver(n-2)+"7", []string{"k1"}, "message")
+	tk2.Key = "edit:1"
+	f.track(t, tk1)
+	f.track(t, tk2)
+	f.resolves = 0
+	f.track(t, mkTrack("obj", id(3), ver(3), []string{id(2)}, "message"))
+	assert.Zero(t, f.resolves)
+
+	// Self-authored advances expand in place when their parents are known, so a concurrent incoming change costs 0 lookups.
+	f.resolves = 0
+	curHead := head
+	for r := 0; r < 5; r++ {
+		for k := 0; k < 3; k++ {
+			sid := fmt.Sprintf("self-%d-%d", r, k)
+			sv := fmt.Sprintf("v%05d0", n+r*10+k)
+			f.changes[sid] = fakeChange{prev: []string{curHead}, v: sv}
+			self := mkTrack("obj", sid, sv, []string{curHead}, "message")
+			self.SelfAuthored = true
+			f.track(t, self)
+			curHead = sid
+		}
+		incId := fmt.Sprintf("inc-%d", r)
+		incV := fmt.Sprintf("v%05d0", n+r*10+5)
+		f.changes[incId] = fakeChange{prev: []string{head}, v: incV}
+		f.track(t, mkTrack("obj", incId, incV, []string{head}, "message"))
+	}
+	assert.Zero(t, f.resolves)
+}
+
+func TestReadState_ClosureSlackAndRebuildAboveCap(t *testing.T) {
+	f := newFixture(t)
+	const n = 130_000
+	rounds := maxObjectClosureSlack + 16
+	id := func(p string, i int) string { return fmt.Sprintf("%s%07d", p, i) }
+	ver := func(i int) string { return fmt.Sprintf("v%07d0", i) }
+	for _, p := range []string{"a", "b"} {
+		for i := 0; i < n+rounds+5; i++ {
+			var prev []string
+			if i > 0 {
+				prev = []string{id(p, i-1)}
+			}
+			f.changes[id(p, i)] = fakeChange{prev: prev, v: ver(i)}
+		}
+		_, err := f.SeedFrontier(ctx, p, []string{id(p, n-1)})
+		require.NoError(t, err)
+	}
+
+	// Two objects near maxObjectClosureNodes coexist without evicting each other.
+	f.track(t, mkTrack("a", id("a", n-127_000), ver(n-127_000), []string{id("a", n-127_001)}, "message"))
+	f.track(t, mkTrack("b", id("b", n-127_000), ver(n-127_000), []string{id("b", n-127_001)}, "message"))
+	f.resolves = 0
+	for i := 1; i <= 3; i++ {
+		f.track(t, mkTrack("a", id("a", n-127_000+i), ver(n-127_000+i), []string{id("a", n-127_000+i-1)}, "message"))
+		f.track(t, mkTrack("b", id("b", n-127_000+i), ver(n-127_000+i), []string{id("b", n-127_000+i-1)}, "message"))
+	}
+	assert.Zero(t, f.resolves)
+
+	// Fill closure "a" to maxObjectClosureNodes, then advance past maxObjectClosureSlack to exercise slack carry and rebuild.
+	f.track(t, mkTrack("a", id("a", 1), ver(1), []string{id("a", 0)}, "message"))
+	f.resolves = 0
+	for j := 0; j < 20; j++ {
+		hd := id("a", n+j)
+		f.track(t, mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message"))
+		_, err := f.MarkRead(ctx, "a", []string{hd})
+		require.NoError(t, err)
+		f.track(t, mkTrack("a", id("a", 2+j), ver(2+j), []string{id("a", 1+j)}, "message"))
+		require.LessOrEqual(t, len(f.closures["a"].ancestors), maxObjectClosureNodes+maxObjectClosureSlack)
+	}
+	assert.Less(t, f.resolves, 50_000, "marks within slack reuse the 128k closure without rebuilding")
+
+	for j := 20; j < rounds; j++ {
+		hd := id("a", n+j)
+		f.track(t, mkTrack("a", hd, ver(n+j), []string{id("a", n+j-1)}, "message"))
+		_, err := f.MarkRead(ctx, "a", []string{hd})
+		require.NoError(t, err)
+		f.track(t, mkTrack("a", id("a", 2+j), ver(2+j), []string{id("a", 1+j)}, "message"))
+		require.LessOrEqual(t, len(f.closures["a"].ancestors), maxObjectClosureNodes+maxObjectClosureSlack)
+	}
+
+	// Verify exact answers after the post-slack rebuild: ancestors inside and below the closure are read, concurrent branches are unread.
+	f.track(t, mkTrack("a", id("a", n-500), ver(n-500), []string{id("a", n-501)}, "message"))
+	f.track(t, mkTrack("a", id("a", 500), ver(500), []string{id("a", 499)}, "message"))
+	f.changes["branch-top"] = fakeChange{prev: []string{id("a", n-500)}, v: ver(n-500) + "x"}
+	f.changes["branch-deep"] = fakeChange{prev: []string{id("a", 500)}, v: ver(500) + "x"}
+	f.track(t, mkTrack("a", "branch-top", ver(n-500)+"x", []string{id("a", n-500)}, "message"))
+	f.track(t, mkTrack("a", "branch-deep", ver(500)+"x", []string{id("a", 500)}, "message"))
+
+	entries, _, err := f.UnreadEntries(ctx, "a")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"branch-deep", "branch-top"}, entryIds(entries))
+	assert.LessOrEqual(t, f.cachedNodes, maxCachedNodes)
+
+	// An unexpanded frontier head whose parents exceed slack must set floorV to its resolved version, never "\xff".
+	f.ClearCache()
+	f.track(t, mkTrack("b", id("b", n-maxObjectClosureNodes+1), ver(n-maxObjectClosureNodes+1), []string{id("b", n-maxObjectClosureNodes)}, "message"))
+	require.Empty(t, f.closures["b"].floorV)
+	wideParents := make([]string, 0, maxObjectClosureSlack+2)
+	for k := 0; k < maxObjectClosureSlack+2; k++ {
+		pid := fmt.Sprintf("wp-%03d", k)
+		f.changes[pid] = fakeChange{prev: []string{id("b", 0)}, v: ver(1)}
+		wideParents = append(wideParents, pid)
+	}
+	f.changes["wide-head"] = fakeChange{prev: wideParents, v: ver(n + 100)}
+	_, err = f.MarkRead(ctx, "b", []string{id("b", n-1), "wide-head"})
+	require.NoError(t, err)
+	f.track(t, mkTrack("b", id("b", 1), ver(1), []string{id("b", 0)}, "message"))
+	require.NotNil(t, f.closures["b"])
+	assert.Equal(t, ver(n+100), f.closures["b"].floorV)
+}
+
+func TestReadState_RawTxRollbackAndCommitStampValidation(t *testing.T) {
+	id := func(i int) string { return fmt.Sprintf("c%04d", i) }
+	ver := func(i int) string { return fmt.Sprintf("v%04d0", i) }
+
+	hasUnread := func(t *testing.T, f *fixture, txc context.Context, changeId string) bool {
+		t.Helper()
+		entries, _, err := f.UnreadEntries(txc, "obj")
+		require.NoError(t, err)
+		for _, en := range entries {
+			if en.ChangeId == changeId {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("rolled-back pending head arrival invalidates closure stamp", func(t *testing.T) {
+		f := newFixture(t)
+		for i := 0; i < 200; i++ {
+			var prev []string
+			if i > 0 {
+				prev = []string{id(i - 1)}
+			}
+			if i != 150 {
+				f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+			}
+		}
+		_, err := f.SeedFrontier(ctx, "obj", []string{id(50)})
+		require.NoError(t, err)
+		f.track(t, mkTrack("obj", id(10), ver(10), []string{id(9)}, "message"))
+		_, err = f.MarkRead(ctx, "obj", []string{id(150)})
+		require.NoError(t, err)
+		f.changes[id(150)] = fakeChange{prev: []string{id(149)}, v: ver(150)}
+
+		tx, err := f.db.WriteTx(ctx)
+		require.NoError(t, err)
+		arr := mkTrack("obj", id(150), ver(150), []string{id(149)})
+		arr.Tracked = false
+		arr.ApplySeq = 300
+		require.NoError(t, f.TrackChange(tx.Context(), arr))
+		t120 := mkTrack("obj", id(120), ver(120), []string{id(119)}, "message")
+		t120.ApplySeq = 301
+		require.NoError(t, f.TrackChange(tx.Context(), t120))
+		require.False(t, hasUnread(t, f, tx.Context(), id(120)))
+		require.NoError(t, tx.Rollback())
+
+		t120.ApplySeq = 302
+		require.NoError(t, f.TrackChange(ctx, t120))
+		assert.True(t, hasUnread(t, f, ctx, id(120)), "rolled-back closure must not classify c0120 as read")
+	})
+
+	t.Run("rolled-back merge invalidates swept stamp for tagged and untagged rows", func(t *testing.T) {
+		f := newFixture(t)
+		for i := 0; i < 20; i++ {
+			var prev []string
+			if i > 0 {
+				prev = []string{id(i - 1)}
+			}
+			f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+		}
+		_, err := f.SeedFrontier(ctx, "obj", []string{id(9)})
+		require.NoError(t, err)
+
+		for idx, tags := range [][]string{nil, {"message"}} {
+			target := id(5 - idx)
+			gap := f.changes[id(7)]
+			delete(f.changes, id(7))
+
+			tr := mkTrack("obj", target, ver(5-idx), []string{id(4 - idx)}, tags...)
+			tr.ApplySeq = uint64(10 + idx)
+			require.NoError(t, f.TrackChange(ctx, tr))
+			require.True(t, hasUnread(t, f, ctx, target))
+
+			f.changes[id(7)] = gap
+			tx, err := f.db.WriteTx(ctx)
+			require.NoError(t, err)
+			_, err = f.MergeHeads(tx.Context(), "obj", []string{id(9)})
+			require.NoError(t, err)
+			require.False(t, hasUnread(t, f, tx.Context(), target))
+			require.NoError(t, tx.Rollback())
+
+			_, err = f.MergeHeads(ctx, "obj", []string{id(9)})
+			require.NoError(t, err)
+			assert.False(t, hasUnread(t, f, ctx, target), "merge after rolled-back merge must sweep %s", target)
+		}
+	})
+
+	t.Run("committed raw tx reuses warm closure despite concurrent committed reader", func(t *testing.T) {
+		f := newFixture(t)
+		for i := 0; i < 200; i++ {
+			var prev []string
+			if i > 0 {
+				prev = []string{id(i - 1)}
+			}
+			f.changes[id(i)] = fakeChange{prev: prev, v: ver(i)}
+		}
+		_, err := f.SeedFrontier(ctx, "obj", []string{id(50)})
+		require.NoError(t, err)
+
+		tx, err := f.db.WriteTx(ctx)
+		require.NoError(t, err)
+		_, err = f.MarkRead(tx.Context(), "obj", []string{id(150)})
+		require.NoError(t, err)
+		t100 := mkTrack("obj", id(100), ver(100), []string{id(99)}, "message")
+		t100.ApplySeq = 10
+		require.NoError(t, f.TrackChange(tx.Context(), t100))
+		require.False(t, hasUnread(t, f, tx.Context(), id(100)))
+		_, _, err = f.Frontier(ctx, "obj")
+		require.NoError(t, err)
+		_, _, err = f.UnreadEntries(ctx, "obj")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+
+		f.resolves = 0
+		f.track(t, mkTrack("obj", id(120), ver(120), []string{id(119)}, "message"))
+		assert.False(t, hasUnread(t, f, ctx, id(120)))
+		assert.Zero(t, f.resolves)
+	})
+}

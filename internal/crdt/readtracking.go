@@ -7,15 +7,6 @@ import "github.com/anyproto/any-store/v2/query"
 // Key still clears a previously-tracked same-key entry (a reaction
 // toggle: react tracks with a key, un-react clears it).
 type ReadClassification struct {
-	Track bool
-	// Tags label the unread entry and bucket the per-object counters
-	// (chat: "message", "mention", "reaction"). Ignored when
-	// Track=false.
-	Tags []string
-	// Key is the optional supersede key: a later classification with
-	// the same key replaces (Track=true) or clears (Track=false) the
-	// prior unread entry.
-	Key string
 	// Audience optionally restricts WHO counts this entry unread: the
 	// entry tracks only on replicas where the target record (post-
 	// apply) matches this typed any-store filter. On every other
@@ -37,6 +28,17 @@ type ReadClassification struct {
 	// not) so the verdict is replay-deterministic. Ignored when
 	// Track=false.
 	Audience query.Filter
+	// Key is the optional supersede key: a later classification with
+	// the same key replaces (Track=true) or clears (Track=false) the
+	// prior unread entry.
+	Key string
+	// Tags label the unread entry and bucket the per-object counters
+	// (chat: "message", "mention", "reaction"). Ignored when
+	// Track=false.
+	Tags []string
+
+	Track bool
+
 	// TrackSelfAuthored tracks this record on the change signer's own
 	// account as well. A self-authored change is otherwise born read on
 	// every device of the account; set this when the account's key

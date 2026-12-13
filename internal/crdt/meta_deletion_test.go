@@ -14,26 +14,32 @@ func TestPersistDeletionMark_StampsAndProjects(t *testing.T) {
 	require.NoError(t, EnsureMetaIndexes(ctx, coll))
 
 	// A content-bearing object row: q=5, as=5, handler versions.
-	require.NoError(t, PersistMeta(ctx, coll, "o1", 5, 5, map[string]int{"ds": 3}, "spaceA"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{
+		ObjectId:        "o1",
+		SpaceId:         "spaceA",
+		MaxAddSeq:       5,
+		MaxApplySeq:     5,
+		HandlerVersions: map[string]int{"ds": 3},
+	}))
 
 	// Deletion stamps del=true and bumps as to a fresh, higher seq.
-	require.NoError(t, PersistDeletionMark(ctx, coll, "o1", "spaceA", 9))
+	require.NoError(t, PersistDeletionMark(ctx, coll, DeletionMark{ObjectId: "o1", SpaceId: "spaceA", ApplySeq: 9}))
 
-	got, err := QueryChangedObjects(ctx, coll, "spaceA", 0, 0)
+	got, err := QueryChangedObjects(ctx, coll, ChangedObjectsQuery{SpaceId: "spaceA"})
 	require.NoError(t, err)
 	require.Equal(t, []ObjectSeq{{ObjectId: "o1", ApplySeq: 9, Deleted: true}}, got)
 
 	// q (addSeq watermark) and hv are preserved; as advanced to 9.
-	addSeq, applySeq, hv, err := LoadMeta(ctx, coll, "o1")
+	row, _, err := ReadMetaRow(ctx, coll, "o1")
 	require.NoError(t, err)
-	assert.Equal(t, uint64(5), addSeq)
-	assert.Equal(t, uint64(9), applySeq)
-	assert.Equal(t, map[string]int{"ds": 3}, hv)
+	assert.Equal(t, uint64(5), row.MaxAddSeq)
+	assert.Equal(t, uint64(9), row.MaxApplySeq)
+	assert.Equal(t, map[string]int{"ds": 3}, row.HandlerVersions)
 }
 
 func TestMetaStatus_SpaceScoped(t *testing.T) {
 	_, coll := openMetaColl(t)
-	require.NoError(t, PersistMeta(ctx, coll, "o1", 1, 1, nil, "spaceA"))
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1}))
 
 	ok, deleted, err := MetaStatus(ctx, coll, "o1", "spaceA")
 	require.NoError(t, err)
@@ -48,7 +54,7 @@ func TestMetaStatus_SpaceScoped(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 
-	require.NoError(t, PersistDeletionMark(ctx, coll, "o1", "spaceA", 2))
+	require.NoError(t, PersistDeletionMark(ctx, coll, DeletionMark{ObjectId: "o1", SpaceId: "spaceA", ApplySeq: 2}))
 	ok, deleted, err = MetaStatus(ctx, coll, "o1", "spaceA")
 	require.NoError(t, err)
 	assert.True(t, ok)
@@ -88,7 +94,7 @@ func TestSpaceDeletedGate_RoundTripPreservesSiblings(t *testing.T) {
 	gen, err := LoadOrInitGeneration(ctx, coll, "spaceA")
 	require.NoError(t, err)
 
-	require.NoError(t, PersistSpaceDeletedGate(ctx, coll, "spaceA", "HEAD-abc", 2))
+	require.NoError(t, PersistSpaceDeletedGate(ctx, coll, "spaceA", SpaceDeletedGate{Head: "HEAD-abc", Version: 2}))
 
 	head, ver, err = LoadSpaceDeletedGate(ctx, coll, "spaceA")
 	require.NoError(t, err)

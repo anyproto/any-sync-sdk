@@ -8,17 +8,17 @@ import (
 )
 
 type observed struct {
-	peerId  string
-	before  []string
-	after   []string
-	removed bool
+	src    Source
+	peerId string
+	before []string
+	after  []string
 }
 
 func newObservedStore() (*PeerStore, *[]observed) {
 	s := NewPeerStore()
 	var events []observed
-	s.AddObserver(func(peerId string, before, after []string, removed bool) {
-		events = append(events, observed{peerId, before, after, removed})
+	s.AddSourceSpacesObserver(func(src Source, peerId string, before, after []string) {
+		events = append(events, observed{src, peerId, before, after})
 	})
 	return s, &events
 }
@@ -31,7 +31,7 @@ func TestPeerStoreAddUpdateRemove(t *testing.T) {
 	require.ElementsMatch(t, []string{"p1"}, s.LocalPeerIds("s2"))
 	require.ElementsMatch(t, []string{"s1", "s2"}, s.SpaceIds("p1"))
 	require.Len(t, *events, 1)
-	require.False(t, (*events)[0].removed)
+	require.Equal(t, observed{SourceLAN, "p1", nil, []string{"s1", "s2"}}, (*events)[0])
 
 	// Second peer on an overlapping space.
 	s.UpdateLocalPeer("p2", []string{"s2", "s3"})
@@ -46,13 +46,13 @@ func TestPeerStoreAddUpdateRemove(t *testing.T) {
 	require.Equal(t, []string{"s1", "s2"}, last.before)
 	require.Equal(t, []string{"s2", "s3"}, last.after)
 
-	// Removal clears both directions and notifies with removed=true.
+	// Removal clears both directions and notifies with no after set.
 	s.RemoveLocalPeer("p1")
 	require.ElementsMatch(t, []string{"p2"}, s.LocalPeerIds("s2"))
 	require.ElementsMatch(t, []string{"p2"}, s.AllLocalPeers())
 	require.Empty(t, s.SpaceIds("p1"))
 	last = (*events)[len(*events)-1]
-	require.True(t, last.removed)
+	require.Equal(t, []string{"s2", "s3"}, last.before)
 	require.Nil(t, last.after)
 }
 
@@ -72,8 +72,8 @@ func TestPeerStoreRemoveUnknownPeer(t *testing.T) {
 func TestPeerStoreObserverMayReenter(t *testing.T) {
 	s := NewPeerStore()
 	var reentered bool
-	s.AddObserver(func(peerId string, _, _ []string, removed bool) {
-		if !removed && !reentered {
+	s.AddSourceSpacesObserver(func(_ Source, peerId string, _, _ []string) {
+		if !reentered {
 			reentered = true
 			// Must not deadlock: observers run outside the lock.
 			s.RemoveLocalPeer(peerId)
@@ -84,15 +84,26 @@ func TestPeerStoreObserverMayReenter(t *testing.T) {
 	require.Empty(t, s.AllLocalPeers())
 }
 
+// The observer fires on every change to one source's set, also when
+// the peer's spaces across sources stay the same.
+func TestPeerStoreSourceSpacesObserver(t *testing.T) {
+	s, events := newObservedStore()
+	s.UpdateGlobalPeer("p", []string{"s1"})
+	s.UpdateLocalPeer("p", []string{"s1"})
+	s.UpdateLocalPeer("p", []string{"s1"})
+	s.RemoveLocalPeer("p")
+	require.Equal(t, []observed{
+		{SourceGlobal, "p", nil, []string{"s1"}},
+		{SourceLAN, "p", nil, []string{"s1"}},
+		{SourceLAN, "p", []string{"s1"}, nil},
+	}, *events, "a LAN entry over a global one moves no union yet fires; a no-change update does not")
+}
+
 func TestPeerStoreSourcesAreSeparate(t *testing.T) {
 	s := NewPeerStore()
 	var srcEvents []string
 	s.AddSourceObserver(func(src Source, peerId string, present bool) {
 		srcEvents = append(srcEvents, src.String()+":"+peerId+":"+map[bool]string{true: "in", false: "out"}[present])
-	})
-	var unionEvents []observed
-	s.AddObserver(func(peerId string, before, after []string, removed bool) {
-		unionEvents = append(unionEvents, observed{peerId, before, after, removed})
 	})
 
 	s.UpdateLocalPeer("p", []string{"s1"})
@@ -115,15 +126,11 @@ func TestPeerStoreSourcesAreSeparate(t *testing.T) {
 	require.Equal(t, []string{"p"}, s.GlobalPeerIds("s1"))
 	require.Equal(t, []string{"s1", "s2"}, s.SpaceIds("p"))
 	require.Equal(t, "lan:p:out", srcEvents[len(srcEvents)-1])
-	last := unionEvents[len(unionEvents)-1]
-	require.False(t, last.removed, "still known globally")
 
 	// Dropping the last source removes the peer.
 	s.RemoveGlobalPeer("p")
 	require.Empty(t, s.SpaceIds("p"))
-	last = unionEvents[len(unionEvents)-1]
-	require.True(t, last.removed)
-	require.Nil(t, last.after)
+	require.Equal(t, "global:p:out", srcEvents[len(srcEvents)-1])
 
 	// An empty set keeps the peer known with no spaces; only remove
 	// forgets it (a LAN peer sharing nothing yet stays reachable for

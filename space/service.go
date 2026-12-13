@@ -28,6 +28,14 @@ var ErrSpaceNotAccepted = errors.New("space: not accepted; not materialized")
 // writes is terminal.
 var ErrSpaceDeleted = errors.New("space: deleted")
 
+// ErrSpaceNotAvailable is returned by Service.Get for a space the
+// account holds that this device cannot open: its local storage fails
+// to open, or, with no local storage, its pull from the nodes fails
+// (with no node reachable at all the pull waits for ctx instead). Not
+// permanent: a pending account deletion can be reverted, an unpushed
+// space can arrive. The cause stays in the chain.
+var ErrSpaceNotAvailable = errors.New("space: not available on this device")
+
 // ErrReadOnlySpace rejects synced writes into a space this account
 // cannot write to: any space opened via a guest key, and any space
 // where the ACL grants a role without write permission (reader /
@@ -51,7 +59,9 @@ var ErrReadOnlySpace = errors.New("space: read-only")
 // 2: one type per object — `any.type` and `any.collections` replace
 // the `any.types` list; a release that reads the list sees every
 // object as typeless.
-const CRDTVersion = 2
+// 3: versioned wire envelope (`p`/`fv`), hashed LWW-Element-Set `_ver`
+// nodes, and `any.directCollections` + derived `any.collections` (`fv = 2`).
+const CRDTVersion = 3
 
 // ErrCRDTVersionNewer: the account's data was written by a newer SDK
 // than this one — the tech space carries a CRDT version above
@@ -61,12 +71,19 @@ const CRDTVersion = 2
 var ErrCRDTVersionNewer = errors.New("space: account CRDT version is newer than this SDK supports")
 
 // CRDTVersionNewerError carries the versions behind ErrCRDTVersionNewer.
+// SpaceId is non-empty when the refusal is scoped to one space whose tree
+// carries changes written by a newer SDK version; empty means the account's
+// tech-space CRDTVersion mark is newer (Stored > Supported).
 type CRDTVersionNewerError struct {
+	SpaceId   string
 	Stored    int
 	Supported int
 }
 
 func (e *CRDTVersionNewerError) Error() string {
+	if e.SpaceId != "" && e.Stored == 0 {
+		return fmt.Sprintf("space: space %s CRDT format is newer than this SDK supports (supported %d)", e.SpaceId, e.Supported)
+	}
 	return fmt.Sprintf("%v (stored %d, supported %d)", ErrCRDTVersionNewer, e.Stored, e.Supported)
 }
 
@@ -93,11 +110,19 @@ var ErrGuestJoinPending = errors.New("space: guest join recorded; space load pen
 // has no row in the account's space index.
 var ErrSpaceUnknown = errors.New("unknown space")
 
-// ErrJoinPending is returned by Join after the RequestToJoin was
-// posted but the owner has not yet accepted. The space is recorded in
-// the index with StatusJoining; callers poll List for the status flip
-// and then call Get.
+// ErrJoinPending is returned by Join while the account's join request
+// awaits the owner (the row reads StatusJoining), and when the ACL
+// already grants a space whose row is not active: the space starts
+// loading and the row flips to StatusActive once it loads (after a
+// restart, Join again resumes it). JoinGuest returns it while a member
+// request is pending. Callers poll List for the status flip and then
+// call Get.
 var ErrJoinPending = errors.New("join pending owner approval")
+
+// ErrAlreadyMember is returned by Join when the account's row is active
+// and the ACL already grants it permissions, and by JoinGuest when the
+// account tracks the space outside guest mode.
+var ErrAlreadyMember = errors.New("already a member")
 
 // ErrJoinNotPending is returned by CancelJoin when there is no pending
 // join request to withdraw: the row is not StatusJoining, or the ACL
@@ -159,6 +184,10 @@ var ErrIsDerivedSpace = errors.New("derived spaces cannot be deleted")
 // errors.Is to turn it into a caller-facing 4xx.
 var ErrBadSpaceType = errors.New("unsupported space type")
 
+// ErrAnySpaceTypeSet is returned by SetAnySpaceType when this device's
+// row of the space already carries a different AnySpaceType.
+var ErrAnySpaceTypeSet = errors.New("any space type is already set")
+
 // Settings-patch sentinels — wrapped by SetSettings validation errors
 // so callers can classify with errors.Is.
 var (
@@ -183,9 +212,13 @@ type Service interface {
 	// active for the rest. A row left by an earlier join that ended
 	// without membership (owner declined, or withdrawn via CancelJoin —
 	// surfaced as StatusDeleted) is revived: the request is posted again
-	// and the row returns to StatusJoining. A synced tombstone (Delete)
+	// and the row returns to StatusJoining. A row the ACL already grants
+	// (accepted elsewhere, added directly) loads without a request; with
+	// a gone invite only a joining row does. A synced tombstone (Delete)
 	// is sticky and refused with ErrSpaceDeleted before anything reaches
-	// the network.
+	// the network. An active member joining again gets ErrAlreadyMember;
+	// an active row the network ACL no longer grants, with the account's
+	// request pending, returns to StatusJoining.
 	Join(ctx context.Context, req JoinRequest) (Space, error)
 
 	// CancelJoin withdraws this account's pending join request for
@@ -215,7 +248,10 @@ type Service interface {
 	// finishes in the background (resumed across restarts). The space is
 	// read-only for life: synced writes fail with ErrReadOnlySpace and
 	// Info reports OwnRole = PermissionGuest. Remove it with Delete
-	// (local drop — a guest cannot write to the ACL).
+	// (local drop — a guest cannot write to the ACL). A space the account
+	// tracks outside guest mode is refused with ErrAlreadyMember
+	// (ErrJoinPending while its member request is pending), a synced
+	// tombstone with ErrSpaceDeleted.
 	JoinGuest(ctx context.Context, invite string) (Space, error)
 
 	// Derive a deterministic space from the account keys. Used for
@@ -362,20 +398,33 @@ type Service interface {
 	// the same key is per-key LWW.
 	//
 	// Keys are the caller's vocabulary: non-empty, dot-free (one level
-	// under `settings` in v1). Values are scalars — string, bool, or
-	// any numeric type (stored as float64, JSON semantics). At least
-	// one set or unset entry is required; a key may not appear in both.
+	// under `settings` in v1). The key `anySpaceType` is the SDK's
+	// (SetAnySpaceType) and is refused with ErrSettingsBadKey. Values
+	// are scalars — string, bool, or any numeric type (stored as
+	// float64, JSON semantics). At least one set or unset entry is
+	// required; a key may not appear in both.
 	// The spaceId must be known to the account (any row in List,
 	// deleted included — a tombstone's settings stay editable).
 	//
 	// Read back via List / Get → SpaceInfo.Settings, or live via the
 	// raw spaces-dataset query (Query(SpaceIndexObjectId(), "spaces"))
-	// where the subtree appears under the row's `settings` field.
+	// where the subtree appears under the row's `settings` field,
+	// `anySpaceType` included.
 	SetSettings(ctx context.Context, spaceId string, set map[string]any, unset []string) error
+
+	// SetAnySpaceType gives a space the account already has its
+	// AnySpaceType (see CreateRequest.AnySpaceType), on the account's
+	// own row. A no-op when the row carries the same value,
+	// ErrAnySpaceTypeSet when it carries another one. The check reads
+	// this device's row and takes no lock: a writer that does not see
+	// another's value succeeds, and the later change in the tree stands.
+	// ErrSpaceUnknown when the account has no row for spaceId,
+	// ErrSpaceDeleted when List reports the row as deleted.
+	SetAnySpaceType(ctx context.Context, spaceId, anySpaceType string) error
 
 	// SetDevice upserts THIS device's row in the account's devices
 	// registry — a system dataset in the tech space, one row per device,
-	// synced account-wide (SYN-165). The row id is always the local peer
+	// synced account-wide. The row id is always the local peer
 	// id (SDK.PeerId()), never caller-supplied. Only non-empty fields are
 	// written; each Apps entry lands per-slug (nil value removes the
 	// slug), so writes touching different fields merge. At least one
@@ -436,8 +485,8 @@ type Service interface {
 	// Query builds a generic read query over a system object's dataset
 	// (e.g. SpaceIndexObjectId() + "spaces"), with the same chainable
 	// Filter / Sort / Limit / Snapshot / Subscribe surface as
-	// Space.Query. The bespoke List / Subscribe methods are convenience
-	// wrappers over this.
+	// Space.Query, ErrDatasetUnknown included. The bespoke List /
+	// Subscribe methods are convenience wrappers over this.
 	Query(objectId, dataset string) Query
 
 	// Datasets returns the JSON-Schema description of the tech-space
@@ -470,6 +519,12 @@ type CreateRequest struct {
 	// error; passing an invalid type would otherwise produce a space
 	// the coordinator refuses to sync.
 	SpaceType string
+	// AnySpaceType says what the account uses the space for, e.g. the
+	// space of one app. Written on the account's own row of the space
+	// (SpaceInfo.AnySpaceType), never into the space: its other members
+	// do not see it. Stored verbatim; empty leaves the space without
+	// one.
+	AnySpaceType string
 }
 
 // JoinRequest is the input to Service.Join.
@@ -519,14 +574,21 @@ type AccountLimits struct {
 	SharedSpaces *SharedSpacesLimits
 }
 
-// StorageLimits is the account's file-storage pool: every file is
-// charged to its uploader, across all spaces. The file nodes account
-// the pool on their own schedule, so a new grant or a finished backup
-// shows some minutes later.
+// StorageLimits is the account's file-storage pool. On shared, personal,
+// and other non-1:1 spaces, every durable file is charged to the space
+// owner's pool regardless of which member uploaded it — files this account
+// uploads as a participant in spaces owned by others draw from the owner's
+// pool rather than this one (so a participant's own Limits() can show free
+// space while an upload into another user's space enters FileStateLimited
+// ("limited") if the owner's pool is full). On 1:1 spaces, each
+// member's uploads are charged to their own pool. Transferring ownership of
+// a space moves its counted file usage to the new owner. The file nodes
+// account the pool on their own schedule, so a new grant, finished backup,
+// or ownership transfer shows some minutes later.
 type StorageLimits struct {
 	// LimitBytes is the pool's cap; 0 when the network grants none.
 	LimitBytes uint64
-	// UsageBytes is the durable usage across the account's spaces.
+	// UsageBytes is the durable usage charged to this account's pool.
 	UsageBytes uint64
 	// FetchedAt is when the network gave this answer.
 	FetchedAt time.Time
@@ -538,6 +600,65 @@ type SharedSpacesLimits struct {
 	// FetchedAt is when the network gave this answer.
 	FetchedAt time.Time
 }
+
+// AccountDeletionState is where the account stands on the network.
+type AccountDeletionState uint8
+
+const (
+	// AccountActive: no deletion is requested.
+	AccountActive AccountDeletionState = iota + 1
+	// AccountDeletionPending: deletion is requested and can still be
+	// reverted. Until it is, the network may stop syncing the spaces
+	// the account owns.
+	AccountDeletionPending
+	// AccountDeleted: the deletion can no longer be reverted — the
+	// network is deleting the account's data or has deleted it.
+	AccountDeleted
+)
+
+func (s AccountDeletionState) String() string {
+	switch s {
+	case AccountActive:
+		return "active"
+	case AccountDeletionPending:
+		return "pending"
+	case AccountDeleted:
+		return "deleted"
+	default:
+		return "unknown"
+	}
+}
+
+// AccountDeletion is the account's deletion state on the network.
+// Returned by Account().Deletion, RequestDeletion and RevertDeletion.
+type AccountDeletion struct {
+	State AccountDeletionState
+	// DeleteAt is when the network deletes the account's data. Set
+	// while State is AccountDeletionPending.
+	DeleteAt time.Time
+	// FetchedAt is when the network gave this answer.
+	FetchedAt time.Time
+}
+
+var (
+	// ErrAccountDeletionPending is returned by Account().RequestDeletion
+	// when the account's deletion is already pending.
+	ErrAccountDeletionPending = errors.New("space: account deletion is already pending")
+	// ErrAccountDeletionNotPending is returned by
+	// Account().RevertDeletion when no deletion is pending.
+	ErrAccountDeletionNotPending = errors.New("space: account deletion is not pending")
+	// ErrAccountDeleted is returned by Account().RequestDeletion and
+	// RevertDeletion once the network has deleted the account.
+	ErrAccountDeleted = errors.New("space: account is deleted")
+	// ErrAccountNotOnNetwork is returned by Account().RequestDeletion
+	// and RevertDeletion for an account the network has never
+	// registered: it holds nothing of the account.
+	ErrAccountNotOnNetwork = errors.New("space: account is not on the network")
+	// ErrNetworkUnavailable is returned by Account().RequestDeletion
+	// and RevertDeletion when the coordinator could not be reached or
+	// did not complete the call.
+	ErrNetworkUnavailable = errors.New("space: network unavailable")
+)
 
 // AccountMetadata is the owner/member metadata attached to ACL join
 // records (identityRepo-backed on the wire).

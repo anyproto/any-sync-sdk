@@ -57,6 +57,9 @@ func newSpace(id string, app *anysyncx.App, tsp *techspace.Service, store *space
 	s.objects = newObjectService(s)
 	s.types = newTypesAPI(s)
 	s.collections = newCollectionsAPI(s, s.types)
+	if store != nil {
+		store.SetParentValidator(s.collections.validateParentCollection)
+	}
 	s.properties = newPropertiesAPI(s)
 	s.acl = newACLAPI(s)
 	s.members = newMembersAPI(s)
@@ -92,7 +95,11 @@ func (s *spaceImpl) Info() space.SpaceInfo {
 	rec, ok := s.tsp.Get(ctx, s.id)
 	if !ok {
 		// the row is the only carrier of the switch; without it the default holds
-		return space.SpaceInfo{Id: s.id, P2PAdvertise: true}
+		return space.SpaceInfo{
+			Id:              s.id,
+			P2PAdvertise:    true,
+			UpgradeRequired: s.store != nil && s.store.UpgradeRequired(),
+		}
 	}
 	info := s.parent.recordToInfo(ctx, rec)
 	if (info.Status == space.StatusJoining || rec.JoinEnded()) && s.localIdentityActive(ctx) {
@@ -192,6 +199,11 @@ func (s *spaceImpl) TreeHeads(ctx context.Context) ([]space.TreeHeads, error) {
 	return out, nil
 }
 
+// Reindex forces a whole-object rebuild of objectId from its DAG while preserving local-scope values.
+func (s *spaceImpl) Reindex(ctx context.Context, objectId string) error {
+	return s.store.Reindex(ctx, objectId)
+}
+
 // SyncStatus returns the per-space sync-status accessor backed by the
 // account-level syncstatus.Service held on anysyncx.App. The accessor
 // is a thin pointer wrapper — safe to construct on every call (no
@@ -205,6 +217,14 @@ func (s *spaceImpl) SyncStatus() space.SyncStatusAPI {
 // every call; no hidden state. See space.DebugAPI.
 func (s *spaceImpl) Debug() space.DebugAPI {
 	return newDebugAPI(s)
+}
+
+func (s *spaceImpl) Health(ctx context.Context) (space.SpaceHealth, error) {
+	return s.store.Health(ctx)
+}
+
+func (s *spaceImpl) ObjectHealth(ctx context.Context, objectId string) (space.ObjectHealth, error) {
+	return s.store.ObjectHealth(ctx, objectId)
 }
 
 // Changes returns the change-index surface (live feed + "changed since
@@ -417,7 +437,7 @@ func (s *spaceImpl) Modify(ctx context.Context, batch space.ModifyBatch) (space.
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
-	return modifyResultFromWrite(res), nil
+	return s.modifyResult(ctx, res), nil
 }
 
 // modifyLocal is the ScopeLocal route of Modify: the batch is
@@ -445,9 +465,6 @@ func (s *spaceImpl) modifyLocal(ctx context.Context, batch space.ModifyBatch) (s
 	// and write synced property paths into the local version domain.
 	if batch.Dataset == properties.Dataset {
 		return space.ModifyResult{}, fmt.Errorf("spaceimpl: Modify: local-scope writes to the %s dataset go through Properties().Set (per-property scope enforcement)", properties.Dataset)
-	}
-	if len(batch.TraceIds) > 0 {
-		return space.ModifyResult{}, errors.New("spaceimpl: Modify: TraceIds ride the any-sync change and are not supported on the local scope")
 	}
 	if batch.IfUnchangedSince != nil {
 		return space.ModifyResult{}, errors.Join(crdt.ErrValidation, errors.New("spaceimpl: Modify: IfUnchangedSince is supported on the synced scope only"))
@@ -489,7 +506,7 @@ func (s *spaceImpl) modifyLocal(ctx context.Context, batch space.ModifyBatch) (s
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
-	return modifyResultFromWrite(res), nil
+	return s.modifyResult(ctx, res), nil
 }
 
 // ModifyMany pre-validates every batch up-front (against the
@@ -585,7 +602,7 @@ func (s *spaceImpl) ModifyMany(ctx context.Context, batches []space.ModifyBatch)
 		if err != nil {
 			return nil, fmt.Errorf("spaceimpl: ModifyMany: batch %d write: %w", i, err)
 		}
-		out = append(out, modifyResultFromWrite(res))
+		out = append(out, s.modifyResult(ctx, res))
 	}
 	return out, nil
 }
@@ -629,7 +646,7 @@ func (s *spaceImpl) Delete(ctx context.Context, batch space.DeleteBatch) (space.
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
-	return modifyResultFromWrite(res), nil
+	return s.modifyResult(ctx, res), nil
 }
 
 // changeRecordIds puts the record ids of a write to a shared dataset

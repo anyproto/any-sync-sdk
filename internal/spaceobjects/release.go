@@ -16,7 +16,7 @@ import (
 // release loop looks.
 const (
 	releaseIdle = time.Second
-	releaseKeep = objectCacheTTL
+	releaseKeep = 10 * objectCacheTTL
 	releaseTick = 250 * time.Millisecond
 )
 

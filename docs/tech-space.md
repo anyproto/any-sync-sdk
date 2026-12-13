@@ -62,7 +62,8 @@ Supported:
   leaves its losers claimed (`bundles.md` § Known edges).
 - `Info()` (synthetic: owner-only, derived, `any.techspace`),
   `SyncStatus`, `Debug`, `SyncHeads`, `TreeHeads`, `WaitIndexSynced`
-  (same as `WaitListSynced`).
+  (same as `WaitListSynced`), `IndexSeeded` (always true: `Open` derives
+  the tech index object).
 
 Everything else returns `space.ErrUnsupported`: `Objects().Create` /
 `Derive`, `Types().Create` / `Delete`, `Collections().Create` /
@@ -105,7 +106,7 @@ shape (tombstone, offload markers, ended join) surfaces as `Removed`.
 | `oneToOnePeer` | synced | The other identity on a 1-1 row (needed to materialize storage; a spaceId doesn't encode it invertibly) |
 | `oneToOneInviteState` | local | `toSend` while this device owes the peer a 1-1 inbox notification |
 | `inviteNotifyPending` | local | Identities this device still owes a direct-add inbox notification after `AddAccounts` |
-| `settings` | synced | Client-owned free-form object, written per key via `SetSettings`, so edits to different keys merge |
+| `settings` | synced | Client-owned free-form object, written per key via `SetSettings`, so edits to different keys merge. Its key `anySpaceType` is the SDK's, below |
 
 **`localStatus`** — `active` (or absent), `oneToOnePending` (incoming 1-1
 prompt), `inviteLoading` / `guestLoading`, `guestRevoked`. Local because
@@ -121,6 +122,25 @@ request-to-join pair `joining` / `joinEnded`
 device classifies a row the same way: none materializes a space the
 account is not a member of, and a verdict observed on one device
 converges the others.
+
+**`anySpaceType`** — what the account uses the space for, such as the
+space of one app (`SpaceInfo.AnySpaceType`). It is the key
+`anySpaceType` of the row's `settings` object and nothing in the space,
+so no other member sees it, and every device of the account reads it
+with the space list, before the space loads. Every SDK since v0.1.8
+keeps the keys of `settings`, so a device whose SDK does not know this
+one stores it, lists it among the settings, and reads it as
+`AnySpaceType` once it updates. A value that is not a string reads as
+none.
+`Create` writes it with the row (`CreateRequest.AnySpaceType`);
+`Spaces().SetAnySpaceType` writes it on a row that has none and refuses
+another value (`ErrAnySpaceTypeSet`) and a deleted row. The refusal
+reads this device's row and the handler pins nothing, so a writer that
+does not see another's value succeeds and the later change in the tree
+stands. `SetSettings` refuses the key (`ErrSettingsBadKey`) and
+`SpaceInfo.Settings` leaves it out; a raw query of the `spaces` dataset
+shows it under `settings`. An SDK that does not know the key accepts a
+settings patch that names it.
 
 **`aclHeadId`** — an ACL head at or after the account's current join
 request. The any-sync ACL waiter reports a decline only when the request
@@ -320,7 +340,9 @@ other space members.
   (`remoteStatus=deleted`), never physically removed.
 - **Validation on open.** `Spaces().Get` refuses rows the account is not
   a member of (`ErrSpaceNotAccepted`) and deleted rows
-  (`ErrSpaceDeleted`).
+  (`ErrSpaceDeleted`). A row that passes but whose space fails to load
+  (local storage that does not open, or a failed pull from the nodes) is
+  `ErrSpaceNotAvailable`, with the cause in the chain.
 
 ## any-sync reference
 

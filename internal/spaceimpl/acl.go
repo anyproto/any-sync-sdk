@@ -234,10 +234,10 @@ func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm
 	if err != nil {
 		return err
 	}
-	return cl.AcceptRequest(ctx, list.RequestAcceptPayload{
+	return mapNoSuchRequest(cl.AcceptRequest(ctx, list.RequestAcceptPayload{
 		RequestRecordId: requestRecordId,
 		Permissions:     toAclPermissions(perm),
-	})
+	}))
 }
 
 func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
@@ -249,7 +249,7 @@ func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
 	if err != nil {
 		return err
 	}
-	return cl.DeclineRequest(ctx, pk)
+	return mapNoSuchRequest(cl.DeclineRequest(ctx, pk))
 }
 
 func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) error {
@@ -304,12 +304,6 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	if len(accounts) == 0 {
 		return errors.New("acl: AddAccounts: empty accounts")
 	}
-	// Same precondition as CreateInvite: the ACL record is rejected until
-	// the coordinator knows the space ("space not exists" / log not
-	// found), so register it shareable first. Idempotent + retried.
-	if err := ensureShareable(ctx, a.s); err != nil {
-		return err
-	}
 	out := make([]list.AccountAdd, 0, len(accounts))
 	for i, m := range accounts {
 		pk, err := decodeIdentity(m.Identity)
@@ -332,6 +326,14 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 			add.Metadata = []byte(enc)
 		}
 		out = append(out, add)
+	}
+	// Same precondition as CreateInvite: the ACL record is rejected until
+	// the coordinator knows the space ("space not exists" / log not
+	// found), so register it shareable first. Idempotent + retried. It
+	// runs after the identities decode, so a malformed identity leaves
+	// the space unshared.
+	if err := ensureShareable(ctx, a.s); err != nil {
+		return err
 	}
 	cl, err := a.client(ctx)
 	if err != nil {
@@ -382,6 +384,20 @@ func (a *aclAPI) CancelJoinRequest(ctx context.Context) error {
 	return cl.CancelRequest(ctx)
 }
 
+// requireOwner refuses a caller that is not the space's owner with
+// space.ErrInsufficientPermissions; an ACL it cannot read is that
+// failure, not a refusal.
+func (a *aclAPI) requireOwner(ctx context.Context, op string) error {
+	owner, err := a.s.localOwnership(ctx)
+	if err != nil {
+		return fmt.Errorf("acl: %s: %w", op, err)
+	}
+	if !owner {
+		return fmt.Errorf("acl: %s: owner only: %w", op, space.ErrInsufficientPermissions)
+	}
+	return nil
+}
+
 // CreateGuestKey mints (or returns) the space's shared read-only guest
 // identity — see space.ACL.CreateGuestKey. Idempotent via owner-side
 // custody: the private key is persisted on the owner's tech-space row
@@ -397,8 +413,8 @@ func (a *aclAPI) CancelJoinRequest(ctx context.Context) error {
 // RemoveAccounts re-encrypts the rotated key for remaining members,
 // guests included.
 func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
-	if !a.s.localIdentityIsOwner(ctx) {
-		return space.Invite{}, errors.New("acl: CreateGuestKey: owner only")
+	if err := a.requireOwner(ctx, "CreateGuestKey"); err != nil {
+		return space.Invite{}, err
 	}
 	if guestKey, ok := a.s.loadIssuedKey(ctx, techspace.IssuedKeyGuest); ok {
 		guests, gErr := a.activeGuestIdentities(ctx)
@@ -447,8 +463,8 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
 // minted what), rotating the read key, and clears the owner-side
 // custody — see space.ACL.RevokeGuestKey.
 func (a *aclAPI) RevokeGuestKey(ctx context.Context) error {
-	if !a.s.localIdentityIsOwner(ctx) {
-		return errors.New("acl: RevokeGuestKey: owner only")
+	if err := a.requireOwner(ctx, "RevokeGuestKey"); err != nil {
+		return err
 	}
 	rec, _ := a.s.tsp.Get(ctx, a.s.id)
 	stored := rec.IssuedInviteKey(techspace.IssuedKeyGuest)
@@ -544,6 +560,15 @@ func newReadKeyChange() (list.ReadKeyChangePayload, error) {
 		return list.ReadKeyChangePayload{}, fmt.Errorf("acl: read key: %w", err)
 	}
 	return list.ReadKeyChangePayload{MetadataKey: mdKey, ReadKey: readKey}, nil
+}
+
+// mapNoSuchRequest makes any-sync's missing-request refusal match
+// space.ErrAclRecordNotFound, which covers pending requests too.
+func mapNoSuchRequest(err error) error {
+	if errors.Is(err, list.ErrNoSuchRequest) {
+		return fmt.Errorf("%w: %w", space.ErrAclRecordNotFound, err)
+	}
+	return err
 }
 
 // decodeIdentity parses the SDK-facing identity string (StrKey account

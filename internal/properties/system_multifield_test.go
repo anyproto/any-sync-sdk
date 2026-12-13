@@ -157,3 +157,48 @@ func TestSystemPropertiesHandler_MultiFieldDropsWhenEveryKeyFails(t *testing.T) 
 	assert.Nil(t, rec.Get(typeAny, propRating))
 	assert.Equal(t, crdt.VersionId("v1"), crdt.VersionId(rec.GetString("_ver", "id")), "the record's creation version is untouched")
 }
+
+func TestSystemPropertiesHandler_BeforeCreateReportsRejectionsWithoutMutatingCallerSlice(t *testing.T) {
+	ctrl := newPropsController(t, shedRegistry())
+	a := &anyenc.Arena{}
+
+	multi := shedCreatePayload(a)
+	origOps := []crdt.Op{
+		{Type: crdt.OpSet, Path: []string{shedColl, "removed"}, Payload: a.NewNumberFloat64(1)},
+		{Type: crdt.OpSet, Payload: multi},
+		{Type: crdt.OpSet, Path: []string{typeAny, propRating}, Payload: a.NewNumberFloat64(5)},
+	}
+	opsSnapshot := append([]crdt.Op(nil), origOps...)
+	ch := crdt.Change{
+		ObjectId:    testObjectId,
+		Dataset:     properties.Dataset,
+		ChangeId:    "ch-v1",
+		VersionId:   "v1",
+		DataVersion: testDataVer,
+		Records:     []crdt.RecordChange{{Id: testObjectId, Upsert: true, Ops: origOps}},
+	}
+
+	res, err := ctrl.ApplyChangeWithResult(context.Background(), ch)
+	require.NoError(t, err)
+
+	// Caller's Ops slice and multi-field Payload must stay untouched.
+	require.Equal(t, len(opsSnapshot), len(ch.Records[0].Ops))
+	for i := range opsSnapshot {
+		assert.Equal(t, opsSnapshot[i].Type, ch.Records[0].Ops[i].Type)
+		assert.Equal(t, opsSnapshot[i].Path, ch.Records[0].Ops[i].Path)
+		assert.Same(t, opsSnapshot[i].Payload, ch.Records[0].Ops[i].Payload)
+	}
+	multiObj, _ := multi.Object()
+	assert.Equal(t, 6, multiObj.Len(), "caller multi-field payload kept all 6 keys")
+
+	// Op 0 dropped and Op 1 shed its one undeclared key, both reported in Rejections.
+	require.Len(t, res.Rejections, 2)
+	assert.Equal(t, 0, res.Rejections[0].OpIndex)
+	assert.Equal(t, 1, res.Rejections[1].OpIndex)
+
+	rec := ctrl.Get(context.Background(), properties.Dataset, testObjectId)
+	require.NotNil(t, rec)
+	assert.Equal(t, "named", rec.GetString(typeAny, propName))
+	assert.Equal(t, float64(5), rec.GetFloat64(typeAny, propRating))
+	assert.Nil(t, rec.Get(shedColl, "removed"))
+}

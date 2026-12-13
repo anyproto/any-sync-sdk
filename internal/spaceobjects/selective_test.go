@@ -1,15 +1,41 @@
 package spaceobjects
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
+	anyencv1 "github.com/anyproto/any-store/anyenc"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/util/cidutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-sync-sdk/internal/payloads"
 )
+
+type cancelOnNthDoneCtx struct {
+	context.Context
+	closedCh chan struct{}
+	cancelAt int32
+	calls    atomic.Int32
+}
+
+func (c *cancelOnNthDoneCtx) Done() <-chan struct{} {
+	if c.calls.Add(1) >= c.cancelAt {
+		return c.closedCh
+	}
+	return c.Context.Done()
+}
+
+func (c *cancelOnNthDoneCtx) Err() error {
+	if c.calls.Load() >= c.cancelAt {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
 
 // rawRoot builds a cid-valid raw root change for the given changeType.
 func rawRoot(t *testing.T, changeType string) *treechangeproto.RawTreeChangeWithId {
@@ -102,4 +128,65 @@ func TestShouldPullTree_Selected(t *testing.T) {
 	assert.True(t, s.ShouldPullTree(t.Context(), "tree", nil, nil))
 	forged := &treechangeproto.RawTreeChangeWithId{RawChange: []byte("junk"), Id: "bafyforged"}
 	assert.True(t, s.ShouldPullTree(t.Context(), "tree", forged, nil))
+}
+
+func TestTreeIdsByChangeType_SkipsStubsAndDamagedRootWhileSurfacingMidScanErrors(t *testing.T) {
+	env := newLoadEnv(t, "d1")
+	sess := env.open(t, "sdk", 1)
+
+	payObj1, err := sess.st.Derive(env.ctx, DeriveOpts{
+		ChangeType:    payloads.ChangeType,
+		ChangePayload: []byte("seed-1"),
+		Unencrypted:   true,
+	})
+	require.NoError(t, err)
+	payObj2, err := sess.st.Derive(env.ctx, DeriveOpts{
+		ChangeType:    payloads.ChangeType,
+		ChangePayload: []byte("seed-2"),
+		Unencrypted:   true,
+	})
+	require.NoError(t, err)
+
+	stubRaw := rawRoot(t, "object")
+	stubRoot, err := parseVerifiedRoot(stubRaw)
+	require.NoError(t, err)
+	require.NoError(t, sess.st.recordSkippedTree(env.ctx, stubRaw.Id, stubRoot, []string{stubRaw.Id}))
+
+	// One damaged root (payObj2) is skipped so healthy listings keep working (S9).
+	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
+	require.NoError(t, err)
+	changesColl, err := handle.Inner().Storage().AnyStore().OpenCollection(env.ctx, "changes")
+	require.NoError(t, err)
+	rootDoc, err := changesColl.FindId(env.ctx, payObj2.Id())
+	require.NoError(t, err)
+	origVal := rootDoc.Value().MarshalTo(nil)
+	arena := &anyencv1.Arena{}
+	corruptDoc, err := anyencv1.Parse(origVal)
+	require.NoError(t, err)
+	corruptDoc.Set("r", arena.NewBinary([]byte("corrupt-root-bytes")))
+	require.NoError(t, changesColl.UpsertOne(env.ctx, corruptDoc))
+
+	ids, err := sess.st.TreeIdsByChangeType(env.ctx, payloads.ChangeType)
+	require.NoError(t, err)
+	assert.Equal(t, []string{payObj1.Id()}, ids)
+
+	restoredDoc, err := anyencv1.Parse(origVal)
+	require.NoError(t, err)
+	require.NoError(t, changesColl.UpsertOne(env.ctx, restoredDoc))
+
+	// A storage/ctx failure AFTER HeadStorage().IterateEntries succeeds (inside
+	// st.TreeStorage / ts.Root loop) must fail closed instead of returning an
+	// incomplete slice as (partial, nil).
+	closedCh := make(chan struct{})
+	close(closedCh)
+	probe := &cancelOnNthDoneCtx{Context: env.ctx, closedCh: closedCh, cancelAt: 1_000_000}
+	_, err = sess.st.TreeIdsByChangeType(probe, payloads.ChangeType)
+	require.NoError(t, err)
+	totalChecks := probe.calls.Load()
+	require.Greater(t, totalChecks, int32(2))
+
+	midScanCtx := &cancelOnNthDoneCtx{Context: env.ctx, closedCh: closedCh, cancelAt: totalChecks}
+	_, err = sess.st.TreeIdsByChangeType(midScanCtx, payloads.ChangeType)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "open tree storage")
 }

@@ -98,11 +98,20 @@ type Space interface {
 	// inspection.
 	Debug() DebugAPI
 
+	// Health summarizes unsatisfied protocol/format upgrade marks and schema-parked changes across the space.
+	Health(ctx context.Context) (SpaceHealth, error)
+
+	// ObjectHealth reports unsatisfied upgrade marks and schema-parked changes for objectId without loading its tree.
+	ObjectHealth(ctx context.Context, objectId string) (ObjectHealth, error)
+
 	// Query builds a read query against (objectId, dataset). Used for
 	// per-object datasets that exist on the object's own controller —
 	// e.g. a type object's `properties` (definitions) dataset. On a
 	// shared dataset it reads that object's records, each with the id
-	// `<objectId>/<recordId>` and the object in `_objectId`.
+	// `<objectId>/<recordId>` and the object in `_objectId`. On an
+	// object the device holds, a dataset the space does not have fails
+	// the terminal call with ErrDatasetUnknown; one it has reads as
+	// empty on an object with no records of it.
 	Query(objectId, dataset string) Query
 
 	// QueryDataset builds a read query over a shared dataset
@@ -127,7 +136,8 @@ type Space interface {
 	// marshaled-anyenc []byte, or a Go value converted like a record
 	// value (see Op.Value). A Go map has no key order, so a stage whose
 	// key order matters ($sort over several keys) is given as JSON
-	// text or *fastjson.Value. Snapshot-only. See Agg.
+	// text or *fastjson.Value. Snapshot-only; an unknown dataset fails
+	// as on Query. See Agg.
 	Aggregate(objectId, dataset string, pipeline any) Agg
 
 	// AggregateDataset builds an aggregation pipeline over a shared
@@ -238,6 +248,19 @@ type Space interface {
 	// offline device with no local index keeps waiting).
 	WaitIndexSynced(ctx context.Context) error
 
+	// IndexSeeded reports whether the space's index metadata is on this
+	// device: seeded here when Create made the space, or received by
+	// sync on a space this device downloaded. WaitIndexSynced's first
+	// exit as a probe: it reads local storage and runs no sync round.
+	// False on a downloaded space until the index arrives,
+	// on a derived space until an owner's online load seeds it, on a
+	// 1-1 space always, and when the read fails. An owner's device also
+	// seeds a downloaded space whose index one sync round did not bring,
+	// so true does not prove the creator's index is here. The tech space
+	// always answers true; Service.WaitListSynced tells whether the
+	// account itself has synced.
+	IndexSeeded(ctx context.Context) bool
+
 	// SyncHeads forces an immediate head-sync (diff) round on this
 	// space against its responsible nodes, instead of waiting for the
 	// periodic timer. Blocks until the round completes. Use it to
@@ -256,6 +279,12 @@ type Space interface {
 	// change set for the tree. Used by the filenode-v2 broker's GC
 	// gate (CheckRefs).
 	TreeHeads(ctx context.Context) ([]TreeHeads, error)
+
+	// Reindex blocks while rebuilding objectId's materialized rows from its DAG,
+	// preserving local-scope fields (account-scope mirror values re-project
+	// asynchronously; returns ErrSpaceClosed, ErrObjectNotFound, or ctx errors,
+	// with cancelled in-flight rebuilds finished in the background).
+	Reindex(ctx context.Context, objectId string) error
 }
 
 // TreeHeads is one tree's current heads as reported by

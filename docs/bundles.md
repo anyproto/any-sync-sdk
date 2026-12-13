@@ -23,7 +23,7 @@ One record per bundle (`internal/types/spaceindex/bundles.go`):
 | record id | — | Stable bundle id (marketplace id, `bao/v1`). Record deletes are rejected: the sticky tombstone would ban the id forever. |
 | `name` | `$set` | Display name. |
 | `rootId` | `$set` | The winning root, an LWW register; concurrent installs converge on one winner in canonical DAG order. |
-| `roots` | `$addToSet` only | Every root ever claimed. A `$set` would stamp `_ver[roots]` and gate out concurrent adds, hiding the losing device's objects. Never shrunk; a loser's removal is recorded by its tree deletion. |
+| `roots` | `$addToSet` only | Every root ever claimed. A `$set` would stamp `_ver[roots]` and gate out older adds, hiding an earlier device's objects. Never shrunk; a loser's removal is recorded by its tree deletion. |
 
 The handler enforces, for every writer: explicit single-field paths
 only; a `rootId` write claims the same id in `roots` within the same
@@ -196,7 +196,7 @@ uniqueness is the consumer's rule.
 A declaring install is the root plus up to three changes:
 
 1. **Stamp** — one `objects` change on the root: membership
-   (`any.type`; `any.collections` via `$addToSet` per entry, never a
+   (`any.type`; `any.directCollections` via `$addToSet` per entry, never a
    whole-array set), `any.name`, the metadata (`type.xkey` / `layout` /
    `hidden`, or `collection.xkey` / `hidden`) and the `RootProperties`
    seeds as their own op, so a seed a peer cannot resolve drops alone.
@@ -384,6 +384,13 @@ root whose tree or row hasn't arrived; retry after sync),
   condition covers 1-1 and nameless derived spaces that never seed
   metadata: an absent index after convergence reads as "nothing set up".
   It covers projection, not just heads.
+- **`Space.IndexSeeded`** — the first condition as a probe: a read of
+  local storage that runs no sync round. True on a space this device
+  created with `Create`, and on a downloaded space once its index has
+  arrived or an owner's device has seeded it (§ Known edges). A caller
+  that must not act on a registry it has not received refuses on false
+  instead of waiting. The tech space always answers true: its gate is
+  `WaitListSynced`.
 
 ## Restore flow
 
@@ -419,6 +426,12 @@ avoid demoting an unseen created install (§ Derived roots).
 - A never-seeded index blocks `WaitIndexSynced` only while offline: a
   converged round returns and the caller reads an empty registry. There
   is no forced re-setup.
+- An owner's device seeds the index of a space whose creator never
+  did, after one head-sync round that brought no index. On a space
+  another device created, that round can end without the creator's
+  index: the index tree has not reached the node, or its fetch failed
+  while the round returned nil. `IndexSeeded` then reads true before
+  the creator's registry is here.
 - `Losers` counts a root whose deletion status is unknown (tree not
   local) as live. `ResolveLoser` re-validates and deletion is idempotent,
   so over-reporting is safe.

@@ -27,8 +27,9 @@ const WellKnownDeriveSeed = "builtin:collection"
 // id surfaced through Space.Collections(). Both reserved, like the
 // meta-type's pair (typetype.MetaTypeMarker / typetype.TypeId).
 const (
-	MetaMarker = "__collection__"
-	TypeId     = "collection"
+	MetaMarker        = "__collection__"
+	TypeId            = "collection"
+	FieldParentIdProp = "parentId"
 )
 
 // Display metadata for the `collection` meta-type object.
@@ -48,6 +49,8 @@ var Properties = []typetype.BuiltInProperty{
 	{Id: typetype.FieldHiddenProp, Name: "Hidden", Kind: schema.KindBoolean, Scope: schema.ScopeSynced,
 		Description: "Keeps the collection out of default listings and pickers.",
 		XFormat:     map[string]any{"type": "checkbox"}},
+	{Id: FieldParentIdProp, Name: "Parent", Kind: schema.KindString, Scope: schema.ScopeSynced,
+		Description: "Optional parent collection id for nested collection hierarchies."},
 	{Id: typetype.FieldMetaProp, Name: "Meta", Kind: schema.KindObject, Scope: schema.ScopeSynced,
 		Description: "Consumer flags, one scalar per key."},
 }

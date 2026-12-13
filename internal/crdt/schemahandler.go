@@ -173,7 +173,7 @@ func (h *SchemaHandler) checkRecordId(rec *RecordChange) error {
 // shapes over the creating ops, under the given rule table. Presence is
 // established by content-adding ops ($set / $addToSet / $inc /
 // $incGated) on the field's head.
-func (h *SchemaHandler) checkCreatePayload(rs *ruleSet, rec *RecordChange) error {
+func (h *SchemaHandler) checkCreatePayload(rs *ruleSet, rec *RecordChange) (err error) {
 	var present map[string]struct{}
 	if len(rs.requiredIds) > 0 {
 		present = make(map[string]struct{}, len(rs.requiredIds))
@@ -203,6 +203,14 @@ func (h *SchemaHandler) checkCreatePayload(rs *ruleSet, rec *RecordChange) error
 			if err := h.checkOpShape(rs, op); err != nil {
 				return err
 			}
+		case OpPull:
+			if err := h.checkOpShape(rs, op); err != nil {
+				return err
+			}
+		case OpUnset:
+			if err := checkUnsetShape(rs, op); err != nil {
+				return err
+			}
 		}
 	}
 	for _, id := range rs.requiredIds {
@@ -218,7 +226,7 @@ func (h *SchemaHandler) checkCreatePayload(rs *ruleSet, rec *RecordChange) error
 
 // visitMultiField validates a multi-field $set payload's keys and marks
 // their heads present.
-func (h *SchemaHandler) visitMultiField(rs *ruleSet, op *Op, present map[string]struct{}) error {
+func (h *SchemaHandler) visitMultiField(rs *ruleSet, op *Op, present map[string]struct{}) (err error) {
 	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
 		return fmt.Errorf("%w: multi-field $set payload must be an object", ErrValidation)
 	}
@@ -253,6 +261,10 @@ func (h *SchemaHandler) visitMultiField(rs *ruleSet, op *Op, present map[string]
 		}
 		if err := schema.ValidateValue(shape, v); err != nil {
 			firstErr = fmt.Errorf("%w: field %q: %v", ErrValidation, key, err)
+			return
+		}
+		if err := validateSchemaArraysInValue(shape, key, v); err != nil {
+			firstErr = err
 		}
 	})
 	return firstErr
@@ -302,6 +314,9 @@ func (h *SchemaHandler) BeforeModify(ctx *ChangeCtx, _ *RecordChange, op *Op, si
 		return err
 	}
 	if op.Type == OpUnset {
+		if err := checkUnsetPath(&h.apply, op.Path); err != nil {
+			return err
+		}
 		h.bumpModifyTime(ctx, sink)
 		return nil
 	}
@@ -315,7 +330,7 @@ func (h *SchemaHandler) BeforeModify(ctx *ChangeCtx, _ *RecordChange, op *Op, si
 // beforeModifyMulti validates every key of a combined $set/$unset; the
 // first violation rejects the combined op and the controller re-probes
 // per key. On full acceptance the modifyTime bump is derived once.
-func (h *SchemaHandler) beforeModifyMulti(ctx *ChangeCtx, op *Op, sink *Sink) error {
+func (h *SchemaHandler) beforeModifyMulti(ctx *ChangeCtx, op *Op, sink *Sink) (err error) {
 	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
 		return fmt.Errorf("%w: multi-field %s payload must be an object", ErrValidation, op.Type)
 	}
@@ -336,7 +351,11 @@ func (h *SchemaHandler) beforeModifyMulti(ctx *ChangeCtx, op *Op, sink *Sink) er
 			firstErr = err
 			return
 		}
-		if op.Type == OpUnset || rule.shape == nil {
+		if op.Type == OpUnset {
+			firstErr = checkUnsetPath(&h.apply, strings.Split(string(k), "."))
+			return
+		}
+		if rule.shape == nil {
 			return
 		}
 		shape := rule.shape
@@ -353,6 +372,10 @@ func (h *SchemaHandler) beforeModifyMulti(ctx *ChangeCtx, op *Op, sink *Sink) er
 		}
 		if err := schema.ValidateValue(shape, v); err != nil {
 			firstErr = fmt.Errorf("%w: field %q: %v", ErrValidation, string(k), err)
+			return
+		}
+		if err := validateSchemaArraysInValue(shape, string(k), v); err != nil {
+			firstErr = err
 		}
 	})
 	if firstErr != nil {
@@ -394,7 +417,7 @@ func (h *SchemaHandler) checkMutable(ctx *ChangeCtx, field string, rule *fieldRu
 // value shape under the given rule table. Deep paths validate against
 // the resolvable sub-shape and pass when the shape doesn't constrain
 // that depth.
-func (h *SchemaHandler) checkOpShape(rs *ruleSet, op *Op) error {
+func (h *SchemaHandler) checkOpShape(rs *ruleSet, op *Op) (err error) {
 	if len(op.Path) == 0 {
 		return nil
 	}
@@ -418,6 +441,9 @@ func (h *SchemaHandler) checkOpShape(rs *ruleSet, op *Op) error {
 		if err := schema.ValidateValue(shape, op.Payload); err != nil {
 			return fmt.Errorf("%w: field %q: %v", ErrValidation, op.Path[0], err)
 		}
+		if err := validateSchemaArraysInValue(shape, strings.Join(op.Path, "."), op.Payload); err != nil {
+			return err
+		}
 	case OpInc, OpIncGated:
 		if shape.Kind != schema.KindNumber {
 			return fmt.Errorf("%w: field %q: %s on a non-number field", ErrValidation, op.Path[0], op.Type)
@@ -430,6 +456,9 @@ func (h *SchemaHandler) checkOpShape(rs *ruleSet, op *Op) error {
 			if err := schema.ValidateValue(shape.Items, op.Payload); err != nil {
 				return fmt.Errorf("%w: field %q element: %v", ErrValidation, op.Path[0], err)
 			}
+		}
+		if err := ValidateSetElement(op.Payload); err != nil {
+			return fmt.Errorf("%w: field %q element: %w", ErrValidation, op.Path[0], err)
 		}
 	}
 	return nil
@@ -530,7 +559,7 @@ func (h *SchemaHandler) PreValidateMulti(ch *Change, get RecordGetter) error {
 
 // preValidateExistingOp mirrors BeforeModify's structural half (no
 // author checks, no sink).
-func (h *SchemaHandler) preValidateExistingOp(op *Op) error {
+func (h *SchemaHandler) preValidateExistingOp(op *Op) (err error) {
 	if op.Type == OpDelete {
 		return nil
 	}
@@ -553,7 +582,11 @@ func (h *SchemaHandler) preValidateExistingOp(op *Op) error {
 				firstErr = fmt.Errorf("%w: field %q is write-once (set at create only)", ErrValidation, head)
 				return
 			}
-			if op.Type == OpUnset || rule.shape == nil {
+			if op.Type == OpUnset {
+				firstErr = checkUnsetPath(&h.local, strings.Split(string(k), "."))
+				return
+			}
+			if rule.shape == nil {
 				return
 			}
 			shape := rule.shape
@@ -570,6 +603,10 @@ func (h *SchemaHandler) preValidateExistingOp(op *Op) error {
 			}
 			if err := schema.ValidateValue(shape, v); err != nil {
 				firstErr = fmt.Errorf("%w: field %q: %v", ErrValidation, string(k), err)
+				return
+			}
+			if err := validateSchemaArraysInValue(shape, string(k), v); err != nil {
+				firstErr = err
 			}
 		})
 		return firstErr
@@ -581,7 +618,55 @@ func (h *SchemaHandler) preValidateExistingOp(op *Op) error {
 	if rule.mutableBy == schema.MutableNever {
 		return fmt.Errorf("%w: field %q is write-once (set at create only)", ErrValidation, op.Path[0])
 	}
+	if op.Type == OpUnset {
+		return checkUnsetPath(&h.local, op.Path)
+	}
 	return h.checkOpShape(&h.local, op)
+}
+
+// checkUnsetShape applies checkUnsetPath to a $unset op: its path, or
+// each dotted key of the multi-field form.
+func checkUnsetShape(rs *ruleSet, op *Op) error {
+	if len(op.Path) > 0 {
+		return checkUnsetPath(rs, op.Path)
+	}
+	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+		return nil
+	}
+	obj, _ := op.Payload.Object()
+	var firstErr error
+	obj.Visit(func(k []byte, _ *anyenc.Value) {
+		if firstErr == nil {
+			firstErr = checkUnsetPath(rs, strings.Split(string(k), "."))
+		}
+	})
+	return firstErr
+}
+
+// checkUnsetPath rejects a nested $unset that would reshape a declared
+// field. A landed nested $unset leaves an object at every ancestor of
+// its path, so an ancestor that is a scalar, an array, or a property a
+// closed object doesn't declare would end up holding an object.
+func checkUnsetPath(rs *ruleSet, path []string) error {
+	rule, ok := rs.rules[path[0]]
+	if !ok || rule.shape == nil {
+		return nil
+	}
+	s := rule.shape // shape of the ancestor path[i-1]
+	for i := 1; i < len(path); i++ {
+		if s.Kind != schema.KindObject {
+			return fmt.Errorf("%w: field %q: path descends below the declared shape", ErrValidation, strings.Join(path, "."))
+		}
+		if s.Properties == nil || i == len(path)-1 {
+			return nil // free shape below, or path[i] is the key to remove
+		}
+		next, ok := s.Properties[path[i]]
+		if !ok {
+			return fmt.Errorf("%w: field %q: path descends below the declared shape", ErrValidation, strings.Join(path, "."))
+		}
+		s = next
+	}
+	return nil
 }
 
 // subShape descends a value shape along a dotted path remainder.
@@ -607,7 +692,7 @@ func subShape(s *schema.Schema, rest string) (*schema.Schema, bool) {
 			}
 			s = next
 		case schema.KindArray:
-			return nil, true // element paths unconstrained in v1
+			return nil, false
 		default:
 			return nil, false // scalar: nothing underneath
 		}
@@ -629,7 +714,7 @@ func subShapeSegs(s *schema.Schema, segs []string) (*schema.Schema, bool) {
 			}
 			s = next
 		case schema.KindArray:
-			return nil, true
+			return nil, false
 		default:
 			return nil, false
 		}

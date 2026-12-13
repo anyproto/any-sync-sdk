@@ -91,3 +91,12 @@ func (a *ApplySeqAllocator) Next(ctx context.Context) (uint64, error) {
 	a.last++
 	return a.last, nil
 }
+
+// nextSeeded increments and returns the next sequence after Seed has already run.
+func (a *ApplySeqAllocator) nextSeeded() uint64 {
+	a.mu.Lock()
+	a.last++
+	seq := a.last
+	a.mu.Unlock()
+	return seq
+}

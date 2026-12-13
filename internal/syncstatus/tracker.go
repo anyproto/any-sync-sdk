@@ -1,6 +1,7 @@
 package syncstatus
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -157,7 +158,7 @@ func (t *Tracker) rowLocked(treeId string, withPending bool) (treeState, bool) {
 	}
 	row := treeState{state: st.state, lastApplied: st.lastApplied}
 	if withPending && len(st.pending) > 0 {
-		row.pending = append([]string(nil), st.pending...)
+		row.pending = slices.Clone(st.pending)
 	}
 	return row, true
 }
@@ -406,12 +407,8 @@ func removeAny(pending, toRemove []string) []string {
 	for _, h := range toRemove {
 		rm[h] = struct{}{}
 	}
-	out := pending[:0]
-	for _, h := range pending {
-		if _, drop := rm[h]; drop {
-			continue
-		}
-		out = append(out, h)
-	}
-	return out
+	return slices.DeleteFunc(pending, func(h string) bool {
+		_, drop := rm[h]
+		return drop
+	})
 }

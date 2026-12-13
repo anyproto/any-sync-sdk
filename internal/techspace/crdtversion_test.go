@@ -2,16 +2,25 @@ package techspace_test
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
+	anystore1 "github.com/anyproto/any-store"
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
+	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -163,4 +172,116 @@ func TestCRDTVersion_VerdictAndGate(t *testing.T) {
 	assert.False(t, write, "equal mark is left alone")
 	_, err = techspace.CRDTVersionVerdictForTest(2, 1)
 	require.ErrorIs(t, err, space.ErrCRDTVersionNewer)
+}
+
+// Exact wire bytes emitted by Object.LocalWrite for EnsureCRDTVersion must retain the
+// static "v" label so a CRDTVersion=2 receiver does not reject the marker with
+// ErrMissingDataVersion before CRDTVersionHandler activates its remote write barrier.
+func TestCRDTVersion_LocalWriteBytesActivateV2Barrier(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Build a v3 tech-space index object using the real SystemDatasets() registration.
+	v3DB, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "v3.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = v3DB.Close() })
+
+	sysDatasets := techspace.SystemDatasets()
+	regs := make([]crdt.HandlerReg, 0, len(sysDatasets))
+	for _, sd := range sysDatasets {
+		regs = append(regs, sd.Reg)
+	}
+
+	keys, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	acl, err := list.NewInMemoryDerivedAcl("tech-space", keys)
+	require.NoError(t, err)
+	seed := make([]byte, 32)
+	_, err = rand.Read(seed)
+	require.NoError(t, err)
+	root, err := objecttree.CreateObjectTreeRoot(objecttree.ObjectTreeCreatePayload{
+		PrivKey:    keys.SignKey,
+		ChangeType: "spaceIndex",
+		SpaceId:    "tech-space",
+		Seed:       seed,
+		Timestamp:  1_700_000_000,
+	}, acl)
+	require.NoError(t, err)
+
+	treeDB, err := anystore1.Open(ctx, filepath.Join(t.TempDir(), "tree.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = treeDB.Close() })
+	heads, err := headstorage.New(ctx, treeDB)
+	require.NoError(t, err)
+	st, err := objecttree.CreateStorage(ctx, root, heads, treeDB)
+	require.NoError(t, err)
+	st.(interface{ SetAddSeq(*atomic.Uint64) }).SetAddSeq(&atomic.Uint64{})
+	tree, err := objecttree.BuildObjectTree(st, acl)
+	require.NoError(t, err)
+
+	v3Ctrl, err := crdt.NewController(ctx, root.Id, v3DB, regs...)
+	require.NoError(t, err)
+	v3Obj, err := object.New(object.Config{
+		SpaceId:    "tech-space",
+		SignKey:    keys.SignKey,
+		Controller: v3Ctrl,
+	}, func(_ updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
+		return tree, nil
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = v3Obj.Close() })
+
+	res, err := v3Obj.LocalWrite(ctx, techspace.CRDTVersionWriteChangeForTest(space.CRDTVersion))
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+
+	// 2. Capture exact cleartext wire bytes produced by Object.LocalWrite from the signed tree.
+	var capturedWire []byte
+	var capturedOrderId string
+	var capturedChangeId string
+	err = tree.IterateAfterAddSeq(ctx, 0, func(ch *objecttree.Change, decrypted []byte) (any, error) {
+		capturedWire = append([]byte(nil), decrypted...)
+		capturedOrderId = ch.OrderId
+		capturedChangeId = ch.Id
+		return nil, nil
+	}, func(*objecttree.Change) bool { return true })
+	require.NoError(t, err)
+	require.NotEmpty(t, capturedWire)
+
+	rawVal, err := anyenc.Parse(capturedWire)
+	require.NoError(t, err)
+	assert.Equal(t, techspace.CRDTVersionHandlerVersion, rawVal.GetString("v"), "wire marker must carry static v label for v2 readers")
+	assert.Nil(t, rawVal.Get("p"), "wire marker must stay proto v1")
+	assert.Nil(t, rawVal.Get("fv"), "wire marker must not stamp fv >= 2")
+
+	// 3. Simulate a v2 (CRDTVersion = 2) peer decoding and applying those exact bytes:
+	// v2's controller rejects empty DataVersion with ErrInvalidChange before CRDTVersionHandler runs.
+	decoded, err := object.NewCodec().Decode(capturedWire)
+	require.NoError(t, err)
+	require.NotEmpty(t, decoded.DataVersion, "v2 controller requires non-empty DataVersion")
+	decoded.SpaceId = "tech-space"
+	decoded.ObjectId = root.Id
+	decoded.ChangeId = capturedChangeId
+	decoded.VersionId = crdt.VersionId(capturedOrderId)
+
+	var v2Observed int
+	v2DB, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "v2.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = v2DB.Close() })
+	v2Ctrl, err := crdt.NewController(ctx, root.Id, v2DB, crdt.HandlerReg{
+		Name:    techspace.CRDTVersionDataset,
+		Handler: techspace.CRDTVersionHandler{OnVersion: func(ver int) { v2Observed = ver }},
+		Schema:  techspace.CRDTVersionSchema(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, v2Ctrl.ApplyChange(ctx, decoded))
+	assert.Equal(t, space.CRDTVersion, storedVersion(t, v2Ctrl))
+	assert.Equal(t, space.CRDTVersion, v2Observed)
+
+	const v2Supported = 2
+	_, gateErr := techspace.CRDTVersionVerdictForTest(v2Observed, v2Supported)
+	require.ErrorIs(t, gateErr, space.ErrCRDTVersionNewer)
+	var newer *space.CRDTVersionNewerError
+	require.ErrorAs(t, gateErr, &newer)
+	assert.Equal(t, space.CRDTVersion, newer.Stored)
+	assert.Equal(t, v2Supported, newer.Supported)
 }

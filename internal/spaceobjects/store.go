@@ -20,8 +20,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"sort"
-	"strings"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,16 +34,14 @@ import (
 	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
-	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
-	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
-	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/handler"
+	"github.com/anyproto/any-sync-sdk/internal/anyencx"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
@@ -58,29 +56,28 @@ import (
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
 	collectiontype "github.com/anyproto/any-sync-sdk/internal/types/collection"
 	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
-	"github.com/anyproto/any-sync-sdk/internal/types/template"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
 var storeLog = logger.NewNamed("sdk.spaceobjects")
 
-// ErrUnknownDataset is returned by DataVersion when the caller asks
-// for a dataset the store doesn't know how to version.
-var ErrUnknownDataset = errors.New("spaceobjects: unknown dataset")
+// ErrUnknownDataset is returned for a dataset the store has no
+// registration for (DatasetRegistered).
+var ErrUnknownDataset = space.ErrDatasetUnknown
 
-// builtinDataVersions is the dataset → DataVersion stamp for the
-// SDK's built-in handlers (always registered on every controller).
+// builtinDataVersions registers the SDK's built-in datasets (empty
+// DataVersion: built-in wire evolution uses FormatVersion, not schema refs).
 // External Registrations supplied via NewStore extend this map at
 // construction time; collisions with built-ins are rejected up front.
 var builtinDataVersions = map[string]string{
-	properties.Dataset:             properties.HandlerVersion,
-	typetype.DatasetPropertyDefs:   typetype.HandlerVersion,
-	typetype.ShortIdsDataset:       "shortIds-v1",
-	typetype.DatasetDefs:           typetype.DatasetDefsHandlerVersion,
-	payloads.Dataset:               payloads.HandlerVersion,
-	spaceindex.BundlesDataset:      spaceindex.BundlesHandlerVersion,
-	spaceindex.IdentityKeysDataset: spaceindex.IdentityKeysHandlerVersion,
+	properties.Dataset:             "",
+	typetype.DatasetPropertyDefs:   "",
+	typetype.ShortIdsDataset:       "",
+	typetype.DatasetDefs:           "",
+	payloads.Dataset:               "",
+	spaceindex.BundlesDataset:      "",
+	spaceindex.IdentityKeysDataset: "",
 }
 
 // plaintextSpecs declares the plaintext (node-readable) object
@@ -164,6 +161,7 @@ type Store struct {
 	// spaceIndexObjId is the space's derived spaceIndex object, the one
 	// row the objects handler admits with `spaceIndex` as its type.
 	spaceIndexObjId string
+	bundleIndexId   string
 
 	// extTypes are the caller-supplied type catalog entries; their
 	// handlers are carried onto every per-object Controller
@@ -210,6 +208,14 @@ type Store struct {
 	staticInstanceRegs   []crdt.HandlerReg
 	staticInstanceModule map[string]string
 
+	collectionParentsMu sync.RWMutex
+	collectionParents   map[string]string
+	collectionPassMu    sync.Mutex
+	passStateMu         sync.Mutex
+	passCond            *sync.Cond
+	passActive          int
+	passClosed          bool
+
 	// catalog is the runtime dataset snapshot compiled from type
 	// objects' `datasets` records. Readers
 	// take the copy-on-write snapshot lock-free; refreshed only when a
@@ -238,9 +244,13 @@ type Store struct {
 	releaseStop    chan struct{}
 	releaseWG      sync.WaitGroup
 
-	mu         sync.Mutex
-	sharedColl anystore.Collection // per-space `objects` collection, lazy-opened
-	detached   anystore.Collection // per-space `_detached` collection, lazy-opened
+	mu              sync.Mutex
+	sharedColl      anystore.Collection // per-space `objects` collection, lazy-opened
+	detached        anystore.Collection // per-space `_detached` collection, lazy-opened
+	metaColl        anystore.Collection // shared `_meta` collection, lazy-opened
+	storeEpoch      atomic.Value        // cached string generation from `_meta`
+	parentValidator atomic.Value        // parentValidatorHolder for local collection.parentId pre-flight
+	deletedDefs     sync.Map            // typeId -> true memo for deleted definitions
 	// keyedColls are the per-space collections of shared datasets, by
 	// dataset name, lazy-opened and handed to every controller.
 	keyedColls map[string]anystore.Collection
@@ -303,10 +313,9 @@ type Store struct {
 	// mirror's replay and GC triggers. See SubscribeRowEvents.
 	rowEvents *fanout.Registry[RowEvent]
 
-	// rebuilding marks objects whose rows a load is rebuilding from the
-	// tree (reindex.go): refills and lookups of their rows are deferred
-	// until the load ends. A failed load leaves no mark.
-	rebuilding sync.Map
+	// loads tracks per-object active load flags (rebuilding, skip read
+	// tracking, skip cold-restore history indexing) for in-flight loads.
+	loads sync.Map
 
 	// stampPending holds, per objectId, the object stamps landed during
 	// the current replay batch, emitted as one event per object by the
@@ -322,17 +331,17 @@ type Store struct {
 	selfIdentity string
 	readMat      *readMaterializer
 
-	// The background re-index sweep: one per store, started once, stopped
-	// with the store and waited for (Close must not return while a
-	// rebuild is still writing — an offload drops collections right
-	// after). See reindex.go.
-	sweepOnce  sync.Once
-	sweepStop  chan struct{}
-	sweepClose sync.Once
-	sweepDone  chan struct{}
-	// readSeedPending marks objects mid-first-restore: the apply hook
-	// skips tracking for them (the seed covers everything present).
-	readSeedPending sync.Map
+	// Background re-index sweep state coordinated with the shared mb sweeper.
+	sweeper      *ReindexSweeper
+	ownsSweeper  bool
+	sweepMu      sync.Mutex
+	sweepCtx     context.Context
+	sweepCancel  context.CancelFunc
+	sweepActive  sync.WaitGroup
+	sweepStarted bool
+	sweepClosed  bool
+	// datasetVersions holds per-dataset runtime handler version overrides.
+	datasetVersions map[string]int
 	// gaps holds the ids of objects whose stored changes may sit above
 	// their watermark unapplied (see GapSet). The space service owns
 	// it across store rebuilds (SetGapSet); a store built without one
@@ -368,11 +377,6 @@ type Store struct {
 	// cached — the next HistoryIndex call retries, so a transient
 	// fault never disables history for the Store's lifetime.
 	historyMu sync.Mutex
-	// historySkipIndex marks objects mid-cold-restore: the apply hook
-	// skips history-index rows for them (the object is marked stale
-	// and lazily backfilled instead — proposal §4.4 cold path). Same
-	// pattern as readSeedPending.
-	historySkipIndex sync.Map
 	// historyPendingStale collects objectIds whose index rows were
 	// skipped or failed while the index was unavailable (or whose
 	// in-tx MarkStale failed). Flushed to MarkStale on every
@@ -395,11 +399,17 @@ type Store struct {
 	// (guest rows) and updated by the per-space ACL mirror on role
 	// changes. Inbound apply / local-set paths are never gated.
 	writeGateErr atomic.Pointer[error]
+	// upgradeGateErr rejects user-authored synced writes in this space
+	// when _meta.uv records changes from a newer SDK version. Kept
+	// separate from writeGateErr so ACL role updates never clear it.
+	upgradeGateErr atomic.Pointer[error]
+	onUpgrade      atomic.Pointer[func()]
 	// globalGate, when set, is consulted by CheckWrite next to
 	// writeGateErr: an account-wide refusal (the CRDT version mark
 	// moved past what this SDK supports) that no per-space state may
 	// clear.
-	globalGate atomic.Pointer[func() error]
+	globalGate           atomic.Pointer[func() error]
+	accountScopedUpgrade bool
 }
 
 // objectCacheTTL is the idle window before a cached Object is
@@ -475,7 +485,7 @@ type SystemDataset struct {
 	DataVersion string
 }
 
-// StoreConfig is the input to NewStoreWithConfig. Every store runs the
+// StoreConfig is the input to NewStore. Every store runs the
 // same path: LiveRegistry, shared `objects` collection, built-in
 // handler set, runtime dataset catalog, schema gate. ExtTypes and
 // SystemDatasets extend the handler set.
@@ -503,32 +513,22 @@ type StoreConfig struct {
 	// no history surface (the tech space).
 	DisableHistory bool
 
-	// SelectiveTypes is the selective-sync tree-type allowlist. Only
-	// the regular-space path (NewStore) sets it — the tech space is
-	// always fully synced. See selective.go.
-	SelectiveTypes []string
-}
+	// AccountScopedUpgrade omits SpaceId on upgrade-gate refusals (tech space).
+	AccountScopedUpgrade bool
 
-// NewStore constructs a regular type/properties-backed Store. The
-// allocator is per-space (shared across all objects in this space).
-//
-// extTypes is the caller-supplied type catalog and modules the
-// caller-supplied dataset modules. Each type's handlers and each
-// module's canonical collection are wired onto every per-object
-// Controller built by this store, alongside the built-in system
-// handlers; module instances a type declares join through the runtime
-// catalog. Validation happens in ValidateExternalTypes /
-// ValidateExternalModules — call them before NewStore at the SDK
-// boundary so collisions are caught at Open time.
-func NewStore(app *anysyncx.App, db anystore.DB, signKey crypto.PrivKey, spaceId string, alloc *object.VersionAllocator, extTypes []handler.Type, extCollections []handler.Collection, modules []handler.Module) *Store {
-	var selectiveTypes []string
-	if app != nil {
-		selectiveTypes = app.SelectiveTreeTypes()
-	}
-	return NewStoreWithConfig(StoreConfig{
-		App: app, DB: db, SignKey: signKey, SpaceId: spaceId, Alloc: alloc, ExtTypes: extTypes, ExtCollections: extCollections, Modules: modules,
-		SelectiveTypes: selectiveTypes,
-	})
+	// SelectiveTypes is the selective-sync tree-type allowlist, set by
+	// spaceimpl for regular spaces; the tech space leaves it unset so all
+	// internal trees sync unconditionally. See selective.go.
+	SelectiveTypes []string
+
+	// Sweeper is the shared SDK-wide background reindex worker; nil creates a store-owned sweeper on demand.
+	Sweeper *ReindexSweeper
+
+	// DatasetVersions overrides consumer handler versions for named runtime datasets, bundle ids, or type xkeys.
+	DatasetVersions map[string]int
+
+	// BundleIndexId overrides the object id holding the bundles dataset when different from spaceIndex (tech space).
+	BundleIndexId string
 }
 
 // SetWriteGateErr installs (non-nil) or clears (nil) the user-write
@@ -552,6 +552,82 @@ func (s *Store) SetGlobalGate(fn func() error) {
 	s.globalGate.Store(&fn)
 }
 
+// SetUpgradeHook registers a callback fired whenever the store's per-space upgrade gate flips.
+func (s *Store) SetUpgradeHook(fn func()) {
+	if fn == nil {
+		s.onUpgrade.Store(nil)
+		return
+	}
+	s.onUpgrade.Store(&fn)
+}
+
+// UpgradeRequired reports whether this space has unsatisfied CRDT upgrade marks.
+func (s *Store) UpgradeRequired() bool {
+	return s != nil && s.upgradeGateErr.Load() != nil
+}
+
+// InitUpgradeGate loads persisted space:<spaceId> _meta.uv marks, prunes any now-satisfied entries, and arms the per-space upgrade write gate.
+func (s *Store) InitUpgradeGate(ctx context.Context) error {
+	if s == nil || s.db == nil || s.spaceId == "" {
+		return nil
+	}
+	metaColl, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		s.setUpgradeLocked(false)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	storedUV, err := crdt.LoadSpaceUpgradeMarks(ctx, metaColl, s.spaceId)
+	if err != nil {
+		return err
+	}
+	spec, err := s.staleSpec()
+	if err != nil {
+		return err
+	}
+	unsat := crdt.UnsatisfiedUpgradeMarks(storedUV, spec.ProtoVersion, spec.FormatVersions)
+	if len(unsat) != len(storedUV) {
+		if rerr := crdt.ReplaceSpaceUpgradeMarks(ctx, metaColl, s.spaceId, unsat); rerr != nil {
+			return rerr
+		}
+	}
+	s.setUpgradeLocked(len(unsat) > 0)
+	return nil
+}
+
+func (s *Store) setUpgradeLocked(locked bool) (changed bool) {
+	if !locked {
+		prev := s.upgradeGateErr.Swap(nil)
+		return prev != nil
+	}
+	if s.upgradeGateErr.Load() != nil {
+		return false
+	}
+	spaceId := s.spaceId
+	stored := 0
+	if s.accountScopedUpgrade {
+		spaceId = ""
+		stored = space.CRDTVersion + 1
+	}
+	var err error = &space.CRDTVersionNewerError{
+		SpaceId:   spaceId,
+		Stored:    stored,
+		Supported: space.CRDTVersion,
+	}
+	prev := s.upgradeGateErr.Swap(&err)
+	return prev == nil
+}
+
+func (s *Store) onObjectUpgradeMark() {
+	if s.setUpgradeLocked(true) {
+		if fn := s.onUpgrade.Load(); fn != nil {
+			(*fn)()
+		}
+	}
+}
+
 // CheckWrite applies the gates; nil = writable. Exposed for write entry
 // points that mutate outside the store's own DAG-write funnel (tree
 // deletion, file-node uploads).
@@ -560,6 +636,9 @@ func (s *Store) CheckWrite() error {
 		if err := (*p)(); err != nil {
 			return err
 		}
+	}
+	if p := s.upgradeGateErr.Load(); p != nil {
+		return *p
 	}
 	if p := s.writeGateErr.Load(); p != nil {
 		return *p
@@ -579,33 +658,39 @@ func moduleInfoOf(m handler.Module) types.ModuleInfo {
 	}
 }
 
-// NewStoreWithConfig constructs a Store from cfg. The async drainer is
+// NewStore constructs a Store from cfg. The async drainer is
 // built and started here — it lives until Close.
-func NewStoreWithConfig(cfg StoreConfig) *Store {
+func NewStore(cfg StoreConfig) *Store {
 	s := &Store{
-		gaps:           NewGapSet(),
-		app:            cfg.App,
-		db:             cfg.DB,
-		signKey:        cfg.SignKey,
-		alloc:          cfg.Alloc,
-		spaceId:        cfg.SpaceId,
-		engine:         subscribe.New(cfg.SpaceId),
-		changeSubs:     fanout.New[ObjectChange](),
-		rowEvents:      fanout.New[RowEvent](),
-		indexBuilds:    fanout.New[IndexBuild](),
-		disableHistory: cfg.DisableHistory,
+		gaps:                 NewGapSet(),
+		app:                  cfg.App,
+		db:                   cfg.DB,
+		signKey:              cfg.SignKey,
+		alloc:                cfg.Alloc,
+		spaceId:              cfg.SpaceId,
+		engine:               subscribe.New(cfg.SpaceId),
+		changeSubs:           fanout.New[ObjectChange](),
+		rowEvents:            fanout.New[RowEvent](),
+		indexBuilds:          fanout.New[IndexBuild](),
+		disableHistory:       cfg.DisableHistory,
+		accountScopedUpgrade: cfg.AccountScopedUpgrade,
+		sweeper:              cfg.Sweeper,
+	}
+	if len(cfg.DatasetVersions) > 0 {
+		s.datasetVersions = maps.Clone(cfg.DatasetVersions)
 	}
 	s.spaceIndexObjId = s.deriveSpaceIndexId()
+	s.bundleIndexId = cfg.BundleIndexId
+	if s.bundleIndexId == "" {
+		s.bundleIndexId = s.spaceIndexObjId
+	}
 	if len(cfg.SelectiveTypes) > 0 {
 		s.selective = make(map[string]struct{}, len(cfg.SelectiveTypes))
 		for _, t := range cfg.SelectiveTypes {
 			s.selective[t] = struct{}{}
 		}
 	}
-	dv := make(map[string]string, len(builtinDataVersions))
-	for k, v := range builtinDataVersions {
-		dv[k] = v
-	}
+	dv := maps.Clone(builtinDataVersions)
 	owners := make(map[string]string)
 	for _, t := range cfg.ExtTypes {
 		for _, d := range t.Datasets {
@@ -725,7 +810,7 @@ func NewStoreWithConfig(cfg StoreConfig) *Store {
 	if s.signKey != nil {
 		s.selfIdentity = s.signKey.GetPublic().Account()
 	}
-	s.readTracking = buildReadTracking(s.extTypes, s.systemRegs, append(append([]crdt.HandlerReg(nil), s.canonicalRegs...), s.staticInstanceRegs...))
+	s.readTracking = buildReadTracking(s.extTypes, s.systemRegs, slices.Concat(s.canonicalRegs, s.staticInstanceRegs))
 	if len(s.readTracking) > 0 || s.modulesTracked {
 		s.readState = readstate.New(s.db, s.spaceId, s.applySeqs.Next, s.readResolver(), s.readLoader())
 		// Eager: the open takes any-store's write lock, and every
@@ -746,421 +831,11 @@ func NewStoreWithConfig(cfg StoreConfig) *Store {
 		ocache.WithTTL(objectCacheTTL),
 		ocache.WithGCPeriod(objectCacheGC),
 	)
-	s.sweepStop = make(chan struct{})
+	s.passCond = sync.NewCond(&s.passStateMu)
+	s.initCollectionParents(context.Background())
 	s.drainer = newDrainer(s)
 	s.drainer.Run()
 	return s
-}
-
-// buildStaticSchema assembles the registry's static overlay: the
-// schema for types whose definitions don't live in a per-type-object
-// `properties` collection — the built-in `any` / `spaceIndex` /
-// `type` tables and every registered external type's declared
-// Properties. User types are absent (resolved from their defs
-// collection at lookup).
-//
-// Modules contribute their objects-row namespace the same way, keyed by
-// module name.
-//
-// Returns typeId → propId → PropInfo. Safe with nil/empty extTypes.
-func buildStaticSchema(extTypes []handler.Type, extCollections []handler.Collection, modules []handler.Module) map[string]map[string]types.PropInfo {
-	static := make(map[string]map[string]types.PropInfo, 4+len(extTypes)+len(extCollections)+len(modules))
-	for _, m := range modules {
-		props := make(map[string]types.PropInfo, len(m.Properties))
-		for _, p := range m.Properties {
-			props[p.Id] = types.PropInfo{Id: p.Id, Name: p.Name, Kind: propertyKindToSchema(p.Kind), Scope: p.Scope}
-		}
-		static[m.Name] = props
-	}
-
-	anyProps := make(map[string]types.PropInfo, len(anytype.Properties))
-	for _, p := range anytype.Properties {
-		anyProps[p.Id] = types.PropInfo{Id: p.Id, Name: p.Name, Kind: p.Kind, Scope: p.Scope}
-	}
-	static[anytype.TypeId] = anyProps
-
-	siProps := make(map[string]types.PropInfo, len(spaceindex.Properties))
-	for _, p := range spaceindex.Properties {
-		siProps[p.Id] = types.PropInfo{Id: p.Id, Name: p.Name, Kind: p.Kind, Scope: p.Scope}
-	}
-	static[spaceindex.TypeId] = siProps
-
-	// The meta-type's namespace. Without this entry every type Create
-	// fails: the `type.xkey` write resolves no type in the registry
-	// and PreValidate rejects the whole change.
-	mtProps := make(map[string]types.PropInfo, len(typetype.Properties))
-	for _, p := range typetype.Properties {
-		mtProps[p.Id] = types.PropInfo{Id: p.Id, Name: p.Name, Kind: p.Kind, Scope: p.Scope}
-	}
-	static[typetype.TypeId] = mtProps
-
-	// The meta-collection's namespace, for the same reason.
-	mcProps := make(map[string]types.PropInfo, len(collectiontype.Properties))
-	for _, p := range collectiontype.Properties {
-		mcProps[p.Id] = types.PropInfo{Id: p.Id, Name: p.Name, Kind: p.Kind, Scope: p.Scope}
-	}
-	static[collectiontype.TypeId] = mcProps
-
-	for _, c := range extCollections {
-		props := make(map[string]types.PropInfo, len(c.Properties))
-		for _, p := range c.Properties {
-			props[p.Id] = types.PropInfo{Id: p.Id, Name: p.Name, Kind: propertyKindToSchema(p.Kind), Scope: p.Scope}
-		}
-		static[c.Id] = props
-	}
-
-	for _, t := range extTypes {
-		if len(t.Properties) == 0 {
-			// A registered type that contributes no `objects`-namespace
-			// values (owns only separate datasets). Record it as known
-			// with an empty prop set so writes under its namespace fail
-			// with unknown_property rather than type_unknown.
-			static[t.Id] = map[string]types.PropInfo{}
-			continue
-		}
-		props := make(map[string]types.PropInfo, len(t.Properties))
-		for _, p := range t.Properties {
-			props[p.Id] = types.PropInfo{Id: p.Id, Name: p.Name, Kind: propertyKindToSchema(p.Kind), Scope: p.Scope}
-		}
-		static[t.Id] = props
-	}
-	return static
-}
-
-// propertyKindToSchema maps the public handler.PropertyKind enum to
-// the internal schema.Kind. Returns KindUnknown for the zero value —
-// ValidateExternalTypes rejects that up front, so it never reaches a
-// live overlay.
-func propertyKindToSchema(k handler.PropertyKind) schema.Kind {
-	switch k {
-	case handler.PropertyKindString:
-		return schema.KindString
-	case handler.PropertyKindNumber:
-		return schema.KindNumber
-	case handler.PropertyKindBoolean:
-		return schema.KindBoolean
-	case handler.PropertyKindNull:
-		return schema.KindNull
-	case handler.PropertyKindArray:
-		return schema.KindArray
-	case handler.PropertyKindObject:
-		return schema.KindObject
-	case handler.PropertyKindDatetime:
-		return schema.KindDatetime
-	}
-	return schema.KindUnknown
-}
-
-// ReservedTypeIds are the synthetic built-ins: they own a namespace in
-// the static schema and a row in Types().List, so a caller-registered
-// type may not claim one.
-var ReservedTypeIds = map[string]struct{}{
-	anytype.TypeId:        {},
-	spaceindex.TypeId:     {},
-	typetype.TypeId:       {},
-	collectiontype.TypeId: {},
-}
-
-// BuiltInCollections are the collections the SDK registers itself, in
-// listing order, ahead of the consumer's: the template marker. A
-// consumer declaration under one of their ids is refused at Open.
-func BuiltInCollections() []handler.Collection {
-	return []handler.Collection{template.Collection()}
-}
-
-// withBuiltInCollections is the registered set a store serves: the
-// SDK's own first, then the consumer's.
-func withBuiltInCollections(ext []handler.Collection) []handler.Collection {
-	builtIn := BuiltInCollections()
-	out := make([]handler.Collection, 0, len(builtIn)+len(ext))
-	out = append(out, builtIn...)
-	return append(out, ext...)
-}
-
-// isBuiltInCollectionId reports whether id names a collection the SDK
-// registers itself.
-func isBuiltInCollectionId(id string) bool {
-	for _, c := range BuiltInCollections() {
-		if c.Id == id {
-			return true
-		}
-	}
-	return false
-}
-
-// ValidateExternalCollections checks the caller-supplied collections:
-// non-empty unique ids, disjoint from the registered types and the
-// reserved ids, and well-formed property declarations. Called once at
-// sdk.Open after ValidateExternalTypes.
-func ValidateExternalCollections(extTypes []handler.Type, extCollections []handler.Collection, modules []handler.Module) error {
-	typeIds := make(map[string]struct{}, len(extTypes))
-	for _, t := range extTypes {
-		typeIds[t.Id] = struct{}{}
-	}
-	moduleNames := map[string]struct{}{types.RecordsModule: {}}
-	for _, m := range modules {
-		moduleNames[m.Name] = struct{}{}
-	}
-	seen := make(map[string]struct{}, len(extCollections))
-	for i, c := range extCollections {
-		if c.Id == "" {
-			return fmt.Errorf("spaceobjects: collection[%d]: empty Id", i)
-		}
-		if _, dup := seen[c.Id]; dup {
-			return fmt.Errorf("spaceobjects: collection[%d]: duplicate collection Id %q", i, c.Id)
-		}
-		if _, reserved := ReservedTypeIds[c.Id]; reserved {
-			return fmt.Errorf("spaceobjects: collection[%d]: Id %q is reserved for a built-in", i, c.Id)
-		}
-		if isBuiltInCollectionId(c.Id) {
-			return fmt.Errorf("spaceobjects: collection[%d]: Id %q is a built-in collection", i, c.Id)
-		}
-		if c.Id == typetype.MetaTypeMarker || c.Id == collectiontype.MetaMarker {
-			return fmt.Errorf("spaceobjects: collection[%d]: Id %q is a reserved marker", i, c.Id)
-		}
-		if _, isType := typeIds[c.Id]; isType {
-			return fmt.Errorf("spaceobjects: collection[%d]: Id %q is also a registered type", i, c.Id)
-		}
-		if _, isModule := moduleNames[c.Id]; isModule {
-			// Modules own an objects-row namespace under their name;
-			// a collection under the same id would shadow it.
-			return fmt.Errorf("spaceobjects: collection[%d]: Id %q is also a module name", i, c.Id)
-		}
-		seen[c.Id] = struct{}{}
-		if err := validatePropertyDecls(c.Id, c.Properties); err != nil {
-			return fmt.Errorf("spaceobjects: collection[%d]: %w", i, err)
-		}
-	}
-	return nil
-}
-
-// ValidateExternalTypes checks the caller-supplied catalog against
-// the built-in dataset names, against each other, and for internal
-// well-formedness. Returns the first error encountered. Called once
-// at sdk.Open before any Store is constructed.
-func ValidateExternalTypes(extTypes []handler.Type) error {
-	seenTypeIds := make(map[string]struct{}, len(extTypes))
-	seenDatasets := make(map[string]struct{}, len(extTypes))
-	for i, t := range extTypes {
-		if t.Id == "" {
-			return fmt.Errorf("spaceobjects: type[%d]: empty Id", i)
-		}
-		if _, dup := seenTypeIds[t.Id]; dup {
-			return fmt.Errorf("spaceobjects: type[%d]: duplicate type Id %q", i, t.Id)
-		}
-		if _, reserved := ReservedTypeIds[t.Id]; reserved {
-			// buildStaticSchema writes the built-in tables first and the
-			// ext-type loop REPLACES by id, so a registration under a
-			// built-in id silently takes over its namespace — for `type`
-			// that breaks every Types().Create carrying an XKey. Fail at
-			// boot instead.
-			return fmt.Errorf("spaceobjects: type[%d]: Id %q is reserved for a built-in type", i, t.Id)
-		}
-		if isBuiltInCollectionId(t.Id) {
-			return fmt.Errorf("spaceobjects: type[%d]: Id %q is a built-in collection", i, t.Id)
-		}
-		seenTypeIds[t.Id] = struct{}{}
-		// A type may own datasets, properties, both, or neither (a pure
-		// declaration / tag). Only a non-empty Id is required.
-		for j, d := range t.Datasets {
-			if d.Handler == nil {
-				// No bespoke handler: the dataset gets the generic
-				// schema handler, which requires a declared schema and a
-				// well-formed behavioral declaration.
-				if len(d.Schema.Fields) == 0 && !d.Schema.Dynamic {
-					return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d]: nil Handler requires a declared Schema", i, t.Id, j)
-				}
-				if err := schema.ValidateDatasetDecl(d.Schema); err != nil {
-					return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d] (%q): %w", i, t.Id, j, d.Name, err)
-				}
-			}
-			if d.Name == "" {
-				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d]: empty Name", i, t.Id, j)
-			}
-			if strings.HasPrefix(d.Name, "_") {
-				// The "_" prefix is reserved for internal collections
-				// (`<objectId>__history*`, `_meta`, `_detached`, …) —
-				// a dataset named "_history" would collide with the
-				// per-object history collections.
-				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d]: name %q is reserved (\"_\" prefix)", i, t.Id, j, d.Name)
-			}
-			if d.DataVersion == "" {
-				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d] (%q): empty DataVersion", i, t.Id, j, d.Name)
-			}
-			if _, dup := builtinDataVersions[d.Name]; dup {
-				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d]: name %q is reserved by a built-in", i, t.Id, j, d.Name)
-			}
-			if _, dup := seenDatasets[d.Name]; dup {
-				return fmt.Errorf("spaceobjects: type[%d] (%q) dataset[%d]: duplicate dataset name %q across catalog", i, t.Id, j, d.Name)
-			}
-			seenDatasets[d.Name] = struct{}{}
-		}
-		if err := validateStaticParts(t); err != nil {
-			return fmt.Errorf("spaceobjects: type[%d]: %w", i, err)
-		}
-		if err := validatePropertyDecls(t.Id, t.Properties); err != nil {
-			return fmt.Errorf("spaceobjects: type[%d]: %w", i, err)
-		}
-	}
-	return nil
-}
-
-// validatePropertyDecls checks a registered type's or collection's
-// static property declarations: well-formed unique ids, a known kind,
-// a creatable scope (zero defaults to synced; derived is reserved for
-// SDK built-ins).
-func validatePropertyDecls(ownerId string, decls []handler.PropertyDecl) error {
-	seenProps := make(map[string]struct{}, len(decls))
-	for k, p := range decls {
-		if p.Id == "" {
-			return fmt.Errorf("(%q) property[%d]: empty Id", ownerId, k)
-		}
-		if p.Id == "id" || strings.HasPrefix(p.Id, "_") || strings.ContainsAny(p.Id, ".") {
-			return fmt.Errorf("(%q) property[%d]: reserved or invalid Id %q (no \"id\", no \"_\" prefix, no dots)", ownerId, k, p.Id)
-		}
-		if propertyKindToSchema(p.Kind) == schema.KindUnknown {
-			return fmt.Errorf("(%q) property[%d] (%q): invalid Kind %d", ownerId, k, p.Id, p.Kind)
-		}
-		switch p.Scope {
-		case 0, schema.ScopeSynced, schema.ScopeAccount, schema.ScopeLocal:
-		default:
-			return fmt.Errorf("(%q) property[%d] (%q): invalid Scope %d (synced/account/local only)", ownerId, k, p.Id, p.Scope)
-		}
-		if _, dup := seenProps[p.Id]; dup {
-			return fmt.Errorf("(%q) property[%d]: duplicate property Id %q", ownerId, k, p.Id)
-		}
-		seenProps[p.Id] = struct{}{}
-	}
-	return nil
-}
-
-// ValidateExternalModules checks the caller-supplied modules against
-// the built-in and external datasets, the reserved type ids, and each
-// other. Called once at sdk.Open after ValidateExternalTypes.
-func ValidateExternalModules(extTypes []handler.Type, modules []handler.Module) error {
-	names := make(map[string]struct{}, len(modules))
-	datasets := make(map[string]struct{})
-	for _, t := range extTypes {
-		for _, d := range t.Datasets {
-			datasets[d.Name] = struct{}{}
-		}
-	}
-	for i, m := range modules {
-		if m.Name == "" {
-			return fmt.Errorf("spaceobjects: module[%d]: empty Name", i)
-		}
-		if err := schema.ValidateSlug("module", m.Name); err != nil {
-			return fmt.Errorf("spaceobjects: module[%d]: %w", i, err)
-		}
-		if m.Name == types.RecordsModule {
-			return fmt.Errorf("spaceobjects: module[%d]: name %q is the built-in records module", i, m.Name)
-		}
-		if _, reserved := ReservedTypeIds[m.Name]; reserved {
-			return fmt.Errorf("spaceobjects: module[%d]: name %q is reserved for a built-in type", i, m.Name)
-		}
-		if isBuiltInCollectionId(m.Name) {
-			// Modules own an objects-row namespace under their name;
-			// the built-in collection's would shadow it.
-			return fmt.Errorf("spaceobjects: module[%d]: name %q is a built-in collection", i, m.Name)
-		}
-		for _, t := range extTypes {
-			if t.Id == m.Name {
-				return fmt.Errorf("spaceobjects: module[%d]: name %q collides with a registered type id", i, m.Name)
-			}
-		}
-		if _, dup := names[m.Name]; dup {
-			return fmt.Errorf("spaceobjects: module[%d]: duplicate module name %q", i, m.Name)
-		}
-		names[m.Name] = struct{}{}
-		if m.New == nil {
-			return fmt.Errorf("spaceobjects: module[%d] (%q): New is required", i, m.Name)
-		}
-		if m.CanonicalOnly && m.Canonical == "" {
-			return fmt.Errorf("spaceobjects: module[%d] (%q): CanonicalOnly requires Canonical", i, m.Name)
-		}
-		if m.Reserved && !m.CanonicalOnly {
-			// A namespaced instance of a reserved module would be a
-			// per-type collection nobody but the consumer may declare —
-			// reservation exists for the one canonical install.
-			return fmt.Errorf("spaceobjects: module[%d] (%q): Reserved requires CanonicalOnly", i, m.Name)
-		}
-		if m.Canonical != "" {
-			if err := schema.ValidateSlug("canonical collection", m.Canonical); err != nil {
-				return fmt.Errorf("spaceobjects: module[%d] (%q): %w", i, m.Name, err)
-			}
-			if _, dup := builtinDataVersions[m.Canonical]; dup {
-				return fmt.Errorf("spaceobjects: module[%d] (%q): canonical %q is reserved by a built-in", i, m.Name, m.Canonical)
-			}
-			if _, dup := datasets[m.Canonical]; dup {
-				return fmt.Errorf("spaceobjects: module[%d] (%q): canonical %q is already a registered dataset", i, m.Name, m.Canonical)
-			}
-			datasets[m.Canonical] = struct{}{}
-			if m.DataVersion == "" {
-				return fmt.Errorf("spaceobjects: module[%d] (%q): empty DataVersion", i, m.Name)
-			}
-			if _, err := moduleReg(m, handler.ModuleInstance{Collection: m.Canonical, Canonical: true}); err != nil {
-				return fmt.Errorf("spaceobjects: module[%d] (%q): canonical instance: %w", i, m.Name, err)
-			}
-		}
-		if !m.CanonicalOnly {
-			if _, err := moduleReg(m, handler.ModuleInstance{TypeId: "probe", Key: "probe", Collection: "probe_probe"}); err != nil {
-				return fmt.Errorf("spaceobjects: module[%d] (%q): namespaced instance: %w", i, m.Name, err)
-			}
-		}
-		seenProps := make(map[string]struct{}, len(m.Properties))
-		for k, p := range m.Properties {
-			if p.Id == "" || p.Id == "id" || strings.HasPrefix(p.Id, "_") || strings.ContainsAny(p.Id, ".") {
-				return fmt.Errorf("spaceobjects: module[%d] (%q) property[%d]: reserved or invalid Id %q", i, m.Name, k, p.Id)
-			}
-			if propertyKindToSchema(p.Kind) == schema.KindUnknown {
-				return fmt.Errorf("spaceobjects: module[%d] (%q) property[%d] (%q): invalid Kind %d", i, m.Name, k, p.Id, p.Kind)
-			}
-			switch p.Scope {
-			case 0, schema.ScopeSynced, schema.ScopeAccount, schema.ScopeLocal:
-			default:
-				return fmt.Errorf("spaceobjects: module[%d] (%q) property[%d] (%q): invalid Scope %d (synced/account/local only)", i, m.Name, k, p.Id, p.Scope)
-			}
-			if _, dup := seenProps[p.Id]; dup {
-				return fmt.Errorf("spaceobjects: module[%d] (%q) property[%d]: duplicate property Id %q", i, m.Name, k, p.Id)
-			}
-			seenProps[p.Id] = struct{}{}
-		}
-	}
-	// Static parts naming a module: the collection rule against the
-	// registered modules, and the namespaced collections they mint must
-	// not collide with anything else the catalog registers.
-	infos := make([]types.ModuleInfo, 0, len(modules))
-	byName := make(map[string]handler.Module, len(modules))
-	for _, m := range modules {
-		infos = append(infos, moduleInfoOf(m))
-		byName[m.Name] = m
-	}
-	catalog := types.NewModules(infos...)
-	for i, t := range extTypes {
-		mods, err := staticModuleDatasets(t, catalog)
-		if err != nil {
-			return fmt.Errorf("spaceobjects: type[%d]: %w", i, err)
-		}
-		for _, md := range mods {
-			if md.canonical {
-				continue
-			}
-			if m, ok := byName[md.module]; ok && m.DataVersion == "" {
-				// A static instance has no declaring schema state to stamp
-				// (registered types mint no shortIds): the module's own
-				// version is what peers gate against.
-				return fmt.Errorf("spaceobjects: type[%d] (%q) part %q: module %q needs a DataVersion for a static namespaced instance", i, t.Id, md.partKey, md.module)
-			}
-			if _, dup := builtinDataVersions[md.collection]; dup {
-				return fmt.Errorf("spaceobjects: type[%d] (%q) part %q: collection %q is reserved by a built-in", i, t.Id, md.partKey, md.collection)
-			}
-			if _, dup := datasets[md.collection]; dup {
-				return fmt.Errorf("spaceobjects: type[%d] (%q) part %q: collection %q is already registered", i, t.Id, md.partKey, md.collection)
-			}
-			datasets[md.collection] = struct{}{}
-		}
-	}
-	return nil
 }
 
 // Close shuts down per-Store background workers (release loop, drainer,
@@ -1177,6 +852,7 @@ func (s *Store) Close() error {
 	if s.cache != nil {
 		_ = s.cache.Close()
 	}
+	s.closeCollectionPasses()
 	if s.engine != nil {
 		_ = s.engine.Close()
 	}
@@ -1384,7 +1060,31 @@ func (s *Store) objectsHandler() *properties.SystemPropertiesHandler {
 	h.ReservedCarrier = s.ReservedCarrier
 	h.Classify = s.Classify
 	h.SpaceIndexId = s.spaceIndexObjId
+	h.ParentCollection = s.CollectionParent
+	h.ValidateParent = s.validateCollectionParent
 	return h
+}
+
+type parentValidatorHolder struct {
+	fn func(ctx context.Context, selfId, parentId string) error
+}
+
+// SetParentValidator registers the local-write validator for non-empty collection.parentId values.
+func (s *Store) SetParentValidator(fn func(ctx context.Context, selfId, parentId string) error) {
+	if s == nil {
+		return
+	}
+	s.parentValidator.Store(parentValidatorHolder{fn: fn})
+}
+
+func (s *Store) validateCollectionParent(ctx context.Context, selfId, parentId string) error {
+	if s == nil {
+		return nil
+	}
+	if h, ok := s.parentValidator.Load().(parentValidatorHolder); ok && h.fn != nil {
+		return h.fn(ctx, selfId, parentId)
+	}
+	return nil
 }
 
 // deriveSpaceIndexId is the space's derived spaceIndex object id, a
@@ -1436,7 +1136,7 @@ func (s *Store) ModuleGrants(members map[string]struct{}) []string {
 			}
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -1461,8 +1161,9 @@ func (s *Store) counterNamespace(dataset string) string {
 // collections it belongs to (`any.collections`), read from the shared
 // per-space `objects` row. A missing row reads as nothing at all.
 type ObjectMembers struct {
-	Type        string
-	Collections []string
+	Type              string
+	Collections       []string
+	DirectCollections []string
 }
 
 // ObjectMembers reads the object's membership off its row.
@@ -1493,6 +1194,17 @@ func ObjectMembersOfRow(v *anyenc.Value) ObjectMembers {
 		for _, e := range arr {
 			m.Collections = append(m.Collections, string(e.GetStringBytes()))
 		}
+	}
+	if dval := v.Get(anytype.TypeId, anytype.FieldDirectCollections); dval != nil {
+		darr, _ := dval.Array()
+		if len(darr) > 0 {
+			m.DirectCollections = make([]string, 0, len(darr))
+			for _, e := range darr {
+				m.DirectCollections = append(m.DirectCollections, string(e.GetStringBytes()))
+			}
+		}
+	} else {
+		m.DirectCollections = m.Collections
 	}
 	return m
 }
@@ -1700,9 +1412,7 @@ func (s *Store) DataVersion(dataset string) (string, error) {
 // the static map for built-ins / config-registered datasets, and for
 // runtime datasets the owning type's latest shortId encoded as a
 // `typeId:shortId` pair — so peers gate the data change against the
-// writer's schema state (dataVersionForTypes model). Falls back to the
-// defs handler version when the type has no shortId rows yet (fresh
-// hand-built state; the string parse-fails and passes the gate).
+// writer's schema state (empty when the type has no shortId rows yet).
 func (s *Store) DataVersionFor(ctx context.Context, dataset string) (string, error) {
 	if v, ok := s.dataVersions[dataset]; ok {
 		return v, nil
@@ -1716,7 +1426,7 @@ func (s *Store) DataVersionFor(ctx context.Context, dataset string) (string, err
 		return "", err
 	}
 	if latest == "" {
-		return typetype.DatasetDefsHandlerVersion, nil
+		return "", nil
 	}
 	return types.EncodeDataVersion([]types.DataVersionPair{{TypeId: ds.TypeId, ShortId: latest}}), nil
 }
@@ -1790,9 +1500,9 @@ func (s *Store) EnsureDatasetRegistered(ctx context.Context, objectId, dataset s
 	s.Drop(objectId)
 }
 
-// datasetRegistered reports whether the dataset is currently known to
+// DatasetRegistered reports whether the dataset is currently known to
 // any registration source (static catalog or runtime snapshot).
-func (s *Store) datasetRegistered(dataset string) bool {
+func (s *Store) DatasetRegistered(dataset string) bool {
 	if _, static := s.dataVersions[dataset]; static {
 		return true
 	}
@@ -1813,8 +1523,15 @@ func (s *Store) controllerStaleFor(ctrl *crdt.Controller, dataset string) bool {
 		return true
 	}
 	rev := ctrl.DatasetSchemaRev(dataset)
-	if ds, ok := s.catalog.lookup(dataset); ok {
-		return rev != ds.SchemaRev
+	snap := s.catalog.snapshot()
+	if ds, ok := snap.byName[dataset]; ok {
+		if rev != ds.SchemaRev {
+			return true
+		}
+		if reg, rok := snap.regs[dataset]; rok {
+			return ctrl.DatasetVersion(dataset) != crdt.NormalizedVersion(reg.Version)
+		}
+		return false
 	}
 	// Rev-tracked (runtime-registered) but absent from the catalog:
 	// the definition was removed since this controller was built.
@@ -1845,585 +1562,6 @@ func (s *Store) Drop(objectId string) {
 // the Derive idempotency contract.
 func (s *Store) PutTreeFromPayload(ctx context.Context, payload treestorage.TreeStorageCreatePayload) (*object.Object, error) {
 	return s.getWithPayload(ctx, payload.RootRawChange.Id, &payload)
-}
-
-// DeleteTree reflects an any-sync tree deletion into local state: it
-// tombstones the tree in any-sync storage, purges the object's
-// materialized state from the SDK DB, and evicts the cached object.
-// Wired into the SpaceRegistry's DeleteTree route so the deletion
-// manager's per-tree cleanup pass reclaims both any-sync storage and
-// our on-disk + in-memory state.
-//
-// Ordering is deliberate: tree.Delete() runs FIRST, so any-sync marks
-// the tree deleted (a permanent, cross-device-authoritative flag) and
-// then rejects every further apply to it; the cached Object is then
-// flagged deleted (Object.MarkDeleted), so a drained parked change
-// cannot apply either — the purge below therefore cannot race a
-// concurrent materialization of the same object.
-//
-// A purge failure is PROPAGATED, not swallowed: any-sync advances the
-// tree from Queued to Deleted only after this callback returns success,
-// so returning an error keeps it Queued and the deletion loop re-fires
-// the callback until the purge commits — the at-least-once self-heal for
-// a crash between tree.Delete() and the purge.
-//
-// Objects.Delete and any-sync's deletion loop both call it for one
-// tree. Whichever comes second, finding the tree deleted already, still
-// purges, after the first one's purge if it is still running (see
-// purgeAndDrop), so a successful call returns after the object's rows
-// are gone.
-func (s *Store) DeleteTree(ctx context.Context, treeId string) error {
-	obj, err := s.Get(ctx, treeId)
-	if err != nil {
-		if treeDeleted(err) {
-			return s.purgeAbsent(ctx, treeId)
-		}
-		return fmt.Errorf("spaceobjects: load %s: %w", treeId, err)
-	}
-	tree := obj.Tree()
-	if tree == nil {
-		obj.MarkDeleted()
-		return s.purgeAndDrop(ctx, treeId)
-	}
-	if err := tree.Delete(); err != nil && !treeDeleted(err) {
-		return fmt.Errorf("spaceobjects: tree.Delete %s: %w", treeId, err)
-	}
-	// Deleted in any-sync; now the cached Object refuses every write
-	// (waiting for an in-flight apply under the tree lock), so a parked
-	// change drained between the purge below and the eviction cannot
-	// resurrect rows. After tree.Delete, so a failed delete leaves the
-	// object unmarked over its live tree.
-	obj.MarkDeleted()
-	return s.purgeAndDrop(ctx, treeId)
-}
-
-// MarkTreeDeleted is the soft-delete callback any-sync fires when it
-// catches a settings-tree deletion for a tree not present in local
-// storage (a device that never synced the object, or a re-fired callback
-// after tree.Delete() already removed it). Purge any materialized state
-// and evict the cache; there is no local tree to tombstone. Like
-// DeleteTree, a purge failure is returned so the deletion loop re-fires
-// until it commits.
-func (s *Store) MarkTreeDeleted(ctx context.Context, treeId string) error {
-	return s.purgeAbsent(ctx, treeId)
-}
-
-// purgeAbsent purges an object whose tree is not here to tombstone:
-// absent from local storage, or deleted already.
-func (s *Store) purgeAbsent(ctx context.Context, treeId string) error {
-	s.markCachedDeleted(ctx, treeId)
-	return s.purgeAndDrop(ctx, treeId)
-}
-
-// purgeAndDrop purges objectId and evicts it, one purge at a time.
-// Objects.Delete and the deletion loop both purge each object; the
-// second waits for the first one's reclaim, which removes the object's
-// shared-dataset rows, so neither returns while those are still
-// readable. Its own purge then removes, stamps and reclaims nothing.
-func (s *Store) purgeAndDrop(ctx context.Context, objectId string) error {
-	s.purgeMu.Lock()
-	defer s.purgeMu.Unlock()
-	if err := s.purgeObject(ctx, objectId); err != nil {
-		return err
-	}
-	s.Drop(objectId)
-	return nil
-}
-
-// treeDeleted reports an error that means the object's tree is deleted:
-// the cached Object refuses writes (MarkDeleted), the synctree is
-// deleted, or head storage records it deleted and refuses to open it.
-func treeDeleted(err error) bool {
-	return errors.Is(err, synctree.ErrSyncTreeDeleted) ||
-		errors.Is(err, spacestorage.ErrTreeStorageAlreadyDeleted) ||
-		errors.Is(err, object.ErrDeleted)
-}
-
-// markCachedDeleted flags the cached Object for objectId as deleted
-// (see Object.MarkDeleted) when one is resident; an absent object has
-// nothing to refuse. Never loads.
-func (s *Store) markCachedDeleted(ctx context.Context, objectId string) {
-	if v, err := s.cache.Pick(ctx, objectId); err == nil {
-		if obj, ok := v.(*object.Object); ok {
-			obj.MarkDeleted()
-		}
-	}
-}
-
-// purgeObject hard-removes an object's local projection from the SDK
-// DB — the shared `objects` row, its read state, and every per-object
-// dataset collection (`<objectId>_<dataset>`) — stamps a durable
-// deletion marker for the consumer change-index feed, drops its parked
-// changes, and notifies live subscribers + the account mirror. Callers
-// flag the cached Object deleted first (Object.MarkDeleted), so no apply
-// lands after the purge.
-//
-// The SDK keeps NO local `objects` tombstone: any-sync's head storage is
-// the durable, cross-device record that the tree is deleted (set once,
-// never cleared, no inbound path resurrects it), so the row simply ceases
-// to exist. Instead the object's `_meta` row (deliberately KEPT) is stamped
-// del=true with a fresh applySeq, so the deletion surfaces through the
-// change-index feed as ObjectChange{Deleted:true} — the consumer's durable
-// eviction signal (see PersistDeletionMark). The `_meta` row is kept
-// anyway: the applySeq allocator seeds from max(applySeq) over these rows,
-// so removing the highest-applySeq row would rewind the allocator.
-//
-// Atomicity: the `objects` row removal, the read-state purge AND the
-// del-stamp commit in ONE WriteTx, mirroring the apply path (record +
-// watermark move together). A
-// crash before commit persists neither; any-sync keeps the tree Queued
-// (it advances Queued->Deleted only after the callback returns success) and
-// re-fires on restart. There is no window where the row is gone but the
-// deletion unannounced, nor announced but the row still live.
-//
-// Device-local: no DAG or ACL write; idempotent (a second call with the
-// row already gone and the mark set removes, stamps and reclaims nothing
-// and fires no event).
-//
-// Error contract: the correctness-critical steps — removing the shared
-// `objects` row and stamping the deletion — RETURN an error on failure so
-// the caller propagates it and any-sync re-fires the callback until the
-// purge commits (a stale row would surface a deleted object as live; a
-// missing stamp would leave it forever in a consumer's index). The
-// per-object data-collection drop and the notifications stay best-effort.
-func (s *Store) purgeObject(ctx context.Context, objectId string) error {
-	// A purged object has nothing left to catch up.
-	s.gaps.Set(objectId, false)
-	coll, err := s.SharedObjects(ctx)
-	if err != nil {
-		return fmt.Errorf("spaceobjects: purge open shared objects %s: %w", objectId, err)
-	}
-	metaColl, err := s.metaCollection(ctx)
-	if err != nil {
-		return fmt.Errorf("spaceobjects: purge open _meta %s: %w", objectId, err)
-	}
-
-	tx, err := s.db.WriteTx(ctx)
-	if err != nil {
-		return fmt.Errorf("spaceobjects: purge tx %s: %w", objectId, err)
-	}
-	res, perr := s.purgeRowInTx(tx.Context(), coll, metaColl, objectId)
-	if perr != nil {
-		_ = tx.Rollback()
-		return perr
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("spaceobjects: purge commit %s: %w", objectId, err)
-	}
-
-	// Best-effort from here — disk reclaim + notifications, not correctness.
-	// A purge that removed and stamped nothing repeats one that ran
-	// already (Objects.Delete and the deletion loop both purge each
-	// object), so it skips the reclaim and only closes what came up
-	// since: subscriptions, parked changes, the skip marker. A reclaim
-	// cut short (a crash, a cancelled ctx) leaves collections the next
-	// boot's deletion reconcile reclaims (PurgeObjects reclaims every
-	// materialized id). The purge hook reads the object's collections,
-	// so it runs first.
-	// dropObjectCollections sweeps every `<objectId>_*` collection, which
-	// includes the per-object history collections; the space-level history
-	// leftovers (trace rows, stale-flag row) need their own purge.
-	reclaim := (res.removed || res.stamped) && ctx.Err() == nil
-	if reclaim {
-		s.runPurgeHook(ctx, objectId)
-		s.dropObjectCollections(ctx, objectId)
-		s.purgeKeyedRows(ctx, objectId)
-		s.purgeHistoryRows(ctx, objectId)
-	}
-	s.unparkObject(ctx, objectId)
-	_ = s.unmarkSkipped(ctx, objectId)
-	// A deleted TYPE object must leave the runtime catalog, or its
-	// dataset names stay occupied forever (blocking e.g. a bundle
-	// reinstall after uninstall). refreshType compiles from the now-
-	// dropped defs collection — empty — and removes the entry. Gated
-	// on catalog membership so a bulk purge of ordinary objects never
-	// pays a rebuild per row.
-	if reclaim && s.catalogHasType(objectId) {
-		s.refreshType(ctx, objectId)
-	}
-	s.fireDeletionEvents(objectId, res.removed, res.stamped, res.seq)
-	return nil
-}
-
-// purgeResult is one object's outcome in a purge transaction.
-type purgeResult struct {
-	// removed: a live `objects` row was removed.
-	removed bool
-	// materialized: the object had a live row or a scoped `_meta` row
-	// here, so its per-object collections and rows are the caller's to
-	// reclaim.
-	materialized bool
-	// stamped: a deletion mark was written, at seq.
-	stamped bool
-	seq     uint64
-}
-
-// purgeRowInTx removes the shared `objects` row for objectId (if present),
-// its read state, and stamps its kept `_meta` row as deleted with a fresh
-// applySeq — all inside the caller's WriteTx. Stamps when the object was
-// materialized in the feed — a live `objects` row (removed) OR a
-// base-dataset-only object with a scoped `_meta` row — and the mark is not
-// set yet: a second purge (another caller, a re-fired callback, a
-// reconcile pass) stamps and announces nothing, yet still reports the
-// object materialized so its leftovers are reclaimed. A never-materialized
-// id (a delete callback for an object this device never had) stamps
-// nothing. The read-state rows go unconditionally: an object tracked on
-// this device has them whether or not it has an `objects` row, and a
-// surviving row would skip first-sight seeding for a re-materialized id
-// (see readstate.PurgeObject).
-func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Collection, objectId string) (res purgeResult, err error) {
-	if rerr := readstate.PurgeObject(txCtx, s.db, objectId); rerr != nil {
-		return res, fmt.Errorf("spaceobjects: purge read state %s: %w", objectId, rerr)
-	}
-	if _, ferr := coll.FindId(txCtx, objectId); ferr == nil {
-		if derr := coll.DeleteId(txCtx, objectId); derr != nil {
-			return res, fmt.Errorf("spaceobjects: purge remove row %s: %w", objectId, derr)
-		}
-		res.removed = true
-	} else if !errors.Is(ferr, anystore.ErrDocNotFound) {
-		return res, fmt.Errorf("spaceobjects: purge read row %s: %w", objectId, ferr)
-	}
-
-	stamp := res.removed
-	res.materialized = res.removed
-	if !res.removed {
-		exists, deleted, merr := crdt.MetaStatus(txCtx, metaColl, objectId, s.spaceId)
-		if merr != nil {
-			return res, fmt.Errorf("spaceobjects: purge meta check %s: %w", objectId, merr)
-		}
-		res.materialized = exists
-		stamp = exists && !deleted
-	}
-	if stamp {
-		if res.seq, err = s.applySeqs.Next(txCtx); err != nil {
-			return res, fmt.Errorf("spaceobjects: purge alloc applySeq %s: %w", objectId, err)
-		}
-		if err = crdt.PersistDeletionMark(txCtx, metaColl, objectId, s.spaceId, res.seq); err != nil {
-			return res, fmt.Errorf("spaceobjects: purge stamp del %s: %w", objectId, err)
-		}
-		res.stamped = true
-	}
-	return res, nil
-}
-
-// fireDeletionEvents emits the best-effort notifications after a committed
-// purge: the live query engine + row-event Removed (only when a live row was
-// actually removed, so a redundant purge fires nothing), and the
-// change-index deletion entry (when a del-stamp was written).
-func (s *Store) fireDeletionEvents(objectId string, removed, stamped bool, seq uint64) {
-	if removed {
-		if s.engine != nil {
-			s.engine.NotifyDeleted(s.spaceId, properties.Dataset, objectId)
-		}
-		if s.rowEvents != nil && s.rowEvents.HasSubscribers() {
-			s.rowEvents.Dispatch(RowEvent{ObjectId: objectId, Deleted: true})
-		}
-	}
-	if s.engine != nil {
-		// Per-object subscriptions (any dataset) end here: the object
-		// is gone, nothing will reach them again. After the Removed
-		// above, so a consumer sees the row leave before the close.
-		s.engine.CloseObject(objectId, space.ErrObjectDeleted)
-	}
-	if stamped && s.changeSubs.HasSubscribers() {
-		s.changeSubs.Dispatch(ObjectChange{ObjectId: objectId, ApplySeq: seq, Deleted: true})
-	}
-}
-
-// runPurgeHook fires the registered purge hook, if any.
-func (s *Store) runPurgeHook(ctx context.Context, objectId string) {
-	if s.purgeHook != nil {
-		s.purgeHook(ctx, objectId)
-	}
-}
-
-// unparkObject drops the purged object's parked changes. Best-effort:
-// a row left behind is unparked by the drainer when its replay finds
-// the object deleted.
-func (s *Store) unparkObject(ctx context.Context, objectId string) {
-	if err := s.UnparkObject(ctx, objectId); err != nil {
-		storeLog.Warn("purge: parked changes", zap.String("treeId", objectId), zap.Error(err))
-	}
-}
-
-// PurgeObjects hard-removes the local projection for a batch of objectIds in
-// ONE WriteTx (row removal + read-state purge + del-stamp per materialized
-// id not marked yet), then reclaims per-object collections listing collection names ONCE,
-// drops the cache, and emits one deletion feed entry per stamped id. Used by
-// the startup deletion-reconcile to purge many stale rows off the SDK.Open
-// path without the O(N x all-collections) cost of per-id purgeObject. Ids
-// with neither a live `objects` row nor a scoped `_meta` row (never
-// materialized here) skip the collection reclaim; the purge hook, the
-// parked-change and subscription cleanup run for every id, since those
-// hold state for an object that never had a row (a payloads object whose
-// owner was skipped, a subscription waiting for the object). Idempotent.
-func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
-	if len(objectIds) == 0 {
-		return nil
-	}
-	// One pass per object: a repeated id would find what its first
-	// occurrence removed and stamped, and announce nothing.
-	seen := make(map[string]struct{}, len(objectIds))
-	unique := objectIds[:0:0]
-	for _, id := range objectIds {
-		if _, dup := seen[id]; !dup {
-			seen[id] = struct{}{}
-			unique = append(unique, id)
-		}
-	}
-	objectIds = unique
-	coll, err := s.SharedObjects(ctx)
-	if err != nil {
-		return fmt.Errorf("spaceobjects: batch purge open shared objects: %w", err)
-	}
-	metaColl, err := s.metaCollection(ctx)
-	if err != nil {
-		return fmt.Errorf("spaceobjects: batch purge open _meta: %w", err)
-	}
-
-	for _, id := range objectIds {
-		s.markCachedDeleted(ctx, id)
-	}
-	tx, err := s.db.WriteTx(ctx)
-	if err != nil {
-		return fmt.Errorf("spaceobjects: batch purge tx: %w", err)
-	}
-	txCtx := tx.Context()
-	purged := make(map[string]purgeResult, len(objectIds))
-	for _, id := range objectIds {
-		res, perr := s.purgeRowInTx(txCtx, coll, metaColl, id)
-		if perr != nil {
-			_ = tx.Rollback()
-			return perr
-		}
-		purged[id] = res
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("spaceobjects: batch purge commit: %w", err)
-	}
-
-	// Best-effort tail — list collection names ONCE for the whole batch,
-	// and scan the parked changes ONCE.
-	names, nerr := s.db.GetCollectionNames(ctx)
-	if nerr != nil {
-		storeLog.Warn("batch purge: list collections", zap.Error(nerr))
-	}
-	parked, perr := s.ParkedObjects(ctx)
-	if perr != nil {
-		storeLog.Warn("batch purge: list parked changes", zap.Error(perr))
-	}
-	for _, id := range objectIds {
-		p := purged[id]
-		materialized := p.materialized
-		s.runPurgeHook(ctx, id)
-		if materialized {
-			if nerr == nil {
-				s.dropObjectCollectionsNamed(ctx, id, names)
-			}
-			if nerr != nil {
-				// The batch listing failed — drop per object so the defs
-				// collection is gone before the catalog recompile, or the
-				// refresh below would re-add the deleted type's names.
-				s.dropObjectCollections(ctx, id)
-			}
-			s.purgeKeyedRows(ctx, id)
-			s.purgeHistoryRows(ctx, id)
-		}
-		if _, ok := parked[id]; ok || perr != nil {
-			s.unparkObject(ctx, id)
-		}
-		s.Drop(id)
-		// See purgeObject: a deleted type object leaves the catalog.
-		if materialized && s.catalogHasType(id) {
-			s.refreshType(ctx, id)
-		}
-		s.fireDeletionEvents(id, p.removed, p.stamped, p.seq)
-	}
-	if s.SelectiveMode() {
-		// Skip markers exist for ids that never materialized, so sweep
-		// the full input list, not just the purged rows.
-		for _, id := range objectIds {
-			_ = s.unmarkSkipped(ctx, id)
-		}
-	}
-	return nil
-}
-
-// keyedPurgeChunk bounds one delete transaction of purgeKeyedRows.
-const keyedPurgeChunk = 5000
-
-// keyedDatasets lists the shared datasets of the current catalog,
-// sorted.
-func (s *Store) keyedDatasets() []string {
-	snap := s.catalog.snapshot()
-	var names []string
-	for name, ds := range snap.byName {
-		if ds.Shared {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	return names
-}
-
-// purgeKeyedRows deletes objectId's rows from the per-space collection
-// of every shared dataset and tells live queries which rows went.
-// Best-effort like the rest of the purge: a failure is logged and the
-// rows stay until a later reconcile purges the object again.
-func (s *Store) purgeKeyedRows(ctx context.Context, objectId string) {
-	for _, dataset := range s.purgeDatasets() {
-		if err := s.deleteKeyedRows(ctx, dataset, objectId); err != nil {
-			storeLog.Warn("purge: shared dataset rows",
-				zap.String("treeId", objectId), zap.String("dataset", dataset), zap.Error(err))
-		}
-	}
-}
-
-// purgeDatasets lists the shared datasets a purge clears: the
-// catalog's, and every one whose collection this store opened — a
-// definition removed, or absent while its type object replays, still
-// holds the object's rows.
-func (s *Store) purgeDatasets() []string {
-	names := s.keyedDatasets()
-	seen := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		seen[name] = struct{}{}
-	}
-	s.mu.Lock()
-	for name := range s.keyedColls {
-		if _, ok := seen[name]; !ok {
-			names = append(names, name)
-		}
-	}
-	s.mu.Unlock()
-	sort.Strings(names)
-	return names
-}
-
-// keyedChunkIds reads the document ids of the next chunk a
-// deleteKeyedRows transaction removes.
-func keyedChunkIds(ctx context.Context, coll anystore.Collection, rows query.Filter) ([]string, error) {
-	iter, err := coll.Find(rows).Limit(keyedPurgeChunk).Iter(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer iter.Close()
-	var ids []string
-	for iter.Next() {
-		doc, err := iter.Doc()
-		if err != nil {
-			return nil, err
-		}
-		ids = append(ids, doc.Value().GetString(crdt.IdField))
-	}
-	return ids, iter.Err()
-}
-
-// KeyedCollection returns the per-space collection of the shared
-// dataset: every object's records, each under `<objectId>/<recordId>`.
-// ok is false when dataset is not a shared dataset of this space.
-func (s *Store) KeyedCollection(ctx context.Context, dataset string) (coll anystore.Collection, ok bool, err error) {
-	if !s.IsKeyedDataset(dataset) {
-		return nil, false, nil
-	}
-	coll, err = s.keyedCollection(ctx, dataset)
-	return coll, err == nil, err
-}
-
-// deleteKeyedRows removes objectId's rows from one shared dataset's
-// collection — a range of its primary key — in bounded transactions,
-// and tells live queries which rows went once each chunk is gone. The
-// ids are read whether or not anyone listens: a query that subscribes
-// while a delete runs saw the rows. An object with no rows costs one
-// read and no write.
-func (s *Store) deleteKeyedRows(ctx context.Context, dataset, objectId string) error {
-	coll, err := s.keyedCollection(ctx, dataset)
-	if err != nil {
-		return err
-	}
-	filter := crdt.KeyedRows(objectId)
-	for {
-		ids, err := keyedChunkIds(ctx, coll, filter)
-		if err != nil {
-			return err
-		}
-		if len(ids) == 0 {
-			return nil
-		}
-		res, err := coll.Find(filter).Limit(keyedPurgeChunk).Delete(ctx)
-		if err != nil {
-			return err
-		}
-		if s.engine != nil {
-			s.engine.NotifyRecordsDeleted(s.spaceId, dataset, objectId, ids)
-		}
-		if res.Matched == 0 && res.Modified == 0 {
-			return nil
-		}
-	}
-}
-
-// dropObjectCollections drops every `<objectId>_<dataset>` collection
-// owned by objectId — mirroring the per-object sweep the space offload
-// path performs, scoped to a single object. The id segment is matched
-// exactly (up to the first `_`) so an object whose id merely shares a
-// prefix is never touched.
-func (s *Store) dropObjectCollections(ctx context.Context, objectId string) {
-	names, err := s.db.GetCollectionNames(ctx)
-	if err != nil {
-		storeLog.Warn("purge: list collections", zap.String("treeId", objectId), zap.Error(err))
-		return
-	}
-	s.dropObjectCollectionsNamed(ctx, objectId, names)
-}
-
-// dropObjectCollectionsNamed drops every `<objectId>_<dataset>` collection
-// found in the pre-listed names slice. The batch purge lists collection
-// names once and calls this per id, avoiding an O(N x all-collections)
-// re-listing.
-func (s *Store) dropObjectCollectionsNamed(ctx context.Context, objectId string, names []string) {
-	for _, name := range names {
-		i := strings.IndexByte(name, '_')
-		if i <= 0 || name[:i] != objectId {
-			continue
-		}
-		s.dropCollectionByName(ctx, name)
-	}
-}
-
-// dropCollectionByName opens and drops one collection, retrying once
-// when the handle turns out closed: an eviction (or the twin deletion
-// callback's own drop) can close the handle between our open and the
-// Drop, and without the retry the purge would report success while the
-// collection survives on disk. The retry's fresh open disambiguates
-// what the error alone cannot — ErrCollectionClosed WRAPS
-// ErrCollectionNotFound by definition, so "closed but still on disk"
-// and "concurrently reclaimed" look identical on the failed Drop. The
-// reopen resolves from the catalog: a live handle to drop, or a bare
-// ErrCollectionNotFound meaning the concurrent path already reclaimed
-// it (the goal state, not worth a warn).
-func (s *Store) dropCollectionByName(ctx context.Context, name string) {
-	for attempt := 0; ; attempt++ {
-		coll, err := s.db.OpenCollection(ctx, name)
-		if err != nil {
-			if !errors.Is(err, anystore.ErrCollectionNotFound) {
-				storeLog.Warn("purge: open collection", zap.String("coll", name), zap.Error(err))
-			}
-			return
-		}
-		err = coll.Drop(ctx)
-		if err == nil {
-			return
-		}
-		if errors.Is(err, anystore.ErrCollectionClosed) && attempt == 0 {
-			continue // reopen resolves: still on disk → drop; gone → silent
-		}
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return // already reclaimed by the concurrent deletion path
-		}
-		storeLog.Warn("purge: drop collection", zap.String("coll", name), zap.Error(err))
-		return
-	}
 }
 
 // headStorage returns the space's head storage; ok is false when the
@@ -2591,8 +1729,7 @@ func (s *Store) PeekLoaded(objectId string) *object.Object {
 
 // Rebuilding reports whether a load is rebuilding objectId's rows.
 func (s *Store) Rebuilding(objectId string) bool {
-	_, ok := s.rebuilding.Load(objectId)
-	return ok
+	return s.hasLoadFlag(objectId, loadFlagRebuilding)
 }
 
 // Get returns the *object.Object for objectId, lazy-loading on first
@@ -2716,11 +1853,17 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 	for _, id := range candidates {
 		ts, err := st.TreeStorage(ctx, id)
 		if err != nil {
-			continue
+			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrCollectionNotFound) {
+				continue
+			}
+			return nil, fmt.Errorf("spaceobjects: open tree storage %s: %w", id, err)
 		}
 		rootCh, err := ts.Root(ctx)
 		if err != nil {
-			continue
+			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrDocNotFound) {
+				continue
+			}
+			return nil, fmt.Errorf("spaceobjects: read tree root %s: %w", id, err)
 		}
 		root, err := parseVerifiedRoot(rootCh.RawTreeChangeWithId())
 		if err != nil {
@@ -2843,640 +1986,738 @@ func (s *Store) SetGapSet(g *GapSet) {
 	}
 }
 
-// loadObject is the body of the cache's LoadFunc (load). Builds
-// Controller + Object + any-sync tree + ColdRestore in one atomic step
-// under ocache's per-id load lock. payload is the caller's creation
-// payload (getWithPayload: Create / Derive / PutTreeFromPayload):
-// present takes the PutTree path with BuildTree fallback on
-// ErrTreeExists; absent takes BuildTree directly.
-func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (ocache.Object, error) {
-	handle, err := s.app.GetSpace(ctx, s.spaceId)
+// Health returns unsatisfied upgrade marks and parked schema-gated change counts across the space without loading object trees.
+func (s *Store) Health(ctx context.Context) (out space.SpaceHealth, err error) {
+	out = space.SpaceHealth{SpaceId: s.spaceId}
+	spec, err := s.staleSpec()
 	if err != nil {
-		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
+		return out, err
 	}
-	ctrl, err := s.newController(ctx, objectId)
-	if err != nil {
-		return nil, err
-	}
-	// A handler-version bump recorded on the object's _meta row rebuilds
-	// the object before anything reads it (see reindex.go). The verdict is
-	// read here; the wipe itself waits until the tree is open, below. A
-	// rebuild an earlier load started and never finished (its captured
-	// local leaves are still on the row) resumes: the replay continues
-	// from the persisted watermark and the leaves are restored after it.
-	stale := ctrl.StaleDatasets()
-	resume := len(stale) == 0 && ctrl.ReindexPending()
-	rebuilding := len(stale) > 0 || resume
-	if resume {
-		// A resumed rebuild: the rows are not final until this load ends.
-		s.rebuilding.Store(objectId, struct{}{})
-		defer s.rebuilding.Delete(objectId)
-	}
-	// First tracked load: prefer the account's published read state
-	// (tech-space KV usually syncs before chat trees) — restore with
-	// tracking ON and merge the published frontiers after. Only when
-	// nothing was published does first-sight seeding apply, with
-	// tracking skipped during the restore (the seed covers it all).
-	seedPending := false
-	var publishedSets [][]string
-	if s.readSeedable() {
-		if seeded, sErr := s.readState.Seeded(ctx, objectId); sErr == nil && !seeded {
-			seedPending = true
-			publishedSets = s.publishedSeedHeads(ctx, objectId)
-			if len(publishedSets) == 0 {
-				s.readSeedPending.Store(objectId, struct{}{})
-				defer s.readSeedPending.Delete(objectId)
+	if s.db != nil {
+		metaColl, mErr := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+		if mErr == nil {
+			iter, iErr := metaColl.Find(query.Key{
+				Path:   []string{"sp"},
+				Filter: query.NewComp(query.CompOpEq, s.spaceId),
+			}).Iter(ctx)
+			if iErr != nil {
+				return out, iErr
 			}
-		}
-	}
-	if rebuilding {
-		// The replay re-applies every change in the tree, which would mark
-		// the whole object unread. Read state itself survives the wipe (it
-		// lives outside the object's collections) and the materializer
-		// re-projects the flags once the rows are back.
-		s.readSeedPending.Store(objectId, struct{}{})
-		defer s.readSeedPending.Delete(objectId)
-	}
-	gate := s.gateFor(objectId, ctrl)
-	obj, err := object.New(object.Config{
-		SpaceId:        s.spaceId,
-		SignKey:        s.signKey,
-		Controller:     ctrl,
-		Allocator:      s.alloc,
-		Gate:           gate,
-		AfterApply:     s.afterApplyFor(),
-		AfterReplay:    s.afterReplayFor(),
-		WriteGate:      s.CheckWrite,
-		PlaintextSpecs: plaintextSpecs,
-		OnClose: func() {
-			s.releaseHistoryHandle(objectId)
-			s.stampPending.Delete(objectId)
-		},
-		ApplyGap: s.gaps.Has(objectId),
-		OnGap:    func(gap bool) { s.gaps.Set(objectId, gap) },
-	}, func(listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
-		return s.openTree(ctx, handle, objectId, payload, listener)
-	})
-	if err != nil {
-		return nil, err
-	}
-	// Tree is open, so the replay can actually run: capture device-local
-	// values, rewind and wipe. Doing this before object.New would leave a
-	// failed open (offline, tree removed, selective-mode reject) with the
-	// rows gone, nothing to replay them back, and the captured local
-	// values dropped on the error path.
-	var reindexLeaves []localLeaf
-	if len(stale) > 0 {
-		// The wipe starts here.
-		s.rebuilding.Store(objectId, struct{}{})
-		defer s.rebuilding.Delete(objectId)
-		if reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale); err != nil {
-			return nil, err
-		}
-	} else if resume {
-		storeLog.Info("reindex: resuming interrupted rebuild", zap.String("objectId", objectId))
-		reindexLeaves = ctrl.ReindexLocalLeaves()
-	}
-	// First materialization (fresh controller, no watermark): the cold
-	// restore may drain the whole tree — skip per-change history-index
-	// rows (protected perf path, proposal §4.4) and mark the object
-	// stale for lazy backfill if anything was actually restored. A
-	// resumed rebuild is the same case mid-way: its first attempt skipped
-	// the rows and never reached the mark.
-	firstRestore := ctrl.MaxAddSeq() == 0 || resume
-	if firstRestore {
-		s.historySkipIndex.Store(objectId, struct{}{})
-		defer s.historySkipIndex.Delete(objectId)
-	}
-	if err := obj.ColdRestore(ctx); err != nil {
-		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, err)
-	}
-	if firstRestore && ctrl.MaxAddSeq() > 0 {
-		if ix, ixErr := s.HistoryIndex(ctx); ixErr == nil {
-			if mErr := ix.MarkStale(ctx, objectId); mErr != nil {
-				storeLog.Warn("history: mark stale failed", zap.String("objectId", objectId), zap.Error(mErr))
-				s.historyPendingStale.Store(objectId, struct{}{})
-			}
-		} else if !errors.Is(ixErr, ErrHistoryUnavailable) {
-			// Index not openable right now: queue the mark so the next
-			// successful open repairs it.
-			s.historyPendingStale.Store(objectId, struct{}{})
-		}
-	}
-	if rebuilding {
-		s.reindexFinish(ctx, obj, ctrl, reindexLeaves)
-		s.rebuilding.Delete(objectId)
-		if s.engine != nil {
-			// Re-read the windows the rebuild deferred.
-			s.engine.Resync(objectId, obj)
-		}
-	}
-	if seedPending {
-		if len(publishedSets) > 0 {
-			s.seedFromPublished(ctx, objectId, publishedSets)
-		} else {
-			s.seedReadState(ctx, obj, objectId)
-		}
-	}
-	return obj, nil
-}
-
-// releaseHistoryHandle closes the registry handle of the object's
-// `<objectId>__history` collection on eviction — the history index
-// opens it by name per write/read (never caching), but any-store keeps
-// every opened handle in its registry, so without this the handle (and
-// its planner sketch + caches) outlives the object's residency, one
-// per object ever applied. Best-effort: a collection that was never
-// materialised (ErrCollectionNotFound) or a concurrent close are both
-// fine — the next history write/read re-opens by name.
-//
-// Serialization mirrors the controller handles: the only `__history`
-// writer inside an apply runs under this object's tree.Lock, which the
-// Object close path holds/held before firing OnClose. The lazy history
-// backfill iterates a separate history tree without that lock — it can
-// race this close, fail one flush with ErrCollectionClosed, and be
-// retried by the next history query (the stale flag only clears on a
-// completed backfill).
-func (s *Store) releaseHistoryHandle(objectId string) {
-	if s.disableHistory {
-		return
-	}
-	coll, err := s.db.OpenCollection(context.Background(), objectId+history.HistoryCollectionSuffix)
-	if err != nil {
-		return
-	}
-	if err := coll.Close(); err != nil {
-		storeLog.Warn("close history handle", zap.String("objectId", objectId), zap.Error(err))
-	}
-}
-
-// openTree picks PutTree vs BuildTree based on whether the caller has
-// a creation payload in hand. Falls through to BuildTree when PutTree
-// reports ErrTreeExists — supports idempotent Derive. BuildTree itself
-// is retried once on ErrTreeExists (buildTreeOrStored).
-//
-// Sets SetDeferredUpdater(true) on the resulting tree: any-sync's
-// default order in AddRawChangesWithUpdater is
-// addChangesToTree → updater → storage.AddAll, which means our
-// listener (Object.Update → replayLocked) runs *before* the new
-// change is persisted to tree storage. replayLocked scans storage
-// via tree.IterateAfterAddSeq(ctx, MaxAddSeq, …); with the change
-// not yet in storage, GetAfterAddSeq returns nothing, no
-// applyDecodedLocked fires, the controller stays out of sync with
-// the tree, and inbound-only writes (e.g. a writer joiner's
-// sp.Delete that Owner pulls via HeadUpdate) never project into
-// the controller's collection — the in-memory tree advances heads
-// but the materialised state stays stuck.
-//
-// `SetDeferredUpdater(true)` flips the order so storage.AddAll
-// runs first; the listener then sees the new change via
-// IterateAfterAddSeq. Local writes are unaffected: tree.AddContent
-// in any-sync persists to storage before broadcasting, regardless
-// of this flag.
-func (s *Store) openTree(ctx context.Context, handle anysyncx.SpaceHandle, objectId string, payload *treestorage.TreeStorageCreatePayload, listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
-	tb := handle.Inner().TreeBuilder()
-	if payload != nil {
-		tree, err := tb.PutTree(ctx, *payload, listener)
-		if err == nil {
-			deferIfSyncTree(tree)
-			return tree, nil
-		}
-		if !errors.Is(err, treestorage.ErrTreeExists) {
-			// PutTree checks the deleted status first, so a re-created
-			// id whose tree was deleted here reports it on this branch.
-			return nil, treeOpenError("PutTree", objectId, err)
-		}
-		// fall through to BuildTree on ErrTreeExists
-	}
-	opts := objecttreebuilder.BuildTreeOpts{Listener: listener}
-	if s.SelectiveMode() {
-		// Probe-first: a remote fetch of an unknown tree asks for root +
-		// heads only; the validator classifies by root changeType before
-		// anything is persisted. Local trees are unaffected (probe only
-		// applies when tree storage misses).
-		opts.Probe = true
-		opts.TreeValidator = s.selectiveTreeValidator(true)
-	}
-	build := func(o objecttreebuilder.BuildTreeOpts) (objecttree.ObjectTree, error) {
-		return buildTreeOrStored(func() (objecttree.ObjectTree, error) {
-			return tb.BuildTree(ctx, objectId, o)
-		})
-	}
-	tree, err := build(opts)
-	if errors.Is(err, errProbeSelectedType) {
-		// Selected type — fetch for real. The validator re-checks the
-		// type (a different peer may serve this request) and then
-		// delegates to any-sync's default validation.
-		tree, err = build(objecttreebuilder.BuildTreeOpts{
-			Listener:      listener,
-			TreeValidator: s.selectiveTreeValidator(false),
-		})
-	}
-	if err != nil {
-		return nil, treeOpenError("BuildTree", objectId, err)
-	}
-	deferIfSyncTree(tree)
-	return tree, nil
-}
-
-// buildTreeOrStored runs build, and once more when it reports
-// treestorage.ErrTreeExists. BuildTree fetches a tree missing from
-// storage from a peer, and the sync job's storage fetcher
-// (anysyncx.storageFetcher) stores trees outside the object cache's
-// per-id load lock: when it stores this tree while the request is out,
-// any-sync refuses the peer's answer with ErrTreeExists instead of
-// opening the stored copy. The tree is in storage by then, so the second
-// build takes the local path, which never reports ErrTreeExists; one
-// retry is enough, and any other error is returned as is.
-func buildTreeOrStored(build func() (objecttree.ObjectTree, error)) (objecttree.ObjectTree, error) {
-	tree, err := build()
-	if errors.Is(err, treestorage.ErrTreeExists) {
-		tree, err = build()
-	}
-	return tree, err
-}
-
-// treeOpenError wraps a failure to open an object's tree, joining
-// space.ErrObjectNotFound when the tree is unknown here or already
-// deleted — the two ways an object is not addressable on this device.
-// Both tree-open routes go through it: BuildTree reports a missing or
-// deleted tree, and PutTree reports a deleted one (it checks the
-// deleted status before creating storage).
-//
-// Consumers match that one sentinel at the API boundary instead of
-// any-sync's storage errors; the underlying error stays in the chain,
-// so callers branching on treestorage.ErrUnknownTreeId still match.
-func treeOpenError(op, objectId string, err error) error {
-	if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, spacestorage.ErrTreeStorageAlreadyDeleted) {
-		return fmt.Errorf("spaceobjects: %s %s: %w: %w", op, objectId, space.ErrObjectNotFound, err)
-	}
-	return fmt.Errorf("spaceobjects: %s %s: %w", op, objectId, err)
-}
-
-// deferIfSyncTree flips the SyncTree into deferred-updater mode (see
-// openTree's docstring for the rationale). No-op when the returned
-// objecttree implementation isn't a SyncTree (defensive — every
-// production path returns a SyncTree, but tests may stub).
-func deferIfSyncTree(tree objecttree.ObjectTree) {
-	type deferredSetter interface {
-		SetDeferredUpdater(deferred bool)
-	}
-	if d, ok := tree.(deferredSetter); ok {
-		d.SetDeferredUpdater(true)
-	}
-}
-
-// newController opens or creates the per-object Controller, registering
-// the standard handler set. Each object lives in the SDK DB with
-// collection-name prefix `<objectId>/`.
-// newController builds the per-object Controller. Every object
-// routes its `objects` dataset writes to the per-space shared
-// collection (id = ch.ObjectId, one row per object). Type objects
-// are no different — their own metadata (any.name etc.) lives in
-// the same per-space collection as everyone else; what's
-// type-specific is the `properties` dataset (definitions), which
-// stays per-type-object.
-// objectsDatasetSchema is the per-space `objects` (properties) dataset
-// schema: Dynamic (user props are `{typeId}.{propId}`, allowed as
-// synced) with the derived row-root fields (id/author/spaceId/
-// createdAt/modifiedAt/modifiedBy) declared handler-only.
-//
-// Only TOP-LEVEL field heads can be declared, and the synced `any`
-// values (name/description/icon/types/tags) are not heads — they live
-// under the dynamic `any` namespace, described by the `any` type's
-// properties (Types().Properties), so declaring them here would
-// advertise a root path nothing accepts. Per-PROPERTY scope
-// (synced/account/local on a user propId) is enforced by
-// SystemPropertiesHandler against the type Registry — the dataset
-// schema can't see second path segments.
-func objectsDatasetSchema() schema.Dataset {
-	fields := make([]schema.Field, 0, len(anytype.Properties))
-	for _, p := range anytype.Properties {
-		if p.Scope != schema.ScopeDerived {
-			continue
-		}
-		fields = append(fields, schema.Field{
-			Id: p.Id, Name: p.Name, Schema: schema.Leaf(p.Kind), Scope: p.Scope,
-			Description: p.Description, XFormat: types.CloneXFormat(p.XFormat),
-		})
-	}
-	return schema.Dataset{Fields: fields, Dynamic: true}
-}
-
-func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Controller, error) {
-	regs, sharedNames, err := s.buildRegs()
-	if err != nil {
-		return nil, err
-	}
-	// Open the history index eagerly, outside any apply tx, so the
-	// apply hook only ever reads the atomic pointer (see HistoryIndex
-	// for why opening in-tx is unsafe). A failure here is tolerated —
-	// the hook defers to the stale/backfill path and the next open
-	// retries.
-	if !s.disableHistory {
-		if _, ixErr := s.HistoryIndex(ctx); ixErr != nil {
-			storeLog.Warn("history index open failed; deferring to backfill", zap.Error(ixErr))
-		}
-	}
-	shared := crdt.SharedCollections{}
-	for _, name := range sharedNames {
-		coll, cerr := s.SharedObjects(ctx)
-		if cerr != nil {
-			return nil, cerr
-		}
-		shared[name] = coll
-	}
-	for _, name := range crdt.KeyedNames(regs) {
-		coll, cerr := s.keyedCollection(ctx, name)
-		if cerr != nil {
-			return nil, cerr
-		}
-		shared[name] = coll
-	}
-	ctrl, err := crdt.NewControllerWithShared(ctx, objectId, s.db, shared, regs...)
-	if err != nil {
-		return nil, err
-	}
-	ctrl.SetSpaceId(s.spaceId)
-	ctrl.SetApplySeqAllocator(s.applySeqs)
-	ctrl.SetApplyHook(s.composedApplyHook(ctrl))
-	return ctrl, nil
-}
-
-// buildRegs returns the handler registrations every controller in this
-// store runs, plus the dataset names that project into a per-space
-// shared collection (row id = ObjectId). Shared collections are NOT
-// opened here — the live path opens the space one (SharedObjects), the
-// history replay path opens scratch ones (proposal §4.1).
-func (s *Store) buildRegs() ([]crdt.HandlerReg, []string, error) {
-	regs := []crdt.HandlerReg{
-		// DynamicScopeByKey: undeclared heads (`any`, typeIds) carry
-		// per-PROPERTY scopes resolved from the type registry — the
-		// handler enforces them on the DAG route, Properties.Set on
-		// the local/account routes. Declared derived heads (author /
-		// createdAt / spaceId) stay controller-enforced. Module
-		// namespaces are granted off the catalog's owner sets.
-		{Name: properties.Dataset, Handler: s.objectsHandler(), Schema: objectsDatasetSchema(), DynamicScopeByKey: true, Version: properties.LocalVersion},
-		// `properties` defs + `shortIds` carry content-addressed / dynamic
-		// keyspaces — declared Dynamic (synced).
-		{Name: typetype.DatasetPropertyDefs, Handler: typetype.PropertyHandler{}, Schema: schema.Dataset{Dynamic: true}, Version: typetype.PropertyHandlerLocalVersion},
-		// `_ver.id` index backs LiveRegistry.LatestShortId, which reads the
-		// greatest `_ver.id` (Sort("-_ver.id").Limit(1)) to derive a type's
-		// DataVersion. `_ver.id` is stamped on every row, so the index is
-		// dense (never sparse) — a reverse-scan to the last key replaces a
-		// full-collection scan+sort as the shortIds dataset grows.
-		{Name: typetype.ShortIdsDataset, Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}, Indexes: []anystore.IndexInfo{{Name: "idx__ver_id", Fields: []string{"_ver.id"}}}},
-		// `datasets` — runtime dataset definitions on type objects
-		// (docs: SYN-147). Dynamic keyspace; the handler pins the
-		// schema-bearing fields and projects shortId rows so the
-		// DataVersion gate covers dataset-def state too.
-		{Name: typetype.DatasetDefs, Handler: typetype.DatasetDefsHandler{}, Schema: schema.Dataset{Dynamic: true}, Version: typetype.DatasetDefsLocalVersion},
-		// `payloads` — the node-readable per-file index. Registered on
-		// every controller (uniform handler set), but only payloads
-		// objects (plaintext class, see plaintextSpecs) ever write it:
-		// LocalWrite on a regular object could technically carry it,
-		// which is harmless (encrypted change, empty collection) and
-		// fenced off at the public Modify API anyway.
-		{Name: payloads.Dataset, Handler: payloads.Handler{}, Schema: payloads.Schema()},
-		// `bundles` — the per-space installed-bundles registry.
-		// Registered on every controller (uniform handler set); only the
-		// spaceIndex object carries rows by convention — the typed
-		// Bundles API always targets it.
-		{Name: spaceindex.BundlesDataset, Handler: spaceindex.BundlesHandler{}, Schema: spaceindex.BundlesSchema()},
-		// `identityKeys` — the one-to-one participants' metadata symkey
-		// exchange. Same footing as bundles: registered everywhere, rows
-		// only on a 1-1's spaceIndex object; the handler admits a row
-		// only from the identity it is keyed by.
-		{Name: spaceindex.IdentityKeysDataset, Handler: spaceindex.IdentityKeysHandler{}, Schema: spaceindex.IdentityKeysSchema()},
-	}
-	// Per-store system datasets: same footing as payloads/bundles.
-	regs = append(regs, s.systemRegs...)
-	for _, t := range s.extTypes {
-		for _, d := range t.Datasets {
-			h := d.Handler
-			if h == nil {
-				// Declared-schema dataset with no bespoke behavior: the
-				// generic schema handler enforces the declaration.
-				// Memoized at store open (SchemaHandler is read-only
-				// after construction — sharing across controllers and
-				// history scratch replays is safe).
-				if h = s.staticSchemaHandlers[d.Name]; h == nil {
-					sh, err := crdt.NewSchemaHandler(datasetSchema(d))
-					if err != nil {
-						return nil, nil, fmt.Errorf("spaceobjects: dataset %q: %w", d.Name, err)
+			for iter.Next() {
+				doc, dErr := iter.Doc()
+				if dErr != nil {
+					_ = iter.Close()
+					return out, dErr
+				}
+				row := crdt.DecodeMetaRow(doc.Value())
+				if row.Deleted {
+					continue
+				}
+				unsat := crdt.UnsatisfiedUpgradeMarks(row.UpgradeVersions, spec.ProtoVersion, spec.FormatVersions)
+				if len(unsat) == 0 {
+					continue
+				}
+				out.UpgradeMarkedObjects++
+				if out.UpgradeMarks == nil {
+					out.UpgradeMarks = make(map[string]int, len(unsat))
+				}
+				for k, v := range unsat {
+					if prev, had := out.UpgradeMarks[k]; !had || v < prev {
+						out.UpgradeMarks[k] = v
 					}
-					h = sh
 				}
 			}
-			version := crdt.NormalizedVersion(d.HandlerVersion)
-			if d.Handler == nil {
-				// Declared-schema dataset: the SDK owns the apply logic,
-				// so its version participates too. Encoded as a pair
-				// rather than summed — a sum lets a consumer bump cancel
-				// an SDK bump and suppress the rebuild both asked for.
-				version = crdt.ComposeVersion(crdt.SchemaHandlerVersion, version)
+			iErr = iter.Err()
+			_ = iter.Close()
+			if iErr != nil {
+				return out, iErr
 			}
-			regs = append(regs, crdt.HandlerReg{
-				Name: d.Name, Handler: h, Indexes: d.Indexes, Schema: datasetSchema(d),
-				Version:               version,
-				ReadTracking:          d.ReadTracking,
-				SkipHistory:           d.SkipHistory,
-				DisableFilteredReplay: d.DisableFilteredReplay,
+		} else if !errors.Is(mErr, anystore.ErrCollectionNotFound) {
+			return out, mErr
+		}
+	}
+
+	detColl, dErr := s.detachedIfExists(ctx)
+	if dErr != nil {
+		return out, dErr
+	}
+	if detColl == nil {
+		return out, nil
+	}
+	iter, err := detColl.Find(nil).Iter(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer iter.Close()
+	parkedObjs := make(map[string]struct{})
+	var oldestSec int64
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return out, derr
+		}
+		v := doc.Value()
+		if v == nil {
+			continue
+		}
+		out.ParkedChanges++
+		if oid := v.GetString("objectId"); oid != "" {
+			parkedObjs[oid] = struct{}{}
+		}
+		if ts := int64(v.GetFloat64("timestamp")); ts > 0 && (oldestSec == 0 || ts < oldestSec) {
+			oldestSec = ts
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return out, err
+	}
+	out.ParkedObjects = len(parkedObjs)
+	if oldestSec > 0 {
+		out.OldestParkedAt = time.Unix(oldestSec, 0).UTC()
+	}
+	return out, nil
+}
+
+// ObjectHealth returns unsatisfied upgrade marks and parked schema-gated change counts for objectId without loading its tree.
+func (s *Store) ObjectHealth(ctx context.Context, objectId string) (out space.ObjectHealth, err error) {
+	if objectId == "" {
+		return out, errors.New("spaceobjects: objectId required")
+	}
+	out = space.ObjectHealth{ObjectId: objectId}
+	spec, err := s.staleSpec()
+	if err != nil {
+		return out, err
+	}
+	if s.db != nil {
+		metaColl, mErr := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+		if mErr == nil {
+			row, found, rErr := crdt.ReadMetaRow(ctx, metaColl, objectId)
+			if rErr != nil {
+				return out, rErr
+			}
+			if found && !row.Deleted && row.SpaceId == s.spaceId {
+				out.UpgradeMarks = crdt.UnsatisfiedUpgradeMarks(row.UpgradeVersions, spec.ProtoVersion, spec.FormatVersions)
+			}
+		} else if !errors.Is(mErr, anystore.ErrCollectionNotFound) {
+			return out, mErr
+		}
+	}
+
+	detColl, dErr := s.detachedIfExists(ctx)
+	if dErr != nil {
+		return out, dErr
+	}
+	if detColl == nil {
+		return out, nil
+	}
+	iter, err := detColl.Find(query.Key{
+		Path:   []string{"objectId"},
+		Filter: query.NewComp(query.CompOpEq, objectId),
+	}).Iter(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer iter.Close()
+	var oldestSec int64
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return out, derr
+		}
+		v := doc.Value()
+		if v == nil {
+			continue
+		}
+		out.ParkedCount++
+		if ts := int64(v.GetFloat64("timestamp")); ts > 0 && (oldestSec == 0 || ts < oldestSec) {
+			oldestSec = ts
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return out, err
+	}
+	if oldestSec > 0 {
+		out.OldestParkedAt = time.Unix(oldestSec, 0).UTC()
+	}
+	return out, nil
+}
+
+// CollectionParent returns collectionId's cached parent collection id, or "" when none.
+func (s *Store) CollectionParent(collectionId string) string {
+	if s == nil || collectionId == "" {
+		return ""
+	}
+	s.collectionParentsMu.RLock()
+	p := s.collectionParents[collectionId]
+	s.collectionParentsMu.RUnlock()
+	return p
+}
+
+// MaxCollectionSubtreeDepth returns the longest downward parent-pointer chain beneath collectionId (0 when leaf, capped at MaxCollectionAncestors+1).
+func (s *Store) MaxCollectionSubtreeDepth(collectionId string) (maxDepth int) {
+	if s == nil || collectionId == "" {
+		return 0
+	}
+	s.collectionParentsMu.RLock()
+	defer s.collectionParentsMu.RUnlock()
+	if len(s.collectionParents) == 0 {
+		return 0
+	}
+	children := make(map[string][]string)
+	for cid, pid := range s.collectionParents {
+		if pid != "" {
+			children[pid] = append(children[pid], cid)
+		}
+	}
+	type item struct {
+		id    string
+		depth int
+	}
+	visited := map[string]struct{}{collectionId: {}}
+	queue := []item{{id: collectionId, depth: 0}}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.depth > maxDepth {
+			maxDepth = cur.depth
+		}
+		if cur.depth > properties.MaxCollectionAncestors {
+			return cur.depth
+		}
+		for _, ch := range children[cur.id] {
+			if _, ok := visited[ch]; ok {
+				continue
+			}
+			visited[ch] = struct{}{}
+			queue = append(queue, item{id: ch, depth: cur.depth + 1})
+		}
+	}
+	return maxDepth
+}
+
+func (s *Store) beginCollectionPass() bool {
+	s.passStateMu.Lock()
+	defer s.passStateMu.Unlock()
+	if s.passClosed {
+		return false
+	}
+	s.passActive++
+	return true
+}
+
+func (s *Store) endCollectionPass() {
+	s.passStateMu.Lock()
+	s.passActive--
+	if s.passActive == 0 && s.passCond != nil {
+		s.passCond.Broadcast()
+	}
+	s.passStateMu.Unlock()
+}
+
+func (s *Store) isCollectionPassClosed() bool {
+	s.passStateMu.Lock()
+	closed := s.passClosed
+	s.passStateMu.Unlock()
+	return closed
+}
+
+func (s *Store) closeCollectionPasses() {
+	s.passStateMu.Lock()
+	if s.passCond == nil {
+		s.passCond = sync.NewCond(&s.passStateMu)
+	}
+	s.passClosed = true
+	for s.passActive > 0 {
+		s.passCond.Wait()
+	}
+	s.passStateMu.Unlock()
+}
+
+func (s *Store) initCollectionParents(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.collectionPassMu.Lock()
+	defer s.collectionPassMu.Unlock()
+
+	var acked map[string]string
+	var dirty map[string]bool
+	metaOK := s.db == nil
+	if s.db != nil {
+		if metaColl, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName); err == nil {
+			var rerr error
+			acked, dirty, rerr = crdt.ReadAckedCollectionParents(ctx, metaColl, s.spaceId)
+			if rerr != nil {
+				storeLog.Warn("collections: read acked parents", zap.String("spaceId", s.spaceId), zap.Error(rerr))
+			} else {
+				metaOK = true
+			}
+		} else if errors.Is(err, anystore.ErrCollectionNotFound) {
+			metaOK = true
+		} else {
+			storeLog.Warn("collections: open _meta for acked parents", zap.String("spaceId", s.spaceId), zap.Error(err))
+		}
+	}
+
+	parents := make(map[string]string)
+	seedFromAckedOnScanErr := func() {
+		fallback := make(map[string]string, len(acked)+len(parents))
+		for cid, ap := range acked {
+			if ap != "" {
+				fallback[cid] = ap
+			}
+		}
+		maps.Copy(fallback, parents)
+		s.collectionParentsMu.Lock()
+		s.collectionParents = fallback
+		s.collectionParentsMu.Unlock()
+	}
+	if s.db != nil {
+		coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+SpaceObjectsCollection)
+		if err != nil {
+			if !errors.Is(err, anystore.ErrCollectionNotFound) {
+				storeLog.Warn("collections: open objects for initCollectionParents", zap.String("spaceId", s.spaceId), zap.Error(err))
+				seedFromAckedOnScanErr()
+				return
+			}
+		} else {
+			iter, ierr := coll.Find(LiveCollectionRowsFilter).Iter(ctx)
+			if ierr != nil {
+				storeLog.Warn("collections: iter objects for initCollectionParents", zap.String("spaceId", s.spaceId), zap.Error(ierr))
+				seedFromAckedOnScanErr()
+				return
+			}
+			for iter.Next() {
+				doc, derr := iter.Doc()
+				if derr != nil {
+					_ = iter.Close()
+					storeLog.Warn("collections: doc read for initCollectionParents", zap.String("spaceId", s.spaceId), zap.Error(derr))
+					seedFromAckedOnScanErr()
+					return
+				}
+				v := doc.Value()
+				if v == nil {
+					continue
+				}
+				id := v.GetString(crdt.IdField)
+				pid := v.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp)
+				if id != "" && pid != "" {
+					parents[id] = pid
+				}
+			}
+			if rerr := iter.Err(); rerr != nil {
+				_ = iter.Close()
+				storeLog.Warn("collections: iter err for initCollectionParents", zap.String("spaceId", s.spaceId), zap.Error(rerr))
+				seedFromAckedOnScanErr()
+				return
+			}
+			_ = iter.Close()
+		}
+	}
+	s.collectionParentsMu.Lock()
+	s.collectionParents = parents
+	s.collectionParentsMu.Unlock()
+
+	if s.db == nil || !metaOK {
+		return
+	}
+	needSet := make(map[string]struct{})
+	for cid, lp := range parents {
+		if acked[cid] != lp {
+			needSet[cid] = struct{}{}
+		}
+	}
+	for cid, ap := range acked {
+		if parents[cid] != ap {
+			needSet[cid] = struct{}{}
+		}
+	}
+	for cid := range dirty {
+		needSet[cid] = struct{}{}
+	}
+	if len(needSet) == 0 {
+		return
+	}
+	for _, cid := range slices.Sorted(maps.Keys(needSet)) {
+		s.refinalizeCollectionMembersLocked(ctx, cid)
+	}
+}
+
+func (s *Store) syncCollectionParentFromRow(ctx context.Context, objectId string) {
+	if s == nil || s.db == nil || objectId == "" {
+		return
+	}
+	if !s.beginCollectionPass() {
+		return
+	}
+	defer s.endCollectionPass()
+
+	s.collectionPassMu.Lock()
+	defer s.collectionPassMu.Unlock()
+	if s.isCollectionPassClosed() {
+		return
+	}
+	syncCtx := context.WithoutCancel(ctx)
+
+	coll, err := s.db.OpenCollection(syncCtx, s.spaceId+"_"+SpaceObjectsCollection)
+	if err != nil && !errors.Is(err, anystore.ErrCollectionNotFound) {
+		return
+	}
+	var nextParent string
+	isCollection := false
+	if err == nil {
+		doc, ferr := coll.FindId(syncCtx, objectId)
+		if ferr != nil && !errors.Is(ferr, anystore.ErrDocNotFound) {
+			return
+		}
+		if ferr == nil {
+			v := doc.Value()
+			if v != nil && v.Get(crdt.DeletedAtField) == nil &&
+				v.GetString(anytype.TypeId, anytype.FieldType) == collectiontype.MetaMarker {
+				isCollection = true
+				nextParent = v.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp)
+			}
+		}
+	}
+	s.collectionParentsMu.Lock()
+	if s.collectionParents == nil {
+		s.collectionParents = make(map[string]string)
+	}
+	prev := s.collectionParents[objectId]
+	changed := false
+	if !isCollection || nextParent == "" {
+		if prev != "" {
+			delete(s.collectionParents, objectId)
+			changed = true
+		}
+	} else if prev != nextParent {
+		s.collectionParents[objectId] = nextParent
+		changed = true
+	}
+	s.collectionParentsMu.Unlock()
+	if changed {
+		s.refinalizeCollectionMembersLocked(syncCtx, objectId)
+	}
+}
+
+type refinalizedMember struct {
+	objectId string
+	seq      uint64
+	lops     []crdt.LandedOp
+	postDoc  *anyenc.Value
+}
+
+func (s *Store) refinalizeCollectionMembers(ctx context.Context, collectionId string) {
+	if s == nil || s.db == nil || collectionId == "" {
+		return
+	}
+	if !s.beginCollectionPass() {
+		return
+	}
+	defer s.endCollectionPass()
+
+	s.collectionPassMu.Lock()
+	defer s.collectionPassMu.Unlock()
+	if s.isCollectionPassClosed() {
+		return
+	}
+	s.refinalizeCollectionMembersLocked(ctx, collectionId)
+}
+
+func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectionId string) {
+	if s == nil || s.db == nil || collectionId == "" {
+		return
+	}
+
+	passCtx := context.WithoutCancel(ctx)
+	targetParent := s.CollectionParent(collectionId)
+	metaColl, mErr := s.metaCollection(passCtx)
+	if mErr != nil {
+		storeLog.Warn("collections: open _meta for member refinalize", zap.String("spaceId", s.spaceId), zap.Error(mErr))
+		return
+	}
+	ack := crdt.CollectionParentAck{
+		SpaceId:      s.spaceId,
+		CollectionId: collectionId,
+		ParentId:     targetParent,
+	}
+	coll, err := s.db.OpenCollection(passCtx, s.spaceId+"_"+SpaceObjectsCollection)
+	if err != nil {
+		if errors.Is(err, anystore.ErrCollectionNotFound) && s.CollectionParent(collectionId) == targetParent {
+			if _, aErr := crdt.AckCollectionParent(passCtx, metaColl, ack); aErr != nil {
+				storeLog.Warn("collections: ack parent without objects collection", zap.Error(aErr))
+			}
+		}
+		return
+	}
+	if s.applySeqs != nil {
+		if sErr := s.applySeqs.Seed(passCtx); sErr != nil {
+			storeLog.Warn("collections: seed applySeq for member refinalize", zap.Error(sErr))
+			return
+		}
+	}
+
+	// Open the first WriteTx before scanning memberIds so any concurrent member
+	// write whose FinalizeCollections read the previous parent has committed.
+	tx, txErr := s.db.WriteTx(passCtx)
+	if txErr != nil {
+		storeLog.Warn("collections: begin tx for member refinalize", zap.Error(txErr))
+		return
+	}
+	memberIds, scanErr := scanCollectionMemberIds(tx.Context(), coll, collectionId)
+	if scanErr != nil {
+		_ = tx.Rollback()
+		storeLog.Warn("collections: scan members for refinalize", zap.String("collectionId", collectionId), zap.Error(scanErr))
+		return
+	}
+	if len(memberIds) == 0 {
+		s.finishEmptyMemberPassTx(tx, metaColl, ack)
+		return
+	}
+	slices.Sort(memberIds)
+
+	const refinalizeChunk = 500
+	for start := 0; start < len(memberIds); start += refinalizeChunk {
+		end := min(start+refinalizeChunk, len(memberIds))
+		chunk := memberIds[start:end]
+		isLast := end == len(memberIds)
+		if start > 0 {
+			tx, txErr = s.db.WriteTx(passCtx)
+			if txErr != nil {
+				storeLog.Warn("collections: begin tx for member refinalize", zap.Error(txErr))
+				return
+			}
+		}
+		txCtx := tx.Context()
+		captureDocs := s.engine != nil && s.engine.HasSubscribers()
+		var updated []refinalizedMember
+		abort := false
+		for _, mid := range chunk {
+			var (
+				rowChanged bool
+				rowSeq     uint64
+				rowLops    []crdt.LandedOp
+				rowPostDoc *anyenc.Value
+			)
+			_, uErr := coll.UpdateId(txCtx, mid, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+				if v == nil || v.Get(crdt.DeletedAtField) != nil || v.Get(anytype.TypeId, anytype.FieldDirectCollections) == nil {
+					return v, false, nil
+				}
+				lops := properties.FinalizeCollections(a, v, s.CollectionParent)
+				if len(lops) == 0 {
+					return v, false, nil
+				}
+				rowChanged = true
+				rowLops = lops
+				if s.applySeqs != nil {
+					seq, nErr := s.applySeqs.Next(txCtx)
+					if nErr != nil {
+						return nil, false, nErr
+					}
+					rowSeq = seq
+					v.Set(crdt.ApplySeqField, a.NewNumberInt(int(seq)))
+				}
+				if captureDocs && s.engine.MayMatch(properties.Dataset, mid) {
+					rowPostDoc = anyencx.Clone(v)
+				}
+				return v, true, nil
+			}))
+			if uErr != nil && !errors.Is(uErr, anystore.ErrDocNotFound) {
+				_ = tx.Rollback()
+				storeLog.Warn("collections: refinalize member failed", zap.String("objectId", mid), zap.Error(uErr))
+				abort = true
+				break
+			}
+			if !rowChanged {
+				continue
+			}
+			if rowSeq > 0 {
+				if bErr := crdt.BumpMetaApplySeq(txCtx, metaColl, crdt.ApplySeqBump{
+					ObjectId: mid,
+					SpaceId:  s.spaceId,
+					ApplySeq: rowSeq,
+				}); bErr != nil {
+					_ = tx.Rollback()
+					storeLog.Warn("collections: bump meta applySeq failed", zap.String("objectId", mid), zap.Error(bErr))
+					abort = true
+					break
+				}
+			}
+			updated = append(updated, refinalizedMember{objectId: mid, seq: rowSeq, lops: rowLops, postDoc: rowPostDoc})
+		}
+		if abort {
+			return
+		}
+		metaTouched := false
+		if isLast {
+			if s.CollectionParent(collectionId) == targetParent {
+				changed, aErr := crdt.AckCollectionParent(txCtx, metaColl, ack)
+				if aErr != nil {
+					_ = tx.Rollback()
+					storeLog.Warn("collections: ack parent after member refinalize", zap.Error(aErr))
+					return
+				}
+				metaTouched = changed
+			}
+		} else if len(updated) > 0 {
+			if dErr := crdt.MarkCollectionParentDirty(txCtx, metaColl, ack); dErr != nil {
+				_ = tx.Rollback()
+				storeLog.Warn("collections: mark dirty parent during member refinalize", zap.Error(dErr))
+				return
+			}
+			metaTouched = true
+		}
+		if len(updated) == 0 && !metaTouched {
+			_ = tx.Rollback()
+			continue
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			storeLog.Warn("collections: commit member refinalize failed", zap.Error(cErr))
+			return
+		}
+		if len(updated) > 0 {
+			s.dispatchRefinalizedMembersLocked(passCtx, coll, updated)
+			if !isLast && s.CollectionParent(collectionId) != targetParent {
+				return
+			}
+		}
+	}
+}
+
+func scanCollectionMemberIds(txCtx context.Context, coll anystore.Collection, collectionId string) (memberIds []string, err error) {
+	iter, err := coll.Find(query.Key{
+		Path:   []string{anytype.TypeId, anytype.FieldCollections},
+		Filter: query.NewComp(query.CompOpEq, collectionId),
+	}).Iter(txCtx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, derr
+		}
+		v := doc.Value()
+		if v == nil || v.Get(crdt.DeletedAtField) != nil {
+			continue
+		}
+		if id := v.GetString(crdt.IdField); id != "" {
+			memberIds = append(memberIds, id)
+		}
+	}
+	if err = iter.Err(); err != nil {
+		return nil, err
+	}
+	return memberIds, nil
+}
+
+func (s *Store) finishEmptyMemberPassTx(tx anystore.WriteTx, metaColl anystore.Collection, ack crdt.CollectionParentAck) {
+	if s.CollectionParent(ack.CollectionId) != ack.ParentId {
+		_ = tx.Rollback()
+		return
+	}
+	changed, err := crdt.AckCollectionParent(tx.Context(), metaColl, ack)
+	if err != nil {
+		_ = tx.Rollback()
+		storeLog.Warn("collections: ack parent on empty member pass", zap.Error(err))
+		return
+	}
+	if !changed {
+		_ = tx.Rollback()
+		return
+	}
+	if cErr := tx.Commit(); cErr != nil {
+		storeLog.Warn("collections: commit empty member pass ack", zap.Error(cErr))
+	}
+}
+
+func (s *Store) dispatchRefinalizedMembersLocked(ctx context.Context, coll anystore.Collection, updated []refinalizedMember) {
+	epoch := s.eventStoreEpoch(ctx)
+	for _, u := range updated {
+		if u.seq > 0 {
+			if obj := s.PeekLoaded(u.objectId); obj != nil && obj.Controller() != nil {
+				obj.Controller().RaiseMaxApplySeq(u.seq)
+			}
+		}
+		if s.engine != nil && s.engine.HasSubscribers() {
+			u := u
+			scope := subscribe.EventScope{Dataset: properties.Dataset, ObjectId: u.objectId}
+			s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
+				docVal := u.postDoc
+				liveDoc, fErr := coll.FindId(ctx, u.objectId)
+				if fErr != nil {
+					if errors.Is(fErr, anystore.ErrDocNotFound) {
+						return subscribe.Event{}, nil
+					}
+				} else if liveDoc.Value() == nil || liveDoc.Value().Get(crdt.DeletedAtField) != nil {
+					return subscribe.Event{}, nil
+				} else if uint64(liveDoc.Value().GetInt(crdt.ApplySeqField)) > u.seq || docVal == nil {
+					docVal = anyencx.Clone(liveDoc.Value())
+				}
+				postValue := func(recordIndex int) (*anyenc.Value, error) {
+					if recordIndex != 0 {
+						return nil, nil
+					}
+					if docVal != nil {
+						return docVal, nil
+					}
+					doc, fErr := coll.FindId(ctx, u.objectId)
+					if fErr != nil {
+						if errors.Is(fErr, anystore.ErrDocNotFound) {
+							return nil, nil
+						}
+						return nil, fErr
+					}
+					return anyencx.Clone(doc.Value()), nil
+				}
+				ch := &crdt.Change{
+					SpaceId:  s.spaceId,
+					ObjectId: u.objectId,
+					Dataset:  properties.Dataset,
+					ApplySeq: u.seq,
+				}
+				applied := []crdt.AppliedRecord{{
+					Id:        u.objectId,
+					Wrote:     true,
+					LandedOps: u.lops,
+					PostDoc:   docVal,
+				}}
+				ev := subscribe.BuildAppliedEvent(ch, applied, postValue)
+				ev.ApplySeq = u.seq
+				ev.StoreEpoch = epoch
+				return ev, postValue
 			})
 		}
 	}
-	// Module canonical collections and the namespaced instances
-	// registered types declare statically: on every controller, built
-	// once at store open.
-	regs = append(regs, s.canonicalRegs...)
-	regs = append(regs, s.staticInstanceRegs...)
-	// Namespaced runtime datasets: one pre-built reg per catalog entry
-	// (the generic schema handler for records, a module instance
-	// otherwise). One atomic snapshot load — no storage reads or
-	// declaration compiles on the controller-construction path.
-	snap := s.catalog.snapshot()
-	for _, name := range sortedCatalogNames(snap) {
-		if reg, ok := snap.regs[name]; ok {
-			regs = append(regs, reg)
-		}
-	}
-	return regs, []string{properties.Dataset}, nil
-}
-
-// HistoryReplayRegs returns a fresh handler-reg set plus the shared
-// dataset names for a history scratch replay (history.ViewParams).
-// Fresh per call: handlers like properties.New hold registry pointers
-// and must not be shared with live controllers' mutable state.
-func (s *Store) HistoryReplayRegs() ([]crdt.HandlerReg, []string, error) {
-	return s.buildRegs()
-}
-
-// ErrHistoryUnavailable — this store has no history index
-// (DisableHistory: the tech space carries internal bookkeeping only,
-// no history surface).
-var ErrHistoryUnavailable = errors.New("spaceobjects: history index unavailable for this store")
-
-// HistoryIndex returns the per-space version-history index, opening it
-// on first use. The skip list is derived from the registered datasets'
-// SkipHistory flags. Open failures are returned but NOT cached — the
-// next call retries. Every successful call also flushes pending stale
-// marks and deferred history purges recorded while the index was
-// unavailable.
-//
-// Never call this from inside an apply WriteTx (the collection DDL
-// would nest in — and be reverted with — the apply tx while the opened
-// handles survive in memory); the apply hook reads the atomic pointer
-// instead and defers indexing via historyPendingStale until an
-// out-of-tx caller (newController, a history query) has opened it.
-func (s *Store) HistoryIndex(ctx context.Context) (*history.Index, error) {
-	if s.disableHistory {
-		return nil, ErrHistoryUnavailable
-	}
-	ix := s.historyIx.Load()
-	if ix == nil {
-		s.historyMu.Lock()
-		if ix = s.historyIx.Load(); ix == nil {
-			regs, _, err := s.buildRegs()
-			if err != nil {
-				s.historyMu.Unlock()
-				return nil, err
-			}
-			var skip []string
-			for _, reg := range regs {
-				if reg.SkipHistory {
-					skip = append(skip, reg.Name)
-				}
-			}
-			ix, err = history.OpenIndex(ctx, s.db, s.spaceId, skip)
-			if err != nil {
-				s.historyMu.Unlock()
-				return nil, err
-			}
-			s.historyIx.Store(ix)
-		}
-		s.historyMu.Unlock()
-	}
-	s.flushPendingStale(ctx, ix)
-	s.flushPendingPurge(ctx, ix)
-	return ix, nil
-}
-
-// flushPendingStale marks every deferred object stale so the lazy
-// backfill repairs rows the warm path could not write. Entries that
-// fail to mark stay queued for the next flush.
-func (s *Store) flushPendingStale(ctx context.Context, ix *history.Index) {
-	s.historyPendingStale.Range(func(key, _ any) bool {
-		objectId := key.(string)
-		if err := ix.MarkStale(ctx, objectId); err != nil {
-			storeLog.Warn("history: pending stale mark failed",
-				zap.String("objectId", objectId), zap.Error(err))
-			return true
-		}
-		s.historyPendingStale.Delete(objectId)
-		return true
-	})
-}
-
-// purgeHistoryRows removes a deleted object's space-level history rows
-// (trace rows, _history_meta), queueing a retry when the index is
-// unavailable or the purge fails. A queued purge supersedes any queued
-// stale mark — a deleted object must not be re-marked for backfill.
-func (s *Store) purgeHistoryRows(ctx context.Context, objectId string) {
-	if s.disableHistory {
-		return
-	}
-	s.historyPendingStale.Delete(objectId)
-	ix := s.historyIx.Load()
-	if ix == nil {
-		s.historyPendingPurge.Store(objectId, struct{}{})
-		return
-	}
-	if err := ix.PurgeObject(ctx, objectId); err != nil {
-		storeLog.Warn("purge: history index cleanup", zap.String("treeId", objectId), zap.Error(err))
-		s.historyPendingPurge.Store(objectId, struct{}{})
-		return
-	}
-	s.historyPendingPurge.Delete(objectId)
-}
-
-// flushPendingPurge retries deferred history purges. Runs AFTER
-// flushPendingStale so a pending purge also removes any meta row a
-// stale flush just (re)wrote for the same object. Entries that fail
-// stay queued.
-func (s *Store) flushPendingPurge(ctx context.Context, ix *history.Index) {
-	s.historyPendingPurge.Range(func(key, _ any) bool {
-		objectId := key.(string)
-		if err := ix.PurgeObject(ctx, objectId); err != nil {
-			storeLog.Warn("history: pending purge failed",
-				zap.String("objectId", objectId), zap.Error(err))
-			return true
-		}
-		s.historyPendingPurge.Delete(objectId)
-		return true
-	})
-}
-
-// composedApplyHook chains the read-tracking hook and the history-index
-// hook. Nil when both are disabled so untracked spaces keep paying a
-// single nil check per apply.
-func (s *Store) composedApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
-	read := s.readApplyHook(ctrl)
-	hist := s.historyApplyHook()
-	switch {
-	case read == nil && hist == nil:
-		return nil
-	case hist == nil:
-		return read
-	case read == nil:
-		return hist
-	}
-	return func(txCtx context.Context, ch *crdt.Change, recordIds []string, res *crdt.ApplyResult) error {
-		if err := read(txCtx, ch, recordIds, res); err != nil {
-			return err
-		}
-		return hist(txCtx, ch, recordIds, res)
+	if s.changeSubs.HasSubscribers() {
+		s.dispatchPassChangesUnlocked(ctx, coll, updated)
 	}
 }
 
-// historyApplyHook writes warm-path history-index rows in the apply tx
-// (proposal §4.4). Nil under DisableHistory (tech space): its objects
-// are internal bookkeeping with no history surface, and indexing them
-// would grow a permanent index nobody can query. Objects mid-cold-
-// restore are skipped — they're marked stale and lazily backfilled
-// instead. Index failures never fail the apply (history is best-effort
-// metadata; a genuine storage fault surfaces through the apply tx
-// itself) but they DO mark the object stale so the lazy backfill
-// closes the gap instead of it becoming permanent.
-func (s *Store) historyApplyHook() crdt.ApplyHook {
-	if s.disableHistory {
-		return nil
+func (s *Store) dispatchPassChangesUnlocked(ctx context.Context, coll anystore.Collection, updated []refinalizedMember) {
+	s.collectionPassMu.Unlock()
+	defer s.collectionPassMu.Lock()
+	for _, u := range updated {
+		if u.seq == 0 {
+			continue
+		}
+		s.changeSubs.DispatchIf(ObjectChange{ObjectId: u.objectId, ApplySeq: u.seq}, func() bool {
+			return s.isPassMemberLive(ctx, coll, u.objectId)
+		})
 	}
-	return func(txCtx context.Context, ch *crdt.Change, recordIds []string, _ *crdt.ApplyResult) error {
-		if ch.ChangeId == "" || ch.Local || ch.Injected {
-			return nil
-		}
-		if _, restoring := s.historySkipIndex.Load(ch.ObjectId); restoring {
-			return nil
-		}
-		// Atomic read only — never open the index from inside the
-		// apply tx (see HistoryIndex). Not open yet: defer to the
-		// stale/backfill path.
-		ix := s.historyIx.Load()
-		if ix == nil {
-			s.historyPendingStale.Store(ch.ObjectId, struct{}{})
-			return nil
-		}
-		if err := ix.IndexChange(txCtx, ch, recordIds); err != nil {
-			storeLog.Warn("history index row failed; marking object stale",
-				zap.String("changeId", ch.ChangeId), zap.Error(err))
-			// In-tx mark: atomic with the apply. If the tx is already
-			// poisoned this fails too — queue for the next flush (a
-			// poisoned tx also rolls back the apply, which re-replays
-			// and re-indexes the change anyway).
-			if mErr := ix.MarkStale(txCtx, ch.ObjectId); mErr != nil {
-				s.historyPendingStale.Store(ch.ObjectId, struct{}{})
-			}
-		}
-		return nil
+}
+
+func (s *Store) isPassMemberLive(ctx context.Context, coll anystore.Collection, objectId string) bool {
+	if _, deleted := s.deletedDefs.Load(objectId); deleted {
+		return false
 	}
+	if liveDoc, fErr := coll.FindId(ctx, objectId); errors.Is(fErr, anystore.ErrDocNotFound) ||
+		(fErr == nil && (liveDoc.Value() == nil || liveDoc.Value().Get(crdt.DeletedAtField) != nil)) {
+		return false
+	}
+	if _, deleted := s.deletedDefs.Load(objectId); deleted {
+		return false
+	}
+	return true
 }

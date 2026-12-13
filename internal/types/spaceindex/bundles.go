@@ -25,7 +25,7 @@ const (
 	// API always targets it.
 	BundlesDataset = "bundles"
 
-	// BundlesHandlerVersion is stamped on every bundles change.
+	// BundlesHandlerVersion is a legacy opaque DataVersion label retained for test fixtures (stripped on LocalWrite).
 	BundlesHandlerVersion = "bundles-v1"
 
 	// Row id is the stable bundle identifier (marketplace id or a
@@ -40,7 +40,7 @@ const (
 	FieldBundleRootId = "rootId"
 	// FieldBundleRoots is the add-only set of every root object id ever
 	// claimed for this bundle. $addToSet ONLY — a $set would stamp
-	// _ver[roots] and gate out concurrent adds (the losing device's
+	// _ver[roots] and gate out older concurrent adds (the losing device's
 	// claim must always land, or its objects become invisible garbage).
 	// Never shrunk: losers stay listed as the audit trail; their death
 	// is recorded by tree deletion, not by mutating this array.

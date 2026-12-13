@@ -51,10 +51,12 @@ type ObjectChange struct {
 //
 // Object DELETION IS reported through this feed. A deleted object's
 // projection is purged (the SDK keeps no `objects` tombstone; any-sync's
-// head storage is the durable delete record), but the purge stamps the
-// object's kept `_meta` row with a fresh ApplySeq, so it surfaces once as
+// head storage is the durable delete record), and the purge stamps the
+// object's kept `_meta` row with a fresh ApplySeq, so it surfaces as
 // ObjectChange{Deleted:true} at an ApplySeq strictly greater than its last
-// content change. The consumer reads change.Deleted and evicts. Once
+// content change (at least once: polling mid-reclaim or after an interrupted
+// reclaim may observe the deletion again at the reclaimed keyed-row sequence;
+// eviction is idempotent). The consumer reads change.Deleted and evicts. Once
 // Deleted surfaces, any-sync guarantees no later content change follows, so
 // per-object consumer state may be dropped.
 //
@@ -78,9 +80,12 @@ type ChangeIndexAPI interface {
 	ChangedSince(ctx context.Context, since uint64, limit int) ([]ObjectChange, error)
 
 	// Subscribe registers cb to fire once per applied change in this
-	// space. cb runs synchronously on the apply path — keep it small or
-	// hand work off to your own goroutine. The returned cancel is
-	// idempotent.
+	// space. cb runs synchronously on the apply or collection-reparent
+	// pass path — keep it small or hand work off to your own goroutine;
+	// cb must not synchronously write the object whose change is in
+	// progress (including the collection whose parent change started a
+	// member pass) or close the space/store.
+	// The returned cancel is idempotent.
 	//
 	// Best-effort: a dropped event (crash, slow cb) is recovered by
 	// re-running ChangedSince from the consumer's persisted cursor. Do

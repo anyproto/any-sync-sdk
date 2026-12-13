@@ -195,8 +195,11 @@ the owner accepted meanwhile, the delete proceeds as for a member.
   boot) is probed by the controller's tick pass and reloaded when the ACL
   grants membership; the boot pass and the orphan-collection sweep keep
   its storage.
-- `Join` with a valid invite on any non-active row the ACL already grants
-  loads the space without a new request.
+- `Join` on a non-active row the network ACL already grants loads the
+  space without a new request; on an active row it returns
+  `ErrAlreadyMember`. With a gone invite this holds for active and
+  joining rows only: a direct add or a 1-1 moves to active through its
+  own accept.
 
 **No handler transition rules for join values.** The space-index handler
 sees the local pre-op state at arrival and the CRDT is per-path LWW, so a
@@ -254,17 +257,54 @@ local half and a deferred network half.
 The reconciler also polls the coordinator (`StatusCheckMany`); a space it
 reports gone (deleted on another device, or the owner deleted a space you
 joined) is marked `deleted` and offloaded. The row is never physically
-removed: it stays in `List` with `StatusDeleted`. A coordinator
-`NotExists` is not "gone": the coordinator registers a space on its first
-push and never purges a registered record, so `NotExists` means the space
-was never registered (its first push has not landed, it was deleted
-before it could push, or the push was refused) and the row is left alone.
+removed: it stays in `List` with `StatusDeleted`. A space the
+coordinator holds in pending deletion is not "gone": that deletion can
+be reverted, so the local copy stays until the coordinator reports the
+space deleted. A coordinator `NotExists` is not "gone" either: the
+coordinator registers a space on its first push and never purges a
+registered record, so `NotExists` means the space was never registered
+(its first push has not landed, it was deleted before it could push, or
+the push was refused) and the row is left alone.
 
 **1-1 and guest spaces** delete locally only. `Delete` writes a synced,
 non-terminal marker (`oneToOneDeleted` / `guestDeleted`) and offloads;
 there is no coordinator `SpaceDelete`, and the space stays on the nodes.
 Other devices offload when the marker arrives. `OneToOne(peer)` or
 `JoinGuest` re-adds the space.
+
+**Account deletion.** `Account().RequestDeletion` asks the coordinator
+to delete the account. The coordinator moves every space the account
+owns, whatever its type — the tech space, derived and regular spaces,
+the 1-1 spaces it registered — to pending deletion for the network's
+deletion period, and returns the date it deletes them. Spaces the
+account only joined are not touched. The state is the status of the
+tech space, so a tech space the coordinator does not know yet is
+registered first, and nothing is requested when that fails. An identity
+pending or deleted through another product's tech space refuses the
+registration: the request answers `space.ErrAccountDeletionPending` and
+keeps no state. A headless SDK's tech space never registers: there the
+request answers `space.ErrAccountNotOnNetwork` unless another device of
+the account has pushed it.
+
+- Nothing changes on the device, and local reads and writes keep
+  working. While the deletion is pending, sync of those spaces with the
+  network is not guaranteed: the coordinator refuses their ACL changes
+  (`space.ErrCoordinatorSpaceDeleted`) and the registration of new
+  spaces, and a sync node refuses a pending space it has to load. A
+  space a node already holds in memory keeps syncing.
+- `Account().RevertDeletion` returns the spaces to active.
+- Once the period has passed the coordinator deletes the spaces, and the
+  reconciler offloads them on every device that holds them, members'
+  devices included. Derived spaces and the tech space are not offloaded:
+  they stay until the embedder removes the account's data.
+- `Account().Deletion` is the state — active, pending with the date,
+  deleted — as the network last gave it, kept on the device. The SDK
+  reads it from the coordinator (the status of the tech space) when it
+  opens, every five minutes, and on a request or a revert; a headless
+  SDK does not read it. `SubscribeDeletion` delivers the changes.
+- A device that holds nothing of the account syncs it only if a node
+  still serves its tech space. It reads the state from the coordinator
+  either way.
 
 **Offload is retryable; the startup sweep is the guarantee.**
 
@@ -458,6 +498,11 @@ cross-space transactions).
   creates them.
 - The 1-1 type feeds the symmetric derived 1-1 id, so an any↔anytype 1-1
   is structurally impossible.
+- What an account uses a space for is not a space type. It is
+  `AnySpaceType`, a value on the account's own tech-space row
+  (`tech-space.md` § Space Index): given at `Create` or once by
+  `Spaces().SetAnySpaceType`, synced across the account's devices,
+  absent from the header and from the space.
 - Rows registered before the header is readable (join, track, invite
   pending) carry an empty `type`, filled once from the header on first
   load.

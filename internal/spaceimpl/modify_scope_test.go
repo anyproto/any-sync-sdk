@@ -44,12 +44,13 @@ func TestModify_ScopeGuards(t *testing.T) {
 		assert.Contains(t, err.Error(), "derived")
 	})
 
-	t.Run("local: TraceIds rejected", func(t *testing.T) {
+	t.Run("local: IfUnchangedSince rejected", func(t *testing.T) {
 		b := scopedBatch(space.ScopeLocal)
-		b.TraceIds = []string{"trace-1"}
+		since := uint64(5)
+		b.IfUnchangedSince = &since
 		_, err := s.Modify(ctx, b)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "TraceIds")
+		assert.Contains(t, err.Error(), "IfUnchangedSince")
 	})
 
 	t.Run("local: empty record id rejected", func(t *testing.T) {

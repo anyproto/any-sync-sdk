@@ -34,13 +34,16 @@ var (
 	ErrAclRecordNotFound = list.ErrNoSuchRecord
 
 	// ErrInviteNotFound is returned by Join when the space's ACL holds
-	// no such invite (revoked, replaced, or never minted), and by
-	// RevokeInvite for an unknown invite record.
+	// no such invite (revoked, replaced, or never minted), unless the
+	// account's request is still pending there or its row is active or
+	// joining and the ACL grants it; and by RevokeInvite for an unknown
+	// invite record.
 	ErrInviteNotFound = list.ErrNoSuchInvite
 
 	// ErrCoordinatorForbidden is the coordinator refusing an operation
-	// for this account. CreateInvite, CreateGuestKey and AddAccounts
-	// return it from make-shareable, which is owner-only.
+	// for this account. CreateInvite and AddAccounts return it from
+	// make-shareable, which is owner-only; CreateGuestKey refuses a
+	// non-owner itself, with ErrInsufficientPermissions.
 	ErrCoordinatorForbidden = coordinatorproto.ErrForbidden
 
 	// ErrCoordinatorLimitReached is the coordinator refusing an
@@ -53,6 +56,13 @@ var (
 	// ACL record, removals and the joiner's Join and CancelJoin
 	// included.
 	ErrCoordinatorLimitReached = coordinatorproto.ErrSpaceLimitReached
+
+	// ErrCoordinatorSpaceDeleted is the coordinator refusing an ACL
+	// record for a space it holds as deleted or in pending deletion. An
+	// account deletion holds every space the account owns in pending
+	// deletion until it is reverted, so every ACL write on them returns
+	// it meanwhile.
+	ErrCoordinatorSpaceDeleted = coordinatorproto.ErrSpaceIsDeleted
 )
 
 // ACL is the owner/admin-side ACL surface: invite lifecycle, join
@@ -84,11 +94,13 @@ type ACL interface {
 
 	// AcceptRequest approves a pending join request and grants the
 	// joiner the given permission. requestRecordId is the id from
-	// MembersAPI.JoinRequests. Owner / admin only.
+	// MembersAPI.JoinRequests. Owner / admin only. A request this
+	// device's ACL does not hold returns ErrAclRecordNotFound.
 	AcceptRequest(ctx context.Context, requestRecordId string, perm Permission) error
 
 	// DeclineRequest rejects a pending join request from identity.
-	// Owner / admin only.
+	// Owner / admin only. An identity with no join request in this
+	// device's ACL returns ErrAclRecordNotFound.
 	DeclineRequest(ctx context.Context, identity string) error
 
 	// ChangePermissions updates the permissions of one or more existing
@@ -139,8 +151,9 @@ type ACL interface {
 	// the owner's tech-space row, so repeated calls return the same
 	// invite while the guest identity is still active in the ACL
 	// (idempotent — the key is not recoverable from the ACL itself).
-	// Owner only: custody lives in the owner's tech space, so admins
-	// can neither fetch nor reissue it.
+	// Owner only (ErrInsufficientPermissions otherwise): custody lives
+	// in the owner's tech space, so admins can neither fetch nor
+	// reissue it.
 	CreateGuestKey(ctx context.Context) (Invite, error)
 
 	// RevokeGuestKey removes the guest identity from the ACL and
@@ -148,7 +161,8 @@ type ACL interface {
 	// (already-synced local copies stay readable on their devices).
 	// Clears the stored key; a later CreateGuestKey mints a fresh
 	// identity, so old invites die permanently. No-op error when no
-	// guest key is active.
+	// guest key is active. Owner only (ErrInsufficientPermissions
+	// otherwise).
 	RevokeGuestKey(ctx context.Context) error
 }
 

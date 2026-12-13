@@ -90,26 +90,61 @@ func (idx *scopeIndex) remove(s *querySub) {
 	}
 }
 
-// matches appends every querySub whose scope covers ev. Shared-scope
-// subs fire for every event whose dataset is ObjectsDataset; per-dataset
-// subs for every event of their dataset; explicit subs only on an exact
-// object+dataset match. The sets are disjoint by construction, so
-// callers can iterate the union without dedup.
+// matches appends every querySub whose scope covers ev.
 func (idx *scopeIndex) matches(ev Event, out []*querySub) []*querySub {
-	if ev.Dataset == ObjectsDataset {
+	return idx.matchesKey(ev.Dataset, ev.ObjectId, out)
+}
+
+func (idx *scopeIndex) matchesKey(dataset, objectId string, out []*querySub) []*querySub {
+	if dataset == ObjectsDataset {
 		for _, s := range idx.shared {
 			out = append(out, s)
 		}
 	}
-	for _, s := range idx.perDataset[ev.Dataset] {
+	for _, s := range idx.perDataset[dataset] {
 		out = append(out, s)
 	}
-	if perObj, ok := idx.perObj[ev.ObjectId]; ok {
-		if perDs, ok := perObj[ev.Dataset]; ok {
+	if perObj, ok := idx.perObj[objectId]; ok {
+		if perDs, ok := perObj[dataset]; ok {
 			for _, s := range perDs {
 				out = append(out, s)
 			}
 		}
 	}
 	return out
+}
+
+type scopePair struct {
+	objectId string
+	dataset  string
+}
+
+type scopeSummary struct {
+	hasShared      bool
+	allObjDatasets map[string]struct{}
+	objDatasets    map[scopePair]struct{}
+}
+
+func (idx *scopeIndex) summary() *scopeSummary {
+	if len(idx.shared) == 0 && len(idx.perDataset) == 0 && len(idx.perObj) == 0 {
+		return nil
+	}
+	sum := &scopeSummary{
+		hasShared: len(idx.shared) > 0,
+	}
+	if len(idx.perDataset) > 0 {
+		sum.allObjDatasets = make(map[string]struct{}, len(idx.perDataset))
+		for ds := range idx.perDataset {
+			sum.allObjDatasets[ds] = struct{}{}
+		}
+	}
+	if len(idx.perObj) > 0 {
+		sum.objDatasets = make(map[scopePair]struct{}, len(idx.perObj))
+		for objId, perDs := range idx.perObj {
+			for ds := range perDs {
+				sum.objDatasets[scopePair{objectId: objId, dataset: ds}] = struct{}{}
+			}
+		}
+	}
+	return sum
 }

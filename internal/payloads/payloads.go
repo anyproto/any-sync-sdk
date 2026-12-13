@@ -58,10 +58,7 @@ func NotWritten(err error) bool {
 // `<payloadsObjectId>_payloads`.
 const Dataset = "payloads"
 
-// HandlerVersion is the DataVersion stamped on every payloads change.
-// Hardcoded handler identifier (same convention as the other built-in
-// datasets); bump the suffix when validation rules must reject stale
-// writers.
+// HandlerVersion is a legacy opaque DataVersion label retained for test fixtures (stripped on LocalWrite).
 const HandlerVersion = "payloads-v1"
 
 // ChangeType is the tree-root change type of a payloads object. It is

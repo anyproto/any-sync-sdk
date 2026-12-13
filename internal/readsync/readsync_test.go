@@ -564,3 +564,25 @@ func TestPublishGate_DropsWhenUntracked(t *testing.T) {
 	f.Service.publish(ctx, testSpace, testObj, []string{"c1"})
 	assert.Len(t, f.kv.sets, 1, "publish resumes for a live space")
 }
+
+func TestReconcile_DoesNotHoldKVMutexDuringEngineFor(t *testing.T) {
+	f := newFixture(t)
+	f.kv.rows[kvKey(testSpace, testObj)] = []innerstorage.KeyValue{
+		frontierKV(kvKey(testSpace, testObj), "peer-other", []string{"c1"}),
+	}
+	orig := f.Service.engineFor
+	f.Service.engineFor = func(spaceId string) *readstate.Engine {
+		// Acquires f.kv.mu: would deadlock if Iterate still held f.kv.mu.
+		require.NoError(t, f.kv.Set(ctx, kvKey("probe", "o1"), []byte(`{"heads":[]}`)))
+		return orig(spaceId)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- f.ReconcileAll(ctx) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "ReconcileAll deadlocked holding KV store mutex across engineFor")
+	}
+}

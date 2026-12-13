@@ -42,8 +42,9 @@ const (
 // marker there instead), `any.collections` the set of collections it
 // belongs to.
 const (
-	FieldType        = "type"
-	FieldCollections = "collections"
+	FieldType              = "type"
+	FieldCollections       = "collections"
+	FieldDirectCollections = "directCollections"
 	// FieldTemplate names the template an object was copied from —
 	// {TemplateStampId, TemplateStampVersion} — stamped by a create
 	// whose From is filed under the built-in `template` collection.
@@ -111,8 +112,10 @@ var Properties = []BuiltInProperty{
 	// per-account or per-device.
 	{Id: FieldType, Name: "Type", Kind: schema.KindString, Scope: schema.ScopeSynced,
 		Description: "Id of the object's type; a definition object carries its marker here."},
-	{Id: FieldCollections, Name: "Collections", Kind: schema.KindArray, Scope: schema.ScopeSynced,
-		Description: "Ids of the collections the object belongs to."},
+	{Id: FieldDirectCollections, Name: "Direct collections", Kind: schema.KindArray, Scope: schema.ScopeSynced,
+		Description: "Ids of the collections the object is directly filed under."},
+	{Id: FieldCollections, Name: "Collections", Kind: schema.KindArray, Scope: schema.ScopeDerived,
+		Description: "Effective collection ids (direct collections plus ancestors); derived."},
 	// `tags` is a free-form list of user labels. Array of strings.
 	// Synced: tags are shared object metadata, like name/description.
 	{Id: "tags", Name: "Tags", Kind: schema.KindArray, Scope: schema.ScopeSynced,

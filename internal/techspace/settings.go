@@ -20,6 +20,12 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
+// SettingsKeyAnySpaceType is the key under `settings` that holds
+// SpaceIndexRecord.AnySpaceType. `settings` is a free-form object in
+// every SDK since v0.1.8, so one that does not know the key stores it
+// too. SettingsOps refuses it. Last-writer-wins.
+const SettingsKeyAnySpaceType = "anySpaceType"
+
 // Settings-patch sentinels — wrapped by SettingsOps validation errors
 // so callers can classify with errors.Is. Canonical homes are in the
 // public space package; aliased here for internal callers.
@@ -38,7 +44,8 @@ var (
 // Validation (v1 keeps the shape deliberately narrow):
 //   - at least one entry across set+unset;
 //   - keys non-empty and dot-free (single-level keys under `settings`
-//     — a dotted key would silently become a deeper path);
+//     — a dotted key would silently become a deeper path), and not
+//     SettingsKeyAnySpaceType;
 //   - no key in both set and unset (op order within one change would
 //     otherwise decide the winner);
 //   - values are scalars only: string, bool, or any Go numeric type
@@ -51,7 +58,12 @@ func SettingsOps(a *anyenc.Arena, set map[string]any, unset []string) ([]crdt.Op
 	if len(set) == 0 && len(unset) == 0 {
 		return nil, ErrSettingsEmpty
 	}
-	validKey := func(k string) error { return validSingleLevelKey(k, ErrSettingsBadKey) }
+	validKey := func(k string) error {
+		if k == SettingsKeyAnySpaceType {
+			return fmt.Errorf("%w: %q is reserved", ErrSettingsBadKey, k)
+		}
+		return validSingleLevelKey(k, ErrSettingsBadKey)
+	}
 	ops := make([]crdt.Op, 0, len(set)+len(unset))
 	for _, k := range slices.Sorted(maps.Keys(set)) {
 		if err := validKey(k); err != nil {

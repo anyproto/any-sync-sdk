@@ -7,6 +7,7 @@
 package spaceimpl
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
@@ -25,8 +26,7 @@ type aclKickMux struct {
 
 func (m *aclKickMux) UpdateAcl(a list.AclList) {
 	m.mu.Lock()
-	subs := make([]headupdater.AclUpdater, len(m.subs))
-	copy(subs, m.subs)
+	subs := slices.Clone(m.subs)
 	m.mu.Unlock()
 	for _, s := range subs {
 		s.UpdateAcl(a)
@@ -45,11 +45,8 @@ func (m *aclKickMux) add(u headupdater.AclUpdater) {
 func (m *aclKickMux) remove(u headupdater.AclUpdater) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for i, s := range m.subs {
-		if s == u {
-			m.subs = append(m.subs[:i], m.subs[i+1:]...)
-			return
-		}
+	if i := slices.Index(m.subs, u); i >= 0 {
+		m.subs = slices.Delete(m.subs, i, i+1)
 	}
 }
 

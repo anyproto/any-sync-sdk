@@ -200,7 +200,7 @@ func (p *propertiesAPI) setSynced(ctx context.Context, objectId, typeId string, 
 	if err != nil {
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}
-	return modifyResultFromWrite(res), nil
+	return p.parent.modifyResult(ctx, res), nil
 }
 
 // setLocal is the local (device-only) route: a strict-mode LocalSet on
@@ -231,8 +231,7 @@ func (p *propertiesAPI) setLocal(ctx context.Context, objectId, typeId string, p
 		return space.ModifyResult{}, err
 	}
 	res, err := obj.LocalSet(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: properties.HandlerVersion,
+		Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{
 			Id:  objectId,
 			Ops: ops,
@@ -246,7 +245,7 @@ func (p *propertiesAPI) setLocal(ctx context.Context, objectId, typeId string, p
 			return space.ModifyResult{}, fmt.Errorf("propertiesAPI: object %s has no property record (not created in this space?)", objectId)
 		}
 	}
-	return modifyResultFromWrite(res), nil
+	return p.parent.modifyResult(ctx, res), nil
 }
 
 // setAccount is the account route: the patch is written to the
@@ -296,10 +295,15 @@ func (p *propertiesAPI) setAccount(ctx context.Context, objectId, typeId string,
 		m.reconcileObject(ctx, objectId)
 	}
 
+	epoch := p.parent.store.CachedStoreEpoch()
+	if epoch == "" {
+		epoch, _ = p.parent.store.Generation(ctx)
+	}
 	return space.ModifyResult{
-		VersionId: res.VersionId,
-		ChangeId:  res.ChangeId,
-		RecordIds: []string{objectId},
+		VersionId:  res.VersionId,
+		ChangeId:   res.ChangeId,
+		RecordIds:  []string{objectId},
+		StoreEpoch: epoch,
 	}, nil
 }
 
@@ -307,7 +311,7 @@ func (p *propertiesAPI) setAccount(ctx context.Context, objectId, typeId string,
 // that skip the dataset handler (local / account): every key must be a
 // declared property of the route's scope, and non-nil values must
 // match the declared kind (nil = unset, no kind to check).
-func validateRoutedPatch(typeId string, patch map[string]any, props []types.PropInfo, route schema.Scope) error {
+func validateRoutedPatch(typeId string, patch map[string]any, props []types.PropInfo, route schema.Scope) (err error) {
 	byId := make(map[string]types.PropInfo, len(props))
 	for _, pi := range props {
 		byId[pi.Id] = pi
@@ -339,6 +343,14 @@ func validateRoutedPatch(typeId string, patch map[string]any, props []types.Prop
 				Expected: info.Kind, Got: got,
 			}
 		}
+		if info.Kind == schema.KindArray {
+			if err := crdt.ValidateSetArray(v); err != nil {
+				return &properties.ValidationError{
+					Reason: properties.ReasonInvalidValue, TypeId: typeId, PropId: propId, PropName: info.Name,
+					Detail: err.Error(),
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -352,15 +364,14 @@ func validateRoutedPatch(typeId string, patch map[string]any, props []types.Prop
 // Objects.Create bootstrap) for the per-space `objects` dataset.
 func dataVersionForType(ctx context.Context, reg *types.LiveRegistry, typeId string) (string, error) {
 	if reg == nil || typeId == "" {
-		return properties.HandlerVersion, nil
+		return "", nil
 	}
 	shortId, err := reg.LatestShortId(ctx, typeId)
 	if err != nil {
 		return "", fmt.Errorf("dataVersionForType: %w", err)
 	}
 	if shortId == "" {
-		// No important changes on this type yet; nothing to gate on.
-		return properties.HandlerVersion, nil
+		return "", nil
 	}
 	return types.EncodeDataVersion([]types.DataVersionPair{{TypeId: typeId, ShortId: shortId}}), nil
 }
@@ -373,8 +384,7 @@ func (p *propertiesAPI) membershipWrite(ctx context.Context, objectId string, op
 		return space.ModifyResult{}, err
 	}
 	res, err := obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: properties.HandlerVersion,
+		Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{
 			Id:     objectId,
 			Upsert: true,
@@ -384,7 +394,7 @@ func (p *propertiesAPI) membershipWrite(ctx context.Context, objectId string, op
 	if err != nil {
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}
-	return modifyResultFromWrite(res), nil
+	return p.parent.modifyResult(ctx, res), nil
 }
 
 // wrapSlotErr maps the handler's membership rejections onto the public
@@ -392,12 +402,19 @@ func (p *propertiesAPI) membershipWrite(ctx context.Context, objectId string, op
 // package.
 func wrapSlotErr(err error) error {
 	switch {
+	case errors.Is(err, space.ErrWrongSlot),
+		errors.Is(err, space.ErrTypeRequired),
+		errors.Is(err, space.ErrMetaType),
+		errors.Is(err, space.ErrTooManyCollections):
+		return err
 	case errors.Is(err, properties.ErrWrongSlot):
 		return fmt.Errorf("%w: %w", space.ErrWrongSlot, err)
 	case errors.Is(err, properties.ErrTypeRequired):
 		return fmt.Errorf("%w: %w", space.ErrTypeRequired, err)
 	case errors.Is(err, properties.ErrMetaType):
 		return fmt.Errorf("%w: %w", space.ErrMetaType, err)
+	case errors.Is(err, properties.ErrTooManyCollections):
+		return fmt.Errorf("%w: %w", space.ErrTooManyCollections, err)
 	}
 	return err
 }
@@ -422,7 +439,7 @@ func (p *propertiesAPI) SetType(ctx context.Context, objectId, typeId string) (s
 }
 
 // AttachCollection adds the object to a collection ($addToSet on
-// any.collections — idempotent). A known type id is refused by the
+// any.directCollections). A known type id is refused by the
 // pre-flight (ErrWrongSlot).
 func (p *propertiesAPI) AttachCollection(ctx context.Context, objectId, collectionId string) (space.ModifyResult, error) {
 	if objectId == "" || collectionId == "" {
@@ -431,7 +448,7 @@ func (p *propertiesAPI) AttachCollection(ctx context.Context, objectId, collecti
 	arena := &anyenc.Arena{}
 	return p.membershipWrite(ctx, objectId, crdt.Op{
 		Type:    crdt.OpAddToSet,
-		Path:    []string{anytype.TypeId, anytype.FieldCollections},
+		Path:    []string{anytype.TypeId, anytype.FieldDirectCollections},
 		Payload: arena.NewString(collectionId),
 	})
 }
@@ -446,7 +463,7 @@ func (p *propertiesAPI) DetachCollection(ctx context.Context, objectId, collecti
 	arena := &anyenc.Arena{}
 	return p.membershipWrite(ctx, objectId, crdt.Op{
 		Type:    crdt.OpPull,
-		Path:    []string{anytype.TypeId, anytype.FieldCollections},
+		Path:    []string{anytype.TypeId, anytype.FieldDirectCollections},
 		Payload: arena.NewString(collectionId),
 	})
 }

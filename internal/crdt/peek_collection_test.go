@@ -68,7 +68,7 @@ func TestPeekCollection_NeverWaitsOnTheWriter(t *testing.T) {
 		t.Fatal("Collection did not return once the writer was released")
 	}
 	require.NotNil(t, coll)
-	assert.ElementsMatch(t, []string{"idx__addSeq", "idx_n"}, indexNames(coll.GetIndexes()), "the ordinary open reconciles")
+	assert.ElementsMatch(t, []string{"idx__applySeq", "idx_n"}, indexNames(coll.GetIndexes()), "the ordinary open reconciles")
 	again, err := ctrl.PeekCollection(ctx, testDS)
 	require.NoError(t, err)
 	assert.Same(t, coll, again, "resident handle afterwards")

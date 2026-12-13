@@ -39,6 +39,14 @@ type SpaceInfo struct {
 	// use it for client-side classification/filtering. Untagged spaces
 	// carry SpaceTypeAny.
 	SpaceType string
+	// AnySpaceType says what the account uses the space for, e.g. the
+	// space of one app (CreateRequest.AnySpaceType,
+	// Service.SetAnySpaceType). Account-private: it is read from the
+	// account's own row, synced across its devices, and no other member
+	// of the space sees it. A device on an older SDK keeps the value
+	// and reports it after it updates. Empty when the account gave the
+	// space none.
+	AnySpaceType string
 	// Author is the space owner's account identity, resolved from the
 	// ACL. Best-effort: empty when the ACL is not loadable.
 	//
@@ -48,11 +56,29 @@ type SpaceInfo struct {
 	// Available even while the space is only pending (not materialized),
 	// so clients can identify and resolve the friend's profile from the
 	// space list directly.
-	Author      string
+	Author string
+
 	Name        string
 	Description string
 	IconCID     string
-	Status      Status
+	// Settings is the account-private, client-owned per-space settings
+	// object: free-form keys with scalar values (string / float64 /
+	// bool — numbers decode as float64, JSON semantics). Written per
+	// key via Service.SetSettings; synced across the account's devices
+	// through the tech space, never visible to other space members.
+	// Leaves out `anySpaceType` (see AnySpaceType); nil when no other
+	// key is set.
+	Settings map[string]any
+	// PushKeys is the space's push-notification key material, mirrored
+	// from ACL state so clients can cache it and decrypt push payloads
+	// while the SDK process is down (see docs/tech-space.md
+	// § "Space Index"). Nil until the per-space mirror has run —
+	// notably on a joiner whose access is still pending (no read key
+	// yet) and on rows whose space was never loaded by this device.
+	PushKeys *PushKeys
+
+	CreatedAt time.Time
+	Status    Status
 	// OwnRole is this account's ACL permission in the space, mirrored
 	// from ACL state onto the tech-space row by the per-space ACL
 	// mirror (same trigger model as PushKeys: one pass at space load
@@ -65,22 +91,7 @@ type SpaceInfo struct {
 	// For a 1-1 (SpaceTypeOneToOne) space the ACL owner is the
 	// synthetic shared key, so both participants mirror the role the
 	// ACL actually grants them — never PermissionOwner.
-	OwnRole   Permission
-	CreatedAt time.Time
-	// Settings is the account-private, client-owned per-space settings
-	// object: free-form keys with scalar values (string / float64 /
-	// bool — numbers decode as float64, JSON semantics). Written per
-	// key via Service.SetSettings; synced across the account's devices
-	// through the tech space, never visible to other space members.
-	// Nil when never written.
-	Settings map[string]any
-	// PushKeys is the space's push-notification key material, mirrored
-	// from ACL state so clients can cache it and decrypt push payloads
-	// while the SDK process is down (see docs/tech-space.md
-	// § "Space Index"). Nil until the per-space mirror has run —
-	// notably on a joiner whose access is still pending (no read key
-	// yet) and on rows whose space was never loaded by this device.
-	PushKeys *PushKeys
+	OwnRole Permission
 	// Derived marks a space created by the account's own
 	// Service.Derive — Delete refuses it (see ErrIsDerivedSpace).
 	// Always false on created / joined / tracked / 1-1 spaces.
@@ -92,6 +103,10 @@ type SpaceInfo struct {
 	// the account's discovery record either way. Synced account-wide;
 	// written via Space.SetP2PAdvertise.
 	P2PAdvertise bool
+	// UpgradeRequired reports whether this device observed changes in the
+	// space written by a newer SDK version; synced writes in the space fail
+	// with ErrCRDTVersionNewer until this device's SDK is upgraded.
+	UpgradeRequired bool
 }
 
 // PushKeys is the per-space key material a push RECEIVER needs,

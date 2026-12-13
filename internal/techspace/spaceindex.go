@@ -58,11 +58,13 @@ func SpaceIndexSchema() schema.Dataset {
 		// only looks at the top-level head, so arbitrary client keys under
 		// `settings` are permitted by declaration.
 		{Id: FieldSettings, Name: "Settings", Schema: schema.Leaf(schema.KindObject), Scope: schema.ScopeSynced,
-			Description: "Client-owned per-space settings, merged per key."},
+			Description: "Per-space settings merged per key: the client's keys and the SDK's anySpaceType."},
 		{Id: FieldPushKeys, Name: "Push keys", Schema: schema.Leaf(schema.KindObject), Scope: schema.ScopeLocal,
 			Description: "Push-notification key material mirrored from the ACL."},
 		{Id: FieldOwnRole, Name: "Own role", Schema: str(), Scope: schema.ScopeLocal,
 			Description: "This account's ACL permission in the space; absent means not mirrored yet."},
+		{Id: FieldUpgradeRequired, Name: "Upgrade required", Schema: schema.Leaf(schema.KindBoolean), Scope: schema.ScopeLocal,
+			Description: "Whether this device observed newer-version CRDT changes in the space and refuses writes until upgraded.", XFormat: map[string]any{"type": "checkbox"}},
 		{Id: FieldGuestKey, Name: "Guest key", Schema: str(), Scope: schema.ScopeSynced,
 			Description: "Guest identity key of a public-access space."},
 		// Free-form object like `settings`: subkeys are the issued-key
@@ -92,8 +94,8 @@ const SpaceIndexDataset = "spaces"
 // writers.
 const HandlerVersion = "spaceIndexHandler-v1"
 
-// Space-index record fields. The shape is hardcoded — tech space is
-// account-private; no cross-version writers to negotiate with.
+// Space-index record fields. A device on an older SDK drops a top-level
+// field its schema does not declare.
 const (
 	FieldType        = "type"
 	FieldName        = "name"
@@ -177,8 +179,9 @@ const (
 	// stores them verbatim under per-key paths (settings.<key>) via
 	// Service.SetSettings, so concurrent edits to DIFFERENT keys merge
 	// instead of last-writer-wins on the whole object. SDK-owned fields
-	// stay siblings of `settings`, never inside it, and the spaceIndex
-	// mirror (SetSpaceMetadata) never touches it.
+	// stay siblings of `settings`, never inside it, with one exception:
+	// SettingsKeyAnySpaceType. The spaceIndex mirror (SetSpaceMetadata)
+	// never touches `settings`.
 	FieldSettings = "settings"
 	// FieldCreatedAt is the added-to-account time: a datetime instant,
 	// stamped by BeforeCreate from the creating change's timestamp when
@@ -263,6 +266,10 @@ const (
 	// cannot dial them there; absent means on. Own devices find each
 	// other through the account record regardless.
 	FieldP2PAdvertise = "p2pAdvertise"
+	// FieldUpgradeRequired is a DEVICE-LOCAL boolean (schema.ScopeLocal)
+	// mirrored from space:<spaceId> _meta.uv marks when this device observes
+	// CRDT changes written by a newer SDK version in the space. Absent when false.
+	FieldUpgradeRequired = "upgradeRequired"
 )
 
 // FieldIssuedInviteKeys subkeys — the issued-key kinds. Slugs, not

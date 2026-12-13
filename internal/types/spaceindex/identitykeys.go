@@ -26,7 +26,7 @@ const (
 	// convention.
 	IdentityKeysDataset = "identityKeys"
 
-	// IdentityKeysHandlerVersion is stamped on every identityKeys change.
+	// IdentityKeysHandlerVersion is a legacy opaque DataVersion label retained for test fixtures (stripped on LocalWrite).
 	IdentityKeysHandlerVersion = "identityKeys-v1"
 
 	// FieldIdentityKeySymKey is the participant's identity metadata

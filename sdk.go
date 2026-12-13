@@ -24,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/auth"
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/files/broker"
 	"github.com/anyproto/any-sync-sdk/internal/files/fetch"
 	"github.com/anyproto/any-sync-sdk/internal/files/filep2p"
@@ -196,6 +197,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	if err := spaceobjects.ValidateExternalModules(cfg.Types, cfg.Modules); err != nil {
 		return nil, fmt.Errorf("anysyncsdk: %w", err)
 	}
+	if err := spaceobjects.ValidateDatasetVersions(cfg.DatasetVersions); err != nil {
+		return nil, fmt.Errorf("anysyncsdk: %w", err)
+	}
 
 	// any-sync stores its per-space state under <DataDir>/anysync (v1
 	// DB, owned by any-sync). The SDK's CRDT state lives at
@@ -233,7 +237,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 
 	tsp := techspace.New(app, db)
+	tsp.SetDatasetVersions(cfg.DatasetVersions)
 	spaces := spaceimpl.New(app, tsp, tsp, db, cfg.Types, cfg.Collections, cfg.Modules)
+	spaces.SetDatasetVersions(cfg.DatasetVersions)
 	// Per-space p2p advertising: the tech-space row's switch, on unless
 	// set off; the tech space itself never carries a device row (own
 	// devices come from the account record). Wired before tsp.Open loads
@@ -258,7 +264,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 	push := pushclient.NewService(pushTransport, spaces, app.AccountKeys())
 
-	// Files byte layer (SYN-25/27/28): CARv2s under <DataDir>/files (a
+	// Files byte layer: CARv2s under <DataDir>/files (a
 	// sibling of anysync/ and sdk.db — cfg.Storage.DataDir was
 	// re-pointed to anysync/ above), metadata in the shared SDK DB.
 	// Uploads go through the fileV2 broker; downloads are public-read
@@ -282,7 +288,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 			return info.PublicReadBaseUrl, nil
 		})
 	filesUpload := upload.New(filesStore, filesBroker)
-	// The persistent files work queue (SYN-29): drive-toward-durable
+	// The persistent files work queue: drive-toward-durable
 	// retries + Pin background fetches, surviving restarts. Runs after
 	// spaces exist (jobs resolve rows through them); closed first.
 	filesQueue, err := status.NewQueue(ctx, db, spaces.RunFileJob, spaces.OnFileJobChange)
@@ -294,17 +300,23 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 	filesUpload.SetQueue(filesQueue)
 	filesFetch := fetch.New(filesStore, baseURL)
-	// P2P files (SYN-48): serve our stored CAR objects to LAN peers and
+	// P2P files: serve our stored CAR objects to LAN peers and
 	// prefer a LAN peer over the public GET when fetching. Rides the
 	// existing p2p toggle; the peer store + DRPC server come from the app.
 	if app.P2PEnabled() || app.GlobalP2PEnabled() {
-		filesFetch.SetPeer(filep2p.NewSource(app.Pool(), app.PeerStore()))
+		// A typed-nil layer must not reach the interface: with the global
+		// layer off the source has no dialer.
+		var dialer filep2p.Dialer
+		if g := app.Global(); g != nil {
+			dialer = g
+		}
+		filesFetch.SetPeer(filep2p.NewSource(app.Pool(), app.PeerStore(), dialer))
 		// The server was registered on the DRPC mux during app start
 		// (as a component, to avoid a serving race); hand it the store now.
 		app.SetFileStore(filesStore)
 	}
 	spaces.SetFiles(filesUpload, filesFetch, filesStore, filesQueue)
-	// Cache reclamation (SYN-26): fully embedder-driven —
+	// Cache reclamation: fully embedder-driven —
 	// FileCacheSize/FreeUpFileCache/SweepFileCache and per-file
 	// Offload. The periodic safety sweep runs ONLY when configured
 	// (cfg.Files.GCInterval > 0); the default is no background GC.
@@ -317,6 +329,15 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// route to the per-space Store. spaceimpl internally delegates
 	// the tech-space's own indexId back to techspace.
 	app.SetSpaceRegistry(spaces)
+	tsp.SetSweeper(spaces.Sweeper())
+
+	if _, err := crdt.UpgradeBaseline(ctx, db); err != nil {
+		_ = spaces.Close(ctx)
+		_ = tsp.Close(ctx)
+		_ = app.Close(ctx)
+		_ = db.Close()
+		return nil, fmt.Errorf("anysyncsdk: upgrade crdt baseline: %w", err)
+	}
 
 	// A failed Open stops the space service's background loops, then
 	// any-sync, whose callbacks write sdk.db, and closes the db last.
@@ -346,6 +367,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// handle yet", which only this spot provides. Best-effort, never
 	// fails Open.
 	spaces.SweepOrphanCollections(ctx)
+	spaces.ReconcileUpgradeFlags(ctx)
 	// Guest-identity resolver for guest-mode (public-access) spaces:
 	// loadSpaceForCache opens a space whose row carries a guest key with
 	// an account-service override, signing as that shared identity. Must
@@ -406,8 +428,8 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 			},
 			app.SpaceExists,
 			func(spaceId string) *readstate.Engine {
-				st := spaces.StoreFor(spaceId)
-				if st == nil {
+				st, err := spaces.StoreForReadSync(context.Background(), spaceId)
+				if err != nil || st == nil {
 					return nil
 				}
 				return st.ReadState()
@@ -491,6 +513,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// pass is done.
 	sdk.followerDone = make(chan struct{})
 	go sdk.followIndex(bootstrapCtx)
+	account.startDeletionWatch()
 	return sdk, nil
 }
 
@@ -640,7 +663,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// offloading here would discard a member's local copy.
 		if rec.IsDeleted() {
 			if s.app.SpaceExists(rec.Id) && !rec.JoinEnded() {
-				s.spaces.OffloadSpace(ctx, rec.Id)
+				_ = s.spaces.OffloadSpace(ctx, rec.Id)
 			}
 			continue
 		}
@@ -666,7 +689,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// that we have never opened). Best-effort: a failure here
 		// shouldn't block boot for the rest of the spaces — the
 		// per-object lazy ColdRestore on first user touch still works.
-		if err := spacesync.Run(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id), rec.Id); err != nil {
+		if err := spacesync.Run(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)); err != nil {
 			warn("space catch-up", err, zap.String("spaceId", rec.Id))
 		} else {
 			// Caught up: from here every head-store advance for this
@@ -678,7 +701,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// an object any-sync has flipped to Deleted (and stamp the consumer
 		// deletion feed). Best-effort; runs after Run so it also cleans
 		// anything the forward catch-up or a lazy Get re-materialized.
-		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id), rec.Id),
+		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)),
 			zap.String("spaceId", rec.Id))
 	}
 
@@ -1095,6 +1118,67 @@ type AccountAPI interface {
 	// errors are the caller's cancellation and a failed read of the
 	// answer kept on the device.
 	Limits(ctx context.Context) (space.AccountLimits, error)
+
+	// Deletion returns the account's deletion state on the network:
+	// active, pending with the date the network deletes the data, or
+	// deleted. It is the network's last answer, kept on the device
+	// (FetchedAt says when), and the call never waits for the network:
+	// the SDK reads the state when it opens, every five minutes, and on
+	// RequestDeletion and RevertDeletion. A headless SDK does not read
+	// the state on its own: there Deletion is what the last request or
+	// revert answered. An account the network has never registered
+	// reads active. Nil while the network has never answered on this
+	// device. The only error is a failed read of the answer kept on
+	// the device.
+	Deletion(ctx context.Context) (*space.AccountDeletion, error)
+
+	// RequestDeletion asks the network to delete the account. Every
+	// space the account owns enters pending deletion until the returned
+	// DeleteAt; spaces it only joined are not touched. Nothing changes
+	// on the device: the spaces stay. Until RevertDeletion the network
+	// may stop syncing the owned ones: the coordinator refuses their
+	// ACL changes, and a sync node refuses a pending space it has to
+	// load. Once the network has deleted them the SDK offloads their
+	// local copies; derived spaces and the tech space stay until the
+	// embedder removes the account's data.
+	//
+	// The state is the status of the account's tech space, so a tech
+	// space the network does not know yet is registered first, and
+	// nothing is requested when that fails. An identity pending or
+	// deleted through another product's tech space refuses the
+	// registration: the call answers space.ErrAccountDeletionPending
+	// and keeps no state. A headless SDK's tech space never registers:
+	// there the call answers space.ErrAccountNotOnNetwork unless
+	// another device of the account has pushed it.
+	//
+	// Errors: space.ErrAccountDeletionPending, space.ErrAccountDeleted,
+	// space.ErrAccountNotOnNetwork, and space.ErrNetworkUnavailable
+	// when the coordinator does not complete the registration or the
+	// request within thirty seconds each. A call that fails that way
+	// may still have reached the coordinator: the SDK, unless
+	// headless, reads the state right after, and Deletion and
+	// SubscribeDeletion report what the network holds. Requests and
+	// reverts run one at a time; one that waits for its turn longer
+	// than thirty seconds fails the same way.
+	RequestDeletion(ctx context.Context) (space.AccountDeletion, error)
+
+	// RevertDeletion cancels a pending deletion: the account's spaces
+	// return to active on the network.
+	//
+	// Errors: space.ErrAccountDeletionNotPending,
+	// space.ErrAccountDeleted, space.ErrAccountNotOnNetwork, and
+	// space.ErrNetworkUnavailable.
+	RevertDeletion(ctx context.Context) (space.AccountDeletion, error)
+
+	// SubscribeDeletion calls cb with the new state each time the
+	// state or its date changes, whichever device of the account
+	// caused it. Delta-only: subscribe first, then read the current
+	// state with Deletion. A change that lands in between is delivered
+	// too, so cb may repeat a state Deletion returned. Calls are
+	// ordered and come from one goroutine, and a cb that blocks holds
+	// back later deliveries. Close does not wait for a cb that is
+	// running, so a cb may itself close the SDK.
+	SubscribeDeletion(cb func(space.AccountDeletion)) (cancel func())
 }
 
 // accountImpl exposes the account-level surface. Id() returns the
@@ -1112,6 +1196,8 @@ type accountImpl struct {
 	limitsKV           limitsKV
 	storageLimits      limitsPart[space.StorageLimits]
 	sharedSpacesLimits limitsPart[space.SharedSpacesLimits]
+	// deletion keeps the account's deletion state on the network.
+	deletion deletionState
 	// pushMu serializes each local-profile-read/write → IdentityRepoPut
 	// sequence. The boot republish runs on the bootstrap goroutine,
 	// concurrent with user calls; without the lock its in-flight put of
@@ -1156,6 +1242,7 @@ func newAccountImpl(app *anysyncx.App, tsp *techspace.Service, spaces *spaceimpl
 	a := &accountImpl{app: app, tsp: tsp, spaces: spaces, limitsKV: kv, closeCtx: ctx, closeCancel: cancel}
 	a.limits = networkLimits{app: app, files: files, spaceId: tsp.SpaceId, account: a.Id}
 	a.initLimits()
+	a.initDeletion(networkDeletion{app: app, spaceId: tsp.SpaceId, account: a.Id}, kv)
 	return a
 }
 
@@ -1168,6 +1255,7 @@ func (a *accountImpl) close() {
 	a.stopIconWatch()
 	a.storageLimits.stop()
 	a.sharedSpacesLimits.stop()
+	a.deletion.stop()
 	a.wg.Wait()
 }
 

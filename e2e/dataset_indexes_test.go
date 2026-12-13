@@ -1,9 +1,10 @@
 package e2e
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -765,8 +766,8 @@ func TestE2E_DatasetIndexes_SparseAndDescending(t *testing.T) {
 	})
 
 	t.Run("Descending", func(t *testing.T) {
-		byRank := append([]row(nil), all...)
-		sort.Slice(byRank, func(i, j int) bool { return byRank[i].rank > byRank[j].rank })
+		byRank := slices.Clone(all)
+		slices.SortFunc(byRank, func(a, b row) int { return cmp.Compare(b.rank, a.rank) })
 		top := make([]string, 0, 5)
 		for _, r := range byRank[:5] {
 			top = append(top, r.key)

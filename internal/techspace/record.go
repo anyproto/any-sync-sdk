@@ -33,6 +33,11 @@ type SpaceIndexRecord struct {
 	// with the converged in-space value.
 	SpaceType string
 
+	// AnySpaceType says what the account uses the space for
+	// (SettingsKeyAnySpaceType under FieldSettings, synced,
+	// account-private). Empty on a space the account gave no such use.
+	AnySpaceType string
+
 	Name        string
 	IconCID     string
 	Description string
@@ -65,16 +70,11 @@ type SpaceIndexRecord struct {
 	// are cleared one-by-one on confirmed delivery.
 	InviteNotifyPending []string
 
-	// CreatedAt is the added-to-account time in unix seconds, stamped by
-	// SpaceIndexHandler.BeforeCreate when the row first lands (see
-	// FieldCreatedAt). Zero on rows created before the field existed —
-	// treat 0 as "unknown".
-	CreatedAt int64
-
 	// Settings is the client-writable free-form settings object
 	// (FieldSettings, synced account-wide), decoded to Go natives —
-	// string / float64 / bool per JSON semantics. Nil when never
-	// written. Edited per key via Service.SetSettings.
+	// string / float64 / bool per JSON semantics, without
+	// SettingsKeyAnySpaceType. Nil when it holds no client key. Edited
+	// per key via Service.SetSettings.
 	Settings map[string]any
 
 	// PushKeys is the device-local push-notification key material
@@ -83,18 +83,31 @@ type SpaceIndexRecord struct {
 	// Written via Service.SetPushKeys.
 	PushKeys *space.PushKeys
 
+	// GuestKey is the shared read-only guest identity's private key
+	// (FieldGuestKey, synced) on a guest-mode row — the space was added
+	// via a guest invite and loads signing as this identity. Empty on
+	// all other rows; presence is the guest-mode discriminator.
+	GuestKey string
+
+	// IssuedInviteKeys is this account's custody of the invite private
+	// keys it issued for the space, keyed by kind — IssuedKeyMember /
+	// IssuedKeyGuest (FieldIssuedInviteKeys, synced). Nil / missing kind
+	// means no custody: this account never minted that invite here, or
+	// revoked it.
+	IssuedInviteKeys map[string]string
+
+	// CreatedAt is the added-to-account time in unix seconds, stamped by
+	// SpaceIndexHandler.BeforeCreate when the row first lands (see
+	// FieldCreatedAt). Zero on rows created before the field existed —
+	// treat 0 as "unknown".
+	CreatedAt int64
+
 	// OwnRole is this account's own ACL permission in the space
 	// (FieldOwnRole, ScopeLocal), mirrored from ACL state by the same
 	// per-space watcher as PushKeys. PermissionNone until the mirror
 	// first runs — "unknown yet", not a verdict. Written via
 	// Service.SetOwnRole.
 	OwnRole space.Permission
-
-	// GuestKey is the shared read-only guest identity's private key
-	// (FieldGuestKey, synced) on a guest-mode row — the space was added
-	// via a guest invite and loads signing as this identity. Empty on
-	// all other rows; presence is the guest-mode discriminator.
-	GuestKey string
 
 	// Derived marks a row written by the account's own Spaces().Derive
 	// (FieldDerived, synced, set-once). Gates the Delete refusal —
@@ -108,12 +121,9 @@ type SpaceIndexRecord struct {
 	// p2p records.
 	P2PAdvertise bool
 
-	// IssuedInviteKeys is this account's custody of the invite private
-	// keys it issued for the space, keyed by kind — IssuedKeyMember /
-	// IssuedKeyGuest (FieldIssuedInviteKeys, synced). Nil / missing kind
-	// means no custody: this account never minted that invite here, or
-	// revoked it.
-	IssuedInviteKeys map[string]string
+	// UpgradeRequired mirrors per-space unsatisfied CRDT upgrade marks onto
+	// the device-local tech-space row (FieldUpgradeRequired, ScopeLocal).
+	UpgradeRequired bool
 }
 
 // IssuedInviteKey returns the custody entry for one issued-key kind,
@@ -134,6 +144,7 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		Id:                  v.GetString("id"),
 		Type:                v.GetString(FieldType),
 		SpaceType:           v.GetString(FieldSpaceType),
+		AnySpaceType:        v.GetString(FieldSettings, SettingsKeyAnySpaceType),
 		Name:                v.GetString(FieldName),
 		Description:         v.GetString(FieldDescription),
 		IconCID:             v.GetString(FieldIcon),
@@ -146,6 +157,7 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		GuestKey:            v.GetString(FieldGuestKey),
 		Derived:             v.GetBool(FieldDerived),
 		P2PAdvertise:        v.Get(FieldP2PAdvertise) == nil || v.GetBool(FieldP2PAdvertise),
+		UpgradeRequired:     v.GetBool(FieldUpgradeRequired),
 		// The stamp is a TypeDateTime instant; rows written before that
 		// carried epoch seconds and read the old way until the re-index
 		// reaches them (anyencx.StampSeconds handles both).
@@ -163,7 +175,10 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		// GoType converts recursively to JSON-shaped natives
 		// (map[string]any / []any / string / float64 / bool / nil).
 		if m, ok := st.GoType().(map[string]any); ok {
-			r.Settings = m
+			delete(m, SettingsKeyAnySpaceType)
+			if len(m) > 0 {
+				r.Settings = m
+			}
 		}
 	}
 	if ik := v.Get(FieldIssuedInviteKeys); ik != nil && ik.Type() == anyenc.TypeObject {
@@ -209,6 +224,13 @@ func (r SpaceIndexRecord) EncodeCreate(a *anyenc.Arena) *anyenc.Value {
 	}
 	if r.SpaceType != "" {
 		obj.Set(FieldSpaceType, a.NewString(r.SpaceType))
+	}
+	if r.AnySpaceType != "" {
+		// Replaces the whole settings object, so set only on the create
+		// of a new row; on an existing row it drops the client's keys.
+		settings := a.NewObject()
+		settings.Set(SettingsKeyAnySpaceType, a.NewString(r.AnySpaceType))
+		obj.Set(FieldSettings, settings)
 	}
 	if r.Name != "" {
 		obj.Set(FieldName, a.NewString(r.Name))

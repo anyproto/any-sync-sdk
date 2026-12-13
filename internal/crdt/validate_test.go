@@ -26,12 +26,12 @@ func TestValidateChange_Accepts(t *testing.T) {
 	require.NoError(t, ctrl.ValidateChange(ch))
 }
 
-// TestValidateChange_RejectsEmptyDataVersion mirrors ApplyChange's
-// existing constraint, but at the pre-AddContent moment.
-func TestValidateChange_RejectsEmptyDataVersion(t *testing.T) {
+// TestValidateChange_AllowsEmptyDataVersionAndRejectsUnsupportedProto verifies optional DataVersion and ProtoVersion check.
+func TestValidateChange_AllowsEmptyDataVersionAndRejectsUnsupportedProto(t *testing.T) {
 	ctrl := newTestController(t)
-	err := ctrl.ValidateChange(Change{Dataset: testDS})
-	require.ErrorIs(t, err, ErrMissingDataVersion)
+	require.NoError(t, ctrl.ValidateChange(Change{Dataset: testDS}))
+	err := ctrl.ValidateChange(Change{Dataset: testDS, ProtoVersion: SupportedProtoVersion + 1})
+	require.ErrorIs(t, err, ErrUnsupportedProtoVersion)
 }
 
 // TestValidateChange_RejectsUnknownDataset confirms an unregistered
@@ -110,4 +110,40 @@ func TestValidateChange_AcceptsEmptyIdWithUpsert(t *testing.T) {
 			Ops:    []Op{{Type: OpSet, Path: []string{"name"}, Payload: a.NewString("x")}},
 		}},
 	}))
+}
+
+func TestValidateChange_RejectsUnknownOpType(t *testing.T) {
+	ctrl := newTestController(t)
+	a := &anyenc.Arena{}
+	for _, opType := range []OpType{"$push", "$rename", ""} {
+		ch := Change{
+			ObjectId:    "obj1",
+			Dataset:     testDS,
+			VersionId:   "v1",
+			DataVersion: testDataVersion,
+			Records: []RecordChange{{
+				Id:     "r1",
+				Upsert: true,
+				Ops: []Op{
+					{Type: OpSet, Path: []string{"name"}, Payload: a.NewString("kept")},
+					{Type: opType, Path: []string{"extra"}, Payload: a.NewString("dropped")},
+				},
+			}},
+		}
+		err := ctrl.ValidateChange(ch)
+		require.ErrorIs(t, err, ErrValidation)
+		require.ErrorIs(t, err, ErrUnknownOpType)
+
+		res, err := ctrl.ApplyChangeWithResult(ctx, ch)
+		require.NoError(t, err)
+		require.Len(t, res.Rejections, 1)
+		assert.Equal(t, 0, res.Rejections[0].RecordIndex)
+		assert.Equal(t, 1, res.Rejections[0].OpIndex)
+		assert.ErrorIs(t, res.Rejections[0].Err, ErrValidation)
+		assert.ErrorIs(t, res.Rejections[0].Err, ErrUnknownOpType)
+		rec := ctrl.Get(ctx, testDS, "r1")
+		require.NotNil(t, rec)
+		assert.Equal(t, "kept", rec.GetString("name"))
+		assert.Nil(t, rec.Get("extra"))
+	}
 }

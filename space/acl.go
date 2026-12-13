@@ -60,9 +60,10 @@ var (
 	// CreateGuestKey, AddAccounts), or members on an ACL record that
 	// raises the reader or writer count past the plan's cap
 	// (AcceptRequest, ChangePermissions, AddAccounts, CreateGuestKey).
-	// A plan allowing at most one reader and one writer refuses every
-	// ACL record, removals and the joiner's Join and CancelJoin
-	// included.
+	// A plan allowing at most one reader and one writer refuses a
+	// record that gives permissions to an account that had none or
+	// adds an invite. It admits removals, key changes, ownership
+	// changes, and the joiner's Join and CancelJoin.
 	ErrCoordinatorLimitReached = coordinatorproto.ErrSpaceLimitReached
 
 	// ErrCoordinatorSpaceDeleted is the coordinator refusing an ACL

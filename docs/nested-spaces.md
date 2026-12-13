@@ -135,7 +135,8 @@ creator's own.
 A child the coordinator refuses is kept as a local space with a status
 that names the failed check: the parent is not on the network yet, the
 parent is deleted or in deletion, the parent or the child cannot be
-nested, the creator's role in the parent is too low, or the limit is
+nested, the creator's role in the parent is too low, the limit on child
+spaces is reached, or the creator's own cap on the number of spaces is
 reached. The status is synced across the account's devices. The client can
 retry the push or remove the space, and decides what to offer the user for
 each reason. The SDK does not ask again by itself for a child whose parent
@@ -170,6 +171,11 @@ Only the number of children is charged to the legalOwner. A child's member
 limits and file storage are accounted as for any other space, and a child
 counts toward its creator's cap on the total number of spaces.
 
+Member limits refuse what they count: a new member beyond them, and with
+limits that allow no second member a new invite. A removal, a key rotation
+and a change of owner pass under any limits, so the parent keeps its
+levers over a child whose owner's limits dropped.
+
 An organization that is shared takes a place in its owner's shared-spaces
 limit, like any other space.
 
@@ -180,8 +186,12 @@ A child's own Admins and Owner manage its members, mainly by direct-add
 
 Only members of the parent can be added to a child. The coordinator checks
 this on every admission path: a join request when it is posted and when
-it is accepted, direct-add batches and invite joins. The new owner of a
-child must be a member of the parent too.
+it is accepted, direct-add batches and invite joins. The rule is on the
+record: an account that a record gives the read key or a role, and that
+was not in the child before it, must be a member of the parent, whatever
+role the record leaves it with. A member of a child who left the parent
+stays in the child and receives its key rotations until removed. The new
+owner of a child must be a member of the parent too.
 
 An organization and its spaces have no guest role. The coordinator refuses
 a record that gives an account that role, whichever way it does: a guest
@@ -262,8 +272,10 @@ The parent's Owner can delete a child without access to its data. The
 coordinator accepts the parent's current owner in place of the child's
 owner. A deletion made by the parent's Owner is final: neither the child's
 owner nor the parent's Owner undoes it. This holds also when the child's
-owner had asked for the deletion first: the deletion then becomes the
-parent Owner's.
+owner had asked for the deletion first, whether that deletion is still
+pending or already done: the deletion then becomes the parent Owner's. An
+account that owns both the parent and the child deletes the child as the
+parent's Owner.
 
 ## Deleting a parent
 
@@ -275,7 +287,8 @@ list of children is empty.
 The SDK deletes an organization the account owns, or whose owner the
 device does not know, only with an answer of the coordinator that settles
 the deletion. Without one it writes nothing and reports that the network
-is not reachable.
+is not reachable. An answer lost on its way back reads the same on the
+device, while the deletion can be pending on the network.
 
 The deletion of an account is refused the same way while a space it owns
 has a child of another account. The children the account owns itself go
@@ -293,13 +306,24 @@ The any-sync change that adds child spaces raises the protocol version to
 14. A node on an older version skips a keyless removal and applies an
 ownership change by the parent's Owner wrongly, so every tree node and
 file node runs the new version before a coordinator admits these records.
-No gate refuses a client on an older version for a child space. Such a
-client's own copy of a child's ACL can show two owners until the
-application is updated; the nodes and the coordinator decide what the
-network accepts.
 
-By default a node accepts the versions 13, 14 and 15. A network that
-serves clients on 12 lists it in its node configuration.
+A device on an older version reads these two records wrongly as well. A
+network therefore switches organizations on, by a limit on child spaces
+above zero, only once its nodes no longer accept version 13. The nodes
+then refuse such a device at the handshake, and it syncs nothing through
+them.
+
+Two devices also sync directly, over the local network or peer to peer,
+and there a device on the new version accepts a peer on version 13. Such a
+peer opens an organization and its spaces as ordinary spaces: it does not
+keep the parent link of the spaces it receives, its copy of a child's ACL
+can show two owners, and it deletes an organization without asking the
+coordinator. The nodes and the coordinator decide what the network
+accepts. Every device of an account runs a version that knows
+organizations before the account uses them.
+
+By default a node accepts the versions 13, 14 and 15, and a network sets
+its own list in the node configuration.
 
 ## SDK surface
 
@@ -335,6 +359,11 @@ is the client's work.
 - **External members.** Paid seats that admit accounts which are not
   members of the parent, and a guest role that gives read-only access from
   outside it. In V1 nobody outside the parent is admitted to a child.
+- **Invites that admit without approval.** The SDK creates invites that
+  ask for approval only. An anyone-can-join invite is not restricted in an
+  organization or its spaces: every key rotation encrypts the new key to
+  it, so its holder reads on after a removal, whether a member of the
+  parent or not. These invites wait for their own redesign.
 - **Removal from the children with the parent.** The legalOwner's tool
   that removes from the children a member who was removed from the parent
   or left it.

@@ -3,7 +3,7 @@ package spaceobjects
 import (
 	"context"
 	"path/filepath"
-	"sort"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -19,6 +19,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
 	collectiontype "github.com/anyproto/any-sync-sdk/internal/types/collection"
+	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
@@ -137,7 +138,7 @@ func TestCatalog_BootScanAndBuildRegs(t *testing.T) {
 	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
 	coll := types.CollectionName(catTypeId, "notes")
 
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 
 	ds, ok := store.RuntimeDataset(coll)
@@ -203,7 +204,7 @@ func markerRowIds(t *testing.T, ctx context.Context, db anystore.DB, spaceId str
 		out = append(out, doc.Value().GetString("id"))
 	}
 	require.NoError(t, iter.Err())
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -225,7 +226,7 @@ func TestCatalog_CollectionRowIsNotAType(t *testing.T) {
 	// not scanned as a type.
 	seedDatasetDefs(t, ctx, db, collId, "notes", "b")
 
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 
 	ids, err := store.catalogTypeIds(ctx)
@@ -270,8 +271,10 @@ func TestStore_Classify(t *testing.T) {
 	seedDefinitionObject(t, ctx, db, "spaceA", "live-coll", collectiontype.MetaMarker)
 	seedDefinitionObject(t, ctx, db, "spaceA", "plain", "live-type")
 
-	store := NewStore(nil, db, nil, "spaceA", nil,
-		[]handler.Type{{Id: "reg-type"}}, []handler.Collection{{Id: "reg-coll"}}, nil)
+	store := NewStore(StoreConfig{
+		DB: db, SpaceId: "spaceA",
+		ExtTypes: []handler.Type{{Id: "reg-type"}}, ExtCollections: []handler.Collection{{Id: "reg-coll"}},
+	})
 	t.Cleanup(func() { _ = store.Close() })
 
 	for id, want := range map[string]properties.OwnerKind{
@@ -313,7 +316,7 @@ func TestCatalog_RefreshTypeAddsAndRemoves(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 	coll := types.CollectionName(catTypeId, "notes")
 	_, ok := store.RuntimeDataset(coll)
@@ -346,7 +349,7 @@ func TestControllerStaleFor_RemovedDataset(t *testing.T) {
 
 	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
 	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 	coll := types.CollectionName(catTypeId, "notes")
 
@@ -379,18 +382,19 @@ func TestGate_ParksUnknownDatasetChange(t *testing.T) {
 	gate := store.gateFor("obj-X", ctrl)
 	ch := gateChange("legacy-version-string")
 	ch.Dataset = "notes"
-	ok, err := gate(ctx, ch, []byte("payload"))
+	verdict, err := gate(ctx, ch, []byte("payload"))
 	require.NoError(t, err)
-	assert.False(t, ok, "unknown-dataset change must park, not stall")
+	assert.True(t, verdict.Park, "unknown-dataset change must park, not stall")
+	require.NoError(t, verdict.ParkInTx(ctx))
 	rows := countDetached(t, ctx, store)
 	require.Len(t, rows, 1)
 
 	// A change for a registered dataset still passes.
 	ch2 := gateChange("legacy-version-string2")
 	ch2.Dataset = "known"
-	ok, err = gate(ctx, ch2, []byte("payload"))
+	verdict, err = gate(ctx, ch2, []byte("payload"))
 	require.NoError(t, err)
-	assert.True(t, ok)
+	assert.False(t, verdict.Park)
 }
 
 // blocksHandler is a stateless module handler whose identity the tests
@@ -429,7 +433,7 @@ func TestCatalog_ModuleCanonicalAndInstances(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, []handler.Module{testModule()})
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA", Modules: []handler.Module{testModule()}})
 	t.Cleanup(func() { _ = store.Close() })
 
 	regs, _, err := store.buildRegs()
@@ -557,7 +561,7 @@ func TestValidateExternalModules(t *testing.T) {
 		{"canonical-only without canonical", nil, []handler.Module{bad(func(m *handler.Module) { m.Canonical = ""; m.CanonicalOnly = true })}},
 		{"canonical reserved", nil, []handler.Module{bad(func(m *handler.Module) { m.Canonical = "objects" })}},
 		{"canonical collides with a type dataset", []handler.Type{{Id: "t", Datasets: []handler.Dataset{{Name: "blocks_shared", DataVersion: "v", Handler: crdt.DefaultHandler{}}}}}, []handler.Module{good}},
-		{"empty data version", nil, []handler.Module{bad(func(m *handler.Module) { m.DataVersion = "" })}},
+		{"negative format version", nil, []handler.Module{bad(func(m *handler.Module) { m.FormatVersion = -1 })}},
 		{"bad property", nil, []handler.Module{bad(func(m *handler.Module) {
 			m.Properties = []handler.PropertyDecl{{Id: "_x", Kind: handler.PropertyKindString}}
 		})}},
@@ -570,4 +574,139 @@ func TestValidateExternalModules(t *testing.T) {
 			require.Error(t, ValidateExternalModules(tc.types, tc.mods))
 		})
 	}
+}
+
+func TestCatalog_DatasetVersionsOverridesBundleAndXKey(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "dsv.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	seedTypeObject(t, ctx, db, "spaceA", "fav-root")
+	seedTypeObject(t, ctx, db, "spaceA", "other-root")
+	seedDatasetDefs(t, ctx, db, "fav-root", "items", "s1")
+	seedDatasetDefs(t, ctx, db, "other-root", "notes", "s2")
+
+	objs, err := db.Collection(ctx, "spaceA_objects")
+	require.NoError(t, err)
+	_, err = objs.UpsertId(ctx, "fav-root", query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		tm := a.NewObject()
+		tm.Set(typetype.FieldXKeyProp, a.NewString("favorites"))
+		v.Set(typetype.TypeId, tm)
+		return v, true, nil
+	}))
+	require.NoError(t, err)
+
+	baseStore := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	bundleColl, err := db.Collection(ctx, baseStore.spaceIndexObjId+"_"+spaceindex.BundlesDataset)
+	require.NoError(t, err)
+	require.NoError(t, baseStore.Close())
+	_, err = bundleColl.UpsertId(ctx, "favorites/v1", query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Set(spaceindex.FieldBundleRootId, a.NewString("fav-root"))
+		roots := a.NewArray()
+		roots.SetArrayItem(0, a.NewString("fav-root"))
+		v.Set(spaceindex.FieldBundleRoots, roots)
+		return v, true, nil
+	}))
+	require.NoError(t, err)
+
+	favColl := types.CollectionName("fav-root", "items")
+	otherColl := types.CollectionName("other-root", "notes")
+
+	storeV1 := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	versV1, err := storeV1.handlerVersions()
+	require.NoError(t, err)
+	require.NoError(t, storeV1.Close())
+
+	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "fav-obj", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1,
+		HandlerVersions: map[string]int{favColl: versV1[favColl]},
+	}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{
+		ObjectId: "other-obj", SpaceId: "spaceA", MaxAddSeq: 1, MaxApplySeq: 1,
+		HandlerVersions: map[string]int{otherColl: versV1[otherColl]},
+	}))
+
+	storeV2 := NewStore(StoreConfig{
+		DB: db, SpaceId: "spaceA",
+		DatasetVersions: map[string]int{"favorites/v1": 2},
+	})
+	t.Cleanup(func() { _ = storeV2.Close() })
+	versV2, err := storeV2.handlerVersions()
+	require.NoError(t, err)
+	assert.NotEqual(t, versV1[favColl], versV2[favColl], "bundle id override bumps only favorites dataset")
+	assert.Equal(t, versV1[otherColl], versV2[otherColl], "unrelated runtime dataset keeps its version")
+
+	stale, err := crdt.StaleObjects(ctx, metaColl, "spaceA", versV2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fav-obj"}, stale, "only objects touching favorites/v1 rebuild")
+
+	require.NoError(t, ValidateDatasetVersions(map[string]int{"favorites/v1": 2, "items": MaxDatasetVersion}))
+	require.Error(t, ValidateDatasetVersions(map[string]int{"": 2}))
+	require.Error(t, ValidateDatasetVersions(map[string]int{"favorites/v1": 0}))
+	require.Error(t, ValidateDatasetVersions(map[string]int{"favorites/v1": MaxDatasetVersion + 1}))
+}
+
+func TestCatalog_DatasetVersionsPrecedenceAndCustomModuleShift(t *testing.T) {
+	ds := types.CompiledDataset{
+		Key: "items", Name: "fav-root_items", Module: "custom.mod", TypeId: "fav-root",
+		Schema: schema.Dataset{Fields: []schema.Field{{Id: "f", Schema: schema.Leaf(schema.KindString)}}},
+	}
+	meta := typeVersionMeta{xkey: "favorites", bundleId: "favorites/v1"}
+
+	check := func(overrides map[string]int) int {
+		s := &Store{datasetVersions: overrides}
+		return s.runtimeDatasetVersion(ds, meta)
+	}
+	assert.Equal(t, 6, check(map[string]int{
+		"fav-root_items":     6,
+		"favorites/v1:items": 5,
+		"favorites/v1":       4,
+		"favorites:items":    3,
+		"favorites":          2,
+		"items":              1,
+	}))
+	assert.Equal(t, 5, check(map[string]int{
+		"favorites/v1:items": 5,
+		"favorites/v1":       4,
+		"favorites:items":    3,
+		"favorites":          2,
+		"items":              1,
+	}))
+	assert.Equal(t, 4, check(map[string]int{"favorites/v1": 4, "favorites:items": 3, "favorites": 2, "items": 1}))
+	assert.Equal(t, 3, check(map[string]int{"favorites:items": 3, "favorites": 2, "items": 1}))
+	assert.Equal(t, 2, check(map[string]int{"favorites": 2, "items": 1}))
+	assert.Equal(t, 1, check(map[string]int{"items": 1}))
+
+	buildCustom := func(modVer, dsOverride int) int {
+		s := &Store{
+			modules: map[string]handler.Module{
+				"custom.mod": {
+					Name:           "custom.mod",
+					HandlerVersion: modVer,
+					New:            func(handler.ModuleInstance) handler.Dataset { return handler.Dataset{} },
+				},
+			},
+			datasetVersions: map[string]int{"favorites/v1": dsOverride},
+		}
+		reg, err := s.instanceRegWithMeta(ds, meta)
+		require.NoError(t, err)
+		return reg.Version
+	}
+	assert.NotEqual(t, buildCustom(16, 2), buildCustom(17, 2))
+	assert.NotEqual(t, buildCustom(1, 2), buildCustom(257, 2), "decimal module slot avoids 8-bit wrap across 1..999")
+	assert.NotEqual(t, buildCustom(16, 2), buildCustom(16, 3))
+
+	require.NoError(t, ValidateExternalModules(nil, []handler.Module{{
+		Name: "custom_ok", Canonical: "custom_ok", CanonicalOnly: true, DataVersion: "v1",
+		HandlerVersion: MaxModuleHandlerVersion,
+		New:            func(handler.ModuleInstance) handler.Dataset { return handler.Dataset{} },
+	}}))
+	require.Error(t, ValidateExternalModules(nil, []handler.Module{{
+		Name: "custom_bad", Canonical: "custom_bad", CanonicalOnly: true, DataVersion: "v1",
+		HandlerVersion: MaxModuleHandlerVersion + 1,
+		New:            func(handler.ModuleInstance) handler.Dataset { return handler.Dataset{} },
+	}}))
 }

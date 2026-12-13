@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/cheggaaa/mb/v3"
 
 	"github.com/anyproto/any-sync-sdk/internal/accountvalues"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
@@ -61,12 +63,18 @@ type Service struct {
 	// object and the account-values carriers carry no `objects` row;
 	// their datasets live at <indexId>_spaces, <indexId>_profile, …
 	// History indexing is off: the tech space has no history surface.
-	store *spaceobjects.Store
+	store           *spaceobjects.Store
+	datasetVersions map[string]int
+	sweeper         *spaceobjects.ReindexSweeper
 
 	// crdtVersionSeen is the highest CRDT version mark this replica has
 	// applied (crdtversion.go); above space.CRDTVersion the account is
 	// read-only.
-	crdtVersionSeen atomic.Int64
+	crdtVersionSeen   atomic.Int64
+	crdtVersionMB     *mb.MB[crdt.VersionId]
+	crdtVersionCtx    context.Context
+	crdtVersionCancel context.CancelFunc
+	crdtVersionDone   chan struct{}
 }
 
 // TechSpaceType is the on-the-wire SpaceType stamped into the
@@ -94,6 +102,20 @@ func deriveCfg(signKey crypto.PrivKey) spacepayloads.SpaceDerivePayload {
 // New returns a Service ready for Open.
 func New(app *anysyncx.App, db anystore.DB) *Service {
 	return &Service{app: app, db: db, claimSem: make(chan struct{}, 1)}
+}
+
+// SetDatasetVersions configures runtime dataset version overrides before Open.
+func (s *Service) SetDatasetVersions(v map[string]int) {
+	if len(v) == 0 {
+		s.datasetVersions = nil
+		return
+	}
+	s.datasetVersions = maps.Clone(v)
+}
+
+// SetSweeper shares an external ReindexSweeper with the tech-space store before Open.
+func (s *Service) SetSweeper(w *spaceobjects.ReindexSweeper) {
+	s.sweeper = w
 }
 
 // SyncHeads forces an immediate head-sync round on the tech space, so
@@ -147,19 +169,38 @@ func (s *Service) Open(ctx context.Context) error {
 		}
 	}
 
-	s.store = spaceobjects.NewStoreWithConfig(spaceobjects.StoreConfig{
-		App:            s.app,
-		DB:             s.db,
-		SignKey:        keys.SignKey,
-		SpaceId:        s.spaceId,
-		Alloc:          object.NewVersionAllocator(""),
-		SystemDatasets: s.systemDatasets(),
-		DisableHistory: true,
+	var bundleIndexId string
+	if idxRoot, derr := objecttree.DeriveObjectTreeRoot(objecttree.ObjectTreeDerivePayload{
+		ChangePayload: []byte(SpaceIndexDeriveSeed),
+		SpaceId:       s.spaceId,
+		IsEncrypted:   true,
+	}, nil); derr == nil {
+		bundleIndexId = idxRoot.Id
+	}
+	s.crdtVersionMB = mb.New[crdt.VersionId](64)
+	s.crdtVersionCtx, s.crdtVersionCancel = context.WithCancel(context.Background())
+	s.crdtVersionDone = make(chan struct{})
+	s.store = spaceobjects.NewStore(spaceobjects.StoreConfig{
+		App:                  s.app,
+		DB:                   s.db,
+		SignKey:              keys.SignKey,
+		SpaceId:              s.spaceId,
+		Alloc:                object.NewVersionAllocator(""),
+		SystemDatasets:       s.systemDatasets(),
+		DisableHistory:       true,
+		AccountScopedUpgrade: true,
+		DatasetVersions:      s.datasetVersions,
+		BundleIndexId:        bundleIndexId,
+		Sweeper:              s.sweeper,
 	})
+	s.store.StartReindexSweep()
 	// The CRDT version mark gates every user-authored synced write on
 	// this store too — the same account-wide gate spaceimpl installs
 	// on the regular spaces (WriteGate).
 	s.store.SetGlobalGate(s.WriteGate)
+	if err := s.store.InitUpgradeGate(ctx); err != nil {
+		return fmt.Errorf("techspace: init upgrade gate: %w", err)
+	}
 	// Gate is on: rows parked for a dataset that registers later (a
 	// bundle root's declarations) drain on first touch after restart.
 	s.store.NotifyDrainer(types.DataVersionPair{})
@@ -178,6 +219,7 @@ func (s *Service) Open(ctx context.Context) error {
 	s.indexId = obj.Id()
 
 	s.open.Store(true)
+	go s.runCRDTVersionReassert()
 	return nil
 }
 
@@ -200,7 +242,7 @@ func (s *Service) systemDatasets() []spaceobjects.SystemDataset {
 func systemDatasetsWith(crdtVersion CRDTVersionHandler) []spaceobjects.SystemDataset {
 	return []spaceobjects.SystemDataset{
 		// The CRDT version mark — see crdtversion.go.
-		{Reg: crdt.HandlerReg{Name: CRDTVersionDataset, Handler: crdtVersion, Schema: CRDTVersionSchema()}, DataVersion: CRDTVersionHandlerVersion},
+		{Reg: crdt.HandlerReg{Name: CRDTVersionDataset, Handler: crdtVersion, Schema: CRDTVersionSchema(), PreserveDataVersion: true}, DataVersion: CRDTVersionHandlerVersion},
 		{Reg: crdt.HandlerReg{Name: SpaceIndexDataset, Handler: SpaceIndexHandler{}, Schema: SpaceIndexSchema(), Version: SpaceIndexLocalVersion}, DataVersion: HandlerVersion},
 		{Reg: crdt.HandlerReg{Name: ProfileDataset, Handler: ProfileHandler{}, Schema: ProfileSchema()}, DataVersion: ProfileHandlerVersion},
 		{Reg: crdt.HandlerReg{Name: InboxCursorDataset, Handler: InboxCursorHandler{}, Schema: InboxCursorSchema()}, DataVersion: InboxCursorHandlerVersion},
@@ -438,6 +480,30 @@ func (s *Service) SetRefusal(ctx context.Context, spaceId string, refusal space.
 	})
 }
 
+// SetUpgradeRequired mirrors per-space CRDT upgrade-required state onto the device-local tech-space row, unsetting the field when false.
+func (s *Service) SetUpgradeRequired(ctx context.Context, spaceId string, required bool) (object.WriteResult, error) {
+	if required {
+		return s.setRowField(ctx, spaceId, FieldUpgradeRequired, true, func(a *anyenc.Arena) *anyenc.Value {
+			return a.NewTrue()
+		})
+	}
+	if !s.open.Load() {
+		return object.WriteResult{}, errors.New("techspace: service not open")
+	}
+	obj, err := s.indexObj(ctx)
+	if err != nil {
+		return object.WriteResult{}, err
+	}
+	return obj.LocalSet(ctx, crdt.Change{
+		Dataset:     SpaceIndexDataset,
+		DataVersion: HandlerVersion,
+		Records: []crdt.RecordChange{{
+			Id:  spaceId,
+			Ops: []crdt.Op{{Type: crdt.OpUnset, Path: []string{FieldUpgradeRequired}}},
+		}},
+	})
+}
+
 // SetAclHeadId records the ACL head id from RequestJoin on the joining
 // row via the local-set path (device-local; never enters the DAG). Read
 // back by the joiner-side post-acceptance waiter to detect a decline.
@@ -556,18 +622,25 @@ func (s *Service) SetGuestKey(ctx context.Context, spaceId, encodedKey string) (
 // the resident index object's controller; inbound changes are kept
 // current by the object's deferred-updater listener (no drain needed).
 func (s *Service) Get(ctx context.Context, spaceId string) (SpaceIndexRecord, bool) {
+	rec, ok, _ := s.Lookup(ctx, spaceId)
+	return rec, ok
+}
+
+// Lookup returns one space-index record and distinguishes an absent row
+// from an unavailable tech-space store, I/O failure, or cancelled context.
+func (s *Service) Lookup(ctx context.Context, spaceId string) (rec SpaceIndexRecord, ok bool, err error) {
 	if !s.open.Load() {
-		return SpaceIndexRecord{}, false
+		return SpaceIndexRecord{}, false, errors.New("techspace: service not open")
 	}
 	obj, err := s.indexObj(ctx)
 	if err != nil {
-		return SpaceIndexRecord{}, false
+		return SpaceIndexRecord{}, false, err
 	}
-	v := obj.Controller().Get(ctx, SpaceIndexDataset, spaceId)
-	if v == nil {
-		return SpaceIndexRecord{}, false
+	v, err := obj.Controller().Lookup(ctx, SpaceIndexDataset, spaceId)
+	if err != nil || v == nil {
+		return SpaceIndexRecord{}, false, err
 	}
-	return DecodeSpaceIndexRecord(v), true
+	return DecodeSpaceIndexRecord(v), true, nil
 }
 
 // List returns every live space-index record. Inbound head-sync
@@ -992,6 +1065,15 @@ var _ space.Indexer = (*Service)(nil)
 // space cleanup happens via the App's space cache on its own schedule.
 func (s *Service) Close(_ context.Context) error {
 	s.open.Store(false)
+	if s.crdtVersionCancel != nil {
+		s.crdtVersionCancel()
+	}
+	if s.crdtVersionMB != nil {
+		_ = s.crdtVersionMB.Close()
+	}
+	if s.crdtVersionDone != nil {
+		<-s.crdtVersionDone
+	}
 	if s.store != nil {
 		_ = s.store.Close()
 	}

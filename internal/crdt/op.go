@@ -73,6 +73,12 @@ type RecordChange struct {
 	Upsert bool
 }
 
+// SupportedProtoVersion is the highest wire Change.ProtoVersion ("p") this build understands.
+const SupportedProtoVersion = 2
+
+// ProtoUpgradeKey is the wildcard _meta.uv key recorded when a change's wire format or ProtoVersion exceeds SupportedProtoVersion.
+const ProtoUpgradeKey = "*"
+
 // Change is one batch — exactly one any-sync DAG change. Every op in the batch
 // shares the same VersionId and targets the same Dataset inside the same
 // (SpaceId, ObjectId) tree.
@@ -91,12 +97,15 @@ type RecordChange struct {
 //     can efficiently ask any-sync "give me everything with seq > max" on
 //     restore or reindex.
 type Change struct {
-	SpaceId   string
-	ObjectId  string
-	Dataset   string
-	ChangeId  string
-	VersionId VersionId
-	AddSeq    uint64
+	SpaceId               string
+	ObjectId              string
+	Dataset               string
+	ChangeId              string
+	VersionId             VersionId
+	AddSeq                uint64
+	ProtoVersion          int
+	FormatVersion         int
+	OriginalFormatVersion int
 	// PrevIds are the DAG parents of this change (the any-sync change's
 	// PreviousIds), stamped by the apply pipeline next to Creator. Empty
 	// on Local/Injected changes (no DAG) and on hand-built test changes.
@@ -111,13 +120,7 @@ type Change struct {
 	// device-local writes). Zero when the Controller has no allocator.
 	ApplySeq uint64
 	Records  []RecordChange
-	// DataVersion pins the change to the schema or handler state its writer
-	// used: `typeId:shortId` pairs for schema state, or a handler version
-	// string. The per-dataset mapping is in
-	// docs/types-properties-proposal.md § "Change-level DataVersion".
-	//
-	// The string is opaque to the CRDT layer — only equality matters, not
-	// ordering. Empty is invalid and causes ApplyChange to reject the change.
+	// DataVersion carries optional runtime "<typeId>:<shortId>[;...]" schema references; empty when none apply.
 	DataVersion string
 	// Timestamp carried alongside the change for tombstones (delete writes a
 	// `deletedAt` field). The CRDT layer treats it as advisory metadata; it is
@@ -157,27 +160,6 @@ type Change struct {
 	// "no trace for this change" — any prior `_traces[versionId]` entry for
 	// this versionId is cleared.
 	TraceIds []string
-	// Local marks a device-local materialization that does NOT flow
-	// through the any-sync DAG. Set by Object.LocalSet; never by a
-	// synced write or replay. When true the apply path: (1) skips the
-	// dataset handler (local fields are handler-exclusive), (2) only
-	// admits local-class fields (classifyFieldWrite), and the VersionId
-	// is locally allocated (NextVersion of the field's current version)
-	// rather than an any-sync OrderId. When false, the apply path
-	// rejects any op targeting a local-class field. The field classes
-	// are disjoint by construction — see version.go.
-	Local bool
-	// Injected marks the account mirror's materialization: like Local
-	// it does NOT flow through this object's DAG and skips the dataset
-	// handler, but the VersionId is CALLER-SUPPLIED — the tech-space
-	// carrier tree's orderId for the change that produced the value —
-	// rather than locally minted. Set by Object.InjectedSet; never by
-	// a synced write, replay, or LocalSet (Local and Injected are
-	// mutually exclusive). Only account-class fields (and undeclared
-	// heads of DynamicScopeByKey datasets, whose per-key scopes the
-	// mirror resolves itself) are writable on this route. Safe because
-	// account paths are written by exactly one writer per device (the
-	// mirror) sourcing one tech tree — versions stay monotonic per
-	// path. See docs/scoped-properties-proposal.md § Account transport.
-	Injected bool
+	// Route selects the write channel (RouteSynced, RouteLocal, RouteInjected).
+	Route WriteRoute
 }

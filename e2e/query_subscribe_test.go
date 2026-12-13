@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"testing"
 	"time"
 
@@ -379,7 +378,7 @@ func TestSDK_QuerySubscribe_WindowRefillsPastEdge(t *testing.T) {
 	defer foldCancel()
 	for {
 		titlesNow := extractTitles(t, valuesOf(view), typeId, titleProp)
-		sort.Strings(titlesNow)
+		slices.Sort(titlesNow)
 		if slices.Equal(titlesNow, remainingTitles) {
 			break
 		}

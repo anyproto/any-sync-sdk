@@ -24,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/auth"
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/files/broker"
 	"github.com/anyproto/any-sync-sdk/internal/files/fetch"
 	"github.com/anyproto/any-sync-sdk/internal/files/filep2p"
@@ -196,6 +197,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	if err := spaceobjects.ValidateExternalModules(cfg.Types, cfg.Modules); err != nil {
 		return nil, fmt.Errorf("anysyncsdk: %w", err)
 	}
+	if err := spaceobjects.ValidateDatasetVersions(cfg.DatasetVersions); err != nil {
+		return nil, fmt.Errorf("anysyncsdk: %w", err)
+	}
 
 	// any-sync stores its per-space state under <DataDir>/anysync (v1
 	// DB, owned by any-sync). The SDK's CRDT state lives at
@@ -233,7 +237,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 
 	tsp := techspace.New(app, db)
+	tsp.SetDatasetVersions(cfg.DatasetVersions)
 	spaces := spaceimpl.New(app, tsp, tsp, db, cfg.Types, cfg.Collections, cfg.Modules)
+	spaces.SetDatasetVersions(cfg.DatasetVersions)
 	// Per-space p2p advertising: the tech-space row's switch, on unless
 	// set off; the tech space itself never carries a device row (own
 	// devices come from the account record). Wired before tsp.Open loads
@@ -258,7 +264,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 	push := pushclient.NewService(pushTransport, spaces, app.AccountKeys())
 
-	// Files byte layer (SYN-25/27/28): CARv2s under <DataDir>/files (a
+	// Files byte layer: CARv2s under <DataDir>/files (a
 	// sibling of anysync/ and sdk.db — cfg.Storage.DataDir was
 	// re-pointed to anysync/ above), metadata in the shared SDK DB.
 	// Uploads go through the fileV2 broker; downloads are public-read
@@ -282,7 +288,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 			return info.PublicReadBaseUrl, nil
 		})
 	filesUpload := upload.New(filesStore, filesBroker)
-	// The persistent files work queue (SYN-29): drive-toward-durable
+	// The persistent files work queue: drive-toward-durable
 	// retries + Pin background fetches, surviving restarts. Runs after
 	// spaces exist (jobs resolve rows through them); closed first.
 	filesQueue, err := status.NewQueue(ctx, db, spaces.RunFileJob, spaces.OnFileJobChange)
@@ -294,7 +300,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	}
 	filesUpload.SetQueue(filesQueue)
 	filesFetch := fetch.New(filesStore, baseURL)
-	// P2P files (SYN-48): serve our stored CAR objects to LAN peers and
+	// P2P files: serve our stored CAR objects to LAN peers and
 	// prefer a LAN peer over the public GET when fetching. Rides the
 	// existing p2p toggle; the peer store + DRPC server come from the app.
 	if app.P2PEnabled() || app.GlobalP2PEnabled() {
@@ -310,7 +316,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		app.SetFileStore(filesStore)
 	}
 	spaces.SetFiles(filesUpload, filesFetch, filesStore, filesQueue)
-	// Cache reclamation (SYN-26): fully embedder-driven —
+	// Cache reclamation: fully embedder-driven —
 	// FileCacheSize/FreeUpFileCache/SweepFileCache and per-file
 	// Offload. The periodic safety sweep runs ONLY when configured
 	// (cfg.Files.GCInterval > 0); the default is no background GC.
@@ -323,6 +329,15 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// route to the per-space Store. spaceimpl internally delegates
 	// the tech-space's own indexId back to techspace.
 	app.SetSpaceRegistry(spaces)
+	tsp.SetSweeper(spaces.Sweeper())
+
+	if _, err := crdt.UpgradeBaseline(ctx, db); err != nil {
+		_ = spaces.Close(ctx)
+		_ = tsp.Close(ctx)
+		_ = app.Close(ctx)
+		_ = db.Close()
+		return nil, fmt.Errorf("anysyncsdk: upgrade crdt baseline: %w", err)
+	}
 
 	// A failed Open stops the space service's background loops, then
 	// any-sync, whose callbacks write sdk.db, and closes the db last.
@@ -352,6 +367,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// handle yet", which only this spot provides. Best-effort, never
 	// fails Open.
 	spaces.SweepOrphanCollections(ctx)
+	spaces.ReconcileUpgradeFlags(ctx)
 	// Guest-identity resolver for guest-mode (public-access) spaces:
 	// loadSpaceForCache opens a space whose row carries a guest key with
 	// an account-service override, signing as that shared identity. Must
@@ -412,8 +428,8 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 			},
 			app.SpaceExists,
 			func(spaceId string) *readstate.Engine {
-				st := spaces.StoreFor(spaceId)
-				if st == nil {
+				st, err := spaces.StoreForReadSync(context.Background(), spaceId)
+				if err != nil || st == nil {
 					return nil
 				}
 				return st.ReadState()
@@ -647,7 +663,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// offloading here would discard a member's local copy.
 		if rec.IsDeleted() {
 			if s.app.SpaceExists(rec.Id) && !rec.JoinEnded() {
-				s.spaces.OffloadSpace(ctx, rec.Id)
+				_ = s.spaces.OffloadSpace(ctx, rec.Id)
 			}
 			continue
 		}
@@ -673,7 +689,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// that we have never opened). Best-effort: a failure here
 		// shouldn't block boot for the rest of the spaces — the
 		// per-object lazy ColdRestore on first user touch still works.
-		if err := spacesync.Run(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id), rec.Id); err != nil {
+		if err := spacesync.Run(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)); err != nil {
 			warn("space catch-up", err, zap.String("spaceId", rec.Id))
 		} else {
 			// Caught up: from here every head-store advance for this
@@ -685,7 +701,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// an object any-sync has flipped to Deleted (and stamp the consumer
 		// deletion feed). Best-effort; runs after Run so it also cleans
 		// anything the forward catch-up or a lazy Get re-materialized.
-		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id), rec.Id),
+		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)),
 			zap.String("spaceId", rec.Id))
 		// A child space can wait for this device to change its read
 		// key (docs/child-spaces.md § Rotation pending). The watcher
@@ -1133,14 +1149,24 @@ type AccountAPI interface {
 	// local copies; derived spaces and the tech space stay until the
 	// embedder removes the account's data.
 	//
+	// The state is the status of the account's tech space, so a tech
+	// space the network does not know yet is registered first, and
+	// nothing is requested when that fails. An identity pending or
+	// deleted through another product's tech space refuses the
+	// registration: the call answers space.ErrAccountDeletionPending
+	// and keeps no state. A headless SDK's tech space never registers:
+	// there the call answers space.ErrAccountNotOnNetwork unless
+	// another device of the account has pushed it.
+	//
 	// Errors: space.ErrAccountDeletionPending, space.ErrAccountDeleted,
 	// space.ErrAccountNotOnNetwork, and space.ErrNetworkUnavailable
-	// when the coordinator does not complete the call within thirty
-	// seconds. A call that fails that way may still have reached the
-	// coordinator: the SDK, unless headless, reads the state right
-	// after, and Deletion and SubscribeDeletion report what the
-	// network holds. Requests and reverts run one at a time; one that
-	// waits for its turn longer than thirty seconds fails the same way.
+	// when the coordinator does not complete the registration or the
+	// request within thirty seconds each. A call that fails that way
+	// may still have reached the coordinator: the SDK, unless
+	// headless, reads the state right after, and Deletion and
+	// SubscribeDeletion report what the network holds. Requests and
+	// reverts run one at a time; one that waits for its turn longer
+	// than thirty seconds fails the same way.
 	//
 	// space.ErrSpaceHasChildren: the coordinator refuses the request
 	// while a space the account owns holds a child space of another

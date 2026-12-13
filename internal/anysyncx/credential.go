@@ -27,6 +27,10 @@ const (
 	signRetryMax = time.Hour
 )
 
+// ErrSpaceLocalOnly: a local-only space never asks the coordinator for
+// a receipt.
+var ErrSpaceLocalOnly = errors.New("anysyncx: space is local-only")
+
 // credentialProvider obtains space receipts from the coordinator via
 // SpaceSign. Required by any-sync when joining or pushing spaces.
 // Local-only spaces are refused — a receipt exists only to push, and a
@@ -118,7 +122,7 @@ func (c *credentialProvider) GetCredential(ctx context.Context, header *spacesyn
 // asks whatever wait a refusal started.
 func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.RawSpaceHeaderWithId, now bool) ([]byte, error) {
 	if c.localOnly.has(header.Id) {
-		return nil, fmt.Errorf("anysyncx: space %s is local-only; refusing coordinator receipt", header.Id)
+		return nil, fmt.Errorf("%w: refusing coordinator receipt for %s", ErrSpaceLocalOnly, header.Id)
 	}
 	hdr := DecodeSpaceHeader(header.RawHeader)
 	child := hdr != nil && hdr.ParentSpaceId != ""

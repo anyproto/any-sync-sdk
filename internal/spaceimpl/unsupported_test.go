@@ -113,7 +113,7 @@ func TestTechHandle_WriteFence(t *testing.T) {
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "tech.db"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	store := spaceobjects.NewStoreWithConfig(spaceobjects.StoreConfig{
+	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
 		DB: db, SpaceId: "tech",
 		SystemDatasets: techspace.SystemDatasets(), DisableHistory: true,
 	})

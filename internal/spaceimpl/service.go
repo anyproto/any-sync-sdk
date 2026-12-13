@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
@@ -95,6 +98,21 @@ func replicationKeyFromSpaceId(spaceId string) uint64 {
 // goes through the App's space cache and may TTL-evict; our store
 // stays loaded so live writes don't pay the controller-build cost
 // twice.
+var errSpaceOffloading = anysyncx.ErrSpaceClosing
+
+type storeBuildMeta struct {
+	rec       techspace.SpaceIndexRecord
+	hasLookup bool
+	recFound  bool
+	closing   bool
+}
+
+type storeOnceOpts struct {
+	checkBuild      func() (storeBuildMeta, error)
+	build           func(spaceId string, meta storeBuildMeta) *spaceobjects.Store
+	failFastOffload bool
+}
+
 type Service struct {
 	app     *anysyncx.App
 	tsp     *techspace.Service
@@ -110,9 +128,11 @@ type Service struct {
 	// extTypes and modules carry through to every per-space Store
 	// created by storeFor — each type's handlers and each module's
 	// canonical collection are applied alongside the built-in catalog.
-	extTypes       []handler.Type
-	extCollections []handler.Collection
-	modules        []handler.Module
+	extTypes        []handler.Type
+	extCollections  []handler.Collection
+	modules         []handler.Module
+	datasetVersions map[string]int
+	sweeper         *spaceobjects.ReindexSweeper
 
 	// files/fetch/fstore/fqueue are the SDK-level byte-layer services
 	// behind every space's Files() surface. Set once by SetFiles right
@@ -137,6 +157,10 @@ type Service struct {
 	// (storeOnce), closed when the build ends: the store is published,
 	// or the build panicked (runBuild).
 	building map[string]chan struct{}
+	// offloading holds the done channel of each space offload in flight
+	// (OffloadSpace), closed once its CRDT collections and per-space DB
+	// sweep finishes so storeOnce never builds into a mid-sweep drop.
+	offloading map[string]chan struct{}
 	// techSpace is the restricted handle over the tech space, built on
 	// first Get(techSpaceId). One instance per process: its bundles
 	// API holds per-id install locks.
@@ -277,10 +301,12 @@ func New(app *anysyncx.App, tsp *techspace.Service, indexer space.Indexer, db an
 		extTypes:            extTypes,
 		extCollections:      extCollections,
 		modules:             modules,
+		sweeper:             spaceobjects.NewReindexSweeper(),
 		stores:              make(map[string]*spaceobjects.Store),
 		allocs:              make(map[string]*object.VersionAllocator),
 		gapSets:             make(map[string]*spaceobjects.GapSet),
 		building:            make(map[string]chan struct{}),
+		offloading:          make(map[string]chan struct{}),
 		derivations:         make(map[string]space.DeriveRequest),
 		spaceIndexIds:       make(map[string]string),
 		spaceIndexWatchers:  make(map[string]*spaceIndexWatcher),
@@ -344,6 +370,17 @@ func (s *Service) SetFiles(up *upload.Service, fe *fetch.Service, st *filestore.
 	s.files, s.fetch, s.fstore, s.fqueue = up, fe, st, q
 }
 
+// SetDatasetVersions configures runtime dataset version overrides before spaces load.
+func (s *Service) SetDatasetVersions(v map[string]int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(v) == 0 {
+		s.datasetVersions = nil
+		return
+	}
+	s.datasetVersions = maps.Clone(v)
+}
+
 // filesStore returns the local payload store (nil-safe accessor for
 // the Files surface).
 func (s *Service) filesStore() *filestore.Store { return s.fstore }
@@ -357,37 +394,89 @@ func (s *Service) storeFor(spaceId string) *spaceobjects.Store {
 	return s.storeOnce(spaceId, s.buildStore)
 }
 
+func (s *Service) storeForSync(ctx context.Context, spaceId string) (*spaceobjects.Store, error) {
+	return s.storeOnceCtx(ctx, spaceId, storeOnceOpts{
+		checkBuild:      func() (storeBuildMeta, error) { return s.checkSpaceStoreBuild(ctx, spaceId) },
+		build:           s.buildStoreWithMeta,
+		failFastOffload: true,
+	})
+}
+
 // storeOnce returns spaceId's Store, running build once on first
 // access. The build does DB work (the store constructor opens the
 // read-state collections, the applySeq backfill writes), so it runs
 // outside s.mu: one builder per space, callers for the same space
 // wait on its done channel (building), every other s.mu user
-// proceeds. The two teardown paths wait for a build in flight:
-// takeSpaceRuntime (awaitBuildLocked) before it acts on the map, so
-// an offload closes the store a build publishes; closeStores
-// (waitStoreBuilds) after its pass, so the builds in flight finish
-// their db work before Close returns. A store published while the
-// service is closing is closed before anyone sees it, with no
-// background work started: a sync message during app teardown
-// (callers dereference the result).
+// proceeds.
 func (s *Service) storeOnce(spaceId string, build func(spaceId string, closing bool) *spaceobjects.Store) *spaceobjects.Store {
+	st, _ := s.storeOnceCtx(context.Background(), spaceId, storeOnceOpts{
+		build: func(id string, meta storeBuildMeta) *spaceobjects.Store {
+			return build(id, meta.closing)
+		},
+	})
+	return st
+}
+
+func (s *Service) storeOnceCtx(ctx context.Context, spaceId string, opts storeOnceOpts) (*spaceobjects.Store, error) {
 	for {
+		if opts.failFastOffload {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		s.mu.Lock()
+		if opts.failFastOffload && (s.closing || s.offloading[spaceId] != nil) {
+			s.mu.Unlock()
+			return nil, errSpaceOffloading
+		}
+		if done, ok := s.offloading[spaceId]; ok {
+			s.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		if st, ok := s.stores[spaceId]; ok {
 			s.mu.Unlock()
-			return st
+			return st, nil
 		}
 		if done, ok := s.building[spaceId]; ok {
 			s.mu.Unlock()
-			<-done
-			continue
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		done := make(chan struct{})
 		s.building[spaceId] = done
 		closing := s.closing
 		s.mu.Unlock()
 
-		st := s.runBuild(spaceId, done, closing, build)
+		var meta storeBuildMeta
+		if opts.checkBuild != nil {
+			var buildErr error
+			if closing {
+				buildErr = errSpaceOffloading
+			} else {
+				meta, buildErr = opts.checkBuild()
+			}
+			if buildErr != nil {
+				s.mu.Lock()
+				delete(s.building, spaceId)
+				close(done)
+				s.mu.Unlock()
+				return nil, buildErr
+			}
+		}
+
+		meta.closing = closing
+		st := s.runBuild(spaceId, done, func() *spaceobjects.Store {
+			return opts.build(spaceId, meta)
+		})
 
 		s.mu.Lock()
 		closed := s.closing
@@ -402,7 +491,10 @@ func (s *Service) storeOnce(spaceId string, build func(spaceId string, closing b
 		close(done)
 		s.mu.Unlock()
 		if closed {
-			return st
+			if opts.failFastOffload {
+				return nil, errSpaceOffloading
+			}
+			return st, nil
 		}
 		// Converge any pending re-index in the background instead of waiting
 		// for every object to be opened (spaceobjects/reindex.go). No-op when
@@ -413,14 +505,14 @@ func (s *Service) storeOnce(spaceId string, build func(spaceId string, closing b
 		// Kick the drainer once so prior-session parked rows whose
 		// dependencies have since landed get picked up on first touch.
 		st.NotifyDrainer(types.DataVersionPair{})
-		return st
+		return st, nil
 	}
 }
 
 // runBuild runs build for spaceId. A panicking build drops its
 // building entry and closes done, so its waiters rebuild instead of
 // waiting forever; the panic propagates to the builder's caller.
-func (s *Service) runBuild(spaceId string, done chan struct{}, closing bool, build func(spaceId string, closing bool) *spaceobjects.Store) *spaceobjects.Store {
+func (s *Service) runBuild(spaceId string, done chan struct{}, build func() *spaceobjects.Store) *spaceobjects.Store {
 	built := false
 	defer func() {
 		if built {
@@ -431,9 +523,20 @@ func (s *Service) runBuild(spaceId string, done chan struct{}, closing bool, bui
 		close(done)
 		s.mu.Unlock()
 	}()
-	st := build(spaceId, closing)
+	st := build()
 	built = true
 	return st
+}
+
+// waitOffloads blocks until every space offload in flight at the call
+// has finished its collection sweep.
+func (s *Service) waitOffloads() {
+	s.mu.Lock()
+	offloading := slices.Collect(maps.Values(s.offloading))
+	s.mu.Unlock()
+	for _, done := range offloading {
+		<-done
+	}
 }
 
 // waitStoreBuilds blocks until every store build in flight at the call
@@ -466,21 +569,67 @@ func (s *Service) awaitBuildLocked(spaceId string) {
 	}
 }
 
+// awaitOffloadLocked returns once no offload of spaceId is in flight.
+// Called and returns with s.mu held; the lock is dropped while waiting.
+func (s *Service) awaitOffloadLocked(spaceId string) {
+	for {
+		done, ok := s.offloading[spaceId]
+		if !ok {
+			return
+		}
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
+}
+
 // buildStore constructs spaceId's Store and primes it. Runs outside
 // s.mu (storeOnce). closing hands back the store with only the global
 // gate set; storeOnce closes it on publish.
 func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
+	return s.buildStoreWithMeta(spaceId, storeBuildMeta{closing: closing})
+}
+
+func (s *Service) buildStoreWithMeta(spaceId string, meta storeBuildMeta) *spaceobjects.Store {
 	alloc := object.NewVersionAllocator("")
 	s.mu.Lock()
+	if s.allocs == nil {
+		s.allocs = make(map[string]*object.VersionAllocator)
+	}
 	s.allocs[spaceId] = alloc
+	dsVersions := s.datasetVersions
 	s.mu.Unlock()
-	st := spaceobjects.NewStore(s.app, s.db, s.app.AccountKeys().SignKey, spaceId, alloc, s.extTypes, s.extCollections, s.modules)
+	var (
+		selectiveTypes []string
+		signKey        crypto.PrivKey
+	)
+	if s.app != nil {
+		selectiveTypes = s.app.SelectiveTreeTypes()
+		if keys := s.app.AccountKeys(); keys != nil {
+			signKey = keys.SignKey
+		}
+	}
+	st := spaceobjects.NewStore(spaceobjects.StoreConfig{
+		App:             s.app,
+		DB:              s.db,
+		SignKey:         signKey,
+		SpaceId:         spaceId,
+		Alloc:           alloc,
+		ExtTypes:        s.extTypes,
+		ExtCollections:  s.extCollections,
+		Modules:         s.modules,
+		SelectiveTypes:  selectiveTypes,
+		Sweeper:         s.sweeper,
+		DatasetVersions: dsVersions,
+	})
 	st.SetGapSet(s.gapSetFor(spaceId))
 	// Account-wide gate: once the tech space carries a CRDT version
 	// above this SDK's, every synced write fails with
 	// space.ErrCRDTVersionNewer (techspace.Service.WriteGate).
-	st.SetGlobalGate(s.tsp.WriteGate)
-	if closing {
+	if s.tsp != nil {
+		st.SetGlobalGate(s.tsp.WriteGate)
+	}
+	if meta.closing {
 		return st
 	}
 	// Read-only gate on every user-authored synced write
@@ -488,8 +637,25 @@ func (s *Service) buildStore(spaceId string, closing bool) *spaceobjects.Store {
 	// store's lifetime — a key refresh tears the runtime down — so it
 	// seeds once here; ACL role changes (reader) are maintained
 	// event-driven by the per-space ACL mirror (mirrorWriteGate).
-	if rec, ok := s.tsp.Get(context.Background(), spaceId); ok && rec.GuestKey != "" {
-		st.SetWriteGateErr(space.ErrReadOnlySpace)
+	if s.tsp != nil {
+		var (
+			rec techspace.SpaceIndexRecord
+			ok  bool
+		)
+		if meta.hasLookup {
+			rec, ok = meta.rec, meta.recFound
+		} else {
+			rec, ok = s.tsp.Get(context.Background(), spaceId)
+		}
+		if ok && rec.GuestKey != "" {
+			st.SetWriteGateErr(space.ErrReadOnlySpace)
+		}
+	}
+	st.SetUpgradeHook(func() {
+		s.kickAclMirror(spaceId)
+	})
+	if err := st.InitUpgradeGate(context.Background()); err != nil {
+		storeLog.Warn("init upgrade gate failed", zap.String("spaceId", spaceId), zap.Error(err))
 	}
 	// A purged object's file leftovers (index entries, live file
 	// queries) clear with it.
@@ -533,6 +699,16 @@ func (s *Service) HandleForTest(spaceId string) space.Space {
 	return newSpace(spaceId, s.app, s.tsp, s.storeFor(spaceId), s)
 }
 
+// StoreForReadSync returns spaceId's Store for background read-state sync,
+// failing fast while spaceId is offloading or deleted so a late KV merge
+// never resurrects a dead space's Store after OffloadSpace releases its barrier.
+func (s *Service) StoreForReadSync(ctx context.Context, spaceId string) (*spaceobjects.Store, error) {
+	return s.storeForSync(ctx, spaceId)
+}
+
+// Sweeper returns the shared background ReindexSweeper across stores.
+func (s *Service) Sweeper() *spaceobjects.ReindexSweeper { return s.sweeper }
+
 // ApplyGapCount is the number of spaceId's objects with a stored
 // change that may be unapplied (spaceobjects.GapSet), 0 for a space
 // never loaded this session.
@@ -550,6 +726,9 @@ func (s *Service) ApplyGapCount(spaceId string) int {
 func (s *Service) gapSetFor(spaceId string) *spaceobjects.GapSet {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.gapSets == nil {
+		s.gapSets = make(map[string]*spaceobjects.GapSet)
+	}
 	g, ok := s.gapSets[spaceId]
 	if !ok {
 		g = spaceobjects.NewGapSet()
@@ -571,6 +750,58 @@ func (s *Service) peekStore(spaceId string) *spaceobjects.Store {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.stores[spaceId]
+}
+
+func (s *Service) kickAclMirror(spaceId string) {
+	s.mu.Lock()
+	w := s.aclMirrorWatchers[spaceId]
+	s.mu.Unlock()
+	if w != nil {
+		w.resetAndKick()
+	}
+}
+
+// ReconcileUpgradeFlags synchronizes device-local upgradeRequired flags on tech-space rows against persisted space:<id> _meta.uv marks at boot.
+func (s *Service) ReconcileUpgradeFlags(ctx context.Context) {
+	if s == nil || s.tsp == nil || s.db == nil {
+		return
+	}
+	recs, err := s.tsp.List(ctx)
+	if err != nil || len(recs) == 0 {
+		return
+	}
+	metaColl, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		for _, rec := range recs {
+			if rec.UpgradeRequired {
+				_, _ = s.tsp.SetUpgradeRequired(ctx, rec.Id, false)
+			}
+		}
+		return
+	}
+	if err != nil {
+		return
+	}
+	for _, rec := range recs {
+		if rec.IsDeleted() {
+			continue
+		}
+		storedUV, lerr := crdt.LoadSpaceUpgradeMarks(ctx, metaColl, rec.Id)
+		if lerr != nil {
+			continue
+		}
+		if !rec.UpgradeRequired && len(storedUV) == 0 {
+			continue
+		}
+		st := s.StoreFor(rec.Id)
+		if err := st.InitUpgradeGate(ctx); err != nil {
+			continue
+		}
+		want := st.UpgradeRequired()
+		if rec.UpgradeRequired != want {
+			_, _ = s.tsp.SetUpgradeRequired(ctx, rec.Id, want)
+		}
+	}
 }
 
 // SetOnSpaceBorn registers the successful-Create/Derive hook (see the
@@ -985,11 +1216,24 @@ func (s *Service) Get(ctx context.Context, spaceId string) (space.Space, error) 
 	// synced in, the storage did not. Build it from the seed — a bare
 	// load would wait for a node to pull it from.
 	if req, ok := s.derivation(spaceId); ok && !s.app.SpaceExists(spaceId) {
-		if _, err := s.loadDerived(ctx, req); err != nil {
-			return nil, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err)
+		if _, _, err := s.loadDerived(ctx, req); err != nil {
+			return nil, loadFailed(ctx, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err))
 		}
 	}
-	return s.load(ctx, spaceId)
+	sp, err := s.load(ctx, spaceId)
+	if err != nil {
+		return nil, loadFailed(ctx, err)
+	}
+	return sp, nil
+}
+
+// loadFailed marks a failed load in Get as space.ErrSpaceNotAvailable. A
+// cancelled caller and a newer CRDT version keep their own meaning.
+func loadFailed(ctx context.Context, err error) error {
+	if ctx.Err() != nil || errors.Is(err, space.ErrCRDTVersionNewer) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", space.ErrSpaceNotAvailable, err)
 }
 
 // techHandle returns the process-wide tech-space handle.
@@ -1184,23 +1428,28 @@ func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord
 			typ, parentSpaceId = hdr.SpaceType, hdr.ParentSpaceId
 		}
 	}
+	upgradeReq := r.UpgradeRequired
+	if st := s.peekStore(r.Id); st != nil && st.UpgradeRequired() {
+		upgradeReq = true
+	}
 	info := space.SpaceInfo{
-		Id:            r.Id,
-		Type:          typ,
-		SpaceType:     s.resolveSpaceType(peekCtx, r.Id, r.SpaceType),
-		AnySpaceType:  r.AnySpaceType,
-		Author:        author,
-		Name:          r.Name,
-		Description:   r.Description,
-		IconCID:       r.IconCID,
-		Status:        mapStatus(r.Type, r.LocalStatus, r.RemoteStatus),
-		OwnRole:       r.OwnRole,
-		Settings:      r.Settings,
-		PushKeys:      r.PushKeys,
-		Derived:       r.Derived,
-		P2PAdvertise:  r.P2PAdvertise,
-		ParentSpaceId: parentSpaceId,
-		Refusal:       r.Refusal,
+		Id:              r.Id,
+		Type:            typ,
+		SpaceType:       s.resolveSpaceType(peekCtx, r.Id, r.SpaceType),
+		AnySpaceType:    r.AnySpaceType,
+		Author:          author,
+		Name:            r.Name,
+		Description:     r.Description,
+		IconCID:         r.IconCID,
+		Status:          mapStatus(r.Type, r.LocalStatus, r.RemoteStatus),
+		OwnRole:         r.OwnRole,
+		Settings:        r.Settings,
+		PushKeys:        r.PushKeys,
+		Derived:         r.Derived,
+		P2PAdvertise:    r.P2PAdvertise,
+		UpgradeRequired: upgradeReq,
+		ParentSpaceId:   parentSpaceId,
+		Refusal:         r.Refusal,
 	}
 	// A 1-1 has no space-set name; show the friend's resolved profile from
 	// the identities directory (the row's name/icon stays as an out-of-band
@@ -1345,7 +1594,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.OneToOneDeletedStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark 1-1 deleted: %w", err)
 		}
-		s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadSpace(ctx, spaceId)
 		// No coordinator kick: a 1-1 is never node-deleted. Other devices
 		// offload via their own reconciler when the synced marker arrives.
 		return nil
@@ -1358,7 +1607,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.GuestDeletedRemoteStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark guest space deleted: %w", err)
 		}
-		s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadSpace(ctx, spaceId)
 		return nil
 	case ok && rec.Derived:
 		return space.ErrIsDerivedSpace
@@ -1391,7 +1640,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusDeleted); err != nil {
 		return fmt.Errorf("spaceimpl: mark deleted: %w", err)
 	}
-	s.OffloadSpace(ctx, spaceId)
+	_ = s.OffloadSpace(ctx, spaceId)
 	s.kickDeletionReconciler()
 	return nil
 }
@@ -1598,7 +1847,7 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	// Load (creating storage on first derive) BEFORE writing the active
 	// row — an active row without storage is a state Get heals only
 	// while this process knows the seed (see activateOneToOne).
-	spaceId, err := s.loadDerived(ctx, req)
+	spaceId, created, err := s.loadDerived(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1629,32 +1878,33 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	}
 	sp := newSpace(spaceId, s.app, s.tsp, store, s)
 	s.goSeed(sp)
-	s.spaceBorn(spaceId)
+	if created {
+		s.spaceBorn(spaceId)
+	}
 	return sp, nil
 }
 
-// loadDerived loads the space req derives and returns its id. A device
-// with no storage for it builds the storage from the seed; no node is
-// asked.
-func (s *Service) loadDerived(ctx context.Context, req space.DeriveRequest) (string, error) {
+// loadDerived loads the space req derives and returns its id and whether storage was newly created.
+func (s *Service) loadDerived(ctx context.Context, req space.DeriveRequest) (spaceId string, created bool, err error) {
 	keys := s.app.AccountKeys()
 	if keys == nil {
-		return "", errors.New("spaceimpl: anysyncx app has no account keys")
+		return "", false, errors.New("spaceimpl: anysyncx app has no account keys")
 	}
 	storageCreate, err := spacepayloads.StoragePayloadForSpaceDeriveV1(s.derivePayload(keys, req))
 	if err != nil {
-		return "", fmt.Errorf("spaceimpl: derive: %w", err)
+		return "", false, fmt.Errorf("spaceimpl: derive: %w", err)
 	}
-	spaceId := storageCreate.SpaceHeaderWithId.Id
+	spaceId = storageCreate.SpaceHeaderWithId.Id
+	existed := s.app.SpaceExists(spaceId)
 	s.rememberDerivation(spaceId, req)
 	// Storage creation rides the GetSpace cache load (see
 	// ctxWithCreatePayload): derived ids are deterministic, so an
 	// out-of-band exists-check + create here would let two concurrent
 	// loads of the same seed race the storage create.
 	if _, err := s.app.GetSpaceCreating(ctxWithCreatePayload(ctx, storageCreate), spaceId); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return spaceId, nil
+	return spaceId, !existed, nil
 }
 
 // rememberDerivation records the request spaceId derives from.
@@ -2010,21 +2260,19 @@ func deriveOneToOneId(mySignKey crypto.PrivKey, peerPub crypto.PubKey) (string, 
 	return payload.SpaceHeaderWithId.Id, nil
 }
 
-// ErrJoinPending is returned by Join after a RequestToJoin invite was
-// successfully posted but the owner has not yet accepted. Wraps the
-// public space.ErrJoinPending for errors.Is.
+// ErrJoinPending wraps the public space.ErrJoinPending for errors.Is.
 var ErrJoinPending = fmt.Errorf("spaceimpl: %w", space.ErrJoinPending)
 
-// Join sends a join request via the invite. v1 only supports
-// RequestToJoin invites — AnyoneCanJoin is deferred until any-sync
-// ships v2 of that invite type.
-//
-// Behavior: decode invite, send RequestJoin RPC to the network, write
-// a tech-space record with LocalStatus=Joining. Returns
-// (nil, ErrJoinPending) on success — the joiner doesn't yet have
-// local space storage; that lands after the owner accepts and the
-// space syncs down. Callers poll Service.List for the status flip
-// to StatusActive.
+// goneInviteRow reports a row whose gone invite is settled on the network
+// ACL: active (a member asking again) or joining (accepted elsewhere).
+func goneInviteRow(rec techspace.SpaceIndexRecord) bool {
+	st := mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus)
+	return st == space.StatusActive || st == space.StatusJoining
+}
+
+// Join implements space.Service.Join. v1 only supports RequestToJoin
+// invites — AnyoneCanJoin is deferred until any-sync ships v2 of that
+// invite type.
 func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space, error) {
 	if req.Invite == "" {
 		return nil, errors.New("spaceimpl: Join: Invite required")
@@ -2074,23 +2322,51 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 	})
 	if err != nil {
 		// The record builder refuses a request from an identity the ACL
-		// already grants permissions: the account became a member by
-		// another route — accepted after a join from another device, or
-		// added directly — while this device's row still reads ended or
-		// pending. Nothing watches the ACL of an unloaded space, so this
-		// is the moment to notice: the account is a member, so the space
-		// loads now and the row flips to active after the load — no
-		// request, no waiter, and no synced "joining" that would briefly
-		// misreport a member on the account's other devices. An active
-		// row keeps the error — it is a member asking to join again.
-		if !errors.Is(err, list.ErrInsufficientPermissions) || !exists ||
-			mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+		// already grants permissions, but checks the invite first: for a
+		// gone invite one more snapshot says whether the account is a
+		// member. Decided by the network ACL, never the device's mirror
+		// (stale for a member removed offline). Only active and joining rows
+		// take it: the ACL also grants a direct add, a 1-1, and an ended join
+		// the owner later added directly, which a gone invite never accepts.
+		member := errors.Is(err, list.ErrInsufficientPermissions)
+		if !member && exists && goneInviteRow(rec) && errors.Is(err, list.ErrNoSuchInvite) {
+			res := s.resolveJoin(ctx, inv.SpaceId)
+			if res.err != nil {
+				return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+			}
+			member = res.granted
+		}
+		if !member || !exists {
 			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
 		}
+		// An active row is a member asking again.
+		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
+		// Any other row: the account became a member by another route —
+		// accepted after a join from another device, or added directly —
+		// while this device's row still reads ended or pending. Nothing
+		// watches the ACL of an unloaded space, so this is the moment to
+		// notice: the space loads now and the row flips to active after the
+		// load — no request, no waiter, and no synced "joining" that would
+		// briefly misreport a member on the account's other devices.
 		s.clearLegacyJoinMarker(ctx, rec)
 		s.stopJoinWaiter(inv.SpaceId)
 		s.startJoinLoad(inv.SpaceId)
 		return nil, ErrJoinPending
+	}
+	// Nothing posted for an active row: the node that answered lists our
+	// request. A member (the node is behind the accept) is not demoted to
+	// joining; otherwise the request stands and the row records it below.
+	if aclHeadId == "" && exists && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
+		res := s.resolveJoin(ctx, inv.SpaceId)
+		if res.err != nil {
+			return nil, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+		}
+		if res.granted {
+			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
+		aclHeadId = res.head
 	}
 	// Record the pending join in the tech space — SYNCED, so every
 	// device of the account reads the row as joining: List shows
@@ -2329,10 +2605,16 @@ func (s *Service) JoinGuest(ctx context.Context, invite string) (space.Space, er
 		rejoin := rec.GuestKey != "" && rec.RemoteStatus == techspace.GuestDeletedRemoteStatus &&
 			rec.LocalStatus != techspace.StatusDeleted
 		if rec.IsDeleted() && !rejoin {
-			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q was deleted on this account (tombstones are sticky)", inv.SpaceId)
+			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q was deleted on this account (tombstones are sticky): %w",
+				inv.SpaceId, space.ErrSpaceDeleted)
 		}
 		if rec.GuestKey == "" {
-			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q is already tracked by this account — guest access would demote it", inv.SpaceId)
+			if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusJoining {
+				return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q has a member join request pending on this account: %w",
+					inv.SpaceId, space.ErrJoinPending)
+			}
+			return nil, fmt.Errorf("spaceimpl: JoinGuest: space %q is already tracked by this account — guest access would demote it: %w",
+				inv.SpaceId, space.ErrAlreadyMember)
 		}
 		// Guest row already exists (another device joined, a prior
 		// attempt, or a guestDeleted row being re-added) — refresh the
@@ -2346,7 +2628,9 @@ func (s *Service) JoinGuest(ctx context.Context, invite string) (space.Space, er
 			// objects/trees) still signs and decrypts as the old
 			// identity; tear it all down so the next load rebuilds with
 			// the fresh key. Disk state stays.
-			s.closeSpaceRuntime(ctx, inv.SpaceId)
+			if err := s.closeSpaceRuntime(ctx, inv.SpaceId); err != nil {
+				return nil, fmt.Errorf("spaceimpl: JoinGuest: reset runtime: %w", err)
+			}
 		}
 		if rejoin {
 			// Un-delete AFTER the loading marker is durable, mirroring
@@ -2533,6 +2817,7 @@ func (s *Service) Close(_ context.Context) error {
 	s.stopJoinWaiters()
 	s.watchers.stopAll()
 	s.closeStores()
+	_ = s.sweeper.Close()
 	return nil
 }
 
@@ -2548,10 +2833,7 @@ func (s *Service) Close(_ context.Context) error {
 // in-flight applies.
 func (s *Service) closeStores() {
 	s.mu.Lock()
-	stores := make(map[string]*spaceobjects.Store, len(s.stores))
-	for id, st := range s.stores {
-		stores[id] = st
-	}
+	stores := maps.Clone(s.stores)
 	s.mu.Unlock()
 	var wg sync.WaitGroup
 	for id, st := range stores {
@@ -2564,6 +2846,7 @@ func (s *Service) closeStores() {
 		}()
 	}
 	wg.Wait()
+	s.waitOffloads()
 	s.waitStoreBuilds()
 }
 
@@ -2616,6 +2899,57 @@ func (s *Service) KickProfiles() {
 // owns its own one-tree index) and regular spaces (which route
 // through their per-space Store).
 
+func (s *Service) isClosing() bool {
+	s.mu.Lock()
+	closing := s.closing
+	s.mu.Unlock()
+	return closing
+}
+
+func (s *Service) isClosingOrOffloading(spaceId string) bool {
+	s.mu.Lock()
+	busy := s.closing || s.offloading[spaceId] != nil
+	s.mu.Unlock()
+	return busy
+}
+
+func (s *Service) checkSpaceStoreBuild(ctx context.Context, spaceId string) (storeBuildMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return storeBuildMeta{}, err
+	}
+	if s.isClosingOrOffloading(spaceId) {
+		return storeBuildMeta{}, errSpaceOffloading
+	}
+	if s.app != nil && !s.app.SpaceExists(spaceId) {
+		return storeBuildMeta{}, errSpaceOffloading
+	}
+	if s.tsp != nil && spaceId != s.tsp.SpaceId() {
+		rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+		if err != nil {
+			if ctx.Err() != nil {
+				return storeBuildMeta{}, ctx.Err()
+			}
+			return storeBuildMeta{}, err
+		}
+		if ok && rec.IsDeleted() && !rec.JoinEnded() {
+			return storeBuildMeta{}, errSpaceOffloading
+		}
+		return storeBuildMeta{rec: rec, hasLookup: true, recFound: ok}, nil
+	}
+	return storeBuildMeta{}, nil
+}
+
+func (s *Service) canRetryClosedStore(ctx context.Context, spaceId string, prev *spaceobjects.Store) (*spaceobjects.Store, bool) {
+	if _, err := s.checkSpaceStoreBuild(ctx, spaceId); err != nil {
+		return nil, false
+	}
+	next, err := s.storeForSync(ctx, spaceId)
+	if err != nil || next == nil {
+		return nil, false
+	}
+	return next, next != prev
+}
+
 // GetTree resolves a tree by (spaceId, treeId). Tech-space lookups
 // route to techspace.Service; everything else loads via the
 // per-space Store, which builds the listener-bound *object.Object
@@ -2624,8 +2958,16 @@ func (s *Service) GetTree(ctx context.Context, spaceId, treeId string) (objecttr
 	if spaceId == s.tsp.SpaceId() {
 		return s.tsp.GetTree(ctx, spaceId, treeId)
 	}
-	store := s.storeFor(spaceId)
+	store, err := s.storeForSync(ctx, spaceId)
+	if err != nil {
+		return nil, err
+	}
 	obj, err := store.Get(ctx, treeId)
+	if errors.Is(err, ocache.ErrClosed) {
+		if next, ok := s.canRetryClosedStore(ctx, spaceId, store); ok {
+			obj, err = next.Get(ctx, treeId)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2641,7 +2983,11 @@ func (s *Service) HasTree(ctx context.Context, spaceId, treeId string) (bool, er
 	if spaceId == s.tsp.SpaceId() {
 		return s.tsp.HasTree(ctx, spaceId, treeId)
 	}
-	return s.storeFor(spaceId).HasTree(ctx, treeId)
+	store, err := s.storeForSync(ctx, spaceId)
+	if err != nil {
+		return false, err
+	}
+	return store.HasTree(ctx, treeId)
 }
 
 // PutTree binds a remote-delivered tree payload. Tech-space's
@@ -2651,7 +2997,10 @@ func (s *Service) PutTree(ctx context.Context, spaceId string, payload treestora
 	if spaceId == s.tsp.SpaceId() {
 		return s.tsp.PutTree(ctx, spaceId, payload)
 	}
-	store := s.storeFor(spaceId)
+	store, err := s.storeForSync(ctx, spaceId)
+	if err != nil {
+		return err
+	}
 	if _, err := store.PutTreeFromPayload(ctx, payload); err != nil {
 		return err
 	}
@@ -2668,7 +3017,11 @@ func (s *Service) MarkTreeDeleted(ctx context.Context, spaceId, treeId string) e
 	if spaceId == s.tsp.SpaceId() {
 		return s.tsp.MarkTreeDeleted(ctx, spaceId, treeId)
 	}
-	return s.storeFor(spaceId).MarkTreeDeleted(ctx, treeId)
+	store, err := s.storeForSync(ctx, spaceId)
+	if err != nil {
+		return err
+	}
+	return store.MarkTreeDeleted(ctx, treeId)
 }
 
 // DeleteTree performs the per-tree cleanup the deletion-manager
@@ -2679,7 +3032,11 @@ func (s *Service) DeleteTree(ctx context.Context, spaceId, treeId string) error 
 	if spaceId == s.tsp.SpaceId() {
 		return s.tsp.DeleteTree(ctx, spaceId, treeId)
 	}
-	return s.storeFor(spaceId).DeleteTree(ctx, treeId)
+	store, err := s.storeForSync(ctx, spaceId)
+	if err != nil {
+		return err
+	}
+	return store.DeleteTree(ctx, treeId)
 }
 
 // ShouldPullTree is the selective-sync pull decision for a
@@ -2691,7 +3048,11 @@ func (s *Service) ShouldPullTree(ctx context.Context, spaceId, treeId string, ro
 	if spaceId == s.tsp.SpaceId() {
 		return true
 	}
-	return s.storeFor(spaceId).ShouldPullTree(ctx, treeId, root, heads)
+	store, err := s.storeForSync(ctx, spaceId)
+	if err != nil {
+		return false
+	}
+	return store.ShouldPullTree(ctx, treeId, root, heads)
 }
 
 // PullFirst lists the trees a sync round handles before the rest, in a

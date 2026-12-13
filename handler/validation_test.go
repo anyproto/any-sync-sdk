@@ -27,6 +27,7 @@ func TestClassifyValidation_PerReason(t *testing.T) {
 		{properties.ReasonKindMismatch, handler.ReasonKindMismatch, handler.ErrValidationKindMismatch},
 		{properties.ReasonReservedCarrier, handler.ReasonReservedCarrier, handler.ErrValidationReservedCarrier},
 		{properties.ReasonMetaType, handler.ReasonMetaType, handler.ErrValidationMetaType},
+		{properties.ReasonTooManyCollections, handler.ReasonTooManyCollections, handler.ErrValidationTooManyCollections},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.want), func(t *testing.T) {

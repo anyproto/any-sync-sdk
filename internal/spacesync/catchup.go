@@ -29,6 +29,7 @@ package spacesync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -39,19 +40,16 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 )
 
-// Run executes one catch-up pass for spaceId. Best-effort by design:
+// Run executes one catch-up pass for store's space. Best-effort by design:
 // per-tree load failures are tolerated (caller logs), and the space
 // watermark is advanced as long as the head-store snapshot read and
-// iteration succeed. Returning an error means the snapshot itself
-// could not be established; the watermark stays at the prior value so
-// the next boot retries.
-//
-// Cost: one any-store read for the SDK watermark, one any-sync
-// MaxLastAddSeq read, and a filtered IterateEntries that only yields
-// trees with LastAddSeq > sdkSeq (any-sync v0.12.4+ pushes the filter
-// down via IterOpts.MinLastAddSeq). For a steady-state restart with no
-// missed changes, this is two cheap reads and the function returns.
-func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store, spaceId string) error {
+// iteration succeed. Steady-state restart with no missed changes costs two
+// point reads and returns.
+func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
+	if store == nil {
+		return errors.New("spacesync: nil store")
+	}
+	spaceId := store.SpaceId()
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {
 		return fmt.Errorf("spacesync: open _meta: %w", err)
@@ -67,6 +65,7 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	}
 	storage := handle.Inner().Storage()
 	hs := storage.HeadStorage()
+	settingsId := storage.StateStorage().SettingsId()
 
 	// Snapshot the head-store max BEFORE iterating so any changes that
 	// land mid-pass don't get marked as caught-up. They flow in via
@@ -86,7 +85,7 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	// network-backed BuildTree).
 	var toLoad []string
 	iterErr := hs.IterateEntries(ctx, headstorage.IterOpts{MinLastAddSeq: sdkSeq}, func(e headstorage.HeadsEntry) (bool, error) {
-		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted {
+		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted || e.Id == settingsId {
 			return true, nil
 		}
 		toLoad = append(toLoad, e.Id)
@@ -97,6 +96,9 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	}
 
 	for _, id := range toLoad {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		// Selective mode: skip-marked trees exist only as heads-only
 		// stubs — there is nothing to restore, and Get would fire a
 		// pointless remote probe.
@@ -119,6 +121,7 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 		// concurrently with user reads. Holders must tolerate a
 		// closed handle and re-Get, as they already must for GC.
 		if _, err := store.Get(ctx, id); err == nil {
+			store.Release(id)
 			store.Drop(id)
 		}
 	}

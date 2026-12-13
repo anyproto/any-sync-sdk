@@ -75,8 +75,8 @@ type CreateObjectOpts struct {
 	// object has exactly one type (ErrTypeRequired otherwise). A meta
 	// id is refused (ErrMetaType).
 	Type string
-	// Collections are the collections the object is filed under at
-	// birth (`any.collections`). Optional.
+	// Collections are the direct collections the object is filed under at
+	// birth (`any.directCollections`; ancestors expand into `any.collections`). Optional.
 	Collections []string
 
 	// InitialProperties seeds base-scope property values. Keyed by

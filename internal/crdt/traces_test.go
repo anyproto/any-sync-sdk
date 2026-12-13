@@ -3,6 +3,7 @@ package crdt
 import (
 	"testing"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -355,4 +356,116 @@ func TestTraces_StickyTombstoneUpsertLowersAndStamps(t *testing.T) {
 	tr := readTraces(rec)
 	assert.Equal(t, []string{"upsert-trace"}, tr["v1"])
 	assert.Equal(t, []string{"delete-trace"}, tr["v5"])
+}
+
+func TestTraces_LocalAndInjectedDoNotTouchTraces(t *testing.T) {
+	db, err := anystore.Open(ctx, ":memory:", &anystore.Config{InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ctrl, err := NewController(ctx, "obj1", db, HandlerReg{
+		Name:    testDS,
+		Handler: DefaultHandler{},
+		Schema:  corpusNotesSchema,
+	})
+	require.NoError(t, err)
+	arena := &anyenc.Arena{}
+
+	synced := Change{
+		ObjectId:    "obj1",
+		Dataset:     testDS,
+		VersionId:   "!!#,",
+		DataVersion: testDataVersion,
+		TraceIds:    []string{"synced-trace"},
+		Records: []RecordChange{{
+			Id:     "r1",
+			Upsert: true,
+			Ops:    []Op{{Type: OpSet, Path: []string{"a"}, Payload: arena.NewString("hello")}},
+		}},
+	}
+	require.NoError(t, ctrl.ApplyChange(ctx, synced))
+
+	// Local write sharing the exact same lexid "!!#," must neither delete
+	// synced-trace nor write its own trace onto _traces.
+	local := Change{
+		ObjectId:    "obj1",
+		Dataset:     testDS,
+		Route:       RouteLocal,
+		VersionId:   "!!#,",
+		DataVersion: testDataVersion,
+		Records: []RecordChange{{
+			Id:  "r1",
+			Ops: []Op{{Type: OpSet, Path: []string{"l"}, Payload: arena.NewString("pin")}},
+		}},
+	}
+	require.NoError(t, ctrl.ApplyChange(ctx, local))
+
+	localTraced := local
+	localTraced.VersionId = "!!$5"
+	localTraced.TraceIds = []string{"local-trace"}
+	require.NoError(t, ctrl.ApplyChange(ctx, localTraced))
+
+	injected := Change{
+		ObjectId:    "obj1",
+		Dataset:     testDS,
+		Route:       RouteInjected,
+		VersionId:   "!!#,",
+		DataVersion: testDataVersion,
+		TraceIds:    []string{"injected-trace"},
+		Records: []RecordChange{{
+			Id:  "r1",
+			Ops: []Op{{Type: OpSet, Path: []string{"acc"}, Payload: arena.NewString("acct-val")}},
+		}},
+	}
+	require.NoError(t, ctrl.ApplyChange(ctx, injected))
+
+	rec := ctrl.Get(ctx, testDS, "r1")
+	require.NotNil(t, rec)
+	tr := readTraces(rec)
+	assert.Equal(t, map[string][]string{"!!#,": {"synced-trace"}}, tr)
+}
+
+func TestTraces_UntracedFastPathZeroAllocs(t *testing.T) {
+	arena := &anyenc.Arena{}
+	rec := newRecord(arena, "r1", "v1")
+	SetRecordVersion(arena, rec, "v1", "name")
+	rec.Set("name", arena.NewString("Alice"))
+	ch := Change{VersionId: "v1"}
+	allocs := testing.AllocsPerRun(100, func() {
+		updateTraces(arena, rec, ch)
+	})
+	assert.Equal(t, 0.0, allocs)
+}
+
+func TestTraces_TiedVersionTombstoneConvergence(t *testing.T) {
+	arena := &anyenc.Arena{}
+	del := Change{
+		ObjectId:    "obj1",
+		Dataset:     testDS,
+		VersionId:   "!!m",
+		DataVersion: testDataVersion,
+		TraceIds:    []string{"del-trace"},
+		Records:     []RecordChange{{Id: "r1", Ops: []Op{{Type: OpDelete}}}},
+	}
+	ups := Change{
+		ObjectId:    "obj1",
+		Dataset:     testDS,
+		VersionId:   "!!m",
+		DataVersion: testDataVersion,
+		Records: []RecordChange{{
+			Id:     "r1",
+			Upsert: true,
+			Ops:    []Op{{Type: OpSet, Path: []string{"name"}, Payload: arena.NewString("x")}},
+		}},
+	}
+
+	c1 := newTestController(t)
+	require.NoError(t, c1.ApplyChange(ctx, del))
+	require.NoError(t, c1.ApplyChange(ctx, ups))
+
+	c2 := newTestController(t)
+	require.NoError(t, c2.ApplyChange(ctx, ups))
+	require.NoError(t, c2.ApplyChange(ctx, del))
+
+	assert.Equal(t, map[string][]string{"!!m": {"del-trace"}}, readTraces(c1.Get(ctx, testDS, "r1")))
+	assert.Equal(t, readTraces(c1.Get(ctx, testDS, "r1")), readTraces(c2.Get(ctx, testDS, "r1")))
 }

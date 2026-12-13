@@ -1,0 +1,9 @@
+[
+  {"d": "blocks", "r": "r1", "p": ["pinned"], "v": true},
+  {"d": "objects", "r": "obj1", "p": ["typeA", "pLocal"], "v": 7},
+  {"d": "blocks", "r": "r2", "p": ["meta"], "v": {"k": "v", "n": [1, 2.5], "o": {"x": null}}},
+  {"d": "blocks", "r": "r3", "p": [], "v": "s"},
+  {"d": "blocks", "r": "r4", "p": ["blob"], "v": {"$binary": "AAEC/w=="}},
+  {"d": "blocks", "r": "r5", "p": ["f"], "v": false},
+  {"d": "", "r": "", "p": [""], "v": 0}
+]

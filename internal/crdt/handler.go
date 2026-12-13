@@ -104,6 +104,8 @@ type ChangeCtx struct {
 type Sibling struct {
 	Dataset string
 	Record  RecordChange
+	// Once deduplicates this sibling by (Dataset, Record.Id) across the whole Change.
+	Once bool
 }
 
 // Sink collects same-record derived ops and cross-dataset sibling writes
@@ -114,8 +116,9 @@ type Sibling struct {
 // reads/writes); sibling writes execute as separate UpsertIds in the same
 // transaction after the outer Modify returns.
 type Sink struct {
-	derived []Op
-	sibling []Sibling
+	derived  []Op
+	sibling  []Sibling
+	rejected []OpRejection
 }
 
 // Derive queues an op to apply on the same record, in the same Modify
@@ -142,7 +145,32 @@ func (s *Sink) Project(dataset string, rec RecordChange) {
 	s.sibling = append(s.sibling, Sibling{Dataset: dataset, Record: rec})
 }
 
-// reset clears both slices for pool reuse without releasing capacity.
+// ProjectOnce queues rec unless a sibling for the same dataset and record id was already queued in this Change.
+func (s *Sink) ProjectOnce(dataset string, rec RecordChange) {
+	for i := range s.sibling {
+		if s.sibling[i].Dataset == dataset && s.sibling[i].Record.Id == rec.Id {
+			return
+		}
+	}
+	s.sibling = append(s.sibling, Sibling{Dataset: dataset, Record: rec, Once: true})
+}
+
+// HasProjectedOnce reports whether a Once sibling for dataset is already queued in this Sink.
+func (s *Sink) HasProjectedOnce(dataset string) bool {
+	for i := range s.sibling {
+		if s.sibling[i].Once && s.sibling[i].Dataset == dataset {
+			return true
+		}
+	}
+	return false
+}
+
+// RejectOp records a per-op rejection during BeforeCreate while allowing remaining ops on the record to apply.
+func (s *Sink) RejectOp(opIndex int, err error) {
+	s.rejected = append(s.rejected, OpRejection{OpIndex: opIndex, Err: err})
+}
+
+// reset clears slices for pool reuse without releasing capacity.
 func (s *Sink) reset() {
 	for i := range s.derived {
 		s.derived[i] = Op{}
@@ -152,6 +180,10 @@ func (s *Sink) reset() {
 		s.sibling[i] = Sibling{}
 	}
 	s.sibling = s.sibling[:0]
+	for i := range s.rejected {
+		s.rejected[i] = OpRejection{}
+	}
+	s.rejected = s.rejected[:0]
 }
 
 // Handler is the lifecycle behavior for one dataset. Hooks fire inside
@@ -175,17 +207,24 @@ type Handler interface {
 	Init(ctx context.Context) error
 
 	BeforeCreate(ctx *ChangeCtx, rec *RecordChange, sink *Sink) error
+	// BeforeModify may run more than once for a multi-field op (combined probe, then per-key salvage on rejection), so implementations must be pure or write sink idempotently.
 	BeforeModify(ctx *ChangeCtx, rec *RecordChange, op *Op, sink *Sink) error
 	BeforeDelete(ctx *ChangeCtx, rec *RecordChange, sink *Sink) error
+}
+
+// TombstoneAbsorber is an optional Handler hook invoked when a synced RecordChange
+// is absorbed by an existing tombstone. Only Sink.Project / Sink.ProjectOnce is
+// honored; the tombstone itself stays immutable.
+type TombstoneAbsorber interface {
+	OnTombstoneAbsorbed(ctx *ChangeCtx, rec *RecordChange, sink *Sink)
 }
 
 // ObjectStamper is an optional interface for the handler of a SHARED
 // dataset (row id = ObjectId, see SharedCollections). StampObject runs
 // once per applied synced change on any OTHER dataset of the same
-// object — inside the apply tx, after the change's records landed, and
-// only when the change wrote something: a record materialized, an op
-// applied, or a tombstone was written (a fully rejected change stamps
-// nothing, matching the handler's own BeforeModify gate). Ops queued
+// object — inside the apply tx, after the change's records ran, and
+// whenever at least one record created, deleted, or had an op accepted
+// by BeforeModify (a fully rejected change stamps nothing). Ops queued
 // on sink via Derive/DeriveOnce are applied to the object's row in the
 // stamper's dataset with the triggering change's VersionId, so the row
 // carries the "object changed" marks (modifiedAt / modifiedBy) that
@@ -205,6 +244,12 @@ type ObjectStamper interface {
 	StampObject(ctx *ChangeCtx, sink *Sink)
 }
 
+// ChangeNormalizer rewrites a copy of ch when ch.OriginalFormatVersion < HandlerReg.FormatVersion.
+type ChangeNormalizer func(ch *Change) (Change, bool)
+
+// RecordFinalizer recomputes derived fields on a live record before _ver compaction and PostDoc capture.
+type RecordFinalizer func(a *anyenc.Arena, doc *anyenc.Value) []LandedOp
+
 // HandlerReg binds a dataset name to its handler behavior and the
 // metadata the Controller needs: the handler Version (persisted in _meta
 // for re-index decisions; defaults to 1) and any indexes to ensure on the
@@ -212,15 +257,35 @@ type ObjectStamper interface {
 // write-time concern owned by the caller (it stamps Change.DataVersion),
 // not the Controller — so it lives on the public handler.Dataset, not here.
 type HandlerReg struct {
-	Name    string
-	Version int
 	Handler Handler
-	Indexes []anystore.IndexInfo
+
+	// ReadTracking opts the dataset into read/unread tracking; nil =
+	// untracked. See readtracking.go.
+	ReadTracking *ReadTracking
+
+	// NormalizeChange rewrites a copy of ch when ch.OriginalFormatVersion < FormatVersion.
+	NormalizeChange ChangeNormalizer
+
+	// FinalizeRecord updates derived fields on live rows before _ver compaction and PostDoc capture.
+	FinalizeRecord RecordFinalizer
+
+	Name string
+
 	// PruneIndexPrefix, when set, makes Indexes the whole set under
 	// that name prefix: opening the dataset's per-object collection
 	// drops any other index named under it. For a dataset whose indexes
 	// are declared at runtime and can be removed.
 	PruneIndexPrefix string
+
+	// SchemaRev is an opaque fingerprint of the registered schema for
+	// runtime-defined datasets. The store compares a resident
+	// controller's rev against the current catalog rev to detect stale
+	// registrations (a field added/removed after construction) and
+	// evict lazily. Empty for static registrations.
+	SchemaRev string
+
+	Indexes []anystore.IndexInfo
+
 	// Schema is the dataset's required, JSON-Schema-compatible field
 	// declaration. Each field carries a class (Scope: synced/derived/
 	// local/account) the apply path enforces: derived fields are
@@ -229,19 +294,15 @@ type HandlerReg struct {
 	// the per-type `objects` namespace) set Schema.Dynamic.
 	Schema schema.Dataset
 
+	Version       int
+	FormatVersion int
+
 	// Keyed marks a dataset whose records from every object of a space
 	// live in one collection, supplied pre-opened through
 	// SharedCollections. A record is stored under the document id
 	// `<objectId>/<recordId>` and stamped with ObjectIdField; handlers
 	// keep seeing the record id the change carries.
 	Keyed bool
-
-	// SchemaRev is an opaque fingerprint of the registered schema for
-	// runtime-defined datasets. The store compares a resident
-	// controller's rev against the current catalog rev to detect stale
-	// registrations (a field added/removed after construction) and
-	// evict lazily. Empty for static registrations.
-	SchemaRev string
 
 	// DynamicScopeByKey marks a Dynamic dataset whose UNDECLARED field
 	// heads carry per-key scopes owned by the dataset's own layer (the
@@ -252,10 +313,6 @@ type HandlerReg struct {
 	// direction check is skipped for undeclared heads; DECLARED fields
 	// (e.g. the derived author/createdAt/spaceId) stay fully enforced.
 	DynamicScopeByKey bool
-
-	// ReadTracking opts the dataset into read/unread tracking; nil =
-	// untracked. See readtracking.go.
-	ReadTracking *ReadTracking
 
 	// DisableFilteredReplay opts the dataset out of the record-filtered
 	// history fast path (docs/version-history-proposal.md §4.2). The
@@ -272,6 +329,11 @@ type HandlerReg struct {
 	// DAG changes still retain everything — flipping the flag later
 	// just requires a backfill.
 	SkipHistory bool
+
+	// PreserveDataVersion keeps non-schema-ref Change.DataVersion ("v") on
+	// the wire so pre-v3 SDKs (which reject empty DataVersion before handler
+	// hooks) can decode and apply mixed-version barrier records.
+	PreserveDataVersion bool
 }
 
 // LocalPreValidator is an optional interface a Handler may implement

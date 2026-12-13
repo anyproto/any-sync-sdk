@@ -88,8 +88,8 @@ func (d *drainer) loop() {
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			// Per-row failures stay inside Drain (continue policy).
-			// Anything else is dropped; the next Notify will retry.
+			// Per-object failures halt that object's remaining parked rows in Drain
+			// while other objects proceed; the next Notify retries.
 		}
 	}
 }

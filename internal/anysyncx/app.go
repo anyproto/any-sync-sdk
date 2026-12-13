@@ -2,8 +2,10 @@ package anysyncx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +26,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/inboxclient"
 	"github.com/anyproto/any-sync/coordinator/nodeconfsource"
 	"github.com/anyproto/any-sync/coordinator/subscribeclient"
+	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/server"
@@ -121,9 +124,9 @@ type App struct {
 	// tree-type allowlist. Empty = sync and materialize everything.
 	selectiveTreeTypes []string
 
-	// headless is cfg.Headless — embedded-backend mode. The flag itself
-	// only gates boot behavior in sdk.Open and the tech space's
-	// local-only marking; the enforcement lives in localOnly.
+	// headless is cfg.Headless — embedded-backend mode. Gates boot
+	// behavior in sdk.Open, the tech space's local-only marking, and
+	// skipping user-inbox components (subscribeclient/inboxclient).
 	headless bool
 
 	// localOnly pins spaces to this device — no node subscribe, no
@@ -306,8 +309,15 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	})
 
 	cred := newCredentialProvider(localOnly)
+	// Sync status hears of every pool connection opening or closing
+	// (peerservice and pool find the observer at Init) and of a global
+	// peer the peer store stops hiding.
+	syncStatus := syncstatus.NewService()
+	statusBook.SetOnEnable(func(string) { syncStatus.PresenceChanged() })
+	presence := &presenceObserver{status: syncStatus}
 	a := new(app.App)
 	a.Register(cfgAdapter).
+		Register(peerobserver.New(presence)).
 		Register(accountAdapter).
 		Register(debugstat.New()).
 		Register(cred).
@@ -316,7 +326,10 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(nodeconf.New()).
 		Register(secureservice.New())
 	registerTransports(a, globalEnabled)
-	inbox := inboxclient.New()
+	var inbox inboxclient.InboxClient
+	if !cfg.Headless {
+		inbox = inboxclient.New()
+	}
 	a.Register(peerservice.New()).
 		Register(server.New()).
 		Register(stream).
@@ -331,10 +344,19 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(tree).
 		Register(syncqueues.New()).
 		Register(commonspace.New()).
-		Register(wrapComponent(aclclient.NewAclJoiningClient())).
-		Register(subscribeclient.New()).
-		Register(inbox).
-		Register(peerStore).
+		Register(wrapComponent(aclclient.NewAclJoiningClient()))
+	if !cfg.Headless {
+		// Headless brokers (e.g. filenode2 embedding the SDK with the node's own
+		// peerId) have no user inbox; skipping subscribeclient and inboxclient
+		// eliminates the continuous background NotifySubscribe stream collision
+		// with the host node's coordinatorclient on coordinator net.Pool.
+		// Note: periodic coordinator dials (StartDeletionReconciler, nodeconf
+		// refresh) still share PeerKey and can cause occasional evictions until
+		// headless mode uses a dedicated peer identity or shared pool (follow-up).
+		a.Register(subscribeclient.New()).
+			Register(inbox)
+	}
+	a.Register(peerStore).
 		Register(addrBook).
 		// The pubsub engine owns a private streampool; pubsubRpc puts
 		// its stream handler on the DRPC mux during Init (before the
@@ -385,7 +407,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		p2pEnabled:         p2pCfg.IsEnabled(),
 		globalEnabled:      globalEnabled,
 		headCache:          newHeadCache(),
-		syncStatus:         syncstatus.NewService(),
+		syncStatus:         syncStatus,
 		syncers:            map[string]*treeSyncerAdapter{},
 		treeLimits:         newPeerLimits(),
 		keys:               keys,
@@ -411,12 +433,14 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// once it installs one via OnInboxMessage; until then pushes are
 	// dropped (the notifier's poll catches up). Set on `out` so the
 	// closure reads the same atomic the notifier writes.
-	if err := inbox.SetMessageReceiver(func(ev *coordinatorproto.NotifySubscribeEvent) {
-		if h := out.inboxReceiver.Load(); h != nil {
-			(*h)(ev)
+	if inbox != nil {
+		if err := inbox.SetMessageReceiver(func(ev *coordinatorproto.NotifySubscribeEvent) {
+			if h := out.inboxReceiver.Load(); h != nil {
+				(*h)(ev)
+			}
+		}); err != nil {
+			return nil, fmt.Errorf("anysyncx: set inbox receiver: %w", err)
 		}
-	}); err != nil {
-		return nil, fmt.Errorf("anysyncx: set inbox receiver: %w", err)
 	}
 
 	// Fields the pubsub adapters and inbound handlers read (a, nodeConf,
@@ -426,12 +450,18 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// only needs registration, which is complete here.
 	out.a = a
 	out.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
+	// A new configuration can move a space's responsible nodes.
+	out.nodeConf.ObserveChanges(func(_, _ nodeconf.NodeConf) {
+		presence.refreshNodes(out.nodeConf)
+		out.syncStatus.PresenceChanged()
+	})
 	out.spaceService = a.MustComponent(commonspace.CName).(commonspace.SpaceService)
 	out.spaceCache = out.newSpaceCache()
 
 	if err := a.Start(ctx); err != nil {
 		return nil, fmt.Errorf("anysyncx: app start: %w", err)
 	}
+	presence.refreshNodes(out.nodeConf)
 
 	out.coord = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	out.streamPool = a.MustComponent(streampool.CName).(streampool.StreamPool)
@@ -460,9 +490,11 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		out.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
 	// Peer presence for sync status: live-connection counts via a
-	// pool.Pick that never dials or waits, refreshed when the p2p peer
-	// store or the discovery possibility changes and polled each tick
-	// for the tracked spaces (docs/sync-status-proposal.md).
+	// pool.Pick that never dials or waits, re-read after a pool
+	// connection event, a nodeconf change or a global peer leaving the
+	// disabled tier, refreshed when the p2p peer store or the discovery
+	// possibility changes, and re-read on a slow backstop
+	// (docs/sync-status-proposal.md).
 	poolComp := a.MustComponent(pool.CName).(pool.Pool)
 	pickable := func(id string) bool { return pickNow(poolComp, id) }
 	out.syncStatus.SetPeerCountsFn(func(spaceId string) (networkPeers, localPeers, globalPeers int) {
@@ -486,25 +518,20 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	out.syncStatus.SetP2PStateFn(func(spaceId string) space.P2PState {
 		return p2pStateFor(out.p2pEnabled, globalEnabled, discovery.Possibility(), peerStore.LocalPeerIds(spaceId), peerStore.GlobalPeerIds(spaceId), pickable)
 	})
-	peerStore.AddObserver(func(_ string, before, after []string, _ bool) {
-		seen := map[string]struct{}{}
-		for _, id := range append(append([]string{}, before...), after...) {
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
+	// A peer's spaces moving in any one source move those spaces' counts,
+	// even when its spaces across sources stay the same. A sibling
+	// carries no space set and counts for every space's GlobalPeers.
+	peerStore.AddSourceSpacesObserver(func(src p2p.Source, _ string, before, after []string) {
+		if src == p2p.SourceAccount {
+			out.syncStatus.RefreshAll()
+			return
+		}
+		for _, id := range append(slices.Clone(before), after...) {
 			out.syncStatus.Refresh(id)
 		}
 	})
 	discovery.RegisterPossibilityHook(func(sdkp2p.Possibility) {
 		out.syncStatus.RefreshAll()
-	})
-	// a sibling carries no space set, so the space observer above never
-	// fires for it; it counts for every space's GlobalPeers
-	peerStore.AddSourceObserver(func(src p2p.Source, _ string, _ bool) {
-		if src == p2p.SourceAccount {
-			out.syncStatus.RefreshAll()
-		}
 	})
 	// Start the rollup loop. The loop ticks once per second, drains
 	// the dirty set, and dispatches SpaceSyncStatus events to
@@ -518,10 +545,15 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	return out, nil
 }
 
+// ErrSpaceClosing reports that the target space is currently offloading or
+// shutting down and cannot serve background sync or readsync store loads.
+var ErrSpaceClosing = errors.New("anysyncx: space is closing")
+
 // Close stops the any-sync app and releases resources. The space
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	a.CloseSyncJobs()
 	if a.spaceCache != nil {
 		_ = a.spaceCache.Close()
 	}
@@ -607,10 +639,8 @@ func (a *App) AclAddRecord(ctx context.Context, spaceId string, rec *consensuspr
 type InboxMessageHandler = func(*coordinatorproto.NotifySubscribeEvent)
 
 // InboxClient is the coordinator inbox transport (fetch / add-message).
-// Always non-nil in this build (the component is registered
-// unconditionally), but callers should treat a nil return as "inbox
-// unavailable" so a future coordinator-less deployment degrades to the
-// out-of-band 1-1 path.
+// Nil in headless mode (embedded server-side brokers have no user inbox);
+// callers treat a nil return as "inbox unavailable".
 func (a *App) InboxClient() inboxclient.InboxClient { return a.inbox }
 
 // OnInboxMessage installs the push callback invoked when the coordinator
@@ -796,12 +826,7 @@ func (a *App) IsLocalOnly(spaceId string) bool { return a.localOnly.has(spaceId)
 // spaceId in the exchange. The SpacePush handler uses it to bound
 // which spaces a peer may seed onto this device.
 func (a *App) LocalPeerHasSpace(peerId, spaceId string) bool {
-	for _, id := range a.peerStore.SpaceIds(peerId) {
-		if id == spaceId {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(a.peerStore.SpaceIds(peerId), spaceId)
 }
 
 // MarkSpaceLocalOnly pins spaceId to this device: its peer manager
@@ -840,20 +865,12 @@ func (a *App) ClaimSpaceStorage(ctx context.Context, spaceId string) (SpaceStora
 // has a direct reference for its fast path.
 func (a *App) HeadCache() *HeadCache { return a.headCache }
 
-// newTreeSyncerForSpace returns a fresh TreeSyncer instance bound to
-// spaceId, ready to be passed into commonspace.Deps. One per space;
-// any-sync's commonspace wires it into the per-space app via
-// spacestate during NewSpace.
-//
-// Captures the SpaceRegistry currently set on the tree manager so the
-// per-space SyncAll can route through it (this is what hooks the
-// CRDT-controller listener onto inbound trees). Invoked from
-// loadSpaceForCache, which only runs after sdk.Open's SetSpaceRegistry
-// call, so the registry is reliably wired by then.
-//
-// The adapter is also indexed in a.syncers so PeerSyncStats(spaceId)
-// can read its per-peer counters for the debug surface.
-func (a *App) newTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
+// buildTreeSyncerForSpace constructs a fresh TreeSyncer bound to spaceId
+// for commonspace.Deps without publishing it into a.syncers yet; the
+// space cache calls registerTreeSyncer only once NewSpace + Init succeed
+// so a teardown racing an in-flight load cannot close a half-loaded
+// space's sync job before ocache publishes the space.
+func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	// onRound: a 0/0 success round against a responsible peer means
 	// the entire space is converged — sweep every tree the tracker
 	// has seen to Synced, and anchor lastAllSyncedAt so trees the
@@ -875,10 +892,21 @@ func (a *App) newTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	ts.onFetched = func(peerId, treeId string, heads []string) {
 		a.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
+	return ts
+}
+
+func (a *App) registerTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
 	a.syncersMu.Lock()
 	a.syncers[spaceId] = ts
 	a.syncersMu.Unlock()
-	return ts
+}
+
+func (a *App) unregisterTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
+	a.syncersMu.Lock()
+	if a.syncers[spaceId] == ts {
+		delete(a.syncers, spaceId)
+	}
+	a.syncersMu.Unlock()
 }
 
 // PeerSyncStats returns the latest per-peer SyncAll snapshots for
@@ -911,11 +939,13 @@ func (a *App) ParkedTreeCount(spaceId string) int {
 	return ts.pendingCount()
 }
 
-// CloseSyncJob ends spaceId's sync job and waits for its workers. The
-// SDK calls it before it closes the space's store: a job that outlives
-// the store would park every tree it still holds, and a load through
-// the registry would rebuild the store the teardown just closed. The
-// trees the job still holds stay counted (SyncingTreeCount).
+// CloseSyncJob ends spaceId's sync job and waits for its workers and
+// any inline sync rounds; it must not be called from inside a sync
+// round's goroutine. The SDK calls it before it closes the space's
+// store: a job that outlives the store would park every tree it still
+// holds, and a load through the registry would rebuild the store the
+// teardown just closed. The trees the job still holds stay counted
+// (SyncingTreeCount).
 func (a *App) CloseSyncJob(spaceId string) {
 	a.syncersMu.Lock()
 	ts := a.syncers[spaceId]

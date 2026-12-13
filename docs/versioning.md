@@ -9,13 +9,14 @@ an older SDK from writing to an account a newer one has already shaped.
 
 | Counter | Scope | Stored in | On mismatch |
 |---|---|---|---|
-| `HandlerVersion` | dataset registration, this device only | the object's `_meta` row | wipe and replay the object |
+| `HandlerVersion` | dataset registration, this device only | the object's `_meta.hv` (touched datasets only) | wipe and replay the object |
+| `FormatVersion` (`fv`) | dataset wire format (`>= 1`) | the change (`fv >= 2`; omitted = 1) + `_meta.uv` | outdated peer applies known ops and records `uv[dataset] = supportedFV`; post-update `FormatVersion > uv[dataset]` wipes and replays the object |
+| `ProtoVersion` (`p`) | CRDT wire envelope / codec (`>= 1`) | the change (`p >= 2`; omitted = 1) + `_meta.uv["*"]` | outdated peer skips newer-`p` change in-tx and records `uv["*"] = SupportedProtoVersion`; post-update rebuild replays the object |
 | `SchemaRev` | runtime dataset registration | the registration | evict and rebuild the controller, no replay |
-| `DataVersion` | one change, on the wire | the change | a peer parks the change until it has the schema state it names (types-properties-proposal.md § Change-level `DataVersion`) |
+| `DataVersion` (`v`) | runtime schema refs (`<typeId>:<shortId>[;...]`) | the change (omitted when none, except `PreserveDataVersion` barrier datasets like `crdtVersion`, which always ship in baseline wire form keeping `v` and omitting `p` and `fv`) | a peer parks the change in `_detached` until it has the referenced schema definitions |
 | `space.CRDTVersion` | account | a tech-space system record | `Open` refuses; at runtime the account turns read-only |
 
-There is no forced `Reindex(objectId)` entry point and no any-store
-schema migration.
+`Space.Reindex(ctx, objectId)` forces a whole-object rebuild under `tree.Lock`, and `Space.Health(ctx)` / `Space.ObjectHealth(ctx, objectId)` expose unsatisfied `_meta.uv` marks alongside parked `_detached` counts read-only.
 
 ## Handler version
 
@@ -26,10 +27,11 @@ persists `crdt.ComposeVersion(SchemaHandlerVersion, HandlerVersion)`, so a
 bump on either the SDK side or the consumer side rebuilds it.
 
 Bump `HandlerVersion` when a handler change makes rows already on disk
-wrong: a derived field with a new shape, a stamp computed differently. Do
-not bump `DataVersion` for this. `DataVersion` gates peers, and bumping it
-parks the dataset's changes on every peer still running older code.
-`HandlerVersion` never leaves the device.
+wrong: a derived field with a new shape, a stamp computed differently.
+`HandlerVersion` never leaves the device; wire format changes bump
+`FormatVersion` (`fv`) instead, while `DataVersion` carries runtime
+`<typeId>:<shortId>` schema refs (plus static labels on `PreserveDataVersion`
+barrier datasets such as `crdtVersion`).
 
 One registration serves each dataset name, so a new handler version
 replaces the old one outright.
@@ -78,11 +80,10 @@ replaying it needs no per-version migration code.
   row surfaces as changed again. Only a wiped sdk.db restarts the axis at
   zero, which mints a new space `Generation`.
 - **Local-scope values survive.** They never entered the DAG, so no replay
-  reproduces them. They are captured before the wipe, persisted on the
-  `_meta` row in the same upsert as the watermark rewind, and re-applied
-  after the replay (at most 20,000 leaves; the excess is dropped with a
-  warning). An interrupted rebuild restores from the persisted copy, which
-  is cleared once the restore has run. Account-scope values need no capture
+  reproduces them. They are captured before the wipe, persisted in chunked
+  `_reindex_local` rows in the same `WriteTx` as the watermark rewind, and
+  re-applied after the replay (uncapped). An interrupted rebuild restores from
+  the persisted chunks, which are cleared once the restore has run. Account-scope values need no capture
   (the account mirror replays its carrier records when the row
   re-materializes), and neither do read-tracking flags (the materializer
   recomputes them from unread entries).
@@ -102,29 +103,42 @@ replaying it needs no per-version migration code.
 ### Flow
 
 ```
+DB open (`crdt.UpgradeBaseline`):
+  0a. On an existing DB lacking `_meta._crdt_baseline` (`v = CurrentCRDTBaseline`),
+      drops legacy `_meta` indexes and derived `*__detached` / `_history_*`
+      collections first, then in one WriteTx marks every non-deleted per-object
+      `_meta` row with `uv["*"] = 0` and stamps `_crdt_baseline` so the sweep
+      rebuilds legacy objects once (if interrupted before that commit, the next
+      open repeats the drops).
+
 Controller construction (crdt/reindex.go):
-  1. LoadAndSeedMeta reads the stored dataset→version map
-  2. staleDatasets() diffs it against the registered HandlerReg.Versions
+  1. LoadAndSeedMeta reads stored `_meta.hv` and `_meta.uv` maps
+  2. staleDatasets() + StaleUpgradeMarks() check `hv != registered` and
+     `uv[key] < currentSupportedVersion` (`"*"` against `SupportedProtoVersion`,
+     dataset keys against registered `FormatVersion`)
   3. Stale names hang off the Controller as its re-index verdict
 
 Space store start (spaceimpl/service.go::storeFor):
-  0. StartReindexSweep: scan _meta for this space's stale objects and
-     load them in the background, paced; loading is the rebuild
+  0b. StartReindexSweep: scan _meta for this space's stale objects (`hv`, `uv`,
+      or interrupted rebuild flags) and load them in the background, paced
 
 Object load (spaceobjects/reindex.go, spaceobjects/store.go::loadObject):
   4. Capture local-scope leaves (per-object datasets by declared field,
      the shared objects row also by per-property scope from the registry),
      or, for a rebuild already in flight, take the leaves persisted by
      the earlier attempt
-  5. ResetForReindex: AddSeq watermark to 0 (the applySeq watermark
-     stays) and the leaves onto the `_meta`
-     row, one upsert, persisted before anything is wiped
+  5. ResetForReindexWith: AddSeq watermark to 0 (applySeq stays), clear
+     `_meta.uv` marks, unpark any `_detached` rows, and persist captured
+     leaves into chunked `_reindex_local` rows in one WriteTx before
+     anything is wiped
   6. Wipe the object's row in each shared collection, every
      `<objectId>_*` collection, the space-level history rows
   7. ColdRestore replays the tree through the current handlers
-     (read classification suppressed)
+     (read classification suppressed; any change still ahead of this build
+     re-records its `_meta.uv` mark)
   8. Restore the captured local values via LocalSet; stamp the current
-     handler versions and clear the in-flight mark (PersistVersions)
+     handler versions and clear the in-flight state
+     (PersistVersionsWithDeferred)
 
 A load that finds the in-flight mark with versions already current skips
 4–6 and runs 7–8 from the persisted watermark.
@@ -167,6 +181,36 @@ Bump `space.CRDTVersion` when a release writes data the previous release
 cannot read or would corrupt by writing: a storage-model change, not a
 handler-logic fix (that is `HandlerVersion`). The gate protects only
 releases that carry it.
+
+## Per-space inbound wire gate
+
+Shared and 1-1 spaces cross accounts, so an older SDK can observe changes
+authored by a collaborator on a newer release without the account's own
+`crdtVersion` moving. Every CRDT wire envelope stays an `anyenc` object
+carrying `p` (omitted when 1), so `p` is the sole forward protocol signal;
+bytes that fail to parse as an `anyenc` object (corrupt payloads, settings
+protobuf records) skip without recording an upgrade mark so a malformed
+change cannot permanently lock a space.
+
+When an inbound or drained `anyenc` change carries an explicit newer wire
+signal (`p > SupportedProtoVersion` or `fv > SupportedFormatVersion`), the
+older SDK skips the change, records the unsatisfied version mark (`_meta.uv`)
+on both the object's `_meta` row and the device-local `space:<id>` `_meta`
+row, mirrors `upgradeRequired` (`ScopeLocal`) onto the space's tech-space
+row (`SpaceInfo.UpgradeRequired`), and refuses synced writes in that space
+with `space.ErrCRDTVersionNewer` (`CRDTVersionNewerError.SpaceId` set) while
+leaving untouched spaces writable. Upgrading to a release that satisfies the
+recorded marks clears `upgradeRequired` and unlocks the space automatically.
+
+- **Residual writer risk.** An authorized writer who deliberately authors a
+  reachable `anyenc` envelope with an unreachable `p` (e.g. `p: 99`) locks
+  that space read-only for every replica until a build supporting `p` exists.
+- **Nesting depth.** Local writes cap combined path and payload nesting at
+  `MaxLocalNestingDepth` (64). Inbound replay enforces only `any-store`'s
+  511-level storage ceiling (classified as `crdt.ErrInvalidChange` with full
+  transaction/savepoint rollback); releases whose internal `_ver` metadata
+  layout differs (such as hashed `_ver` nodes on declared arrays) can differ
+  by a couple of levels near the 511 ceiling, well above the 64 local cap.
 
 ## Source files
 

@@ -67,8 +67,9 @@ type storeEntry struct {
 	pending chan struct{}
 	// deleting refuses new references; drained closes when the last
 	// holder releases during a delete.
-	deleting bool
 	drained  chan struct{}
+	deleting bool
+
 	dbClosed bool
 }
 

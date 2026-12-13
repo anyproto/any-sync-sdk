@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -369,6 +370,84 @@ func TestSchemaHandler_DottedKeysNoBypass(t *testing.T) {
 	require.NotEmpty(t, res.Rejections)
 	rec := st.Get(ctx, shTestDS, "row-1")
 	assert.Nil(t, rec.Get("note", "x"))
+}
+
+// A nested $unset leaves an object at every ancestor of its path, so one
+// below a declared scalar or array is rejected in both op forms: the
+// declared value stays.
+func TestSchemaHandler_NestedUnsetNoReshape(t *testing.T) {
+	st := newSchemaHandlerController(t, shDecl())
+	a := &anyenc.Arena{}
+	shSeed(t, st)
+
+	res, err := st.ApplyChangeWithResult(ctx, shChange("v2", shAuthorB, 200, RecordChange{
+		Id: "row-1", Ops: []Op{{Type: OpAddToSet, Path: []string{"tags"}, Payload: a.NewString("x")}},
+	}))
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+
+	deep := a.NewObject()
+	deep.Set("note.x", a.NewTrue())
+	for i, op := range []Op{
+		{Type: OpUnset, Path: []string{"note", "x"}},
+		{Type: OpUnset, Path: []string{"tags", "0"}},
+		{Type: OpUnset, Payload: deep},
+	} {
+		res, err = st.ApplyChangeWithResult(ctx, shChange(fmt.Sprintf("v%d", 3+i), shAuthorB, int64(300+i), RecordChange{
+			Id: "row-1", Ops: []Op{op},
+		}))
+		require.NoError(t, err)
+		require.Lenf(t, res.Rejections, 1, "op %d", i)
+		assert.ErrorIs(t, res.Rejections[0].Err, ErrValidation)
+	}
+	h := st.handlers[shTestDS].(*SchemaHandler)
+	assert.Error(t, h.preValidateExistingOp(&Op{Type: OpUnset, Payload: deep}))
+	assert.Error(t, h.preValidateExistingOp(&Op{Type: OpUnset, Path: []string{"tags", "0"}}))
+	assert.NoError(t, h.preValidateExistingOp(&Op{Type: OpUnset, Path: []string{"tags"}}))
+
+	rec := st.Get(ctx, shTestDS, "row-1")
+	assert.Equal(t, "n", string(rec.GetStringBytes("note")))
+	require.NotNil(t, rec.Get("tags"))
+	assert.Equal(t, anyenc.TypeArray, rec.Get("tags").Type())
+}
+
+// The nested-$unset check inside a closed object and on the create
+// path: a key of the object unsets, declared or not; a path through an
+// undeclared key is rejected; a create carrying a reshaping $unset is
+// dropped whole.
+func TestSchemaHandler_NestedUnsetClosedObjectAndCreate(t *testing.T) {
+	ds := shDecl()
+	ds.Fields = append(ds.Fields, schema.Field{Id: "meta", MutableBy: schema.MutableByAnyone, Schema: &schema.Schema{
+		Kind:       schema.KindObject,
+		Properties: map[string]*schema.Schema{"x": schema.Leaf(schema.KindString)},
+	}})
+	st := newSchemaHandlerController(t, ds)
+	a := &anyenc.Arena{}
+	shSeed(t, st)
+
+	apply := func(version string, ops ...Op) ApplyResult {
+		res, err := st.ApplyChangeWithResult(ctx, shChange(version, shAuthorB, 200, RecordChange{Id: "row-1", Ops: ops}))
+		require.NoError(t, err)
+		return res
+	}
+	require.Empty(t, apply("v2", Op{Type: OpSet, Path: []string{"meta", "x"}, Payload: a.NewString("m")}).Rejections)
+	require.Empty(t, apply("v3", Op{Type: OpUnset, Path: []string{"meta", "undeclared"}}).Rejections)
+	require.Len(t, apply("v4", Op{Type: OpUnset, Path: []string{"meta", "undeclared", "deep"}}).Rejections, 1)
+	assert.Equal(t, `{"x":"m"}`, st.Get(ctx, shTestDS, "row-1").Get("meta").String())
+	require.Empty(t, apply("v5", Op{Type: OpUnset, Path: []string{"meta", "x"}}).Rejections)
+	assert.Nil(t, st.Get(ctx, shTestDS, "row-1").Get("meta", "x"))
+
+	title := a.NewObject()
+	title.Set("title", a.NewString("t"))
+	res, err := st.ApplyChangeWithResult(ctx, shChange("v6", shAuthorA, 300, RecordChange{
+		Id: "row-2", Upsert: true, Ops: []Op{
+			{Type: OpSet, Payload: title},
+			{Type: OpUnset, Path: []string{"note", "x"}},
+		},
+	}))
+	require.NoError(t, err)
+	require.NotEmpty(t, res.Rejections)
+	assert.Nil(t, st.Get(ctx, shTestDS, "row-2"))
 }
 
 // Convergence: every SchemaHandler verdict must be arrival-order

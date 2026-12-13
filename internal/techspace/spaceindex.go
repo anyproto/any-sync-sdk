@@ -67,6 +67,8 @@ func SpaceIndexSchema() schema.Dataset {
 			Description: "This account's ACL permission in the space; absent means not mirrored yet."},
 		{Id: FieldRefusal, Name: "Refusal", Schema: str(), Scope: schema.ScopeSynced,
 			Description: "What the coordinator last refused for the space; absent or none when nothing."},
+		{Id: FieldUpgradeRequired, Name: "Upgrade required", Schema: schema.Leaf(schema.KindBoolean), Scope: schema.ScopeLocal,
+			Description: "Whether this device observed newer-version CRDT changes in the space and refuses writes until upgraded.", XFormat: map[string]any{"type": "checkbox"}},
 		{Id: FieldGuestKey, Name: "Guest key", Schema: str(), Scope: schema.ScopeSynced,
 			Description: "Guest identity key of a public-access space."},
 		// Free-form object like `settings`: subkeys are the issued-key
@@ -282,6 +284,10 @@ const (
 	// cannot dial them there; absent means on. Own devices find each
 	// other through the account record regardless.
 	FieldP2PAdvertise = "p2pAdvertise"
+	// FieldUpgradeRequired is a DEVICE-LOCAL boolean (schema.ScopeLocal)
+	// mirrored from space:<spaceId> _meta.uv marks when this device observes
+	// CRDT changes written by a newer SDK version in the space. Absent when false.
+	FieldUpgradeRequired = "upgradeRequired"
 )
 
 // FieldIssuedInviteKeys subkeys — the issued-key kinds. Slugs, not

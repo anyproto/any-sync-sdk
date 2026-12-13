@@ -27,7 +27,7 @@ func TestDrain_ReplaysParkedChangesInTreeOrder(t *testing.T) {
 	defer db.Close()
 
 	const dataset = "blocks"
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	ctrls := map[string]*crdt.Controller{}
 	for _, objectId := range []string{"obj-1", "obj-2"} {
 		ctrls[objectId], err = crdt.NewController(ctx, objectId, db,

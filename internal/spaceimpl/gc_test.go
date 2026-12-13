@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/ipfs/go-cid"
 	mh "github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/assert"
@@ -92,18 +93,18 @@ func TestSweepOrphans(t *testing.T) {
 
 	// Meta rows: base-dataset-only live claim, purged marker, dead-space
 	// object watermark, dead-space space row.
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, baseObj, 3, 3, nil, liveSpace))
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, legacyObj, 2, 2, nil, ""))
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, prescopeObj, 2, 2, nil, ""))
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, crossObj, 2, 2, nil, deadSpace))
-	require.NoError(t, crdt.PersistDeletionMark(ctx, metaColl, purgedObj, liveSpace, 7))
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, deadSpaceObj, 4, 4, nil, deadSpace))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: baseObj, SpaceId: liveSpace, MaxAddSeq: 3, MaxApplySeq: 3}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: legacyObj, MaxAddSeq: 2, MaxApplySeq: 2}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: prescopeObj, MaxAddSeq: 2, MaxApplySeq: 2}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: crossObj, SpaceId: deadSpace, MaxAddSeq: 2, MaxApplySeq: 2}))
+	require.NoError(t, crdt.PersistDeletionMark(ctx, metaColl, crdt.DeletionMark{ObjectId: purgedObj, SpaceId: liveSpace, ApplySeq: 7}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: deadSpaceObj, SpaceId: deadSpace, MaxAddSeq: 4, MaxApplySeq: 4}))
 	require.NoError(t, crdt.PersistSpaceMaxAddSeq(ctx, metaColl, deadSpace, 9))
 	// Meta-only leak: a dead space whose collections are already gone
 	// (crash between an offload's drops and its meta purge) must still
 	// lose its watermark rows.
 	emptyDeadObj := testCid(t, "empty-dead-obj")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, emptyDeadObj, 5, 5, nil, emptyDeadSpace))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: emptyDeadObj, SpaceId: emptyDeadSpace, MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, crdt.PersistSpaceMaxAddSeq(ctx, metaColl, emptyDeadSpace, 6))
 
 	// Read-state rows: the dead spaces' go, the live space's stay.
@@ -222,10 +223,54 @@ func BenchmarkSweepOrphans(b *testing.B) {
 		objId := testCid(b, "obj-"+strconv.Itoa(i))
 		seedDoc(b, ctx, mustColl(b, ctx, db, objId+"_chat_messages"), "r")
 		seedDoc(b, ctx, mustColl(b, ctx, db, objId+"__history"), "c")
-		require.NoError(b, crdt.PersistMeta(ctx, metaColl, objId, 1, 1, nil, spaceIds[i%spaces]))
+		require.NoError(b, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: objId, SpaceId: spaceIds[i%spaces], MaxAddSeq: 1, MaxApplySeq: 1}))
 	}
 	s := &Service{db: db}
 	for b.Loop() {
 		require.NoError(b, s.sweepOrphans(ctx, live, map[string]struct{}{}))
 	}
+}
+
+func TestSweepOrphans_ReclaimsOrphanReindexLocalChunks(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	live := testCid(t, "live-space") + ".1"
+	dead := testCid(t, "dead-space") + ".2"
+	pendingWiped := testCid(t, "pending-wiped")
+	pendingPartial := testCid(t, "pending-partial")
+	orphan := testCid(t, "orphan")
+	purged := testCid(t, "purged")
+	purgedNoColl := testCid(t, "purged-nocoll")
+	deadObj := testCid(t, "dead-obj")
+
+	seedDoc(t, ctx, mustColl(t, ctx, db, live+"_objects"), testCid(t, "someone"))
+	seedDoc(t, ctx, mustColl(t, ctx, db, pendingPartial+"_zz"), "r1")
+	seedDoc(t, ctx, mustColl(t, ctx, db, orphan+"_zz"), "r1")
+	seedDoc(t, ctx, mustColl(t, ctx, db, purged+"_zz"), "r1")
+	seedDoc(t, ctx, mustColl(t, ctx, db, deadObj+"_zz"), "r1")
+
+	meta := mustColl(t, ctx, db, crdt.MetaCollectionName)
+	for _, id := range []string{pendingWiped, pendingPartial} {
+		require.NoError(t, crdt.WriteMetaRow(ctx, meta, crdt.MetaWrite{ObjectId: id, SpaceId: live, ReindexState: crdt.ReindexMetaWiped}))
+	}
+	require.NoError(t, crdt.PersistDeletionMark(ctx, meta, crdt.DeletionMark{ObjectId: purged, SpaceId: live, ApplySeq: 3}))
+	require.NoError(t, crdt.PersistDeletionMark(ctx, meta, crdt.DeletionMark{ObjectId: purgedNoColl, SpaceId: live, ApplySeq: 4}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, meta, crdt.MetaWrite{ObjectId: deadObj, SpaceId: dead, MaxAddSeq: 1}))
+
+	a := &anyenc.Arena{}
+	leaves := []crdt.LocalLeaf{{Dataset: "zz", RecordId: "r1", Path: []string{"p"}, Value: a.NewString("v").MarshalTo(nil)}}
+	for _, id := range []string{pendingWiped, pendingPartial, orphan, purged, purgedNoColl} {
+		require.NoError(t, crdt.WriteReindexLocalLeaves(ctx, db, crdt.ReindexLocalBatch{ObjectId: id, SpaceId: live, Leaves: leaves}))
+	}
+	require.NoError(t, crdt.WriteReindexLocalLeaves(ctx, db, crdt.ReindexLocalBatch{ObjectId: deadObj, SpaceId: dead, Leaves: leaves}))
+
+	s := &Service{db: db}
+	require.NoError(t, s.sweepOrphans(ctx, map[string]struct{}{live: {}}, map[string]struct{}{dead: {}}))
+
+	owners, err := crdt.ReindexLocalOwners(ctx, db)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{pendingWiped, pendingPartial}, owners)
 }

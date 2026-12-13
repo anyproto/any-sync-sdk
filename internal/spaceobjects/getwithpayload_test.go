@@ -24,7 +24,7 @@ func payloadStore(t *testing.T, load func(ctx context.Context) error) (*Store, *
 	db, err := anystore.Open(ctx, t.TempDir()+"/test.db", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	ctrl, err := crdt.NewController(ctx, "obj", db, crdt.HandlerReg{Name: "blocks", Handler: &crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}})
 	require.NoError(t, err)
 	obj, err := object.New(object.Config{SpaceId: "spaceA", Controller: ctrl},
@@ -126,7 +126,7 @@ func TestLoad_MarksPayloadFirst(t *testing.T) {
 	db, err := anystore.Open(ctx, t.TempDir()+"/test.db", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	store := NewStore(&anysyncx.App{}, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{App: &anysyncx.App{}, DB: db, SpaceId: "spaceA"})
 	lp := &loadPayload{payload: &treestorage.TreeStorageCreatePayload{}}
 	_, err = store.load(context.WithValue(ctx, loadPayloadKey{}, lp), "obj")
 	require.ErrorContains(t, err, "get space")

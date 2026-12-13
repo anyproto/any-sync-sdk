@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -226,12 +227,7 @@ func touchesRecord(ch *crdt.Change, recordId string) bool {
 			if err != nil {
 				return false
 			}
-			for _, id := range ids {
-				if id == recordId {
-					return true
-				}
-			}
-			return false
+			return slices.Contains(ids, recordId)
 		}
 	}
 	return false

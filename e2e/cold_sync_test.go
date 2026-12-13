@@ -3,7 +3,7 @@ package e2e
 import (
 	"context"
 	"os"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 
@@ -160,7 +160,7 @@ func TestE2E_ColdSyncSameKey(t *testing.T) {
 	// the tech-space, so we tail List() at a tight cadence — it's a
 	// local read against an in-process store, the cost is negligible.
 	wantSpaceIds := []string{wantSpaces[0].Id, wantSpaces[1].Id}
-	sort.Strings(wantSpaceIds)
+	slices.Sort(wantSpaceIds)
 
 	var lastList []space.SpaceInfo
 	if !waitFor(ctx, 90*time.Second, 250*time.Millisecond, func() bool {
@@ -174,7 +174,7 @@ func TestE2E_ColdSyncSameKey(t *testing.T) {
 		}
 		lastList = list
 		got := spaceIdsOnly(list)
-		sort.Strings(got)
+		slices.Sort(got)
 		return stringSliceContainsAll(got, wantSpaceIds)
 	}) {
 		t.Fatalf("device B never saw both spaces in tech-space; want %v, last=%v",
@@ -366,12 +366,7 @@ func stringSliceContainsAll(haystack, needles []string) bool {
 }
 
 func containsString(s []string, v string) bool {
-	for _, x := range s {
-		if x == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s, v)
 }
 
 // stagingNetworkPath is the single any-sync network config every e2e

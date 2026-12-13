@@ -273,7 +273,7 @@ func TestObjectStamp_LocalAndInjectedNeverStamp(t *testing.T) {
 
 	local := stampChange(stampNotes, "l1", 300,
 		RecordChange{Id: "r1", Ops: []Op{{Type: OpSet, Path: []string{"unread"}, Payload: a.NewTrue()}}})
-	local.Local = true
+	local.Route = RouteLocal
 	res, err := ctrl.ApplyChangeWithResult(ctx, local)
 	require.NoError(t, err)
 	require.Empty(t, res.Rejections, "the local field write itself lands")
@@ -281,7 +281,7 @@ func TestObjectStamp_LocalAndInjectedNeverStamp(t *testing.T) {
 
 	injected := stampChange(stampNotes, "a1", 400,
 		RecordChange{Id: "r1", Ops: []Op{{Type: OpSet, Path: []string{"pinned"}, Payload: a.NewTrue()}}})
-	injected.Injected = true
+	injected.Route = RouteInjected
 	res, err = ctrl.ApplyChangeWithResult(ctx, injected)
 	require.NoError(t, err)
 	require.Empty(t, res.Rejections)

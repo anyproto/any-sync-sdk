@@ -211,8 +211,11 @@ the owner accepted meanwhile, the delete proceeds as for a member.
   boot) is probed by the controller's tick pass and reloaded when the ACL
   grants membership; the boot pass and the orphan-collection sweep keep
   its storage.
-- `Join` with a valid invite on any non-active row the ACL already grants
-  loads the space without a new request.
+- `Join` on a non-active row the network ACL already grants loads the
+  space without a new request; on an active row it returns
+  `ErrAlreadyMember`. With a gone invite this holds for active and
+  joining rows only: a direct add or a 1-1 moves to active through its
+  own accept.
 
 **No handler transition rules for join values.** The space-index handler
 sees the local pre-op state at arrival and the CRDT is per-path LWW, so a
@@ -305,7 +308,14 @@ to delete the account. The coordinator moves every space the account
 owns, whatever its type — the tech space, derived and regular spaces,
 the 1-1 spaces it registered — to pending deletion for the network's
 deletion period, and returns the date it deletes them. Spaces the
-account only joined are not touched.
+account only joined are not touched. The state is the status of the
+tech space, so a tech space the coordinator does not know yet is
+registered first, and nothing is requested when that fails. An identity
+pending or deleted through another product's tech space refuses the
+registration: the request answers `space.ErrAccountDeletionPending` and
+keeps no state. A headless SDK's tech space never registers: there the
+request answers `space.ErrAccountNotOnNetwork` unless another device of
+the account has pushed it.
 
 - Nothing changes on the device, and local reads and writes keep
   working. While the deletion is pending, sync of those spaces with the

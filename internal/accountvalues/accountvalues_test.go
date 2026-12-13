@@ -93,10 +93,10 @@ func TestDiff_SetsAndSkips(t *testing.T) {
 	a := &anyenc.Arena{}
 	carrier := rec(a,
 		map[string]map[string]any{"movie": {
-			"read":   true,      // account, target stale → $set
+			"read":   true,       // account, target stale → $set
 			"rating": float64(8), // account, target already newer → skip
-			"title":  "Heat",    // synced-scoped — defensive skip
-			"ghost":  "x",       // unknown definition — Hole A skip
+			"title":  "Heat",     // synced-scoped — defensive skip
+			"ghost":  "x",        // unknown definition — Hole A skip
 		}},
 		map[string]string{
 			"movie.read":   "t5",

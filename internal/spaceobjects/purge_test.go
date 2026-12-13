@@ -89,7 +89,7 @@ func TestPurgeObject_StampsDeletionAboveContentSeq(t *testing.T) {
 
 	// A live object whose last content change was applySeq 5.
 	writeObjectRow(t, ctx, s, "o1")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "o1", 5, 5, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, s.EnsureApplySeq(ctx)) // seed allocator to 5
 
 	var live []ObjectChange
@@ -120,7 +120,7 @@ func TestPurgeObject_MetaStatusGate(t *testing.T) {
 	require.NoError(t, err)
 
 	// Base-dataset-only object: a scoped _meta row, no `objects` row.
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "base", 2, 2, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "base", SpaceId: "spaceA", MaxAddSeq: 2, MaxApplySeq: 2}))
 	require.NoError(t, s.EnsureApplySeq(ctx))
 
 	require.NoError(t, s.purgeObject(ctx, "base"))  // stamps via MetaStatus
@@ -149,13 +149,13 @@ func TestPurgeObject_DelStickyAcrossLateContentApply(t *testing.T) {
 	require.NoError(t, err)
 
 	writeObjectRow(t, ctx, s, "o1")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "o1", 5, 5, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, s.EnsureApplySeq(ctx))
 	require.NoError(t, s.purgeObject(ctx, "o1"))
 
 	// A late content apply (any-sync normally forbids it, but a change
 	// already in the drainer can land) re-bumps `as`; it must NOT clear del.
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "o1", 6, 99, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 6, MaxApplySeq: 99}))
 
 	changed, err := s.ChangedObjects(ctx, 0, 0)
 	require.NoError(t, err)
@@ -170,8 +170,8 @@ func TestPurgeObjects_Batch(t *testing.T) {
 	require.NoError(t, err)
 
 	writeObjectRow(t, ctx, s, "live")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "live", 5, 5, nil, "spaceA"))
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "base", 3, 3, nil, "spaceA")) // meta only
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "live", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "base", SpaceId: "spaceA", MaxAddSeq: 3, MaxApplySeq: 3})) // meta only
 	require.NoError(t, s.EnsureApplySeq(ctx))
 
 	require.NoError(t, s.PurgeObjects(ctx, []string{"live", "base", "never"}))
@@ -197,7 +197,7 @@ func TestPurgeObjects_ReclaimsLeftoversOfAMarkedObject(t *testing.T) {
 	metaColl, err := s.metaCollection(ctx)
 	require.NoError(t, err)
 	writeObjectRow(t, ctx, s, "o1")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "o1", 5, 5, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, s.EnsureApplySeq(ctx))
 	require.NoError(t, s.purgeObject(ctx, "o1"))
 	before, err := s.ChangedObjects(ctx, 0, 0)
@@ -223,7 +223,7 @@ func TestPurgeObjects_RepeatedIdAnnouncesOnce(t *testing.T) {
 	metaColl, err := s.metaCollection(ctx)
 	require.NoError(t, err)
 	writeObjectRow(t, ctx, s, "o1")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "o1", 5, 5, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, s.EnsureApplySeq(ctx))
 
 	var announced []ObjectChange
@@ -275,7 +275,7 @@ func TestPurgeObject_ClearsReadStateParkedAndRunsHook(t *testing.T) {
 	require.NoError(t, err)
 	writeObjectRow(t, ctx, s, "o1")
 	writeObjectRow(t, ctx, s, "o2")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "o1", 5, 5, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, s.EnsureApplySeq(ctx))
 	eng := trackRead(t, ctx, s, "o1", "c1")
 	trackRead(t, ctx, s, "o2", "c2")
@@ -379,7 +379,7 @@ func TestPurgeAndDrop_SecondCallerWaitsForTheRunningReclaim(t *testing.T) {
 	metaColl, err := s.metaCollection(ctx)
 	require.NoError(t, err)
 	writeObjectRow(t, ctx, s, "o1")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "o1", 5, 5, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, s.EnsureApplySeq(ctx))
 
 	var (
@@ -421,7 +421,7 @@ func TestPurgeAndDrop_ARepeatSkipsTheReclaim(t *testing.T) {
 	metaColl, err := s.metaCollection(ctx)
 	require.NoError(t, err)
 	writeObjectRow(t, ctx, s, "o1")
-	require.NoError(t, crdt.PersistMeta(ctx, metaColl, "o1", 5, 5, nil, "spaceA"))
+	require.NoError(t, crdt.WriteMetaRow(ctx, metaColl, crdt.MetaWrite{ObjectId: "o1", SpaceId: "spaceA", MaxAddSeq: 5, MaxApplySeq: 5}))
 	require.NoError(t, s.EnsureApplySeq(ctx))
 	var hooks atomic.Int32
 	s.SetPurgeHook(func(context.Context, string) { hooks.Add(1) })

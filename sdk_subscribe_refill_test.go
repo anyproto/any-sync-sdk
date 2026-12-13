@@ -3,7 +3,7 @@ package anysyncsdk
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"testing"
 	"time"
 
@@ -78,7 +78,7 @@ func TestSDK_SubscribeRefillResolvesObjectAndQuery(t *testing.T) {
 		waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Second)
 		defer waitCancel()
 		for {
-			if got := idsOfView(view); sort.StringsAreSorted(got) && equalStrings(got, want) {
+			if got := idsOfView(view); slices.IsSorted(got) && slices.Equal(got, want) {
 				return
 			}
 			evs, err := sub.Events().Wait(waitCtx)
@@ -145,18 +145,6 @@ func idsOfView(view map[string]*anyenc.Value) []string {
 	for id := range view {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids
-}
-
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

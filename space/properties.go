@@ -36,8 +36,9 @@ import (
 //
 // SetType writes the object's one type (`any.type`, a scalar LWW
 // register — every object has exactly one, so there is no unset);
-// AttachCollection / DetachCollection edit its collections set
-// (`any.collections`). Membership is structural and shared, so all
+// AttachCollection / DetachCollection edit its direct collections set
+// (`any.directCollections`, expanding ancestors into `any.collections`).
+// Membership is structural and shared, so all
 // three always route through the object's own CRDT (synced).
 type PropertiesAPI interface {
 	Get(ctx context.Context, objectId string) (*anyenc.Value, error)
@@ -56,10 +57,13 @@ type PropertiesAPI interface {
 	// (ErrWrongSlot), and so is a meta id (ErrMetaType).
 	SetType(ctx context.Context, objectId, typeId string) (ModifyResult, error)
 
-	// AttachCollection adds the object to a collection ($addToSet —
-	// idempotent). A known type id is refused (ErrWrongSlot).
+	// AttachCollection adds the object to a collection ($addToSet on the
+	// declared collections set; re-attaching an already-attached collection
+	// advances its element version, places it at its new version position, and emits an update).
+	// A known type id is refused (ErrWrongSlot).
 	AttachCollection(ctx context.Context, objectId, collectionId string) (ModifyResult, error)
-	// DetachCollection removes the object from a collection ($pull).
-	// Values in that namespace become orphan data, read-tolerant.
+	// DetachCollection removes the object from a collection ($pull on the
+	// declared collections set, recording an element removal version even if
+	// already absent). Values in that namespace become orphan data, read-tolerant.
 	DetachCollection(ctx context.Context, objectId, collectionId string) (ModifyResult, error)
 }

@@ -147,7 +147,7 @@ func diffValues(path []string, before, after *anyenc.Value) []FieldDiff {
 				continue
 			}
 		}
-		childPath := append(append([]string{}, path...), k)
+		childPath := append(slices.Clone(path), k)
 		out = append(out, diffValues(childPath, get(before, k), get(after, k))...)
 	}
 	return out

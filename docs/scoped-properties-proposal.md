@@ -103,7 +103,7 @@ synced-only. `ScopeAccount` and `ScopeDerived` are rejected.
   objects row is `<objId>:objects:<objId>`. Record fields are the
   account-scoped paths verbatim; the record's `_ver` (tech domain),
   including entries retained by `$unset`, is the version source.
-- **Injected applies** (`Change.Injected`, `Object.InjectedSet`): no DAG
+- **Injected applies** (`RouteInjected`, `Object.InjectedSet`): no DAG
   and no dataset handler, like a local write, but the versionId is the
   carrier's instead of locally minted. Events and applySeq flow through
   the normal apply path. `classifyFieldWrite` admits the injected route

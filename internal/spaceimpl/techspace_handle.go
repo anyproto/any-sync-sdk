@@ -110,6 +110,12 @@ func (t *techSpace) Changes() space.ChangeIndexAPI   { return unsupportedChanges
 
 func (t *techSpace) SyncStatus() space.SyncStatusAPI { return t.inner.SyncStatus() }
 func (t *techSpace) Debug() space.DebugAPI           { return t.inner.Debug() }
+func (t *techSpace) Health(ctx context.Context) (space.SpaceHealth, error) {
+	return t.inner.Health(ctx)
+}
+func (t *techSpace) ObjectHealth(ctx context.Context, objectId string) (space.ObjectHealth, error) {
+	return t.inner.ObjectHealth(ctx, objectId)
+}
 
 func (t *techSpace) Query(objectId, dataset string) space.Query {
 	// The identities rows carry the synced symKey — the profile-
@@ -242,6 +248,9 @@ func (t *techSpace) IndexSeeded(context.Context) bool { return true }
 func (t *techSpace) SyncHeads(ctx context.Context) error { return t.inner.SyncHeads(ctx) }
 func (t *techSpace) TreeHeads(ctx context.Context) ([]space.TreeHeads, error) {
 	return t.inner.TreeHeads(ctx)
+}
+func (t *techSpace) Reindex(ctx context.Context, objectId string) error {
+	return t.inner.Reindex(ctx, objectId)
 }
 
 // isBundleRoot reports whether objectId is a bundle root: its row

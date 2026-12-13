@@ -98,6 +98,12 @@ type Space interface {
 	// inspection.
 	Debug() DebugAPI
 
+	// Health summarizes unsatisfied protocol/format upgrade marks and schema-parked changes across the space.
+	Health(ctx context.Context) (SpaceHealth, error)
+
+	// ObjectHealth reports unsatisfied upgrade marks and schema-parked changes for objectId without loading its tree.
+	ObjectHealth(ctx context.Context, objectId string) (ObjectHealth, error)
+
 	// Query builds a read query against (objectId, dataset). Used for
 	// per-object datasets that exist on the object's own controller —
 	// e.g. a type object's `properties` (definitions) dataset. On a
@@ -273,6 +279,12 @@ type Space interface {
 	// change set for the tree. Used by the filenode-v2 broker's GC
 	// gate (CheckRefs).
 	TreeHeads(ctx context.Context) ([]TreeHeads, error)
+
+	// Reindex blocks while rebuilding objectId's materialized rows from its DAG,
+	// preserving local-scope fields (account-scope mirror values re-project
+	// asynchronously; returns ErrSpaceClosed, ErrObjectNotFound, or ctx errors,
+	// with cancelled in-flight rebuilds finished in the background).
+	Reindex(ctx context.Context, objectId string) error
 }
 
 // TreeHeads is one tree's current heads as reported by

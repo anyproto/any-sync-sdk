@@ -652,3 +652,13 @@ func TestApp_NodeAnsweredMarksTheSpace(t *testing.T) {
 	assert.False(t, a.cred.holds("space.2"))
 	assert.Equal(t, []string{"space.1", "space.1"}, rounds, "every round with a tree node is reported")
 }
+
+// A local-only space is refused before the coordinator is asked, with
+// an error callers can tell apart from a coordinator answer.
+func TestCredentialProvider_LocalOnly(t *testing.T) {
+	localOnly := newLocalOnlySpaces()
+	localOnly.mark("space1")
+	c := newCredentialProvider(localOnly)
+	_, err := c.GetCredential(context.Background(), &spacesyncproto.RawSpaceHeaderWithId{Id: "space1"})
+	require.ErrorIs(t, err, ErrSpaceLocalOnly)
+}

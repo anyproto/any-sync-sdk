@@ -92,3 +92,36 @@ func TestConcurrent(t *testing.T) {
 		t.Fatal("no callbacks fired")
 	}
 }
+
+func TestDispatchIf(t *testing.T) {
+	r := New[int]()
+	keepCalls := 0
+	r.DispatchIf(1, func() bool { keepCalls++; return true })
+	if keepCalls != 0 {
+		t.Fatalf("keep called %d times with no subscribers", keepCalls)
+	}
+
+	alive := true
+	var seen int
+	c1 := r.Add(func(int) {
+		seen++
+		alive = false
+	})
+	c2 := r.Add(func(int) {
+		seen++
+		alive = false
+	})
+	defer c1()
+	defer c2()
+
+	r.DispatchIf(7, func() bool {
+		keepCalls++
+		return alive
+	})
+	if seen != 1 {
+		t.Fatalf("expected only first subscriber to fire, got %d", seen)
+	}
+	if keepCalls != 2 {
+		t.Fatalf("expected keep checked before each subscriber (2), got %d", keepCalls)
+	}
+}

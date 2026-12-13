@@ -309,6 +309,17 @@ func TestE2E_OneToOne_ApproveIncoming(t *testing.T) {
 	require.True(t, ok, "bob must derive the same 1-1 id Alice initiated")
 	assert.Equal(t, space.StatusOneToOnePending, si.Status)
 
+	// A 1-1 has no invites: a forged member token is refused once the
+	// network holds the space, and the pending row stays pending.
+	forgedKey, _, err := anySyncCryptoGenerate()
+	require.NoError(t, err)
+	forged, err := space.EncodeInvite(space.Invite{SpaceId: id, InviteKey: forgedKey})
+	require.NoError(t, err)
+	require.ErrorIs(t, joinAnswer(ctx, bob, forged), space.ErrInviteNotFound, "a forged token on a pending 1-1")
+	si, ok = infoByID(t, ctx, bob, id)
+	require.True(t, ok)
+	assert.Equal(t, space.StatusOneToOnePending, si.Status, "a forged token must not accept a 1-1")
+
 	// While pending, a read path must not materialize the 1-1: Get is
 	// guarded, and no any-sync storage may exist. The stakes are higher
 	// than for a regular join — the two-writer ACL hands Bob a read key
@@ -338,6 +349,7 @@ func TestE2E_OneToOne_ApproveIncoming(t *testing.T) {
 	si, ok = infoByID(t, ctx, bob, id)
 	require.True(t, ok)
 	assert.Equal(t, space.StatusActive, si.Status)
+	require.ErrorIs(t, joinAnswer(ctx, bob, forged), space.ErrAlreadyMember, "a forged token on an active 1-1")
 
 	// Cross-device acceptance: bob accepted on device 1 only. Once the
 	// synced remote=active reaches device 2 it wins over the stale

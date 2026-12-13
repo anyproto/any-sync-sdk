@@ -3,7 +3,7 @@ package spaceobjects
 import (
 	"context"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -103,7 +103,7 @@ func declaredIndexNames(coll anystore.Collection) []string {
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -144,7 +144,7 @@ func TestIndexes_PerObjectDatasetFollowsItsRegistration(t *testing.T) {
 	seedIndexDef(t, ctx, db, catTypeId, "notes", "by_title", "b1", "title")
 	notes := types.CollectionName(catTypeId, "notes")
 
-	store := NewStore(nil, db, nil, "spaceA", nil, nil, nil, nil)
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 
 	reg := store.catalog.snapshot().regs[notes]
@@ -257,7 +257,7 @@ func TestIndexes_StartAndClose(t *testing.T) {
 	writeTitle(t, ctx, ctrl, "obj1", samples, "r1", "v1", "one")
 	seedIndexDef(t, ctx, store.db, catTypeId, "samples", "by_title", "c1", "title")
 
-	reopened := NewStore(nil, store.db, nil, "spaceA", nil, nil, nil, nil)
+	reopened := NewStore(StoreConfig{DB: store.db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = reopened.Close() })
 	// Not started: a refresh kicks nothing, and nothing builds.
 	reopened.refreshType(ctx, catTypeId)

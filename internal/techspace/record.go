@@ -71,12 +71,6 @@ type SpaceIndexRecord struct {
 	// are cleared one-by-one on confirmed delivery.
 	InviteNotifyPending []string
 
-	// CreatedAt is the added-to-account time in unix seconds, stamped by
-	// SpaceIndexHandler.BeforeCreate when the row first lands (see
-	// FieldCreatedAt). Zero on rows created before the field existed —
-	// treat 0 as "unknown".
-	CreatedAt int64
-
 	// Settings is the client-writable free-form settings object
 	// (FieldSettings, synced account-wide), decoded to Go natives —
 	// string / float64 / bool per JSON semantics, without
@@ -90,18 +84,31 @@ type SpaceIndexRecord struct {
 	// Written via Service.SetPushKeys.
 	PushKeys *space.PushKeys
 
+	// GuestKey is the shared read-only guest identity's private key
+	// (FieldGuestKey, synced) on a guest-mode row — the space was added
+	// via a guest invite and loads signing as this identity. Empty on
+	// all other rows; presence is the guest-mode discriminator.
+	GuestKey string
+
+	// IssuedInviteKeys is this account's custody of the invite private
+	// keys it issued for the space, keyed by kind — IssuedKeyMember /
+	// IssuedKeyGuest (FieldIssuedInviteKeys, synced). Nil / missing kind
+	// means no custody: this account never minted that invite here, or
+	// revoked it.
+	IssuedInviteKeys map[string]string
+
+	// CreatedAt is the added-to-account time in unix seconds, stamped by
+	// SpaceIndexHandler.BeforeCreate when the row first lands (see
+	// FieldCreatedAt). Zero on rows created before the field existed —
+	// treat 0 as "unknown".
+	CreatedAt int64
+
 	// OwnRole is this account's own ACL permission in the space
 	// (FieldOwnRole, ScopeLocal), mirrored from ACL state by the same
 	// per-space watcher as PushKeys. PermissionNone until the mirror
 	// first runs — "unknown yet", not a verdict. Written via
 	// Service.SetOwnRole.
 	OwnRole space.Permission
-
-	// GuestKey is the shared read-only guest identity's private key
-	// (FieldGuestKey, synced) on a guest-mode row — the space was added
-	// via a guest invite and loads signing as this identity. Empty on
-	// all other rows; presence is the guest-mode discriminator.
-	GuestKey string
 
 	// Derived marks a row written by the account's own Spaces().Derive
 	// (FieldDerived, synced, set-once). Gates the Delete refusal —
@@ -125,12 +132,9 @@ type SpaceIndexRecord struct {
 	// p2p records.
 	P2PAdvertise bool
 
-	// IssuedInviteKeys is this account's custody of the invite private
-	// keys it issued for the space, keyed by kind — IssuedKeyMember /
-	// IssuedKeyGuest (FieldIssuedInviteKeys, synced). Nil / missing kind
-	// means no custody: this account never minted that invite here, or
-	// revoked it.
-	IssuedInviteKeys map[string]string
+	// UpgradeRequired mirrors per-space unsatisfied CRDT upgrade marks onto
+	// the device-local tech-space row (FieldUpgradeRequired, ScopeLocal).
+	UpgradeRequired bool
 }
 
 // IssuedInviteKey returns the custody entry for one issued-key kind,
@@ -166,6 +170,7 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		ParentSpaceId:       v.GetString(FieldParentSpaceId),
 		Refusal:             space.ParseRefusal(v.GetString(FieldRefusal)),
 		P2PAdvertise:        v.Get(FieldP2PAdvertise) == nil || v.GetBool(FieldP2PAdvertise),
+		UpgradeRequired:     v.GetBool(FieldUpgradeRequired),
 		// The stamp is a TypeDateTime instant; rows written before that
 		// carried epoch seconds and read the old way until the re-index
 		// reaches them (anyencx.StampSeconds handles both).

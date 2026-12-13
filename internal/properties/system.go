@@ -39,21 +39,18 @@ import (
 // `objects` collection model.
 const Dataset = "objects"
 
-// HandlerVersion is the DataVersion string stamped on every change
-// this handler emits when a write carries no schema pairs (see
-// docs/types-properties-proposal.md § "Change-level DataVersion").
+// HandlerVersion is a legacy opaque DataVersion label retained for test fixtures (stripped on LocalWrite; wire evolution uses FormatVersion).
 const HandlerVersion = "systemPropertyHandler-v1"
+
+// FormatVersion is the wire format version of the objects dataset (v2 splits direct membership into any.directCollections and derives any.collections).
+const FormatVersion = 2
 
 // LocalVersion is the handler's LOCAL logic version (HandlerReg.Version)
 // — bumped when already-materialized rows would come out different, so
-// the SDK rebuilds them from the DAG (docs/versioning.md). v2: the
-// derived createdAt / modifiedAt stamps are TypeDateTime instants, not
-// epoch numbers. v3: modifiedAt is also stamped by changes on the
-// object's other datasets (StampObject), so rows stamped by property
-// writes alone are stale. v4: modifiedBy is stamped next to
-// modifiedAt. v5: a create sheds only its failing keys, so a row that
-// lost its create to a removed property rebuilds with it.
-const LocalVersion = 5
+// the SDK rebuilds them from the DAG (docs/versioning.md). v6: splits
+// direct collections into `any.directCollections` and derives
+// `any.collections` across parent collection chains.
+const LocalVersion = 6
 
 // SystemPropertiesHandler validates property writes on every user
 // object. Corresponds to the `baseProperty` handler named in
@@ -87,8 +84,13 @@ const LocalVersion = 5
 // failing key rejects the write; at apply time only the failing keys
 // are shed and the rest of the op applies (the op drops when every
 // key fails): BeforeCreate sheds them itself, a rejected modify op is
-// re-probed per key by the controller. $unset / $delete touch no value
-// and are always valid.
+// re-probed per key by the controller. $delete is always valid; $unset
+// skips membership/unknown-property checks (so removed properties can
+// still be cleared), rejects static ScopeDerived 2-segment targets on
+// both local and inbound paths, and refuses local/account 2-segment
+// properties and broad namespaces declaring local or account properties
+// on local PreValidate (keeping inbound/replay permissive so cross-tree
+// arrival order and Reindex always converge).
 type SystemPropertiesHandler struct {
 	// Registry resolves declared kinds. May be nil — when nil the
 	// handler skips kind validation entirely (passes everything),
@@ -104,7 +106,7 @@ type SystemPropertiesHandler struct {
 	// Classify reports what a definition id names (a type, a
 	// collection, or nothing resolvable here) so the local write
 	// pre-flight refuses a known id in the wrong slot: a collection
-	// set as `any.type`, a type added to `any.collections`. Unknown
+	// set as `any.type`, a type added to `any.directCollections`. Unknown
 	// ids pass — the definition may not have synced yet; a read
 	// failure fails the write closed. Nil classifies nothing.
 	Classify func(ctx context.Context, id string) (OwnerKind, error)
@@ -121,6 +123,12 @@ type SystemPropertiesHandler struct {
 	// SpaceIndexId is the space's derived spaceIndex object: the one
 	// row whose type may be `spaceIndex`. Empty admits it on no row.
 	SpaceIndexId string
+
+	// ParentCollection returns collectionId's parent collection id (or "" when none / unknown).
+	ParentCollection func(collectionId string) string
+
+	// ValidateParent validates a non-empty collection.parentId written by a local change.
+	ValidateParent func(ctx context.Context, selfId, parentId string) error
 }
 
 // New constructs a SystemPropertiesHandler bound to a Registry. Pass
@@ -136,6 +144,81 @@ func NewWithGrants(reg types.Registry, grants func(members map[string]struct{}) 
 }
 
 func (*SystemPropertiesHandler) Init(_ context.Context) error { return nil }
+
+// ClassifySetPath reports how path relates to array properties declared in h.Registry.
+func (h *SystemPropertiesHandler) ClassifySetPath(path []string) crdt.SetPathRelation {
+	if h == nil || h.Registry == nil || len(path) == 0 {
+		return crdt.SetPathNone
+	}
+	if len(path) >= 2 {
+		kind, ok := h.Registry.LookupKind(path[0], path[1])
+		if !ok || kind != schema.KindArray {
+			return crdt.SetPathNone
+		}
+		if path[0] == anytype.TypeId && path[1] == anytype.FieldCollections {
+			if props, ok := h.Registry.PropsOf(anytype.TypeId); ok {
+				for _, p := range props {
+					if p.Id == anytype.FieldCollections && p.EffectiveScope() == schema.ScopeDerived {
+						return crdt.SetPathNone
+					}
+				}
+			}
+		}
+		if len(path) == 2 {
+			return crdt.SetPathSelf
+		}
+		return crdt.SetPathBelow
+	}
+	props, ok := h.Registry.PropsOf(path[0])
+	if !ok {
+		return crdt.SetPathNone
+	}
+	for _, p := range props {
+		if p.Kind == schema.KindArray && p.EffectiveScope() != schema.ScopeDerived {
+			return crdt.SetPathAbove
+		}
+	}
+	return crdt.SetPathNone
+}
+
+// ValidateAncestorSetPayload checks array and derived properties inside an ancestor object $set payload.
+func (h *SystemPropertiesHandler) ValidateAncestorSetPayload(path []string, payload *anyenc.Value) (err error) {
+	if h == nil || h.Registry == nil || len(path) != 1 || payload == nil || payload.Type() != anyenc.TypeObject {
+		return nil
+	}
+	props, ok := h.Registry.PropsOf(path[0])
+	if !ok {
+		return nil
+	}
+	for _, p := range props {
+		v := payload.Get(p.Id)
+		if v == nil {
+			continue
+		}
+		if sc := p.EffectiveScope(); sc == schema.ScopeDerived {
+			return &ValidationError{
+				Reason: ReasonScopeMismatch, TypeId: path[0], PropId: p.Id, PropName: p.Name,
+				DeclaredScope: sc, WriteRoute: schema.ScopeSynced,
+			}
+		}
+		if p.Kind != schema.KindArray {
+			continue
+		}
+		if got := schema.KindOf(v); got != schema.KindArray {
+			return &ValidationError{
+				Reason: ReasonKindMismatch, TypeId: path[0], PropId: p.Id, PropName: p.Name,
+				Expected: schema.KindArray, Got: got,
+			}
+		}
+		if err := crdt.ValidateSetArray(v); err != nil {
+			return &ValidationError{
+				Reason: ReasonInvalidValue, TypeId: path[0], PropId: p.Id, PropName: p.Name,
+				Detail: err.Error(),
+			}
+		}
+	}
+	return nil
+}
 
 // BeforeCreate validates every op in the creation payload, then
 // auto-stamps the `any`-scope auto fields (author, createdAt,
@@ -163,17 +246,100 @@ func (*SystemPropertiesHandler) Init(_ context.Context) error { return nil }
 // No membership check (out-of-order tolerance).
 func (h *SystemPropertiesHandler) BeforeCreate(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
 	if h.Registry != nil && len(rec.Ops) > 0 {
-		kept := rec.Ops[:0]
+		var kept []crdt.Op
+		copied := false
 		for i := range rec.Ops {
-			if verr := h.validateOp(&rec.Ops[i], nil, true); verr != nil {
-				continue // per-op drop
+			op := rec.Ops[i]
+			ok := h.validateCreateOp(&op, i, sink)
+			if !ok {
+				if !copied {
+					kept = make([]crdt.Op, 0, len(rec.Ops))
+					kept = append(kept, rec.Ops[:i]...)
+					copied = true
+				}
+				continue
 			}
-			kept = append(kept, rec.Ops[i])
+			if op.Payload != rec.Ops[i].Payload && !copied {
+				kept = make([]crdt.Op, 0, len(rec.Ops))
+				kept = append(kept, rec.Ops[:i]...)
+				copied = true
+			}
+			if copied {
+				kept = append(kept, op)
+			}
 		}
-		rec.Ops = kept
+		if copied {
+			rec.Ops = kept
+		}
 	}
 	stampAutoFields(ctx, sink)
 	return nil
+}
+
+func (h *SystemPropertiesHandler) validateCreateOp(op *crdt.Op, opIndex int, sink *crdt.Sink) bool {
+	if op.Type == crdt.OpDelete {
+		return true
+	}
+	if len(op.Path) == 0 {
+		return h.shedCreateMultiField(op, opIndex, sink)
+	}
+	if op.Type == crdt.OpUnset && len(op.Path) <= 2 {
+		if len(op.Path) == 2 {
+			if verr := h.checkUnsetScope(op.Path[0], op.Path[1], false); verr != nil {
+				if sink != nil {
+					sink.RejectOp(opIndex, verr)
+				}
+				return false
+			}
+		}
+		return true
+	}
+	if verr := h.validateSinglePath(op.Path, op.Payload, op.Type, nil); verr != nil {
+		if sink != nil {
+			sink.RejectOp(opIndex, verr)
+		}
+		return false
+	}
+	return true
+}
+
+func (h *SystemPropertiesHandler) shedCreateMultiField(op *crdt.Op, opIndex int, sink *crdt.Sink) bool {
+	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+		return true
+	}
+	obj, _ := op.Payload.Object()
+	var (
+		failed []int
+		pos    int
+	)
+	obj.Visit(func(k []byte, v *anyenc.Value) {
+		idx := pos
+		pos++
+		verr := h.validateMultiFieldKey(string(k), v, op.Type, nil)
+		if verr == nil {
+			return
+		}
+		if sink != nil {
+			sink.RejectOp(opIndex, verr)
+		}
+		failed = append(failed, idx)
+	})
+	if len(failed) == 0 {
+		return true
+	}
+	if len(failed) == obj.Len() {
+		return false
+	}
+	kept := (&anyenc.Arena{}).NewObject()
+	pos = 0
+	obj.Visit(func(k []byte, v *anyenc.Value) {
+		if !slices.Contains(failed, pos) {
+			kept.Set(string(k), v)
+		}
+		pos++
+	})
+	op.Payload = kept
+	return true
 }
 
 // stampAutoFields queues derived ops for the row-root auto fields
@@ -297,7 +463,7 @@ func stampModified(ctx *crdt.ChangeCtx, sink *crdt.Sink) {
 // and reads as "latest valid write attempt".
 func (h *SystemPropertiesHandler) BeforeModify(ctx *crdt.ChangeCtx, _ *crdt.RecordChange, op *crdt.Op, sink *crdt.Sink) error {
 	if h.Registry != nil {
-		if verr := h.validateOp(op, nil, false); verr != nil {
+		if verr := h.validateOp(op, nil); verr != nil {
 			return verr
 		}
 	}
@@ -350,12 +516,60 @@ func (h *SystemPropertiesHandler) PreValidate(ch *crdt.Change, before *anyenc.Va
 	if verr := h.checkReservedCarriers(ch, before, adds); verr != nil {
 		return verr
 	}
+	if verr := checkDirectCollectionLimit(ch, before, adds); verr != nil {
+		return verr
+	}
 	pf := h.buildPreflight(ch, before, adds)
 	for ri := range ch.Records {
 		rc := &ch.Records[ri]
 		for oi := range rc.Ops {
-			if verr := h.validateOp(&rc.Ops[oi], pf, false); verr != nil {
+			if verr := h.validateOp(&rc.Ops[oi], pf); verr != nil {
 				return verr
+			}
+		}
+	}
+	return h.checkCollectionParents(ch, before)
+}
+
+func (h *SystemPropertiesHandler) checkCollectionParents(ch *crdt.Change, before *anyenc.Value) (err error) {
+	if h.ValidateParent == nil {
+		return nil
+	}
+	existing := ""
+	if before != nil {
+		existing = before.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp)
+	}
+	ctx := context.Background()
+	parentKey := collectiontype.TypeId + "." + collectiontype.FieldParentIdProp
+	for ri := range ch.Records {
+		for oi := range ch.Records[ri].Ops {
+			op := &ch.Records[ri].Ops[oi]
+			if op.Type != crdt.OpSet || op.Payload == nil {
+				continue
+			}
+			switch {
+			case len(op.Path) == 2 && op.Path[0] == collectiontype.TypeId && op.Path[1] == collectiontype.FieldParentIdProp:
+				if op.Payload.Type() == anyenc.TypeString {
+					if pid := string(op.Payload.GetStringBytes()); pid != "" && pid != existing {
+						if err := h.ValidateParent(ctx, ch.ObjectId, pid); err != nil {
+							return err
+						}
+					}
+				}
+			case len(op.Path) == 0 && op.Payload.Type() == anyenc.TypeObject:
+				obj, _ := op.Payload.Object()
+				var firstErr error
+				obj.Visit(func(k []byte, v *anyenc.Value) {
+					if firstErr != nil || string(k) != parentKey || v == nil || v.Type() != anyenc.TypeString {
+						return
+					}
+					if pid := string(v.GetStringBytes()); pid != "" && pid != existing {
+						firstErr = h.ValidateParent(ctx, ch.ObjectId, pid)
+					}
+				})
+				if firstErr != nil {
+					return firstErr
+				}
 			}
 		}
 	}
@@ -373,7 +587,7 @@ type membershipAdds struct {
 }
 
 // collectMembership scans a change for writes to `any.type` and
-// `any.collections`: the multi-field $set (dotted keys), the
+// `any.directCollections`: the multi-field $set (dotted keys), the
 // single-path $set on either field, $addToSet on the collections
 // list, and $unset of the type.
 func collectMembership(ch *crdt.Change) membershipAdds {
@@ -393,7 +607,7 @@ func collectMembership(ch *crdt.Change) membershipAdds {
 						if v.Type() == anyenc.TypeString {
 							m.typeSet, m.typeId = true, string(v.GetStringBytes())
 						}
-					case anytype.TypeId + "." + anytype.FieldCollections:
+					case anytype.TypeId + "." + anytype.FieldDirectCollections:
 						m.addCollections(v)
 					}
 				})
@@ -419,7 +633,7 @@ func collectMembership(ch *crdt.Change) membershipAdds {
 				case crdt.OpUnset:
 					m.typeSet, m.typeId = true, ""
 				}
-			case len(op.Path) == 2 && op.Path[0] == anytype.TypeId && op.Path[1] == anytype.FieldCollections:
+			case len(op.Path) == 2 && op.Path[0] == anytype.TypeId && op.Path[1] == anytype.FieldDirectCollections:
 				switch op.Type {
 				case crdt.OpSet:
 					m.addCollections(op.Payload)
@@ -456,7 +670,7 @@ func (m *membershipAdds) addCollections(v *anyenc.Value) {
 }
 
 // checkSlots refuses a known id written to the wrong membership field:
-// a collection as `any.type`, a type in `any.collections`. The markers
+// a collection as `any.type`, a type in `any.directCollections`. The markers
 // and the universal type are not classified (they are the slot's own
 // vocabulary); an unknown id passes.
 func (h *SystemPropertiesHandler) checkSlots(adds membershipAdds) error {
@@ -479,14 +693,14 @@ func (h *SystemPropertiesHandler) checkSlots(adds membershipAdds) error {
 	}
 	for id := range adds.collections {
 		if isMarker(id) {
-			return &ValidationError{Reason: ReasonWrongSlot, TypeId: id, Slot: anytype.FieldCollections, Kind: OwnerType}
+			return &ValidationError{Reason: ReasonWrongSlot, TypeId: id, Slot: anytype.FieldDirectCollections, Kind: OwnerType}
 		}
 		k, err := h.Classify(ctx, id)
 		if err != nil {
 			return fmt.Errorf("properties: classify %s: %w", id, err)
 		}
 		if k == OwnerType {
-			return &ValidationError{Reason: ReasonWrongSlot, TypeId: id, Slot: anytype.FieldCollections, Kind: k}
+			return &ValidationError{Reason: ReasonWrongSlot, TypeId: id, Slot: anytype.FieldDirectCollections, Kind: k}
 		}
 	}
 	return nil
@@ -575,20 +789,36 @@ type preflight struct {
 // values under `type` (an underscore-prefixed top-level field is
 // protocol-owned). The namespace is granted off the marker alone, so
 // a row that merely names the meta id as its type cannot reach it.
-func (h *SystemPropertiesHandler) buildPreflight(ch *crdt.Change, before *anyenc.Value, adds membershipAdds) *preflight {
+func (h *SystemPropertiesHandler) buildPreflight(ch *crdt.Change, before *anyenc.Value, adds membershipAdds) (pf *preflight) {
 	members := map[string]struct{}{anytype.TypeId: {}}
 	typeId := ""
 	if before != nil {
 		typeId = before.GetString(anytype.TypeId, anytype.FieldType)
-		for _, v := range before.GetArray(anytype.TypeId, anytype.FieldCollections) {
-			members[string(v.GetStringBytes())] = struct{}{}
+		var baseColls []string
+		if dc := before.Get(anytype.TypeId, anytype.FieldDirectCollections); dc != nil {
+			for _, v := range dc.GetArray() {
+				baseColls = append(baseColls, string(v.GetStringBytes()))
+			}
+		} else {
+			for _, v := range before.GetArray(anytype.TypeId, anytype.FieldCollections) {
+				baseColls = append(baseColls, string(v.GetStringBytes()))
+			}
+		}
+		for _, id := range expandCollections(baseColls, h.ParentCollection, 0) {
+			members[id] = struct{}{}
 		}
 	}
 	if adds.typeSet {
 		typeId = adds.typeId
 	}
-	for id := range adds.collections {
-		members[id] = struct{}{}
+	if len(adds.collections) > 0 {
+		added := make([]string, 0, len(adds.collections))
+		for id := range adds.collections {
+			added = append(added, id)
+		}
+		for _, id := range expandCollections(added, h.ParentCollection, 0) {
+			members[id] = struct{}{}
+		}
 	}
 	if typeId != "" {
 		members[typeId] = struct{}{}
@@ -623,81 +853,72 @@ func (h *SystemPropertiesHandler) buildPreflight(ch *crdt.Change, before *anyenc
 	return &preflight{members: members, list: list}
 }
 
-// validateOp routes by op shape. pf != nil enables the local pre-flight
-// membership check; nil is apply-time mode. shed lets an apply-time
-// multi-field op keep its passing keys (see validateMultiField).
-// $unset / $delete touch no value and are always valid (no `required`
-// keyword in v1).
-func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight, shed bool) *ValidationError {
-	if op.Type == crdt.OpUnset || op.Type == crdt.OpDelete {
+// validateOp routes by op shape; pf != nil enables the local pre-flight membership check.
+func (h *SystemPropertiesHandler) validateOp(op *crdt.Op, pf *preflight) *ValidationError {
+	if op.Type == crdt.OpDelete {
 		return nil
 	}
 	if len(op.Path) == 0 {
-		return h.validateMultiField(op, pf, shed && pf == nil)
+		return h.validateMultiField(op, pf)
+	}
+	if op.Type == crdt.OpUnset && len(op.Path) <= 2 {
+		if len(op.Path) == 2 {
+			return h.checkUnsetScope(op.Path[0], op.Path[1], pf != nil)
+		}
+		if len(op.Path) == 1 && pf != nil {
+			return h.checkNamespaceUnsetScope(op.Path[0])
+		}
+		return nil
 	}
 	return h.validateSinglePath(op.Path, op.Payload, op.Type, pf)
+}
+
+type fieldCheckIn struct {
+	typeId  string
+	propId  string
+	nested  bool
+	payload *anyenc.Value
+	opType  crdt.OpType
+	pf      *preflight
 }
 
 func (h *SystemPropertiesHandler) validateSinglePath(path []string, payload *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
 	if len(path) < 2 {
 		return &ValidationError{Reason: ReasonInvalidPath, Path: path}
 	}
-	return h.validateFieldPath(path[0], path[1], len(path) > 2, payload, opType, pf)
+	return h.validateFieldPath(fieldCheckIn{
+		typeId:  path[0],
+		propId:  path[1],
+		nested:  len(path) > 2,
+		payload: payload,
+		opType:  opType,
+		pf:      pf,
+	})
 }
 
-// validateMultiField walks a multi-field $set payload. Every top-level
-// key is a dotted "typeId.propId" pair, or "typeId.propId.sub…" for a
-// leaf under an object-kind property. The first failing key rejects
-// the whole op, unless shed is set: then every failing key is removed
-// from the payload and the surviving keys apply, and the op is
-// rejected only when no key survives (spec §"Validation atomicity").
-// BeforeCreate sheds; BeforeModify and the pre-flight report the whole
-// op (the controller re-probes a rejected modify op per key, the
-// pre-flight refuses the write).
-func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight, shed bool) *ValidationError {
+// validateMultiField validates a multi-field op payload and returns the first failing key's error.
+func (h *SystemPropertiesHandler) validateMultiField(op *crdt.Op, pf *preflight) *ValidationError {
 	if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
 		return nil
 	}
 	obj, _ := op.Payload.Object()
-	var (
-		firstErr *ValidationError
-		failed   []int // positions in the payload; a key may repeat
-		pos      int
-	)
+	var firstErr *ValidationError
 	obj.Visit(func(k []byte, v *anyenc.Value) {
-		pos++
-		if !shed && firstErr != nil {
+		if firstErr != nil {
 			return
 		}
-		verr := h.validateMultiFieldKey(string(k), v, op.Type, pf)
-		if verr == nil {
-			return
-		}
-		if firstErr == nil {
+		if verr := h.validateMultiFieldKey(string(k), v, op.Type, pf); verr != nil {
 			firstErr = verr
 		}
-		failed = append(failed, pos-1)
 	})
-	if firstErr == nil || !shed || len(failed) == obj.Len() {
-		return firstErr
-	}
-	// The op takes a new payload holding the survivors; the decoded
-	// payload itself is left as the codec produced it, and the kept
-	// values are referenced, not copied, as in crdt.filterOpFields.
-	kept := (&anyenc.Arena{}).NewObject()
-	pos = 0
-	obj.Visit(func(k []byte, v *anyenc.Value) {
-		if !slices.Contains(failed, pos) {
-			kept.Set(string(k), v)
-		}
-		pos++
-	})
-	op.Payload = kept
-	return nil
+	return firstErr
 }
 
 // validateMultiFieldKey checks one dotted key of a multi-field op.
 func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
+	if opType == crdt.OpUnset && strings.Count(key, ".") < 2 {
+		return h.validateMultiFieldUnsetKey(key, pf)
+	}
 	dot := strings.IndexByte(key, '.')
 	if dot <= 0 || dot == len(key)-1 {
 		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
@@ -710,85 +931,96 @@ func (h *SystemPropertiesHandler) validateMultiFieldKey(key string, v *anyenc.Va
 		}
 		propId, nested = rest[:sub], true
 	}
-	return h.validateFieldPath(typeId, propId, nested, v, opType, pf)
+	return h.validateFieldPath(fieldCheckIn{
+		typeId:  typeId,
+		propId:  propId,
+		nested:  nested,
+		payload: v,
+		opType:  opType,
+		pf:      pf,
+	})
 }
 
-// validateFieldPath is validateField for a path that may descend below
-// the property: a nested write is admitted only under an object-kind
-// property (the value shape below it is the writer's — a free-form
-// object such as the meta-type's `meta` bag), and every op type on it
-// must be a $set (the container ops address the property itself).
-func (h *SystemPropertiesHandler) validateFieldPath(typeId, propId string, nested bool, payload *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
-	if !nested {
-		return h.validateField(typeId, propId, payload, opType, pf)
+func (h *SystemPropertiesHandler) validateMultiFieldUnsetKey(key string, pf *preflight) *ValidationError {
+	if dot := strings.IndexByte(key, '.'); dot >= 0 {
+		if dot == 0 || dot == len(key)-1 {
+			return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
+		}
+		return h.checkUnsetScope(key[:dot], key[dot+1:], pf != nil)
 	}
-	if opType != crdt.OpSet {
-		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{typeId, propId}}
+	if key == "" {
+		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{key}}
 	}
-	// Resolve and scope-check the property as a whole, then require an
-	// object kind instead of checking the leaf's kind: a kindCheck
-	// against a synthetic object payload would pass exactly when the
-	// declared kind is object.
-	if verr := h.validateField(typeId, propId, nestedProbe, crdt.OpSet, pf); verr != nil {
-		return verr
+	if pf != nil {
+		return h.checkNamespaceUnsetScope(key)
 	}
 	return nil
 }
 
-// nestedProbe is the payload validateFieldPath checks a nested write's
-// property with: an empty object, so the kind rule reads "declared
-// kind must be object".
+func (h *SystemPropertiesHandler) validateFieldPath(in fieldCheckIn) *ValidationError {
+	if !in.nested {
+		return h.validateField(in)
+	}
+	if in.opType != crdt.OpSet && in.opType != crdt.OpUnset {
+		return &ValidationError{Reason: ReasonInvalidPath, Path: []string{in.typeId, in.propId}}
+	}
+	in.payload = nestedProbe
+	in.opType = crdt.OpSet
+	return h.validateField(in)
+}
+
 var nestedProbe = func() *anyenc.Value {
 	a := &anyenc.Arena{}
 	return a.NewObject()
 }()
 
-// validateField is the shared per-(typeId, propId) check. Order:
-// membership (pre-flight only) → type resolvable → property declared →
-// scope → kind. Returns the first violation as a *ValidationError, or
-// nil.
-//
-// The scope check is the convergent guard that keeps version domains
-// path-disjoint: this handler only ever runs on the synced (DAG)
-// route, so any op targeting a property whose declared scope is not
-// ScopeSynced is dropped — account values arrive via the tech-space
-// mirror's injected applies and local values via LocalSet, neither of
-// which runs this handler. A malicious or buggy peer addressing an
-// account/local propId through the DAG is rejected identically on
-// every peer (the DataVersion gate parks changes whose schema hasn't
-// synced, so the registry lookup is never racing the definition).
-func (h *SystemPropertiesHandler) validateField(typeId, propId string, payload *anyenc.Value, opType crdt.OpType, pf *preflight) *ValidationError {
-	if pf != nil {
-		if _, ok := pf.members[typeId]; !ok {
-			return &ValidationError{Reason: ReasonTypeNotImplemented, TypeId: typeId, Members: pf.list}
+func (h *SystemPropertiesHandler) validateField(in fieldCheckIn) (verr *ValidationError) {
+	if in.pf != nil {
+		if _, ok := in.pf.members[in.typeId]; !ok {
+			return &ValidationError{Reason: ReasonTypeNotImplemented, TypeId: in.typeId, Members: in.pf.list}
 		}
 	}
-	props, ok := h.Registry.PropsOf(typeId)
+	props, ok := h.Registry.PropsOf(in.typeId)
 	if !ok {
-		return &ValidationError{Reason: ReasonTypeUnknown, TypeId: typeId, PropId: propId}
+		return &ValidationError{Reason: ReasonTypeUnknown, TypeId: in.typeId, PropId: in.propId}
 	}
 	var info types.PropInfo
 	found := false
 	for _, p := range props {
-		if p.Id == propId {
+		if p.Id == in.propId {
 			info, found = p, true
 			break
 		}
 	}
 	if !found {
-		return &ValidationError{Reason: ReasonUnknownProperty, TypeId: typeId, PropId: propId, Known: props}
+		return &ValidationError{Reason: ReasonUnknownProperty, TypeId: in.typeId, PropId: in.propId, Known: props}
 	}
 	if sc := info.EffectiveScope(); sc != schema.ScopeSynced {
 		return &ValidationError{
-			Reason: ReasonScopeMismatch, TypeId: typeId, PropId: propId, PropName: info.Name,
+			Reason: ReasonScopeMismatch, TypeId: in.typeId, PropId: in.propId, PropName: info.Name,
 			DeclaredScope: sc, WriteRoute: schema.ScopeSynced,
 		}
 	}
-	expected, got, ok := kindCheck(opType, info.Kind, payload)
+	expected, got, ok := kindCheck(in.opType, info.Kind, in.payload)
 	if !ok {
 		return &ValidationError{
-			Reason: ReasonKindMismatch, TypeId: typeId, PropId: propId, PropName: info.Name,
+			Reason: ReasonKindMismatch, TypeId: in.typeId, PropId: in.propId, PropName: info.Name,
 			Expected: expected, Got: got,
+		}
+	}
+	if !in.nested && info.Kind == schema.KindArray {
+		var err error
+		switch in.opType {
+		case crdt.OpSet:
+			err = crdt.ValidateSetArray(in.payload)
+		case crdt.OpAddToSet, crdt.OpPull:
+			err = crdt.ValidateSetElement(in.payload)
+		}
+		if err != nil {
+			return &ValidationError{
+				Reason: ReasonInvalidValue, TypeId: in.typeId, PropId: in.propId, PropName: info.Name,
+				Detail: err.Error(),
+			}
 		}
 	}
 	return nil
@@ -810,5 +1042,407 @@ func kindCheck(opType crdt.OpType, declared schema.Kind, payload *anyenc.Value) 
 	default: // OpSet
 		got = schema.KindOf(payload)
 		return declared, got, got == declared
+	}
+}
+
+// checkUnsetScope refuses 2-segment $unset on ScopeDerived always, and on ScopeLocal/ScopeAccount for local writes.
+func (h *SystemPropertiesHandler) checkUnsetScope(typeId, propId string, local bool) *ValidationError {
+	if h == nil || h.Registry == nil {
+		return nil
+	}
+	props, ok := h.Registry.PropsOf(typeId)
+	if !ok {
+		return nil
+	}
+	for _, p := range props {
+		if p.Id != propId {
+			continue
+		}
+		sc := p.EffectiveScope()
+		if sc == schema.ScopeDerived || (local && sc != schema.ScopeSynced) {
+			return &ValidationError{
+				Reason: ReasonScopeMismatch, TypeId: typeId, PropId: propId, PropName: p.Name,
+				DeclaredScope: sc, WriteRoute: schema.ScopeSynced,
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+// checkNamespaceUnsetScope refuses a local broad namespace $unset when typeId declares local or account properties.
+func (h *SystemPropertiesHandler) checkNamespaceUnsetScope(typeId string) *ValidationError {
+	if h == nil || h.Registry == nil {
+		return nil
+	}
+	props, ok := h.Registry.PropsOf(typeId)
+	if !ok {
+		return nil
+	}
+	var chosen *types.PropInfo
+	for i := range props {
+		p := &props[i]
+		sc := p.EffectiveScope()
+		if sc != schema.ScopeLocal && sc != schema.ScopeAccount {
+			continue
+		}
+		if chosen == nil || p.Id < chosen.Id {
+			chosen = p
+		}
+	}
+	if chosen == nil {
+		return nil
+	}
+	return &ValidationError{
+		Reason: ReasonScopeMismatch, TypeId: typeId, PropId: chosen.Id, PropName: chosen.Name,
+		DeclaredScope: chosen.EffectiveScope(), WriteRoute: schema.ScopeSynced,
+	}
+}
+
+// MaxDirectCollections caps direct collection memberships per object.
+const MaxDirectCollections = 64
+
+// MaxCollectionAncestors caps per-collection ancestor chain depth during membership expansion and hierarchy validation.
+const MaxCollectionAncestors = 16
+
+// ExpandCollections returns up to MaxDirectCollections unique direct collection IDs followed by unique ancestor IDs within MaxCollectionAncestors hops of any admitted direct collection (cycle-safe).
+func ExpandCollections(direct []string, parentOf func(string) string) []string {
+	return expandCollections(direct, parentOf, MaxDirectCollections)
+}
+
+func expandCollections(direct []string, parentOf func(string) string, maxDirect int) []string {
+	if len(direct) == 0 {
+		return nil
+	}
+	initCap := len(direct) * 2
+	if maxDirect > 0 {
+		initCap = min(len(direct), maxDirect) * 2
+	}
+	seen := make(map[string]struct{}, initCap)
+	out := make([]string, 0, initCap)
+	var depthsBuf [16]int
+	depths := depthsBuf[:0]
+	add := func(id string, depth int) {
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		depths = append(depths, depth)
+	}
+	for _, id := range direct {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if maxDirect > 0 && len(out) >= maxDirect {
+			break
+		}
+		add(id, 0)
+	}
+	if parentOf == nil {
+		return out
+	}
+	for i := 0; i < len(out); i++ {
+		if depths[i] >= MaxCollectionAncestors {
+			continue
+		}
+		if p := parentOf(out[i]); p != "" {
+			add(p, depths[i]+1)
+		}
+	}
+	return out
+}
+
+const (
+	legacyAnyCollectionsKey = anytype.TypeId + "." + anytype.FieldCollections
+	directAnyCollectionsKey = anytype.TypeId + "." + anytype.FieldDirectCollections
+)
+
+// NormalizeChange rewrites fv < 2 wire paths from any.collections to any.directCollections without mutating ch in place.
+func NormalizeChange(ch *crdt.Change) (out crdt.Change, changed bool) {
+	if ch == nil {
+		return crdt.Change{}, false
+	}
+	effectiveFV := ch.OriginalFormatVersion
+	if effectiveFV == 0 {
+		effectiveFV = ch.FormatVersion
+	}
+	if effectiveFV >= FormatVersion {
+		return *ch, false
+	}
+	out = *ch
+	var arena *anyenc.Arena
+	allocArena := func() *anyenc.Arena {
+		if arena == nil {
+			arena = &anyenc.Arena{}
+		}
+		return arena
+	}
+	recordsCopied := false
+	for ri := range out.Records {
+		rc := &out.Records[ri]
+		opsCopied := false
+		for oi := range rc.Ops {
+			op := rc.Ops[oi]
+			normOp, opChanged := normalizeLegacyCollectionOp(allocArena, op)
+			if !opChanged {
+				continue
+			}
+			if !recordsCopied {
+				out.Records = slices.Clone(out.Records)
+				rc = &out.Records[ri]
+				recordsCopied = true
+			}
+			if !opsCopied {
+				rc.Ops = slices.Clone(rc.Ops)
+				opsCopied = true
+			}
+			rc.Ops[oi] = normOp
+			changed = true
+		}
+	}
+	return out, changed
+}
+
+func normalizeLegacyCollectionOp(allocArena func() *anyenc.Arena, op crdt.Op) (outOp crdt.Op, changed bool) {
+	if len(op.Path) >= 2 && op.Path[0] == anytype.TypeId && op.Path[1] == anytype.FieldCollections {
+		nextPath := slices.Clone(op.Path)
+		nextPath[1] = anytype.FieldDirectCollections
+		op.Path = nextPath
+		return op, true
+	}
+	if len(op.Path) == 1 && op.Path[0] == anytype.TypeId && op.Type == crdt.OpSet &&
+		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject && op.Payload.Get(anytype.FieldCollections) != nil {
+		a := allocArena()
+		cloned := a.NewObject()
+		obj, _ := op.Payload.Object()
+		obj.Visit(func(k []byte, v *anyenc.Value) {
+			key := string(k)
+			if key == anytype.FieldCollections {
+				if op.Payload.Get(anytype.FieldDirectCollections) != nil {
+					return
+				}
+				key = anytype.FieldDirectCollections
+			}
+			cloned.Set(key, v)
+		})
+		op.Payload = cloned
+		return op, true
+	}
+	if len(op.Path) == 0 && (op.Type == crdt.OpSet || op.Type == crdt.OpUnset) &&
+		op.Payload != nil && op.Payload.Type() == anyenc.TypeObject {
+		obj, _ := op.Payload.Object()
+		hasLegacy := false
+		obj.Visit(func(k []byte, _ *anyenc.Value) {
+			key := string(k)
+			if key == legacyAnyCollectionsKey || strings.HasPrefix(key, legacyAnyCollectionsKey+".") {
+				hasLegacy = true
+			}
+		})
+		if !hasLegacy {
+			return op, false
+		}
+		a := allocArena()
+		cloned := a.NewObject()
+		obj.Visit(func(k []byte, v *anyenc.Value) {
+			key := string(k)
+			switch {
+			case key == legacyAnyCollectionsKey:
+				if op.Payload.Get(directAnyCollectionsKey) != nil {
+					return
+				}
+				key = directAnyCollectionsKey
+			case strings.HasPrefix(key, legacyAnyCollectionsKey+"."):
+				rewritten := directAnyCollectionsKey + key[len(legacyAnyCollectionsKey):]
+				if op.Payload.Get(rewritten) != nil {
+					return
+				}
+				key = rewritten
+			}
+			cloned.Set(key, v)
+		})
+		op.Payload = cloned
+		return op, true
+	}
+	return op, false
+}
+
+// FinalizeRecord computes derived any.collections from any.directCollections and h.ParentCollection.
+func (h *SystemPropertiesHandler) FinalizeRecord(a *anyenc.Arena, doc *anyenc.Value) []crdt.LandedOp {
+	if doc == nil || doc.Get(crdt.DeletedAtField) != nil {
+		return nil
+	}
+	var parentOf func(string) string
+	if h != nil {
+		parentOf = h.ParentCollection
+	}
+	return FinalizeCollections(a, doc, parentOf)
+}
+
+// FinalizeCollections materializes doc.any.collections = ExpandCollections(doc.any.directCollections, parentOf) and reports any change.
+func FinalizeCollections(a *anyenc.Arena, doc *anyenc.Value, parentOf func(string) string) (lops []crdt.LandedOp) {
+	if doc == nil || doc.Get(crdt.DeletedAtField) != nil {
+		return nil
+	}
+	anyVal := doc.Get(anytype.TypeId)
+	if anyVal == nil || anyVal.Type() != anyenc.TypeObject {
+		return nil
+	}
+	directVal := anyVal.Get(anytype.FieldDirectCollections)
+	if directVal == nil || directVal.Type() != anyenc.TypeArray {
+		if anyVal.Get(anytype.FieldCollections) == nil {
+			return nil
+		}
+		anyVal.Del(anytype.FieldCollections)
+		if obj, _ := anyVal.Object(); obj != nil && obj.Len() == 0 {
+			doc.Del(anytype.TypeId)
+		}
+		clearDerivedFieldVer(doc, anytype.TypeId, anytype.FieldCollections)
+		return []crdt.LandedOp{{Type: crdt.OpUnset, Path: []string{anytype.TypeId, anytype.FieldCollections}}}
+	}
+	items, _ := directVal.Array()
+	direct := make([]string, 0, len(items))
+	for _, it := range items {
+		if it != nil && it.Type() == anyenc.TypeString {
+			direct = append(direct, string(it.GetStringBytes()))
+		}
+	}
+	expanded := ExpandCollections(direct, parentOf)
+	clearDerivedFieldVer(doc, anytype.TypeId, anytype.FieldCollections)
+	curColl := anyVal.Get(anytype.FieldCollections)
+	if stringSliceEqualsArray(curColl, expanded) {
+		return nil
+	}
+	arr := a.NewArray()
+	for i, id := range expanded {
+		arr.SetArrayItem(i, a.NewString(id))
+	}
+	anyVal.Set(anytype.FieldCollections, arr)
+	return []crdt.LandedOp{{Type: crdt.OpSet, Path: []string{anytype.TypeId, anytype.FieldCollections}}}
+}
+
+func clearDerivedFieldVer(doc *anyenc.Value, head, prop string) {
+	ver := doc.Get(crdt.VersionsKey)
+	if ver == nil || ver.Type() != anyenc.TypeObject {
+		return
+	}
+	hv := ver.Get(head)
+	if hv == nil || hv.Type() != anyenc.TypeObject {
+		return
+	}
+	hv.Del(prop)
+}
+
+func stringSliceEqualsArray(val *anyenc.Value, want []string) bool {
+	if val == nil || val.Type() != anyenc.TypeArray {
+		return false
+	}
+	items, _ := val.Array()
+	if len(items) != len(want) {
+		return false
+	}
+	for i, it := range items {
+		if it == nil || it.Type() != anyenc.TypeString || string(it.GetStringBytes()) != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func checkDirectCollectionLimit(ch *crdt.Change, before *anyenc.Value, adds membershipAdds) *ValidationError {
+	if len(adds.collections) == 0 {
+		return nil
+	}
+	current := make(map[string]struct{})
+	exists := before != nil && before.Get(crdt.DeletedAtField) == nil
+	if exists {
+		if dc := before.Get(anytype.TypeId, anytype.FieldDirectCollections); dc != nil {
+			addStringArrayElements(current, dc)
+		} else if legacy := before.Get(anytype.TypeId, anytype.FieldCollections); legacy != nil {
+			addStringArrayElements(current, legacy)
+		}
+	}
+	touchedAdd := false
+	for ri := range ch.Records {
+		rc := &ch.Records[ri]
+		if !exists && !rc.Upsert {
+			continue
+		}
+		exists = true
+		for oi := range rc.Ops {
+			op := &rc.Ops[oi]
+			switch {
+			case op.Type == crdt.OpDelete:
+				clear(current)
+				exists = false
+			case len(op.Path) == 0 && op.Type == crdt.OpSet:
+				if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+					continue
+				}
+				obj, _ := op.Payload.Object()
+				obj.Visit(func(k []byte, v *anyenc.Value) {
+					if string(k) == directAnyCollectionsKey && v != nil && v.Type() == anyenc.TypeArray {
+						touchedAdd = true
+						clear(current)
+						addStringArrayElements(current, v)
+					}
+				})
+			case len(op.Path) == 0 && op.Type == crdt.OpUnset:
+				if op.Payload == nil || op.Payload.Type() != anyenc.TypeObject {
+					continue
+				}
+				obj, _ := op.Payload.Object()
+				obj.Visit(func(k []byte, _ *anyenc.Value) {
+					if key := string(k); key == directAnyCollectionsKey || key == anytype.TypeId {
+						clear(current)
+					}
+				})
+			case len(op.Path) == 1 && op.Path[0] == anytype.TypeId && op.Type == crdt.OpUnset:
+				clear(current)
+			case len(op.Path) == 2 && op.Path[0] == anytype.TypeId && op.Path[1] == anytype.FieldDirectCollections:
+				switch op.Type {
+				case crdt.OpSet:
+					if op.Payload != nil && op.Payload.Type() == anyenc.TypeArray {
+						touchedAdd = true
+						clear(current)
+						addStringArrayElements(current, op.Payload)
+					}
+				case crdt.OpUnset:
+					clear(current)
+				case crdt.OpAddToSet:
+					if op.Payload != nil && op.Payload.Type() == anyenc.TypeString {
+						touchedAdd = true
+						if s := string(op.Payload.GetStringBytes()); s != "" {
+							current[s] = struct{}{}
+						}
+					}
+				case crdt.OpPull:
+					if op.Payload != nil && op.Payload.Type() == anyenc.TypeString {
+						delete(current, string(op.Payload.GetStringBytes()))
+					}
+				}
+			}
+		}
+	}
+	if touchedAdd && len(current) > MaxDirectCollections {
+		return &ValidationError{Reason: ReasonTooManyCollections, ObjectId: ch.ObjectId}
+	}
+	return nil
+}
+
+func addStringArrayElements(dst map[string]struct{}, arrVal *anyenc.Value) {
+	items, _ := arrVal.Array()
+	for _, it := range items {
+		if it != nil && it.Type() == anyenc.TypeString {
+			if s := string(it.GetStringBytes()); s != "" {
+				dst[s] = struct{}{}
+			}
+		}
 	}
 }

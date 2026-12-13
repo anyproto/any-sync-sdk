@@ -1,0 +1,69 @@
+package crdt
+
+import (
+	"errors"
+
+	"github.com/anyproto/any-sync-sdk/internal/schema"
+)
+
+// WriteRoute identifies the apply channel a Change arrived on.
+type WriteRoute uint8
+
+const (
+	// RouteSynced is the standard any-sync DAG write route.
+	RouteSynced WriteRoute = iota
+	// RouteLocal is the device-local materialization route (Object.LocalSet).
+	RouteLocal
+	// RouteInjected is the account-mirror materialization route (Object.InjectedSet).
+	RouteInjected
+)
+
+type routePolicy struct {
+	scope            schema.Scope
+	runsCreateModify bool
+	stampsObject     bool
+}
+
+var routePolicies = [...]routePolicy{
+	RouteSynced:   {scope: schema.ScopeSynced, runsCreateModify: true, stampsObject: true},
+	RouteLocal:    {scope: schema.ScopeLocal, runsCreateModify: false, stampsObject: false},
+	RouteInjected: {scope: schema.ScopeAccount, runsCreateModify: false, stampsObject: false},
+}
+
+// scope returns the field scope admissible on this route, or an unmatchable Scope for unknown routes.
+func (r WriteRoute) scope() schema.Scope {
+	if int(r) >= len(routePolicies) {
+		return schema.Scope(255)
+	}
+	return routePolicies[r].scope
+}
+
+// runsCreateModify reports whether BeforeCreate and BeforeModify handler hooks run on this route.
+func (r WriteRoute) runsCreateModify() bool {
+	return int(r) < len(routePolicies) && routePolicies[r].runsCreateModify
+}
+
+// stampsObject reports whether ObjectStampers run on this route.
+func (r WriteRoute) stampsObject() bool {
+	return int(r) < len(routePolicies) && routePolicies[r].stampsObject
+}
+
+// IsSynced reports whether the route is the synced DAG path.
+func (r WriteRoute) IsSynced() bool { return r == RouteSynced }
+
+// ResolveRoute validates and returns ch.Route.
+func (ch *Change) ResolveRoute() (WriteRoute, error) {
+	if ch == nil {
+		return RouteSynced, nil
+	}
+	if int(ch.Route) >= len(routePolicies) {
+		return 0, errors.Join(ErrValidation, errors.New("crdt: invalid WriteRoute"))
+	}
+	return ch.Route, nil
+}
+
+// IsSynced reports whether ch arrived on the synced DAG route.
+func (ch *Change) IsSynced() bool {
+	r, err := ch.ResolveRoute()
+	return err == nil && r.IsSynced()
+}

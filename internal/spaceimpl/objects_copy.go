@@ -41,7 +41,7 @@ type copySource struct {
 // object has, then the request's InitialProperties over them. A source
 // filed under `template` also stamps any.template {id, version}. The
 // returned source drives copyDatasets after the bootstrap.
-func (o *objectService) resolveCopy(ctx context.Context, opts space.CreateObjectOpts) (*copySource, space.CreateObjectOpts, error) {
+func (o *objectService) resolveCopy(ctx context.Context, opts space.CreateObjectOpts) (src *copySource, resolved space.CreateObjectOpts, err error) {
 	row, err := o.Get(ctx, opts.From)
 	if err != nil {
 		if errors.Is(err, space.ErrNotFound) {
@@ -86,7 +86,17 @@ func (o *objectService) resolveCopy(ctx context.Context, opts space.CreateObject
 		seen[id] = struct{}{}
 		collections = append(collections, id)
 	}
+	directArr := row.GetArray(anytype.TypeId, anytype.FieldDirectCollections)
+	if row.Get(anytype.TypeId, anytype.FieldDirectCollections) == nil {
+		directArr = row.GetArray(anytype.TypeId, anytype.FieldCollections)
+	}
 	for _, v := range row.GetArray(anytype.TypeId, anytype.FieldCollections) {
+		if string(v.GetStringBytes()) == template.CollectionId {
+			isTemplate = true
+			break
+		}
+	}
+	for _, v := range directArr {
 		id := string(v.GetStringBytes())
 		if id == template.CollectionId {
 			isTemplate = true
@@ -96,10 +106,17 @@ func (o *objectService) resolveCopy(ctx context.Context, opts space.CreateObject
 		}
 		add(id)
 	}
-	// The owners whose values travel: the source's own, before the
-	// request's collections join — a copy refiled under a marker takes
-	// the marker's values from the request, never from the source.
-	owners := append([]string{srcType}, collections...)
+	// The owners whose values travel: the source's own (including inherited
+	// ancestor collections), before the request's collections join — a copy
+	// refiled under a marker takes the marker's values from the request, never from the source.
+	ownerSeen := map[string]struct{}{srcType: {}}
+	owners := []string{srcType}
+	for _, id := range properties.ExpandCollections(collections, o.parent.store.CollectionParent) {
+		if _, dup := ownerSeen[id]; !dup {
+			ownerSeen[id] = struct{}{}
+			owners = append(owners, id)
+		}
+	}
 	for _, id := range opts.Collections {
 		add(id)
 	}
@@ -118,7 +135,7 @@ func (o *objectService) resolveCopy(ctx context.Context, opts space.CreateObject
 	// — a duplicate keeps the lineage of what it was copied from —
 	// and is replaced below when the source is itself a template.
 	for _, p := range anytype.Properties {
-		if p.Scope != schema.ScopeSynced || p.Id == anytype.FieldType || p.Id == anytype.FieldCollections {
+		if p.Scope != schema.ScopeSynced || p.Id == anytype.FieldType || p.Id == anytype.FieldCollections || p.Id == anytype.FieldDirectCollections {
 			continue
 		}
 		if v := row.Get(anytype.TypeId, p.Id); v != nil {

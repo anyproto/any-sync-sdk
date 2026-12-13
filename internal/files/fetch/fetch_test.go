@@ -20,6 +20,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 
 	"github.com/anyproto/any-sync-sdk/internal/files/carfile"
 	"github.com/anyproto/any-sync-sdk/internal/files/crypt"
@@ -584,4 +585,70 @@ func TestPeerQueryCarriesAuthorAndSole(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 	require.Equal(t, []PeerQuery{{SpaceId: spaceId, Root: root, Author: "author", Sole: true}}, sole.queries)
+}
+
+// A public read that cannot reach its host or gets a retry-later
+// answer is ErrNotAvailable, not a raw transport error.
+func TestUnreachablePublicReadNotAvailable(t *testing.T) {
+	ctx := context.Background()
+	_, root, key, _ := buildSource(t, 100_000)
+
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+	busy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(busy.Close)
+
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "sign in", http.StatusNetworkAuthenticationRequired)
+	}))
+	t.Cleanup(portal.Close)
+
+	hangup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(hangup.Close)
+
+	for name, base := range map[string]string{"dial refused": deadURL, "503": busy.URL, "511": portal.URL, "closed before a response": hangup.URL} {
+		t.Run(name, func(t *testing.T) {
+			_, err := New(newStore(t), staticBase(base)).Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+			require.ErrorIs(t, err, space.ErrFileNotAvailable)
+		})
+	}
+
+	// An HTTP/2 CDN resets the stream.
+	reset := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	reset.EnableHTTP2 = true
+	reset.StartTLS()
+	t.Cleanup(reset.Close)
+	svc := New(newStore(t), staticBase(reset.URL))
+	svc.hc = reset.Client()
+	_, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+	var se http2.StreamError
+	require.ErrorAs(t, err, &se, "the test server must speak HTTP/2")
+	require.ErrorIs(t, err, space.ErrFileNotAvailable)
+
+	// A fault on this side is not the network's.
+	_, err = New(newStore(t), staticBase("ftp://storage.test")).Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, space.ErrFileNotAvailable)
+
+	// The caller's deadline passes while the request is in flight; a
+	// deadline error is a net.Error too.
+	cctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hang.Close)
+	_, err = New(newStore(t), staticBase(hang.URL)).Open(cctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotErrorIs(t, err, space.ErrFileNotAvailable, "a cancelled caller keeps its own error")
 }

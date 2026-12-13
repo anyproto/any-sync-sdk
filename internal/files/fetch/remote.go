@@ -5,10 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	syncnet "github.com/anyproto/any-sync/net"
+	"golang.org/x/net/http2"
 )
 
 // headProbeLen is the first-touch Range: it always covers the CARv2
@@ -75,7 +80,7 @@ func (r *remoteCar) get(ctx context.Context, off, length int64) (data []byte, to
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+length-1))
 	resp, err := r.hc.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, unreachable(ctx, err)
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -98,12 +103,15 @@ func (r *remoteCar) get(ctx context.Context, off, length int64) (data []byte, to
 	case http.StatusNotFound, http.StatusForbidden:
 		return nil, 0, fmt.Errorf("%w: %s (%d)", ErrRemoteGone, r.url, resp.StatusCode)
 	default:
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return nil, 0, fmt.Errorf("%w: public read answered %d", ErrNotAvailable, resp.StatusCode)
+		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, 0, fmt.Errorf("filefetch: GET %s: %d %s", r.url, resp.StatusCode, string(msg))
 	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, length))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, unreachable(ctx, err)
 	}
 	if total <= 0 {
 		total = off + int64(len(data))
@@ -123,4 +131,32 @@ func parseContentRangeTotal(v string) int64 {
 		return 0
 	}
 	return n
+}
+
+// unreachable marks a failure to reach the network as ErrNotAvailable:
+// the bytes exist, this device cannot fetch them now. A cancelled
+// caller and any other failure keep their own error.
+func unreachable(ctx context.Context, err error) error {
+	if ctx.Err() != nil || !networkFailure(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrNotAvailable, err)
+}
+
+// networkFailure reports a DNS, dial or I/O failure, a cut connection or
+// a reset stream, not a refusal or a local fault such as a rejected
+// certificate.
+func networkFailure(err error) bool {
+	if ue := (*url.Error)(nil); errors.As(err, &ue) {
+		if errors.Is(ue.Err, io.EOF) {
+			return true // closed before a response
+		}
+		err = ue.Err // url.Error is a net.Error itself
+	}
+	var (
+		ne net.Error
+		se http2.StreamError
+	)
+	return errors.As(err, &ne) || errors.As(err, &se) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syncnet.ErrUnableToConnect)
 }

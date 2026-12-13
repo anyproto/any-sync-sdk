@@ -1,12 +1,14 @@
 package spaceobjects
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"go.uber.org/zap"
 
@@ -15,45 +17,66 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/subscribe"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
+	collectiontype "github.com/anyproto/any-sync-sdk/internal/types/collection"
+	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
-// gateFor returns the apply-time DataVersion gate for objectId. The
-// gate parses the change's DataVersion, asks the registry whether
-// each (typeId, shortId) is known, and parks the change when any is
-// missing. The legacy hardcoded handler-version strings (e.g.
-// "systemPropertyHandler-v1") parse-fail and are treated as
-// unconstrained — the gate lets them through.
-//
-// The gate also parks a change whose DATASET this controller has no
-// handler for (spec §8.2 persist-but-skip): either the schema hasn't
-// arrived yet (dataset unknown everywhere) or it arrived after this
-// controller was built (stale reg set). Both drain the same way — the
-// defs apply refreshes the catalog and notifies the drainer, which
-// evicts the stale controller before replay. Without the park, one
-// unknown-dataset change would stall the object's replay at its
-// AddSeq. Cost on the accept path: one immutable-map lookup + one
-// atomic snapshot load.
+// catalogChangeFor reports whether dataset changes on objectId can mutate type/bundle catalogs in afterApply.
+func (s *Store) catalogChangeFor(objectId string) func(dataset string) bool {
+	return func(dataset string) bool {
+		if dataset == typetype.DatasetPropertyDefs || dataset == typetype.DatasetDefs || dataset == spaceindex.BundlesDataset {
+			return true
+		}
+		return dataset == properties.Dataset && len(s.datasetVersions) > 0 && s.catalogHasType(objectId)
+	}
+}
+
+// warmGateFor pre-resolves deleted definition trees and warms _detached outside sdk.db WriteTx chunks.
+func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch *crdt.Change) {
+	return func(ctx context.Context, ch *crdt.Change) {
+		if ch == nil {
+			return
+		}
+		needDetached := false
+		pairs, perr := types.ParseDataVersion(ch.DataVersion)
+		if perr == nil {
+			for _, p := range pairs {
+				ok, err := s.definitionSatisfiedMode(ctx, p, true)
+				if err != nil || !ok {
+					needDetached = true
+				}
+			}
+		}
+		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
+		if staleDataset {
+			if !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, true) {
+				return
+			}
+			needDetached = true
+		}
+		if needDetached {
+			_, _ = s.Detached(ctx)
+		} else {
+			_, _ = s.detachedIfExists(ctx)
+		}
+	}
+}
+
+// gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied.
 func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate {
-	return func(ctx context.Context, ch *crdt.Change, raw []byte) (bool, error) {
+	return func(ctx context.Context, ch *crdt.Change, raw []byte) (object.GateVerdict, error) {
+		allowSpaceRead := ctrl == nil || !ctrl.InBatch()
 		var missing []types.DataVersionPair
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
 			for _, p := range pairs {
-				known, kerr := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
+				known, kerr := s.definitionSatisfiedMode(ctx, p, allowSpaceRead)
 				if kerr != nil {
 					if ctx.Err() != nil {
-						return false, fmt.Errorf("gate: KnownShortId %s/%s: %w", p.TypeId, p.ShortId, kerr)
+						return object.GateVerdict{}, fmt.Errorf("gate: KnownShortId %s/%s: %w", p.TypeId, p.ShortId, kerr)
 					}
-					// A lookup that fails does not show the definition
-					// is known, so the change waits like any change
-					// whose definition is not: failing the replay
-					// instead would hold the whole tree back until a
-					// retry. any-store shows a collection to readers
-					// before the transaction creating it commits, and a
-					// lookup that gets there first fails — which is a
-					// type being applied next to an object that names
-					// it. The definition's commit drains the change.
 					storeLog.Warn("gate: definition lookup failed; change parked",
 						zap.String("objectId", objectId), zap.String("typeId", p.TypeId),
 						zap.String("shortId", p.ShortId), zap.Error(kerr))
@@ -64,8 +87,40 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 				}
 			}
 		}
-		if len(missing) == 0 && !s.controllerStaleFor(ctrl, ch.Dataset) {
-			return true, nil
+		inBatch := ctrl != nil && ctrl.InBatch()
+		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
+		if len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
+			var beforeTx func(context.Context) error
+			if ch.ChangeId != "" {
+				changeId := ch.ChangeId
+				beforeTx = func(txCtx context.Context) error {
+					return s.unparkIfExistsInTx(txCtx, changeId, !inBatch)
+				}
+			}
+			return object.GateVerdict{
+				Skip:          true,
+				BeforeApplyTx: beforeTx,
+			}, nil
+		}
+		if len(missing) == 0 && !staleDataset {
+			var beforeTx func(context.Context) error
+			if ch.ChangeId != "" {
+				changeId := ch.ChangeId
+				beforeTx = func(txCtx context.Context) error {
+					return s.unparkIfExistsInTx(txCtx, changeId, !inBatch)
+				}
+			}
+			return object.GateVerdict{
+				BeforeApplyTx: beforeTx,
+			}, nil
+		}
+		var detColl anystore.Collection
+		if !inBatch {
+			var derr error
+			detColl, derr = s.Detached(ctx)
+			if derr != nil {
+				return object.GateVerdict{}, fmt.Errorf("gate: open detached: %w", derr)
+			}
 		}
 		row := DetachedRow{
 			ChangeId:  ch.ChangeId,
@@ -74,50 +129,47 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 			AddSeq:    ch.AddSeq,
 			OrderId:   string(ch.VersionId),
 			Timestamp: ch.Timestamp,
-			Payload:   append([]byte(nil), raw...),
+			Payload:   slices.Clone(raw),
 			Pending:   missing,
 			Dataset:   ch.Dataset,
 		}
-		if perr := s.parkGated(ctx, row); perr != nil {
-			return false, fmt.Errorf("gate: park: %w", perr)
-		}
-		return false, nil
+		return object.GateVerdict{
+			Park: true,
+			ParkInTx: func(txCtx context.Context) error {
+				if detColl != nil {
+					return parkInColl(txCtx, detColl, row)
+				}
+				return s.parkInBatchTx(txCtx, row)
+			},
+			OnParked: func(ctx context.Context) {
+				if inBatch {
+					_, _ = s.Detached(context.WithoutCancel(ctx))
+				}
+				s.notifyAfterPark(ctx, row)
+			},
+		}, nil
 	}
 }
 
-// parkGated parks a change the gate held back and makes sure a drain
-// follows when nothing else will bring one.
-//
-// A change waiting on definitions is woken by their apply — unless
-// they applied between the gate's lookup and this park's commit: that
-// wake-up found no row, and no other is coming. So the lookup is
-// repeated once the row is in. Trees of one space apply side by side
-// (several per sync pass, plus the pushes), so a type and an object
-// that names it do interleave this way.
-//
-// A change parked only because its controller's registration is missing
-// or stale waits on nothing — the schema may already be fully applied —
-// so it is nudged too: Drain evicts the stale controller and replays
-// the row.
 func (s *Store) parkGated(ctx context.Context, row DetachedRow) error {
 	if err := s.Park(ctx, row); err != nil {
 		return err
 	}
+	s.notifyAfterPark(ctx, row)
+	return nil
+}
+
+func (s *Store) notifyAfterPark(ctx context.Context, row DetachedRow) {
 	if s.parkedHook != nil {
 		s.parkedHook()
 	}
-	// The row is in. The lookup that decides whether it gets its drain
-	// must not be lost to the caller's deadline.
 	ctx = context.WithoutCancel(ctx)
 	for _, p := range row.Pending {
-		// A lookup that fails here is a definition still being
-		// committed: its own wake-up follows.
-		if known, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId); err != nil || !known {
-			return nil
+		if known, err := s.definitionSatisfied(ctx, p); err != nil || !known {
+			return
 		}
 	}
 	s.drainer.Notify(types.DataVersionPair{})
-	return nil
 }
 
 // afterApplyFor is the post-apply hook. Two independent fan-outs
@@ -142,76 +194,130 @@ func applySeqOf(res *crdt.ApplyResult) uint64 {
 	return res.ApplySeq
 }
 
+func stateSeqOf(res *crdt.ApplyResult) uint64 {
+	if res == nil {
+		return 0
+	}
+	if res.StateSeq > 0 {
+		return res.StateSeq
+	}
+	return res.ApplySeq
+}
+
+func hasAppliedWrites(records []crdt.AppliedRecord) bool {
+	for i := range records {
+		if records[i].Wrote {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) afterApplyFor() object.AfterApply {
 	return func(ctx context.Context, obj *object.Object, ch *crdt.Change, res *crdt.ApplyResult) {
 		if ch == nil {
 			return
 		}
-		// Resolve record ids once — both the event build (for the
-		// $set/$unset projection) and the drainer (for shortId-keyed
-		// wakeups) want them. Resolution can fail on malformed input;
-		// when it does we still feed the drainer a generic wakeup to
-		// avoid stuck parked changes.
+		if s.hasLoadFlag(ch.ObjectId, loadFlagStaleInTx) {
+			if v, ok := s.loads.Load(ch.ObjectId); ok {
+				ls := v.(*loadState)
+				ls.clearFlags(loadFlagStaleInTx)
+				ls.addFlags(loadFlagMarkedStale)
+			}
+		}
 		ids, idsErr := crdt.ResolveRecordIds(*ch)
-		if idsErr == nil {
-			// Events carry the id a record is stored and read under.
+		if idsErr == nil && obj != nil && obj.Controller() != nil {
 			obj.Controller().StoreIds(ch.Dataset, ids)
 		}
 
 		if s.engine != nil && s.engine.HasSubscribers() {
-			rowIds, postValue := s.postValueFor(ctx, obj, ch, ids)
-			var (
-				derivedOps [][]crdt.Op
-				rejections []crdt.OpRejection
-			)
-			if res != nil {
-				derivedOps, rejections = res.DerivedOps, res.Rejections
+			epoch := s.eventStoreEpoch(ctx)
+			if res != nil && len(res.Records) > 0 {
+				if hasAppliedWrites(res.Records) {
+					s.flushObjectStampsDataset(ctx, obj, ch.ObjectId, ch.Dataset)
+					scope := subscribe.EventScope{Dataset: ch.Dataset, ObjectId: ch.ObjectId}
+					s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
+						postValue := s.appliedPostValueFor(ctx, obj, ch, res.Records)
+						ev := subscribe.BuildAppliedEvent(ch, res.Records, postValue)
+						ev.ApplySeq = applySeqOf(res)
+						ev.StoreEpoch = epoch
+						if obj != nil {
+							ev.Source = obj
+						}
+						return ev, postValue
+					})
+				}
+			} else if res == nil {
+				s.flushObjectStampsDataset(ctx, obj, ch.ObjectId, ch.Dataset)
+				scope := subscribe.EventScope{Dataset: ch.Dataset, ObjectId: ch.ObjectId}
+				s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
+					rowIds, postValue := s.postValueFor(ctx, obj, ch, ids)
+					ev := subscribe.BuildEvent(ch, rowIds, nil, nil, postValue)
+					ev.StoreEpoch = epoch
+					if obj != nil {
+						ev.Source = obj
+					}
+					return ev, postValue
+				})
 			}
-			ev := subscribe.BuildEvent(ch, rowIds, derivedOps, rejections, postValue)
-			if obj != nil {
-				// A refill reads through the object the apply ran on.
-				ev.Source = obj
-			}
-			s.engine.OnApply(ev, postValue)
 			if res != nil && len(res.ObjectStamps) > 0 && obj != nil {
-				s.dispatchObjectStamps(ctx, obj.Controller(), obj.Replaying(), obj, ch, res.ObjectStamps)
+				s.dispatchObjectStamps(ctx, stampDispatch{
+					ctrl:      obj.Controller(),
+					replaying: obj.Replaying(),
+					source:    obj,
+					ch:        ch,
+					applySeq:  applySeqOf(res),
+					stamps:    res.ObjectStamps,
+				})
 			}
 		}
 
-		// Change-index feed: one notification per applied change across
-		// every dataset (base content, properties, type defs). Gated on
-		// hasSubscribers so the cold-restore / catch-up path stays free
-		// when no indexer is attached.
-		if s.changeSubs.HasSubscribers() {
-			s.changeSubs.Dispatch(ObjectChange{ObjectId: ch.ObjectId, ApplySeq: applySeqOf(res)})
+		if seq := applySeqOf(res); seq > 0 && s.changeSubs.HasSubscribers() {
+			s.changeSubs.Dispatch(ObjectChange{ObjectId: ch.ObjectId, ApplySeq: seq})
 		}
 
-		// Read-state ping: the apply hook already recorded any unread
-		// entry inside the committed tx; this fires the best-effort
-		// subscriber notification. Over-notifies (an apply whose
-		// classification changed nothing still pings) — consumers pull
-		// ChangedSince and see an empty diff.
-		if s.readState != nil && s.readTrackingFor(ch.Dataset) != nil && !ch.Local && !ch.Injected {
-			s.readState.NotifyState(ch.ObjectId, applySeqOf(res))
+		if seq := stateSeqOf(res); seq > 0 && s.readState != nil && s.readTrackingFor(ch.Dataset) != nil && ch.IsSynced() {
+			s.readState.NotifyState(ch.ObjectId, seq)
 		}
 
-		// Row lifecycle events for the objects collection: creation is
-		// detected via the synthetic _ver.id derived op the apply path
-		// emits exactly once per record; deletion via a delete op in the
-		// change. Both key the account mirror's replay/GC.
 		if ch.Dataset == properties.Dataset && s.rowEvents.HasSubscribers() {
-			for i, rc := range ch.Records {
-				rid := ch.ObjectId // shared collection: row id = objectId
-				if hasDeleteOp(rc.Ops) {
-					s.rowEvents.Dispatch(RowEvent{ObjectId: rid, Deleted: true})
-					continue
+			if res != nil && len(res.Records) > 0 {
+				for i := range res.Records {
+					ar := &res.Records[i]
+					if !ar.Wrote {
+						continue
+					}
+					rid := ch.ObjectId
+					if ar.Deleted {
+						s.rowEvents.Dispatch(RowEvent{ObjectId: rid, Deleted: true})
+					} else if ar.Created {
+						s.rowEvents.Dispatch(RowEvent{ObjectId: rid, Deleted: false})
+					}
 				}
-				if res != nil && i < len(res.DerivedOps) && hasCreationMarker(res.DerivedOps[i]) {
-					s.rowEvents.Dispatch(RowEvent{ObjectId: rid, Deleted: false})
+			} else {
+				for i, rc := range ch.Records {
+					rid := ch.ObjectId
+					if crdt.HasDelete(rc.Ops) {
+						s.rowEvents.Dispatch(RowEvent{ObjectId: rid, Deleted: true})
+						continue
+					}
+					if res != nil && i < len(res.DerivedOps) && hasCreationMarker(res.DerivedOps[i]) {
+						s.rowEvents.Dispatch(RowEvent{ObjectId: rid, Deleted: false})
+					}
 				}
 			}
 		}
 
+		if obj.DeferOrConsumeParentSync(ch.Dataset == properties.Dataset && s.mayAffectCollectionParent(ch)) {
+			s.syncCollectionParentFromRow(ctx, ch.ObjectId)
+		}
+		if len(s.datasetVersions) > 0 {
+			if ch.Dataset == properties.Dataset && s.catalogHasType(ch.ObjectId) {
+				s.refreshType(ctx, ch.ObjectId)
+			} else if ch.Dataset == spaceindex.BundlesDataset && ch.ObjectId == s.bundleIndexId {
+				s.refreshBundleCatalog(ctx)
+			}
+		}
 		if ch.Dataset != typetype.DatasetPropertyDefs && ch.Dataset != typetype.DatasetDefs {
 			return
 		}
@@ -236,105 +342,342 @@ func (s *Store) afterApplyFor() object.AfterApply {
 	}
 }
 
-// pendingStamps is one object's coalesced stamp work for the current
-// replay batch: the last landed stamps (their datasets/rows/paths) and
-// the VersionId of the last change that landed one.
-type pendingStamps struct {
+var collectionMarkerBytes = []byte(collectiontype.MetaMarker)
+
+const (
+	collectionParentDotKey = collectiontype.TypeId + "." + collectiontype.FieldParentIdProp
+	anyTypeDotKey          = anytype.TypeId + "." + anytype.FieldType
+)
+
+func (s *Store) mayAffectCollectionParent(ch *crdt.Change) (affected bool) {
+	if s == nil || ch == nil || ch.ObjectId == "" {
+		return false
+	}
+	if s.CollectionParent(ch.ObjectId) != "" {
+		return true
+	}
+	for i := range ch.Records {
+		for _, op := range ch.Records[i].Ops {
+			if len(op.Path) > 0 {
+				if op.Path[0] == collectiontype.TypeId {
+					return true
+				}
+				if op.Path[0] == anytype.TypeId && op.Payload != nil {
+					if len(op.Path) >= 2 && op.Path[1] == anytype.FieldType &&
+						bytes.Equal(op.Payload.GetStringBytes(), collectionMarkerBytes) {
+						return true
+					}
+					if len(op.Path) == 1 && op.Type == crdt.OpSet && op.Payload.Type() == anyenc.TypeObject &&
+						bytes.Equal(op.Payload.GetStringBytes(anytype.FieldType), collectionMarkerBytes) {
+						return true
+					}
+				}
+				continue
+			}
+			if op.Type == crdt.OpSet && op.Payload != nil && op.Payload.Type() == anyenc.TypeObject {
+				if op.Payload.Get(collectionParentDotKey) != nil || op.Payload.Get(collectiontype.TypeId) != nil {
+					return true
+				}
+				if bytes.Equal(op.Payload.GetStringBytes(anyTypeDotKey), collectionMarkerBytes) ||
+					bytes.Equal(op.Payload.GetStringBytes(anytype.TypeId, anytype.FieldType), collectionMarkerBytes) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+type pendingStampEntry struct {
 	versionId crdt.VersionId
+	applySeq  uint64
+	stamp     crdt.ObjectStamp
+}
+
+// pendingStamps holds one object's coalesced stamp entries for the current replay batch.
+type pendingStamps struct {
+	entries []pendingStampEntry
+}
+
+type stampDispatch struct {
+	ctrl      *crdt.Controller
+	replaying bool
+	source    any
+	ch        *crdt.Change
+	applySeq  uint64
 	stamps    []crdt.ObjectStamp
 }
 
-// dispatchObjectStamps routes the object stamps a change landed on
-// shared rows (crdt.ObjectStamper — the objects row's modifiedAt bumped
-// by a write to another dataset) to live queries on those datasets.
-// A single write (LocalWrite, a drained parked change) emits at once.
-// Inside a replay batch (inbound sync, cold restore, re-index rebuild)
-// the stamps are only recorded and flushObjectStamps emits one event
-// per object after the batch, with the row's final values — so a bulk
-// catch-up of a large object cannot flood an objects subscription with
-// one event per change and overflow its mailbox.
-//
-// source is the object the apply ran on, carried as Event.Source.
-func (s *Store) dispatchObjectStamps(ctx context.Context, ctrl *crdt.Controller, replaying bool, source any, ch *crdt.Change, stamps []crdt.ObjectStamp) {
-	if len(stamps) == 0 || ctrl == nil {
+type stampEvent struct {
+	source     any
+	spaceId    string
+	objectId   string
+	versionId  crdt.VersionId
+	changeId   string
+	traceIds   []string
+	applySeq   uint64
+	storeEpoch string
+	stamp      crdt.ObjectStamp
+}
+
+// dispatchObjectStamps emits shared-row stamps immediately on single writes, or coalesces them during replay batches.
+func (s *Store) dispatchObjectStamps(ctx context.Context, d stampDispatch) {
+	if len(d.stamps) == 0 || d.ctrl == nil {
 		return
 	}
-	if replaying {
-		s.stampPending.Store(ch.ObjectId, pendingStamps{versionId: ch.VersionId, stamps: stamps})
+	if d.replaying {
+		var prev pendingStamps
+		if cur, ok := s.stampPending.Load(d.ch.ObjectId); ok {
+			prev = cur.(pendingStamps)
+		}
+		s.stampPending.Store(d.ch.ObjectId, mergePendingStamps(prev, d))
 		return
 	}
-	for _, st := range stamps {
-		s.emitObjectStamp(ctx, ctrl, source, ch.SpaceId, ch.ObjectId, ch.VersionId, st)
+	traceIds := slices.Clone(d.ch.TraceIds)
+	epoch := s.eventStoreEpoch(ctx)
+	for _, st := range d.stamps {
+		s.emitObjectStamp(ctx, d.ctrl, stampEvent{
+			source:     d.source,
+			spaceId:    d.ch.SpaceId,
+			objectId:   d.ch.ObjectId,
+			versionId:  d.ch.VersionId,
+			changeId:   d.ch.ChangeId,
+			traceIds:   traceIds,
+			applySeq:   d.applySeq,
+			storeEpoch: epoch,
+			stamp:      st,
+		})
 	}
 }
 
-// flushObjectStamps emits the stamps recorded for objectId during a
-// replay batch as one update event per shared row, re-reading each
-// stamped path from the row so the event carries the batch's final
-// values. No-op when nothing was recorded or nobody listens.
+func mergePendingStamps(prev pendingStamps, d stampDispatch) pendingStamps {
+	out := make([]pendingStampEntry, 0, len(prev.entries)+len(d.stamps))
+	out = append(out, prev.entries...)
+	for _, in := range d.stamps {
+		idx := -1
+		for i := range out {
+			if out[i].stamp.Dataset == in.Dataset && out[i].stamp.RowId == in.RowId {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			out = append(out, pendingStampEntry{
+				versionId: d.ch.VersionId,
+				applySeq:  d.applySeq,
+				stamp: crdt.ObjectStamp{
+					Dataset: in.Dataset,
+					RowId:   in.RowId,
+					Ops:     expandStampOps(nil, in.Ops),
+					PostDoc: in.PostDoc,
+				},
+			})
+			continue
+		}
+		if d.ch.VersionId > out[idx].versionId {
+			out[idx].versionId = d.ch.VersionId
+		}
+		out[idx].applySeq = max(out[idx].applySeq, d.applySeq)
+		out[idx].stamp.Ops = expandStampOps(out[idx].stamp.Ops, in.Ops)
+		out[idx].stamp.PostDoc = in.PostDoc
+	}
+	return pendingStamps{entries: out}
+}
+
+func expandStampOps(dst, src []crdt.Op) []crdt.Op {
+	addPath := func(path []string) {
+		for i := range dst {
+			if slices.Equal(dst[i].Path, path) {
+				return
+			}
+		}
+		dst = append(dst, crdt.Op{Type: crdt.OpSet, Path: path})
+	}
+	for _, op := range src {
+		if len(op.Path) > 0 {
+			addPath(op.Path)
+			continue
+		}
+		if op.Payload != nil && op.Payload.Type() == anyenc.TypeObject {
+			obj, _ := op.Payload.Object()
+			obj.Visit(func(k []byte, _ *anyenc.Value) {
+				addPath(strings.Split(string(k), "."))
+			})
+		}
+	}
+	return dst
+}
+
+type coalescedStampBatch struct {
+	ctrl     *crdt.Controller
+	source   any
+	objectId string
+	entries  []pendingStampEntry
+}
+
+func (s *Store) flushObjectStampsDataset(ctx context.Context, obj *object.Object, objectId, dataset string) {
+	if obj == nil || obj.Controller() == nil || s.engine == nil || !s.engine.HasSubscribers() {
+		return
+	}
+	v, ok := s.stampPending.Load(objectId)
+	if !ok {
+		return
+	}
+	pending := v.(pendingStamps)
+	var (
+		matched []pendingStampEntry
+		kept    []pendingStampEntry
+	)
+	for _, e := range pending.entries {
+		if e.stamp.Dataset == dataset {
+			matched = append(matched, e)
+		} else {
+			kept = append(kept, e)
+		}
+	}
+	if len(matched) == 0 {
+		return
+	}
+	if len(kept) == 0 {
+		s.stampPending.Delete(objectId)
+	} else {
+		s.stampPending.Store(objectId, pendingStamps{entries: kept})
+	}
+	s.emitCoalescedStampEntries(ctx, coalescedStampBatch{
+		ctrl:     obj.Controller(),
+		source:   obj,
+		objectId: objectId,
+		entries:  matched,
+	})
+}
+
+// flushObjectStamps emits coalesced replay stamps as one update event per shared row with post-batch values.
 func (s *Store) flushObjectStamps(ctx context.Context, ctrl *crdt.Controller, source any, objectId string) {
 	v, ok := s.stampPending.LoadAndDelete(objectId)
 	if !ok || ctrl == nil || s.engine == nil || !s.engine.HasSubscribers() {
 		return
 	}
-	pending := v.(pendingStamps)
-	for _, st := range pending.stamps {
-		row, err := ctrl.Lookup(ctx, st.Dataset, st.RowId)
-		if err != nil {
-			// The row could not be read: the event still goes out,
-			// with an unreadable post value, so each window in scope
-			// settles from storage or closes.
-			s.emitObjectStampWith(ctx, source, s.spaceId, objectId, pending.versionId, st,
-				func(int) (*anyenc.Value, error) { return nil, err })
-			continue
-		}
-		if row == nil {
-			continue
-		}
-		ops := make([]crdt.Op, 0, len(st.Ops))
-		for _, op := range st.Ops {
-			if len(op.Path) == 0 {
-				continue
-			}
-			if val := row.Get(op.Path...); val != nil {
-				ops = append(ops, crdt.Op{Type: crdt.OpSet, Path: op.Path, Payload: val})
-			}
-		}
-		if len(ops) == 0 {
-			continue
-		}
-		s.emitObjectStamp(ctx, ctrl, source, s.spaceId, objectId, pending.versionId,
-			crdt.ObjectStamp{Dataset: st.Dataset, RowId: st.RowId, Ops: ops})
-	}
-}
-
-// emitObjectStamp feeds the engine one event shaped like an update of
-// the stamped row carrying only the stamp ops; the row's post value is
-// read on demand like any other apply event.
-func (s *Store) emitObjectStamp(ctx context.Context, ctrl *crdt.Controller, source any, spaceId, objectId string, versionId crdt.VersionId, st crdt.ObjectStamp) {
-	s.emitObjectStampWith(ctx, source, spaceId, objectId, versionId, st, func(i int) (*anyenc.Value, error) {
-		if i != 0 {
-			return nil, nil
-		}
-		return ctrl.Lookup(ctx, st.Dataset, st.RowId)
+	s.emitCoalescedStampEntries(ctx, coalescedStampBatch{
+		ctrl:     ctrl,
+		source:   source,
+		objectId: objectId,
+		entries:  v.(pendingStamps).entries,
 	})
 }
 
-// emitObjectStampWith is emitObjectStamp with the post-value lookup
-// supplied; source is carried as Event.Source.
-func (s *Store) emitObjectStampWith(_ context.Context, source any, spaceId, objectId string, versionId crdt.VersionId, st crdt.ObjectStamp, postValue subscribe.PostValueFn) {
+func (s *Store) emitCoalescedStampEntries(ctx context.Context, b coalescedStampBatch) {
+	epoch := s.eventStoreEpoch(ctx)
+	for _, entry := range b.entries {
+		entry := entry
+		st := entry.stamp
+		scope := subscribe.EventScope{Dataset: st.Dataset, ObjectId: b.objectId}
+		s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
+			row := st.PostDoc
+			var err error
+			if row == nil {
+				row, err = b.ctrl.Lookup(ctx, st.Dataset, st.RowId)
+			}
+			if err != nil {
+				pv := func(int) (*anyenc.Value, error) { return nil, err }
+				return s.buildObjectStampEvent(stampEvent{
+					source:     b.source,
+					spaceId:    s.spaceId,
+					objectId:   b.objectId,
+					versionId:  entry.versionId,
+					applySeq:   entry.applySeq,
+					storeEpoch: epoch,
+					stamp:      st,
+				}, pv), pv
+			}
+			if row == nil {
+				return subscribe.Event{}, nil
+			}
+			ops := make([]crdt.Op, 0, len(st.Ops))
+			for _, op := range st.Ops {
+				if len(op.Path) == 0 {
+					continue
+				}
+				if val := row.Get(op.Path...); val != nil {
+					ops = append(ops, crdt.Op{Type: crdt.OpSet, Path: op.Path, Payload: val})
+				} else {
+					ops = append(ops, crdt.Op{Type: crdt.OpUnset, Path: op.Path})
+				}
+			}
+			if len(ops) == 0 {
+				return subscribe.Event{}, nil
+			}
+			pv := func(i int) (*anyenc.Value, error) {
+				if i != 0 {
+					return nil, nil
+				}
+				return row, nil
+			}
+			return s.buildObjectStampEvent(stampEvent{
+				source:     b.source,
+				spaceId:    s.spaceId,
+				objectId:   b.objectId,
+				versionId:  entry.versionId,
+				applySeq:   entry.applySeq,
+				storeEpoch: epoch,
+				stamp:      crdt.ObjectStamp{Dataset: st.Dataset, RowId: st.RowId, Ops: ops},
+			}, pv), pv
+		})
+	}
+}
+
+// emitObjectStamp feeds the subscription engine one synthetic update carrying ev.stamp when scope matches.
+func (s *Store) emitObjectStamp(ctx context.Context, ctrl *crdt.Controller, ev stampEvent) {
+	if ev.stamp.PostDoc != nil {
+		doc := ev.stamp.PostDoc
+		s.emitObjectStampWith(ev, func(i int) (*anyenc.Value, error) {
+			if i != 0 {
+				return nil, nil
+			}
+			return doc, nil
+		})
+		return
+	}
+	var (
+		cached    *anyenc.Value
+		cachedErr error
+		loaded    bool
+	)
+	s.emitObjectStampWith(ev, func(i int) (*anyenc.Value, error) {
+		if i != 0 {
+			return nil, nil
+		}
+		if !loaded {
+			cached, cachedErr = ctrl.Lookup(ctx, ev.stamp.Dataset, ev.stamp.RowId)
+			loaded = true
+		}
+		return cached, cachedErr
+	})
+}
+
+func (s *Store) emitObjectStampWith(ev stampEvent, postValue subscribe.PostValueFn) {
+	scope := subscribe.EventScope{Dataset: ev.stamp.Dataset, ObjectId: ev.objectId}
+	s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
+		return s.buildObjectStampEvent(ev, postValue), postValue
+	})
+}
+
+func (s *Store) buildObjectStampEvent(ev stampEvent, postValue subscribe.PostValueFn) subscribe.Event {
 	synthetic := crdt.Change{
-		SpaceId:   spaceId,
-		ObjectId:  objectId,
-		Dataset:   st.Dataset,
-		VersionId: versionId,
-		Records:   []crdt.RecordChange{{Id: st.RowId}},
+		SpaceId:   ev.spaceId,
+		ObjectId:  ev.objectId,
+		Dataset:   ev.stamp.Dataset,
+		VersionId: ev.versionId,
+		ChangeId:  ev.changeId,
+		TraceIds:  ev.traceIds,
+		Records:   []crdt.RecordChange{{Id: ev.stamp.RowId}},
 	}
-	ev := subscribe.BuildEvent(&synthetic, []string{st.RowId}, [][]crdt.Op{st.Ops}, nil, postValue)
-	if source != nil {
-		ev.Source = source
+	subEv := subscribe.BuildEvent(&synthetic, []string{ev.stamp.RowId}, [][]crdt.Op{ev.stamp.Ops}, nil, postValue)
+	subEv.ApplySeq = ev.applySeq
+	subEv.StoreEpoch = ev.storeEpoch
+	if ev.source != nil {
+		subEv.Source = ev.source
 	}
-	s.engine.OnApply(ev, postValue)
+	return subEv
 }
 
 // afterReplayFor is the per-batch hook: flushes the object stamps
@@ -352,6 +695,34 @@ func (s *Store) afterReplayFor() object.AfterReplay {
 // errNoController is the post-value read error of a change whose
 // object has no controller to read rows from.
 var errNoController = errors.New("spaceobjects: no controller for the post-apply read")
+
+func (s *Store) appliedPostValueFor(ctx context.Context, obj *object.Object, ch *crdt.Change, records []crdt.AppliedRecord) subscribe.PostValueFn {
+	if obj == nil || obj.Controller() == nil {
+		return func(int) (*anyenc.Value, error) { return nil, errNoController }
+	}
+	ctrl := obj.Controller()
+	var logged bool
+	return func(i int) (*anyenc.Value, error) {
+		if i < 0 || i >= len(records) {
+			return nil, nil
+		}
+		ar := &records[i]
+		if !ar.Wrote || ar.Deleted || ar.Id == "" {
+			return nil, nil
+		}
+		if ar.PostDoc != nil {
+			return ar.PostDoc, nil
+		}
+		v, err := ctrl.LookupStored(ctx, ch.Dataset, ar.Id)
+		if err != nil && !logged {
+			logged = true
+			storeLog.Warn("post-apply row read failed; live windows settle from storage or close",
+				zap.String("objectId", ch.ObjectId), zap.String("dataset", ch.Dataset),
+				zap.String("rowId", ar.Id), zap.Error(err))
+		}
+		return v, err
+	}
+}
 
 // postValueFor returns the row-id slice and the per-record post-apply
 // lookup the dispatcher needs to project $inc / $addToSet / etc. ops
@@ -422,30 +793,46 @@ func (s *Store) postValueFor(ctx context.Context, obj *object.Object, ch *crdt.C
 func (s *Store) Drain(ctx context.Context) error {
 	s.drainMu.Lock()
 	defer s.drainMu.Unlock()
-	// Pointers: a row is too wide to sort by value.
-	var ready []*DetachedRow
-	if err := s.IterDetached(ctx, func(row DetachedRow) bool {
-		all, err := s.allPendingKnown(ctx, row.Pending)
+	satMemo := make(map[types.DataVersionPair]bool)
+	dsMemo := make(map[string]bool)
+	var (
+		ready    []DetachedRow
+		purgeIds []string
+	)
+	if err := s.iterDetachedValues(ctx, func(v *anyenc.Value) bool {
+		row := decodeDetachedHeader(v)
+		if row.ChangeId == "" {
+			return true
+		}
+		all, err := s.allPendingKnownMemo(ctx, row.Pending, satMemo)
 		if err != nil || !all {
 			return true
 		}
-		// A row parked for a dataset that is STILL not registered
-		// anywhere (removed, or its schema never arrived) can't replay
-		// yet — skip before paying the payload decode. Retried when a
-		// later defs apply refreshes the catalog. Rows from older SDKs
-		// carry no dataset and take the decode path as before.
-		if row.Dataset != "" && !s.DatasetRegistered(row.Dataset) {
-			return true
+		// Skip rows whose runtime dataset is still unregistered before decoding
+		// payloads; collect deleted-owner rows for unparking once iteration closes.
+		if row.Dataset != "" {
+			reg, cached := dsMemo[row.Dataset]
+			if !cached {
+				reg = s.DatasetRegistered(row.Dataset)
+				dsMemo[row.Dataset] = reg
+			}
+			if !reg {
+				if s.isRuntimeDatasetOwnerDeleted(ctx, row.Dataset, row.Pending) {
+					purgeIds = append(purgeIds, row.ChangeId)
+				}
+				return true
+			}
 		}
-		ready = append(ready, &row)
+		row.Payload = slices.Clone(v.GetBytes("payload"))
+		ready = append(ready, row)
 		return true
 	}); err != nil {
 		return err
 	}
-	// The collection iterates in change-id order, which is unrelated to
-	// the tree; the order id is the change's place in it. The change id
-	// breaks a tie, so the order is total.
-	slices.SortFunc(ready, func(a, b *DetachedRow) int {
+	for _, id := range purgeIds {
+		_ = s.Unpark(ctx, id)
+	}
+	slices.SortFunc(ready, func(a, b DetachedRow) int {
 		if c := strings.Compare(a.ObjectId, b.ObjectId); c != 0 {
 			return c
 		}
@@ -454,31 +841,52 @@ func (s *Store) Drain(ctx context.Context) error {
 		}
 		return strings.Compare(a.ChangeId, b.ChangeId)
 	})
-	for _, row := range ready {
-		if err := s.replayParked(ctx, *row); err != nil {
-			if treeDeleted(err) || errors.Is(err, crdt.ErrInvalidChange) {
-				// The object is gone for good, or the change itself is
-				// malformed: it can never apply. The purge removes the
-				// rows of a deleted object too — this covers a row it
-				// did not reach.
-				_ = s.Unpark(ctx, row.ChangeId)
+	drained := make(map[string]struct{}, len(ready))
+	for start := 0; start < len(ready); {
+		objectId := ready[start].ObjectId
+		end := start + 1
+		for end < len(ready) && ready[end].ObjectId == objectId {
+			end++
+		}
+		group := ready[start:end]
+		start = end
+		if len(group) == 1 {
+			if err := s.replayParked(ctx, group[0]); err != nil {
+				if treeDeleted(err) || errors.Is(err, crdt.ErrInvalidChange) {
+					_ = s.Unpark(ctx, group[0].ChangeId)
+				}
+				continue
 			}
-			// Don't surface — keep draining the rest. A stuck row
-			// will be retried on the next drain pass.
+			drained[objectId] = struct{}{}
 			continue
 		}
-		_ = s.Unpark(ctx, row.ChangeId)
+		if s.replayParkedGroup(ctx, objectId, group) {
+			drained[objectId] = struct{}{}
+		}
 	}
+	s.restoreCachedDeferredOwners(ctx, drained)
 	return nil
 }
 
-// allPendingKnown reports whether every (typeId, shortId) in pending
-// is now in the registry. Empty pending → trivially true.
-func (s *Store) allPendingKnown(ctx context.Context, pending []types.DataVersionPair) (bool, error) {
+// allPendingKnownMemo reports whether every (typeId, shortId) in pending
+// is in the registry or belongs to a deleted definition, memoizing per-pair
+// verdicts across one Drain pass so rows sharing a pair agree.
+func (s *Store) allPendingKnownMemo(ctx context.Context, pending []types.DataVersionPair, memo map[types.DataVersionPair]bool) (bool, error) {
 	for _, p := range pending {
-		ok, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
+		if memo != nil {
+			if ok, cached := memo[p]; cached {
+				if !ok {
+					return false, nil
+				}
+				continue
+			}
+		}
+		ok, err := s.definitionSatisfied(ctx, p)
 		if err != nil {
 			return false, err
+		}
+		if memo != nil {
+			memo[p] = ok
 		}
 		if !ok {
 			return false, nil
@@ -487,11 +895,86 @@ func (s *Store) allPendingKnown(ctx context.Context, pending []types.DataVersion
 	return true, nil
 }
 
+func (s *Store) definitionSatisfied(ctx context.Context, p types.DataVersionPair) (bool, error) {
+	return s.definitionSatisfiedMode(ctx, p, true)
+}
+
+func (s *Store) definitionSatisfiedMode(ctx context.Context, p types.DataVersionPair, allowSpaceRead bool) (bool, error) {
+	known, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
+	if known {
+		return true, nil
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, err
+		}
+		if s.isDefinitionDeletedMode(ctx, p.TypeId, allowSpaceRead) {
+			return true, nil
+		}
+		return false, err
+	}
+	if s.isDefinitionDeletedMode(ctx, p.TypeId, allowSpaceRead) {
+		return true, nil
+	}
+	return false, ctx.Err()
+}
+
+func (s *Store) isDefinitionDeleted(ctx context.Context, typeId string) bool {
+	return s.isDefinitionDeletedMode(ctx, typeId, true)
+}
+
+func (s *Store) isDefinitionDeletedMode(ctx context.Context, typeId string, allowSpaceRead bool) bool {
+	if typeId == "" {
+		return false
+	}
+	if _, ok := s.deletedDefs.Load(typeId); ok {
+		return true
+	}
+	s.mu.Lock()
+	metaColl := s.metaColl
+	s.mu.Unlock()
+	if metaColl == nil && allowSpaceRead {
+		metaColl, _ = s.metaCollection(ctx)
+	} else if metaColl == nil && s.db != nil {
+		metaColl, _ = s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+	}
+	if metaColl != nil {
+		if _, deleted, merr := crdt.MetaStatus(ctx, metaColl, typeId, s.spaceId); merr == nil && deleted {
+			s.deletedDefs.Store(typeId, true)
+			return true
+		}
+	}
+	if allowSpaceRead && s.app != nil {
+		if deleted, err := s.TreeDeleted(ctx, typeId); err == nil && deleted {
+			s.deletedDefs.Store(typeId, true)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) isRuntimeDatasetOwnerDeleted(ctx context.Context, dataset string, pairs []types.DataVersionPair) bool {
+	return s.isRuntimeDatasetOwnerDeletedMode(ctx, dataset, pairs, true)
+}
+
+func (s *Store) isRuntimeDatasetOwnerDeletedMode(ctx context.Context, dataset string, pairs []types.DataVersionPair, allowSpaceRead bool) bool {
+	for _, p := range pairs {
+		if p.TypeId != "" && strings.HasPrefix(dataset, p.TypeId+"_") && s.isDefinitionDeletedMode(ctx, p.TypeId, allowSpaceRead) {
+			return true
+		}
+	}
+	if i := strings.IndexByte(dataset, '_'); i > 0 {
+		return s.isDefinitionDeletedMode(ctx, dataset[:i], allowSpaceRead)
+	}
+	return false
+}
+
 // replayParked decodes the parked payload, fills the envelope from
 // the row, and applies through the source object — bypassing the
 // gate so we don't immediately re-park.
 func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
-	codec := object.NewCodec()
+	codec := object.AcquireCodec()
+	defer object.ReleaseCodec(codec, len(row.Payload))
 	decoded, err := codec.Decode(row.Payload)
 	if err != nil {
 		return fmt.Errorf("drain: decode %s: %w", row.ChangeId, err)
@@ -503,46 +986,328 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 	decoded.Timestamp = row.Timestamp
 	decoded.VersionId = crdt.VersionId(row.OrderId)
 
-	obj, err := s.Get(ctx, row.ObjectId)
+	detColl, err := s.Detached(ctx)
 	if err != nil {
-		return fmt.Errorf("drain: get %s: %w", row.ObjectId, err)
+		return fmt.Errorf("drain: open detached %s: %w", row.ChangeId, err)
 	}
-	// A row parked for a then-unknown (or since-evolved) dataset may
-	// target a controller built before the schema arrived. Evict and
-	// reload so the rebuild picks the current catalog snapshot up
-	// through buildRegs. Runs on the drainer goroutine, off apply
-	// locks — eviction is safe here.
-	if s.controllerStaleFor(obj.Controller(), decoded.Dataset) {
-		if _, known := s.catalog.lookup(decoded.Dataset); !known && !obj.Controller().HasDataset(decoded.Dataset) {
-			return fmt.Errorf("drain: dataset %q still unknown for %s", decoded.Dataset, row.ChangeId)
+	for retries := 0; retries <= maxForeignRetries; retries++ {
+		obj, err := s.Get(ctx, row.ObjectId)
+		if err != nil {
+			return fmt.Errorf("drain: get %s: %w", row.ObjectId, err)
 		}
-		s.Drop(row.ObjectId)
-		if obj, err = s.Get(ctx, row.ObjectId); err != nil {
-			return fmt.Errorf("drain: reload %s: %w", row.ObjectId, err)
+		if s.controllerStaleFor(obj.Controller(), decoded.Dataset) {
+			if _, known := s.catalog.lookup(decoded.Dataset); !known && !obj.Controller().HasDataset(decoded.Dataset) {
+				return fmt.Errorf("drain: dataset %q still unknown for %s", decoded.Dataset, row.ChangeId)
+			}
+			_, _ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
+			if obj, err = s.Get(ctx, row.ObjectId); err != nil {
+				return fmt.Errorf("drain: reload %s: %w", row.ObjectId, err)
+			}
 		}
+		err = obj.ApplyClaimed(ctx, decoded, func(txCtx context.Context) (bool, error) {
+			return claimDetachedInColl(txCtx, detColl, row.ChangeId)
+		})
+		if errors.Is(err, object.ErrClosed) {
+			_, _ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		s.restoreDeferredAfterDrain(ctx, obj, row.ObjectId)
+		return nil
 	}
-	return obj.ApplyDecoded(ctx, decoded)
+	return fmt.Errorf("drain: replay %s on %s: concurrent contention retry limit exceeded", row.ChangeId, row.ObjectId)
 }
 
-// hasDeleteOp reports whether ops contains a record-level delete.
-func hasDeleteOp(ops []crdt.Op) bool {
-	for _, op := range ops {
-		if op.Type == crdt.OpDelete {
-			return true
-		}
+func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []DetachedRow) (anyDrained bool) {
+	detColl, err := s.Detached(ctx)
+	if err != nil {
+		return false
 	}
-	return false
+	claimed := make([]object.ClaimedChange, 0, len(group))
+	codecs := make([]*object.Codec, 0, len(group))
+	rawLens := make([]int, 0, len(group))
+	defer func() {
+		for i, c := range codecs {
+			object.ReleaseCodec(c, rawLens[i])
+		}
+	}()
+	decodeFailed := false
+	for _, row := range group {
+		c := object.AcquireCodec()
+		codecs = append(codecs, c)
+		rawLens = append(rawLens, len(row.Payload))
+		decoded, derr := c.Decode(row.Payload)
+		if derr != nil {
+			decodeFailed = true
+			break
+		}
+		decoded.SpaceId = row.SpaceId
+		decoded.ObjectId = row.ObjectId
+		decoded.ChangeId = row.ChangeId
+		decoded.AddSeq = row.AddSeq
+		decoded.Timestamp = row.Timestamp
+		decoded.VersionId = crdt.VersionId(row.OrderId)
+		changeId := row.ChangeId
+		claimed = append(claimed, object.ClaimedChange{
+			Change: decoded,
+			ClaimInTx: func(txCtx context.Context) (bool, error) {
+				return claimDetachedInColl(txCtx, detColl, changeId)
+			},
+		})
+	}
+
+	if !decodeFailed && len(claimed) > 0 {
+		isCat := s.catalogChangeFor(objectId)
+		var (
+			totalCommitted int
+			lastObj        *object.Object
+			fallbackStart  = -1
+		)
+		for subStart := 0; subStart < len(claimed); {
+			subEnd := subStart
+			for subEnd < len(claimed) {
+				subEnd++
+				if isCat(claimed[subEnd-1].Change.Dataset) {
+					break
+				}
+			}
+			sub := claimed[subStart:subEnd]
+			doneSub := false
+			for retries := 0; retries <= maxForeignRetries; retries++ {
+				obj, gerr := s.Get(ctx, objectId)
+				if gerr != nil {
+					if treeDeleted(gerr) {
+						for _, row := range group[subStart:] {
+							_ = s.Unpark(ctx, row.ChangeId)
+						}
+					}
+					if totalCommitted > 0 && lastObj != nil {
+						s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+					}
+					return totalCommitted > 0
+				}
+				stale := false
+				unknown := false
+				for i := range sub {
+					ds := sub[i].Change.Dataset
+					if s.controllerStaleFor(obj.Controller(), ds) {
+						if _, known := s.catalog.lookup(ds); !known && !obj.Controller().HasDataset(ds) {
+							unknown = true
+							break
+						}
+						stale = true
+					}
+				}
+				if unknown {
+					fallbackStart = subStart
+					break
+				}
+				if stale {
+					_, _ = s.cache.RemoveSame(context.Background(), objectId, obj)
+					if obj, gerr = s.Get(ctx, objectId); gerr != nil {
+						if treeDeleted(gerr) {
+							for _, row := range group[subStart:] {
+								_ = s.Unpark(ctx, row.ChangeId)
+							}
+						}
+						if totalCommitted > 0 && lastObj != nil {
+							s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+						}
+						return totalCommitted > 0
+					}
+				}
+				committed, berr := obj.ApplyClaimedBatch(ctx, sub)
+				if errors.Is(berr, object.ErrClosed) {
+					_, _ = s.cache.RemoveSame(context.Background(), objectId, obj)
+					continue
+				}
+				totalCommitted += committed
+				lastObj = obj
+				if berr != nil {
+					if treeDeleted(berr) {
+						for _, row := range group[subStart:] {
+							_ = s.Unpark(ctx, row.ChangeId)
+						}
+					} else {
+						storeLog.Warn("drain: parked batch replay halted",
+							zap.String("objectId", objectId), zap.Error(berr))
+					}
+					if totalCommitted > 0 {
+						s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+					}
+					return totalCommitted > 0
+				}
+				doneSub = true
+				break
+			}
+			if fallbackStart >= 0 {
+				break
+			}
+			if !doneSub {
+				if totalCommitted > 0 && lastObj != nil {
+					s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+				}
+				return totalCommitted > 0
+			}
+			subStart = subEnd
+		}
+		if fallbackStart < 0 {
+			if totalCommitted > 0 && lastObj != nil {
+				s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+			}
+			return totalCommitted > 0
+		}
+		anyDrained = totalCommitted > 0
+		for i := fallbackStart; i < len(group); i++ {
+			row := group[i]
+			if err := s.replayParked(ctx, row); err != nil {
+				if treeDeleted(err) {
+					for _, rem := range group[i:] {
+						_ = s.Unpark(ctx, rem.ChangeId)
+					}
+					break
+				}
+				if errors.Is(err, crdt.ErrInvalidChange) {
+					_ = s.Unpark(ctx, row.ChangeId)
+					continue
+				}
+				if errors.Is(err, crdt.ErrUnknownDataset) {
+					continue
+				}
+				storeLog.Warn("drain: parked replay halted",
+					zap.String("objectId", objectId), zap.String("changeId", row.ChangeId), zap.Error(err))
+				break
+			}
+			anyDrained = true
+		}
+		if anyDrained && lastObj != nil {
+			s.restoreDeferredAfterDrain(ctx, lastObj, objectId)
+		}
+		return anyDrained
+	}
+
+	for i, row := range group {
+		if err := s.replayParked(ctx, row); err != nil {
+			if treeDeleted(err) {
+				for _, rem := range group[i:] {
+					_ = s.Unpark(ctx, rem.ChangeId)
+				}
+				break
+			}
+			if errors.Is(err, crdt.ErrInvalidChange) {
+				_ = s.Unpark(ctx, row.ChangeId)
+				continue
+			}
+			if errors.Is(err, crdt.ErrUnknownDataset) {
+				continue
+			}
+			storeLog.Warn("drain: parked replay halted",
+				zap.String("objectId", objectId), zap.String("changeId", row.ChangeId), zap.Error(err))
+			break
+		}
+		anyDrained = true
+	}
+	return anyDrained
+}
+
+func (s *Store) restoreCachedDeferredOwners(ctx context.Context, skip map[string]struct{}) {
+	if s.db == nil || s.cache == nil {
+		return
+	}
+	owners, err := crdt.ReindexLocalOwners(ctx, s.db)
+	if err != nil {
+		if ctx.Err() == nil {
+			storeLog.Warn("drain: list deferred local owners",
+				zap.String("spaceId", s.spaceId), zap.Error(err))
+		}
+		return
+	}
+	if len(owners) == 0 {
+		return
+	}
+	for _, owner := range owners {
+		if _, done := skip[owner]; done {
+			continue
+		}
+		v, perr := s.cache.Pick(ctx, owner)
+		if perr != nil {
+			continue
+		}
+		obj, ok := v.(*object.Object)
+		if !ok || obj == nil {
+			continue
+		}
+		s.restoreDeferredAfterDrain(ctx, obj, owner)
+	}
+}
+
+func (s *Store) restoreDeferredIfPresent(ctx context.Context, obj *object.Object, objectId string) {
+	s.restoreDeferredAfterDrain(ctx, obj, objectId)
+}
+
+func (s *Store) restoreDeferredAfterDrain(ctx context.Context, obj *object.Object, objectId string) {
+	if s.db == nil || obj == nil {
+		return
+	}
+	probe, perr := crdt.ReadReindexLocalLeaves(ctx, s.db, objectId)
+	if perr != nil {
+		if ctx.Err() == nil {
+			storeLog.Warn("drain: read deferred local values",
+				zap.String("objectId", objectId), zap.Error(perr))
+		}
+		return
+	}
+	if len(probe) == 0 {
+		return
+	}
+	metaColl, merr := s.metaCollection(ctx)
+	if merr != nil {
+		storeLog.Warn("drain: open _meta for deferred local values",
+			zap.String("objectId", objectId), zap.Error(merr))
+		return
+	}
+	if _, werr := obj.IfIdleForDrainWithLocalSet(func(localSet object.LocalSetFn) error {
+		deferred, err := crdt.ReadReindexLocalLeaves(ctx, s.db, objectId)
+		if err != nil {
+			storeLog.Warn("drain: read deferred local values",
+				zap.String("objectId", objectId), zap.Error(err))
+			return nil
+		}
+		if len(deferred) == 0 {
+			return nil
+		}
+		deferred = filterSupersededLeaves(ctx, obj.Controller(), deferred)
+		absent, retryable := s.restoreLocalLeavesWith(ctx, obj, deferred, localSet)
+		if len(absent) > 0 {
+			hasDet, derr := s.hasDetachedForObject(ctx, objectId)
+			if derr != nil {
+				storeLog.Warn("drain: check detached for deferred local values",
+					zap.String("objectId", objectId), zap.Error(derr))
+			} else if !hasDet {
+				absent = nil
+			}
+		}
+		rem := crdt.MergeLocalLeaves(absent, retryable)
+		_, err = crdt.WriteReindexLocalIfIdle(ctx, s.db, metaColl, crdt.ReindexLocalBatch{
+			ObjectId: objectId,
+			SpaceId:  s.spaceId,
+			Leaves:   rem,
+		})
+		return err
+	}); werr != nil {
+		storeLog.Warn("drain: update deferred local values",
+			zap.String("objectId", objectId), zap.Error(werr))
+	}
 }
 
 // hasCreationMarker reports whether the apply emitted the one-shot
 // synthetic `_ver.id` stamp for this record — the unambiguous "this
 // change created the row" signal (see subscribe.projectRecords).
 func hasCreationMarker(derived []crdt.Op) bool {
-	for _, op := range derived {
-		if op.Type == crdt.OpSet && len(op.Path) == 2 &&
-			op.Path[0] == crdt.VersionsKey && op.Path[1] == crdt.IdField {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(derived, func(op crdt.Op) bool {
+		return op.Type == crdt.OpSet && len(op.Path) == 2 &&
+			op.Path[0] == crdt.VersionsKey && op.Path[1] == crdt.IdField
+	})
 }

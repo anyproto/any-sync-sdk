@@ -96,12 +96,7 @@ func DiffRange(ctx context.Context, p ViewParams, baseHeads []string, version Ve
 		if len(f.RecordIds) == 0 {
 			return true
 		}
-		for _, want := range f.RecordIds {
-			if want == id {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(f.RecordIds, id)
 	}
 	inScope := func(decoded *crdt.Change) bool {
 		if p.Dataset != "" && decoded.Dataset != p.Dataset {

@@ -52,25 +52,25 @@ type GlobalStatus struct {
 // AccountStatus is the snapshot of the account-level discovery record:
 // the pkarr record every device of the account registers itself in.
 type AccountStatus struct {
-	// Enabled — pkarr relays are configured.
-	Enabled bool
 	// Relays are the configured pkarr relay hosts.
 	Relays []string
-	// Devices is the number of sibling devices the record names.
-	Devices int
-	// OwnEntry — the record names this device with its current relay.
-	OwnEntry bool
+	// LastError is the last failed cycle's error; empty after a
+	// successful one.
+	LastError string
 	// LastResolved is when a record was last decoded from a relay.
 	LastResolved time.Time
 	// LastPublished is when this device last stored the record.
 	LastPublished time.Time
-	// LastError is the last failed cycle's error; empty after a
-	// successful one.
-	LastError string
 	// ClockAhead is how far the record the relays hold was dated past
 	// this device's clock at the last cycle (a sibling's clock runs
 	// ahead; this device signs past it); zero when it was not.
 	ClockAhead time.Duration
+	// Devices is the number of sibling devices the record names.
+	Devices int
+	// Enabled — pkarr relays are configured.
+	Enabled bool
+	// OwnEntry — the record names this device with its current relay.
+	OwnEntry bool
 }
 
 // Status is the account-wide snapshot of the p2p layers, returned by

@@ -7,7 +7,7 @@
 // is filed here the marker is not carried over and the new row is
 // stamped `any.template` {id, version} (internal/types/any). Hidden,
 // and registered by the SDK itself ahead of the consumer's collections
-// (spaceobjects.NewStoreWithConfig), so a consumer registration under
+// (spaceobjects.NewStore), so a consumer registration under
 // this id is refused at Open.
 package template
 

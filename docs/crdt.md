@@ -27,9 +27,11 @@ Each record stores its fields plus `_ver`, a map from field path to the
 incomingVersionId` skip it; otherwise apply it and update `_ver[path]`.
 Out-of-order delivery is therefore safe.
 
-`_ver` is a tree: an entry is either a string version (covering everything
-at and below that path) or an object with per-key entries plus an optional
-`*` default for keys not listed.
+`_ver` is a tree: an entry is a string version (covering everything at and
+below that path), an object with per-key entries plus an optional `*` default
+for keys not listed, or — on declared array/set fields — a set node
+`{ ".": baseVersion, "<14-char-hash>": elemVersion }` tracking the baseline
+`$set`/`$unset` version plus per-element `$addToSet`/`$pull` versions.
 
 VersionIds are **peer-local**: each peer's any-sync assigns its own `orderId`
 for its view of the tree, and two peers may hold different versionIds for the
@@ -50,6 +52,12 @@ never across peers or trees.
 
 - **Supported:** `$set`, `$unset`, `$addToSet`, `$pull`, `$inc`, `$incGated`,
   `delete`. There are no list operations (`$push`).
+- **`$addToSet` / `$pull` on declared array fields** use hashed LWW-Element-Set
+  `_ver` nodes (`{ ".": base, "<hash>": elemVer }`), converging across
+  concurrent `$addToSet`, `$pull`, `$set`, and `$unset` in both membership and
+  stored element order. Undeclared array fields on `Dynamic` datasets keep
+  unversioned array semantics. For sets growing into thousands of members,
+  prefer a keyed dataset (one record per member) over rewriting one large array.
 - **`$inc`** is a commutative counter and doesn't touch `_ver`. **`$incGated`**
   is gated like `$set`; it is not convergent under arbitrary delivery order
   and exists for the LWW-on-result semantic.
@@ -69,12 +77,12 @@ Client workflow:
 
 1. `Query(objectId, dataset).Filter(...).Sort(...).Limit(n).Subscribe(ctx,
    opts)` is a windowed live query returning `*QueryResult{Initial, Total,
-   Sub}`; live deltas arrive on `Sub.Events()`. `Snapshot(ctx, opts)` returns
-   the same shape once.
+   HasNext, ApplySeq, StoreEpoch, Sub}`; live deltas arrive on `Sub.Events()`.
+   `Snapshot(ctx, opts)` returns the same shape once.
 2. `Modify(ctx, ModifyBatch)` → `ModifyResult{VersionId, ChangeId, RecordIds,
-   Rejections, ApplySeq}`: one batch of ops, one versionId. A record whose
-   only op is `OpDelete` is tombstoned by the same change, so one batch can
-   create, update and delete atomically.
+   Rejections, ApplySeq, StoreEpoch, TraceIds}`: one batch of ops, one versionId.
+   A record whose only op is `OpDelete` is tombstoned by the same change, so
+   one batch can create, update and delete atomically.
 3. `Delete(ctx, DeleteBatch)` writes sticky tombstones.
 
 ### Conditional writes
@@ -84,9 +92,13 @@ its `(ObjectId, Dataset)`, tombstones included, carries an `_applySeq` above
 the given value — the highest `_applySeq` the caller read. The check runs
 under the object's write lock, which every local write and every synced
 apply takes, so nothing lands between it and the write. A dataset that
-changed is `ErrPreconditionFailed` with nothing written. `ModifyResult.ApplySeq`
-is the `_applySeq` the write stamped, the value for the next conditional
-write against its result. Otherwise take the value from a read that includes
+changed is `ErrPreconditionFailed` with nothing written. When non-zero,
+`ModifyResult.ApplySeq` is the `_applySeq` the write allocated — the value for
+the next conditional write against its result; when `ModifyResult.ApplySeq == 0`
+(nothing mutated in storage, including on any shared `objects` row, so the
+dataset's `_applySeq` did not advance), keep the previous `ApplySeq` token
+rather than passing `0`. Otherwise take the value
+from a read that includes
 tombstones (`ProjectionOpts{IncludeDeleted: true}`): `Snapshot` and
 `Subscribe` skip them, so a value read there stays below a later delete's
 stamp. Any apply that stamps a record counts, device-local writes and
@@ -134,14 +146,18 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 - **Splitting preserves coverage.** Expanding a collapsed entry to write a
   finer leaf copies the inherited version as `*` onto every created
   intermediate, so unlisted deeper siblings keep their version.
+- **Nested writes shape their ancestors.** A `$set` or `$unset` that lands at
+  a nested path makes every ancestor an object: `$unset a.y` on a record
+  without `a` yields `a: {}`. The shape of a position then doesn't depend on
+  which write arrived first.
 - **Creation marker.** Every record carries `_ver.id`, the smallest versionId
   of any upsert that targeted the id. Each upsert applies `_ver.id =
   min(current, incoming)`, so the marker only moves down. This gives a
   deterministic cross-peer sort order under concurrent upserts; otherwise
   whichever upsert ran first would stamp a different marker on each peer and
-  `ORDER BY _ver.id` would diverge. Strict modifies don't touch it, delete
-  preserves it, and a delete on an absent record seeds it from the delete's
-  version (still lowered by later upserts).
+  `ORDER BY _ver.id` would diverge. Strict modifies don't touch it. A delete
+  that writes a tombstone lowers it to its own version when that is smaller,
+  and seeds it on an absent record (still lowered by later upserts).
 - **Auto-create.** A record created by its first upsert starts with
   `_ver = { "id": creationVersion }` plus entries for the fields the create
   wrote. Unwritten fields have no version: lookup returns `""`, the smallest
@@ -178,13 +194,14 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 - **Crash-safe.** Because apply is idempotent, a crash between apply and
   watermark persist is harmless: on restart the replay is a no-op through
   gating and sticky tombstones.
-- **Per-record stamps.** The apply path stamps the change's AddSeq onto every
-  record it writes as `_addSeq` (monotonic max, tombstones included; indexed
-  on every collection; kept off the `Query.Subscribe` projection) and the
-  change's applySeq as `_applySeq`. Both are peer-local storage metadata.
+- **Per-record stamps.** The apply path stamps the change's AddSeq as `_addSeq`
+  (unindexed) and its applySeq as `_applySeq` (sparse ascending `idx__applySeq`
+  on per-object and keyed collections) onto every record it writes as
+  peer-local storage metadata.
 - **Per-object `_meta` row.** Written in the apply transaction: max AddSeq
-  (`q`), max applySeq (`as`) and the space id (`sp`), indexed as `(sp, q)` and
-  `(sp, as)` so change queries can scope to one space in the shared SDK DB.
+  (`q`), max applySeq (`as`), handler/upgrade versions (`hv`, `uv`), and the
+  space id (`sp`), indexed sparsely as `(sp)` and `(sp, as)` so change and
+  rebuild queries scope to one space in the shared SDK DB.
 - **Per-space boot watermark.** The space-level "highest `LastAddSeq` seen"
   row is written at the end of a boot catch-up pass and also on clean SDK
   close for every open, caught-up space. Without the close snapshot, every
@@ -205,8 +222,10 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 
 ## Conflict rules
 
-- **LWW by versionId** for every op except the commutative `$inc`,
-  `$addToSet` and `$pull`.
+- **LWW by versionId** for every op except the commutative `$inc` (and
+  `$addToSet` / `$pull` on undeclared `Dynamic` fields). Declared array fields
+  merge per element via LWW-Element-Set; counter fields take either `$inc` or
+  `$set`, never both concurrently (spec §15.4, §17).
 - **Delete wins.** Tombstones are sticky: every modify on a tombstoned record
   is dropped regardless of version, and there is no resurrect. The drop is
   reported to the local writer as a whole-record rejection (`ErrRecordDeleted`
@@ -235,10 +254,15 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   window at offset 0 refills from storage when rows leave it, so it
   drifts only when a refill fails; a row the engine cannot read closes
   it at once when no refill can settle it.
-- **Own writes** arrive as events too; callers recognize them by the
-  `VersionId` returned from the write. Per-session suppression is not
-  supported. An event with no `VersionId` is a re-read of storage or an
-  object deletion, never an own write.
+- **Own writes & client reconciliation.** Callers receive their own writes on
+  subscriptions too; never drop whole events by `event.VersionId <= lastVersionId`,
+  because concurrent peer changes and out-of-order replays legitimately land
+  older `VersionId`s on untouched paths. Instead: (1) correlate optimistic
+  writes via `TraceIds` (or `ChangeId` on synced writes), while still applying
+  window side effects; (2) compare `ApplySeq` against snapshot/refill watermarks
+  only when `StoreEpoch` matches (resubscribing if `StoreEpoch` changes); and
+  (3) rebase optimistic field state per path against `record._ver`. See spec
+  §13.6 for the five non-standard event cases.
 - **Ordering.** Events follow apply order; cross-object order is not
   guaranteed.
 

@@ -31,10 +31,11 @@ import (
 // caller set (OpenLimited): refused before its index or blocks are read.
 var ErrObjectTooLarge = errors.New("filefetch: object exceeds the caller's size cap")
 
-// ErrNotAvailable — the content is not local and cannot be fetched:
-// the file is not durable (P2P arrives with SYN-24) or the network has
-// no public read base. Wraps the public sentinel so SDK consumers
-// match it with errors.Is(err, space.ErrFileNotAvailable).
+// ErrNotAvailable — the content is not local and cannot be fetched
+// now: no peer holds it, and the file is not durable, the network has
+// no public read base, or the public read cannot be reached or answers
+// 429 or 5xx. Wraps the public sentinel so SDK consumers match it with
+// errors.Is(err, space.ErrFileNotAvailable).
 var ErrNotAvailable = fmt.Errorf("filefetch: %w", space.ErrFileNotAvailable)
 
 // BaseURL resolves the network's public read base ("" = none). The
@@ -281,7 +282,8 @@ func (s *Service) source(ctx context.Context, obj Object) (*fetchSources, error)
 }
 
 // httpSource builds the public-object range reader; ErrNotAvailable when
-// the file is not durable or the network has no public read base.
+// the file is not durable, the network has no public read base, or the
+// base cannot be resolved for an unreachable network.
 func (s *Service) httpSource(ctx context.Context, obj Object) (*remoteCar, error) {
 	if !obj.Durable {
 		return nil, fmt.Errorf("%w: not durable", ErrNotAvailable)

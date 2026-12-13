@@ -72,3 +72,54 @@ func TestPreValidate_NestedPaths(t *testing.T) {
 	require.True(t, errors.As(err, &ve))
 	assert.Equal(t, properties.ReasonInvalidPath, ve.Reason, "container ops address the property, never a leaf")
 }
+
+// A nested $unset follows the nested-write rule: it lands under an
+// object-kind property and is dropped under any other kind, where it
+// would leave an object in place of the declared value.
+func TestSystemPropertiesHandler_NestedUnset(t *testing.T) {
+	ctrl := newPropsController(t, nestedRegistry())
+	ctx := context.Background()
+	a := &anyenc.Arena{}
+
+	tags := a.NewArray()
+	tags.SetArrayItem(0, a.NewString("x"))
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v1", testObjectId, true,
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propBag, "index"}, Payload: a.NewString("none")},
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propBag, "rank"}, Payload: a.NewNumberFloat64(3)},
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propName}, Payload: a.NewString("n")},
+		crdt.Op{Type: crdt.OpSet, Path: []string{typeAny, propTags}, Payload: tags},
+	)))
+
+	multi := a.NewObject()
+	multi.Set(typeAny+"."+propBag+".rank", a.NewTrue())
+	multi.Set(typeAny+"."+propTags+".0", a.NewTrue())
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v2", testObjectId, false,
+		crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, propBag, "index"}},
+		crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, propName, "sub"}},
+		crdt.Op{Type: crdt.OpUnset, Payload: multi},
+	)))
+	rec := ctrl.Get(ctx, properties.Dataset, testObjectId)
+	assert.Nil(t, rec.Get(typeAny, propBag, "index"))
+	assert.Nil(t, rec.Get(typeAny, propBag, "rank"), "the passing key of a multi-field unset still applies")
+	assert.Equal(t, "n", rec.GetString(typeAny, propName))
+	require.NotNil(t, rec.Get(typeAny, propTags))
+	assert.Equal(t, anyenc.TypeArray, rec.Get(typeAny, propTags).Type())
+
+	// The property itself still unsets.
+	require.NoError(t, ctrl.ApplyChange(ctx, makeChange("v3", testObjectId, false,
+		crdt.Op{Type: crdt.OpUnset, Path: []string{typeAny, propName}},
+	)))
+	assert.Nil(t, ctrl.Get(ctx, properties.Dataset, testObjectId).Get(typeAny, propName))
+}
+
+func TestPreValidate_NestedUnset(t *testing.T) {
+	h := properties.New(nestedRegistry())
+	require.NoError(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propBag, "k"}, nil), nil))
+	require.NoError(t, h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propName}, nil), nil))
+
+	err := h.PreValidate(singlePathChange(crdt.OpUnset, []string{typeAny, propName, "k"}, nil), nil)
+	require.ErrorIs(t, err, crdt.ErrValidation)
+	var ve *properties.ValidationError
+	require.True(t, errors.As(err, &ve))
+	assert.Equal(t, properties.ReasonKindMismatch, ve.Reason)
+}

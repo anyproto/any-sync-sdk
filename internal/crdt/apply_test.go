@@ -1740,23 +1740,63 @@ func TestUnknownDataset(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnknownDataset)
 }
 
-// Empty DataVersion is rejected before any validation or apply work runs.
-// See docs/types-properties-proposal.md § "Change-level DataVersion".
-func TestMissingDataVersion(t *testing.T) {
+// Empty DataVersion is accepted (optional runtime schema refs only).
+func TestEmptyDataVersionAllowed(t *testing.T) {
 	st := newTestController(t)
 	arena := &anyenc.Arena{}
 	err := st.ApplyChange(ctx, Change{
 		ObjectId:  "obj1",
 		Dataset:   testDS,
 		VersionId: "v1",
-		// DataVersion intentionally omitted.
+		AddSeq:    1,
 		Records: []RecordChange{{
 			Id: "r1", Upsert: true,
 			Ops: []Op{{Type: OpSet, Payload: recordPayload(arena, map[string]any{"name": "x"})}},
 		}},
 	})
-	require.ErrorIs(t, err, ErrMissingDataVersion)
-	// No side effects — watermark untouched, no record written.
-	assert.Equal(t, uint64(0), st.MaxAddSeq())
-	assert.Nil(t, st.Get(ctx, testDS, "r1"))
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), st.MaxAddSeq())
+	require.NotNil(t, st.Get(ctx, testDS, "r1"))
+}
+
+func TestSet_LiteralStarKeyInObjectPayloadConverges(t *testing.T) {
+	arena := &anyenc.Arena{}
+	c1 := makeUpsert("v1", "r1", Op{
+		Type:    OpSet,
+		Path:    []string{"meta"},
+		Payload: recordPayload(arena, map[string]any{"*": "old", "x": 1}),
+	})
+	c2 := makeUpsert("v2", "r1", Op{
+		Type:    OpSet,
+		Path:    []string{"meta"},
+		Payload: recordPayload(arena, map[string]any{"*": "star", "a": 2}),
+	})
+	c3 := makeUpsert("v3", "r1", Op{
+		Type:    OpSet,
+		Path:    []string{"meta", "b"},
+		Payload: arena.NewNumberInt(3),
+	})
+
+	perms := [][3]Change{
+		{c1, c2, c3},
+		{c1, c3, c2},
+		{c2, c1, c3},
+		{c2, c3, c1},
+		{c3, c1, c2},
+		{c3, c2, c1},
+	}
+	for i, p := range perms {
+		st := newTestController(t)
+		for _, ch := range p {
+			require.NoError(t, st.ApplyChange(ctx, ch), "perm %d", i)
+		}
+		rec := st.Get(ctx, testDS, "r1")
+		require.NotNil(t, rec, "perm %d", i)
+		meta := rec.Get("meta")
+		require.NotNil(t, meta, "perm %d", i)
+		assert.Equal(t, "star", meta.GetString("*"), "perm %d", i)
+		assert.Equal(t, 2, meta.GetInt("a"), "perm %d", i)
+		assert.Equal(t, 3, meta.GetInt("b"), "perm %d", i)
+		assert.Nil(t, meta.Get("x"), "perm %d", i)
+	}
 }

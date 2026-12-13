@@ -32,3 +32,6 @@ Thumbs.db
 
 # Local scratch / experiments (untracked benches + build artifacts)
 _spikes/
+
+# TLC model-checker state output
+tla/states/

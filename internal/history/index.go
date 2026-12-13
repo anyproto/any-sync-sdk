@@ -163,7 +163,7 @@ func (ix *Index) historyColl(ctx context.Context, objectId string, create bool) 
 // No-op for local/injected changes (no DAG identity) and SkipHistory
 // datasets. Upserts, so re-applies and backfill races stay idempotent.
 func (ix *Index) IndexChange(txCtx context.Context, ch *crdt.Change, recordIds []string) error {
-	if ch.ChangeId == "" || ch.VersionId == "" || ch.Local || ch.Injected {
+	if ch.ChangeId == "" || ch.VersionId == "" || !ch.IsSynced() {
 		return nil
 	}
 	if ix.SkipsDataset(ch.Dataset) {

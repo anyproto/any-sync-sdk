@@ -2,6 +2,7 @@ package spaceobjects
 
 import (
 	"context"
+	"errors"
 
 	anystore "github.com/anyproto/any-store/v2"
 
@@ -26,14 +27,26 @@ type ObjectChange struct {
 
 // SubscribeChanges registers cb on the change-index feed; it fires once
 // per applied change in this space with (objectId, applySeq). cb runs
-// synchronously on the apply path — keep it small or hand off. The
-// returned cancel is idempotent.
+// synchronously on the apply or collection-reparent pass path — keep it
+// small or hand off, and never synchronously write the object whose change
+// is in progress (including the collection being reparented) or close the
+// space/store. The returned cancel is idempotent.
 //
 // The feed is best-effort live notification, not a durable queue: a
 // consumer that misses events (crash, slow cb, was offline) recovers by
 // re-running ChangedObjects from its last persisted cursor.
 func (s *Store) SubscribeChanges(cb func(ObjectChange)) (cancel func()) {
-	return s.changeSubs.Add(cb)
+	if cb == nil {
+		return func() {}
+	}
+	return s.changeSubs.Add(func(oc ObjectChange) {
+		if !oc.Deleted {
+			if _, deleted := s.deletedDefs.Load(oc.ObjectId); deleted {
+				return
+			}
+		}
+		cb(oc)
+	})
 }
 
 // ChangedObjects returns objects in this space whose persisted max
@@ -45,7 +58,11 @@ func (s *Store) ChangedObjects(ctx context.Context, since uint64, limit int) ([]
 	if err != nil {
 		return nil, err
 	}
-	rows, err := crdt.QueryChangedObjects(ctx, coll, s.spaceId, since, limit)
+	rows, err := crdt.QueryChangedObjects(ctx, coll, crdt.ChangedObjectsQuery{
+		SpaceId: s.spaceId,
+		Since:   since,
+		Limit:   limit,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +147,10 @@ func (s *Store) EnsureApplySeq(ctx context.Context) error {
 	}
 	// Mint the per-space generation eagerly so `space:<id>.gen` exists before
 	// any consumer reads it and before the first purge.
-	_, err = crdt.LoadOrInitGeneration(ctx, coll, s.spaceId)
+	gen, err := crdt.LoadOrInitGeneration(ctx, coll, s.spaceId)
+	if err == nil && gen != "" {
+		s.storeEpoch.Store(gen)
+	}
 	return err
 }
 
@@ -143,14 +163,105 @@ func (s *Store) Generation(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return crdt.LoadOrInitGeneration(ctx, coll, s.spaceId)
+	gen, err := crdt.LoadOrInitGeneration(ctx, coll, s.spaceId)
+	if err == nil && gen != "" {
+		s.storeEpoch.Store(gen)
+	}
+	return gen, err
 }
 
-// metaCollection opens the shared _meta collection the change-index
-// query reads. Same collection the per-object Controllers persist their
-// watermark into.
+// ReadTx begins a read transaction on the SDK store database.
+func (s *Store) ReadTx(ctx context.Context) (anystore.ReadTx, error) {
+	return s.db.ReadTx(ctx)
+}
+
+// CachedStoreEpoch returns the in-memory cached per-space rebuild epoch, or "" if not yet loaded.
+func (s *Store) CachedStoreEpoch() string {
+	if s == nil {
+		return ""
+	}
+	v, _ := s.storeEpoch.Load().(string)
+	return v
+}
+
+// WarmWatermark ensures the _meta handle and cached StoreEpoch are initialized outside fenced ReadTx paths.
+func (s *Store) WarmWatermark(ctx context.Context) {
+	if s == nil || s.db == nil {
+		return
+	}
+	s.mu.Lock()
+	hasMeta := s.metaColl != nil
+	s.mu.Unlock()
+	if hasMeta && s.CachedStoreEpoch() != "" {
+		return
+	}
+	_, _ = s.Generation(ctx)
+}
+
+// CommittedWatermark reads the space's StoreEpoch and highest committed applySeq within txCtx without opening a WriteTx.
+func (s *Store) CommittedWatermark(txCtx context.Context) (epoch string, applySeq uint64, err error) {
+	if s == nil || s.db == nil {
+		return "", 0, nil
+	}
+	epoch = s.CachedStoreEpoch()
+	s.mu.Lock()
+	coll := s.metaColl
+	s.mu.Unlock()
+	if coll == nil {
+		var oerr error
+		coll, oerr = s.db.OpenCollection(txCtx, crdt.MetaCollectionName)
+		if errors.Is(oerr, anystore.ErrCollectionNotFound) {
+			return epoch, 0, nil
+		}
+		if oerr != nil {
+			return "", 0, oerr
+		}
+		s.mu.Lock()
+		if s.metaColl == nil {
+			s.metaColl = coll
+		} else {
+			coll = s.metaColl
+		}
+		s.mu.Unlock()
+	}
+	applySeq, err = crdt.MaxObjectApplySeq(txCtx, coll, s.spaceId)
+	if err != nil {
+		return "", 0, err
+	}
+	if epoch == "" {
+		gen, gerr := crdt.ReadGeneration(txCtx, coll, s.spaceId)
+		if gerr != nil {
+			return "", 0, gerr
+		}
+		if gen != "" {
+			s.storeEpoch.Store(gen)
+			epoch = gen
+		}
+	}
+	return epoch, applySeq, nil
+}
+
+// metaCollection opens and caches the shared _meta collection handle.
 func (s *Store) metaCollection(ctx context.Context) (anystore.Collection, error) {
-	return s.db.Collection(ctx, crdt.MetaCollectionName)
+	s.mu.Lock()
+	if s.metaColl != nil {
+		coll := s.metaColl
+		s.mu.Unlock()
+		return coll, nil
+	}
+	s.mu.Unlock()
+	coll, err := s.db.Collection(ctx, crdt.MetaCollectionName)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.metaColl == nil {
+		s.metaColl = coll
+	} else {
+		coll = s.metaColl
+	}
+	s.mu.Unlock()
+	return coll, nil
 }
 
 // RowEvent notifies a structural transition of one row in the

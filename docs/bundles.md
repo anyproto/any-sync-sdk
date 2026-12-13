@@ -23,7 +23,7 @@ One record per bundle (`internal/types/spaceindex/bundles.go`):
 | record id | — | Stable bundle id (marketplace id, `bao/v1`). Record deletes are rejected: the sticky tombstone would ban the id forever. |
 | `name` | `$set` | Display name. |
 | `rootId` | `$set` | The winning root, an LWW register; concurrent installs converge on one winner in canonical DAG order. |
-| `roots` | `$addToSet` only | Every root ever claimed. A `$set` would stamp `_ver[roots]` and gate out concurrent adds, hiding the losing device's objects. Never shrunk; a loser's removal is recorded by its tree deletion. |
+| `roots` | `$addToSet` only | Every root ever claimed. A `$set` would stamp `_ver[roots]` and gate out older adds, hiding an earlier device's objects. Never shrunk; a loser's removal is recorded by its tree deletion. |
 
 The handler enforces, for every writer: explicit single-field paths
 only; a `rootId` write claims the same id in `roots` within the same
@@ -196,7 +196,7 @@ uniqueness is the consumer's rule.
 A declaring install is the root plus up to three changes:
 
 1. **Stamp** — one `objects` change on the root: membership
-   (`any.type`; `any.collections` via `$addToSet` per entry, never a
+   (`any.type`; `any.directCollections` via `$addToSet` per entry, never a
    whole-array set), `any.name`, the metadata (`type.xkey` / `layout` /
    `hidden`, or `collection.xkey` / `hidden`) and the `RootProperties`
    seeds as their own op, so a seed a peer cannot resolve drops alone.

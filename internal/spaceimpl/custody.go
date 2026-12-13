@@ -15,13 +15,14 @@ import (
 // live ACL state stays kind-specific (guest = ACL account identity,
 // member = invite-record key), so that logic lives at the call sites.
 
-// persistIssuedKey stores key as the custody entry for kind.
+// persistIssuedKey stores key as the custody entry for kind. The record
+// that carries its public half is published, so the write outlives ctx.
 func (s *spaceImpl) persistIssuedKey(ctx context.Context, kind string, key crypto.PrivKey) error {
 	encoded, err := crypto.EncodeKeyToString(key)
 	if err != nil {
 		return fmt.Errorf("acl: encode issued %s key: %w", kind, err)
 	}
-	if _, err := s.tsp.SetIssuedInviteKey(ctx, s.id, kind, encoded); err != nil {
+	if _, err := s.tsp.SetIssuedInviteKey(context.WithoutCancel(ctx), s.id, kind, encoded); err != nil {
 		return fmt.Errorf("acl: persist issued %s key: %w", kind, err)
 	}
 	return nil

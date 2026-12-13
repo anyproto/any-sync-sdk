@@ -3355,6 +3355,47 @@ func TestSDK_ChildSpace_SharingARefusedChild(t *testing.T) {
 	assert.Equal(t, space.RefusalChildLimitReached, child.Info().Refusal, "the row still holds the refusal")
 }
 
+// A record whose publish is answered gets its key stored, whatever is
+// left of the call's time: an invite and a guest key whose record lands
+// as that time ends are in custody.
+func TestSDK_Sharing_PublishedKeyIsStoredAfterTheCallsTime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	const callTime = 200 * time.Millisecond
+	defer spaceimpl.SetSharingTimeoutForTest(callTime)()
+	net := installFakeNetwork(t)
+	dataDir := t.TempDir()
+	cfg := childTestConfig(t, dataDir)
+	network := newTestNetworkKey(t, &cfg)
+	net.coord.shareable = func(string) error { return nil }
+	net.nodes.add = func(_ string, rec *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+		// The answer arrives once the call's time is over.
+		time.Sleep(2 * callTime)
+		return network.accept(rec), nil
+	}
+	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+
+	plain, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Plain"})
+	require.NoError(t, err)
+	custody := func(kind string) string {
+		rec, ok := sdk.tsp.Get(ctx, plain.Id())
+		require.True(t, ok)
+		return rec.IssuedInviteKey(kind)
+	}
+
+	invite, err := plain.ACL().CreateInvite(ctx)
+	require.NoError(t, err)
+	assert.NotNil(t, invite.InviteKey)
+	assert.NotEmpty(t, custody(techspace.IssuedKeyMember), "the invite key is stored")
+
+	guest, err := plain.ACL().CreateGuestKey(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, space.InviteKindGuest, guest.Kind)
+	assert.NotEmpty(t, custody(techspace.IssuedKeyGuest), "the guest key is stored")
+}
+
 // A space the coordinator does not know yet and that holds no refusal
 // is waited for: its first push is on the way. A wait that runs out
 // reads ErrSpaceUnknown, for a top-level space and for a child, and a

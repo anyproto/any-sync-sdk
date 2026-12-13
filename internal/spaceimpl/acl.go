@@ -67,7 +67,8 @@ func (a *aclAPI) CreateInvite(ctx context.Context) (space.Invite, error) {
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return space.Invite{}, err
 	}
-	ctx = afterFirstPush(ctx)
+	ctx, done := a.afterFirstPush(ctx)
+	defer done()
 	res, err := cl.ReplaceInvite(ctx, aclclient.InvitePayload{
 		InviteType: aclrecordproto.AclInviteType_RequestToJoin,
 	})
@@ -97,18 +98,33 @@ func addRecordWaitingForLog(ctx context.Context, cl aclclient.AclSpaceClient, re
 
 // afterFirstPush returns the context the steps of a sharing call run
 // under once its wait for the first push is over. The caller's context
-// ends that wait and nothing after it: a record that is published gets
-// its key stored and its accounts notified, whatever becomes of the
-// caller. The requests to the network that follow have their own limit
-// (publishTimeout).
-func afterFirstPush(ctx context.Context) context.Context {
-	return context.WithoutCancel(ctx)
+// ends that wait and nothing after it. The requests that follow end
+// with the service, and after sharingTimeout; the local write that
+// follows a published record, its key or its notifications, is cut by
+// neither.
+func (a *aclAPI) afterFirstPush(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(sharingTimeout.Load()))
+	stop := context.AfterFunc(a.s.parent.seedCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// sharingTimeout bounds the requests a sharing call makes after the
+// first push.
+var sharingTimeout = newAtomicInterval(time.Minute)
+
+// SetSharingTimeoutForTest overrides sharingTimeout and returns a func
+// that restores it. Test seam.
+func SetSharingTimeoutForTest(d time.Duration) (restore func()) {
+	prev := sharingTimeout.Swap(int64(d))
+	return func() { sharingTimeout.Store(prev) }
 }
 
 // publishTimeout bounds one request that publishes an ACL record after
-// the first push. Such a request runs without the caller's deadline,
-// and a node that stays connected and does not answer would hold it
-// forever.
+// the first push: a node that stays connected and does not answer fails
+// the call before sharingTimeout.
 const publishTimeout = 30 * time.Second
 
 // withPublishTimeout runs call under publishTimeout.
@@ -437,7 +453,8 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return err
 	}
-	ctx = afterFirstPush(ctx)
+	ctx, done := a.afterFirstPush(ctx)
+	defer done()
 	if err := callWaitingForLog(ctx, func(ctx context.Context) error {
 		return cl.AddAccounts(ctx, list.AccountsAddPayload{Additions: out})
 	}); err != nil {
@@ -541,7 +558,8 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return space.Invite{}, err
 	}
-	ctx = afterFirstPush(ctx)
+	ctx, done := a.afterFirstPush(ctx)
+	defer done()
 	if err := withPublishTimeout(ctx, a.removeAllGuestIdentities); err != nil {
 		return space.Invite{}, err
 	}

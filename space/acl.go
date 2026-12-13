@@ -99,9 +99,13 @@ var (
 //
 // The caller's context bounds that wait and nothing after it: once the
 // wait is over, the caller's deadline does not cut the three calls.
-// Each request that publishes then has 30 seconds of its own. One that
-// is not answered in that time fails the call, and a record that did
-// land then stands without its key or its notifications: an invite
+// The requests that follow have one minute in all and end when the
+// SDK closes; each request that publishes has 30 seconds of it at
+// most. A record whose publish was answered gets its key stored and
+// its accounts queued for notification whatever is left of that time.
+// A call that runs out of either limit, or that the close ends, fails
+// with the context's error, and a record that landed with its answer
+// lost then stands without its key or its notifications: an invite
 // with a token nobody holds, for which the next CreateInvite returns
 // ErrDuplicateInvite until it is revoked, or an added account that is
 // a member and was not notified.

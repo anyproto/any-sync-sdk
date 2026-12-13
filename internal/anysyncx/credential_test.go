@@ -384,6 +384,40 @@ func TestCredentialProvider_ClearedRefusalDropsTheWait(t *testing.T) {
 	assert.Empty(t, f.refused)
 }
 
+// A wait ends when the row of the child names another refusal: the
+// coordinator answered another device of the account since. A device
+// that asks about a deleted parent on request only asks again by
+// itself for the refusal the row holds.
+func TestCredentialProvider_RefusalOfAnotherDeviceEndsTheWait(t *testing.T) {
+	ctx := context.Background()
+	f := newSignFixture()
+	f.rows = map[string]space.Refusal{}
+	child := testSpaceHeader(t, "parent.1")
+	f.rows[child.Id] = space.RefusalNone
+	f.coord.err = coordinatorproto.ErrParentSpaceDeleted
+	_, err := f.GetCredential(ctx, child)
+	require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceDeleted)
+	require.Equal(t, 1, f.coord.calls)
+
+	// The answer another device got reaches the synced row.
+	f.rows[child.Id] = space.RefusalChildLimitReached
+	f.coord.err = coordinatorproto.ErrChildSpacesLimitReached
+	_, err = f.GetCredential(ctx, child)
+	require.ErrorIs(t, err, coordinatorproto.ErrChildSpacesLimitReached)
+	require.NotErrorIs(t, err, coordinatorproto.ErrParentSpaceDeleted)
+	assert.Equal(t, 2, f.coord.calls, "the wait for the other refusal is dropped")
+
+	_, err = f.GetCredential(ctx, child)
+	require.ErrorIs(t, err, coordinatorproto.ErrChildSpacesLimitReached)
+	assert.Equal(t, 2, f.coord.calls, "the wait for the refusal of the row holds")
+
+	f.clock = f.clock.Add(signRetryMin)
+	f.coord.err = nil
+	_, err = f.GetCredential(ctx, child)
+	require.NoError(t, err, "and ends on the schedule of that refusal")
+	assert.Equal(t, 3, f.coord.calls)
+}
+
 // A child whose row reads deleted is not asked for, on a push or on
 // request: another device of the account deleted it while this one
 // still holds it. Signed, it would be pushed and listed again.

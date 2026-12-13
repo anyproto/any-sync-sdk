@@ -265,7 +265,9 @@ func (c *credentialProvider) networkHolds(spaceId string) {
 // no longer holds is over, and its wait with it. A child the index
 // holds as refused for a parent that cannot be one, or that is deleted,
 // is asked about only on request. Any other refusal is asked about
-// again once its wait is over; a restart starts with no wait.
+// again once its wait is over; a restart starts with no wait, and so
+// does a row that names another refusal than the wait: the coordinator
+// answered another device since.
 func (c *credentialProvider) waiting(spaceId string, recorded space.Refusal, known bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -281,6 +283,10 @@ func (c *credentialProvider) waiting(spaceId string, recorded space.Refusal, kno
 		}
 	}
 	r := c.refused[spaceId]
+	if r != nil && known && refusalOf(r.err) != recorded {
+		delete(c.refused, spaceId)
+		return nil
+	}
 	if r == nil || (!r.next.IsZero() && !c.now().Before(r.next)) {
 		return nil
 	}

@@ -190,7 +190,8 @@ does not wait for its parent either, also while this device's row of the
 parent is live: `RetryPush` asks the coordinator and returns its answer.
 Two devices that hold the child each ask on their own; the row keeps the
 last answer, and a device drops its wait when the row reads
-`RefusalNone`.
+`RefusalNone` or names another refusal than the one the device waits
+for: its next push asks the coordinator.
 
 A parent that is deleted before it ever reaches the network never
 arrives, and the coordinator does not know it: its answer is

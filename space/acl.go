@@ -172,6 +172,13 @@ type ACL interface {
 	// Without the transport (headless deployments) the ACL write still
 	// happens but no notification is sent.
 	//
+	// ErrAlreadyMember when one of the accounts holds a permission in
+	// this device's copy of the ACL: no ACL record is sent, the space
+	// is not made shareable, nobody of the batch is added and no
+	// member is notified again. An account another device added, whose
+	// record has not arrived here, is refused by the network as an add
+	// built on a stale head, not as ErrAlreadyMember.
+	//
 	// In a child space every added account is a member of the parent:
 	// ErrNotParentMember otherwise, ErrParentSpaceNotAvailable when the
 	// coordinator cannot read the parent's ACL, ErrParentSpaceDeleted

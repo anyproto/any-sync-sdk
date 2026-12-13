@@ -126,6 +126,13 @@ type AclSpaceClient interface {
   a token nobody holds, for which the next `CreateInvite` returns
   `ErrDuplicateInvite` until it is revoked, or an added account that is
   a member and was not notified.
+- **A repeated direct add.** `AddAccounts` that names an account with a
+  permission in the space returns `ErrAlreadyMember`: no ACL record is
+  sent, the space is not made shareable, nobody of the batch is added,
+  and no member is notified again. Only this device's copy of the ACL
+  is checked: an account another device added, whose record has not
+  arrived here, is refused by the network as an add built on a stale
+  head, not as `ErrAlreadyMember`.
 - **Invite format.** SDK-defined: one base58 token carrying the space
   id, the invite private key minted by any-sync's `BuildInvite`, and the
   kind (member request-to-join, or guest). Not compatible with

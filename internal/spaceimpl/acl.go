@@ -441,6 +441,13 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 		}
 		out = append(out, add)
 	}
+	member, err := a.holdsMember(ctx, out)
+	if err != nil {
+		return err
+	}
+	if member {
+		return fmt.Errorf("acl: AddAccounts: %w: %w", space.ErrAlreadyMember, list.ErrDuplicateAccounts)
+	}
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -448,8 +455,8 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	// Same precondition as CreateInvite: the ACL record is rejected until
 	// the coordinator knows the space ("space not exists" / log not
 	// found), so register it shareable first. Idempotent + retried. It
-	// runs after the identities decode, so a malformed identity leaves
-	// the space unshared.
+	// runs after the identities decode and the member check, so a
+	// malformed identity and a repeated add leave the space unshared.
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return err
 	}
@@ -458,6 +465,10 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	if err := callWaitingForLog(ctx, func(ctx context.Context) error {
 		return cl.AddAccounts(ctx, list.AccountsAddPayload{Additions: out})
 	}); err != nil {
+		// A record that made one of them a member arrived meanwhile.
+		if errors.Is(err, list.ErrDuplicateAccounts) {
+			return fmt.Errorf("acl: AddAccounts: %w: %w", space.ErrAlreadyMember, err)
+		}
 		return err
 	}
 	// Membership is effective; notify the added accounts via the
@@ -470,6 +481,25 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	}
 	a.s.parent.markRegularInvitesToSend(ctx, a.s.id, identities)
 	return nil
+}
+
+// holdsMember reports whether one of accounts holds a permission in
+// this device's copy of the ACL.
+func (a *aclAPI) holdsMember(ctx context.Context, accounts []list.AccountAdd) (bool, error) {
+	handle, err := a.s.app.GetSpace(ctx, a.s.id)
+	if err != nil {
+		return false, fmt.Errorf("acl: load space: %w", err)
+	}
+	acl := handle.Inner().Acl()
+	if acl == nil {
+		return false, errors.New("acl: space has no acl")
+	}
+	acl.RLock()
+	defer acl.RUnlock()
+	state := acl.AclState()
+	return slices.ContainsFunc(accounts, func(acc list.AccountAdd) bool {
+		return !state.Permissions(acc.Identity).NoPermissions()
+	}), nil
 }
 
 func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerPerm space.Permission) error {

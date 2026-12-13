@@ -88,9 +88,11 @@ devices processes the message, and the row must carry pending to the rest.
 
 ## Caveats
 
-- Re-adding a declined member has no sender-side trigger: the ACL already
-  lists them, so `AddAccounts` fails for them (`ErrDuplicateAccounts` from
-  any-sync). The declined user self-serves with `AcceptInvite`.
+- Re-adding a member has no sender-side trigger: the ACL already lists
+  them, so `AddAccounts` fails for them with `ErrAlreadyMember`, and
+  queues no notification. That holds for a member who declined, and for
+  one whose notification was never queued (docs/space.md § ACL). The
+  declined user self-serves with `AcceptInvite`.
 - The accepting device reports `StatusActive` while content still pulls
   (`inviteLoading` is a device-local detail). The account's other devices
   load the space lazily on `Get`, as for any synced space.

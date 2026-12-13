@@ -1891,6 +1891,67 @@ func TestSDK_NoGuestRole_InAnOrganizationAndItsSpaces(t *testing.T) {
 	})
 }
 
+// A direct add that names an account with a permission in the space is
+// refused with ErrAlreadyMember, in an organization, in its space and
+// outside any: no record is sent, the coordinator is not asked to make
+// the space shareable, and nobody of the batch is added.
+func TestSDK_AddAccounts_AlreadyMember(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	net := installFakeNetwork(t)
+	dataDir := t.TempDir()
+	cfg := childTestConfig(t, dataDir)
+	network := newTestNetworkKey(t, &cfg)
+	var sent, shared atomic.Int32
+	net.coord.shareable = func(string) error {
+		shared.Add(1)
+		return nil
+	}
+	net.nodes.add = func(_ string, rec *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+		sent.Add(1)
+		return network.accept(rec), nil
+	}
+	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+	spaces := sdk.Spaces()
+
+	plain, err := spaces.Create(ctx, space.CreateRequest{Name: "Plain"})
+	require.NoError(t, err)
+	org, err := spaces.Create(ctx, space.CreateRequest{Name: "Organization", SpaceType: space.SpaceTypeOrganization})
+	require.NoError(t, err)
+	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: org.Id()})
+	require.NoError(t, err)
+
+	for _, sp := range []space.Space{plain, org, child} {
+		add := func(identities ...string) error {
+			accounts := make([]space.MemberAdd, 0, len(identities))
+			for _, identity := range identities {
+				accounts = append(accounts, space.MemberAdd{Identity: identity, Permission: space.PermissionWriter})
+			}
+			return sp.ACL().AddAccounts(ctx, accounts)
+		}
+		owner := sdk.app.AccountKeys().SignKey.GetPublic().Account()
+		shared.Store(0)
+		require.ErrorIs(t, add(owner), space.ErrAlreadyMember, "the Owner of a space that is not shared")
+		assert.Zero(t, shared.Load(), "the space stays private")
+
+		member, other := randomIdentity(t), randomIdentity(t)
+		require.NoError(t, add(member))
+		sentBefore, sharedBefore := sent.Load(), shared.Load()
+
+		err := add(member)
+		require.ErrorIs(t, err, space.ErrAlreadyMember)
+		require.ErrorIs(t, err, list.ErrDuplicateAccounts, "the cause stays in the chain")
+		require.ErrorIs(t, add(other, member), space.ErrAlreadyMember, "one member refuses the batch")
+		require.ErrorIs(t, add(owner), space.ErrAlreadyMember, "the Owner")
+		assert.Equal(t, sentBefore, sent.Load(), "no record is sent")
+		assert.Equal(t, sharedBefore, shared.Load(), "and the coordinator is not asked to share the space")
+
+		require.NoError(t, add(other), "the account of the refused batch is no member")
+	}
+}
+
 // The refusal is on the synced row: a device of the account with no
 // copy of the child reads why no node holds it, and is told that the
 // push is another device's to retry.

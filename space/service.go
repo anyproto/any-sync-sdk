@@ -132,8 +132,10 @@ var ErrSpaceUnknown = errors.New("unknown space")
 var ErrJoinPending = errors.New("join pending owner approval")
 
 // ErrAlreadyMember is returned by Join when the account's row is active
-// and the ACL already grants it permissions, and by JoinGuest when the
-// account tracks the space outside guest mode.
+// and the ACL already grants it permissions, by JoinGuest when the
+// account tracks the space outside guest mode, and by ACL.AddAccounts
+// when an added account holds a permission in this device's copy of
+// the ACL.
 var ErrAlreadyMember = errors.New("already a member")
 
 // ErrJoinNotPending is returned by CancelJoin when there is no pending

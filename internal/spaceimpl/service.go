@@ -1623,7 +1623,11 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	// the children it holds, and with the coordinator. Without an
 	// answer that settles the delete nothing is written.
 	if settlesDelete(rec) {
-		if child, ok := s.heldChildOf(ctx, spaceId); ok {
+		child, err := s.heldChildOf(ctx, spaceId)
+		if err != nil {
+			return fmt.Errorf("spaceimpl: Delete: space %q: read its children from the index: %w", spaceId, err)
+		}
+		if child != "" {
 			return fmt.Errorf("spaceimpl: Delete: space %q has the child space %q: %w", spaceId, child, space.ErrSpaceHasChildren)
 		}
 		switch err := s.askDelete(ctx, spaceId); {
@@ -1689,18 +1693,20 @@ func nothingToDelete(err error) bool {
 }
 
 // heldChildOf returns a child of parentSpaceId the index holds as a
-// live row.
-func (s *Service) heldChildOf(ctx context.Context, parentSpaceId string) (string, bool) {
+// live row, "" when it holds none. An index that cannot be read is an
+// error, not an index without children.
+func (s *Service) heldChildOf(ctx context.Context, parentSpaceId string) (string, error) {
 	rows, err := s.tsp.List(ctx)
 	if err != nil {
-		return "", false
+		return "", err
 	}
-	for _, r := range rows {
-		if r.ParentSpaceId == parentSpaceId && !r.IsDeleted() {
-			return r.Id, true
-		}
+	i := slices.IndexFunc(rows, func(r techspace.SpaceIndexRecord) bool {
+		return r.ParentSpaceId == parentSpaceId && !r.IsDeleted()
+	})
+	if i < 0 {
+		return "", nil
 	}
-	return "", false
+	return rows[i].Id, nil
 }
 
 // Subscribe delivers live space-list deltas. It registers a sub on the

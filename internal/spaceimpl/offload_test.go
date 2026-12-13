@@ -467,6 +467,15 @@ func TestSettlesDelete(t *testing.T) {
 	}
 }
 
+// An index that cannot be read says nothing about children:
+// heldChildOf returns the scan error and names no child.
+func TestHeldChildOf_UnreadableIndex(t *testing.T) {
+	s := &Service{tsp: &techspace.Service{}}
+	child, err := s.heldChildOf(t.Context(), "parent.1")
+	require.Error(t, err)
+	assert.Empty(t, child)
+}
+
 func TestDropSpaceCollectionsDropsMetaScopedPayloadsWithoutObjectsRow(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)

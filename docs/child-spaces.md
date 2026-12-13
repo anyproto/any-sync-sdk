@@ -473,7 +473,8 @@ when the account is only a member of it. Such a `Delete` settles the
 deletion before it writes anything:
 
 - a child in the account's index whose row names the parent:
-  `ErrSpaceHasChildren`, with no network;
+  `ErrSpaceHasChildren`, with no network. An index that cannot be read
+  fails the call with its own error, and nothing is sent;
 - the signed delete is sent on the call path. `ErrSpaceHasChildren`
   while `Children` still lists a child, the ones the account is not a
   member of and the ones in deletion included;

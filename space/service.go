@@ -622,12 +622,15 @@ type Service interface {
 	// organization), or holds the space as deleted or in deletion.
 	// ErrSpaceHasChildren when the index holds a child whose row names
 	// the organization as its parent, or when the coordinator holds
-	// one. ErrOffline for any other outcome: the coordinator was not
-	// reached, or failed. The call writes nothing in either case; a
-	// delete the coordinator accepted whose answer was lost is
-	// completed by the deletion reconciler once the coordinator reports
-	// the space deleted. A deleted child counts until the coordinator
-	// has finished deleting it: Children lists it until then.
+	// one. An index that cannot be read for such a child fails the
+	// call with its own error, and the coordinator is not asked.
+	// ErrOffline for any other outcome of the signed delete: the
+	// coordinator was not reached, or failed. The call writes nothing
+	// in any of these cases; a delete the coordinator accepted whose
+	// answer was lost is completed by the deletion reconciler once the
+	// coordinator reports the space deleted. A deleted child counts
+	// until the coordinator has finished deleting it: Children lists
+	// it until then.
 	//
 	// A deleted organization whose delete the coordinator refuses for
 	// children reads RefusalHasChildren until they are gone (Children,

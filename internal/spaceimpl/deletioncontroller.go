@@ -2,6 +2,7 @@ package spaceimpl
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
@@ -113,6 +114,14 @@ func (s *Service) reconcileDeletions(ctx context.Context) {
 	// when connectivity allows, and a no-op once the prefix is empty.
 	s.pruneRemovedSpacesReadState(ctx, rows)
 
+	// A deleted space is asked for no more: the refusal of its sign is
+	// over, whatever device wrote it and when. Needs no coordinator.
+	for _, r := range rows {
+		if r.RemoteStatus == techspace.StatusDeleted && refusalErr(r.Refusal) != nil {
+			s.setRefusal(ctx, r.Id, space.RefusalNone)
+		}
+	}
+
 	ids := make([]string, len(rows))
 	for i, r := range rows {
 		ids[i] = r.Id
@@ -201,6 +210,13 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 	if st == nil {
 		return
 	}
+	if refusalOver(row.Refusal, st.Status) {
+		s.setRefusal(ctx, row.Id, space.RefusalNone)
+	}
+	if st.Status == coordinatorproto.SpaceStatus_SpaceStatusCreated {
+		// The sign of a child can wait for the nodes to hold this space.
+		s.app.ProbeAwaitedParent(ctx, row.Id)
+	}
 	if row.Derived {
 		// Derived rows never participate in deletion reconciliation
 		// (space.ErrIsDerivedSpace), and this return is the only guard:
@@ -220,10 +236,16 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 		// active and we own it — send the signed delete. Idempotent: the
 		// coordinator moves it to PendingDeletion and later passes no-op.
 		if err := s.app.SpaceDelete(ctx, row.Id); err != nil {
+			if errors.Is(err, coordinatorproto.ErrSpaceHasChildren) {
+				// The row tells the owner, who deletes the children; the
+				// delete is sent again on every pass.
+				s.setRefusal(ctx, row.Id, space.RefusalHasChildren)
+			}
 			delLog.Warn("coordinator delete failed", zap.String("spaceId", row.Id), zap.Error(err))
 			return
 		}
 		delLog.Info("space delete sent to coordinator", zap.String("spaceId", row.Id))
+		s.setRefusal(ctx, row.Id, space.RefusalNone)
 
 	case actionOffload:
 		// The coordinator reports the space gone (deleted on another
@@ -238,6 +260,28 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 		delLog.Info("offloading remotely-deleted space", zap.String("spaceId", row.Id))
 		_ = s.OffloadSpace(ctx, row.Id)
 	}
+}
+
+// refusalOver reports that the coordinator's status shows what a
+// recorded refusal was about: a child it would not sign is registered,
+// whichever device pushed it and also when it is in deletion since, and
+// a space it would not delete for its children is gone (remotelyGone).
+func refusalOver(refusal space.Refusal, status coordinatorproto.SpaceStatus) bool {
+	switch refusal {
+	case space.RefusalNone:
+		return false
+	case space.RefusalHasChildren:
+		return remotelyGone(status)
+	}
+	return status == coordinatorproto.SpaceStatus_SpaceStatusCreated || inDeletion(status)
+}
+
+// inDeletion reports a coordinator status of a space whose deletion is
+// under way or done, a pending one included: it can be reverted, and
+// is a deletion the coordinator took all the same. DeleteChild asks it
+// of a space the index does not show as a child.
+func inDeletion(status coordinatorproto.SpaceStatus) bool {
+	return status == coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion || remotelyGone(status)
 }
 
 // reconcileAction is the decision reconcileOne acts on for one space.

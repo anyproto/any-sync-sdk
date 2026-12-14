@@ -22,8 +22,9 @@ type SpaceIndexRecord struct {
 	Id string
 
 	// Type mirrors the space header's SpaceType — one of the
-	// space.SpaceType* constants (anytype.space / anytype.chatspace
-	// / anytype.onetoone). First-write-wins: pinned for life by
+	// space.SpaceType* constants (any.space / any.organization /
+	// any.organization.space / any.onetoone) or, on a joined or tracked
+	// row, an anytype.* type. First-write-wins: pinned for life by
 	// SpaceIndexHandler.BeforeModify.
 	Type string
 
@@ -37,6 +38,11 @@ type SpaceIndexRecord struct {
 	// (SettingsKeyAnySpaceType under FieldSettings, synced,
 	// account-private). Empty on a space the account gave no such use.
 	AnySpaceType string
+
+	// ParentSpaceId is the parent of a child space (FieldParentSpaceId,
+	// synced, set-once), as the space header names it. Empty on a
+	// top-level space, and on a joined row until its first load.
+	ParentSpaceId string
 
 	Name        string
 	IconCID     string
@@ -115,6 +121,11 @@ type SpaceIndexRecord struct {
 	// tracked / 1-1 rows.
 	Derived bool
 
+	// Refusal is what the coordinator last refused for the space
+	// (FieldRefusal, synced); RefusalNone otherwise. Written via
+	// Service.SetRefusal.
+	Refusal space.Refusal
+
 	// P2PAdvertise is the per-space p2p advertising switch
 	// (FieldP2PAdvertise, synced): true (the default, absent field
 	// included) publishes this account's devices into the space's global
@@ -156,6 +167,8 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		OwnRole:             space.ParsePermission(v.GetString(FieldOwnRole)),
 		GuestKey:            v.GetString(FieldGuestKey),
 		Derived:             v.GetBool(FieldDerived),
+		ParentSpaceId:       v.GetString(FieldParentSpaceId),
+		Refusal:             space.ParseRefusal(v.GetString(FieldRefusal)),
 		P2PAdvertise:        v.Get(FieldP2PAdvertise) == nil || v.GetBool(FieldP2PAdvertise),
 		UpgradeRequired:     v.GetBool(FieldUpgradeRequired),
 		// The stamp is a TypeDateTime instant; rows written before that
@@ -257,6 +270,9 @@ func (r SpaceIndexRecord) EncodeCreate(a *anyenc.Arena) *anyenc.Value {
 	}
 	if r.Derived {
 		obj.Set(FieldDerived, a.NewTrue())
+	}
+	if r.ParentSpaceId != "" {
+		obj.Set(FieldParentSpaceId, a.NewString(r.ParentSpaceId))
 	}
 	// CreatedAt is intentionally NOT written here — it's handler-derived
 	// (ScopeDerived; BeforeCreate stamps it from the change timestamp)

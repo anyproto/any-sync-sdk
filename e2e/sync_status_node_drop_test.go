@@ -150,17 +150,31 @@ func TestE2E_SyncStatusOfflineOnNodeDrop(t *testing.T) {
 	mu.Unlock()
 }
 
+// claimedPorts are the ports freeBasePort gave out in this process: a
+// test keeps its proxy ports while its proxies are down.
+var claimedPorts = struct {
+	sync.Mutex
+	taken map[int]struct{}
+}{taken: map[int]struct{}{}}
+
 // freeBasePort returns a port p such that p..p+n-1 are free to listen
-// on right now, so two suites on one machine do not collide. The
+// on right now and given to no other test of this process, so two
+// suites on one machine and two parallel tests do not collide. The
 // candidates sit below the ephemeral range, which outgoing connections
 // draw from: a proxy port must stay free while the proxies are down.
 func freeBasePort(t *testing.T, n int) int {
 	t.Helper()
+	claimedPorts.Lock()
+	defer claimedPorts.Unlock()
 	for attempt := 0; attempt < 50; attempt++ {
 		base := 20000 + rand.IntN(10000)
 		var held []net.Listener
 		ok := true
 		for p := base; p < base+n; p++ {
+			if _, claimed := claimedPorts.taken[p]; claimed {
+				ok = false
+				break
+			}
 			ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
 			if err != nil {
 				ok = false
@@ -172,6 +186,9 @@ func freeBasePort(t *testing.T, n int) int {
 			_ = ln.Close()
 		}
 		if ok {
+			for p := base; p < base+n; p++ {
+				claimedPorts.taken[p] = struct{}{}
+			}
 			return base
 		}
 	}

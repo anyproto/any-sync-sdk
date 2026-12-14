@@ -58,8 +58,11 @@ func (a *aclAPI) client(ctx context.Context) (aclclient.AclSpaceClient, error) {
 // duplicate until that invite is revoked.
 //
 // The caller's context bounds the wait for the first push only: see
-// afterFirstPush.
+// afterFirstPush. One that ended before the call returns its error.
 func (a *aclAPI) CreateInvite(ctx context.Context) (space.Invite, error) {
+	if err := ctx.Err(); err != nil {
+		return space.Invite{}, fmt.Errorf("acl: %w", err)
+	}
 	cl, err := a.client(ctx)
 	if err != nil {
 		return space.Invite{}, err
@@ -169,13 +172,9 @@ func isLogNotReady(err error) bool {
 // A child the coordinator refused to sign is on no node: once the
 // coordinator answers that it does not know the space, a refusal its
 // row holds is returned with no further wait. A wait that runs out,
-// or that the caller's context ends, returns space.ErrSpaceUnknown. A
-// context that ended before the call returns its error for any role.
+// or that the caller's context ends, returns space.ErrSpaceUnknown.
 func ensureShareable(ctx context.Context, s *spaceImpl) error {
 	const maxAttempts = 35
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("acl: %w", err)
-	}
 	if !s.localIdentityIsOwner(ctx) {
 		return nil
 	}
@@ -359,6 +358,9 @@ func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) error 
 }
 
 func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("acl: %w", err)
+	}
 	if len(accounts) == 0 {
 		return errors.New("acl: AddAccounts: empty accounts")
 	}
@@ -514,8 +516,12 @@ func (a *aclAPI) requireOwner(ctx context.Context, op string) error {
 // RemoveAccounts re-encrypts the rotated key for remaining members,
 // guests included.
 //
-// A space with no guest role is refused before anything else.
+// A context that ended before the call returns its error. A space with
+// no guest role is refused next, before the caller's role is read.
 func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
+	if err := ctx.Err(); err != nil {
+		return space.Invite{}, fmt.Errorf("acl: %w", err)
+	}
 	if err := a.s.guestRoleRefusal(ctx, "CreateGuestKey"); err != nil {
 		return space.Invite{}, err
 	}

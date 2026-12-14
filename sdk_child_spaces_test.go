@@ -3966,6 +3966,8 @@ func TestSDK_Sharing_ContextEndedBeforeTheCall(t *testing.T) {
 	shares := func(t *testing.T, sp space.Space) {
 		err := sp.ACL().AddAccounts(ended, []space.MemberAdd{{Identity: randomIdentity(t), Permission: space.PermissionWriter}})
 		require.ErrorIs(t, err, context.Canceled, "AddAccounts")
+		err = sp.ACL().AddAccounts(ended, []space.MemberAdd{{Identity: randomIdentity(t), Permission: space.PermissionGuest}})
+		require.ErrorIs(t, err, context.Canceled, "AddAccounts of a guest")
 		_, err = sp.ACL().CreateInvite(ended)
 		require.ErrorIs(t, err, context.Canceled, "CreateInvite")
 		assert.Zero(t, posted.Load(), "no record is published")
@@ -3997,7 +3999,7 @@ func TestSDK_Sharing_ContextEndedBeforeTheCall(t *testing.T) {
 		require.NoError(t, err)
 		shares(t, own)
 		_, err = own.ACL().CreateGuestKey(ended)
-		require.Error(t, err, "CreateGuestKey")
+		require.ErrorIs(t, err, context.Canceled, "CreateGuestKey")
 		assert.Zero(t, posted.Load())
 	})
 }

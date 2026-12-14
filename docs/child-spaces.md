@@ -232,6 +232,8 @@ err := sdk.Spaces().RetryPush(ctx, childId)
 | `ErrOffline` | The coordinator could not be reached, or a node was out of reach or gave no answer about such a parent. Nothing changed. |
 | `ErrNotChildSpace` | The space is not a child. |
 | `ErrSpaceNotStored` | This device has no copy of the space. A device that holds it retries the push. |
+| `ErrSpaceUnknown`, `ErrSpaceDeleted`, `ErrSpaceNotAccepted` | The account does not hold the space as an accepted one: it has no row of it, the row reads deleted, or an invite or a join request for it is pending. |
+| `ErrBadSpaceId` | The id is not a space id. |
 
 A refused child is shared with nobody: no node holds it. On it
 `ACL().CreateInvite` and `ACL().AddAccounts` ask the coordinator once
@@ -367,7 +369,8 @@ Errors of these calls:
 | `ErrNotParentMember` | The new owner is no member of the parent. |
 | `ErrAccountNotFound` | An identity is no member of the child: one of the removed, or the new owner. |
 | `ErrInsufficientPermissions` | The ACL forbids the record: the child's Owner or the caller among the removed identities; a new owner who is the Owner already; an `oldOwnerPerm` of `none`, `guest` or `owner`. |
-| any other error from `RemoveChildMembers` or `ChangeChildOwner` | The record names the ACL head it was built on, and another record reached the child's ACL first (`records conflict`, `incorrect prev id of a record`). Nothing was written: call again. |
+| an error with the text `records conflict` or `incorrect prev id of a record` from `RemoveChildMembers` or `ChangeChildOwner` | The record names the ACL head it was built on, and another record reached the child's ACL first. Nothing was written: call again. The error has no sentinel. |
+| any other error | Not one of this table and no call to repeat as it is: an empty list of identities or an identity named twice (`duplicate accounts`), the error of the caller's context, or an answer of the network with no sentinel here, such as `forbidden` or a rate limit. |
 | `ErrSpaceUnknown` | The coordinator does not know the space. That includes a space this account created and has not pushed yet: a parent given to `Children`, and a child that waits for its parent or that the coordinator refused. The error passes once the space is pushed. Also a space the coordinator knows that no node holds yet. From `ChildMembers`, `ChildRotationPending`, `RemoveChildMembers` and `ChangeChildOwner`: its ACL is not on the network. From `DeleteChild`, for a space the account owns: its header cannot be read. |
 | `ErrParentSpaceNotAvailable` | The coordinator cannot read the ACL of the parent, and the parent is not deleted: the ACL can reach the network later. From `Children`: it knows the parent and the ACL is not on the network yet, which passes once the parent is pushed. From `RemoveChildMembers`, `ChangeChildOwner` and `DeleteChild`: the ACL of the child's parent. |
 | `ErrParentSpaceDeleted` | The parent of the child is deleted, or its deletion is under way, and the coordinator cannot read its ACL. From `RemoveChildMembers`, `ChangeChildOwner` and `DeleteChild`. |
@@ -533,7 +536,9 @@ An organization can be deleted with no answer from the coordinator about
 its children, in three ways:
 
 - by a device whose SDK does not know the two types;
-- on this SDK for a row that has no type yet;
+- on this SDK for a row that has no type yet and shows no role: the
+  header of the space was never read on this device, and the row tells
+  neither what the space is nor whose;
 - while the deletion of the account itself is pending
   (`Account().RequestDeletion`): the coordinator holds the organization
   in deletion and answers the delete with that, which settles it. After
@@ -563,7 +568,9 @@ under it, and each new child is one more the deletion waits for.
 
 Only an organization has children, so `Delete` of a space whose row
 carries another type asks nothing first and works offline (docs/space.md
-§ Space Lifecycle).
+§ Space Lifecycle). A row with no type yet that shows the account as the
+Owner can be the row of an organization: `Delete` settles it like one
+and needs the coordinator. The first `Get` of the space fills the type.
 
 The deletion of an account is refused the same way:
 `Account().RequestDeletion` returns `ErrSpaceHasChildren`, with nothing

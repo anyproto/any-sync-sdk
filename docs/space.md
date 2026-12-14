@@ -306,7 +306,8 @@ deletion of a parent are in docs/child-spaces.md. `Delete` of an
 organization the account owns, or whose owner this device does not know
 (its row shows no role, on a device that never loaded it), is not
 offline-first: the row is deleted only after an answer of the
-coordinator that settles the delete. `ErrSpaceHasChildren` while a child
+coordinator that settles the delete. So is `Delete` of a space the
+account owns whose row has no type yet: it can be an organization. `ErrSpaceHasChildren` while a child
 is left, `ErrOffline` when the coordinator gives no such answer. The
 call writes nothing on this device in either case. After `ErrOffline`
 what the network holds is not known: a delete the coordinator took

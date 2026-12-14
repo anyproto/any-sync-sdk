@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,7 +51,8 @@ type fakeNetwork struct {
 }
 
 // installFakeNetwork puts a fakeNetwork in front of the network clients
-// of every SDK opened until the test ends.
+// of every SDK opened until the test ends, one SDK at a time: the fakes
+// pass on to the clients of the SDK opened last.
 func installFakeNetwork(t *testing.T) *fakeNetwork {
 	t.Helper()
 	n := &fakeNetwork{}
@@ -105,6 +107,18 @@ func (f *fakeCoordinator) deletesOf(spaceId string) (n int) {
 			}
 		}
 	})
+	return n
+}
+
+// deletes lists the spaces it was asked to delete.
+func (f *fakeCoordinator) deletes() (ids []string) {
+	f.set(func() { ids = slices.Clone(f.deleted) })
+	return ids
+}
+
+// signCount counts the SpaceSign calls it took.
+func (f *fakeCoordinator) signCount() (n int) {
+	f.set(func() { n = f.signs })
 	return n
 }
 
@@ -223,8 +237,9 @@ func (m *coordinatorModel) status(spaceId string) *coordinatorproto.SpaceStatusP
 }
 
 // delete takes the delete of an active space from its owner, and of a
-// child from the Owner of its parent: an active one, and one in
-// deletion by its own owner, whose deletion becomes the parent Owner's.
+// child from the Owner of its parent, whether or not that account owns
+// the child too: an active one, and one in deletion by its own owner,
+// whose deletion becomes the parent Owner's.
 func (m *coordinatorModel) delete(spaceId string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -237,7 +252,7 @@ func (m *coordinatorModel) delete(spaceId string) error {
 	case !sp.owned && sp.parent && !sp.parentOwned:
 		return coordinatorproto.ErrParentPermissionDenied
 	}
-	byParentOwner := !sp.owned && sp.parentOwned
+	byParentOwner := sp.parent && sp.parentOwned
 	from := coordinatorproto.SpaceStatus_SpaceStatusCreated
 	if byParentOwner && sp.status == coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion && !sp.byParentOwner {
 		from = sp.status
@@ -866,7 +881,7 @@ func TestSDK_RetryPush_RefusedSpaces(t *testing.T) {
 	require.ErrorIs(t, spaces.RetryPush(ctx, typedChild), space.ErrSpaceNotStored)
 	_, _, err = spaces.ChildMembers(ctx, typedChild)
 	require.ErrorIs(t, err, space.ErrOffline, "the parent side takes it for a child too")
-	assert.Zero(t, coord.signs, "none of them reaches the coordinator")
+	assert.Zero(t, coord.signCount(), "none of them reaches the coordinator")
 }
 
 // A refusal recorded on this device is over once the coordinator
@@ -1364,7 +1379,7 @@ func TestSDK_ChildGovernance_FromTheParentSide(t *testing.T) {
 	acl := child.ownerAcl(t).AclState()
 	assert.True(t, acl.Permissions(newOwnerKey).IsOwner())
 	assert.Equal(t, list.AclPermissionsAdmin, acl.Permissions(child.owner.SignKey.GetPublic()))
-	assert.Equal(t, []string{childId}, net.coord.deleted)
+	assert.Equal(t, []string{childId}, net.coord.deletes())
 
 	requireNothingHeld(t, ctx, sdk, childId)
 	after, err := spaces.List(ctx)
@@ -2159,7 +2174,7 @@ func TestSDK_ChildSpace_RefusalOnADeviceWithoutTheSpace(t *testing.T) {
 	assert.Equal(t, space.StatusActive, info.Status)
 
 	require.ErrorIs(t, spaces.RetryPush(ctx, childId), space.ErrSpaceNotStored)
-	assert.Zero(t, coord.signs, "the coordinator is not asked")
+	assert.Zero(t, coord.signCount(), "the coordinator is not asked")
 	assert.False(t, sdk.app.SpaceExists(childId), "and nothing is pulled")
 }
 
@@ -2195,7 +2210,7 @@ func TestSDK_ChildSpace_DeletedOnAnotherDeviceIsNotAskedFor(t *testing.T) {
 	})
 	require.ErrorIs(t, sdk.app.SignSpace(ctx, childId), space.ErrSpaceDeleted)
 	require.ErrorIs(t, spaces.RetryPush(ctx, childId), space.ErrSpaceDeleted)
-	coord.set(func() { assert.Zero(t, coord.signs, "the coordinator is not asked") })
+	assert.Zero(t, coord.signCount(), "the coordinator is not asked")
 	rec, ok := sdk.tsp.Get(ctx, childId)
 	require.True(t, ok)
 	assert.Equal(t, space.RefusalParentPermissionDenied, rec.Refusal, "and nothing is recorded as signed")
@@ -2241,13 +2256,13 @@ func TestSDK_ChildSpace_SignWaitsForItsOwnParent(t *testing.T) {
 	err = spaces.RetryPush(ctx, child.Id())
 	require.ErrorIs(t, err, space.ErrParentSpaceNotAvailable)
 	require.NotErrorIs(t, err, space.ErrSpaceUnknown)
-	assert.Zero(t, coord.signs, "the coordinator is not asked")
+	assert.Zero(t, coord.signCount(), "the coordinator is not asked")
 	assert.Equal(t, space.RefusalNone, child.Info().Refusal, "and no refusal is recorded")
 
 	// A tree node answered a head-sync round of the parent.
 	sdk.app.NodeAnsweredForTest(parent.Id())
 	require.NoError(t, spaces.RetryPush(ctx, child.Id()))
-	assert.Equal(t, 1, coord.signs)
+	assert.Equal(t, 1, coord.signCount())
 
 	// Someone else's parent: its row shows another role than the
 	// Owner's.
@@ -2256,7 +2271,7 @@ func TestSDK_ChildSpace_SignWaitsForItsOwnParent(t *testing.T) {
 	require.NoError(t, err)
 	coord.set(func() { coord.sign = func() error { return coordinatorproto.ErrParentSpaceNotAvailable } })
 	require.ErrorIs(t, spaces.RetryPush(ctx, foreign.Id()), space.ErrParentSpaceNotAvailable)
-	assert.Equal(t, 2, coord.signs, "asked at once")
+	assert.Equal(t, 2, coord.signCount(), "asked at once")
 	assert.Equal(t, space.RefusalParentNotAvailable, foreign.Info().Refusal, "there it is a refusal")
 }
 
@@ -2311,10 +2326,7 @@ func TestSDK_ChildSpace_SignWaitsForAParentThisDeviceDoesNotStore(t *testing.T) 
 		require.NoError(t, err)
 		require.False(t, sdk.app.SpaceExists(parent))
 	}
-	signs := func() (n int) {
-		coord.set(func() { n = coord.signs })
-		return n
-	}
+	signs := coord.signCount
 	passes := func(n int64) {
 		from := spaceimpl.DeletionReconcilePassesForTest()
 		require.Eventually(t, func() bool { return spaceimpl.DeletionReconcilePassesForTest() >= from+n },
@@ -2386,10 +2398,7 @@ func TestSDK_ChildSpace_ParentDeletedIsAskedAboutOnRequestOnly(t *testing.T) {
 	dataDir := t.TempDir()
 	sdk := openChildTestSDK(t, ctx, dataDir)
 	spaces := sdk.Spaces()
-	signs := func() (n int) {
-		coord.set(func() { n = coord.signs })
-		return n
-	}
+	signs := coord.signCount
 
 	parent, err := spaces.Create(ctx, space.CreateRequest{Name: "Parent", SpaceType: space.SpaceTypeOrganization})
 	require.NoError(t, err)
@@ -2453,10 +2462,7 @@ func TestSDK_ChildSpace_ParentDeletedOnTheRowEndsTheWait(t *testing.T) {
 	sdk := openChildTestSDK(t, ctx, t.TempDir())
 	defer func() { _ = sdk.Close() }()
 	spaces := sdk.Spaces()
-	signs := func() (n int) {
-		coord.set(func() { n = coord.signs })
-		return n
-	}
+	signs := coord.signCount
 
 	parent, err := spaces.Create(ctx, space.CreateRequest{Name: "Parent", SpaceType: space.SpaceTypeOrganization})
 	require.NoError(t, err)
@@ -2522,7 +2528,7 @@ func TestSDK_Delete_OwnedSpaceAsksTheCoordinatorFirst(t *testing.T) {
 		wmWrite(t, ctx, parent, 1)
 	}
 	require.ErrorIs(t, spaces.Delete(ctx, parent.Id()), space.ErrSpaceHasChildren)
-	assert.Equal(t, []string{parent.Id()}, coord.deleted, "the coordinator was asked")
+	assert.Equal(t, []string{parent.Id()}, coord.deletes(), "the coordinator was asked")
 	unchanged("children")
 
 	// Nothing settles the delete: the coordinator is out of reach, the
@@ -2604,10 +2610,10 @@ func TestSDK_Delete_OwnedSpaceAsksTheCoordinatorFirst(t *testing.T) {
 	require.NoError(t, err)
 	plain, err := spaces.Create(ctx, space.CreateRequest{Name: "Plain"})
 	require.NoError(t, err)
-	sent := len(coord.deleted)
+	sent := len(coord.deletes())
 	require.NoError(t, spaces.Delete(ctx, child.Id()))
 	require.NoError(t, spaces.Delete(ctx, plain.Id()))
-	assert.Len(t, coord.deleted, sent)
+	assert.Len(t, coord.deletes(), sent)
 }
 
 // parentDelete is a fake coordinator's side of the signed delete of one
@@ -3020,7 +3026,9 @@ func serveAcl(t *testing.T, net *fakeNetwork, coord *coordinatorModel, sp *netwo
 				return nil, err
 			}
 			if err := sp.ownerAcl(t).ValidateRawRecordWithAuthorizer(rec, authority, nil); err != nil {
-				return nil, err
+				// An error of the ACL has no code: only its text
+				// crosses the wire.
+				return nil, errors.New(err.Error())
 			}
 			*taken++
 			return sp.accept(rec), nil
@@ -3165,7 +3173,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 		})
 
 		err = spaces.ChangeChildOwner(ctx, handed.id, member, space.PermissionAdmin)
-		require.ErrorIs(t, err, list.ErrIncorrectRecordSequence)
+		require.ErrorContains(t, err, list.ErrIncorrectRecordSequence.Error())
 		require.Zero(t, *taken, "no ACL record")
 		assert.True(t, handed.ownerAcl(t).AclState().Permissions(account.SignKey.GetPublic()).IsOwner())
 	})
@@ -3186,6 +3194,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 			assert.Equal(t, 1, *taken)
 			require.NoError(t, spaces.DeleteChild(ctx, deleted.id))
 			assert.Equal(t, 1, net.coord.deletesOf(deleted.id))
+			assert.True(t, coord.get(deleted.id).byParentOwner, "the account deletes its child as the Owner of the parent")
 			if row == untypedRow {
 				assert.Equal(t, space.StatusDeleted, spaceInfoOf(t, ctx, sdk, deleted.id).Status)
 			}
@@ -3697,11 +3706,15 @@ func TestSDK_Sharing_WaitsForTheFirstPush(t *testing.T) {
 	}
 	restore()
 
+	// The refusal lands while the call waits: the coordinator has
+	// answered its first request by then.
+	asked := makeShareable.Load()
 	done := make(chan error, 1)
 	go func() {
 		_, err := child.ACL().CreateInvite(ctx)
 		done <- err
 	}()
+	require.Eventually(t, func() bool { return makeShareable.Load() > asked }, 10*time.Second, time.Millisecond)
 	coord.set(func() { coord.sign = func() error { return coordinatorproto.ErrChildSpacesLimitReached } })
 	require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrChildSpacesLimitReached)
 	select {
@@ -3819,9 +3832,8 @@ func TestSDK_Sharing_ContextEndsInTheWaitForTheFirstPush(t *testing.T) {
 			return during.Err()
 		}
 	})
-	restore := spaceimpl.SetMakeShareableBackoffForTest(time.Millisecond)
+	defer spaceimpl.SetMakeShareableBackoffForTest(time.Millisecond)()
 	err = sp.ACL().AddAccounts(during, []space.MemberAdd{{Identity: randomIdentity(t), Permission: space.PermissionWriter}})
-	restore()
 	require.ErrorIs(t, err, space.ErrSpaceUnknown)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 

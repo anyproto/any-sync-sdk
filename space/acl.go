@@ -38,6 +38,10 @@ var (
 	// identity the space's ACL holds no account of.
 	ErrAccountNotFound = list.ErrNoSuchAccount
 
+	// ErrDuplicateAccounts is returned by AddAccounts for a batch that
+	// names one account twice. Its ErrAlreadyMember carries it too.
+	ErrDuplicateAccounts = list.ErrDuplicateAccounts
+
 	// ErrInviteNotFound is returned by Join when the space's ACL holds
 	// no such invite (revoked, replaced, or never minted), unless the
 	// account's request is still pending there or its row is active or
@@ -163,8 +167,9 @@ type ACL interface {
 	// member is notified again. An account another device added, whose
 	// record has not arrived here, is refused by the network as an add
 	// built on a stale head, not as ErrAlreadyMember. A batch that
-	// names one account twice sends nothing either: its error is
-	// ErrAlreadyMember only when one of the accounts is a member.
+	// names one account twice sends nothing either and returns
+	// ErrDuplicateAccounts: ErrAlreadyMember only when one of the
+	// accounts is a member.
 	//
 	// In a child space every added account is a member of the parent:
 	// ErrNotParentMember otherwise, ErrParentSpaceNotAvailable when the

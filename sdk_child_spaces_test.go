@@ -2076,7 +2076,7 @@ func TestSDK_AddAccounts_AlreadyMember(t *testing.T) {
 
 		err := add(member)
 		require.ErrorIs(t, err, space.ErrAlreadyMember)
-		require.ErrorIs(t, err, list.ErrDuplicateAccounts, "the cause stays in the chain")
+		require.ErrorIs(t, err, space.ErrDuplicateAccounts, "the cause stays in the chain")
 		require.ErrorIs(t, add(other, member), space.ErrAlreadyMember, "one member refuses the batch")
 		require.ErrorIs(t, add(owner), space.ErrAlreadyMember, "the Owner")
 		assert.Equal(t, sentBefore, sent.Load(), "no record is sent")
@@ -2086,10 +2086,10 @@ func TestSDK_AddAccounts_AlreadyMember(t *testing.T) {
 	}
 }
 
-// A direct add that names one account twice is refused like a removal
-// that does: with list.ErrDuplicateAccounts, before a record is built.
-// The account is no member, so the error is not ErrAlreadyMember, and
-// the coordinator is not asked to make the space shareable.
+// A direct add that names one account twice returns
+// space.ErrDuplicateAccounts with nothing sent. The account is no
+// member, so the error is not ErrAlreadyMember, and the coordinator is
+// not asked to make the space shareable.
 func TestSDK_AddAccounts_AccountNamedTwice(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -2118,7 +2118,7 @@ func TestSDK_AddAccounts_AccountNamedTwice(t *testing.T) {
 		{Identity: other, Permission: space.PermissionWriter},
 		{Identity: twice, Permission: space.PermissionReader},
 	})
-	require.ErrorIs(t, err, list.ErrDuplicateAccounts)
+	require.ErrorIs(t, err, space.ErrDuplicateAccounts)
 	require.NotErrorIs(t, err, space.ErrAlreadyMember, "the account is no member")
 	assert.Zero(t, sent.Load(), "no record is sent")
 	assert.Zero(t, shared.Load(), "and the space stays private")
@@ -2126,10 +2126,11 @@ func TestSDK_AddAccounts_AccountNamedTwice(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, members, 1, "nobody of the batch is added")
 
-	// A removal that names a member twice is refused the same way.
+	// A removal that names a member twice returns the same error,
+	// with nothing sent.
 	require.NoError(t, plain.ACL().AddAccounts(ctx, []space.MemberAdd{{Identity: twice, Permission: space.PermissionWriter}}))
 	sentBefore := sent.Load()
-	require.ErrorIs(t, plain.ACL().RemoveAccounts(ctx, []string{twice, twice}), list.ErrDuplicateAccounts)
+	require.ErrorIs(t, plain.ACL().RemoveAccounts(ctx, []string{twice, twice}), space.ErrDuplicateAccounts)
 	assert.Equal(t, sentBefore, sent.Load())
 }
 

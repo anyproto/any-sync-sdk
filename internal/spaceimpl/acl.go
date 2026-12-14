@@ -399,10 +399,10 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 		return err
 	}
 	if member {
-		return fmt.Errorf("acl: AddAccounts: %w: %w", space.ErrAlreadyMember, list.ErrDuplicateAccounts)
+		return fmt.Errorf("acl: AddAccounts: %w: %w", space.ErrAlreadyMember, space.ErrDuplicateAccounts)
 	}
 	if len(named) != len(out) {
-		return fmt.Errorf("acl: AddAccounts: an account is named twice: %w", list.ErrDuplicateAccounts)
+		return fmt.Errorf("acl: AddAccounts: an account is named twice: %w", space.ErrDuplicateAccounts)
 	}
 	cl, err := a.client(ctx)
 	if err != nil {

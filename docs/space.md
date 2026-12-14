@@ -135,9 +135,10 @@ type AclSpaceClient interface {
   is checked: an account another device added, whose record has not
   arrived here, is refused by the network as an add built on a stale
   head, not as `ErrAlreadyMember`. A batch that names one account twice
-  is refused before anything is sent too, with any-sync's
-  `list.ErrDuplicateAccounts`: the error is `ErrAlreadyMember` only when
-  one of the accounts is a member.
+  is refused before anything is sent too, with `ErrDuplicateAccounts`:
+  the error is `ErrAlreadyMember` only when one of the accounts is a
+  member. An `ErrAlreadyMember` of `AddAccounts` carries
+  `ErrDuplicateAccounts` too: match it first.
 - **Invite format.** SDK-defined: one base58 token carrying the space
   id, the invite private key minted by any-sync's `BuildInvite`, and the
   kind (member request-to-join, or guest). Not compatible with

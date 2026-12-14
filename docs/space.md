@@ -135,9 +135,9 @@ type AclSpaceClient interface {
   is checked: an account another device added, whose record has not
   arrived here, is refused by the network as an add built on a stale
   head, not as `ErrAlreadyMember`. A batch that names one account twice
-  is refused before anything is sent too, like a removal that does, with
-  any-sync's `list.ErrDuplicateAccounts`: the error is `ErrAlreadyMember`
-  only when one of the accounts is a member.
+  is refused before anything is sent too, with any-sync's
+  `list.ErrDuplicateAccounts`: the error is `ErrAlreadyMember` only when
+  one of the accounts is a member.
 - **Invite format.** SDK-defined: one base58 token carrying the space
   id, the invite private key minted by any-sync's `BuildInvite`, and the
   kind (member request-to-join, or guest). Not compatible with
@@ -307,13 +307,14 @@ organization the account owns, or whose owner this device does not know
 (its row shows no role, on a device that never loaded it), is not
 offline-first: the row is deleted only after an answer of the
 coordinator that settles the delete. So is `Delete` of a space the
-account owns whose row has no type yet: it can be an organization. `ErrSpaceHasChildren` while a child
-is left, `ErrOffline` when the coordinator gives no such answer. The
-call writes nothing on this device in either case. After `ErrOffline`
-what the network holds is not known: a delete the coordinator took
-whose answer was lost is pending there, and is completed by a repeated
-`Delete`, or by the reconciler once the coordinator reports the space
-deleted (docs/child-spaces.md § Deleting a parent).
+account owns whose row has no type yet: it can be an organization.
+`ErrSpaceHasChildren` while a child is left, `ErrOffline` when the
+coordinator gives no such answer. The call writes nothing on this
+device in either case. After `ErrOffline` what the network holds is not
+known: a delete the coordinator took whose answer was lost is pending
+there, and is completed by a repeated `Delete`, or by the reconciler
+once the coordinator reports the space deleted (docs/child-spaces.md
+§ Deleting a parent).
 
 **1-1 and guest spaces** delete locally only. `Delete` writes a synced,
 non-terminal marker (`oneToOneDeleted` / `guestDeleted`) and offloads;

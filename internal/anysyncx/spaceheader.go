@@ -66,7 +66,8 @@ func (c *nodeClient) Init(a *app.App) error {
 // over, and the next is asked. The error is
 // spacesyncproto.ErrSpaceMissing when each of them says the space is
 // missing, anynet.ErrUnableToConnect when one of them is out of reach,
-// and the error of a node that failed in another way.
+// with the error of a caller's context that ended in its chain, and the
+// error of a node that failed in another way.
 func (c *nodeClient) SpaceHeader(ctx context.Context, spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
 	nodeIds := c.nodeConf.NodeIds(spaceId)
 	var answer error
@@ -85,6 +86,9 @@ func (c *nodeClient) SpaceHeader(ctx context.Context, spaceId string) (*spacesyn
 		}
 	}
 	if answer == nil || reached < len(nodeIds) {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("%w: %w", anynet.ErrUnableToConnect, err)
+		}
 		return nil, anynet.ErrUnableToConnect
 	}
 	return nil, answer

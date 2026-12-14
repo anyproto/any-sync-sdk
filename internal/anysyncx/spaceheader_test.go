@@ -153,6 +153,38 @@ func TestNodeClient_SpaceHeader_SilentNodeCostsItsTurnOnly(t *testing.T) {
 		"a space the node in reach misses may be on the silent one")
 }
 
+// The caller's context ends while a node is dialled: the error reads as
+// no connection and keeps the context's error in its chain.
+func TestNodeClient_SpaceHeader_CallerEndsInTheDial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// The node's turn outlasts the caller.
+	client := &nodeClient{
+		pool:     silentPool{Pool: rpctest.NewTestPool(), silent: "silent"},
+		nodeConf: responsibleNodes{ids: []string{"silent"}},
+		turn:     30 * time.Second,
+	}
+
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+	time.AfterFunc(20*time.Millisecond, cancelCall)
+	_, err := client.SpaceHeader(callCtx, "space.1")
+	require.ErrorIs(t, err, anynet.ErrUnableToConnect)
+	require.ErrorIs(t, err, context.Canceled)
+
+	cred := newCredentialProvider(newLocalOnlySpaces())
+	cred.nodes = client
+	err = cred.askNodes(callCtx, "space.1")
+	require.ErrorIs(t, err, anynet.ErrUnableToConnect)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// A node's turn that ends is not the caller's.
+	client.turn = 20 * time.Millisecond
+	_, err = client.SpaceHeader(ctx, "space.1")
+	require.ErrorIs(t, err, anynet.ErrUnableToConnect)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+}
+
 // stall is a node that takes SpacePull and does not answer.
 func stall() *pullNode { return &pullNode{stalled: make(chan struct{})} }
 

@@ -164,6 +164,35 @@ func TestCredentialProvider_RefusedChildWaits(t *testing.T) {
 	}
 }
 
+// The bounds a test sets are the ones in use until it restores them.
+func TestCredentialProvider_SignRetryBoundsOfATest(t *testing.T) {
+	ctx := context.Background()
+	restore := SetSignRetryForTest(time.Second, 2*time.Second)
+	t.Cleanup(restore)
+	f := newSignFixture()
+	child := testSpaceHeader(t, "parent.1")
+	f.coord.err = coordinatorproto.ErrChildSpacesLimitReached
+
+	push := func() {
+		_, err := f.GetCredential(ctx, child)
+		require.ErrorIs(t, err, coordinatorproto.ErrChildSpacesLimitReached)
+	}
+	push()
+	for i, wait := range []time.Duration{time.Second, 2 * time.Second, 2 * time.Second} {
+		f.clock = f.clock.Add(wait - time.Millisecond)
+		push()
+		assert.Equal(t, i+1, f.coord.calls, "the wait of %v is not over", wait)
+		f.clock = f.clock.Add(time.Millisecond)
+		push()
+		assert.Equal(t, i+2, f.coord.calls, "one request after a wait of %v", wait)
+	}
+
+	restore()
+	lo, hi := signRetryBounds()
+	assert.Equal(t, signRetryMin, lo)
+	assert.Equal(t, signRetryMax, hi)
+}
+
 // onRequestOnly lists the refusals no wait ends: a parent that cannot be
 // a parent stays one, and a deleted parent stays deleted.
 var onRequestOnly = []struct {

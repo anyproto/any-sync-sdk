@@ -52,10 +52,7 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 
 	require.NoError(t, parent.ACL().OwnershipChange(ctx, heir.id(), space.PermissionWriter), "the parent changes owner")
 
-	var (
-		over      space.Space
-		refusedAt time.Time
-	)
+	var over space.Space
 	t.Run("LimitCountMoves", func(t *testing.T) {
 		require.NoError(t, old.spaces().RetryPush(ctx, blocked.Id()), "the old owner's place is free")
 		waitSigned(t, ctx, old, oldOther.Id(), blocked.Id())
@@ -63,7 +60,6 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 		row := heir.waitRow(t, ctx, over.Id(), "the new owner is at its limit", func(si space.SpaceInfo) bool {
 			return si.Refusal != space.RefusalNone
 		})
-		refusedAt = time.Now()
 		assert.Equal(t, space.RefusalChildLimitReached, row.Refusal)
 	})
 
@@ -99,18 +95,13 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 
 	// The deletion of the old owner's child frees a place of the new
 	// owner. The SDK asks for the refused child again by itself on a
-	// head-sync round of the space (every 30 s), once a wait is over: a
-	// minute after the refusal, then two more after a second one. A place
-	// freed less than three minutes after the refusal is asked for at the
-	// latest at the second ask: two minutes and a head-sync period after
-	// the first one, which can fall just before the place is free.
+	// head-sync round of the space, once its wait is over: in the suite
+	// on every round. An ask can fall just before the place is free, so
+	// the child is signed two rounds after that at the latest.
 	t.Run("RefusedChildAskedAgainByItself", func(t *testing.T) {
 		require.NotNil(t, over)
 		waitDeletionFinal(t, ctx, heir, parent.Id(), c1.Id())
-		freed := time.Since(refusedAt)
-		require.Less(t, freed, 3*time.Minute, "the place is free before the SDK's third ask")
-		const worst = 2*time.Minute + 30*time.Second
-		if !waitFor(ctx, worst+30*time.Second, time.Second, func() bool {
+		if !waitFor(ctx, 2*headSyncRound+30*time.Second, time.Second, func() bool {
 			row, _ := heir.row(ctx, over.Id())
 			return row.Refusal == space.RefusalNone
 		}) {

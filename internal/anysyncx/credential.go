@@ -28,6 +28,26 @@ const (
 	signRetryMax = time.Hour
 )
 
+// signRetryTest holds the bounds a test set in place of signRetryMin
+// and signRetryMax.
+var signRetryTest atomic.Pointer[[2]time.Duration]
+
+// SetSignRetryForTest overrides the bounds of the wait before a refused
+// child space is asked for again and returns a func that restores
+// them. Test seam.
+func SetSignRetryForTest(lo, hi time.Duration) (restore func()) {
+	prev := signRetryTest.Swap(&[2]time.Duration{lo, hi})
+	return func() { signRetryTest.Store(prev) }
+}
+
+// signRetryBounds returns the bounds of that wait in use.
+func signRetryBounds() (lo, hi time.Duration) {
+	if b := signRetryTest.Load(); b != nil {
+		return b[0], b[1]
+	}
+	return signRetryMin, signRetryMax
+}
+
 // ErrSpaceLocalOnly: a local-only space never asks the coordinator for
 // a receipt.
 var ErrSpaceLocalOnly = errors.New("anysyncx: space is local-only")
@@ -318,7 +338,8 @@ func (c *credentialProvider) answered(ctx context.Context, spaceId string, err e
 			c.refused[spaceId] = r
 		}
 		r.err = err
-		r.wait = min(max(r.wait*2, signRetryMin), signRetryMax)
+		lo, hi := signRetryBounds()
+		r.wait = min(max(r.wait*2, lo), hi)
 		r.next = c.now().Add(r.wait)
 		if refusal == space.RefusalParentInvalid || refusal == space.RefusalParentDeleted {
 			// A header does not change, and a deleted parent stays

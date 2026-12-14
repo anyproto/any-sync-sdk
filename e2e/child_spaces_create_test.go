@@ -189,7 +189,6 @@ func childSpacesRefusedChildDeletedElsewhere(t *testing.T, net *childNet) {
 	refused := maker.waitRow(t, ctx, child.Id(), "the reader's child is refused", func(si space.SpaceInfo) bool {
 		return si.Refusal != space.RefusalNone
 	})
-	refusedAt := time.Now()
 	require.Equal(t, space.RefusalParentPermissionDenied, refused.Refusal)
 
 	member.waitRow(t, ctx, child.Id(), "the refusal reaches the first device", func(si space.SpaceInfo) bool {
@@ -214,18 +213,10 @@ func childSpacesRefusedChildDeletedElsewhere(t *testing.T, net *childNet) {
 	}), "the coordinator signs a child of the promoted creator")
 	promotedAt := time.Now()
 
-	// A device asks again for a refused child on a head-sync round
-	// (every 30 s) once a wait is over: a minute after the refusal, then
-	// two more after a second one. The first ask the promotion could
-	// meet comes a minute and a round after the refusal, or, when the
-	// second refusal fell before the promotion, three minutes and two
-	// rounds after it.
-	const round = 30 * time.Second
-	ask := refusedAt.Add(time.Minute + round)
-	if promotedAt.After(refusedAt.Add(time.Minute - 5*time.Second)) {
-		ask = refusedAt.Add(3*time.Minute + 2*round)
-	}
-	for time.Now().Before(ask.Add(15 * time.Second)) {
+	// A device asks again for a refused child on a head-sync round once
+	// its wait is over: in the suite on every round. Two rounds after
+	// the promotion a child that is still asked for would be signed.
+	for time.Now().Before(promotedAt.Add(2*headSyncRound + 15*time.Second)) {
 		require.NotContains(t, children(t, ctx, owner, parent.Id()), child.Id(), "the deleted child is not signed")
 		select {
 		case <-time.After(2 * time.Second):
@@ -238,8 +229,14 @@ func childSpacesRefusedChildDeletedElsewhere(t *testing.T, net *childNet) {
 		return err
 	})
 	assert.ErrorIs(t, err, coordinatorproto.ErrSpaceNotExists, "the coordinator holds no record of the deleted child")
-	row, _ := maker.row(ctx, child.Id())
-	assert.Equal(t, space.StatusDeleted, row.Status, "the child stays deleted on the device that created it")
+	// A deleted child holds no refusal, on the device that wrote it and
+	// on the one that deleted the child.
+	for _, d := range []*device{maker, member} {
+		row := d.waitRow(t, ctx, child.Id(), "the deleted child holds no refusal", func(si space.SpaceInfo) bool {
+			return si.Refusal == space.RefusalNone
+		})
+		assert.Equal(t, space.StatusDeleted, row.Status, "%s: the child stays deleted", d.name)
+	}
 }
 
 // childSpacesCreateOffline: a child created offline under a
@@ -251,9 +248,10 @@ func childSpacesCreateOffline(t *testing.T, net *childNet) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	proxied, routes := proxiedNetwork(t, net.yaml)
+	proxied, routes := proxiedNetwork(t, ctx, net.yaml)
 	stop := startTCPProxies(t, routes)
-	defer func() { stop() }()
+	// Registered before the devices: they close while the proxies run.
+	t.Cleanup(func() { stop() })
 	owner := net.open(t, ctx, "owner behind proxies", newFixedSeedProvider(t), proxied)
 	ownerB := net.device(t, ctx, owner, "owner's second device")
 

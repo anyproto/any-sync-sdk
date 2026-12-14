@@ -112,9 +112,10 @@ func childSpacesDeleteParentOffline(t *testing.T, net *childNet) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
-	proxied, routes := proxiedNetwork(t, net.yaml)
+	proxied, routes := proxiedNetwork(t, ctx, net.yaml)
 	stop := startTCPProxies(t, routes)
-	defer func() { stop() }()
+	// Registered before the devices: they close while the proxies run.
+	t.Cleanup(func() { stop() })
 	owner := net.open(t, ctx, "owner behind proxies", newFixedSeedProvider(t), proxied)
 	writer := net.account(t, ctx, "writer")
 
@@ -170,9 +171,10 @@ func childSpacesDeletedParent(t *testing.T, net *childNet) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
-	proxied, routes := proxiedNetwork(t, net.yaml)
+	proxied, routes := proxiedNetwork(t, ctx, net.yaml)
 	stop := startTCPProxies(t, routes)
-	defer func() { stop() }()
+	// Registered before the devices: they close while the proxies run.
+	t.Cleanup(func() { stop() })
 	owner := net.account(t, ctx, "owner")
 	member := net.open(t, ctx, "member behind proxies", newFixedSeedProvider(t), proxied)
 

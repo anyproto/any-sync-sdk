@@ -19,6 +19,7 @@ import (
 
 	anysyncsdk "github.com/anyproto/any-sync-sdk"
 	"github.com/anyproto/any-sync-sdk/config"
+	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/spaceimpl"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -30,14 +31,16 @@ import (
 const childSpacesNetworkEnv = "ANYSYNC_E2E_CHILD_SPACES_NETWORK"
 
 // TestE2E_ChildSpaces runs the child-spaces tests as parallel subtests.
-// It shortens the deletion-reconcile and inbox-poll cadences, process-wide
-// seams a device reads when it opens, and restores them after the
+// It shortens the deletion-reconcile and inbox-poll cadences,
+// process-wide seams a device reads when it opens, and the wait before a
+// refused child is asked for again, and restores them after the
 // subtests. It is not parallel itself, so no other test of the package
 // runs while the cadences are changed.
 func TestE2E_ChildSpaces(t *testing.T) {
 	net := childSpacesNetwork(t)
 	t.Cleanup(spaceimpl.SetDeletionReconcileIntervalForTest(2 * time.Second))
 	t.Cleanup(spaceimpl.SetOneToOneInboxIntervalsForTest(time.Second, time.Second))
+	t.Cleanup(anysyncx.SetSignRetryForTest(signRetryWait, signRetryWait))
 	for _, tc := range []struct {
 		name string
 		run  func(*testing.T, *childNet)
@@ -61,6 +64,15 @@ func TestE2E_ChildSpaces(t *testing.T) {
 		})
 	}
 }
+
+const (
+	// signRetryWait is the wait before a refused child is asked for
+	// again in the suite: over before the next head-sync round, so a
+	// device asks on every round.
+	signRetryWait = time.Second
+	// headSyncRound is the period of the head-sync rounds of a space.
+	headSyncRound = 30 * time.Second
+)
 
 // childNet is the network the child-spaces suite runs against.
 type childNet struct {
@@ -511,11 +523,13 @@ func (n *childNet) spaceHeader(t *testing.T, ctx context.Context, d *device, spa
 // proxiedNetwork rewrites the address of every node the SDK dials to a
 // local proxy port. Returns the rewritten file and the proxy routes for
 // startTCPProxies: with the proxies down a device on that file is
-// offline, with them up it reaches the same network.
-func proxiedNetwork(t *testing.T, netYaml []byte) ([]byte, map[string]string) {
+// offline, with them up it reaches the same network. The rewrite starts
+// from the configuration the coordinator serves: a device replaces at
+// start a configuration whose id differs from that one.
+func proxiedNetwork(t *testing.T, ctx context.Context, netYaml []byte) ([]byte, map[string]string) {
 	t.Helper()
 	var conf map[string]any
-	require.NoError(t, yaml.Unmarshal(netYaml, &conf))
+	require.NoError(t, yaml.Unmarshal(capturedServedNodeconf(t, ctx, netYaml), &conf))
 	nodes, _ := conf["nodes"].([]any)
 	routes := map[string]string{}
 	var proxied []map[string]any

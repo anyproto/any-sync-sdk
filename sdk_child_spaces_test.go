@@ -906,6 +906,84 @@ func TestSDK_ChildSpace_RefusalClearedByCoordinatorStatus(t *testing.T) {
 	assert.Equal(t, space.StatusActive, child.Info().Status)
 }
 
+// A deleted space holds no refusal of a sign: the refusal of a child
+// returns to RefusalNone when the child is deleted, when the
+// coordinator holds it in deletion, and on a row that arrives deleted
+// from another device.
+func TestSDK_ChildSpace_DeletedRowHoldsNoSignRefusal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	defer spaceimpl.SetDeletionReconcileIntervalForTest(50 * time.Millisecond)()
+	coord := &installFakeNetwork(t).coord
+	coord.sign = func() error { return coordinatorproto.ErrChildSpacesLimitReached }
+	var statuses sync.Map
+	coord.status = func(spaceId string) *coordinatorproto.SpaceStatusPayload {
+		status := coordinatorproto.SpaceStatus_SpaceStatusNotExists
+		if st, ok := statuses.Load(spaceId); ok {
+			status = st.(coordinatorproto.SpaceStatus)
+		}
+		return &coordinatorproto.SpaceStatusPayload{Status: status}
+	}
+	sdk := openChildTestSDK(t, ctx, t.TempDir())
+	defer func() { _ = sdk.Close() }()
+	spaces := sdk.Spaces()
+
+	parent, err := spaces.Create(ctx, space.CreateRequest{Name: "Parent", SpaceType: space.SpaceTypeOrganization})
+	require.NoError(t, err)
+	statuses.Store(parent.Id(), coordinatorproto.SpaceStatus_SpaceStatusCreated)
+	sdk.app.NodeAnsweredForTest(parent.Id())
+	refusedChild := func(t *testing.T) string {
+		child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent.Id()})
+		require.NoError(t, err)
+		require.ErrorIs(t, spaces.RetryPush(ctx, child.Id()), space.ErrChildSpacesLimitReached)
+		require.Equal(t, space.RefusalChildLimitReached, child.Info().Refusal)
+		return child.Id()
+	}
+	// settles waits for the row of spaceId to read deleted, when asked,
+	// with no refusal.
+	settles := func(t *testing.T, spaceId string, deleted bool) {
+		require.Eventually(t, func() bool {
+			rec, ok := sdk.tsp.Get(ctx, spaceId)
+			return ok && rec.Refusal == space.RefusalNone && (rec.RemoteStatus == techspace.StatusDeleted) == deleted
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+
+	t.Run("Delete of a refused child", func(t *testing.T) {
+		childId := refusedChild(t)
+		require.NoError(t, spaces.Delete(ctx, childId))
+		settles(t, childId, true)
+	})
+
+	// Another device got the child signed, and it was deleted before
+	// this device saw it registered.
+	for _, status := range []coordinatorproto.SpaceStatus{
+		coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion,
+		coordinatorproto.SpaceStatus_SpaceStatusDeletionStarted,
+		coordinatorproto.SpaceStatus_SpaceStatusDeleted,
+	} {
+		t.Run("the coordinator reports "+status.String(), func(t *testing.T) {
+			childId := refusedChild(t)
+			statuses.Store(childId, status)
+			settles(t, childId, status != coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion)
+		})
+	}
+
+	t.Run("a row that arrives deleted with the refusal", func(t *testing.T) {
+		childId := foreignChildId(t, parent.Id())
+		_, err := sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+			Id:            childId,
+			Type:          space.SpaceTypeOrganizationSpace,
+			SpaceType:     space.SpaceTypeOrganizationSpace,
+			RemoteStatus:  techspace.StatusDeleted,
+			ParentSpaceId: parent.Id(),
+		})
+		require.NoError(t, err)
+		_, err = sdk.tsp.SetRefusal(ctx, childId, space.RefusalChildLimitReached)
+		require.NoError(t, err)
+		settles(t, childId, true)
+	})
+}
+
 // A space id no account of the test holds.
 const (
 	foreignSpaceA = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi.2a5s8kx60jkm"

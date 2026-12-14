@@ -114,6 +114,14 @@ func (s *Service) reconcileDeletions(ctx context.Context) {
 	// when connectivity allows, and a no-op once the prefix is empty.
 	s.pruneRemovedSpacesReadState(ctx, rows)
 
+	// A deleted space is asked for no more: the refusal of its sign is
+	// over, whatever device wrote it and when. Needs no coordinator.
+	for _, r := range rows {
+		if r.RemoteStatus == techspace.StatusDeleted && refusalErr(r.Refusal) != nil {
+			s.setRefusal(ctx, r.Id, space.RefusalNone)
+		}
+	}
+
 	ids := make([]string, len(rows))
 	for i, r := range rows {
 		ids[i] = r.Id
@@ -256,8 +264,8 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 
 // refusalOver reports that the coordinator's status shows what a
 // recorded refusal was about: a child it would not sign is registered,
-// whichever device pushed it, and a space it would not delete for its
-// children is gone (remotelyGone).
+// whichever device pushed it and also when it is in deletion since, and
+// a space it would not delete for its children is gone (remotelyGone).
 func refusalOver(refusal space.Refusal, status coordinatorproto.SpaceStatus) bool {
 	switch refusal {
 	case space.RefusalNone:
@@ -265,7 +273,7 @@ func refusalOver(refusal space.Refusal, status coordinatorproto.SpaceStatus) boo
 	case space.RefusalHasChildren:
 		return remotelyGone(status)
 	}
-	return status == coordinatorproto.SpaceStatus_SpaceStatusCreated
+	return status == coordinatorproto.SpaceStatus_SpaceStatusCreated || inDeletion(status)
 }
 
 // inDeletion reports a coordinator status of a space whose deletion is

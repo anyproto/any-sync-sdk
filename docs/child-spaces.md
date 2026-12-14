@@ -193,7 +193,9 @@ One more value is set on a deleted space, not on a child:
 `Refusal` is on the synced index row: every device of the account reads
 it, also one that has no copy of the child. The device the coordinator
 answered writes it. It returns to `RefusalNone` when the coordinator
-signs the space for any device that holds it, or reports it registered.
+signs the space for any device that holds it, or reports it registered,
+in deletion included, and when the row of the child reads deleted: the
+deletion reconciler of each device clears it there, with no network.
 
 Each device that holds the child asks again by itself: a minute after a
 refusal it got, then after two, four and so on, up to once an hour, and

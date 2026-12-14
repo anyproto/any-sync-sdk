@@ -36,19 +36,19 @@ func childSpacesScopes(t *testing.T, net *childNet) {
 	scopes := []space.Space{teamA, teamB, teamC}
 	notes := make([]string, len(scopes))
 	for i, c := range scopes {
-		waitSigned(t, ctx, owner, parent.Id(), c.Id())
+		owner.waitSigned(t, ctx, parent.Id(), c.Id())
 		notes[i] = writeNote(t, ctx, c, "inside "+c.Info().Name)
 	}
 	mA := addMembers(t, ctx, teamA, grant{m, space.PermissionWriter})[0]
 	mB := addMembers(t, ctx, teamB, grant{m, space.PermissionWriter})[0]
 
 	t.Run("MemberOfTwo", func(t *testing.T) {
-		waitNote(t, ctx, m.name, mA, notes[0], "inside Team A")
-		waitNote(t, ctx, m.name, mB, notes[1], "inside Team B")
+		handle{m.name, mA}.waitNote(t, ctx, written{notes[0], "inside Team A"})
+		handle{m.name, mB}.waitNote(t, ctx, written{notes[1], "inside Team B"})
 		for _, c := range []space.Space{teamA, teamB} {
-			m.waitRow(t, ctx, c.Id(), "the child names the parent", func(si space.SpaceInfo) bool {
+			m.waitRow(t, ctx, c.Id(), rowIs{"the child names the parent", func(si space.SpaceInfo) bool {
 				return si.ParentSpaceId == parent.Id()
-			})
+			}})
 		}
 		infos, err := m.spaces().List(ctx)
 		require.NoError(t, err)
@@ -105,22 +105,22 @@ func childSpacesScopes(t *testing.T, net *childNet) {
 	t.Run("KeysRotateOnTheirOwn", func(t *testing.T) {
 		keyOf := func(d *device, c space.Space) string {
 			t.Helper()
-			row := d.waitRow(t, ctx, c.Id(), "push keys mirrored", func(si space.SpaceInfo) bool {
+			row := d.waitRow(t, ctx, c.Id(), rowIs{"push keys mirrored", func(si space.SpaceInfo) bool {
 				return si.PushKeys != nil && si.PushKeys.EncKeyId != ""
-			})
+			}})
 			return row.PushKeys.EncKeyId
 		}
 		keyA, keyB, keyC := keyOf(w1, teamA), keyOf(w1, teamB), keyOf(w2, teamC)
 
 		require.NoError(t, owner.spaces().RemoveChildMembers(ctx, teamA.Id(), []string{m.id()}))
-		w1.waitRow(t, ctx, teamA.Id(), "Team A changes its read key", func(si space.SpaceInfo) bool {
+		w1.waitRow(t, ctx, teamA.Id(), rowIs{"Team A changes its read key", func(si space.SpaceInfo) bool {
 			return si.PushKeys != nil && si.PushKeys.EncKeyId != keyA
-		})
-		waitRotationPending(t, ctx, w1.name, teamA, false)
+		}})
+		handle{w1.name, teamA}.waitRotationPending(t, ctx, false)
 		after := writeNote(t, ctx, teamA, "Team A after its rotation")
 		stillB := writeNote(t, ctx, teamB, "Team B after Team A's rotation")
-		waitNote(t, ctx, m.name, mB, stillB, "Team B after Team A's rotation")
-		neverNote(t, ctx, m.name+" (removed from Team A)", mA, after, "Team A after its rotation", 10*time.Second)
+		handle{m.name, mB}.waitNote(t, ctx, written{stillB, "Team B after Team A's rotation"})
+		handle{m.name + " (removed from Team A)", mA}.neverNote(t, ctx, written{after, "Team A after its rotation"}, 10*time.Second)
 
 		for _, c := range []struct {
 			d    *device

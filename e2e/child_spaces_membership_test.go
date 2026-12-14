@@ -40,15 +40,15 @@ func childSpacesMembership(t *testing.T, net *childNet) {
 		grant{joiner, space.PermissionReader},
 		grant{leaver, space.PermissionWriter})
 	child := owner.createChild(t, ctx, parent.Id(), "Child")
-	waitSigned(t, ctx, owner, parent.Id(), child.Id())
+	owner.waitSigned(t, ctx, parent.Id(), child.Id())
 	note := writeNote(t, ctx, child, "for the members of the child")
 
 	// A member of the parent, by direct add of the child's Owner.
 	memberChild := addMembers(t, ctx, child, grant{member, space.PermissionAdmin})[0]
-	waitNote(t, ctx, member.name, memberChild, note, "for the members of the child")
-	joined := member.waitRow(t, ctx, child.Id(), "the joined child names its parent", func(si space.SpaceInfo) bool {
+	handle{member.name, memberChild}.waitNote(t, ctx, written{note, "for the members of the child"})
+	joined := member.waitRow(t, ctx, child.Id(), rowIs{"the joined child names its parent", func(si space.SpaceInfo) bool {
 		return si.ParentSpaceId != ""
-	})
+	}})
 	assert.Equal(t, parent.Id(), joined.ParentSpaceId)
 
 	notIn := func(t *testing.T, identities ...string) {
@@ -81,7 +81,7 @@ func childSpacesMembership(t *testing.T, net *childNet) {
 
 	t.Run("DirectAddByAChildAdmin", func(t *testing.T) {
 		otherChild := addMembers(t, ctx, memberChild, grant{other, space.PermissionReader})[0]
-		waitNote(t, ctx, other.name, otherChild, note, "for the members of the child")
+		handle{other.name, otherChild}.waitNote(t, ctx, written{note, "for the members of the child"})
 	})
 
 	// The invite of the child's Admin.
@@ -95,10 +95,10 @@ func childSpacesMembership(t *testing.T, net *childNet) {
 		require.ErrorIs(t, err, space.ErrJoinPending)
 		req := awaitJoinRequest(t, ctx, memberChild, joiner.id())
 		require.NoError(t, memberChild.ACL().AcceptRequest(ctx, req.RecordId, space.PermissionWriter))
-		joiner.waitRow(t, ctx, child.Id(), "the accepted join", func(si space.SpaceInfo) bool {
+		joiner.waitRow(t, ctx, child.Id(), rowIs{"the accepted join", func(si space.SpaceInfo) bool {
 			return si.Status == space.StatusActive
-		})
-		waitNote(t, ctx, joiner.name, joiner.get(t, ctx, child.Id()), note, "for the members of the child")
+		}})
+		handle{joiner.name, joiner.get(t, ctx, child.Id())}.waitNote(t, ctx, written{note, "for the members of the child"})
 	})
 
 	t.Run("JoinRequestOfAnOutsider", func(t *testing.T) {

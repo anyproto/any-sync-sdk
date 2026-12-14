@@ -295,7 +295,7 @@ func (s *Service) ChildRotationPending(ctx context.Context, childSpaceId string)
 // ChildMembers lists the accounts of a child space and reads its
 // pending rotation from one snapshot of the ACL the nodes serve — see
 // space.Service.ChildMembers.
-func (s *Service) ChildMembers(ctx context.Context, childSpaceId string) ([]space.ChildMember, bool, error) {
+func (s *Service) ChildMembers(ctx context.Context, childSpaceId string) (members []space.ChildMember, rotationPending bool, err error) {
 	acl, err := s.childAcl(ctx, "ChildMembers", childSpaceId)
 	if err != nil {
 		return nil, false, err
@@ -304,15 +304,15 @@ func (s *Service) ChildMembers(ctx context.Context, childSpaceId string) ([]spac
 	defer acl.RUnlock()
 	state := acl.AclState()
 	accounts := state.CurrentAccounts()
-	out := make([]space.ChildMember, 0, len(accounts))
+	members = make([]space.ChildMember, 0, len(accounts))
 	for _, acc := range accounts {
-		out = append(out, space.ChildMember{
+		members = append(members, space.ChildMember{
 			Identity:   acc.PubKey.Account(),
 			Permission: fromAclPermissions(acc.Permissions),
 			Status:     fromAclStatus(acc.Status),
 		})
 	}
-	return out, state.RotationPending(), nil
+	return members, state.RotationPending(), nil
 }
 
 // RemoveChildMembers removes members of a child space on the account's

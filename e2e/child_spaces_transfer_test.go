@@ -39,15 +39,15 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 	c2 := writer.createChild(t, ctx, parent.Id(), "Writer's child")
 	c3 := heir.createChild(t, ctx, parent.Id(), "New owner's child")
 	for _, c := range []space.Space{c1, c2, c3} {
-		waitSigned(t, ctx, old, parent.Id(), c.Id())
+		old.waitSigned(t, ctx, parent.Id(), c.Id())
 	}
 	addMembers(t, ctx, c2, grant{member, space.PermissionWriter})
 	addMembers(t, ctx, c3, grant{member, space.PermissionWriter})
 
 	blocked := old.createChild(t, ctx, oldOther.Id(), "Over the old owner's limit")
-	refused := old.waitRow(t, ctx, blocked.Id(), "the old owner is at its limit", func(si space.SpaceInfo) bool {
+	refused := old.waitRow(t, ctx, blocked.Id(), rowIs{"the old owner is at its limit", func(si space.SpaceInfo) bool {
 		return si.Refusal != space.RefusalNone
-	})
+	}})
 	require.Equal(t, space.RefusalChildLimitReached, refused.Refusal)
 
 	require.NoError(t, parent.ACL().OwnershipChange(ctx, heir.id(), space.PermissionWriter), "the parent changes owner")
@@ -55,11 +55,11 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 	var over space.Space
 	t.Run("LimitCountMoves", func(t *testing.T) {
 		require.NoError(t, old.spaces().RetryPush(ctx, blocked.Id()), "the old owner's place is free")
-		waitSigned(t, ctx, old, oldOther.Id(), blocked.Id())
+		old.waitSigned(t, ctx, oldOther.Id(), blocked.Id())
 		over = heir.createChild(t, ctx, heirOwn.Id(), "Over the new owner's limit")
-		row := heir.waitRow(t, ctx, over.Id(), "the new owner is at its limit", func(si space.SpaceInfo) bool {
+		row := heir.waitRow(t, ctx, over.Id(), rowIs{"the new owner is at its limit", func(si space.SpaceInfo) bool {
 			return si.Refusal != space.RefusalNone
-		})
+		}})
 		assert.Equal(t, space.RefusalChildLimitReached, row.Refusal)
 	})
 
@@ -69,13 +69,13 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 			assert.Equal(t, space.ChildStatusActive, listed[c.Id()], "%s listed", c.Info().Name)
 		}
 		require.NoError(t, heir.spaces().RemoveChildMembers(ctx, c2.Id(), []string{member.id()}))
-		waitChildMembers(t, ctx, heir, c2.Id(), "member removed", func(m map[string]space.ChildMember) bool {
+		heir.waitChildMembers(t, ctx, c2.Id(), membersAre{"member removed", func(m map[string]space.ChildMember) bool {
 			return !activeAs(m, member.id(), space.PermissionWriter)
-		})
+		}})
 		require.NoError(t, heir.spaces().DeleteChild(ctx, c1.Id()), "the new owner deletes the old owner's child")
-		old.waitRow(t, ctx, c1.Id(), "the old owner sees its child go", func(si space.SpaceInfo) bool {
+		old.waitRow(t, ctx, c1.Id(), rowIs{"the old owner sees its child go", func(si space.SpaceInfo) bool {
 			return si.Status == space.StatusDeleted
-		})
+		}})
 	})
 
 	t.Run("OldOwnerRefused", func(t *testing.T) {
@@ -100,7 +100,7 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 	// the child is signed two rounds after that at the latest.
 	t.Run("RefusedChildAskedAgainByItself", func(t *testing.T) {
 		require.NotNil(t, over)
-		waitDeletionFinal(t, ctx, heir, parent.Id(), c1.Id())
+		heir.waitDeletionFinal(t, ctx, parent.Id(), c1.Id())
 		if !waitFor(ctx, 2*headSyncRound+30*time.Second, time.Second, func() bool {
 			row, _ := heir.row(ctx, over.Id())
 			return row.Refusal == space.RefusalNone
@@ -108,6 +108,6 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 			row, _ := heir.row(ctx, over.Id())
 			t.Fatalf("the refused child is not asked for again: refusal %s", row.Refusal)
 		}
-		waitSigned(t, ctx, heir, heirOwn.Id(), over.Id())
+		heir.waitSigned(t, ctx, heirOwn.Id(), over.Id())
 	})
 }

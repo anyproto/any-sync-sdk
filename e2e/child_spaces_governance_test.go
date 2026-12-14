@@ -48,7 +48,7 @@ func childSpacesRemovalFromTheParent(t *testing.T, net *childNet) {
 		grant{m3, space.PermissionReader})
 
 	child := cowner.createChild(t, ctx, parent.Id(), "Child")
-	waitSigned(t, ctx, owner, parent.Id(), child.Id())
+	owner.waitSigned(t, ctx, parent.Id(), child.Id())
 	handles := addMembers(t, ctx, child,
 		grant{cadmin, space.PermissionAdmin},
 		grant{m1, space.PermissionWriter},
@@ -57,7 +57,7 @@ func childSpacesRemovalFromTheParent(t *testing.T, net *childNet) {
 	m1Child, m2Child, m3Child := handles[1], handles[2], handles[3]
 	x0 := writeNote(t, ctx, child, "before the removals")
 	for i, sp := range []space.Space{m1Child, m2Child, m3Child} {
-		waitNote(t, ctx, []string{m1.name, m2.name, m3.name}[i], sp, x0, "before the removals")
+		handle{[]string{m1.name, m2.name, m3.name}[i], sp}.waitNote(t, ctx, written{x0, "before the removals"})
 	}
 
 	// The parent's side.
@@ -91,37 +91,37 @@ func childSpacesRemovalFromTheParent(t *testing.T, net *childNet) {
 
 	t.Run("RemovalByTheParentOwner", func(t *testing.T) {
 		require.NoError(t, owner.spaces().RemoveChildMembers(ctx, child.Id(), []string{m1.id()}))
-		waitChildMembers(t, ctx, owner, child.Id(), "m1 removed", func(m map[string]space.ChildMember) bool {
+		owner.waitChildMembers(t, ctx, child.Id(), membersAre{"m1 removed", func(m map[string]space.ChildMember) bool {
 			return !activeAs(m, m1.id(), space.PermissionWriter)
-		})
-		waitRotationPending(t, ctx, m2.name, m2Child, true)
-		waitRotationPending(t, ctx, m1.name, m1Child, true)
-		waitChildRotationPending(t, ctx, owner, child.Id(), true)
+		}})
+		handle{m2.name, m2Child}.waitRotationPending(t, ctx, true)
+		handle{m1.name, m1Child}.waitRotationPending(t, ctx, true)
+		owner.waitChildRotationPending(t, ctx, child.Id(), true)
 
 		x1 := writeNote(t, ctx, m2Child, "after the removal, before the rotation")
-		waitNote(t, ctx, m1.name+" (removed)", m1Child, x1, "after the removal, before the rotation")
+		handle{m1.name + " (removed)", m1Child}.waitNote(t, ctx, written{x1, "after the removal, before the rotation"})
 
 		// A new device of the child's Admin loads the child and rotates.
 		cadminB := net.device(t, ctx, cadmin, "child's admin, second device")
 		cadminChild := cadminB.get(t, ctx, child.Id())
-		waitRotationPending(t, ctx, m2.name, m2Child, false)
-		waitRotationPending(t, ctx, cadminB.name, cadminChild, false)
-		waitChildRotationPending(t, ctx, owner, child.Id(), false)
+		handle{m2.name, m2Child}.waitRotationPending(t, ctx, false)
+		handle{cadminB.name, cadminChild}.waitRotationPending(t, ctx, false)
+		owner.waitChildRotationPending(t, ctx, child.Id(), false)
 
 		x2 := writeNote(t, ctx, m2Child, "after the first rotation")
-		waitNote(t, ctx, cadminB.name, cadminChild, x2, "after the first rotation")
-		neverNote(t, ctx, m1.name+" (removed)", m1Child, x2, "after the first rotation", 15*time.Second)
+		handle{cadminB.name, cadminChild}.waitNote(t, ctx, written{x2, "after the first rotation"})
+		handle{m1.name + " (removed)", m1Child}.neverNote(t, ctx, written{x2, "after the first rotation"}, 15*time.Second)
 		assert.True(t, readsNote(ctx, m1Child, x0, "before the removals"), "the removed member keeps what it read")
 		cadminB.stop()
 	})
 
 	t.Run("RemovalByTheParentAdmin", func(t *testing.T) {
 		require.NoError(t, padmin.spaces().RemoveChildMembers(ctx, child.Id(), []string{m2.id()}))
-		waitChildMembers(t, ctx, padmin, child.Id(), "m2 removed", func(m map[string]space.ChildMember) bool {
+		padmin.waitChildMembers(t, ctx, child.Id(), membersAre{"m2 removed", func(m map[string]space.ChildMember) bool {
 			return !activeAs(m, m2.id(), space.PermissionWriter)
-		})
-		waitRotationPending(t, ctx, m3.name, m3Child, true)
-		waitChildRotationPending(t, ctx, padmin, child.Id(), true)
+		}})
+		handle{m3.name, m3Child}.waitRotationPending(t, ctx, true)
+		padmin.waitChildRotationPending(t, ctx, child.Id(), true)
 
 		// The child's Owner comes back. Its device loads the account's
 		// spaces at start, so it rotates with no call on it.
@@ -135,14 +135,14 @@ func childSpacesRemovalFromTheParent(t *testing.T, net *childNet) {
 				t.Errorf("the child's Owner device, started again, did not rotate within 30s with no call on it")
 			}
 		})
-		waitChildRotationPending(t, ctx, padmin, child.Id(), false)
+		padmin.waitChildRotationPending(t, ctx, child.Id(), false)
 		ownerChild := cowner.get(t, ctx, child.Id())
-		waitRotationPending(t, ctx, m3.name, m3Child, false)
-		waitRotationPending(t, ctx, cowner.name, ownerChild, false)
+		handle{m3.name, m3Child}.waitRotationPending(t, ctx, false)
+		handle{cowner.name, ownerChild}.waitRotationPending(t, ctx, false)
 
 		x3 := writeNote(t, ctx, m3Child, "after the second rotation")
-		waitNote(t, ctx, cowner.name, ownerChild, x3, "after the second rotation")
-		neverNote(t, ctx, m2.name+" (removed)", m2Child, x3, "after the second rotation", 15*time.Second)
+		handle{cowner.name, ownerChild}.waitNote(t, ctx, written{x3, "after the second rotation"})
+		handle{m2.name + " (removed)", m2Child}.neverNote(t, ctx, written{x3, "after the second rotation"}, 15*time.Second)
 	})
 
 	_, held := owner.row(ctx, child.Id())
@@ -175,7 +175,7 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 		grant{cadmin, space.PermissionWriter},
 		grant{cmember, space.PermissionReader})
 	child := cowner.createChild(t, ctx, parent.Id(), "Child")
-	waitSigned(t, ctx, owner, parent.Id(), child.Id())
+	owner.waitSigned(t, ctx, parent.Id(), child.Id())
 	handles := addMembers(t, ctx, child, grant{cadmin, space.PermissionAdmin}, grant{cmember, space.PermissionWriter})
 	cadminChild, cmemberChild := handles[0], handles[1]
 	note := writeNote(t, ctx, child, "for the child's members")
@@ -201,7 +201,7 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 		unknown := unknownSpaceId(t, child.Id())
 		_, err := owner.spaces().Children(ctx, unknown)
 		assert.ErrorIs(t, err, space.ErrSpaceUnknown, "Children")
-		parentSideCalls(t, ctx, owner, unknown, cadmin.id(), space.ErrSpaceUnknown)
+		owner.parentSideCalls(t, ctx, childAccount{unknown, cadmin.id()}, space.ErrSpaceUnknown)
 		assert.ErrorIs(t, owner.spaces().DeleteChild(ctx, unknown), space.ErrSpaceUnknown, "DeleteChild")
 	})
 
@@ -230,9 +230,9 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 	} {
 		require.NoError(t, owner.spaces().ChangeChildOwner(ctx, child.Id(), tr.to.id(), tr.kept),
 			"hand the child from %s to %s", tr.from.name, tr.to.name)
-		waitChildMembers(t, ctx, owner, child.Id(), tr.to.name+" owns the child", func(m map[string]space.ChildMember) bool {
+		owner.waitChildMembers(t, ctx, child.Id(), membersAre{tr.to.name + " owns the child", func(m map[string]space.ChildMember) bool {
 			return activeAs(m, tr.to.id(), space.PermissionOwner) && activeAs(m, tr.from.id(), tr.kept)
-		})
+		}})
 		require.True(t, waitFor(ctx, 60*time.Second, 250*time.Millisecond, func() bool {
 			_ = tr.toSpace.SyncHeads(ctx)
 			me, err := tr.toSpace.Members().Me(ctx)
@@ -242,9 +242,9 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 
 	// The new owner acts as the owner: only an Owner grants Admin.
 	require.NoError(t, owner.spaces().ChangeChildOwner(ctx, child.Id(), cadmin.id(), space.PermissionAdmin))
-	waitChildMembers(t, ctx, owner, child.Id(), "the child's admin owns the child", func(m map[string]space.ChildMember) bool {
+	owner.waitChildMembers(t, ctx, child.Id(), membersAre{"the child's admin owns the child", func(m map[string]space.ChildMember) bool {
 		return activeAs(m, cadmin.id(), space.PermissionOwner)
-	})
+	}})
 	require.True(t, waitFor(ctx, 60*time.Second, 250*time.Millisecond, func() bool {
 		_ = cadminChild.SyncHeads(ctx)
 		me, err := cadminChild.Members().Me(ctx)
@@ -252,7 +252,7 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 	}))
 	t.Run("NewOwnerGrantsAdmin", func(t *testing.T) {
 		padminChild := addMembers(t, ctx, cadminChild, grant{padmin, space.PermissionAdmin})[0]
-		waitNote(t, ctx, padmin.name, padminChild, note, "for the child's members")
+		handle{padmin.name, padminChild}.waitNote(t, ctx, written{note, "for the child's members"})
 		assert.True(t, activeAs(childMembers(t, ctx, owner, child.Id()), padmin.id(), space.PermissionAdmin))
 	})
 
@@ -270,9 +270,9 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 	// The child goes back to its creator, then the parent's Owner
 	// deletes the child it could never read.
 	require.NoError(t, owner.spaces().ChangeChildOwner(ctx, child.Id(), cowner.id(), space.PermissionAdmin))
-	waitChildMembers(t, ctx, owner, child.Id(), "the creator owns the child again", func(m map[string]space.ChildMember) bool {
+	owner.waitChildMembers(t, ctx, child.Id(), membersAre{"the creator owns the child again", func(m map[string]space.ChildMember) bool {
 		return activeAs(m, cowner.id(), space.PermissionOwner)
-	})
+	}})
 	_, held := owner.row(ctx, child.Id())
 	require.False(t, held, "the parent's owner holds no row of the child")
 	require.NoError(t, owner.spaces().DeleteChild(ctx, child.Id()))
@@ -303,9 +303,9 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 	})
 
 	for _, d := range []*device{cowner, cadmin, cmember, padmin} {
-		d.waitRow(t, ctx, child.Id(), "the deleted child goes", func(si space.SpaceInfo) bool {
+		d.waitRow(t, ctx, child.Id(), rowIs{"the deleted child goes", func(si space.SpaceInfo) bool {
 			return si.Status == space.StatusDeleted
-		})
+		}})
 		_, err := d.spaces().Get(ctx, child.Id())
 		assert.ErrorIs(t, err, space.ErrSpaceDeleted, "%s: Get of the deleted child", d.name)
 	}
@@ -313,23 +313,27 @@ func childSpacesOwnerAndDeletionFromTheParent(t *testing.T, net *childNet) {
 	assert.False(t, held, "the parent's owner never held the child")
 
 	t.Run("CallsOnTheDeletedChild", func(t *testing.T) {
-		parentSideCalls(t, ctx, owner, child.Id(), cadmin.id(), space.ErrSpaceDeleted)
+		owner.parentSideCalls(t, ctx, childAccount{child.Id(), cadmin.id()}, space.ErrSpaceDeleted)
 		assert.NoError(t, owner.spaces().DeleteChild(ctx, child.Id()), "a deleted child is deleted already")
 	})
 
 	t.Run("FinalDeletionNotUndoneByTheChildOwner", func(t *testing.T) {
-		waitDeletionFinal(t, ctx, owner, parent.Id(), child.Id())
+		owner.waitDeletionFinal(t, ctx, parent.Id(), child.Id())
 		assert.Equal(t, coordinatorproto.SpaceStatus_SpaceStatusDeleted, net.coordinatorStatus(t, ctx, cowner, child.Id()))
 		undo(t)
 	})
 }
 
-// parentSideCalls checks that the calls made on a child from the parent's
-// side, other than DeleteChild, answer want for childId: the child's
+// childAccount names an account of a child space.
+type childAccount struct{ childId, identity string }
+
+// parentSideCalls checks that the calls d makes on a child from the
+// parent's side, other than DeleteChild, answer want: the child's
 // members and pending rotation, a removal and an owner change naming
-// identity.
-func parentSideCalls(t *testing.T, ctx context.Context, d *device, childId, identity string, want error) {
+// the account.
+func (d *device) parentSideCalls(t *testing.T, ctx context.Context, of childAccount, want error) {
 	t.Helper()
+	childId, identity := of.childId, of.identity
 	_, _, err := d.spaces().ChildMembers(ctx, childId)
 	assert.ErrorIs(t, err, want, "ChildMembers")
 	_, err = d.spaces().ChildRotationPending(ctx, childId)

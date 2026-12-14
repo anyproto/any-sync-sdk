@@ -136,18 +136,18 @@ func (f *fakeCoordinator) SpaceSign(ctx context.Context, payload coordinatorclie
 	return &coordinatorproto.SpaceReceiptWithSignature{}, nil
 }
 
-func (f *fakeCoordinator) StatusCheckMany(ctx context.Context, spaceIds []string) ([]*coordinatorproto.SpaceStatusPayload, *coordinatorproto.AccountLimits, error) {
+func (f *fakeCoordinator) StatusCheckMany(ctx context.Context, spaceIds []string) (statuses []*coordinatorproto.SpaceStatusPayload, limits *coordinatorproto.AccountLimits, err error) {
 	f.mu.Lock()
 	status := f.status
 	f.mu.Unlock()
 	if status == nil {
 		return f.CoordinatorClient.StatusCheckMany(ctx, spaceIds)
 	}
-	out := make([]*coordinatorproto.SpaceStatusPayload, len(spaceIds))
+	statuses = make([]*coordinatorproto.SpaceStatusPayload, len(spaceIds))
 	for i, id := range spaceIds {
-		out[i] = status(id)
+		statuses[i] = status(id)
 	}
-	return out, &coordinatorproto.AccountLimits{}, nil
+	return statuses, &coordinatorproto.AccountLimits{}, nil
 }
 
 func (f *fakeCoordinator) SpaceChildren(ctx context.Context, spaceId string) ([]*coordinatorproto.SpaceChild, error) {
@@ -1128,12 +1128,12 @@ func newForeignChild(t *testing.T, network testNetworkKey, parentSpaceId string)
 	t.Helper()
 	owner, err := accountdata.NewRandom()
 	require.NoError(t, err)
-	return newNetworkSpace(t, network, owner, space.SpaceTypeOrganizationSpace, parentSpaceId)
+	return network.newSpace(t, owner, space.SpaceTypeOrganizationSpace, parentSpaceId)
 }
 
-// newNetworkSpace is a space of type spaceType that owner created, a
+// newSpace is a space of type spaceType that owner created, a
 // top-level one when parentSpaceId is empty.
-func newNetworkSpace(t *testing.T, network testNetworkKey, owner *accountdata.AccountKeys, spaceType, parentSpaceId string) *networkSpace {
+func (n testNetworkKey) newSpace(t *testing.T, owner *accountdata.AccountKeys, spaceType, parentSpaceId string) *networkSpace {
 	t.Helper()
 	metadataKey, _, err := crypto.GenerateRandomEd25519KeyPair()
 	require.NoError(t, err)
@@ -1146,7 +1146,7 @@ func newNetworkSpace(t *testing.T, network testNetworkKey, owner *accountdata.Ac
 		ParentSpaceId: parentSpaceId,
 	})
 	require.NoError(t, err)
-	return networkSpaceOf(network, owner, payload)
+	return networkSpaceOf(n, owner, payload)
 }
 
 // networkSpaceOf is the space of payload. keys are the account the
@@ -1161,14 +1161,14 @@ func networkSpaceOf(network testNetworkKey, keys *accountdata.AccountKeys, paylo
 	}
 }
 
-// heldBy makes the device of sdk hold the child with its account as a
-// member of role perm: the storage a pull leaves, the ACL record that
-// adds the account, and the row an accepted invite leaves, which names
+// heldBy makes the device of sdk hold the child with its account as
+// an Admin: the storage a pull leaves, the ACL record that adds the
+// account, and the row an accepted invite leaves, which names
 // rowParent as the parent. It returns the child's ACL on that device.
-func (c *networkSpace) heldBy(t *testing.T, ctx context.Context, sdk *SDK, rowParent string, perm list.AclPermissions) list.AclList {
+func (c *networkSpace) heldBy(t *testing.T, ctx context.Context, sdk *SDK, rowParent string) list.AclList {
 	t.Helper()
 	rec, err := c.ownerAcl(t).RecordBuilder().BuildAccountsAdd(list.AccountsAddPayload{Additions: []list.AccountAdd{
-		{Identity: sdk.app.AccountKeys().SignKey.GetPublic(), Permissions: perm},
+		{Identity: sdk.app.AccountKeys().SignKey.GetPublic(), Permissions: list.AclPermissionsAdmin},
 	}})
 	require.NoError(t, err)
 	added := c.accept(rec)
@@ -1773,7 +1773,7 @@ func TestSDK_ChildSpace_OnlyParentMembersAreAdmitted(t *testing.T) {
 	net.nodes.set(func() { net.nodes.add = accept })
 	member := randomIdentity(t)
 	require.NoError(t, child.ACL().AddAccounts(ctx, []space.MemberAdd{{Identity: member, Permission: space.PermissionWriter}}))
-	request := postJoinRequest(t, ctx, network, child, acl)
+	request := network.postJoinRequest(t, ctx, child, acl)
 
 	for _, tc := range []struct{ answer, want error }{
 		{coordinatorproto.ErrNotParentMember, space.ErrNotParentMember},
@@ -1823,7 +1823,7 @@ func TestSDK_ChildSpace_OnlyParentMembersAreAdmitted(t *testing.T) {
 // postJoinRequest makes sp hold the join request of a new account, as
 // the network accepted it, and returns its record id. acl is the ACL
 // of sp on this device.
-func postJoinRequest(t *testing.T, ctx context.Context, network testNetworkKey, sp space.Space, acl list.AclList) string {
+func (n testNetworkKey) postJoinRequest(t *testing.T, ctx context.Context, sp space.Space, acl list.AclList) string {
 	t.Helper()
 	invite, err := sp.ACL().CreateInvite(ctx)
 	require.NoError(t, err)
@@ -1837,7 +1837,7 @@ func postJoinRequest(t *testing.T, ctx context.Context, network testNetworkKey, 
 	require.NoError(t, err)
 	requestRec, err := joinerAcl.RecordBuilder().BuildRequestJoin(list.RequestJoinPayload{InviteKey: invite.InviteKey})
 	require.NoError(t, err)
-	request := network.accept(requestRec)
+	request := n.accept(requestRec)
 	acl.Lock()
 	err = acl.AddRawRecord(request)
 	acl.Unlock()
@@ -1917,7 +1917,7 @@ func TestSDK_NoGuestRole_InAnOrganizationAndItsSpaces(t *testing.T) {
 	child, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: org.Id()})
 	require.NoError(t, err)
 	foreign := newForeignChild(t, network, org.Id())
-	foreign.heldBy(t, ctx, sdk, org.Id(), list.AclPermissionsAdmin)
+	foreign.heldBy(t, ctx, sdk, org.Id())
 	asAdmin, err := spaces.Get(ctx, foreign.id)
 	require.NoError(t, err)
 
@@ -1940,7 +1940,7 @@ func TestSDK_NoGuestRole_InAnOrganizationAndItsSpaces(t *testing.T) {
 			// calls below would go to the network.
 			reader := randomIdentity(t)
 			require.NoError(t, sp.ACL().AddAccounts(ctx, []space.MemberAdd{{Identity: reader, Permission: space.PermissionReader}}))
-			request := postJoinRequest(t, ctx, network, sp, acl)
+			request := network.postJoinRequest(t, ctx, sp, acl)
 			rowBefore, ok := sdk.tsp.Get(ctx, id)
 			require.True(t, ok)
 			head, sentBefore := acl.Head().Id, sent.Load()
@@ -2004,7 +2004,7 @@ func TestSDK_NoGuestRole_InAnOrganizationAndItsSpaces(t *testing.T) {
 		acl := aclOf(plain.Id())
 		reader := randomIdentity(t)
 		require.NoError(t, plain.ACL().AddAccounts(ctx, []space.MemberAdd{{Identity: reader, Permission: space.PermissionReader}}))
-		request := postJoinRequest(t, ctx, network, plain, acl)
+		request := network.postJoinRequest(t, ctx, plain, acl)
 
 		sentBefore := sent.Load()
 		invite, err := plain.ACL().CreateGuestKey(ctx)
@@ -2982,9 +2982,17 @@ func TestSDK_DeleteChild_TopLevelSpaceOfAnotherAccount(t *testing.T) {
 	net.coord.set(func() { assert.Equal(t, []string{foreignSpaceB, foreignSpaceC}, net.coord.deleted) })
 }
 
-// openOnCoordinatorModel opens an SDK on a fake network whose
-// coordinator is a coordinatorModel.
-func openOnCoordinatorModel(t *testing.T, ctx context.Context) (*fakeNetwork, *coordinatorModel, testNetworkKey, *SDK) {
+// modelNet is an SDK on a fake network whose coordinator is a
+// coordinatorModel.
+type modelNet struct {
+	net     *fakeNetwork
+	coord   *coordinatorModel
+	network testNetworkKey
+	sdk     *SDK
+}
+
+// openOnCoordinatorModel opens the SDK of a modelNet.
+func openOnCoordinatorModel(t *testing.T, ctx context.Context) *modelNet {
 	t.Helper()
 	net := installFakeNetwork(t)
 	coord := &coordinatorModel{spaces: map[string]coordSpace{}}
@@ -2995,7 +3003,7 @@ func openOnCoordinatorModel(t *testing.T, ctx context.Context) (*fakeNetwork, *c
 	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sdk.Close() })
-	return net, coord, network, sdk
+	return &modelNet{net: net, coord: coord, network: network, sdk: sdk}
 }
 
 // serveAcl makes the fake nodes serve the ACL of sp and take a record
@@ -3003,8 +3011,9 @@ func openOnCoordinatorModel(t *testing.T, ctx context.Context) (*fakeNetwork, *c
 // parent when the account owns the parent, and on none otherwise. The
 // coordinator's own record of the owner is left as it is. It returns
 // the count of the records taken.
-func serveAcl(t *testing.T, net *fakeNetwork, coord *coordinatorModel, sp *networkSpace, parentOwned bool) (taken *int) {
+func (m *modelNet) serveAcl(t *testing.T, sp *networkSpace, parentOwned bool) (taken *int) {
 	t.Helper()
+	net, coord := m.net, m.coord
 	taken = new(int)
 	var authority list.ParentAuthorizer
 	if parentOwned {
@@ -3047,7 +3056,8 @@ func serveAcl(t *testing.T, net *fakeNetwork, coord *coordinatorModel, sp *netwo
 func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	net, coord, network, sdk := openOnCoordinatorModel(t, ctx)
+	model := openOnCoordinatorModel(t, ctx)
+	net, coord, network, sdk := model.net, model.coord, model.network, model.sdk
 	spaces := sdk.Spaces()
 	account := sdk.app.AccountKeys()
 
@@ -3065,8 +3075,8 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 		require.Zero(t, *taken, "no ACL record")
 	}
 	ownChild := func(t *testing.T) *networkSpace {
-		parent := newNetworkSpace(t, network, account, space.SpaceTypeOrganization, "")
-		return newNetworkSpace(t, network, account, space.SpaceTypeOrganizationSpace, parent.id)
+		parent := network.newSpace(t, account, space.SpaceTypeOrganization, "")
+		return network.newSpace(t, account, space.SpaceTypeOrganizationSpace, parent.id)
 	}
 	child := coordSpace{owned: true, parent: true, parentOwned: true}
 	inDeletion := []coordinatorproto.SpaceStatus{
@@ -3080,10 +3090,10 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 		build func(t *testing.T, row string) *networkSpace
 	}{
 		{space.SpaceTypeAny, func(t *testing.T, _ string) *networkSpace {
-			return newNetworkSpace(t, network, account, space.SpaceTypeAny, "")
+			return network.newSpace(t, account, space.SpaceTypeAny, "")
 		}},
 		{space.SpaceTypeOrganization, func(t *testing.T, _ string) *networkSpace {
-			return newNetworkSpace(t, network, account, space.SpaceTypeOrganization, "")
+			return network.newSpace(t, account, space.SpaceTypeOrganization, "")
 		}},
 		{"derived", func(t *testing.T, row string) *networkSpace {
 			payload, err := spacepayloads.StoragePayloadForSpaceDeriveV1(spacepayloads.SpaceDerivePayload{
@@ -3107,7 +3117,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 				}
 				track(t, row, own)
 				coord.put(own.id, coordSpace{owned: true})
-				taken := serveAcl(t, net, coord, own, false)
+				taken := model.serveAcl(t, own, false)
 				net.nodes.serveHeaders(own.storage.SpaceHeaderWithId)
 
 				require.ErrorIs(t, spaces.DeleteChild(ctx, own.id), space.ErrNotChildSpace)
@@ -3135,12 +3145,12 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 		t.Run("handed to the account, the coordinator's record stale, "+row, func(t *testing.T) {
 			previous, err := accountdata.NewRandom()
 			require.NoError(t, err)
-			handed := newNetworkSpace(t, network, previous, space.SpaceTypeOrganization, "")
+			handed := network.newSpace(t, previous, space.SpaceTypeOrganization, "")
 			member := handed.addMember(t, list.AclPermissionsWriter).Account()
 			handed.handTo(t, account.SignKey.GetPublic())
 			track(t, row, handed)
 			coord.put(handed.id, coordSpace{})
-			taken := serveAcl(t, net, coord, handed, false)
+			taken := model.serveAcl(t, handed, false)
 			net.nodes.serveHeaders(handed.storage.SpaceHeaderWithId)
 
 			require.ErrorIs(t, spaces.ChangeChildOwner(ctx, handed.id, member, space.PermissionAdmin), space.ErrNotChildSpace)
@@ -3158,10 +3168,10 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 	t.Run("handed to the account after the ACL is read", func(t *testing.T) {
 		previous, err := accountdata.NewRandom()
 		require.NoError(t, err)
-		handed := newNetworkSpace(t, network, previous, space.SpaceTypeOrganization, "")
+		handed := network.newSpace(t, previous, space.SpaceTypeOrganization, "")
 		member := handed.addMember(t, list.AclPermissionsWriter).Account()
 		coord.put(handed.id, coordSpace{})
-		taken := serveAcl(t, net, coord, handed, false)
+		taken := model.serveAcl(t, handed, false)
 		net.nodes.serveHeaders(handed.storage.SpaceHeaderWithId)
 		net.nodes.set(func() {
 			read := net.nodes.get
@@ -3189,7 +3199,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 			coord.put(deleted.id, child)
 			net.nodes.serveHeaders(handed.storage.SpaceHeaderWithId, deleted.storage.SpaceHeaderWithId)
 
-			taken := serveAcl(t, net, coord, handed, true)
+			taken := model.serveAcl(t, handed, true)
 			require.NoError(t, spaces.ChangeChildOwner(ctx, handed.id, member, space.PermissionAdmin))
 			assert.Equal(t, 1, *taken)
 			require.NoError(t, spaces.DeleteChild(ctx, deleted.id))
@@ -3208,7 +3218,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 		own := ownChild(t)
 		member := own.addMember(t, list.AclPermissionsWriter).Account()
 		coord.put(own.id, child)
-		taken := serveAcl(t, net, coord, own, true)
+		taken := model.serveAcl(t, own, true)
 		both := func(want error) {
 			t.Helper()
 			require.ErrorIs(t, spaces.DeleteChild(ctx, own.id), want)
@@ -3243,7 +3253,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 		}{
 			{"own child", ownChild, child},
 			{"own top-level space", func(t *testing.T) *networkSpace {
-				return newNetworkSpace(t, network, account, space.SpaceTypeAny, "")
+				return network.newSpace(t, account, space.SpaceTypeAny, "")
 			}, coordSpace{owned: true}},
 		} {
 			for _, row := range rows {
@@ -3254,7 +3264,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 					held := own.coord
 					held.status = status
 					coord.put(sp.id, held)
-					taken := serveAcl(t, net, coord, sp, own.coord.parentOwned)
+					taken := model.serveAcl(t, sp, own.coord.parentOwned)
 					net.nodes.answerHeaders(noHeader)
 
 					require.ErrorIs(t, spaces.ChangeChildOwner(ctx, sp.id, member, space.PermissionAdmin), space.ErrSpaceDeleted)
@@ -3297,7 +3307,8 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 func TestSDK_DeleteChild_AndChangeChildOwner_SpaceOfAnotherAccountWithNoTypedRow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	net, coord, network, sdk := openOnCoordinatorModel(t, ctx)
+	model := openOnCoordinatorModel(t, ctx)
+	net, coord, network, sdk := model.net, model.coord, model.network, model.sdk
 	net.nodes.answerHeaders(func(string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
 		t.Error("a header was read")
 		return nil, spacesyncproto.ErrSpaceMissing
@@ -3316,7 +3327,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_SpaceOfAnotherAccountWithNoTypedRow
 		child := newForeignChild(t, network, parent.Id())
 		member := child.addMember(t, list.AclPermissionsWriter).Account()
 		coord.put(child.id, childOfOwn)
-		taken := serveAcl(t, net, coord, child, true)
+		taken := model.serveAcl(t, child, true)
 
 		require.NoError(t, spaces.ChangeChildOwner(ctx, child.id, member, space.PermissionAdmin))
 		assert.Equal(t, 1, *taken)
@@ -3338,7 +3349,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_SpaceOfAnotherAccountWithNoTypedRow
 			inDeletion := childOfOwn
 			inDeletion.status = pending
 			coord.put(child.id, inDeletion)
-			taken := serveAcl(t, net, coord, child, true)
+			taken := model.serveAcl(t, child, true)
 
 			require.NoError(t, spaces.DeleteChild(ctx, child.id))
 			assert.True(t, coord.get(child.id).byParentOwner, "the deletion is the one of the Owner of the parent")
@@ -3367,10 +3378,10 @@ func TestSDK_DeleteChild_AndChangeChildOwner_SpaceOfAnotherAccountWithNoTypedRow
 	t.Run("top-level space", func(t *testing.T) {
 		owner, err := accountdata.NewRandom()
 		require.NoError(t, err)
-		foreign := newNetworkSpace(t, network, owner, space.SpaceTypeOrganization, "")
+		foreign := network.newSpace(t, owner, space.SpaceTypeOrganization, "")
 		member := foreign.addMember(t, list.AclPermissionsWriter).Account()
 		coord.put(foreign.id, coordSpace{})
-		taken := serveAcl(t, net, coord, foreign, false)
+		taken := model.serveAcl(t, foreign, false)
 
 		err = spaces.DeleteChild(ctx, foreign.id)
 		require.ErrorIs(t, err, space.ErrNotChildSpace)
@@ -3420,7 +3431,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_SpaceOfAnotherAccountWithNoTypedRow
 		require.NoError(t, err)
 		oneToOne := networkSpaceOf(network, account, payload)
 		coord.put(oneToOne.id, coordSpace{owned: true, oneToOne: true})
-		taken := serveAcl(t, net, coord, oneToOne, false)
+		taken := model.serveAcl(t, oneToOne, false)
 
 		require.ErrorIs(t, spaces.DeleteChild(ctx, oneToOne.id), coordinatorproto.ErrUnexpected)
 		require.Error(t, spaces.ChangeChildOwner(ctx, oneToOne.id, peer.SignKey.GetPublic().Account(), space.PermissionAdmin))
@@ -3438,12 +3449,13 @@ func TestSDK_DeleteChild_AndChangeChildOwner_SpaceOfAnotherAccountWithNoTypedRow
 func TestSDK_ChildCalls_ChildOnNoNode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	net, coord, network, sdk := openOnCoordinatorModel(t, ctx)
+	model := openOnCoordinatorModel(t, ctx)
+	net, coord, network, sdk := model.net, model.coord, model.network, model.sdk
 	spaces := sdk.Spaces()
 	account := sdk.app.AccountKeys()
 	another, err := accountdata.NewRandom()
 	require.NoError(t, err)
-	parent := newNetworkSpace(t, network, account, space.SpaceTypeOrganization, "")
+	parent := network.newSpace(t, account, space.SpaceTypeOrganization, "")
 
 	for _, tc := range []struct {
 		name  string
@@ -3453,10 +3465,10 @@ func TestSDK_ChildCalls_ChildOnNoNode(t *testing.T) {
 		{"the account's own child", account},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			child := newNetworkSpace(t, network, tc.owner, space.SpaceTypeOrganizationSpace, parent.id)
+			child := network.newSpace(t, tc.owner, space.SpaceTypeOrganizationSpace, parent.id)
 			member := child.addMember(t, list.AclPermissionsWriter).Account()
 			coord.put(child.id, coordSpace{owned: tc.owner == account, parent: true, parentOwned: true})
-			taken := serveAcl(t, net, coord, child, true)
+			taken := model.serveAcl(t, child, true)
 
 			net.nodes.serveHeaders()
 			_, _, err := spaces.ChildMembers(ctx, child.id)
@@ -3913,7 +3925,7 @@ func TestSDK_ChildSpace_AdminAddsMembersWithoutMakeShareable(t *testing.T) {
 	parent := foreignSpaceA
 	require.NoError(t, spaces.Track(ctx, parent))
 	child := newForeignChild(t, network, parent)
-	acl := child.heldBy(t, ctx, sdk, parent, list.AclPermissionsAdmin)
+	acl := child.heldBy(t, ctx, sdk, parent)
 	child.serve(t, &net.nodes, func(*consensusproto.RawRecord) error { return nil })
 	sp, err := spaces.Get(ctx, child.id)
 	require.NoError(t, err)
@@ -3972,7 +3984,7 @@ func TestSDK_Sharing_ContextEndedBeforeTheCall(t *testing.T) {
 		parent := foreignSpaceA
 		require.NoError(t, spaces.Track(ctx, parent))
 		child := newForeignChild(t, network, parent)
-		child.heldBy(t, ctx, sdk, parent, list.AclPermissionsAdmin)
+		child.heldBy(t, ctx, sdk, parent)
 		child.serve(t, &net.nodes, func(*consensusproto.RawRecord) error {
 			posted.Add(1)
 			return nil
@@ -4024,7 +4036,7 @@ func rotationAfterRestartWithoutGet(t *testing.T, rowParent string) {
 	parent := foreignSpaceA
 	require.NoError(t, sdk.Spaces().Track(ctx, parent))
 	child := newForeignChild(t, network, parent)
-	acl := child.heldBy(t, ctx, sdk, rowParent, list.AclPermissionsAdmin)
+	acl := child.heldBy(t, ctx, sdk, rowParent)
 	member := child.addMember(t, list.AclPermissionsWriter)
 	parentAdmin, err := accountdata.NewRandom()
 	require.NoError(t, err)

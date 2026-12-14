@@ -76,9 +76,9 @@ func (f *fakeLimits) storage(ctx context.Context) (uint64, uint64, error) {
 	return f.limitBytes, f.usageBytes, f.storageErr
 }
 
-func (f *fakeLimits) spaces(ctx context.Context) (uint32, uint32, error) {
+func (f *fakeLimits) spaces(ctx context.Context) (shared, children uint32, err error) {
 	f.set(func(f *fakeLimits) { f.sharedCalls++ })
-	if err := f.block(ctx); err != nil {
+	if err = f.block(ctx); err != nil {
 		return 0, 0, err
 	}
 	f.mu.Lock()

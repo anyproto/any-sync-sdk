@@ -39,8 +39,8 @@ func childSpacesDeleteParent(t *testing.T, net *childNet) {
 	addMembers(t, ctx, withOthers, grant{writer, space.PermissionWriter})
 	ownChild := owner.createChild(t, ctx, withOwn.Id(), "Owner's child")
 	othersChild := writer.createChild(t, ctx, withOthers.Id(), "Writer's child")
-	waitSigned(t, ctx, owner, withOwn.Id(), ownChild.Id())
-	waitSigned(t, ctx, owner, withOthers.Id(), othersChild.Id())
+	owner.waitSigned(t, ctx, withOwn.Id(), ownChild.Id())
+	owner.waitSigned(t, ctx, withOthers.Id(), othersChild.Id())
 
 	unchanged := func(t *testing.T, p space.Space) {
 		t.Helper()
@@ -69,7 +69,7 @@ func childSpacesDeleteParent(t *testing.T, net *childNet) {
 	// The deletion of the owner's child going final marks a deletion
 	// pass of the coordinator: the next one is a pass interval away.
 	require.NoError(t, owner.spaces().DeleteChild(ctx, ownChild.Id()))
-	waitDeletionFinal(t, ctx, owner, withOwn.Id(), ownChild.Id())
+	owner.waitDeletionFinal(t, ctx, withOwn.Id(), ownChild.Id())
 
 	t.Run("ChildDeletionNotFinal", func(t *testing.T) {
 		require.NoError(t, owner.spaces().DeleteChild(ctx, othersChild.Id()))
@@ -85,7 +85,7 @@ func childSpacesDeleteParent(t *testing.T, net *childNet) {
 		unchanged(t, withOthers)
 	})
 
-	waitDeletionFinal(t, ctx, owner, withOthers.Id(), othersChild.Id())
+	owner.waitDeletionFinal(t, ctx, withOthers.Id(), othersChild.Id())
 	for _, p := range []space.Space{withOwn, withOthers} {
 		row, _ := owner.row(ctx, p.Id())
 		if row.Status != space.StatusDeleted {
@@ -95,9 +95,9 @@ func childSpacesDeleteParent(t *testing.T, net *childNet) {
 		assert.Equal(t, space.StatusDeleted, row.Status)
 		assert.Equal(t, space.RefusalNone, row.Refusal)
 		assert.NotEqual(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, net.coordinatorStatus(t, ctx, owner, p.Id()))
-		writer.waitRow(t, ctx, p.Id(), "the member sees the parent go", func(si space.SpaceInfo) bool {
+		writer.waitRow(t, ctx, p.Id(), rowIs{"the member sees the parent go", func(si space.SpaceInfo) bool {
 			return si.Status == space.StatusDeleted
-		})
+		}})
 		_, err := owner.spaces().Children(ctx, p.Id())
 		assert.ErrorIs(t, err, space.ErrSpaceDeleted, "Children of the deleted %s", p.Info().Name)
 	}
@@ -116,13 +116,13 @@ func childSpacesDeleteParentOffline(t *testing.T, net *childNet) {
 	stop := startTCPProxies(t, routes)
 	// Registered before the devices: they close while the proxies run.
 	t.Cleanup(func() { stop() })
-	owner := net.open(t, ctx, "owner behind proxies", newFixedSeedProvider(t), proxied)
+	owner := net.open(t, ctx, &device{name: "owner behind proxies", prov: newFixedSeedProvider(t), conf: proxied})
 	writer := net.account(t, ctx, "writer")
 
 	parent := owner.createOrganization(t, ctx, "Parent")
 	addMembers(t, ctx, parent, grant{writer, space.PermissionWriter})
 	child := writer.createChild(t, ctx, parent.Id(), "Writer's child")
-	waitSigned(t, ctx, owner, parent.Id(), child.Id())
+	owner.waitSigned(t, ctx, parent.Id(), child.Id())
 
 	unchanged := func(why string) {
 		t.Helper()
@@ -149,15 +149,15 @@ func childSpacesDeleteParentOffline(t *testing.T, net *childNet) {
 	assert.Equal(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, net.coordinatorStatus(t, ctx, owner, parent.Id()))
 
 	require.NoError(t, owner.spaces().DeleteChild(ctx, child.Id()))
-	waitDeletionFinal(t, ctx, owner, parent.Id(), child.Id())
+	owner.waitDeletionFinal(t, ctx, parent.Id(), child.Id())
 	require.NoError(t, owner.spaces().Delete(ctx, parent.Id()))
 	row, _ := owner.row(ctx, parent.Id())
 	assert.Equal(t, space.StatusDeleted, row.Status)
 	assert.Equal(t, space.RefusalNone, row.Refusal)
 	assert.NotEqual(t, coordinatorproto.SpaceStatus_SpaceStatusCreated, net.coordinatorStatus(t, ctx, owner, parent.Id()))
-	writer.waitRow(t, ctx, parent.Id(), "the member sees the parent go", func(si space.SpaceInfo) bool {
+	writer.waitRow(t, ctx, parent.Id(), rowIs{"the member sees the parent go", func(si space.SpaceInfo) bool {
 		return si.Status == space.StatusDeleted
-	})
+	}})
 }
 
 // childSpacesDeletedParent: the Owner deletes an organization on the
@@ -176,13 +176,13 @@ func childSpacesDeletedParent(t *testing.T, net *childNet) {
 	// Registered before the devices: they close while the proxies run.
 	t.Cleanup(func() { stop() })
 	owner := net.account(t, ctx, "owner")
-	member := net.open(t, ctx, "member behind proxies", newFixedSeedProvider(t), proxied)
+	member := net.open(t, ctx, &device{name: "member behind proxies", prov: newFixedSeedProvider(t), conf: proxied})
 
 	parent := owner.createOrganization(t, ctx, "Parent")
 	addMembers(t, ctx, parent, grant{member, space.PermissionWriter})
-	member.waitRow(t, ctx, parent.Id(), "the member's role reaches its row", func(si space.SpaceInfo) bool {
+	member.waitRow(t, ctx, parent.Id(), rowIs{"the member's role reaches its row", func(si space.SpaceInfo) bool {
 		return si.OwnRole == space.PermissionWriter
-	})
+	}})
 
 	// The member goes offline, and the Owner deletes the organization.
 	stop()
@@ -199,9 +199,9 @@ func childSpacesDeletedParent(t *testing.T, net *childNet) {
 
 	// Back online, the coordinator answers the sign of the child.
 	stop = startTCPProxies(t, routes)
-	refused := member.waitRow(t, ctx, child.Id(), "the coordinator's answer reaches the child's row", func(si space.SpaceInfo) bool {
+	refused := member.waitRow(t, ctx, child.Id(), rowIs{"the coordinator's answer reaches the child's row", func(si space.SpaceInfo) bool {
 		return si.Refusal != space.RefusalNone
-	})
+	}})
 	assert.Equal(t, space.RefusalParentDeleted, refused.Refusal)
 	assert.Equal(t, space.StatusActive, refused.Status, "a refused child stays an active space")
 	assert.True(t, readsNote(ctx, child, note, "written under a deleted parent"), "and stays usable")

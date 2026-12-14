@@ -45,9 +45,9 @@ func childSpacesCreateAndLimit(t *testing.T, net *childNet) {
 	ownersChild := owner.createChild(t, ctx, parent1.Id(), "Owner's child")
 	adminsChild := admin.createChild(t, ctx, parent1.Id(), "Admin's child")
 	writersChild := writer.createChild(t, ctx, parent2.Id(), "Writer's child")
-	waitSigned(t, ctx, owner, parent1.Id(), ownersChild.Id())
-	waitSigned(t, ctx, owner, parent1.Id(), adminsChild.Id())
-	waitSigned(t, ctx, owner, parent2.Id(), writersChild.Id())
+	owner.waitSigned(t, ctx, parent1.Id(), ownersChild.Id())
+	owner.waitSigned(t, ctx, parent1.Id(), adminsChild.Id())
+	owner.waitSigned(t, ctx, parent2.Id(), writersChild.Id())
 	for _, c := range []struct {
 		by     *device
 		parent string
@@ -84,32 +84,32 @@ func childSpacesCreateAndLimit(t *testing.T, net *childNet) {
 
 	// The owner's child on its second device, and on a member added to it.
 	note := writeNote(t, ctx, ownersChild, "written by the owner")
-	rowB := ownerB.waitRow(t, ctx, ownersChild.Id(), "the child reaches the second device", func(si space.SpaceInfo) bool {
+	rowB := ownerB.waitRow(t, ctx, ownersChild.Id(), rowIs{"the child reaches the second device", func(si space.SpaceInfo) bool {
 		return si.Status == space.StatusActive
-	})
+	}})
 	assert.Equal(t, parent1.Id(), rowB.ParentSpaceId, "second device: ParentSpaceId")
-	waitNote(t, ctx, ownerB.name, ownerB.get(t, ctx, ownersChild.Id()), note, "written by the owner")
+	handle{ownerB.name, ownerB.get(t, ctx, ownersChild.Id())}.waitNote(t, ctx, written{note, "written by the owner"})
 
 	readerChild := addMembers(t, ctx, ownersChild, grant{reader, space.PermissionWriter})[0]
-	waitNote(t, ctx, reader.name, readerChild, note, "written by the owner")
-	joined := reader.waitRow(t, ctx, ownersChild.Id(), "the joined child names its parent", func(si space.SpaceInfo) bool {
+	handle{reader.name, readerChild}.waitNote(t, ctx, written{note, "written by the owner"})
+	joined := reader.waitRow(t, ctx, ownersChild.Id(), rowIs{"the joined child names its parent", func(si space.SpaceInfo) bool {
 		return si.ParentSpaceId != ""
-	})
+	}})
 	assert.Equal(t, parent1.Id(), joined.ParentSpaceId, "joiner: ParentSpaceId")
 
 	// A Reader of the parent creates no child once its row of the
 	// parent shows the role.
-	reader.waitRow(t, ctx, parent1.Id(), "the reader's role reaches its row", func(si space.SpaceInfo) bool {
+	reader.waitRow(t, ctx, parent1.Id(), rowIs{"the reader's role reaches its row", func(si space.SpaceInfo) bool {
 		return si.OwnRole == space.PermissionReader
-	})
+	}})
 	_, err = reader.spaces().CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: parent1.Id(), Name: "Reader's child"})
 	assert.ErrorIs(t, err, space.ErrParentPermissionDenied, "CreateChild of a Reader")
 
 	// The limit is full: the owner's next child is refused.
 	over := owner.createChild(t, ctx, parent2.Id(), "Over the limit")
-	refused := owner.waitRow(t, ctx, over.Id(), "the child over the limit is refused", func(si space.SpaceInfo) bool {
+	refused := owner.waitRow(t, ctx, over.Id(), rowIs{"the child over the limit is refused", func(si space.SpaceInfo) bool {
 		return si.Refusal != space.RefusalNone
-	})
+	}})
 	assert.Equal(t, space.RefusalChildLimitReached, refused.Refusal)
 	assert.Equal(t, space.StatusActive, refused.Status, "a refused child stays an active space")
 	assert.ErrorIs(t, owner.spaces().RetryPush(ctx, over.Id()), space.ErrChildSpacesLimitReached)
@@ -131,9 +131,9 @@ func childSpacesCreateAndLimit(t *testing.T, net *childNet) {
 	assert.ErrorIs(t, err, space.ErrNoGuestRole, "a child has no guest key, refused or not")
 
 	// The reason reaches the creator's second device, which holds no copy.
-	onB := ownerB.waitRow(t, ctx, over.Id(), "the refusal reaches the second device", func(si space.SpaceInfo) bool {
+	onB := ownerB.waitRow(t, ctx, over.Id(), rowIs{"the refusal reaches the second device", func(si space.SpaceInfo) bool {
 		return si.Refusal == space.RefusalChildLimitReached
-	})
+	}})
 	assert.Equal(t, parent2.Id(), onB.ParentSpaceId)
 	assert.ErrorIs(t, ownerB.spaces().RetryPush(ctx, over.Id()), space.ErrSpaceNotStored)
 	assert.ErrorIs(t, owner.spaces().RetryPush(ctx, parent1.Id()), space.ErrNotChildSpace)
@@ -146,7 +146,7 @@ func childSpacesCreateAndLimit(t *testing.T, net *childNet) {
 		own = append(own, writer.createChild(t, ctx, writersParent.Id(), name))
 	}
 	for _, c := range own {
-		waitSigned(t, ctx, writer, writersParent.Id(), c.Id())
+		writer.waitSigned(t, ctx, writersParent.Id(), c.Id())
 		row, _ := writer.row(ctx, c.Id())
 		assert.Equal(t, space.RefusalNone, row.Refusal, "the writer's own child %s", c.Info().Name)
 	}
@@ -154,15 +154,15 @@ func childSpacesCreateAndLimit(t *testing.T, net *childNet) {
 	// A place frees up once a child's deletion is final: the Writer
 	// deletes the child it owns.
 	require.NoError(t, writer.spaces().Delete(ctx, writersChild.Id()))
-	waitDeletionFinal(t, ctx, owner, parent2.Id(), writersChild.Id())
+	owner.waitDeletionFinal(t, ctx, parent2.Id(), writersChild.Id())
 	require.NoError(t, owner.spaces().RetryPush(ctx, over.Id()), "RetryPush once a place is free")
 	cleared, _ := owner.row(ctx, over.Id())
 	assert.Equal(t, space.RefusalNone, cleared.Refusal, "the refusal clears when the child is signed")
-	waitSigned(t, ctx, owner, parent2.Id(), over.Id())
-	ownerB.waitRow(t, ctx, over.Id(), "the cleared refusal reaches the second device", func(si space.SpaceInfo) bool {
+	owner.waitSigned(t, ctx, parent2.Id(), over.Id())
+	ownerB.waitRow(t, ctx, over.Id(), rowIs{"the cleared refusal reaches the second device", func(si space.SpaceInfo) bool {
 		return si.Refusal == space.RefusalNone
-	})
-	waitNote(t, ctx, ownerB.name, ownerB.get(t, ctx, over.Id()), overNote, "written while refused")
+	}})
+	handle{ownerB.name, ownerB.get(t, ctx, over.Id())}.waitNote(t, ctx, written{overNote, "written while refused"})
 }
 
 // childSpacesRefusedChildDeletedElsewhere: a refused child that another
@@ -182,31 +182,31 @@ func childSpacesRefusedChildDeletedElsewhere(t *testing.T, net *childNet) {
 	addMembers(t, ctx, parent, grant{member, space.PermissionReader})
 
 	maker := net.device(t, ctx, member, "creator's second device")
-	maker.waitRow(t, ctx, parent.Id(), "the parent reaches the second device", func(si space.SpaceInfo) bool {
+	maker.waitRow(t, ctx, parent.Id(), rowIs{"the parent reaches the second device", func(si space.SpaceInfo) bool {
 		return si.Status == space.StatusActive
-	})
+	}})
 	child := maker.createChild(t, ctx, parent.Id(), "Reader's child")
-	refused := maker.waitRow(t, ctx, child.Id(), "the reader's child is refused", func(si space.SpaceInfo) bool {
+	refused := maker.waitRow(t, ctx, child.Id(), rowIs{"the reader's child is refused", func(si space.SpaceInfo) bool {
 		return si.Refusal != space.RefusalNone
-	})
+	}})
 	require.Equal(t, space.RefusalParentPermissionDenied, refused.Refusal)
 
-	member.waitRow(t, ctx, child.Id(), "the refusal reaches the first device", func(si space.SpaceInfo) bool {
+	member.waitRow(t, ctx, child.Id(), rowIs{"the refusal reaches the first device", func(si space.SpaceInfo) bool {
 		return si.Refusal == space.RefusalParentPermissionDenied
-	})
+	}})
 	require.NoError(t, member.spaces().Delete(ctx, child.Id()), "the first device deletes the child")
-	maker.waitRow(t, ctx, child.Id(), "the delete reaches the device that created the child", func(si space.SpaceInfo) bool {
+	maker.waitRow(t, ctx, child.Id(), rowIs{"the delete reaches the device that created the child", func(si space.SpaceInfo) bool {
 		return si.Status == space.StatusDeleted
-	})
+	}})
 
 	// The cause of the refusal goes: the creator becomes a Writer, and
 	// the coordinator signs a child it creates now.
 	require.NoError(t, parent.ACL().ChangePermissions(ctx, []space.PermissionChange{
 		{Identity: member.id(), Permission: space.PermissionWriter},
 	}), "the owner promotes the creator")
-	member.waitRow(t, ctx, parent.Id(), "the new role reaches the first device's row", func(si space.SpaceInfo) bool {
+	member.waitRow(t, ctx, parent.Id(), rowIs{"the new role reaches the first device's row", func(si space.SpaceInfo) bool {
 		return si.OwnRole == space.PermissionWriter
-	})
+	}})
 	control := member.createChild(t, ctx, parent.Id(), "Writer's child")
 	require.True(t, waitFor(ctx, 60*time.Second, time.Second, func() bool {
 		return member.spaces().RetryPush(ctx, control.Id()) == nil
@@ -232,9 +232,9 @@ func childSpacesRefusedChildDeletedElsewhere(t *testing.T, net *childNet) {
 	// A deleted child holds no refusal, on the device that wrote it and
 	// on the one that deleted the child.
 	for _, d := range []*device{maker, member} {
-		row := d.waitRow(t, ctx, child.Id(), "the deleted child holds no refusal", func(si space.SpaceInfo) bool {
+		row := d.waitRow(t, ctx, child.Id(), rowIs{"the deleted child holds no refusal", func(si space.SpaceInfo) bool {
 			return si.Refusal == space.RefusalNone
-		})
+		}})
 		assert.Equal(t, space.StatusDeleted, row.Status, "%s: the child stays deleted", d.name)
 	}
 }
@@ -252,7 +252,7 @@ func childSpacesCreateOffline(t *testing.T, net *childNet) {
 	stop := startTCPProxies(t, routes)
 	// Registered before the devices: they close while the proxies run.
 	t.Cleanup(func() { stop() })
-	owner := net.open(t, ctx, "owner behind proxies", newFixedSeedProvider(t), proxied)
+	owner := net.open(t, ctx, &device{name: "owner behind proxies", prov: newFixedSeedProvider(t), conf: proxied})
 	ownerB := net.device(t, ctx, owner, "owner's second device")
 
 	parent := owner.createOrganization(t, ctx, "Online parent")
@@ -295,8 +295,8 @@ func childSpacesCreateOffline(t *testing.T, net *childNet) {
 
 	stop = startTCPProxies(t, routes)
 
-	waitSigned(t, ctx, ownerB, parent.Id(), child.Id())
-	waitSigned(t, ctx, ownerB, parent2.Id(), child2.Id())
+	ownerB.waitSigned(t, ctx, parent.Id(), child.Id())
+	ownerB.waitSigned(t, ctx, parent2.Id(), child2.Id())
 	for _, c := range []struct {
 		id, parent, note, text string
 	}{
@@ -304,11 +304,11 @@ func childSpacesCreateOffline(t *testing.T, net *childNet) {
 		{parent2.Id(), "", parent2Note, "written offline in the parent"},
 		{child2.Id(), parent2.Id(), child2Note, "written offline in its child"},
 	} {
-		row := ownerB.waitRow(t, ctx, c.id, "the space reaches the second device", func(si space.SpaceInfo) bool {
+		row := ownerB.waitRow(t, ctx, c.id, rowIs{"the space reaches the second device", func(si space.SpaceInfo) bool {
 			return si.Status == space.StatusActive
-		})
+		}})
 		assert.Equal(t, c.parent, row.ParentSpaceId, "ParentSpaceId of %s", c.id)
-		waitNote(t, ctx, ownerB.name, ownerB.get(t, ctx, c.id), c.note, c.text)
+		handle{ownerB.name, ownerB.get(t, ctx, c.id)}.waitNote(t, ctx, written{c.note, c.text})
 	}
 	for _, id := range []string{child.Id(), child2.Id()} {
 		row, _ := owner.row(ctx, id)
@@ -349,6 +349,6 @@ func childSpacesSharedSpacesLimitUntouched(t *testing.T, net *childNet) {
 		"the writer's shared-spaces limit is full")
 
 	child := writer.createChild(t, ctx, parent.Id(), "Writer's child")
-	waitSigned(t, ctx, owner, parent.Id(), child.Id())
+	owner.waitSigned(t, ctx, parent.Id(), child.Id())
 	require.NoError(t, share(child), "a child is shared outside the limit")
 }

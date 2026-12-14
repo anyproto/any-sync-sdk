@@ -127,20 +127,21 @@ type device struct {
 // account opens the first device of a new account.
 func (n *childNet) account(t *testing.T, ctx context.Context, name string) *device {
 	t.Helper()
-	return n.open(t, ctx, name, newFixedSeedProvider(t), n.yaml)
+	return n.open(t, ctx, &device{name: name, prov: newFixedSeedProvider(t), conf: n.yaml})
 }
 
 // device opens another device of the account of d.
 func (n *childNet) device(t *testing.T, ctx context.Context, d *device, name string) *device {
 	t.Helper()
-	return n.open(t, ctx, name, sameAccountFreshDevice(t, d.prov), n.yaml)
+	return n.open(t, ctx, &device{name: name, prov: sameAccountFreshDevice(t, d.prov), conf: n.yaml})
 }
 
-// open opens a device on the network file conf. Direct peers are off:
-// everything a device gets comes through the nodes.
-func (n *childNet) open(t *testing.T, ctx context.Context, name string, prov *fixedSeedProvider, conf []byte) *device {
+// open starts d, which names its account and its network file, in a
+// data dir of its own. Direct peers are off: everything a device gets
+// comes through the nodes.
+func (n *childNet) open(t *testing.T, ctx context.Context, d *device) *device {
 	t.Helper()
-	d := &device{name: name, prov: prov, dir: t.TempDir(), conf: conf}
+	d.dir = t.TempDir()
 	d.start(t, ctx)
 	t.Cleanup(func() { d.stop() })
 	return d
@@ -181,9 +182,21 @@ func (d *device) row(ctx context.Context, spaceId string) (space.SpaceInfo, bool
 	return space.SpaceInfo{}, false
 }
 
-// waitRow waits until d holds a row of spaceId that ok accepts, and
+// until is what a wait helper polls for: ok accepts the value, and
+// what names the awaited state in a failure.
+type until[T any] struct {
+	what string
+	ok   func(T) bool
+}
+
+type (
+	rowIs      = until[space.SpaceInfo]
+	membersAre = until[map[string]space.ChildMember]
+)
+
+// waitRow waits until d holds a row of spaceId that is.ok accepts, and
 // returns it. The space list is synced every few polls.
-func (d *device) waitRow(t *testing.T, ctx context.Context, spaceId, what string, ok func(space.SpaceInfo) bool) space.SpaceInfo {
+func (d *device) waitRow(t *testing.T, ctx context.Context, spaceId string, is rowIs) space.SpaceInfo {
 	t.Helper()
 	var (
 		last  space.SpaceInfo
@@ -196,9 +209,9 @@ func (d *device) waitRow(t *testing.T, ctx context.Context, spaceId, what string
 		}
 		polls++
 		last, found = d.row(ctx, spaceId)
-		return found && ok(last)
+		return found && is.ok(last)
 	}) {
-		t.Fatalf("%s: %s: space %s; row found=%v %+v", d.name, what, spaceId, found, last)
+		t.Fatalf("%s: %s: space %s; row found=%v %+v", d.name, is.what, spaceId, found, last)
 	}
 	return last
 }
@@ -274,16 +287,16 @@ func addMembers(t *testing.T, ctx context.Context, sp space.Space, grants ...gra
 // arrives, and returns d's handle of the space.
 func acceptInvite(t *testing.T, ctx context.Context, d *device, spaceId string) space.Space {
 	t.Helper()
-	d.waitRow(t, ctx, spaceId, "invite pending", func(si space.SpaceInfo) bool {
+	d.waitRow(t, ctx, spaceId, rowIs{"invite pending", func(si space.SpaceInfo) bool {
 		return si.Status == space.StatusInvitePending
-	})
+	}})
 	sp, err := d.spaces().AcceptInvite(ctx, spaceId)
 	if err != nil {
 		require.ErrorIs(t, err, space.ErrInviteAcceptPending, "%s: AcceptInvite", d.name)
 	}
-	d.waitRow(t, ctx, spaceId, "accepted", func(si space.SpaceInfo) bool {
+	d.waitRow(t, ctx, spaceId, rowIs{"accepted", func(si space.SpaceInfo) bool {
 		return si.Status == space.StatusActive
-	})
+	}})
 	if sp == nil {
 		sp = d.get(t, ctx, spaceId)
 	}
@@ -303,9 +316,9 @@ func children(t *testing.T, ctx context.Context, d *device, parentId string) map
 }
 
 // waitChildren waits until the coordinator's list of the children of
-// parentId, as it answers d, satisfies ok. An error, such as a parent
-// the coordinator does not know yet, is waited out too.
-func waitChildren(t *testing.T, ctx context.Context, d *device, parentId, what string, ok func(map[string]space.ChildStatus) bool) map[string]space.ChildStatus {
+// parentId, as it answers d, satisfies are.ok. An error, such as a
+// parent the coordinator does not know yet, is waited out too.
+func (d *device) waitChildren(t *testing.T, ctx context.Context, parentId string, are until[map[string]space.ChildStatus]) map[string]space.ChildStatus {
 	t.Helper()
 	var (
 		last    map[string]space.ChildStatus
@@ -320,32 +333,32 @@ func waitChildren(t *testing.T, ctx context.Context, d *device, parentId, what s
 		for _, c := range list {
 			last[c.Id] = c.Status
 		}
-		return ok(last)
+		return are.ok(last)
 	}) {
-		t.Fatalf("%s: %s: children of %s are %v, last error %v", d.name, what, parentId, last, lastErr)
+		t.Fatalf("%s: %s: children of %s are %v, last error %v", d.name, are.what, parentId, last, lastErr)
 	}
 	return last
 }
 
 // waitSigned waits until the coordinator lists childId as an active
-// child of parentId: it signed the child. asker is an Admin or the
-// Owner of the parent.
-func waitSigned(t *testing.T, ctx context.Context, asker *device, parentId, childId string) {
+// child of parentId: it signed the child. d is an Admin or the Owner
+// of the parent.
+func (d *device) waitSigned(t *testing.T, ctx context.Context, parentId, childId string) {
 	t.Helper()
-	waitChildren(t, ctx, asker, parentId, "child "+childId+" signed", func(m map[string]space.ChildStatus) bool {
+	d.waitChildren(t, ctx, parentId, until[map[string]space.ChildStatus]{"child " + childId + " signed", func(m map[string]space.ChildStatus) bool {
 		return m[childId] == space.ChildStatusActive
-	})
+	}})
 }
 
 // waitDeletionFinal waits until the coordinator no longer lists childId
 // under parentId: its deletion is final and it stops counting as a
-// child. asker is an Admin or the Owner of the parent.
-func waitDeletionFinal(t *testing.T, ctx context.Context, asker *device, parentId, childId string) {
+// child. d is an Admin or the Owner of the parent.
+func (d *device) waitDeletionFinal(t *testing.T, ctx context.Context, parentId, childId string) {
 	t.Helper()
-	waitChildren(t, ctx, asker, parentId, "deletion of "+childId+" final", func(m map[string]space.ChildStatus) bool {
+	d.waitChildren(t, ctx, parentId, until[map[string]space.ChildStatus]{"deletion of " + childId + " final", func(m map[string]space.ChildStatus) bool {
 		_, listed := m[childId]
 		return !listed
-	})
+	}})
 }
 
 // childMembers lists the accounts of childId as the nodes serve its ACL
@@ -362,8 +375,8 @@ func childMembers(t *testing.T, ctx context.Context, d *device, childId string) 
 }
 
 // waitChildMembers waits until the ACL of childId, as the nodes serve it
-// to d, satisfies ok.
-func waitChildMembers(t *testing.T, ctx context.Context, d *device, childId, what string, ok func(map[string]space.ChildMember) bool) {
+// to d, satisfies are.ok.
+func (d *device) waitChildMembers(t *testing.T, ctx context.Context, childId string, are membersAre) {
 	t.Helper()
 	var (
 		last    = map[string]space.ChildMember{}
@@ -378,9 +391,9 @@ func waitChildMembers(t *testing.T, ctx context.Context, d *device, childId, wha
 		for _, m := range list {
 			last[m.Identity] = m
 		}
-		return ok(last)
+		return are.ok(last)
 	}) {
-		t.Fatalf("%s: %s: members of %s are %+v, last error %v", d.name, what, childId, last, lastErr)
+		t.Fatalf("%s: %s: members of %s are %+v, last error %v", d.name, are.what, childId, last, lastErr)
 	}
 }
 
@@ -407,49 +420,58 @@ func readsNote(ctx context.Context, sp space.Space, id, text string) bool {
 	return err == nil && info.Name == text
 }
 
-// waitNote waits until sp holds the note id with its text.
-func waitNote(t *testing.T, ctx context.Context, who string, sp space.Space, id, text string) {
+// written is a note in a space: its id and its text.
+type written struct{ id, text string }
+
+// handle is a space as the device named who holds it.
+type handle struct {
+	who string
+	sp  space.Space
+}
+
+// waitNote waits until the space holds the note n with its text.
+func (h handle) waitNote(t *testing.T, ctx context.Context, n written) {
 	t.Helper()
 	if !waitFor(ctx, 90*time.Second, time.Second, func() bool {
-		_ = sp.SyncHeads(ctx)
-		return readsNote(ctx, sp, id, text)
+		_ = h.sp.SyncHeads(ctx)
+		return readsNote(ctx, h.sp, n.id, n.text)
 	}) {
-		t.Fatalf("%s never read %q in %s", who, text, sp.Id())
+		t.Fatalf("%s never read %q in %s", h.who, n.text, h.sp.Id())
 	}
 }
 
-// neverNote checks for a while that sp does not hold the note id
+// neverNote checks for a while that the space does not hold the note n
 // decrypted.
-func neverNote(t *testing.T, ctx context.Context, who string, sp space.Space, id, text string, within time.Duration) {
+func (h handle) neverNote(t *testing.T, ctx context.Context, n written, within time.Duration) {
 	t.Helper()
 	if waitFor(ctx, within, time.Second, func() bool {
-		_ = sp.SyncHeads(ctx)
-		return readsNote(ctx, sp, id, text)
+		_ = h.sp.SyncHeads(ctx)
+		return readsNote(ctx, h.sp, n.id, n.text)
 	}) {
-		t.Fatalf("%s read %q in %s", who, text, sp.Id())
+		t.Fatalf("%s read %q in %s", h.who, n.text, h.sp.Id())
 	}
 }
 
-// waitRotationPending waits until sp's ACL on the device of who reads
+// waitRotationPending waits until the space's ACL on the device reads
 // a pending rotation equal to want.
-func waitRotationPending(t *testing.T, ctx context.Context, who string, sp space.Space, want bool) {
+func (h handle) waitRotationPending(t *testing.T, ctx context.Context, want bool) {
 	t.Helper()
 	var (
 		last bool
 		err  error
 	)
 	if !waitFor(ctx, 90*time.Second, 250*time.Millisecond, func() bool {
-		_ = sp.SyncHeads(ctx)
-		last, err = sp.ACL().RotationPending(ctx)
+		_ = h.sp.SyncHeads(ctx)
+		last, err = h.sp.ACL().RotationPending(ctx)
 		return err == nil && last == want
 	}) {
-		t.Fatalf("%s: RotationPending of %s never read %v: last %v, %v", who, sp.Id(), want, last, err)
+		t.Fatalf("%s: RotationPending of %s never read %v: last %v, %v", h.who, h.sp.Id(), want, last, err)
 	}
 }
 
 // waitChildRotationPending waits until the pending rotation of childId,
 // as the nodes serve its ACL to d from the parent's side, reads want.
-func waitChildRotationPending(t *testing.T, ctx context.Context, d *device, childId string, want bool) {
+func (d *device) waitChildRotationPending(t *testing.T, ctx context.Context, childId string, want bool) {
 	t.Helper()
 	var (
 		last bool

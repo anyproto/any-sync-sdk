@@ -104,7 +104,7 @@ func (n networkLimits) storage(ctx context.Context) (uint64, uint64, error) {
 	return quota.GetAccountLimitBytes(), quota.GetAccountUsageBytes(), nil
 }
 
-func (n networkLimits) spaces(ctx context.Context) (uint32, uint32, error) {
+func (n networkLimits) spaces(ctx context.Context) (shared, children uint32, err error) {
 	return n.app.SpacesLimits(ctx)
 }
 

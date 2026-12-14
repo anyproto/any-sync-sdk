@@ -563,13 +563,13 @@ func (n *headerNodes) SpaceHeader(_ context.Context, spaceId string) (*spacesync
 
 // waitFixture is a signFixture whose parents the account owns, over
 // nodes the test fills.
-func waitFixture() (*signFixture, *headerNodes, *[][]string) {
-	f := newSignFixture()
+func waitFixture() (f *signFixture, nodes *headerNodes, kicked *[][]string) {
+	f = newSignFixture()
 	own := func(string) bool { return true }
 	f.own.Store(&own)
-	nodes := &headerNodes{held: map[string]bool{}}
+	nodes = &headerNodes{held: map[string]bool{}}
 	f.nodes = nodes
-	kicked := new([][]string)
+	kicked = new([][]string)
 	f.kick = func(spaceIds []string) { *kicked = append(*kicked, spaceIds) }
 	return f, nodes, kicked
 }

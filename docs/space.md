@@ -114,7 +114,9 @@ type AclSpaceClient interface {
   `AddAccounts` and `CreateGuestKey` wait for the first push of a space
   the coordinator does not know yet, and return `ErrSpaceUnknown` when
   it does not land in time or the caller's context ends first; nothing
-  is published then. The context bounds that wait and nothing after it:
+  is published then. A context that ended before the call returns its
+  error, whatever the caller's role, and nothing is published. The
+  context bounds that wait and nothing after it:
   the caller's deadline does not cut the call once the wait is over.
   The requests that follow have one minute in all and end when the SDK
   closes; each request that publishes has 30 seconds of it at most. A

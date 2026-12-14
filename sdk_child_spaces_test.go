@@ -3836,6 +3836,67 @@ func TestSDK_ChildSpace_AdminAddsMembersWithoutMakeShareable(t *testing.T) {
 	acl.RUnlock()
 }
 
+// A context that ended before a sharing call publishes nothing,
+// whatever the caller's role: an Admin, for whom no space is made
+// shareable, and the Owner get the context's error, and no record
+// reaches the nodes.
+func TestSDK_Sharing_ContextEndedBeforeTheCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	net := installFakeNetwork(t)
+	var makeShareable, posted atomic.Int32
+	net.coord.shareable = func(string) error {
+		makeShareable.Add(1)
+		return nil
+	}
+	dataDir := t.TempDir()
+	cfg := childTestConfig(t, dataDir)
+	network := newTestNetworkKey(t, &cfg)
+	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+	spaces := sdk.Spaces()
+	ended, end := context.WithCancel(ctx)
+	end()
+	shares := func(t *testing.T, sp space.Space) {
+		err := sp.ACL().AddAccounts(ended, []space.MemberAdd{{Identity: randomIdentity(t), Permission: space.PermissionWriter}})
+		require.ErrorIs(t, err, context.Canceled, "AddAccounts")
+		_, err = sp.ACL().CreateInvite(ended)
+		require.ErrorIs(t, err, context.Canceled, "CreateInvite")
+		assert.Zero(t, posted.Load(), "no record is published")
+		assert.Zero(t, makeShareable.Load(), "and the coordinator is not asked")
+	}
+
+	t.Run("an Admin", func(t *testing.T) {
+		parent := foreignSpaceA
+		require.NoError(t, spaces.Track(ctx, parent))
+		child := newForeignChild(t, network, parent)
+		child.heldBy(t, ctx, sdk, parent, list.AclPermissionsAdmin)
+		child.serve(t, &net.nodes, func(*consensusproto.RawRecord) error {
+			posted.Add(1)
+			return nil
+		})
+		sp, err := spaces.Get(ctx, child.id)
+		require.NoError(t, err)
+		shares(t, sp)
+	})
+
+	t.Run("the Owner", func(t *testing.T) {
+		net.nodes.set(func() {
+			net.nodes.add = func(_ string, rec *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+				posted.Add(1)
+				return network.accept(rec), nil
+			}
+		})
+		own, err := spaces.Create(ctx, space.CreateRequest{Name: "Own"})
+		require.NoError(t, err)
+		shares(t, own)
+		_, err = own.ACL().CreateGuestKey(ended)
+		require.Error(t, err, "CreateGuestKey")
+		assert.Zero(t, posted.Load())
+	})
+}
+
 // A device of an Admin of a child that starts with a rotation pending
 // ends it by itself: the boot pass loads the child and starts the
 // watcher that rotates, with no Get of the space. The row tells the

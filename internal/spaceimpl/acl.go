@@ -192,9 +192,13 @@ func isLogNotReady(err error) bool {
 // A child the coordinator refused to sign is on no node: once the
 // coordinator answers that it does not know the space, a refusal its
 // row holds is returned with no further wait. A wait that runs out,
-// or that the caller's context ends, returns space.ErrSpaceUnknown.
+// or that the caller's context ends, returns space.ErrSpaceUnknown. A
+// context that ended before the call returns its error for any role.
 func ensureShareable(ctx context.Context, s *spaceImpl) error {
 	const maxAttempts = 35
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("acl: %w", err)
+	}
 	if !s.localIdentityIsOwner(ctx) {
 		return nil
 	}

@@ -117,8 +117,10 @@ can still be admitted to a child or act on one.
    - the legalOwner's limit is not exceeded.
 4. The creator pushes the child with the receipt.
 
-Steps 1 and 2 work offline. The child exists on the network only after the
-push. A creator who loses the role before the first push is refused, and
+Steps 1 and 2 work offline. The sign registers the child: from then on it
+takes its place in the legalOwner's limit and in the list of children. Its
+ACL and its data are on the network only after the push. A creator who
+loses the role before the sign is refused, and
 the SDK creates nothing for an account whose own copy of the parent shows
 a role below Writer. A child of a parent that the same account created and
 that is not on the network yet waits for it and is sent after it, on
@@ -127,7 +129,8 @@ whichever device of the account the parent was created.
 Only the sign that registers a child is checked this way. A registered
 child is signed again without the parent checks, so a later change in the
 parent never turns a working child into a refused one. A child needs no
-step to become shareable.
+step to become shareable, and it stays shareable: the coordinator refuses
+to make a child unshareable.
 
 An organization is signed with the same check of its ACL root, so it has
 the V1 header too. A node refuses a child whose stored root is not its
@@ -144,7 +147,9 @@ each reason. The SDK does not ask again by itself for a child whose parent
 is deleted or in deletion: when that deletion is taken back, the child
 stays refused until the client retries. A parent that is deleted before it
 reaches the network never arrives, and its child keeps the first of these
-reasons.
+reasons. These are the refusals the coordinator answers with a code of
+their own. A header that the SDK does not build, with another account's
+ACL root for one, is refused without such a code.
 
 The creation role is fixed. A parent has no setting for it. In an
 organization whose members are Readers, an account at Writer or above
@@ -170,12 +175,15 @@ children until it is under the limit.
 
 Only the number of children is charged to the legalOwner. A child's member
 limits and file storage are accounted as for any other space, and a child
-counts toward its creator's cap on the total number of spaces.
+counts toward its owner's cap on the total number of spaces: its creator's
+at first, the new owner's after a change of owner.
 
-Member limits refuse what they count: a new member beyond them, and with
-limits that allow no second member a new invite and a new request to join.
-A removal, a key rotation and a change of owner pass under any limits, so
-the parent keeps its levers over a child whose owner's limits dropped.
+Member limits refuse what they count: a new member beyond them. Limits
+that allow no second member refuse everything that lets an account in: an
+account added with any role or with none, a new invite and a new request
+to join. A removal, a key rotation and a change of owner pass under any
+limits, so the parent keeps its levers over a child whose owner's limits
+dropped.
 
 An organization that is shared takes a place in its owner's shared-spaces
 limit, like any other space.
@@ -213,7 +221,8 @@ With a child's id, the parent's Admins and Owner can read its accounts and
 their roles from the child's ACL. Names need the child's key and are not
 readable. The network serves the ACL of a space to any account that knows
 its id, so this read is not restricted by role: the list of children is
-what gives the ids.
+what gives the ids. A child that is signed and not pushed yet is in the
+list, and its ACL is not on the network.
 
 ## Removing a member without the read key
 
@@ -243,7 +252,9 @@ only lever.
 
 An Admin of the parent cannot remove from a child an account it could not
 remove from the parent itself: the parent's Owner or another Admin. The
-parent's Owner can remove anyone but the child's owner.
+parent's Owner can remove anyone but the child's owner. Nobody removes
+themselves this way: the author of a keyless removal is never among the
+accounts it removes.
 
 ## Removing a member of the parent
 
@@ -309,10 +320,11 @@ ownership change by the parent's Owner wrongly, so every tree node and
 file node runs the new version before a coordinator admits these records.
 
 A device on an older version reads these two records wrongly as well. A
-network therefore switches organizations on, by a limit on child spaces
-above zero, only once its nodes no longer accept version 13. The nodes
-then refuse such a device at the handshake, and it syncs nothing through
-them.
+network therefore allows child spaces, by a limit above zero, only once
+its nodes no longer accept version 13. The nodes then refuse such a device
+at the handshake, and it syncs nothing through them. The limit gates child
+spaces only: an organization is an ordinary space for the coordinator and
+is signed at any limit on child spaces.
 
 Two devices also sync directly, over the local network or peer to peer,
 and there a device on the new version accepts a peer on version 13. Such a

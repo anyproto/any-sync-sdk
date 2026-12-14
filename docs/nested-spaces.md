@@ -36,9 +36,10 @@ two space types.
   parent's owner.
 - **A child inherits the parent's replicationKey**, so a parent and its
   children live on one node partition and a client syncs them over one set
-  of connections. This is an optimization, never a correctness dependency.
-  Its costs are a possible hotspot for a very large parent and a visible
-  shared suffix in the ids of a parent's children.
+  of connections. This is an optimization, never a correctness dependency:
+  the SDK sets the key when it creates a child, and the coordinator does
+  not check it. Its costs are a possible hotspot for a very large parent
+  and a visible shared suffix in the ids of a parent's children.
 
 ## Who can do what
 
@@ -172,9 +173,9 @@ limits and file storage are accounted as for any other space, and a child
 counts toward its creator's cap on the total number of spaces.
 
 Member limits refuse what they count: a new member beyond them, and with
-limits that allow no second member a new invite. A removal, a key rotation
-and a change of owner pass under any limits, so the parent keeps its
-levers over a child whose owner's limits dropped.
+limits that allow no second member a new invite and a new request to join.
+A removal, a key rotation and a change of owner pass under any limits, so
+the parent keeps its levers over a child whose owner's limits dropped.
 
 An organization that is shared takes a place in its owner's shared-spaces
 limit, like any other space.
@@ -323,7 +324,12 @@ accepts. Every device of an account runs a version that knows
 organizations before the account uses them.
 
 By default a node accepts the versions 13, 14 and 15, and a network sets
-its own list in the node configuration.
+its own list in the node configuration, `secure.compatibleVersions`. A
+node on version 14 starts only with a list that holds 14, so a network
+with its own list adds 14 to it before it updates a node.
+
+Once a child exists, no node goes back to an older version. A limit set
+back to zero stops new children, not the records of the existing ones.
 
 ## SDK surface
 

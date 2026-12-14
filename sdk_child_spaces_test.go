@@ -2030,6 +2030,53 @@ func TestSDK_AddAccounts_AlreadyMember(t *testing.T) {
 	}
 }
 
+// A direct add that names one account twice is refused like a removal
+// that does: with list.ErrDuplicateAccounts, before a record is built.
+// The account is no member, so the error is not ErrAlreadyMember, and
+// the coordinator is not asked to make the space shareable.
+func TestSDK_AddAccounts_AccountNamedTwice(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	net := installFakeNetwork(t)
+	dataDir := t.TempDir()
+	cfg := childTestConfig(t, dataDir)
+	network := newTestNetworkKey(t, &cfg)
+	var sent, shared atomic.Int32
+	net.coord.shareable = func(string) error {
+		shared.Add(1)
+		return nil
+	}
+	net.nodes.add = func(_ string, rec *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+		sent.Add(1)
+		return network.accept(rec), nil
+	}
+	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+	plain, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Plain"})
+	require.NoError(t, err)
+
+	twice, other := randomIdentity(t), randomIdentity(t)
+	err = plain.ACL().AddAccounts(ctx, []space.MemberAdd{
+		{Identity: twice, Permission: space.PermissionWriter},
+		{Identity: other, Permission: space.PermissionWriter},
+		{Identity: twice, Permission: space.PermissionReader},
+	})
+	require.ErrorIs(t, err, list.ErrDuplicateAccounts)
+	require.NotErrorIs(t, err, space.ErrAlreadyMember, "the account is no member")
+	assert.Zero(t, sent.Load(), "no record is sent")
+	assert.Zero(t, shared.Load(), "and the space stays private")
+	members, err := plain.Members().List(ctx)
+	require.NoError(t, err)
+	assert.Len(t, members, 1, "nobody of the batch is added")
+
+	// A removal that names a member twice is refused the same way.
+	require.NoError(t, plain.ACL().AddAccounts(ctx, []space.MemberAdd{{Identity: twice, Permission: space.PermissionWriter}}))
+	sentBefore := sent.Load()
+	require.ErrorIs(t, plain.ACL().RemoveAccounts(ctx, []string{twice, twice}), list.ErrDuplicateAccounts)
+	assert.Equal(t, sentBefore, sent.Load())
+}
+
 // The refusal is on the synced row: a device of the account with no
 // copy of the child reads why no node holds it, and is told that the
 // push is another device's to retry.

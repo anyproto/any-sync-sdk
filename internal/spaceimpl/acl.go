@@ -423,11 +423,13 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 		}
 	}
 	out := make([]list.AccountAdd, 0, len(accounts))
+	named := make(map[string]struct{}, len(accounts))
 	for i, m := range accounts {
 		pk, err := decodeIdentity(m.Identity)
 		if err != nil {
 			return fmt.Errorf("acl: account %d: %w", i, err)
 		}
+		named[pk.Account()] = struct{}{}
 		// Symkey-only metadata: the ACL carries a member's own metadata
 		// symkey (m.Metadata name/icon is no longer written). An owner
 		// adding accounts directly can't produce another account's key,
@@ -452,6 +454,9 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	if member {
 		return fmt.Errorf("acl: AddAccounts: %w: %w", space.ErrAlreadyMember, list.ErrDuplicateAccounts)
 	}
+	if len(named) != len(out) {
+		return fmt.Errorf("acl: AddAccounts: an account is named twice: %w", list.ErrDuplicateAccounts)
+	}
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -460,7 +465,8 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 	// the coordinator knows the space ("space not exists" / log not
 	// found), so register it shareable first. Idempotent + retried. It
 	// runs after the identities decode and the member check, so a
-	// malformed identity and a repeated add leave the space unshared.
+	// malformed identity, a repeated add and an account named twice
+	// leave the space unshared.
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return err
 	}

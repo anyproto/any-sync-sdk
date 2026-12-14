@@ -502,6 +502,14 @@ func (c *storeClaim) Release() {
 	}
 }
 
+func (s *storageProvider) isSpaceDeleting(id string) bool {
+	s.mu.Lock()
+	e := s.stores[id]
+	deleting := e != nil && e.deleting
+	s.mu.Unlock()
+	return deleting
+}
+
 // claimForDelete marks the space's entry as deleting, creating a
 // placeholder when nothing is open so no open races the removal.
 func (s *storageProvider) claimForDelete(ctx context.Context, id string) (*storeEntry, error) {

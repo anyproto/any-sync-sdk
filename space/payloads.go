@@ -19,11 +19,22 @@ type PayloadsView interface {
 	// deleted trees are excluded.
 	ListObjects(ctx context.Context) ([]string, error)
 
+	// InspectObjects enumerates materialized payloads objectIds alongside any
+	// live non-stub treeIds whose root change could not be read or verified.
+	InspectObjects(ctx context.Context) (PayloadsListing, error)
+
 	// ListRows returns every live row of one payloads object. The
 	// object must be materialized locally (an id from ListObjects);
 	// rows come back in collection order. A deleted object, and the
 	// rows of a deleted owner, list nothing.
 	ListRows(ctx context.Context, payloadsObjectId string) ([]PayloadRow, error)
+}
+
+// PayloadsListing reports materialized payloads objectIds and any non-stub
+// treeIds whose root change could not be classified during enumeration.
+type PayloadsListing struct {
+	ObjectIds     []string
+	UnresolvedIds []string
 }
 
 // PayloadRow is the cleartext (broker) view of one payloads record —

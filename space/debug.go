@@ -117,8 +117,10 @@ func (h SpaceHealth) NeedsClientUpgrade() bool {
 // least one diff round against since the SDK started. In-memory
 // only — cleared on restart.
 type SpaceDebug struct {
-	SpaceId string
-	Peers   []PeerSyncStats
+	SpaceId      string
+	Peers        []PeerSyncStats
+	ParkedTrees  int
+	SyncingTrees int
 }
 
 // PeerSyncStats is the latest snapshot of one outbound diff
@@ -126,18 +128,20 @@ type SpaceDebug struct {
 //
 // New + Changed are the counts handed to the SDK's TreeSyncer
 // after deletionState filtering — i.e. trees we'll actually pull
-// or push, not the raw pre-filter diff. LastSyncAt is the
-// completion time of the round; LastErr is the SyncAll error
-// string if any, empty on success.
+// or push, not the raw pre-filter diff. Pending is the count of
+// trees parked for retry in this space's syncer when the round
+// ended. LastSyncAt is the completion time of the round; LastErr
+// is the SyncAll error string if any, empty on success.
 //
 // "Deleted" is intentionally absent in v1 — any-sync routes
 // removedIds through the deletion path before our TreeSyncer
 // sees them, so we can't attribute a clean per-peer count from
 // our side without an upstream hook.
 type PeerSyncStats struct {
-	PeerId     string
 	LastSyncAt time.Time
+	PeerId     string
+	LastErr    string
 	New        int
 	Changed    int
-	LastErr    string
+	Pending    int
 }

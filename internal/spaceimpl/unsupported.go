@@ -178,6 +178,9 @@ type unsupportedPayloads struct{}
 func (unsupportedPayloads) ListObjects(context.Context) ([]string, error) {
 	return nil, errUnsupported("Payloads().ListObjects")
 }
+func (unsupportedPayloads) InspectObjects(context.Context) (space.PayloadsListing, error) {
+	return space.PayloadsListing{}, errUnsupported("Payloads().InspectObjects")
+}
 func (unsupportedPayloads) ListRows(context.Context, string) ([]space.PayloadRow, error) {
 	return nil, errUnsupported("Payloads().ListRows")
 }

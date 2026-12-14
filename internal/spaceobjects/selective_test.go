@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	anyencv1 "github.com/anyproto/any-store/anyenc"
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/util/cidutil"
@@ -152,6 +153,11 @@ func TestTreeIdsByChangeType_SkipsStubsAndDamagedRootWhileSurfacingMidScanErrors
 	require.NoError(t, err)
 	require.NoError(t, sess.st.recordSkippedTree(env.ctx, stubRaw.Id, stubRoot, []string{stubRaw.Id}))
 
+	emptyTypeStubRaw := rawRoot(t, "")
+	emptyTypeStubRoot, err := parseVerifiedRoot(emptyTypeStubRaw)
+	require.NoError(t, err)
+	require.NoError(t, sess.st.recordSkippedTree(env.ctx, emptyTypeStubRaw.Id, emptyTypeStubRoot, []string{emptyTypeStubRaw.Id}))
+
 	// One damaged root (payObj2) is skipped so healthy listings keep working (S9).
 	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
 	require.NoError(t, err)
@@ -189,4 +195,65 @@ func TestTreeIdsByChangeType_SkipsStubsAndDamagedRootWhileSurfacingMidScanErrors
 	_, err = sess.st.TreeIdsByChangeType(midScanCtx, payloads.ChangeType)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "open tree storage")
+}
+
+func TestInspectTreeIdsByChangeType_SurfacesDamagedAndMissingRootsWithoutFlaggingStubs(t *testing.T) {
+	env := newLoadEnv(t, "d2")
+	sess := env.open(t, "sdk", 1)
+
+	payHealthy, err := sess.st.Derive(env.ctx, DeriveOpts{
+		ChangeType:    payloads.ChangeType,
+		ChangePayload: []byte("healthy"),
+		Unencrypted:   true,
+	})
+	require.NoError(t, err)
+	payCorrupt, err := sess.st.Derive(env.ctx, DeriveOpts{
+		ChangeType:    payloads.ChangeType,
+		ChangePayload: []byte("corrupt"),
+		Unencrypted:   true,
+	})
+	require.NoError(t, err)
+	payMissingRoot, err := sess.st.Derive(env.ctx, DeriveOpts{
+		ChangeType:    payloads.ChangeType,
+		ChangePayload: []byte("missing-root"),
+		Unencrypted:   true,
+	})
+	require.NoError(t, err)
+
+	stubRaw := rawRoot(t, "object")
+	stubRoot, err := parseVerifiedRoot(stubRaw)
+	require.NoError(t, err)
+	require.NoError(t, sess.st.recordSkippedTree(env.ctx, stubRaw.Id, stubRoot, []string{stubRaw.Id}))
+
+	emptyTypeStubRaw := rawRoot(t, "")
+	emptyTypeStubRoot, err := parseVerifiedRoot(emptyTypeStubRaw)
+	require.NoError(t, err)
+	require.NoError(t, sess.st.recordSkippedTree(env.ctx, emptyTypeStubRaw.Id, emptyTypeStubRoot, []string{emptyTypeStubRaw.Id}))
+
+	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
+	require.NoError(t, err)
+	changesColl, err := handle.Inner().Storage().AnyStore().OpenCollection(env.ctx, "changes")
+	require.NoError(t, err)
+
+	rootDoc, err := changesColl.FindId(env.ctx, payCorrupt.Id())
+	require.NoError(t, err)
+	origVal := rootDoc.Value().MarshalTo(nil)
+	arena := &anyencv1.Arena{}
+	corruptDoc, err := anyencv1.Parse(origVal)
+	require.NoError(t, err)
+	corruptDoc.Set("r", arena.NewBinary([]byte("corrupt-root-bytes")))
+	require.NoError(t, changesColl.UpsertOne(env.ctx, corruptDoc))
+
+	require.NoError(t, changesColl.DeleteId(env.ctx, payMissingRoot.Id()))
+
+	unskippedHeadId := "bafyunskippedmissingtreestorage"
+	require.NoError(t, handle.Inner().Storage().HeadStorage().UpdateEntry(env.ctx, headstorage.HeadsUpdate{
+		Id:    unskippedHeadId,
+		Heads: []string{unskippedHeadId},
+	}))
+
+	matched, unresolved, err := sess.st.InspectTreeIdsByChangeType(env.ctx, payloads.ChangeType)
+	require.NoError(t, err)
+	assert.Equal(t, []string{payHealthy.Id()}, matched)
+	assert.ElementsMatch(t, []string{payCorrupt.Id(), payMissingRoot.Id(), unskippedHeadId}, unresolved)
 }

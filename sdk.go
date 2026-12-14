@@ -954,7 +954,9 @@ func (s *SDK) parkedTreeCount(spaceId string) int {
 	if h := parkedCountHook; h != nil {
 		return h(spaceId)
 	}
-	return s.app.ParkedTreeCount(spaceId) + s.app.SyncingTreeCount(spaceId)
+	syncing := s.app.SyncingTreeCount(spaceId)
+	parked := s.app.ParkedTreeCount(spaceId)
+	return syncing + parked
 }
 
 // Spaces returns the space-level entrypoint.

@@ -945,6 +945,18 @@ func (a *App) SyncingTreeCount(spaceId string) int {
 	return ts.syncingCount()
 }
 
+// IsSpaceOffloadDraining reports whether spaceId currently holds a deletion
+// storage claim while its sync job is paused or closed draining active rounds.
+func (a *App) IsSpaceOffloadDraining(spaceId string) bool {
+	if !a.storage.isSpaceDeleting(spaceId) {
+		return false
+	}
+	a.syncersMu.Lock()
+	ts := a.syncers[spaceId]
+	a.syncersMu.Unlock()
+	return ts != nil && ts.job.isDraining()
+}
+
 // pickLive reports a live pool connection to the peer within
 // p2p.PickTimeout; it never dials and never waits out somebody else's
 // dial.

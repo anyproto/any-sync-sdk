@@ -18,16 +18,24 @@ type payloadsView struct {
 	keys *aclKeyProvider
 }
 
-// Payloads returns the read-only payloads view. See space.PayloadsView.
-func (s *spaceImpl) Payloads() space.PayloadsView {
-	return &payloadsView{s: s, keys: &aclKeyProvider{s: s}}
-}
-
 // ListObjects enumerates the materialized payloads objects by their
 // tree root's changeType — the signed, content-addressed class marker,
 // so the set can't be spoofed and needs no collection-name parsing.
 func (v *payloadsView) ListObjects(ctx context.Context) ([]string, error) {
 	return v.s.store.TreeIdsByChangeType(ctx, payloads.ChangeType)
+}
+
+// InspectObjects enumerates materialized payloads objects alongside any live
+// non-stub treeIds whose root change could not be read or verified.
+func (v *payloadsView) InspectObjects(ctx context.Context) (space.PayloadsListing, error) {
+	ids, unresolved, err := v.s.store.InspectTreeIdsByChangeType(ctx, payloads.ChangeType)
+	if err != nil {
+		return space.PayloadsListing{}, err
+	}
+	return space.PayloadsListing{
+		ObjectIds:     ids,
+		UnresolvedIds: unresolved,
+	}, nil
 }
 
 // ListRows reads every live row of one payloads object and maps it to
@@ -60,4 +68,9 @@ func (v *payloadsView) ListRows(ctx context.Context, payloadsObjectId string) ([
 		})
 	}
 	return out, nil
+}
+
+// Payloads returns the read-only payloads view. See space.PayloadsView.
+func (s *spaceImpl) Payloads() space.PayloadsView {
+	return &payloadsView{s: s, keys: &aclKeyProvider{s: s}}
 }

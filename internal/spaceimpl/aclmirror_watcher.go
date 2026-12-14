@@ -88,7 +88,7 @@ type aclMirrorWatcher struct {
 	attempts   int
 
 	// awaitsNetwork is set while a rotation was not published because
-	// no node or coordinator was in reach (rotation.go).
+	// the network did not answer (rotation.go).
 	awaitsNetwork atomic.Bool
 }
 

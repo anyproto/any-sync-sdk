@@ -396,8 +396,10 @@ child with its read key:
 - while it runs, when the removal reaches a child that is loaded: one
   the SDK loaded at start or the application opened since;
 - with the network reachable; a change that could not be published is
-  retried for as long as the rotation is pending, and at once when a
-  tree node next answers a sync round of the space;
+  retried for as long as the rotation is pending. One the network did
+  not answer (no node in reach, a connection that closed or stalled) is
+  sent again at once when a tree node next answers a sync round of the
+  space; one the network refused waits for the next retry;
 - once: when two devices write it at the same time, the network takes one
   record.
 

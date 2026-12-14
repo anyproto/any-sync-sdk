@@ -3,6 +3,7 @@ package spaceimpl
 import (
 	"context"
 	"errors"
+	"net"
 
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
@@ -16,7 +17,7 @@ import (
 // child writes a read key change. The ACL mirror watcher does that on
 // every device of such a member, at space load and on each applied ACL
 // record. Nothing is persisted: the pending state is ACL state. A
-// change that found no network is sent again when a tree node next
+// change the network did not answer is sent again when a tree node next
 // answers a head-sync round of the space.
 
 // completeRotation ends a pending rotation of the space when this
@@ -39,12 +40,22 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 		// the rotation still pending, or done. A stopped watcher has no
 		// next pass.
 		aclMirrorLog.Debug("rotation not published", zap.String("spaceId", w.id), zap.Error(err))
-		if errors.Is(err, anynet.ErrUnableToConnect) {
+		if unanswered(err) {
 			w.awaitsNetwork.Store(true)
 		}
 		return w.ctx.Err() != nil
 	}
 	return true
+}
+
+// unanswered reports that a publish ended with no answer of the
+// network: no node in reach, a connection that closed under the call,
+// or one that stalled until the time of the pass ran out. A refusal of
+// the record is an answer.
+func unanswered(err error) bool {
+	return errors.Is(err, anynet.ErrUnableToConnect) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // nodeRound is told that a tree node answered a head-sync round of

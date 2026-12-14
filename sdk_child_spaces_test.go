@@ -27,6 +27,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	anynet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/rpc/limiter/limiterproto"
+	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1548,8 +1549,42 @@ func (n testNetworkKey) accept(rec *consensusproto.RawRecord) *consensusproto.Ra
 
 // An Admin of the parent removes a member of a child without the read
 // key. The Owner's device, which holds the key, sees the rotation
-// pending when the record is applied and ends it by itself.
+// pending when the record is applied and ends it by itself. A change
+// the network did not answer is sent again when a tree node answers a
+// round of the space: no node in reach, a connection that closed under
+// the call, and one that stalled until the time of the pass ran out.
 func TestSDK_ChildSpace_RotationCompletedByTheWatcher(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		noAnswer error
+	}{
+		{"no node in reach", anynet.ErrUnableToConnect},
+		{"the connection closed", transport.NewConnClosedError(errors.New("keepalive timeout"))},
+		{"the connection stalled", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) { rotationByTheWatcher(t, tc.noAnswer, true) })
+	}
+}
+
+// A change the network refused is not sent again on a round of the
+// space: the refusal repeats until the ACL of the device moves.
+func TestSDK_ChildSpace_RefusedRotationIsNotSentOnEachRound(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal error
+	}{
+		{"a head another device rotated first", list.ErrIncorrectRecordSequence},
+		{"an error of the coordinator", coordinatorproto.ErrForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) { rotationByTheWatcher(t, tc.refusal, false) })
+	}
+}
+
+// rotationByTheWatcher leaves a rotation pending in a child whose nodes
+// answer the read key change with failure, then takes the failure
+// away. With sentOnARound the change is published on the next round of
+// the space a tree node answers; without, no round sends it.
+func rotationByTheWatcher(t *testing.T, failure error, sentOnARound bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	net := installFakeNetwork(t)
@@ -1583,7 +1618,7 @@ func TestSDK_ChildSpace_RotationCompletedByTheWatcher(t *testing.T) {
 			assert.Equal(t, child.Id(), spaceId)
 			if !inReach.Load() {
 				unreached.Add(1)
-				return nil, anynet.ErrUnableToConnect
+				return nil, failure
 			}
 			posted.Add(1)
 			return network.accept(rec), nil
@@ -1619,7 +1654,7 @@ func TestSDK_ChildSpace_RotationCompletedByTheWatcher(t *testing.T) {
 	require.NoError(t, err)
 	apply(removal)
 
-	// No network: the change is not published and the rotation stays
+	// No answer: the change is not published and the rotation stays
 	// pending. A pass under way when the removal is applied tries as
 	// well as the pass the removal starts: the tries are not counted.
 	require.Eventually(t, func() bool { return unreached.Load() > 0 },
@@ -1630,6 +1665,13 @@ func TestSDK_ChildSpace_RotationCompletedByTheWatcher(t *testing.T) {
 
 	// The network is back: tree nodes answer the rounds of the space.
 	inReach.Store(true)
+	if !sentOnARound {
+		assert.Never(t, func() bool {
+			sdk.app.NodeAnsweredForTest(child.Id())
+			return posted.Load() > 0
+		}, time.Second, 10*time.Millisecond, "a round does not send a refused change again")
+		return
+	}
 	require.Eventually(t, func() bool {
 		sdk.app.NodeAnsweredForTest(child.Id())
 		pending, err := child.ACL().RotationPending(ctx)

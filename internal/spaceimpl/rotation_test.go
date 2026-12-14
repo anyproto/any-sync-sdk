@@ -4,15 +4,24 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list/listtest"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
+	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
+	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	anynet "github.com/anyproto/any-sync/net"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/rpc/rpcerr"
+	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"storj.io/drpc"
 )
 
 var errStaleHead = errors.New("record is not built on the head")
@@ -291,4 +300,94 @@ func TestService_NodeRoundKicksARotationThatAwaitsTheNetwork(t *testing.T) {
 	assert.True(t, kicked())
 	s.nodeRound(w.id)
 	assert.False(t, kicked(), "one kick for one failure")
+}
+
+// recordNode answers AclAddRecord with answer. With taken set it holds
+// the request, tells on taken that it has it, and answers when the
+// call ends.
+type recordNode struct {
+	spacesyncproto.DRPCSpaceSyncUnimplementedServer
+	answer error
+	taken  chan struct{}
+}
+
+func (n *recordNode) AclAddRecord(ctx context.Context, _ *spacesyncproto.AclAddRecordRequest) (*spacesyncproto.AclAddRecordResponse, error) {
+	if n.taken == nil {
+		return nil, n.answer
+	}
+	n.taken <- struct{}{}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// dial connects to the node over a drpc connection.
+func (n *recordNode) dial(t *testing.T) peer.Peer {
+	t.Helper()
+	server := rpctest.NewTestServer()
+	require.NoError(t, spacesyncproto.DRPCRegisterSpaceSync(server, n))
+	p, err := server.Dial("node")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = p.Close() })
+	return p
+}
+
+// publishTo posts a record to the node of p the way the node client
+// does.
+func publishTo(ctx context.Context, p peer.Peer) error {
+	return p.DoDrpc(ctx, func(conn drpc.Conn) error {
+		_, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).AclAddRecord(ctx, &spacesyncproto.AclAddRecordRequest{})
+		return rpcerr.Unwrap(err)
+	})
+}
+
+// The errors a publish ends with over a connection: one that got no
+// answer is sent again on a round of the space, a refusal is not.
+func TestUnanswered_ErrorsOfAPublish(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	t.Run("no node in reach", func(t *testing.T) {
+		assert.True(t, unanswered(anynet.ErrUnableToConnect))
+	})
+	t.Run("the node takes the request and stalls", func(t *testing.T) {
+		pass, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		defer cancel()
+		node := &recordNode{taken: make(chan struct{}, 1)}
+		err := publishTo(pass, node.dial(t))
+		require.Error(t, err)
+		assert.True(t, unanswered(err), err)
+	})
+	t.Run("the connection closes under the call", func(t *testing.T) {
+		node := &recordNode{taken: make(chan struct{}, 1)}
+		p := node.dial(t)
+		go func() {
+			<-node.taken
+			_ = p.Close()
+		}()
+		err := publishTo(ctx, p)
+		require.Error(t, err)
+		assert.True(t, unanswered(err), err)
+	})
+	t.Run("the connection is closed before the call", func(t *testing.T) {
+		p := (&recordNode{}).dial(t)
+		require.NoError(t, p.Close())
+		err := publishTo(ctx, p)
+		require.Error(t, err)
+		assert.True(t, unanswered(err), err)
+	})
+	for name, refusal := range map[string]error{
+		"a record built on a stale head":       list.ErrIncorrectRecordSequence,
+		"a record of an account with no right": list.ErrInsufficientPermissions,
+		"an error of the coordinator":          coordinatorproto.ErrForbidden,
+		"an error of the consensus node":       consensuserr.ErrConflict,
+	} {
+		t.Run("the node refuses: "+name, func(t *testing.T) {
+			err := publishTo(ctx, (&recordNode{answer: refusal}).dial(t))
+			require.Error(t, err)
+			assert.False(t, unanswered(err), err)
+		})
+	}
+	t.Run("the watcher stops", func(t *testing.T) {
+		assert.False(t, unanswered(context.Canceled))
+	})
 }

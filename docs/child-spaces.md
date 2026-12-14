@@ -299,6 +299,8 @@ network as well. Both pass by themselves.
 These calls reach a child from outside it. The caller need not be a
 member of the child, and the child is not added to the index, loaded or
 synced. Each needs the network and returns `ErrOffline` without it.
+`RemoveChildMembers` and `ChangeChildOwner` build their record on the
+ACL the nodes serve and post it through the nodes.
 
 | Call | The network accepts it from | Effect in the child |
 |---|---|---|

@@ -9,57 +9,59 @@ import (
 // The coordinator's refusals around parent and child spaces, re-exported
 // so consumers classify them with errors.Is against this package.
 var (
-	// ErrParentSpaceNotAvailable: the parent space is not on the network
-	// yet: the coordinator does not know it, or cannot read its ACL. A
-	// later request can succeed. The calls that return
-	// ErrNotParentMember return it then.
+	// ErrParentSpaceNotAvailable is returned when the parent space is
+	// not on the network yet: the coordinator does not know it, or
+	// cannot read its ACL. A later request can succeed. The calls that
+	// return ErrNotParentMember return it then.
 	ErrParentSpaceNotAvailable = coordinatorproto.ErrParentSpaceNotAvailable
 
-	// ErrParentSpaceDeleted: the parent space is deleted, or its
-	// deletion is under way. The coordinator answers it to the sign of
-	// a child, to a delete or an ACL record made on the parent's
-	// authority, and to the calls that return ErrNotParentMember when
-	// the ACL of such a parent is gone from the network.
+	// ErrParentSpaceDeleted is returned when the parent space is
+	// deleted, or its deletion is under way. The coordinator answers
+	// it to the sign of a child, to a delete or an ACL record made on
+	// the parent's authority, and to the calls that return
+	// ErrNotParentMember when the ACL of such a parent is gone from the
+	// network.
 	ErrParentSpaceDeleted = coordinatorproto.ErrParentSpaceDeleted
 
-	// ErrParentSpaceInvalid: the space cannot be a parent. A parent is
-	// an organization (SpaceTypeOrganization). CreateChild returns it
-	// for a parent the index already shows is not one: a space of
-	// another type, a child, a derived space, the tech space.
+	// ErrParentSpaceInvalid is returned when the space cannot be a
+	// parent. A parent is an organization (SpaceTypeOrganization).
+	// CreateChild returns it for a parent the index already shows is
+	// not one: a space of another type, a child, a derived space, the
+	// tech space.
 	ErrParentSpaceInvalid = coordinatorproto.ErrParentSpaceInvalid
 
-	// ErrParentPermissionDenied: the account's role in the parent space
-	// does not allow the call. CreateChild returns it when the parent's
-	// row already shows a role below Writer.
+	// ErrParentPermissionDenied is returned when the account's role in
+	// the parent space does not allow the call. CreateChild returns it
+	// when the parent's row already shows a role below Writer.
 	ErrParentPermissionDenied = coordinatorproto.ErrParentPermissionDenied
 
-	// ErrChildSpacesLimitReached: the parent's Owner has as many child
-	// spaces as the network allows that account.
+	// ErrChildSpacesLimitReached is returned when the parent's Owner
+	// has as many child spaces as the network allows that account.
 	ErrChildSpacesLimitReached = coordinatorproto.ErrChildSpacesLimitReached
 
-	// ErrNotParentMember: only a member of the parent space becomes a
-	// member of a child, or its owner. Join returns it when this
-	// account is not one and its join request is refused,
-	// ACL.AddAccounts when one of the added accounts is not,
-	// ACL.AcceptRequest when the joiner left the parent after asking,
-	// ACL.OwnershipChange and Service.ChangeChildOwner when the new
-	// owner is not.
+	// ErrNotParentMember is returned when an account that is no member
+	// of the parent space would become a member of a child, or its
+	// owner. Join returns it when this account is not one and its join
+	// request is refused, ACL.AddAccounts when one of the added
+	// accounts is not, ACL.AcceptRequest when the joiner left the
+	// parent after asking, ACL.OwnershipChange and
+	// Service.ChangeChildOwner when the new owner is not.
 	ErrNotParentMember = coordinatorproto.ErrNotParentMember
 
-	// ErrNoGuestRole: an organization and its spaces have no guest
-	// role and no guest key; a read-only member takes PermissionReader.
-	// There ACL.CreateGuestKey and ACL.RevokeGuestKey return it, and
-	// ACL.AddAccounts, ACL.ChangePermissions and ACL.AcceptRequest when
-	// they name PermissionGuest, in any entry of a batch. The space's
-	// type decides (SpaceInfo.Type), before the caller's role is
-	// checked and with nothing sent.
+	// ErrNoGuestRole is returned in an organization and its spaces,
+	// which have no guest role and no guest key; a read-only member
+	// takes PermissionReader. ACL.CreateGuestKey and ACL.RevokeGuestKey
+	// return it there, and ACL.AddAccounts, ACL.ChangePermissions and
+	// ACL.AcceptRequest when they name PermissionGuest, in any entry of
+	// a batch. The space's type decides (SpaceInfo.Type), before the
+	// caller's role is checked and with nothing sent.
 	ErrNoGuestRole = coordinatorproto.ErrGuestRoleNotAllowed
 
-	// ErrSpaceHasChildren: an organization that still has child spaces
-	// is not deleted. Delete returns it for one the account owns when
-	// the index holds a child of it or the coordinator says so.
-	// Account().RequestDeletion returns it while a space the account
-	// owns holds a child space of another account.
+	// ErrSpaceHasChildren is returned for an organization that still
+	// has child spaces: it is not deleted. Delete returns it for one
+	// the account owns when the index holds a child of it or the
+	// coordinator says so. Account().RequestDeletion returns it while a
+	// space the account owns holds a child space of another account.
 	ErrSpaceHasChildren = coordinatorproto.ErrSpaceHasChildren
 )
 
@@ -118,7 +120,7 @@ type ChildStatus uint8
 const (
 	ChildStatusUnknown ChildStatus = iota
 	ChildStatusActive
-	// ChildStatusDeletionPending: the deletion of the child was
+	// ChildStatusDeletionPending means the deletion of the child was
 	// requested and is not finished.
 	ChildStatusDeletionPending
 	ChildStatusDeleted
@@ -145,30 +147,31 @@ func (s ChildStatus) String() string {
 type Refusal uint8
 
 const (
-	// RefusalNone: the coordinator did not refuse the space.
+	// RefusalNone means the coordinator did not refuse the space.
 	RefusalNone Refusal = iota
-	// RefusalParentNotAvailable: the parent is not on the network yet
-	// (ErrParentSpaceNotAvailable).
+	// RefusalParentNotAvailable means the parent is not on the network
+	// yet (ErrParentSpaceNotAvailable).
 	RefusalParentNotAvailable
-	// RefusalParentInvalid: the parent is not an organization
+	// RefusalParentInvalid means the parent is not an organization
 	// (ErrParentSpaceInvalid). Final: retrying cannot change it.
 	RefusalParentInvalid
-	// RefusalParentPermissionDenied: the account is not a Writer, an
-	// Admin or the Owner of the parent (ErrParentPermissionDenied).
+	// RefusalParentPermissionDenied means the account is not a Writer,
+	// an Admin or the Owner of the parent (ErrParentPermissionDenied).
 	RefusalParentPermissionDenied
-	// RefusalChildLimitReached: the parent's Owner is at its child
+	// RefusalChildLimitReached means the parent's Owner is at its child
 	// spaces limit (ErrChildSpacesLimitReached).
 	RefusalChildLimitReached
-	// RefusalHasChildren: the coordinator does not delete the space
-	// while it has child spaces (ErrSpaceHasChildren). Set on a deleted
-	// space whose deletion on the network waits for its children.
+	// RefusalHasChildren means the coordinator does not delete the
+	// space while it has child spaces (ErrSpaceHasChildren). Set on a
+	// deleted space whose deletion on the network waits for its
+	// children.
 	RefusalHasChildren
-	// RefusalParentDeleted: the parent is deleted, or its deletion is
-	// under way (ErrParentSpaceDeleted). The SDK asks again only on
+	// RefusalParentDeleted means the parent is deleted, or its deletion
+	// is under way (ErrParentSpaceDeleted). The SDK asks again only on
 	// request (RetryPush).
 	RefusalParentDeleted
-	// RefusalSpaceLimitReached: the account that pushes the child is at
-	// the network's limit of spaces for one account
+	// RefusalSpaceLimitReached means the account that pushes the child
+	// is at the network's limit of spaces for one account
 	// (ErrCoordinatorLimitReached).
 	RefusalSpaceLimitReached
 )

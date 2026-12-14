@@ -96,27 +96,11 @@ var (
 // The Owner's CreateInvite, AddAccounts and CreateGuestKey need the
 // space on the network. For a space the coordinator does not know yet
 // they wait for its first push, and return ErrSpaceUnknown when it has
-// not landed in time: after their own wait, or when the caller's
-// context ends during it, with the context's error in the chain and
-// nothing published. A child space the coordinator refused to sign
-// (SpaceInfo.Refusal) is not waited for: CreateInvite and AddAccounts
-// return the error of that refusal, one of ErrParentSpaceNotAvailable,
-// ErrParentSpaceDeleted, ErrParentSpaceInvalid,
-// ErrParentPermissionDenied, ErrChildSpacesLimitReached and
-// ErrCoordinatorLimitReached.
-//
-// The caller's context bounds that wait and nothing after it: once the
-// wait is over, the caller's deadline does not cut the three calls.
-// The requests that follow have one minute in all and end when the
-// SDK closes; each request that publishes has 30 seconds of it at
-// most. A record whose publish was answered gets its key stored and
-// its accounts queued for notification whatever is left of that time.
-// A call that runs out of either limit, or that the close ends, fails
-// with the context's error, and a record that landed with its answer
-// lost then stands without its key or its notifications: an invite
-// with a token nobody holds, for which the next CreateInvite returns
-// ErrDuplicateInvite until it is revoked, or an added account that is
-// a member and was not notified.
+// not landed in time or the caller's context ends first, with nothing
+// published. On a child space the coordinator refused to sign
+// (SpaceInfo.Refusal), CreateInvite and AddAccounts return the error
+// of that refusal instead. The caller's context bounds that wait only;
+// the limits of what follows it are in docs/space.md § ACL.
 //
 // An organization and its spaces have no guest role: ErrNoGuestRole.
 type ACL interface {

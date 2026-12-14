@@ -39,6 +39,11 @@ type SpaceIndexRecord struct {
 	// account-private). Empty on a space the account gave no such use.
 	AnySpaceType string
 
+	// ParentSpaceId is the parent of a child space (FieldParentSpaceId,
+	// synced, set-once), as the space header names it. Empty on a
+	// top-level space, and on a joined row until its first load.
+	ParentSpaceId string
+
 	Name        string
 	IconCID     string
 	Description string
@@ -115,11 +120,6 @@ type SpaceIndexRecord struct {
 	// derived spaces are permanent. False on created / joined /
 	// tracked / 1-1 rows.
 	Derived bool
-
-	// ParentSpaceId is the parent of a child space (FieldParentSpaceId,
-	// synced, set-once), as the space header names it. Empty on a
-	// top-level space, and on a joined row until its first load.
-	ParentSpaceId string
 
 	// Refusal is what the coordinator last refused for the space
 	// (FieldRefusal, synced); RefusalNone otherwise. Written via

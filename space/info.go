@@ -64,6 +64,10 @@ type SpaceInfo struct {
 	// device on an older SDK keeps the value and reports it after it
 	// updates. Empty when the account gave the space none.
 	AnySpaceType string
+	// ParentSpaceId is the parent of a child space, as the space header
+	// names it; empty for a top-level space. A joined space carries it
+	// from its first load on.
+	ParentSpaceId string
 	// Author is the space owner's account identity, resolved from the
 	// ACL. Best-effort: empty when the ACL is not loadable.
 	//
@@ -120,10 +124,6 @@ type SpaceInfo struct {
 	// the account's discovery record either way. Synced account-wide;
 	// written via Space.SetP2PAdvertise.
 	P2PAdvertise bool
-	// ParentSpaceId is the parent of a child space, as the space header
-	// names it; empty for a top-level space. A joined space carries it
-	// from its first load on.
-	ParentSpaceId string
 	// Refusal is set on a child space the coordinator refused to sign:
 	// it names the failed check. The space stays usable on a device
 	// that holds it and exists on no node. Synced account-wide, so a

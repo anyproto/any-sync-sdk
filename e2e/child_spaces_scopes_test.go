@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -82,12 +83,7 @@ func childSpacesScopes(t *testing.T, net *childNet) {
 				if err != nil {
 					return false
 				}
-				for _, h := range heads {
-					if h.TreeId == notes[i] {
-						return true
-					}
-				}
-				return false
+				return slices.ContainsFunc(heads, func(h space.TreeHeads) bool { return h.TreeId == notes[i] })
 			}), "the parent's owner pulls the tree of the note in %s", c.Info().Name)
 		}
 		if waitFor(ctx, 5*time.Second, time.Second, func() bool {

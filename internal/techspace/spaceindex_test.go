@@ -3,6 +3,7 @@ package techspace_test
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -778,13 +779,10 @@ func TestSpaceIndexHandler_ParentSpaceIdSetOnce(t *testing.T) {
 
 // The refusal is a synced field: every device of the account reads it.
 func TestSpaceIndexSchema_RefusalIsSynced(t *testing.T) {
-	for _, f := range techspace.SpaceIndexSchema().Fields {
-		if f.Id == techspace.FieldRefusal {
-			assert.Equal(t, schema.ScopeSynced, f.Scope)
-			return
-		}
-	}
-	t.Fatal("no refusal field in the schema")
+	fields := techspace.SpaceIndexSchema().Fields
+	i := slices.IndexFunc(fields, func(f schema.Field) bool { return f.Id == techspace.FieldRefusal })
+	require.NotEqual(t, -1, i, "no refusal field in the schema")
+	assert.Equal(t, schema.ScopeSynced, fields[i].Scope)
 }
 
 func TestSpaceIndexRecord_DecodeRefusal(t *testing.T) {

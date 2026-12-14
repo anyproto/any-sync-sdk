@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -558,14 +559,9 @@ func proxiedNetwork(t *testing.T, ctx context.Context, netYaml []byte) ([]byte, 
 	for _, n := range nodes {
 		node, _ := n.(map[string]any)
 		types, _ := node["types"].([]any)
-		dialed := false
-		for _, typ := range types {
-			switch typ {
-			case "coordinator", "consensus", "tree":
-				dialed = true
-			}
-		}
-		if dialed {
+		if slices.ContainsFunc(types, func(typ any) bool {
+			return typ == "coordinator" || typ == "consensus" || typ == "tree"
+		}) {
 			proxied = append(proxied, node)
 		}
 	}
@@ -612,7 +608,7 @@ func watchRefusals(t *testing.T, d *device, ids func(string) bool) *refusalLog {
 func (l *refusalLog) entries() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]string(nil), l.seen...)
+	return slices.Clone(l.seen)
 }
 
 // unknownSpaceId returns a well-formed space id the network does not

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -275,10 +276,7 @@ func (c *credentialProvider) networkHolds(spaceId string) {
 		return
 	}
 	c.onNetwork[spaceId] = struct{}{}
-	children := make([]string, 0, len(c.awaiting[spaceId]))
-	for child := range c.awaiting[spaceId] {
-		children = append(children, child)
-	}
+	children := slices.Collect(maps.Keys(c.awaiting[spaceId]))
 	delete(c.awaiting, spaceId)
 	c.mu.Unlock()
 	if len(children) > 0 && c.kick != nil {

@@ -350,12 +350,11 @@ func (f *fakeNodeClient) serveHeaders(headers ...*spacesyncproto.RawSpaceHeaderW
 	f.set(func() {
 		f.held = held
 		f.header = func(spaceId string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
-			for _, hdr := range headers {
-				if hdr.Id == spaceId {
-					return hdr, nil
-				}
+			i := slices.IndexFunc(headers, func(hdr *spacesyncproto.RawSpaceHeaderWithId) bool { return hdr.Id == spaceId })
+			if i < 0 {
+				return nil, spacesyncproto.ErrSpaceMissing
 			}
-			return nil, spacesyncproto.ErrSpaceMissing
+			return headers[i], nil
 		}
 	})
 }
@@ -2164,12 +2163,9 @@ func TestSDK_ChildSpace_RefusalOnADeviceWithoutTheSpace(t *testing.T) {
 
 	list, err := spaces.List(ctx)
 	require.NoError(t, err)
-	var info space.SpaceInfo
-	for _, in := range list {
-		if in.Id == childId {
-			info = in
-		}
-	}
+	i := slices.IndexFunc(list, func(in space.SpaceInfo) bool { return in.Id == childId })
+	require.NotEqual(t, -1, i, "the list holds the row of the child")
+	info := list[i]
 	assert.Equal(t, space.RefusalChildLimitReached, info.Refusal)
 	assert.Equal(t, space.StatusActive, info.Status)
 
@@ -2492,13 +2488,9 @@ func spaceInfoOf(t *testing.T, ctx context.Context, sdk *SDK, spaceId string) sp
 	t.Helper()
 	list, err := sdk.Spaces().List(ctx)
 	require.NoError(t, err)
-	for _, info := range list {
-		if info.Id == spaceId {
-			return info
-		}
-	}
-	t.Fatalf("no row for %s", spaceId)
-	return space.SpaceInfo{}
+	i := slices.IndexFunc(list, func(info space.SpaceInfo) bool { return info.Id == spaceId })
+	require.NotEqual(t, -1, i, "no row for %s", spaceId)
+	return list[i]
 }
 
 // The owner of an organization is usually no member of the children

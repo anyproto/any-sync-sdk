@@ -86,6 +86,19 @@ type rotationFixture struct {
 	owner, admin, writer, removed *accountdata.AccountKeys
 }
 
+// removeWithoutKey is the removal an Admin of the parent space writes:
+// an account that is not a member of the child.
+func (f *rotationFixture) removeWithoutKey(t *testing.T) {
+	t.Helper()
+	parentAdmin, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	rec, err := f.log.device(parentAdmin).RecordBuilder().BuildAccountRemoveNoRotate(
+		[]crypto.PubKey{f.removed.SignKey.GetPublic()})
+	require.NoError(t, err)
+	_, err = f.log.accept(rec)
+	require.NoError(t, err)
+}
+
 func newRotationFixture(t *testing.T) *rotationFixture {
 	t.Helper()
 	newKeys := func() *accountdata.AccountKeys {
@@ -119,19 +132,6 @@ func newRotationFixture(t *testing.T) *rotationFixture {
 	_, err = f.log.accept(add)
 	require.NoError(t, err)
 	return f
-}
-
-// removeWithoutKey is the removal an Admin of the parent space writes:
-// an account that is not a member of the child.
-func (f *rotationFixture) removeWithoutKey(t *testing.T) {
-	t.Helper()
-	parentAdmin, err := accountdata.NewRandom()
-	require.NoError(t, err)
-	rec, err := f.log.device(parentAdmin).RecordBuilder().BuildAccountRemoveNoRotate(
-		[]crypto.PubKey{f.removed.SignKey.GetPublic()})
-	require.NoError(t, err)
-	_, err = f.log.accept(rec)
-	require.NoError(t, err)
 }
 
 func rotationPending(acl list.AclList) bool {

@@ -17,20 +17,6 @@ import (
 	"storj.io/drpc"
 )
 
-// DecodeSpaceHeader parses a raw space header as storage and the wire
-// carry it; nil when it does not parse.
-func DecodeSpaceHeader(rawHeader []byte) *spacesyncproto.SpaceHeader {
-	var raw spacesyncproto.RawSpaceHeader
-	if err := raw.UnmarshalVT(rawHeader); err != nil {
-		return nil
-	}
-	hdr := &spacesyncproto.SpaceHeader{}
-	if err := hdr.UnmarshalVT(raw.SpaceHeader); err != nil {
-		return nil
-	}
-	return hdr
-}
-
 // NodeClient is any-sync's node client with the read of a space header.
 type NodeClient interface {
 	nodeclient.NodeClient
@@ -48,10 +34,6 @@ type nodeClient struct {
 	nodeConf nodeconf.Service
 	// turn is the time each node has to serve SpaceHeader.
 	turn time.Duration
-}
-
-func newNodeClient() NodeClient {
-	return &nodeClient{NodeClient: nodeclient.New(), turn: nodePullTimeout}
 }
 
 func (c *nodeClient) Init(a *app.App) error {
@@ -110,6 +92,10 @@ func (c *nodeClient) pullFrom(ctx context.Context, nodeId, spaceId string) (res 
 	return res, true, err
 }
 
+func newNodeClient() NodeClient {
+	return &nodeClient{NodeClient: nodeclient.New(), turn: nodePullTimeout}
+}
+
 // SpaceHeader reads the header of spaceId from the nodes and stores
 // nothing: the device need not hold the space. A space id is the hash
 // of its header, so a header of another space is refused.
@@ -123,4 +109,18 @@ func (a *App) SpaceHeader(ctx context.Context, spaceId string) (*spacesyncproto.
 		return nil, fmt.Errorf("anysyncx: space header %q: %w", spaceId, err)
 	}
 	return DecodeSpaceHeader(raw.RawHeader), nil
+}
+
+// DecodeSpaceHeader parses a raw space header as storage and the wire
+// carry it; nil when it does not parse.
+func DecodeSpaceHeader(rawHeader []byte) *spacesyncproto.SpaceHeader {
+	var raw spacesyncproto.RawSpaceHeader
+	if err := raw.UnmarshalVT(rawHeader); err != nil {
+		return nil
+	}
+	hdr := &spacesyncproto.SpaceHeader{}
+	if err := hdr.UnmarshalVT(raw.SpaceHeader); err != nil {
+		return nil
+	}
+	return hdr
 }

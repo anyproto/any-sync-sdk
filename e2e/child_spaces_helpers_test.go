@@ -83,6 +83,86 @@ type childNet struct {
 	tree        []string
 }
 
+// account opens the first device of a new account.
+func (n *childNet) account(t *testing.T, ctx context.Context, name string) *device {
+	t.Helper()
+	return n.open(t, ctx, &device{name: name, prov: newFixedSeedProvider(t), conf: n.yaml})
+}
+
+// device opens another device of the account of d.
+func (n *childNet) device(t *testing.T, ctx context.Context, d *device, name string) *device {
+	t.Helper()
+	return n.open(t, ctx, &device{name: name, prov: sameAccountFreshDevice(t, d.prov), conf: n.yaml})
+}
+
+// open starts d, which names its account and its network file, in a
+// data dir of its own. Direct peers are off: everything a device gets
+// comes through the nodes.
+func (n *childNet) open(t *testing.T, ctx context.Context, d *device) *device {
+	t.Helper()
+	d.dir = t.TempDir()
+	d.start(t, ctx)
+	t.Cleanup(func() { d.stop() })
+	return d
+}
+
+// coordinatorCall runs fn with a client of the coordinator, dialed from
+// d with its account's identity.
+func (n *childNet) coordinatorCall(ctx context.Context, d *device, fn func(coordinatorproto.DRPCCoordinatorClient) error) error {
+	p, err := d.sdk.PoolInternal().Get(ctx, n.coordinator)
+	if err != nil {
+		return err
+	}
+	return rpcerr.Unwrap(p.DoDrpc(ctx, func(conn drpc.Conn) error {
+		return fn(coordinatorproto.NewDRPCCoordinatorClient(conn))
+	}))
+}
+
+// coordinatorStatus reads the coordinator's status of spaceId as it
+// answers d.
+func (n *childNet) coordinatorStatus(t *testing.T, ctx context.Context, d *device, spaceId string) coordinatorproto.SpaceStatus {
+	t.Helper()
+	var status coordinatorproto.SpaceStatus
+	require.NoError(t, n.coordinatorCall(ctx, d, func(cl coordinatorproto.DRPCCoordinatorClient) error {
+		resp, err := cl.SpaceStatusCheck(ctx, &coordinatorproto.SpaceStatusCheckRequest{SpaceId: spaceId})
+		if err != nil {
+			return err
+		}
+		status = resp.GetPayload().GetStatus()
+		return nil
+	}), "%s: status of %s", d.name, spaceId)
+	return status
+}
+
+// spaceHeader pulls the raw header of spaceId from a tree node that
+// holds it.
+func (n *childNet) spaceHeader(t *testing.T, ctx context.Context, d *device, spaceId string) []byte {
+	t.Helper()
+	var errs []error
+	for _, peerId := range n.tree {
+		p, err := d.sdk.PoolInternal().Get(ctx, peerId)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		var header []byte
+		err = p.DoDrpc(ctx, func(conn drpc.Conn) error {
+			resp, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).SpacePull(ctx, &spacesyncproto.SpacePullRequest{Id: spaceId})
+			if err != nil {
+				return err
+			}
+			header = resp.GetPayload().GetSpaceHeader().GetRawHeader()
+			return nil
+		})
+		if err == nil && len(header) > 0 {
+			return header
+		}
+		errs = append(errs, err)
+	}
+	require.FailNowf(t, "no tree node served the header", "%s: space %s: %v", d.name, spaceId, errors.Join(errs...))
+	return nil
+}
+
 func childSpacesNetwork(t *testing.T) *childNet {
 	t.Helper()
 	path := os.Getenv(childSpacesNetworkEnv)
@@ -114,6 +194,18 @@ func childSpacesNetwork(t *testing.T) *childNet {
 	return n
 }
 
+// until is what a wait helper polls for: ok accepts the value, and
+// what names the awaited state in a failure.
+type until[T any] struct {
+	what string
+	ok   func(T) bool
+}
+
+type (
+	rowIs      = until[space.SpaceInfo]
+	membersAre = until[map[string]space.ChildMember]
+)
+
 // device is one SDK of an account: its own data dir and device key. It
 // can be stopped and started again on the same data.
 type device struct {
@@ -123,29 +215,6 @@ type device struct {
 	conf    []byte
 	sdk     *anysyncsdk.SDK
 	account string
-}
-
-// account opens the first device of a new account.
-func (n *childNet) account(t *testing.T, ctx context.Context, name string) *device {
-	t.Helper()
-	return n.open(t, ctx, &device{name: name, prov: newFixedSeedProvider(t), conf: n.yaml})
-}
-
-// device opens another device of the account of d.
-func (n *childNet) device(t *testing.T, ctx context.Context, d *device, name string) *device {
-	t.Helper()
-	return n.open(t, ctx, &device{name: name, prov: sameAccountFreshDevice(t, d.prov), conf: n.yaml})
-}
-
-// open starts d, which names its account and its network file, in a
-// data dir of its own. Direct peers are off: everything a device gets
-// comes through the nodes.
-func (n *childNet) open(t *testing.T, ctx context.Context, d *device) *device {
-	t.Helper()
-	d.dir = t.TempDir()
-	d.start(t, ctx)
-	t.Cleanup(func() { d.stop() })
-	return d
 }
 
 func (d *device) start(t *testing.T, ctx context.Context) {
@@ -182,18 +251,6 @@ func (d *device) row(ctx context.Context, spaceId string) (space.SpaceInfo, bool
 	}
 	return space.SpaceInfo{}, false
 }
-
-// until is what a wait helper polls for: ok accepts the value, and
-// what names the awaited state in a failure.
-type until[T any] struct {
-	what string
-	ok   func(T) bool
-}
-
-type (
-	rowIs      = until[space.SpaceInfo]
-	membersAre = until[map[string]space.ChildMember]
-)
 
 // waitRow waits until d holds a row of spaceId that is.ok accepts, and
 // returns it. The space list is synced every few polls.
@@ -259,6 +316,88 @@ func (d *device) createChild(t *testing.T, ctx context.Context, parentId, name s
 	return sp
 }
 
+// waitChildren waits until the coordinator's list of the children of
+// parentId, as it answers d, satisfies are.ok. An error, such as a
+// parent the coordinator does not know yet, is waited out too.
+func (d *device) waitChildren(t *testing.T, ctx context.Context, parentId string, are until[map[string]space.ChildStatus]) map[string]space.ChildStatus {
+	t.Helper()
+	var (
+		last    map[string]space.ChildStatus
+		lastErr error
+	)
+	met := waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
+		list, err := d.spaces().Children(ctx, parentId)
+		if lastErr = err; err != nil {
+			return false
+		}
+		last = make(map[string]space.ChildStatus, len(list))
+		for _, c := range list {
+			last[c.Id] = c.Status
+		}
+		return are.ok(last)
+	})
+	require.Truef(t, met, "%s: %s: children of %s are %v, last error %v", d.name, are.what, parentId, last, lastErr)
+	return last
+}
+
+// waitSigned waits until the coordinator lists childId as an active
+// child of parentId: it signed the child. d is an Admin or the Owner
+// of the parent.
+func (d *device) waitSigned(t *testing.T, ctx context.Context, parentId, childId string) {
+	t.Helper()
+	d.waitChildren(t, ctx, parentId, until[map[string]space.ChildStatus]{"child " + childId + " signed", func(m map[string]space.ChildStatus) bool {
+		return m[childId] == space.ChildStatusActive
+	}})
+}
+
+// waitDeletionFinal waits until the coordinator no longer lists childId
+// under parentId: its deletion is final and it stops counting as a
+// child. d is an Admin or the Owner of the parent.
+func (d *device) waitDeletionFinal(t *testing.T, ctx context.Context, parentId, childId string) {
+	t.Helper()
+	d.waitChildren(t, ctx, parentId, until[map[string]space.ChildStatus]{"deletion of " + childId + " final", func(m map[string]space.ChildStatus) bool {
+		_, listed := m[childId]
+		return !listed
+	}})
+}
+
+// waitChildMembers waits until the ACL of childId, as the nodes serve it
+// to d, satisfies are.ok.
+func (d *device) waitChildMembers(t *testing.T, ctx context.Context, childId string, are membersAre) {
+	t.Helper()
+	var (
+		last    = map[string]space.ChildMember{}
+		lastErr error
+	)
+	met := waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
+		list, _, err := d.spaces().ChildMembers(ctx, childId)
+		if lastErr = err; err != nil {
+			return false
+		}
+		last = make(map[string]space.ChildMember, len(list))
+		for _, m := range list {
+			last[m.Identity] = m
+		}
+		return are.ok(last)
+	})
+	require.Truef(t, met, "%s: %s: members of %s are %+v, last error %v", d.name, are.what, childId, last, lastErr)
+}
+
+// waitChildRotationPending waits until the pending rotation of childId,
+// as the nodes serve its ACL to d from the parent's side, reads want.
+func (d *device) waitChildRotationPending(t *testing.T, ctx context.Context, childId string, want bool) {
+	t.Helper()
+	var (
+		last bool
+		err  error
+	)
+	met := waitFor(ctx, 60*time.Second, 250*time.Millisecond, func() bool {
+		last, err = d.spaces().ChildRotationPending(ctx, childId)
+		return err == nil && last == want
+	})
+	require.Truef(t, met, "%s: ChildRotationPending of %s never read %v: last %v, %v", d.name, childId, want, last, err)
+}
+
 // grant is an account to add to a space and its role there.
 type grant struct {
 	to   *device
@@ -314,51 +453,6 @@ func children(t *testing.T, ctx context.Context, d *device, parentId string) map
 	return out
 }
 
-// waitChildren waits until the coordinator's list of the children of
-// parentId, as it answers d, satisfies are.ok. An error, such as a
-// parent the coordinator does not know yet, is waited out too.
-func (d *device) waitChildren(t *testing.T, ctx context.Context, parentId string, are until[map[string]space.ChildStatus]) map[string]space.ChildStatus {
-	t.Helper()
-	var (
-		last    map[string]space.ChildStatus
-		lastErr error
-	)
-	met := waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
-		list, err := d.spaces().Children(ctx, parentId)
-		if lastErr = err; err != nil {
-			return false
-		}
-		last = make(map[string]space.ChildStatus, len(list))
-		for _, c := range list {
-			last[c.Id] = c.Status
-		}
-		return are.ok(last)
-	})
-	require.Truef(t, met, "%s: %s: children of %s are %v, last error %v", d.name, are.what, parentId, last, lastErr)
-	return last
-}
-
-// waitSigned waits until the coordinator lists childId as an active
-// child of parentId: it signed the child. d is an Admin or the Owner
-// of the parent.
-func (d *device) waitSigned(t *testing.T, ctx context.Context, parentId, childId string) {
-	t.Helper()
-	d.waitChildren(t, ctx, parentId, until[map[string]space.ChildStatus]{"child " + childId + " signed", func(m map[string]space.ChildStatus) bool {
-		return m[childId] == space.ChildStatusActive
-	}})
-}
-
-// waitDeletionFinal waits until the coordinator no longer lists childId
-// under parentId: its deletion is final and it stops counting as a
-// child. d is an Admin or the Owner of the parent.
-func (d *device) waitDeletionFinal(t *testing.T, ctx context.Context, parentId, childId string) {
-	t.Helper()
-	d.waitChildren(t, ctx, parentId, until[map[string]space.ChildStatus]{"deletion of " + childId + " final", func(m map[string]space.ChildStatus) bool {
-		_, listed := m[childId]
-		return !listed
-	}})
-}
-
 // childMembers lists the accounts of childId as the nodes serve its ACL
 // to d, by identity.
 func childMembers(t *testing.T, ctx context.Context, d *device, childId string) map[string]space.ChildMember {
@@ -370,28 +464,6 @@ func childMembers(t *testing.T, ctx context.Context, d *device, childId string) 
 		out[m.Identity] = m
 	}
 	return out
-}
-
-// waitChildMembers waits until the ACL of childId, as the nodes serve it
-// to d, satisfies are.ok.
-func (d *device) waitChildMembers(t *testing.T, ctx context.Context, childId string, are membersAre) {
-	t.Helper()
-	var (
-		last    = map[string]space.ChildMember{}
-		lastErr error
-	)
-	met := waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
-		list, _, err := d.spaces().ChildMembers(ctx, childId)
-		if lastErr = err; err != nil {
-			return false
-		}
-		last = make(map[string]space.ChildMember, len(list))
-		for _, m := range list {
-			last[m.Identity] = m
-		}
-		return are.ok(last)
-	})
-	require.Truef(t, met, "%s: %s: members of %s are %+v, last error %v", d.name, are.what, childId, last, lastErr)
 }
 
 // activeAs reports that identity is an active account of a child with
@@ -463,78 +535,6 @@ func (h handle) waitRotationPending(t *testing.T, ctx context.Context, want bool
 	require.Truef(t, met, "%s: RotationPending of %s never read %v: last %v, %v", h.who, h.sp.Id(), want, last, err)
 }
 
-// waitChildRotationPending waits until the pending rotation of childId,
-// as the nodes serve its ACL to d from the parent's side, reads want.
-func (d *device) waitChildRotationPending(t *testing.T, ctx context.Context, childId string, want bool) {
-	t.Helper()
-	var (
-		last bool
-		err  error
-	)
-	met := waitFor(ctx, 60*time.Second, 250*time.Millisecond, func() bool {
-		last, err = d.spaces().ChildRotationPending(ctx, childId)
-		return err == nil && last == want
-	})
-	require.Truef(t, met, "%s: ChildRotationPending of %s never read %v: last %v, %v", d.name, childId, want, last, err)
-}
-
-// coordinatorCall runs fn with a client of the coordinator, dialed from
-// d with its account's identity.
-func (n *childNet) coordinatorCall(ctx context.Context, d *device, fn func(coordinatorproto.DRPCCoordinatorClient) error) error {
-	p, err := d.sdk.PoolInternal().Get(ctx, n.coordinator)
-	if err != nil {
-		return err
-	}
-	return rpcerr.Unwrap(p.DoDrpc(ctx, func(conn drpc.Conn) error {
-		return fn(coordinatorproto.NewDRPCCoordinatorClient(conn))
-	}))
-}
-
-// coordinatorStatus reads the coordinator's status of spaceId as it
-// answers d.
-func (n *childNet) coordinatorStatus(t *testing.T, ctx context.Context, d *device, spaceId string) coordinatorproto.SpaceStatus {
-	t.Helper()
-	var status coordinatorproto.SpaceStatus
-	require.NoError(t, n.coordinatorCall(ctx, d, func(cl coordinatorproto.DRPCCoordinatorClient) error {
-		resp, err := cl.SpaceStatusCheck(ctx, &coordinatorproto.SpaceStatusCheckRequest{SpaceId: spaceId})
-		if err != nil {
-			return err
-		}
-		status = resp.GetPayload().GetStatus()
-		return nil
-	}), "%s: status of %s", d.name, spaceId)
-	return status
-}
-
-// spaceHeader pulls the raw header of spaceId from a tree node that
-// holds it.
-func (n *childNet) spaceHeader(t *testing.T, ctx context.Context, d *device, spaceId string) []byte {
-	t.Helper()
-	var errs []error
-	for _, peerId := range n.tree {
-		p, err := d.sdk.PoolInternal().Get(ctx, peerId)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		var header []byte
-		err = p.DoDrpc(ctx, func(conn drpc.Conn) error {
-			resp, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).SpacePull(ctx, &spacesyncproto.SpacePullRequest{Id: spaceId})
-			if err != nil {
-				return err
-			}
-			header = resp.GetPayload().GetSpaceHeader().GetRawHeader()
-			return nil
-		})
-		if err == nil && len(header) > 0 {
-			return header
-		}
-		errs = append(errs, err)
-	}
-	require.FailNowf(t, "no tree node served the header", "%s: space %s: %v", d.name, spaceId, errors.Join(errs...))
-	return nil
-}
-
 // proxiedNetwork rewrites the address of every node the SDK dials to a
 // local proxy port. Returns the rewritten file and the proxy routes for
 // startTCPProxies: with the proxies down a device on that file is
@@ -578,6 +578,12 @@ type refusalLog struct {
 	seen []string
 }
 
+func (l *refusalLog) entries() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.seen)
+}
+
 // watchRefusals records on log every refusal d's space list reports
 // from now on for the spaces that ids accepts.
 func watchRefusals(t *testing.T, d *device, ids func(string) bool) *refusalLog {
@@ -595,12 +601,6 @@ func watchRefusals(t *testing.T, d *device, ids func(string) bool) *refusalLog {
 	})
 	t.Cleanup(cancel)
 	return log
-}
-
-func (l *refusalLog) entries() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return slices.Clone(l.seen)
 }
 
 // unknownSpaceId returns a well-formed space id the network does not

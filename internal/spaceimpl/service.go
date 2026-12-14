@@ -1649,25 +1649,6 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	return nil
 }
 
-// settlesDelete reports a row whose delete is settled with the
-// coordinator before it is written: an organization that the account
-// owns, or may own: its row shows no role, right after Create and on a
-// device that never loaded the space. A
-// row whose header was never read (no type) says neither that the
-// space is an organization nor, without a mirrored role, whose it is.
-// It could be a child of an organization the account owns, which a
-// signed delete would delete for all its members, so such a row is
-// only removed from the account.
-func settlesDelete(rec techspace.SpaceIndexRecord) bool {
-	if notAParent(rec) != "" {
-		return false
-	}
-	if rec.OwnRole == space.PermissionOwner {
-		return true
-	}
-	return rec.Type != "" && rec.OwnRole == space.PermissionNone
-}
-
 // deleteSettleTimeout bounds how long Delete waits for the coordinator's
 // answer.
 const deleteSettleTimeout = 5 * time.Second
@@ -1678,18 +1659,6 @@ func (s *Service) askDelete(ctx context.Context, spaceId string) error {
 	ctx, cancel := context.WithTimeout(ctx, deleteSettleTimeout)
 	defer cancel()
 	return s.app.SpaceDelete(ctx, spaceId)
-}
-
-// nothingToDelete reports an answer of the coordinator to a signed
-// delete that leaves this account nothing to delete on the network: the
-// coordinator does not know the space, holds it as another account's,
-// or holds it as in deletion or deleted. Any other error settles
-// nothing: the coordinator was not reached, or failed.
-func nothingToDelete(err error) bool {
-	return errors.Is(err, coordinatorproto.ErrSpaceNotExists) ||
-		errors.Is(err, coordinatorproto.ErrSpaceIsCreated) ||
-		errors.Is(err, coordinatorproto.ErrSpaceDeletionPending) ||
-		errors.Is(err, coordinatorproto.ErrSpaceIsDeleted)
 }
 
 // heldChildOf returns a child of parentSpaceId the index holds as a
@@ -3266,4 +3235,35 @@ func mapStatus(typ, local, remote string) space.Status {
 	default:
 		return space.StatusActive
 	}
+}
+
+// settlesDelete reports a row whose delete is settled with the
+// coordinator before it is written: an organization that the account
+// owns, or may own: its row shows no role, right after Create and on a
+// device that never loaded the space. A
+// row whose header was never read (no type) says neither that the
+// space is an organization nor, without a mirrored role, whose it is.
+// It could be a child of an organization the account owns, which a
+// signed delete would delete for all its members, so such a row is
+// only removed from the account.
+func settlesDelete(rec techspace.SpaceIndexRecord) bool {
+	if notAParent(rec) != "" {
+		return false
+	}
+	if rec.OwnRole == space.PermissionOwner {
+		return true
+	}
+	return rec.Type != "" && rec.OwnRole == space.PermissionNone
+}
+
+// nothingToDelete reports an answer of the coordinator to a signed
+// delete that leaves this account nothing to delete on the network: the
+// coordinator does not know the space, holds it as another account's,
+// or holds it as in deletion or deleted. Any other error settles
+// nothing: the coordinator was not reached, or failed.
+func nothingToDelete(err error) bool {
+	return errors.Is(err, coordinatorproto.ErrSpaceNotExists) ||
+		errors.Is(err, coordinatorproto.ErrSpaceIsCreated) ||
+		errors.Is(err, coordinatorproto.ErrSpaceDeletionPending) ||
+		errors.Is(err, coordinatorproto.ErrSpaceIsDeleted)
 }

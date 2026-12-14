@@ -33,22 +33,6 @@ const (
 // and signRetryMax.
 var signRetryTest atomic.Pointer[[2]time.Duration]
 
-// SetSignRetryForTest overrides the bounds of the wait before a refused
-// child space is asked for again and returns a func that restores
-// them. Test seam.
-func SetSignRetryForTest(lo, hi time.Duration) (restore func()) {
-	prev := signRetryTest.Swap(&[2]time.Duration{lo, hi})
-	return func() { signRetryTest.Store(prev) }
-}
-
-// signRetryBounds returns the bounds of that wait in use.
-func signRetryBounds() (lo, hi time.Duration) {
-	if b := signRetryTest.Load(); b != nil {
-		return b[0], b[1]
-	}
-	return signRetryMin, signRetryMax
-}
-
 // ErrSpaceLocalOnly: a local-only space never asks the coordinator for
 // a receipt.
 var ErrSpaceLocalOnly = errors.New("anysyncx: space is local-only")
@@ -108,25 +92,6 @@ type credentialProvider struct {
 	// children whose sign waits for it: true once the nodes answered a
 	// push of the child that they miss the parent.
 	awaiting map[string]map[string]bool
-}
-
-// signRefusal is the last refusal of one child space.
-type signRefusal struct {
-	err  error
-	wait time.Duration
-	// next is when the coordinator is asked again; zero means only on
-	// request.
-	next time.Time
-}
-
-func newCredentialProvider(localOnly *localOnlySpaces) *credentialProvider {
-	return &credentialProvider{
-		localOnly: localOnly,
-		now:       time.Now,
-		refused:   make(map[string]*signRefusal),
-		onNetwork: make(map[string]struct{}),
-		awaiting:  make(map[string]map[string]bool),
-	}
 }
 
 func (c *credentialProvider) Init(a *app.App) error {
@@ -351,6 +316,16 @@ func (c *credentialProvider) answered(ctx context.Context, spaceId string, err e
 	}
 }
 
+func newCredentialProvider(localOnly *localOnlySpaces) *credentialProvider {
+	return &credentialProvider{
+		localOnly: localOnly,
+		now:       time.Now,
+		refused:   make(map[string]*signRefusal),
+		onNetwork: make(map[string]struct{}),
+		awaiting:  make(map[string]map[string]bool),
+	}
+}
+
 // refusalOf names the check behind the coordinator's refusal to sign a
 // child space; RefusalNone for nil and for any other error.
 func refusalOf(err error) space.Refusal {
@@ -369,6 +344,31 @@ func refusalOf(err error) space.Refusal {
 		return space.RefusalSpaceLimitReached
 	}
 	return space.RefusalNone
+}
+
+// SetSignRetryForTest overrides the bounds of the wait before a refused
+// child space is asked for again and returns a func that restores
+// them. Test seam.
+func SetSignRetryForTest(lo, hi time.Duration) (restore func()) {
+	prev := signRetryTest.Swap(&[2]time.Duration{lo, hi})
+	return func() { signRetryTest.Store(prev) }
+}
+
+// signRetryBounds returns the bounds of that wait in use.
+func signRetryBounds() (lo, hi time.Duration) {
+	if b := signRetryTest.Load(); b != nil {
+		return b[0], b[1]
+	}
+	return signRetryMin, signRetryMax
+}
+
+// signRefusal is the last refusal of one child space.
+type signRefusal struct {
+	err  error
+	wait time.Duration
+	// next is when the coordinator is asked again; zero means only on
+	// request.
+	next time.Time
 }
 
 // OnChildSign registers fn for each answer of the coordinator to a

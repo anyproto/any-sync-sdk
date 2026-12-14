@@ -1121,45 +1121,6 @@ type networkSpace struct {
 	storage spacestorage.SpaceStorageCreatePayload
 }
 
-// newForeignChild is a child space of parentSpaceId another account
-// owns.
-func newForeignChild(t *testing.T, network testNetworkKey, parentSpaceId string) *networkSpace {
-	t.Helper()
-	owner, err := accountdata.NewRandom()
-	require.NoError(t, err)
-	return network.newSpace(t, owner, space.SpaceTypeOrganizationSpace, parentSpaceId)
-}
-
-// newSpace is a space of type spaceType that owner created, a
-// top-level one when parentSpaceId is empty.
-func (n testNetworkKey) newSpace(t *testing.T, owner *accountdata.AccountKeys, spaceType, parentSpaceId string) *networkSpace {
-	t.Helper()
-	metadataKey, _, err := crypto.GenerateRandomEd25519KeyPair()
-	require.NoError(t, err)
-	payload, err := spacepayloads.StoragePayloadForSpaceCreateV1(spacepayloads.SpaceCreatePayload{
-		SigningKey:    owner.SignKey,
-		MasterKey:     owner.SignKey,
-		ReadKey:       crypto.NewAES(),
-		MetadataKey:   metadataKey,
-		SpaceType:     spaceType,
-		ParentSpaceId: parentSpaceId,
-	})
-	require.NoError(t, err)
-	return networkSpaceOf(n, owner, payload)
-}
-
-// networkSpaceOf is the space of payload. keys are the account the
-// space's ACL is read as: the one that created it, or a member.
-func networkSpaceOf(network testNetworkKey, keys *accountdata.AccountKeys, payload spacestorage.SpaceStorageCreatePayload) *networkSpace {
-	return &networkSpace{
-		id:      payload.SpaceHeaderWithId.Id,
-		owner:   keys,
-		records: []*consensusproto.RawRecordWithId{payload.AclWithId},
-		network: network,
-		storage: payload,
-	}
-}
-
 // heldBy makes the device of sdk hold the child with its account as
 // an Admin: the storage a pull leaves, the ACL record that adds the
 // account, and the row an accepted invite leaves, which names
@@ -1271,6 +1232,27 @@ func (c *networkSpace) serve(t *testing.T, nodes *fakeNodeClient, posted func(*c
 			return c.accept(rec), nil
 		}
 	})
+}
+
+// newForeignChild is a child space of parentSpaceId another account
+// owns.
+func newForeignChild(t *testing.T, network testNetworkKey, parentSpaceId string) *networkSpace {
+	t.Helper()
+	owner, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	return network.newSpace(t, owner, space.SpaceTypeOrganizationSpace, parentSpaceId)
+}
+
+// networkSpaceOf is the space of payload. keys are the account the
+// space's ACL is read as: the one that created it, or a member.
+func networkSpaceOf(network testNetworkKey, keys *accountdata.AccountKeys, payload spacestorage.SpaceStorageCreatePayload) *networkSpace {
+	return &networkSpace{
+		id:      payload.SpaceHeaderWithId.Id,
+		owner:   keys,
+		records: []*consensusproto.RawRecordWithId{payload.AclWithId},
+		network: network,
+		storage: payload,
+	}
 }
 
 func randomIdentity(t *testing.T) string {
@@ -1540,16 +1522,6 @@ type testNetworkKey struct {
 	key crypto.PrivKey
 }
 
-func newTestNetworkKey(t *testing.T, cfg *config.Config) testNetworkKey {
-	t.Helper()
-	key, pub, err := crypto.GenerateRandomEd25519KeyPair()
-	require.NoError(t, err)
-	const networkId = "networkId: N4N1wDHFpFpovXBqdbq2TDXE9tXdXbtV1eTJFpKJW4YeaJqR"
-	require.Contains(t, string(cfg.Network.NodeConfYAML), networkId)
-	cfg.Network.NodeConfYAML = bytes.Replace(cfg.Network.NodeConfYAML, []byte(networkId), []byte("networkId: "+pub.Network()), 1)
-	return testNetworkKey{t: t, key: key}
-}
-
 // accept signs rec as the network's consensus does.
 func (n testNetworkKey) accept(rec *consensusproto.RawRecord) *consensusproto.RawRecordWithId {
 	n.t.Helper()
@@ -1559,6 +1531,59 @@ func (n testNetworkKey) accept(rec *consensusproto.RawRecord) *consensusproto.Ra
 	rec.AcceptorSignature, err = n.key.Sign(rec.Payload)
 	require.NoError(n.t, err)
 	return listtest.WrapAclRecord(rec)
+}
+
+// newSpace is a space of type spaceType that owner created, a
+// top-level one when parentSpaceId is empty.
+func (n testNetworkKey) newSpace(t *testing.T, owner *accountdata.AccountKeys, spaceType, parentSpaceId string) *networkSpace {
+	t.Helper()
+	metadataKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	payload, err := spacepayloads.StoragePayloadForSpaceCreateV1(spacepayloads.SpaceCreatePayload{
+		SigningKey:    owner.SignKey,
+		MasterKey:     owner.SignKey,
+		ReadKey:       crypto.NewAES(),
+		MetadataKey:   metadataKey,
+		SpaceType:     spaceType,
+		ParentSpaceId: parentSpaceId,
+	})
+	require.NoError(t, err)
+	return networkSpaceOf(n, owner, payload)
+}
+
+// postJoinRequest makes sp hold the join request of a new account, as
+// the network accepted it, and returns its record id. acl is the ACL
+// of sp on this device.
+func (n testNetworkKey) postJoinRequest(t *testing.T, ctx context.Context, sp space.Space, acl list.AclList) string {
+	t.Helper()
+	invite, err := sp.ACL().CreateInvite(ctx)
+	require.NoError(t, err)
+	joiner, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	records, err := acl.RecordsAfter(ctx, "")
+	require.NoError(t, err)
+	st, err := list.NewInMemoryStorage(records[0].Id, records)
+	require.NoError(t, err)
+	joinerAcl, err := list.BuildAclListWithIdentity(joiner, st, recordverifier.NewValidateFull())
+	require.NoError(t, err)
+	requestRec, err := joinerAcl.RecordBuilder().BuildRequestJoin(list.RequestJoinPayload{InviteKey: invite.InviteKey})
+	require.NoError(t, err)
+	request := n.accept(requestRec)
+	acl.Lock()
+	err = acl.AddRawRecord(request)
+	acl.Unlock()
+	require.NoError(t, err)
+	return request.Id
+}
+
+func newTestNetworkKey(t *testing.T, cfg *config.Config) testNetworkKey {
+	t.Helper()
+	key, pub, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	const networkId = "networkId: N4N1wDHFpFpovXBqdbq2TDXE9tXdXbtV1eTJFpKJW4YeaJqR"
+	require.Contains(t, string(cfg.Network.NodeConfYAML), networkId)
+	cfg.Network.NodeConfYAML = bytes.Replace(cfg.Network.NodeConfYAML, []byte(networkId), []byte("networkId: "+pub.Network()), 1)
+	return testNetworkKey{t: t, key: key}
 }
 
 // An Admin of the parent removes a member of a child without the read
@@ -1817,31 +1842,6 @@ func TestSDK_ChildSpace_OnlyParentMembersAreAdmitted(t *testing.T) {
 		requireNothingHeld(t, ctx, sdk, foreign.id)
 		net.nodes.set(func() { net.nodes.get = nil })
 	}
-}
-
-// postJoinRequest makes sp hold the join request of a new account, as
-// the network accepted it, and returns its record id. acl is the ACL
-// of sp on this device.
-func (n testNetworkKey) postJoinRequest(t *testing.T, ctx context.Context, sp space.Space, acl list.AclList) string {
-	t.Helper()
-	invite, err := sp.ACL().CreateInvite(ctx)
-	require.NoError(t, err)
-	joiner, err := accountdata.NewRandom()
-	require.NoError(t, err)
-	records, err := acl.RecordsAfter(ctx, "")
-	require.NoError(t, err)
-	st, err := list.NewInMemoryStorage(records[0].Id, records)
-	require.NoError(t, err)
-	joinerAcl, err := list.BuildAclListWithIdentity(joiner, st, recordverifier.NewValidateFull())
-	require.NoError(t, err)
-	requestRec, err := joinerAcl.RecordBuilder().BuildRequestJoin(list.RequestJoinPayload{InviteKey: invite.InviteKey})
-	require.NoError(t, err)
-	request := n.accept(requestRec)
-	acl.Lock()
-	err = acl.AddRawRecord(request)
-	acl.Unlock()
-	require.NoError(t, err)
-	return request.Id
 }
 
 // An organization and its spaces have no guest role. The calls that
@@ -2983,21 +2983,6 @@ type modelNet struct {
 	sdk     *SDK
 }
 
-// openOnCoordinatorModel opens the SDK of a modelNet.
-func openOnCoordinatorModel(t *testing.T, ctx context.Context) *modelNet {
-	t.Helper()
-	net := installFakeNetwork(t)
-	coord := &coordinatorModel{spaces: map[string]coordSpace{}}
-	net.coord.status, net.coord.del = coord.status, coord.delete
-	dataDir := t.TempDir()
-	cfg := childTestConfig(t, dataDir)
-	network := newTestNetworkKey(t, &cfg)
-	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sdk.Close() })
-	return &modelNet{net: net, coord: coord, network: network, sdk: sdk}
-}
-
 // serveAcl makes the fake nodes serve the ACL of sp and take a record
 // as the coordinator does: for an active space, on the authority of the
 // parent when the account owns the parent, and on none otherwise. The
@@ -3036,6 +3021,21 @@ func (m *modelNet) serveAcl(t *testing.T, sp *networkSpace, parentOwned bool) (t
 		}
 	})
 	return taken
+}
+
+// openOnCoordinatorModel opens the SDK of a modelNet.
+func openOnCoordinatorModel(t *testing.T, ctx context.Context) *modelNet {
+	t.Helper()
+	net := installFakeNetwork(t)
+	coord := &coordinatorModel{spaces: map[string]coordSpace{}}
+	net.coord.status, net.coord.del = coord.status, coord.delete
+	dataDir := t.TempDir()
+	cfg := childTestConfig(t, dataDir)
+	network := newTestNetworkKey(t, &cfg)
+	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sdk.Close() })
+	return &modelNet{net: net, coord: coord, network: network, sdk: sdk}
 }
 
 // The coordinator takes the signed delete of a space from its owner,

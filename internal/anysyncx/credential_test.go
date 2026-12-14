@@ -54,6 +54,11 @@ type signFixture struct {
 	deleted map[string]bool
 }
 
+// restart is the provider of the next process over the same index.
+func (f *signFixture) restart() {
+	f.refused = make(map[string]*signRefusal)
+}
+
 func newSignFixture() *signFixture {
 	f := &signFixture{coord: &signCoordinator{}, clock: time.Unix(1_700_000_000, 0)}
 	f.credentialProvider = newCredentialProvider(newLocalOnlySpaces())
@@ -72,11 +77,6 @@ func newSignFixture() *signFixture {
 	}
 	f.recorded.Store(&recorded)
 	return f
-}
-
-// restart is the provider of the next process over the same index.
-func (f *signFixture) restart() {
-	f.refused = make(map[string]*signRefusal)
 }
 
 func testSpaceHeader(t *testing.T, parentSpaceId string) *spacesyncproto.RawSpaceHeaderWithId {

@@ -111,29 +111,6 @@ func (a *aclAPI) afterFirstPush(ctx context.Context) (context.Context, context.C
 	}
 }
 
-// sharingTimeout bounds the requests a sharing call makes after the
-// first push.
-var sharingTimeout = newAtomicInterval(time.Minute)
-
-// SetSharingTimeoutForTest overrides sharingTimeout and returns a func
-// that restores it. Test seam.
-func SetSharingTimeoutForTest(d time.Duration) (restore func()) {
-	prev := sharingTimeout.Swap(int64(d))
-	return func() { sharingTimeout.Store(prev) }
-}
-
-// publishTimeout bounds one request that publishes an ACL record after
-// the first push: a node that stays connected and does not answer fails
-// the call before sharingTimeout.
-const publishTimeout = 30 * time.Second
-
-// withPublishTimeout runs call under publishTimeout.
-func withPublishTimeout(ctx context.Context, call func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
-	defer cancel()
-	return call(ctx)
-}
-
 // callWaitingForLog runs an ACL publish call with the log-not-ready
 // retry described on addRecordWaitingForLog. call is re-invoked whole on
 // each attempt — for client methods without a build/publish split (e.g.
@@ -230,38 +207,6 @@ func ensureShareable(ctx context.Context, s *spaceImpl) error {
 		return nil
 	}
 	return fmt.Errorf("acl: make shareable (after %d attempts): %w: %w", maxAttempts, space.ErrSpaceUnknown, lastErr)
-}
-
-// notPushedInTime is the error of a wait for the first push of a space
-// that the caller's context ended.
-func notPushedInTime(ctxErr error) error {
-	return fmt.Errorf("acl: make shareable: %w: %w", space.ErrSpaceUnknown, ctxErr)
-}
-
-// makeShareableBackoff is the pause between two make-shareable requests
-// for a space the coordinator does not know yet.
-var makeShareableBackoff = newAtomicInterval(time.Second)
-
-// SetMakeShareableBackoffForTest overrides that pause and returns a
-// func that restores it. Test seam.
-func SetMakeShareableBackoffForTest(d time.Duration) (restore func()) {
-	prev := makeShareableBackoff.Swap(int64(d))
-	return func() { makeShareableBackoff.Store(prev) }
-}
-
-// signRefusal returns the error of the check this space failed when
-// the coordinator refused to sign it, nil when its row holds no such
-// refusal.
-func (s *spaceImpl) signRefusal(ctx context.Context) error {
-	rec, ok := s.tsp.Get(ctx, s.id)
-	if !ok {
-		return nil
-	}
-	cause := refusalErr(rec.Refusal)
-	if cause == nil {
-		return nil
-	}
-	return fmt.Errorf("acl: space %q is on no node, the coordinator refused it (%s): %w", s.id, rec.Refusal, cause)
 }
 
 // isSpaceNotPushedYet matches the coordinator's "space not exists"
@@ -648,37 +593,6 @@ func (a *aclAPI) RevokeGuestKey(ctx context.Context) error {
 	return a.s.clearIssuedKey(ctx, techspace.IssuedKeyGuest)
 }
 
-// guestRoleRefusal returns space.ErrNoGuestRole for a space of a type
-// with no guest role: an organization and its spaces. The row's type
-// decides, a set-once copy of the header's. A row with no type yet
-// takes the header's: the space is loaded for it, and one that does not
-// load returns that error.
-func (s *spaceImpl) guestRoleRefusal(ctx context.Context, op string) error {
-	rec, _ := s.tsp.Get(ctx, s.id)
-	spaceType := rec.Type
-	if spaceType == "" {
-		handle, err := s.app.GetSpace(ctx, s.id)
-		if err != nil {
-			return fmt.Errorf("acl: load space: %w", err)
-		}
-		hdr := spaceHeader(ctx, handle)
-		if hdr == nil {
-			return fmt.Errorf("acl: %s: space %q: header not readable", op, s.id)
-		}
-		spaceType = hdr.SpaceType
-	}
-	if hasGuestRole(spaceType) {
-		return nil
-	}
-	return fmt.Errorf("acl: %s: space %q of type %s: %w", op, s.id, spaceType, space.ErrNoGuestRole)
-}
-
-// hasGuestRole reports whether a space of the header type lets an
-// account hold the guest role.
-func hasGuestRole(spaceType string) bool {
-	return spaceType != space.SpaceTypeOrganization && spaceType != space.SpaceTypeOrganizationSpace
-}
-
 // activeGuestIdentities lists every ACL account currently holding
 // guest permission.
 func (a *aclAPI) activeGuestIdentities(ctx context.Context) ([]crypto.PubKey, error) {
@@ -759,6 +673,92 @@ func (a *aclAPI) StopSharing(ctx context.Context) error {
 	// StopSharing revokes every invite as a side effect.
 	a.clearStaleMemberCustody(ctx)
 	return nil
+}
+
+// signRefusal returns the error of the check this space failed when
+// the coordinator refused to sign it, nil when its row holds no such
+// refusal.
+func (s *spaceImpl) signRefusal(ctx context.Context) error {
+	rec, ok := s.tsp.Get(ctx, s.id)
+	if !ok {
+		return nil
+	}
+	cause := refusalErr(rec.Refusal)
+	if cause == nil {
+		return nil
+	}
+	return fmt.Errorf("acl: space %q is on no node, the coordinator refused it (%s): %w", s.id, rec.Refusal, cause)
+}
+
+// guestRoleRefusal returns space.ErrNoGuestRole for a space of a type
+// with no guest role: an organization and its spaces. The row's type
+// decides, a set-once copy of the header's. A row with no type yet
+// takes the header's: the space is loaded for it, and one that does not
+// load returns that error.
+func (s *spaceImpl) guestRoleRefusal(ctx context.Context, op string) error {
+	rec, _ := s.tsp.Get(ctx, s.id)
+	spaceType := rec.Type
+	if spaceType == "" {
+		handle, err := s.app.GetSpace(ctx, s.id)
+		if err != nil {
+			return fmt.Errorf("acl: load space: %w", err)
+		}
+		hdr := spaceHeader(ctx, handle)
+		if hdr == nil {
+			return fmt.Errorf("acl: %s: space %q: header not readable", op, s.id)
+		}
+		spaceType = hdr.SpaceType
+	}
+	if hasGuestRole(spaceType) {
+		return nil
+	}
+	return fmt.Errorf("acl: %s: space %q of type %s: %w", op, s.id, spaceType, space.ErrNoGuestRole)
+}
+
+// sharingTimeout bounds the requests a sharing call makes after the
+// first push.
+var sharingTimeout = newAtomicInterval(time.Minute)
+
+// SetSharingTimeoutForTest overrides sharingTimeout and returns a func
+// that restores it. Test seam.
+func SetSharingTimeoutForTest(d time.Duration) (restore func()) {
+	prev := sharingTimeout.Swap(int64(d))
+	return func() { sharingTimeout.Store(prev) }
+}
+
+// publishTimeout bounds one request that publishes an ACL record after
+// the first push: a node that stays connected and does not answer fails
+// the call before sharingTimeout.
+const publishTimeout = 30 * time.Second
+
+// withPublishTimeout runs call under publishTimeout.
+func withPublishTimeout(ctx context.Context, call func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+	return call(ctx)
+}
+
+// notPushedInTime is the error of a wait for the first push of a space
+// that the caller's context ended.
+func notPushedInTime(ctxErr error) error {
+	return fmt.Errorf("acl: make shareable: %w: %w", space.ErrSpaceUnknown, ctxErr)
+}
+
+// makeShareableBackoff is the pause between two make-shareable requests
+// for a space the coordinator does not know yet.
+var makeShareableBackoff = newAtomicInterval(time.Second)
+
+// SetMakeShareableBackoffForTest overrides that pause and returns a
+// func that restores it. Test seam.
+func SetMakeShareableBackoffForTest(d time.Duration) (restore func()) {
+	prev := makeShareableBackoff.Swap(int64(d))
+	return func() { makeShareableBackoff.Store(prev) }
+}
+
+// hasGuestRole reports whether a space of the header type lets an
+// account hold the guest role.
+func hasGuestRole(spaceType string) bool {
+	return spaceType != space.SpaceTypeOrganization && spaceType != space.SpaceTypeOrganizationSpace
 }
 
 // newReadKeyChange mints a fresh metadata privkey + read key. The

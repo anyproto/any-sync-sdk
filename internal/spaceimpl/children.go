@@ -53,28 +53,6 @@ func (s *Service) CreateChild(ctx context.Context, req space.CreateChildRequest)
 	}, parentId)
 }
 
-// notAParent says why the space of an index row cannot have children,
-// "" when nothing on the row rules it out. A parent is an organization.
-// A row with no type yet (joined, never loaded) is not judged.
-func notAParent(rec techspace.SpaceIndexRecord) string {
-	switch {
-	case IsChild(rec):
-		return "a child space"
-	case rec.Derived:
-		return "a derived space"
-	case rec.Type != "" && rec.Type != space.SpaceTypeOrganization:
-		return "of type " + rec.Type
-	}
-	return ""
-}
-
-// IsChild reports the row of a child space: it names a parent or has
-// the child type. A device that reads no parent from a header fills the
-// type alone.
-func IsChild(rec techspace.SpaceIndexRecord) bool {
-	return rec.ParentSpaceId != "" || rec.Type == space.SpaceTypeOrganizationSpace
-}
-
 // acceptedRow returns the index row of a space the account holds as an
 // accepted space: not unknown, deleted or pending.
 func (s *Service) acceptedRow(ctx context.Context, op, spaceId string) (techspace.SpaceIndexRecord, error) {
@@ -114,38 +92,11 @@ func (s *Service) setRefusal(ctx context.Context, spaceId string, refusal space.
 	}
 }
 
-// refusalErr returns the coordinator's error behind a recorded refusal
-// to sign a child space; nil for any other value.
-func refusalErr(refusal space.Refusal) error {
-	switch refusal {
-	case space.RefusalParentNotAvailable:
-		return space.ErrParentSpaceNotAvailable
-	case space.RefusalParentInvalid:
-		return space.ErrParentSpaceInvalid
-	case space.RefusalParentPermissionDenied:
-		return space.ErrParentPermissionDenied
-	case space.RefusalChildLimitReached:
-		return space.ErrChildSpacesLimitReached
-	case space.RefusalParentDeleted:
-		return space.ErrParentSpaceDeleted
-	case space.RefusalSpaceLimitReached:
-		return space.ErrCoordinatorLimitReached
-	}
-	return nil
-}
-
 // ownsOrMayOwn reports a live row whose space the account owns, or may
 // own. This device need not store the space.
 func (s *Service) ownsOrMayOwn(spaceId string) bool {
 	rec, ok := s.tsp.Get(context.Background(), spaceId)
 	return ok && !rec.IsDeleted() && mayOwn(rec)
-}
-
-// mayOwn reports a row whose space the account owns, or may own: the
-// ACL mirror has not written a role yet, as on a device that does not
-// store the space.
-func mayOwn(rec techspace.SpaceIndexRecord) bool {
-	return rec.OwnRole == space.PermissionOwner || rec.OwnRole == space.PermissionNone
 }
 
 // RetryPush asks the coordinator to sign the child spaceId now — see
@@ -189,19 +140,6 @@ func (s *Service) Children(ctx context.Context, parentSpaceId string) ([]space.C
 		out = append(out, space.ChildSpace{Id: child.SpaceId, Status: childStatus(child.Status)})
 	}
 	return out, nil
-}
-
-func childStatus(st coordinatorproto.SpaceStatus) space.ChildStatus {
-	switch st {
-	case coordinatorproto.SpaceStatus_SpaceStatusCreated:
-		return space.ChildStatusActive
-	case coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion,
-		coordinatorproto.SpaceStatus_SpaceStatusDeletionStarted:
-		return space.ChildStatusDeletionPending
-	case coordinatorproto.SpaceStatus_SpaceStatusDeleted:
-		return space.ChildStatusDeleted
-	}
-	return space.ChildStatusUnknown
 }
 
 // childTarget checks that spaceId can be acted on as a child space from
@@ -421,6 +359,68 @@ func (s *Service) DeleteChild(ctx context.Context, childSpaceId string) error {
 	}
 	_ = s.OffloadSpace(ctx, childSpaceId)
 	return nil
+}
+
+// notAParent says why the space of an index row cannot have children,
+// "" when nothing on the row rules it out. A parent is an organization.
+// A row with no type yet (joined, never loaded) is not judged.
+func notAParent(rec techspace.SpaceIndexRecord) string {
+	switch {
+	case IsChild(rec):
+		return "a child space"
+	case rec.Derived:
+		return "a derived space"
+	case rec.Type != "" && rec.Type != space.SpaceTypeOrganization:
+		return "of type " + rec.Type
+	}
+	return ""
+}
+
+// IsChild reports the row of a child space: it names a parent or has
+// the child type. A device that reads no parent from a header fills the
+// type alone.
+func IsChild(rec techspace.SpaceIndexRecord) bool {
+	return rec.ParentSpaceId != "" || rec.Type == space.SpaceTypeOrganizationSpace
+}
+
+// refusalErr returns the coordinator's error behind a recorded refusal
+// to sign a child space; nil for any other value.
+func refusalErr(refusal space.Refusal) error {
+	switch refusal {
+	case space.RefusalParentNotAvailable:
+		return space.ErrParentSpaceNotAvailable
+	case space.RefusalParentInvalid:
+		return space.ErrParentSpaceInvalid
+	case space.RefusalParentPermissionDenied:
+		return space.ErrParentPermissionDenied
+	case space.RefusalChildLimitReached:
+		return space.ErrChildSpacesLimitReached
+	case space.RefusalParentDeleted:
+		return space.ErrParentSpaceDeleted
+	case space.RefusalSpaceLimitReached:
+		return space.ErrCoordinatorLimitReached
+	}
+	return nil
+}
+
+// mayOwn reports a row whose space the account owns, or may own: the
+// ACL mirror has not written a role yet, as on a device that does not
+// store the space.
+func mayOwn(rec techspace.SpaceIndexRecord) bool {
+	return rec.OwnRole == space.PermissionOwner || rec.OwnRole == space.PermissionNone
+}
+
+func childStatus(st coordinatorproto.SpaceStatus) space.ChildStatus {
+	switch st {
+	case coordinatorproto.SpaceStatus_SpaceStatusCreated:
+		return space.ChildStatusActive
+	case coordinatorproto.SpaceStatus_SpaceStatusPendingDeletion,
+		coordinatorproto.SpaceStatus_SpaceStatusDeletionStarted:
+		return space.ChildStatusDeletionPending
+	case coordinatorproto.SpaceStatus_SpaceStatusDeleted:
+		return space.ChildStatusDeleted
+	}
+	return space.ChildStatusUnknown
 }
 
 // networkErr wraps the error of a call that needs an answer from the

@@ -91,16 +91,6 @@ func (s *Service) residentHeader(ctx context.Context, spaceId string) *spacesync
 	return spaceHeader(ctx, handle)
 }
 
-// spaceHeader returns the header of a loaded space, nil when it does
-// not parse.
-func spaceHeader(ctx context.Context, handle anysyncx.SpaceHandle) *spacesyncproto.SpaceHeader {
-	desc, err := handle.Inner().Description(ctx)
-	if err != nil || desc.SpaceHeader == nil {
-		return nil
-	}
-	return anysyncx.DecodeSpaceHeader(desc.SpaceHeader.RawHeader)
-}
-
 // resolveSpaceType returns the cached tech-space SpaceType when present,
 // otherwise falls back to the authoritative header value. Keeps List/Info
 // cheap on the common path while guaranteeing correctness on cold restore
@@ -135,4 +125,14 @@ func (s *Service) resolveAuthor(ctx context.Context, spaceId string) string {
 		}
 	}
 	return ""
+}
+
+// spaceHeader returns the header of a loaded space, nil when it does
+// not parse.
+func spaceHeader(ctx context.Context, handle anysyncx.SpaceHandle) *spacesyncproto.SpaceHeader {
+	desc, err := handle.Inner().Description(ctx)
+	if err != nil || desc.SpaceHeader == nil {
+		return nil
+	}
+	return anysyncx.DecodeSpaceHeader(desc.SpaceHeader.RawHeader)
 }

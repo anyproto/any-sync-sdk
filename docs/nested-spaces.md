@@ -183,7 +183,8 @@ that allow no second member refuse everything that lets an account in: an
 account added with any role or with none, a new invite and a new request
 to join. A removal, a key rotation and a change of owner pass under any
 limits, so the parent keeps its levers over a child whose owner's limits
-dropped.
+dropped. A change of role is counted: raising a Reader to Writer needs a
+free place for a writer.
 
 An organization that is shared takes a place in its owner's shared-spaces
 limit, like any other space.
@@ -222,7 +223,8 @@ their roles from the child's ACL. Names need the child's key and are not
 readable. The network serves the ACL of a space to any account that knows
 its id, so this read is not restricted by role: the list of children is
 what gives the ids. A child that is signed and not pushed yet is in the
-list, and its ACL is not on the network.
+list, and its ACL is not on the network. A child in deletion stays in the
+list with that status, and its ACL is not served.
 
 ## Removing a member without the read key
 
@@ -254,7 +256,8 @@ An Admin of the parent cannot remove from a child an account it could not
 remove from the parent itself: the parent's Owner or another Admin. The
 parent's Owner can remove anyone but the child's owner. Nobody removes
 themselves this way: the author of a keyless removal is never among the
-accounts it removes.
+accounts it removes. These limits are on the keyless removal; a removal
+with the read key follows the child's own roles.
 
 ## Removing a member of the parent
 
@@ -340,8 +343,8 @@ its own list in the node configuration, `secure.compatibleVersions`. A
 node on version 14 starts only with a list that holds 14, so a network
 with its own list adds 14 to it before it updates a node.
 
-Once a child exists, no node goes back to an older version. A limit set
-back to zero stops new children, not the records of the existing ones.
+A limit set back to zero stops new children, not the records of the
+existing ones.
 
 ## SDK surface
 

@@ -467,6 +467,16 @@ func TestGlobalConsumeRecords(t *testing.T) {
 	require.Empty(t, fx.ps.addrs[e.peerId])
 	require.Equal(t, []string{"s1"}, fx.store.SpaceIds(b.peerId))
 	require.Nil(t, fx.handler("s2"))
+
+	// Space-KV peer with matching selfIdentity is recognized as an own device.
+	require.True(t, fx.store.IsOwnPeer(a.peerId))
+	require.False(t, fx.store.IsOwnPeer(b.peerId))
+	require.Equal(t, []string{a.peerId}, fx.store.OwnGlobalPeerIds("s1"))
+	require.Equal(t, []string{a.peerId}, fx.store.OwnGlobalPeerIds("new-space"))
+	require.True(t, fx.store.HasSpace(a.peerId, "new-space"))
+
+	fx.g.SpaceUnloaded("s1")
+	require.False(t, fx.store.IsOwnPeer(a.peerId))
 }
 
 func TestGlobalPublishHeartbeat(t *testing.T) {

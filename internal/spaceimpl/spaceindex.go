@@ -309,7 +309,7 @@ func (s *spaceImpl) WaitIndexSynced(ctx context.Context) error {
 		// any-sync swallows per-peer failures; the rollup flips Synced
 		// only on HeadsApply from a responsible peer). Absent tree after
 		// convergence = index exists nowhere = done.
-		if serr == nil && s.app.SyncStatus().Status(s.id).State == space.SyncStateSynced {
+		if serr == nil && s.app.ReadConverged(s.id) {
 			_, gerr := s.store.Get(ctx, objectId)
 			if gerr == nil || errors.Is(gerr, treestorage.ErrUnknownTreeId) {
 				return nil

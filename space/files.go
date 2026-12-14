@@ -154,6 +154,8 @@ const (
 	FileStateInFlight FileSyncState = "inflight"
 	// FileStateLimited — the network refused backup (storage limit).
 	FileStateLimited FileSyncState = "limited"
+	// FileStatePlanRequired — backup waits for a file-write sync grant.
+	FileStatePlanRequired FileSyncState = "plan_required"
 )
 
 // FileStatus is the point-in-time durability + availability view of
@@ -173,10 +175,11 @@ type FileStatus struct {
 
 // FileStats are per-space aggregate counts.
 type FileStats struct {
-	Total    int
-	Durable  int
-	InFlight int
-	Limited  int
+	Total        int
+	Durable      int
+	InFlight     int
+	Limited      int
+	PlanRequired int
 }
 
 // Variant selects which representation of a file to open. Variants

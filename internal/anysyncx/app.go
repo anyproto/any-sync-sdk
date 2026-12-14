@@ -13,6 +13,8 @@ import (
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/debugstat"
+	"github.com/anyproto/any-sync/auth/authclient"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/acl/aclclient"
 	"github.com/anyproto/any-sync/commonspace/acl/aclwaiter"
@@ -37,6 +39,8 @@ import (
 	"github.com/anyproto/any-sync/nodeconf/nodeconfstore"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/anyproto/any-sync/util/syncqueues"
+	"github.com/cheggaaa/mb/v3"
+	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/auth"
 	"github.com/anyproto/any-sync-sdk/config"
@@ -142,6 +146,16 @@ type App struct {
 	// pub/sub). Registered as an app component; reached through the
 	// PubSub* pass-throughs.
 	pubsub pubsub.Service
+
+	auth             authclient.Client
+	peerManagers     *peerManagerProvider
+	lastRetryRefresh atomic.Int64
+	onAuthWake       atomic.Pointer[func()]
+	authWake         *mb.MB[struct{}]
+	authCancel       context.CancelFunc
+	authUnsub        func()
+	authDone         chan struct{}
+	authStopOnce     sync.Once
 }
 
 // componentWrap, when set, may replace the coordinator client, the node
@@ -220,7 +234,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Membership: psMembership,
 		Crypto:     psCrypto,
 		Peers:      psPeers,
-		OnStatus:   logPubSubStatus,
+		OnStatus:   psPeers.onStatus,
 	})
 	// A handshaked local peer's shared space set changed — head-sync
 	// whatever we share with it right away rather than on the next
@@ -251,7 +265,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		global *p2p.Global
 		subs   *globalSubs
 	)
-	peerManagers := newPeerManagerProvider(localOnly, peerStore, globalPeersOrNil(peerStore, globalEnabled), globalCfg.MaxConnections, nil)
+	peerManagers := newPeerManagerProvider(localOnly, peerStore, globalPeersOrNil(peerStore, globalEnabled), globalCfg.MaxConnections)
 	if globalEnabled {
 		global = p2p.NewGlobal(globalCfg, keys.PeerId, keys.SignKey.GetPublic().Account(), peerStore, statusBook, addrBook)
 		// asks from global peers are recorded here and read by the
@@ -324,12 +338,13 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(nodeconfstore.New()).
 		Register(nodeconfsource.New()).
 		Register(nodeconf.New()).
-		Register(secureservice.New())
+		Register(wrapComponent(secureservice.New()))
 	registerTransports(a, globalEnabled)
 	var inbox inboxclient.InboxClient
 	if !cfg.Headless {
 		inbox = inboxclient.New()
 	}
+	rawNodes := newNodeClient(nil, nil)
 	a.Register(peerservice.New()).
 		Register(server.New()).
 		Register(stream).
@@ -338,8 +353,13 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(pool.New()).
 		Register(p2pSrv).
 		Register(peerManagers).
-		Register(wrapComponent(coordinatorclient.New())).
-		Register(wrapComponent(newNodeClient())).
+		Register(wrapComponent(coordinatorclient.New()))
+	if !cfg.Headless {
+		a.Register(newReceiptStore(filepath.Join(cfg.Storage.DataDir, receiptsDirName))).
+			Register(wrapComponent(authclient.New())).
+			Register(authclient.NewPushGate())
+	}
+	a.Register(wrapComponent(rawNodes)).
 		Register(storage).
 		Register(tree).
 		Register(syncqueues.New()).
@@ -417,8 +437,17 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		localOnly:          localOnly,
 		cred:               cred,
 		pubsub:             psvc,
+		peerManagers:       peerManagers,
 	}
+	out.auth, _ = a.Component(authclient.CName).(authclient.Client)
 	cred.kick = sync.SyncSpaces
+	cred.canWrite = out.CanWrite
+	cred.onDenied = out.AuthRefresh
+	rawNodes.canWrite = out.CanWrite
+	rawNodes.onWriteDenied = out.WriteDenied
+	peerManagers.canWrite = func(spaceId string) bool {
+		return out.CanWrite(authproto.Permission_SyncWrite, spaceId)
+	}
 	psPeers.app = out
 	psCrypto.app = out
 	psMembership.app = out
@@ -475,6 +504,9 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// rollup's Error state: nothing syncs until the app updates.
 	out.syncStatus.SetNetworkIncompatibleFn(func() bool {
 		return networkRefusesClient(nc.NetworkCompatibilityStatus())
+	})
+	out.syncStatus.SetCanWriteFn(func(spaceId string) bool {
+		return out.CanWrite(authproto.Permission_SyncWrite, spaceId)
 	})
 	// Connected direct peers (LAN or global) are responsible senders
 	// too, so a space synced purely peer-to-peer still advances to
@@ -542,6 +574,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// back-reference the peer-facing SpacePush handler loads through.
 	sync.headCache = out.headCache
 	sync.app.Store(out)
+	out.startAuthObserver()
 	return out, nil
 }
 
@@ -553,6 +586,7 @@ var ErrSpaceClosing = errors.New("anysyncx: space is closing")
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	a.StopAuthObserver()
 	a.CloseSyncJobs()
 	if a.spaceCache != nil {
 		_ = a.spaceCache.Close()
@@ -565,6 +599,164 @@ func (a *App) Close(ctx context.Context) error {
 		a.storage.closeAll()
 	}
 	return err
+}
+
+const (
+	retryRefreshDebounce  = 2 * time.Second
+	authResumeConcurrency = 4
+	authResumeSyncTimeout = 20 * time.Second
+)
+
+// CanWrite reports whether writes with perm to spaceId are permitted by
+// the local sync-grant state. Always true in headless mode, when
+// grants are not enforced, and for local-only spaces.
+func (a *App) CanWrite(perm authproto.Permission, spaceId string) bool {
+	if a.auth == nil || (spaceId != "" && a.localOnly.has(spaceId)) {
+		return true
+	}
+	return a.auth.CanWrite(perm, spaceId)
+}
+
+// WriteDenied reports a node peer's grant denial for (perm, spaceId) to
+// the receipt client.
+func (a *App) WriteDenied(peerId string, perm authproto.Permission, spaceId string) {
+	if a.auth == nil || peerId == "" || (spaceId != "" && a.localOnly.has(spaceId)) {
+		return
+	}
+	a.auth.WriteDenied(peerId, perm, spaceId)
+}
+
+// AuthState returns the current sync receipt state.
+func (a *App) AuthState() authclient.State {
+	if a.auth == nil {
+		return authclient.State{}
+	}
+	return a.auth.State()
+}
+
+// AuthRefresh asks the receipt client to fetch a fresh receipt now.
+func (a *App) AuthRefresh() {
+	if a.auth != nil {
+		a.auth.Refresh()
+	}
+}
+
+// RefreshIfDenied triggers a debounced receipt refresh when writes with
+// perm to spaceId are currently blocked.
+func (a *App) RefreshIfDenied(perm authproto.Permission, spaceId string) {
+	if !a.CanWrite(perm, spaceId) && tryEvery(&a.lastRetryRefresh, retryRefreshDebounce) {
+		a.AuthRefresh()
+	}
+}
+
+// AuthExpectGrants starts post-purchase polling for newly issued grants.
+func (a *App) AuthExpectGrants() {
+	if a.auth != nil {
+		a.auth.ExpectGrants()
+	}
+}
+
+// AuthObserve registers fn for sync receipt and writability changes.
+func (a *App) AuthObserve(fn func(authclient.State)) (cancel func()) {
+	if a.auth == nil || fn == nil {
+		return func() {}
+	}
+	return a.auth.Observe(fn)
+}
+
+// SetOnAuthWake installs an SDK-level callback invoked by the auth
+// resume worker whenever the receipt state changes.
+func (a *App) SetOnAuthWake(fn func()) {
+	if fn == nil {
+		a.onAuthWake.Store(nil)
+		return
+	}
+	a.onAuthWake.Store(&fn)
+}
+
+// StopAuthObserver stops and joins the auth resume worker. Idempotent.
+func (a *App) StopAuthObserver() {
+	a.authStopOnce.Do(func() {
+		if a.authUnsub != nil {
+			a.authUnsub()
+		}
+		if a.authCancel != nil {
+			a.authCancel()
+		}
+		if a.authWake != nil {
+			_ = a.authWake.Close()
+		}
+		if a.authDone != nil {
+			<-a.authDone
+		}
+	})
+}
+
+func (a *App) startAuthObserver() {
+	if a.auth == nil {
+		return
+	}
+	a.authWake = mb.New[struct{}](1)
+	ctx, cancel := context.WithCancel(context.Background())
+	a.authCancel = cancel
+	a.authDone = make(chan struct{})
+	a.authUnsub = a.auth.Observe(func(authclient.State) {
+		_ = a.authWake.TryAdd(struct{}{})
+	})
+	go a.authObserverLoop(ctx)
+}
+
+func (a *App) authObserverLoop(ctx context.Context) {
+	defer close(a.authDone)
+	for {
+		if _, err := a.authWake.WaitOne(ctx); err != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.handleAuthChange(ctx)
+	}
+}
+
+func (a *App) handleAuthChange(ctx context.Context) {
+	if a.peerManagers != nil {
+		a.peerManagers.noteWritabilityChanged()
+	}
+	if a.syncStatus != nil {
+		a.syncStatus.RefreshAll()
+		a.syncStatus.PresenceChanged()
+	}
+	if fn := a.onAuthWake.Load(); fn != nil {
+		(*fn)()
+	}
+	writable := slices.DeleteFunc(a.sync.snapshotSpaces(), func(sp commonspace.Space) bool {
+		return a.IsLocalOnly(sp.Id()) || !a.CanWrite(authproto.Permission_SyncWrite, sp.Id())
+	})
+	if len(writable) == 0 {
+		return
+	}
+	sem := make(chan struct{}, authResumeConcurrency)
+	var wg sync.WaitGroup
+	for _, sp := range writable {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		}
+		wg.Add(1)
+		go func(sp commonspace.Space) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			syncCtx, cancel := context.WithTimeout(ctx, authResumeSyncTimeout)
+			defer cancel()
+			if err := sp.SyncHeads(syncCtx); err != nil {
+				streamLog.Debug("auth resume head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
+			}
+		}(sp)
+	}
+	wg.Wait()
 }
 
 // SyncStatus exposes the per-account sync-status registry. Its
@@ -822,11 +1014,12 @@ func (a *App) Headless() bool { return a.headless }
 // local-only spaces even if a peer names one directly.
 func (a *App) IsLocalOnly(spaceId string) bool { return a.localOnly.has(spaceId) }
 
-// LocalPeerHasSpace reports whether a LAN peer advertised sharing
-// spaceId in the exchange. The SpacePush handler uses it to bound
-// which spaces a peer may seed onto this device.
+// LocalPeerHasSpace reports whether a direct peer is known to share
+// spaceId (LAN exchange, global space record, or own-account device).
+// The SpacePush handler uses it to bound which spaces a peer may seed
+// onto this device.
 func (a *App) LocalPeerHasSpace(peerId, spaceId string) bool {
-	return slices.Contains(a.peerStore.SpaceIds(peerId), spaceId)
+	return a.peerStore.HasSpace(peerId, spaceId)
 }
 
 // MarkSpaceLocalOnly pins spaceId to this device: its peer manager
@@ -921,6 +1114,22 @@ func (a *App) PeerSyncStats(spaceId string) []PeerSyncSnapshot {
 		return nil
 	}
 	return ts.Stats()
+}
+
+// ReadConverged reports whether spaceId has confirmed convergence with
+// a connected peer in this run — either full two-way sync, or a clean
+// inbound pull round while outbound sync-node writes are gated by
+// SyncStatePlanRequired.
+func (a *App) ReadConverged(spaceId string) bool {
+	if a.syncStatus.Converged(spaceId) {
+		return true
+	}
+	if a.syncStatus.Status(spaceId).State != space.SyncStatePlanRequired || a.ParkedTreeCount(spaceId) > 0 {
+		return false
+	}
+	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
+		return !p.LastSyncAt.IsZero() && p.LastErr == "" && p.Pending == 0
+	})
 }
 
 // ParkedTreeCount returns the number of trees parked for retry in
@@ -1119,3 +1328,16 @@ func loadAccountKeys(ctx context.Context, p auth.Provider) (*accountdata.Account
 
 // quiet "imported and not used" if accountservice changes.
 var _ = accountservice.CName
+
+func tryEvery(last *atomic.Int64, interval time.Duration) bool {
+	now := time.Now().UnixNano()
+	for {
+		prev := last.Load()
+		if prev != 0 && now-prev < int64(interval) {
+			return false
+		}
+		if last.CompareAndSwap(prev, now) {
+			return true
+		}
+	}
+}

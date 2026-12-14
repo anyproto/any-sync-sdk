@@ -1369,7 +1369,7 @@ func (s *Service) WaitListSynced(ctx context.Context) error {
 		if s.tsp.SpaceId() != "" &&
 			s.tsp.SyncHeads(ctx) == nil &&
 			s.app.ParkedTreeCount(s.tsp.SpaceId()) == 0 &&
-			s.app.SyncStatus().Status(s.tsp.SpaceId()).State == space.SyncStateSynced {
+			s.app.ReadConverged(s.tsp.SpaceId()) {
 			return nil
 		}
 		select {
@@ -2312,7 +2312,7 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 			member = res.granted
 		}
 		if !member || !exists {
-			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
+			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", translateACLError(err))
 		}
 		// An active row is a member asking again.
 		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
@@ -2417,9 +2417,9 @@ func (s *Service) CancelJoin(ctx context.Context, spaceId string) error {
 	// node reject the record instead, with an opaque transport error —
 	// one re-snapshot tells the two apart, so a benign race never
 	// surfaces as a hard failure.
-	err := jc.CancelJoin(ctx, spaceId)
-	if err != nil && !errors.Is(err, list.ErrNoSuchRecord) && ctx.Err() == nil {
-		err = jc.CancelJoin(ctx, spaceId)
+	err := translateACLError(jc.CancelJoin(ctx, spaceId))
+	if err != nil && !errors.Is(err, list.ErrNoSuchRecord) && !errors.Is(err, space.ErrPlanRequired) && ctx.Err() == nil {
+		err = translateACLError(jc.CancelJoin(ctx, spaceId))
 	}
 	if err != nil {
 		if errors.Is(err, list.ErrNoSuchRecord) {

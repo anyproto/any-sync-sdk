@@ -11,12 +11,16 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app"
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/credentialprovider"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	anynet "github.com/anyproto/any-sync/net"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/node/nodeclient"
+	"github.com/anyproto/any-sync/nodeconf"
 
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -62,7 +66,10 @@ var ErrSpaceLocalOnly = errors.New("anysyncx: space is local-only")
 type credentialProvider struct {
 	coordClient coordinatorclient.CoordinatorClient
 	nodes       NodeClient
+	nodeConf    nodeconf.Service
 	localOnly   *localOnlySpaces
+	canWrite    func(perm authproto.Permission, spaceId string) bool
+	onDenied    func()
 
 	// onChildSign is told each answer of the coordinator to a request
 	// to sign a child space: the check the child failed, RefusalNone
@@ -97,6 +104,7 @@ type credentialProvider struct {
 func (c *credentialProvider) Init(a *app.App) error {
 	c.coordClient = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
 	c.nodes = a.MustComponent(nodeclient.CName).(NodeClient)
+	c.nodeConf, _ = a.Component(nodeconf.CName).(nodeconf.Service)
 	return nil
 }
 
@@ -111,6 +119,12 @@ func (c *credentialProvider) GetCredential(ctx context.Context, header *spacesyn
 func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.RawSpaceHeaderWithId, now bool) ([]byte, error) {
 	if c.localOnly.has(header.Id) {
 		return nil, fmt.Errorf("%w: refusing coordinator receipt for %s", ErrSpaceLocalOnly, header.Id)
+	}
+	if targetPeer := peer.CtxPeerAddr(ctx); targetPeer != "" && c.nodeConf != nil && len(c.nodeConf.NodeTypes(targetPeer)) == 0 {
+		return nil, nil
+	}
+	if c.canWrite != nil && !c.canWrite(authproto.Permission_SyncWrite, header.Id) {
+		return nil, space.ErrPlanRequired
 	}
 	hdr := DecodeSpaceHeader(header.RawHeader)
 	child := hdr != nil && hdr.ParentSpaceId != ""
@@ -143,6 +157,12 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 		SpaceId:     header.Id,
 		SpaceHeader: header.RawHeader,
 	})
+	if anyauth.IsGrantDenied(err) {
+		if c.onDenied != nil {
+			c.onDenied()
+		}
+		return nil, space.ErrPlanRequired
+	}
 	if child {
 		c.answered(ctx, header.Id, err)
 	}

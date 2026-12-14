@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/ipfs/go-cid"
 
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
@@ -66,7 +68,13 @@ func (s *Service) RunFileJob(ctx context.Context, job status.Job) error {
 		if row.ObjectId == "" {
 			return fmt.Errorf("files: row %s has no objectId; cannot resolve its payloads object", job.FileId)
 		}
+		if !s.app.CanWrite(authproto.Permission_FileWrite, job.SpaceId) {
+			return status.ErrPlanRequired
+		}
 		err = s.files.DriveDurable(ctx, payloadsRegistrar{p: pa}, job.SpaceId, row.ObjectId, job.FileId)
+		if anyauth.IsGrantDenied(err) {
+			return fmt.Errorf("%w: %s", status.ErrPlanRequired, job.FileId)
+		}
 		if errors.Is(err, upload.ErrLimited) {
 			return fmt.Errorf("%w: %s", status.ErrLimited, job.FileId)
 		}
@@ -229,7 +237,10 @@ func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileSt
 		if job, ok, err := q.Get(ctx, status.KindDurable, s.id, fileId); err == nil && ok {
 			st.Attempts = job.Attempts
 			st.LastErr = job.LastErr
-			if job.Limited {
+			switch {
+			case job.PlanRequired || (!job.Limited && !s.app.CanWrite(authproto.Permission_FileWrite, s.id)):
+				st.State = space.FileStatePlanRequired
+			case job.Limited:
 				st.State = space.FileStateLimited
 			}
 		}

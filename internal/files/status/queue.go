@@ -23,7 +23,7 @@ import (
 var log = logger.NewNamed("sdk.files.status")
 
 // QueueCollection persists the pending jobs:
-// {id: "<kind>/<spaceId>/<fileId>", kind, sp, fid, att, next, lastErr, lim}.
+// {id: "<kind>/<spaceId>/<fileId>", kind, sp, fid, att, next, lastErr, lim, plan}.
 const QueueCollection = "files_queue"
 
 // Job kinds.
@@ -45,6 +45,9 @@ type Job struct {
 	// on the slow cadence (headroom appears by quota raise / deletes),
 	// or immediately via Kick.
 	Limited bool
+	// PlanRequired: the last attempt was parked for lack of a file-write
+	// sync grant. Woken immediately when a grant arrives.
+	PlanRequired bool
 }
 
 func (j Job) id() string { return j.Kind + "/" + j.SpaceId + "/" + j.FileId }
@@ -52,6 +55,10 @@ func (j Job) id() string { return j.Kind + "/" + j.SpaceId + "/" + j.FileId }
 // ErrLimited is returned by a Runner to mark a limit refusal (mapped
 // from the broker's per-item outcome).
 var ErrLimited = errors.New("filestatus: storage limit exceeded")
+
+// ErrPlanRequired is returned by a Runner when a file backup cannot
+// proceed for lack of a file-write sync grant.
+var ErrPlanRequired = errors.New("filestatus: sync plan required")
 
 // ErrNoFileNodes is returned by a Runner when the network lists no file
 // nodes (a local-only network): nothing was attempted, so the job waits
@@ -81,6 +88,7 @@ const (
 	baseBackoff    = 30 * time.Second
 	maxBackoff     = 10 * time.Minute
 	limitedBackoff = 10 * time.Minute
+	planReqBackoff = time.Minute
 	noNodesBackoff = time.Minute
 	// pinTimeout bounds one pin attempt; fetched blocks persist, so the
 	// next attempt resumes.
@@ -153,6 +161,7 @@ func (q *Queue) Run() {
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(fieldNext, a.NewNumberFloat64(0))
 		v.Del(fieldAtt)
+		v.Del(fieldPlanReq)
 		return v, true, nil
 	})
 	if _, err := q.coll.Find(triedJobs).Update(q.ctx, mod); err != nil {
@@ -216,6 +225,7 @@ func (q *Queue) Enqueue(ctx context.Context, kind, spaceId, fileId string) error
 		v.Set(fieldFile, a.NewString(fileId))
 		v.Set(fieldNext, a.NewNumberFloat64(0)) // due now
 		v.Del(fieldLimited)
+		v.Del(fieldPlanReq)
 		v.Del(fieldLastErr)
 		return v, true, nil
 	})
@@ -322,9 +332,12 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 		return false, err
 	}
 	id := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}.id()
+	var updated Job
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(fieldNext, a.NewNumberFloat64(0))
 		v.Del(fieldLimited)
+		v.Del(fieldPlanReq)
+		updated = jobFromValue(v)
 		return v, true, nil
 	})
 	q.mu.Lock()
@@ -340,8 +353,67 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 		}
 		return false, err
 	}
+	q.notify(updated, false)
 	q.Kick()
 	return true, nil
+}
+
+// WakePlanRequired wakes every parked KindDurable job whose space has
+// become writable, notifying status listeners and kicking the worker.
+func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
+	if q == nil || q.ctx.Err() != nil {
+		return
+	}
+	filter := query.Key{Path: []string{fieldPlanReq}, Filter: query.NewComp(query.CompOpEq, true)}
+	iter, err := q.coll.Find(filter).Iter(q.ctx)
+	if err != nil {
+		return
+	}
+	var parked []Job
+	for iter.Next() {
+		doc, err := iter.Doc()
+		if err != nil {
+			break
+		}
+		job := jobFromValue(doc.Value())
+		if job.Kind == KindDurable && (canWrite == nil || canWrite(job.SpaceId)) {
+			parked = append(parked, job)
+		}
+	}
+	_ = iter.Close()
+	if len(parked) == 0 {
+		return
+	}
+	settleCtx := context.WithoutCancel(q.ctx)
+	var woken []Job
+	for _, job := range parked {
+		var updated Job
+		mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+			if !v.GetBool(fieldPlanReq) {
+				return v, false, nil
+			}
+			v.Set(fieldNext, a.NewNumberFloat64(0))
+			v.Del(fieldPlanReq)
+			updated = jobFromValue(v)
+			return v, true, nil
+		})
+		q.mu.Lock()
+		if q.blocked[job.SpaceId] > 0 {
+			q.mu.Unlock()
+			continue
+		}
+		res, uerr := q.coll.UpdateId(settleCtx, job.id(), mod)
+		q.mu.Unlock()
+		if uerr == nil && res.Modified > 0 {
+			woken = append(woken, updated)
+		}
+	}
+	for _, job := range woken {
+		q.notify(job, false)
+	}
+	if len(woken) > 0 {
+		q.Kick()
+	}
 }
 
 // RemoveSpace drops every pending job of a space (space deletion —
@@ -511,6 +583,8 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 	// again.
 	settleCtx := context.WithoutCancel(q.ctx)
 	if err == nil {
+		job.Limited = false
+		job.PlanRequired = false
 		if derr := q.coll.DeleteId(settleCtx, job.id()); derr != nil && !errors.Is(derr, anystore.ErrDocNotFound) {
 			log.Warn("dequeue failed", zap.String("job", job.id()), zap.Error(derr))
 		}
@@ -518,12 +592,17 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 		return
 	}
 	job.LastErr = err.Error()
-	job.Limited = errors.Is(err, ErrLimited)
+	job.PlanRequired = errors.Is(err, ErrPlanRequired)
+	job.Limited = !job.PlanRequired && errors.Is(err, ErrLimited)
 	var delay time.Duration
-	if errors.Is(err, ErrNoFileNodes) {
+	switch {
+	case job.PlanRequired:
+		delay = planReqBackoff
+		log.Debug("job parked: sync plan required", zap.String("job", job.id()))
+	case errors.Is(err, ErrNoFileNodes):
 		delay = noNodesBackoff
 		log.Debug("job parked: no file nodes", zap.String("job", job.id()))
-	} else {
+	default:
 		job.Attempts++
 		delay = baseBackoff << min(job.Attempts-1, 5)
 		if delay > maxBackoff {
@@ -544,6 +623,11 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 			v.Set(fieldLimited, a.NewTrue())
 		} else {
 			v.Del(fieldLimited)
+		}
+		if job.PlanRequired {
+			v.Set(fieldPlanReq, a.NewTrue())
+		} else {
+			v.Del(fieldPlanReq)
 		}
 		return v, true, nil
 	})
@@ -568,17 +652,19 @@ const (
 	fieldNext    = "next"
 	fieldLastErr = "lastErr"
 	fieldLimited = "lim"
+	fieldPlanReq = "plan"
 )
 
 func jobFromValue(v *anyenc.Value) Job {
 	return Job{
-		Kind:     string(v.GetStringBytes(fieldKind)),
-		SpaceId:  string(v.GetStringBytes(fieldSpace)),
-		FileId:   string(v.GetStringBytes(fieldFile)),
-		Attempts: v.GetInt(fieldAtt),
-		NextAt:   time.Unix(int64(v.GetFloat64(fieldNext)), 0),
-		LastErr:  string(v.GetStringBytes(fieldLastErr)),
-		Limited:  v.GetBool(fieldLimited),
+		Kind:         string(v.GetStringBytes(fieldKind)),
+		SpaceId:      string(v.GetStringBytes(fieldSpace)),
+		FileId:       string(v.GetStringBytes(fieldFile)),
+		Attempts:     v.GetInt(fieldAtt),
+		NextAt:       time.Unix(int64(v.GetFloat64(fieldNext)), 0),
+		LastErr:      string(v.GetStringBytes(fieldLastErr)),
+		Limited:      v.GetBool(fieldLimited),
+		PlanRequired: v.GetBool(fieldPlanReq),
 	}
 }
 

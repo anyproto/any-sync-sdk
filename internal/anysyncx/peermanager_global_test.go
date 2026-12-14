@@ -42,9 +42,13 @@ func (h *hangingPool) getCount() int {
 	return len(h.gets)
 }
 
-type fakeGlobalPeers struct{ ids []string }
+type fakeGlobalPeers struct {
+	ids    []string
+	ownIds []string
+}
 
-func (f *fakeGlobalPeers) GlobalPeerIds(string) []string { return f.ids }
+func (f *fakeGlobalPeers) GlobalPeerIds(string) []string    { return f.ids }
+func (f *fakeGlobalPeers) OwnGlobalPeerIds(string) []string { return f.ownIds }
 
 // recordingSendPool resolves the PeerGetter of every Send and records
 // the audience; nodeUp toggles the node-stream signal.

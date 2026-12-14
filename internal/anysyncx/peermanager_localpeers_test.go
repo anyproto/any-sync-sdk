@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/anyproto/any-sync/net/peer"
@@ -70,6 +71,12 @@ type fakeNodeConf struct {
 }
 
 func (f *fakeNodeConf) NodeIds(string) []string { return f.nodeIds }
+func (f *fakeNodeConf) NodeTypes(id string) []nodeconf.NodeType {
+	if slices.Contains(f.nodeIds, id) {
+		return []nodeconf.NodeType{nodeconf.NodeTypeTree}
+	}
+	return nil
+}
 
 func newTestManager(nodes []string, local *fakeLocalPeers, reachable map[string]peer.Peer) *spacePeerManager {
 	m := &spacePeerManager{

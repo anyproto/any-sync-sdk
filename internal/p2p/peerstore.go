@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"maps"
 	"slices"
 	"sync"
 
@@ -55,6 +56,17 @@ func newSourceIndex() *sourceIndex {
 	return &sourceIndex{bySpace: map[string][]string{}, byPeer: map[string][]string{}}
 }
 
+// dropPeerFromSpace removes peerId from a space's peer list, deleting
+// the entry when it empties. Callers hold the store lock.
+func (idx *sourceIndex) dropPeerFromSpace(spaceId, peerId string) {
+	peers := slices.DeleteFunc(idx.bySpace[spaceId], func(s string) bool { return s == peerId })
+	if len(peers) == 0 {
+		delete(idx.bySpace, spaceId)
+		return
+	}
+	idx.bySpace[spaceId] = peers
+}
+
 // PeerStore tracks the peers that SHARE spaces with this device and
 // which spaces, per source: LAN peers from the space exchange, global
 // peers from key-value records, account peers from the account's
@@ -68,13 +80,17 @@ func newSourceIndex() *sourceIndex {
 type PeerStore struct {
 	mu           sync.Mutex
 	sources      [3]*sourceIndex
+	own          map[string]struct{}
 	srcObs       []SourceObserver
 	srcSpacesObs []SourceSpacesObserver
 	status       *StatusBook
 }
 
 func NewPeerStore() *PeerStore {
-	return &PeerStore{sources: [3]*sourceIndex{newSourceIndex(), newSourceIndex(), newSourceIndex()}}
+	return &PeerStore{
+		sources: [3]*sourceIndex{newSourceIndex(), newSourceIndex(), newSourceIndex()},
+		own:     map[string]struct{}{},
+	}
 }
 
 func (p *PeerStore) Init(_ *app.App) error { return nil }
@@ -167,12 +183,39 @@ func (p *PeerStore) accountOnly(peerId string) bool {
 	return account && !global && !lan
 }
 
+// SetOwnPeer marks whether a global peer belongs to this account's own
+// identity (verified via signed space records or the account record).
+func (p *PeerStore) SetOwnPeer(peerId string, own bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if own {
+		p.own[peerId] = struct{}{}
+	} else {
+		delete(p.own, peerId)
+	}
+}
+
+// IsOwnPeer reports whether peerId is a device of this account.
+func (p *PeerStore) IsOwnPeer(peerId string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.isOwnLocked(peerId)
+}
+
+func (p *PeerStore) isOwnLocked(peerId string) bool {
+	if _, ok := p.sources[SourceAccount].byPeer[peerId]; ok {
+		return true
+	}
+	_, ok := p.own[peerId]
+	return ok
+}
+
 // HasSpace reports whether the peer is known to hold spaceId through
 // any source; a device of this account holds every space.
 func (p *PeerStore) HasSpace(peerId, spaceId string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.sources[SourceAccount].byPeer[peerId]; ok {
+	if p.isOwnLocked(peerId) {
 		return true
 	}
 	for _, idx := range p.sources {
@@ -261,11 +304,29 @@ func (p *PeerStore) GlobalPeerIds(spaceId string) []string {
 	return p.rankGlobal(ids, status)
 }
 
-// globalUnionLocked adds the account peers to ids, deduplicated, in a
-// stable order. Callers hold p.mu.
+// OwnGlobalPeerIds returns the own global devices known to have spaceId,
+// most recently seen first, disabled tier excluded.
+func (p *PeerStore) OwnGlobalPeerIds(spaceId string) []string {
+	p.mu.Lock()
+	ids := slices.DeleteFunc(p.globalUnionLocked(p.sources[SourceGlobal].bySpace[spaceId]), func(id string) bool {
+		return !p.isOwnLocked(id)
+	})
+	status := p.status
+	p.mu.Unlock()
+	return p.rankGlobal(ids, status)
+}
+
+// globalUnionLocked adds own devices (account record and space-record
+// own-identity peers) to ids, deduplicated, in a stable order. Callers
+// hold p.mu.
 func (p *PeerStore) globalUnionLocked(ids []string) []string {
 	out := slices.Clone(ids)
 	for _, id := range sortedKeys(p.sources[SourceAccount].byPeer) {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(p.own)) {
 		if !slices.Contains(out, id) {
 			out = append(out, id)
 		}
@@ -376,24 +437,11 @@ func (p *PeerStore) rankGlobal(ids []string, status *StatusBook) []string {
 	return res
 }
 
-// dropPeerFromSpace removes peerId from a space's peer list, deleting
-// the entry when it empties. Callers hold the store lock.
-func (idx *sourceIndex) dropPeerFromSpace(spaceId, peerId string) {
-	peers := slices.DeleteFunc(idx.bySpace[spaceId], func(s string) bool { return s == peerId })
-	if len(peers) == 0 {
-		delete(idx.bySpace, spaceId)
-		return
-	}
-	idx.bySpace[spaceId] = peers
-}
-
 func sortedKeys(m map[string][]string) []string {
-	out := make([]string, 0, len(m))
-	for id := range m {
-		out = append(out, id)
+	if len(m) == 0 {
+		return nil
 	}
-	slices.Sort(out)
-	return out
+	return slices.Sorted(maps.Keys(m))
 }
 
 // diff returns the elements of a that are not in b. Both inputs sorted.

@@ -541,3 +541,56 @@ func TestQueue_RejectsWriteTxContext(t *testing.T) {
 	require.ErrorIs(t, kickErr, ErrWriteTxContext)
 	require.ErrorIs(t, q.RemoveSpace(tx.Context(), "sp1"), ErrWriteTxContext)
 }
+
+func TestQueuePlanRequiredAndWake(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu       sync.Mutex
+		writable = map[string]bool{}
+	)
+	canWrite := func(spaceId string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return writable[spaceId]
+	}
+
+	rec := &recorder{err: func(job Job, _ int) error {
+		if !canWrite(job.SpaceId) {
+			return fmt.Errorf("%w: %s", ErrPlanRequired, job.FileId)
+		}
+		return nil
+	}}
+	q, _ := newQueue(t, rec)
+	q.Run()
+
+	require.NoError(t, q.Enqueue(ctx, KindDurable, "sp1", "f1"))
+	require.NoError(t, q.Enqueue(ctx, KindDurable, "sp2", "f2"))
+	waitFor(t, func() bool {
+		j1, ok1, _ := q.Get(ctx, KindDurable, "sp1", "f1")
+		j2, ok2, _ := q.Get(ctx, KindDurable, "sp2", "f2")
+		return ok1 && j1.PlanRequired && ok2 && j2.PlanRequired
+	})
+
+	j1, ok, err := q.Get(ctx, KindDurable, "sp1", "f1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, j1.PlanRequired)
+	assert.False(t, j1.Limited)
+	assert.Zero(t, j1.Attempts, "ErrPlanRequired must not increment Attempts")
+	assert.True(t, j1.NextAt.After(time.Now().Add(30*time.Second)))
+
+	// Grant arrives for sp1 only: WakePlanRequired wakes sp1 and leaves sp2 parked.
+	mu.Lock()
+	writable["sp1"] = true
+	mu.Unlock()
+	q.WakePlanRequired(canWrite)
+
+	waitFor(t, func() bool {
+		_, ok, err := q.Get(ctx, KindDurable, "sp1", "f1")
+		return err == nil && !ok
+	})
+	j2, ok, err := q.Get(ctx, KindDurable, "sp2", "f2")
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.True(t, j2.PlanRequired, "non-writable space stays parked")
+}

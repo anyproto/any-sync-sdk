@@ -12,6 +12,7 @@ import (
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/valyala/fastjson"
 
@@ -173,6 +174,7 @@ func (s *spaceImpl) Bundles() space.BundlesAPI { return s.bundles }
 // instead of waiting for the periodic timer. Blocks until the round
 // completes and returns its error verbatim.
 func (s *spaceImpl) SyncHeads(ctx context.Context) error {
+	s.app.RefreshIfDenied(authproto.Permission_SyncWrite, s.id)
 	return s.app.SyncHeads(ctx, s.id)
 }
 

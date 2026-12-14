@@ -258,13 +258,25 @@ func (t *treeSyncerAdapter) ShouldPull(ctx context.Context, objectId string, roo
 // registry errors: a missing registry would mean we have a bug in
 // SDK boot ordering, and silently bypassing it would re-create the
 // listener-loss bug this method exists to fix.
-func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, missing []string) (err error) {
+func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, missing []string) error {
+	return t.syncRound(ctx, p, existing, missing, 0)
+}
+
+// SyncGated implements any-sync's optional treesyncer.GatedSyncer for peers
+// that refuse writes from this account, pulling existing and missing trees
+// while accounting for withheld local-only trees so the round does not report
+// false convergence.
+func (t *treeSyncerAdapter) SyncGated(ctx context.Context, p peer.Peer, round treesyncer.GatedRound) error {
+	return t.syncRound(ctx, p, round.Existing, round.Missing, len(round.Withheld))
+}
+
+func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, existing, missing []string, withheld int) (err error) {
 	gate, ok := t.job.enterRound()
 	if !ok {
 		return nil
 	}
 	defer t.job.leaveRound()
-	defer func() { t.record(p.Id(), len(missing), len(existing), err) }()
+	defer func() { t.record(p.Id(), len(missing), len(existing)+withheld, err) }()
 	if t.registry == nil {
 		return ErrSpaceRegistryUnset
 	}

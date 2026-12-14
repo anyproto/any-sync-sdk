@@ -503,3 +503,87 @@ func TestTick_ForgetDuringStatusLeavesNothing(t *testing.T) {
 	assert.Equal(t, []space.SyncState{space.SyncStateUnknown}, states(), "the new tracker reads on the next tick")
 	assert.Equal(t, 1, baselines())
 }
+
+func TestRollup_PlanRequiredPriorityAndTransitions(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+
+	var (
+		nodes        atomic.Int32
+		incompatible atomic.Bool
+		canWrite     atomic.Bool
+	)
+	nodes.Store(1)
+	canWrite.Store(false)
+
+	svc.SetNodeIdsFn(func(string) []string { return []string{"node"} })
+	svc.SetPeerCountsFn(func(string) (int, int, int) { return int(nodes.Load()), 0, 0 })
+	svc.SetNetworkIncompatibleFn(incompatible.Load)
+	svc.SetCanWriteFn(func(string) bool { return canWrite.Load() })
+	svc.SetTotalFn(func(string) int { return 2 })
+
+	var mu sync.Mutex
+	var seen []space.SyncState
+	svc.SubscribeStatus(func(ev space.SpaceSyncStatus) {
+		mu.Lock()
+		seen = append(seen, ev.State)
+		mu.Unlock()
+	})
+	states := func() []space.SyncState {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]space.SyncState(nil), seen...)
+	}
+
+	assert.Equal(t, "plan_required", space.SyncStatePlanRequired.String())
+
+	tr := svc.For("space-1")
+	// PlanRequired wins over Unknown, Syncing, and Synced; Converged reflects actual peer convergence.
+	assert.Equal(t, space.SyncStatePlanRequired, svc.Status("space-1").State)
+	assert.False(t, svc.Converged("space-1"))
+	tr.HeadsChange("obj", []string{"h1"})
+	assert.Equal(t, space.SyncStatePlanRequired, svc.Status("space-1").State, "PlanRequired wins over Syncing")
+	assert.False(t, svc.Converged("space-1"))
+	tr.BulkSyncedFromPeer("node")
+	assert.Equal(t, space.SyncStatePlanRequired, svc.Status("space-1").State, "PlanRequired wins over Synced")
+	assert.True(t, svc.Converged("space-1"))
+
+	svc.Tick()
+	assert.Equal(t, []space.SyncState{space.SyncStatePlanRequired}, states())
+
+	// Offline wins over PlanRequired.
+	nodes.Store(0)
+	svc.PresenceChanged()
+	assert.Equal(t, space.SyncStateOffline, svc.Status("space-1").State)
+	assert.False(t, svc.Converged("space-1"))
+	svc.Tick()
+	assert.Equal(t, []space.SyncState{space.SyncStatePlanRequired, space.SyncStateOffline}, states())
+
+	// Error wins over Offline and PlanRequired.
+	incompatible.Store(true)
+	assert.Equal(t, space.SyncStateError, svc.Status("space-1").State)
+	nodes.Store(1)
+	assert.Equal(t, space.SyncStateError, svc.Status("space-1").State)
+	assert.False(t, svc.Converged("space-1"))
+	incompatible.Store(false)
+	assert.True(t, svc.Converged("space-1"))
+	svc.PresenceChanged()
+	svc.Tick()
+	assert.Equal(t, []space.SyncState{
+		space.SyncStatePlanRequired,
+		space.SyncStateOffline,
+		space.SyncStatePlanRequired,
+	}, states())
+
+	// Grant acquired flips PlanRequired -> Synced and emits on SubscribeStatus.
+	canWrite.Store(true)
+	svc.RefreshAll()
+	svc.PresenceChanged()
+	svc.Tick()
+	assert.Equal(t, []space.SyncState{
+		space.SyncStatePlanRequired,
+		space.SyncStateOffline,
+		space.SyncStatePlanRequired,
+		space.SyncStateSynced,
+	}, states())
+}

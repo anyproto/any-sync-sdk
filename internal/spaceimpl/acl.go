@@ -516,12 +516,9 @@ func (a *aclAPI) requireOwner(ctx context.Context, op string) error {
 // RemoveAccounts re-encrypts the rotated key for remaining members,
 // guests included.
 //
-// A context that ended before the call returns its error. A space with
-// no guest role is refused next, before the caller's role is read.
+// guestRoleRefusal runs first: a context that ended before the call
+// returns its error, and a space with no guest role is refused.
 func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
-	if err := ctx.Err(); err != nil {
-		return space.Invite{}, fmt.Errorf("acl: %w", err)
-	}
 	if err := a.s.guestRoleRefusal(ctx, "CreateGuestKey"); err != nil {
 		return space.Invite{}, err
 	}
@@ -700,8 +697,11 @@ func (s *spaceImpl) signRefusal(ctx context.Context) error {
 // with no guest role: an organization and its spaces. The row's type
 // decides, a set-once copy of the header's. A row with no type yet
 // takes the header's: the space is loaded for it, and one that does not
-// load returns that error.
+// load returns that error. A context that ended returns its error.
 func (s *spaceImpl) guestRoleRefusal(ctx context.Context, op string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("acl: %w", err)
+	}
 	rec, _ := s.tsp.Get(ctx, s.id)
 	spaceType := rec.Type
 	if spaceType == "" {

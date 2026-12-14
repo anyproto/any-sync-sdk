@@ -4005,6 +4005,59 @@ func TestSDK_Sharing_ContextEndedBeforeTheCall(t *testing.T) {
 	})
 }
 
+// A call that names the guest role returns the error of a context that
+// ended before it, and publishes nothing.
+func TestSDK_GuestRoleCalls_ContextEndedBeforeTheCall(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	net := installFakeNetwork(t)
+	net.coord.shareable = func(string) error { return nil }
+	dataDir := t.TempDir()
+	cfg := childTestConfig(t, dataDir)
+	network := newTestNetworkKey(t, &cfg)
+	var posted atomic.Int32
+	net.nodes.add = func(_ string, rec *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+		posted.Add(1)
+		return network.accept(rec), nil
+	}
+	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+	plain, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Plain"})
+	require.NoError(t, err)
+	handle, err := sdk.app.GetSpace(ctx, plain.Id())
+	require.NoError(t, err)
+	acl := handle.Inner().Acl()
+
+	// A Reader, a join request and a guest key: with a live context
+	// each call below publishes a record.
+	reader := randomIdentity(t)
+	require.NoError(t, plain.ACL().AddAccounts(ctx, []space.MemberAdd{{Identity: reader, Permission: space.PermissionReader}}))
+	request := network.postJoinRequest(t, ctx, plain, acl)
+	_, err = plain.ACL().CreateGuestKey(ctx)
+	require.NoError(t, err)
+	head, postedBefore := acl.Head().Id, posted.Load()
+
+	ended, end := context.WithCancel(ctx)
+	end()
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"RevokeGuestKey", func() error { return plain.ACL().RevokeGuestKey(ended) }},
+		{"ChangePermissions", func() error {
+			return plain.ACL().ChangePermissions(ended, []space.PermissionChange{{Identity: reader, Permission: space.PermissionGuest}})
+		}},
+		{"AcceptRequest", func() error { return plain.ACL().AcceptRequest(ended, request, space.PermissionGuest) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, tc.call(), context.Canceled)
+		})
+	}
+	assert.Equal(t, postedBefore, posted.Load(), "no record is published")
+	assert.Equal(t, head, acl.Head().Id, "and the ACL is not written to")
+}
+
 // A device of an Admin of a child that starts with a rotation pending
 // ends it by itself: the boot pass loads the child and starts the
 // watcher that rotates, with no Get of the space. The row tells the

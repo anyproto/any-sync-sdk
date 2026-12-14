@@ -141,8 +141,9 @@ recorded: `Refusal` stays `RefusalNone`. The SDK pushes the child by
 itself once a tree node holds the parent. A device learns that in four
 ways:
 
-- the first push of a child that has to wait asks the nodes for the
-  parent, once for each child in a run of the SDK. A parent they hold
+- a push of a child that has to wait asks the nodes for the parent,
+  until they answer: once for each child in a run of the SDK, and again
+  on the next push after an ask no node answered. A parent they hold
   already costs no wait: the coordinator is asked on that push. That is
   the case of an organization this device does not store that another
   device joined, or created and pushed;

@@ -646,6 +646,60 @@ func TestCredentialProvider_NodesOutOfReachAreNotAMissingParent(t *testing.T) {
 	assert.Empty(t, f.answers, "and no refusal is recorded")
 }
 
+// A push the nodes did not answer has not asked them: the child waits
+// for a round of the parent from then on, and its next push asks again.
+// Their answer that they miss the parent spends the ask.
+func TestCredentialProvider_UnansweredAskIsNotSpent(t *testing.T) {
+	ctx := context.Background()
+	const parent = "parent.1"
+
+	t.Run("the nodes hold the parent", func(t *testing.T) {
+		f, nodes, _ := waitFixture()
+		nodes.unreachable = true
+		child := testSpaceHeader(t, parent)
+		for range 2 {
+			_, err := f.GetCredential(ctx, child)
+			require.ErrorIs(t, err, anynet.ErrUnableToConnect)
+		}
+		assert.Len(t, nodes.asked, 2, "each push asks while no node answers")
+
+		nodes.unreachable = false
+		nodes.held[parent] = true
+		_, err := f.GetCredential(ctx, child)
+		require.NoError(t, err, "signed by the first push the nodes answer")
+		assert.Equal(t, 1, f.coord.calls)
+	})
+
+	t.Run("the nodes miss the parent", func(t *testing.T) {
+		f, nodes, kicked := waitFixture()
+		nodes.unreachable = true
+		child := testSpaceHeader(t, parent)
+		_, err := f.GetCredential(ctx, child)
+		require.ErrorIs(t, err, anynet.ErrUnableToConnect)
+
+		nodes.unreachable = false
+		for range 3 {
+			_, err = f.GetCredential(ctx, child)
+			require.ErrorIs(t, err, coordinatorproto.ErrParentSpaceNotAvailable)
+		}
+		assert.Len(t, nodes.asked, 2, "their answer spends the ask")
+
+		f.networkHolds(parent)
+		assert.Equal(t, [][]string{{child.Id}}, *kicked, "the child waited from its first push")
+	})
+
+	t.Run("a round of the parent comes first", func(t *testing.T) {
+		f, nodes, kicked := waitFixture()
+		nodes.unreachable = true
+		child := testSpaceHeader(t, parent)
+		_, err := f.GetCredential(ctx, child)
+		require.ErrorIs(t, err, anynet.ErrUnableToConnect)
+
+		f.networkHolds(parent)
+		assert.Equal(t, [][]string{{child.Id}}, *kicked)
+	})
+}
+
 // A child whose row holds the refusal for a deleted parent does not
 // wait for that parent, also while the row of the parent is live: a
 // push fails with the refusal, and a request made now reaches the

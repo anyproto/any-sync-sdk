@@ -48,8 +48,8 @@ var ErrSpaceLocalOnly = errors.New("anysyncx: space is local-only")
 // pushes it, so a child of a parent the account owns, or may own, is
 // not asked for before a tree node holds the parent: one answered a
 // head-sync round of it, or serves the space to a pull. The nodes are
-// asked when a child starts to wait, on each request made now, and by
-// ProbeAwaitedParent.
+// asked by the pushes of a waiting child until they answer, on each
+// request made now, and by ProbeAwaitedParent.
 //
 // A child whose row reads deleted gets no receipt: signed, it would be
 // pushed and listed under its parent again. Another device of the
@@ -84,8 +84,9 @@ type credentialProvider struct {
 	// answered a head-sync round of the space, or served it.
 	onNetwork map[string]struct{}
 	// awaiting maps a parent the network does not hold yet to the
-	// children whose sign waits for it.
-	awaiting map[string]map[string]struct{}
+	// children whose sign waits for it: true once the nodes answered a
+	// push of the child that they miss the parent.
+	awaiting map[string]map[string]bool
 }
 
 // signRefusal is the last refusal of one child space.
@@ -103,7 +104,7 @@ func newCredentialProvider(localOnly *localOnlySpaces) *credentialProvider {
 		now:       time.Now,
 		refused:   make(map[string]*signRefusal),
 		onNetwork: make(map[string]struct{}),
-		awaiting:  make(map[string]map[string]struct{}),
+		awaiting:  make(map[string]map[string]bool),
 	}
 }
 
@@ -167,10 +168,10 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 
 // awaitsParent returns the error the sign of the child spaceId fails
 // with while it waits for the network to hold its parent, nil when it
-// does not wait, and notes the child for networkHolds. A child that
-// starts to wait, and a request made now, ask the nodes for the parent
-// first: one they hold is not waited for, and nodes that give no answer
-// fail the sign with anynet.ErrUnableToConnect.
+// does not wait, and notes the child for networkHolds. A push asks the
+// nodes for the parent until they answer, and a request made now asks
+// each time: a parent they hold is not waited for, and nodes that give
+// no answer fail the sign with anynet.ErrUnableToConnect.
 func (c *credentialProvider) awaitsParent(ctx context.Context, spaceId, parentSpaceId string, now bool) error {
 	if c.holds(parentSpaceId) {
 		return nil
@@ -186,13 +187,13 @@ func (c *credentialProvider) awaitsParent(ctx context.Context, spaceId, parentSp
 	}
 	children := c.awaiting[parentSpaceId]
 	if children == nil {
-		children = make(map[string]struct{})
+		children = make(map[string]bool)
 		c.awaiting[parentSpaceId] = children
 	}
-	_, waited := children[spaceId]
-	children[spaceId] = struct{}{}
+	answered := children[spaceId]
+	children[spaceId] = answered
 	c.mu.Unlock()
-	if now || !waited {
+	if now || !answered {
 		switch err := c.askNodes(ctx, parentSpaceId); {
 		case err == nil:
 			// This child is being signed: only the others get a round.
@@ -204,6 +205,12 @@ func (c *credentialProvider) awaitsParent(ctx context.Context, spaceId, parentSp
 		case !errors.Is(err, spacesyncproto.ErrSpaceMissing):
 			return fmt.Errorf("no answer of the nodes for its parent %s: %w", parentSpaceId, err)
 		}
+		c.mu.Lock()
+		// A parent that arrived meanwhile has no wait to mark.
+		if children := c.awaiting[parentSpaceId]; children != nil {
+			children[spaceId] = true
+		}
+		c.mu.Unlock()
 	}
 	return fmt.Errorf("the network does not hold its parent %s yet: %w",
 		parentSpaceId, coordinatorproto.ErrParentSpaceNotAvailable)

@@ -221,7 +221,7 @@ func childSpacesRefusedChildDeletedElsewhere(t *testing.T, net *childNet) {
 		select {
 		case <-time.After(2 * time.Second):
 		case <-ctx.Done():
-			t.Fatal(ctx.Err())
+			require.NoError(t, ctx.Err())
 		}
 	}
 	err := net.coordinatorCall(ctx, maker, func(cl coordinatorproto.DRPCCoordinatorClient) error {

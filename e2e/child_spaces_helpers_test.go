@@ -204,16 +204,15 @@ func (d *device) waitRow(t *testing.T, ctx context.Context, spaceId string, is r
 		found bool
 		polls int
 	)
-	if !waitFor(ctx, 90*time.Second, 250*time.Millisecond, func() bool {
+	met := waitFor(ctx, 90*time.Second, 250*time.Millisecond, func() bool {
 		if polls%8 == 0 {
 			_ = d.spaces().SyncSpaceList(ctx)
 		}
 		polls++
 		last, found = d.row(ctx, spaceId)
 		return found && is.ok(last)
-	}) {
-		t.Fatalf("%s: %s: space %s; row found=%v %+v", d.name, is.what, spaceId, found, last)
-	}
+	})
+	require.Truef(t, met, "%s: %s: space %s; row found=%v %+v", d.name, is.what, spaceId, found, last)
 	return last
 }
 
@@ -224,12 +223,11 @@ func (d *device) get(t *testing.T, ctx context.Context, spaceId string) space.Sp
 		sp   space.Space
 		last error
 	)
-	if !waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
+	met := waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
 		sp, last = d.spaces().Get(ctx, spaceId)
 		return last == nil
-	}) {
-		t.Fatalf("%s: space %s never loaded: %v", d.name, spaceId, last)
-	}
+	})
+	require.Truef(t, met, "%s: space %s never loaded: %v", d.name, spaceId, last)
 	return sp
 }
 
@@ -325,7 +323,7 @@ func (d *device) waitChildren(t *testing.T, ctx context.Context, parentId string
 		last    map[string]space.ChildStatus
 		lastErr error
 	)
-	if !waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
+	met := waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
 		list, err := d.spaces().Children(ctx, parentId)
 		if lastErr = err; err != nil {
 			return false
@@ -335,9 +333,8 @@ func (d *device) waitChildren(t *testing.T, ctx context.Context, parentId string
 			last[c.Id] = c.Status
 		}
 		return are.ok(last)
-	}) {
-		t.Fatalf("%s: %s: children of %s are %v, last error %v", d.name, are.what, parentId, last, lastErr)
-	}
+	})
+	require.Truef(t, met, "%s: %s: children of %s are %v, last error %v", d.name, are.what, parentId, last, lastErr)
 	return last
 }
 
@@ -383,7 +380,7 @@ func (d *device) waitChildMembers(t *testing.T, ctx context.Context, childId str
 		last    = map[string]space.ChildMember{}
 		lastErr error
 	)
-	if !waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
+	met := waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
 		list, _, err := d.spaces().ChildMembers(ctx, childId)
 		if lastErr = err; err != nil {
 			return false
@@ -393,9 +390,8 @@ func (d *device) waitChildMembers(t *testing.T, ctx context.Context, childId str
 			last[m.Identity] = m
 		}
 		return are.ok(last)
-	}) {
-		t.Fatalf("%s: %s: members of %s are %+v, last error %v", d.name, are.what, childId, last, lastErr)
-	}
+	})
+	require.Truef(t, met, "%s: %s: members of %s are %+v, last error %v", d.name, are.what, childId, last, lastErr)
 }
 
 // activeAs reports that identity is an active account of a child with
@@ -433,24 +429,22 @@ type handle struct {
 // waitNote waits until the space holds the note n with its text.
 func (h handle) waitNote(t *testing.T, ctx context.Context, n written) {
 	t.Helper()
-	if !waitFor(ctx, 90*time.Second, time.Second, func() bool {
+	met := waitFor(ctx, 90*time.Second, time.Second, func() bool {
 		_ = h.sp.SyncHeads(ctx)
 		return readsNote(ctx, h.sp, n.id, n.text)
-	}) {
-		t.Fatalf("%s never read %q in %s", h.who, n.text, h.sp.Id())
-	}
+	})
+	require.Truef(t, met, "%s never read %q in %s", h.who, n.text, h.sp.Id())
 }
 
 // neverNote checks for a while that the space does not hold the note n
 // decrypted.
 func (h handle) neverNote(t *testing.T, ctx context.Context, n written, within time.Duration) {
 	t.Helper()
-	if waitFor(ctx, within, time.Second, func() bool {
+	read := waitFor(ctx, within, time.Second, func() bool {
 		_ = h.sp.SyncHeads(ctx)
 		return readsNote(ctx, h.sp, n.id, n.text)
-	}) {
-		t.Fatalf("%s read %q in %s", h.who, n.text, h.sp.Id())
-	}
+	})
+	require.Falsef(t, read, "%s read %q in %s", h.who, n.text, h.sp.Id())
 }
 
 // waitRotationPending waits until the space's ACL on the device reads
@@ -461,13 +455,12 @@ func (h handle) waitRotationPending(t *testing.T, ctx context.Context, want bool
 		last bool
 		err  error
 	)
-	if !waitFor(ctx, 90*time.Second, 250*time.Millisecond, func() bool {
+	met := waitFor(ctx, 90*time.Second, 250*time.Millisecond, func() bool {
 		_ = h.sp.SyncHeads(ctx)
 		last, err = h.sp.ACL().RotationPending(ctx)
 		return err == nil && last == want
-	}) {
-		t.Fatalf("%s: RotationPending of %s never read %v: last %v, %v", h.who, h.sp.Id(), want, last, err)
-	}
+	})
+	require.Truef(t, met, "%s: RotationPending of %s never read %v: last %v, %v", h.who, h.sp.Id(), want, last, err)
 }
 
 // waitChildRotationPending waits until the pending rotation of childId,
@@ -478,12 +471,11 @@ func (d *device) waitChildRotationPending(t *testing.T, ctx context.Context, chi
 		last bool
 		err  error
 	)
-	if !waitFor(ctx, 60*time.Second, 250*time.Millisecond, func() bool {
+	met := waitFor(ctx, 60*time.Second, 250*time.Millisecond, func() bool {
 		last, err = d.spaces().ChildRotationPending(ctx, childId)
 		return err == nil && last == want
-	}) {
-		t.Fatalf("%s: ChildRotationPending of %s never read %v: last %v, %v", d.name, childId, want, last, err)
-	}
+	})
+	require.Truef(t, met, "%s: ChildRotationPending of %s never read %v: last %v, %v", d.name, childId, want, last, err)
 }
 
 // coordinatorCall runs fn with a client of the coordinator, dialed from
@@ -539,7 +531,7 @@ func (n *childNet) spaceHeader(t *testing.T, ctx context.Context, d *device, spa
 		}
 		errs = append(errs, err)
 	}
-	t.Fatalf("%s: no tree node served the header of %s: %v", d.name, spaceId, errors.Join(errs...))
+	require.FailNowf(t, "no tree node served the header", "%s: space %s: %v", d.name, spaceId, errors.Join(errs...))
 	return nil
 }
 

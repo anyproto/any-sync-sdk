@@ -101,13 +101,12 @@ func childSpacesParentTransfer(t *testing.T, net *childNet) {
 	t.Run("RefusedChildAskedAgainByItself", func(t *testing.T) {
 		require.NotNil(t, over)
 		heir.waitDeletionFinal(t, ctx, parent.Id(), c1.Id())
-		if !waitFor(ctx, 2*headSyncRound+30*time.Second, time.Second, func() bool {
-			row, _ := heir.row(ctx, over.Id())
+		var row space.SpaceInfo
+		asked := waitFor(ctx, 2*headSyncRound+30*time.Second, time.Second, func() bool {
+			row, _ = heir.row(ctx, over.Id())
 			return row.Refusal == space.RefusalNone
-		}) {
-			row, _ := heir.row(ctx, over.Id())
-			t.Fatalf("the refused child is not asked for again: refusal %s", row.Refusal)
-		}
+		})
+		require.Truef(t, asked, "the refused child is not asked for again: refusal %s", row.Refusal)
 		heir.waitSigned(t, ctx, heirOwn.Id(), over.Id())
 	})
 }

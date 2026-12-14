@@ -127,13 +127,11 @@ func childSpacesRemovalFromTheParent(t *testing.T, net *childNet) {
 		// spaces at start, so it rotates with no call on it.
 		cowner.start(t, ctx)
 		t.Run("RestartedOwnerDeviceRotatesWithoutACall", func(t *testing.T) {
-			if !waitFor(ctx, 30*time.Second, 250*time.Millisecond, func() bool {
+			assert.True(t, waitFor(ctx, 30*time.Second, 250*time.Millisecond, func() bool {
 				_ = m3Child.SyncHeads(ctx)
 				pending, err := m3Child.ACL().RotationPending(ctx)
 				return err == nil && !pending
-			}) {
-				t.Errorf("the child's Owner device, started again, did not rotate within 30s with no call on it")
-			}
+			}), "the child's Owner device, started again, did not rotate within 30s with no call on it")
 		})
 		padmin.waitChildRotationPending(t, ctx, child.Id(), false)
 		ownerChild := cowner.get(t, ctx, child.Id())

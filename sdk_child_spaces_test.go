@@ -1388,20 +1388,20 @@ func TestSDK_ChildGovernance_FromTheParentSide(t *testing.T) {
 	// Malformed input and a space the index shows is no child never
 	// reach the network.
 	net.joining.set(func() {
-		net.joining.remove = func(string, []string) error { t.Error("RemoveChildMembers sent"); return nil }
+		net.joining.remove = func(string, []string) error { assert.Fail(t, "RemoveChildMembers sent"); return nil }
 	})
 	net.nodes.set(func() {
 		net.nodes.get = func(spaceId string) ([]*consensusproto.RawRecordWithId, error) {
-			t.Errorf("the ACL of %s was read", spaceId)
+			assert.Fail(t, "the ACL of "+spaceId+" was read")
 			return nil, anynet.ErrUnableToConnect
 		}
 		net.nodes.add = func(string, *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
-			t.Error("ChangeChildOwner sent")
+			assert.Fail(t, "ChangeChildOwner sent")
 			return nil, anynet.ErrUnableToConnect
 		}
 	})
 	net.coord.set(func() {
-		net.coord.del = func(string) error { t.Error("SpaceDelete sent"); return nil }
+		net.coord.del = func(string) error { assert.Fail(t, "SpaceDelete sent"); return nil }
 	})
 	derived, err := spaces.Derive(ctx, space.DeriveRequest{Seed: []byte("test/child/governance")})
 	require.NoError(t, err)
@@ -2892,7 +2892,7 @@ func TestSDK_ChildCalls_UnknownAndDeletedSpaces(t *testing.T) {
 			net.nodes.set(func() {
 				net.nodes.get = func(string) ([]*consensusproto.RawRecordWithId, error) { return nil, tc.answer }
 				net.nodes.add = func(string, *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
-					t.Error("a record was posted")
+					assert.Fail(t, "a record was posted")
 					return nil, tc.answer
 				}
 			})
@@ -2917,7 +2917,7 @@ func TestSDK_ChildCalls_UnknownAndDeletedSpaces(t *testing.T) {
 	}
 	// The coordinator's status says it does not know the space, or its
 	// answer to the delete does.
-	net.coord.set(func() { net.coord.del = func(string) error { t.Error("SpaceDelete sent"); return nil } })
+	net.coord.set(func() { net.coord.del = func(string) error { assert.Fail(t, "SpaceDelete sent"); return nil } })
 	statusIs(coordinatorproto.SpaceStatus_SpaceStatusNotExists)
 	require.ErrorIs(t, spaces.DeleteChild(ctx, child.id), space.ErrSpaceUnknown)
 	statusIs(coordinatorproto.SpaceStatus_SpaceStatusCreated)
@@ -3234,7 +3234,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_OwnSpaceWithNoTypedRow(t *testing.T
 	// top-level one: no header is read and nothing is sent. The row the
 	// account holds of it becomes a deleted one.
 	noHeader := func(string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
-		t.Error("a header was read")
+		assert.Fail(t, "a header was read")
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
 	for _, status := range inDeletion {
@@ -3302,7 +3302,7 @@ func TestSDK_DeleteChild_AndChangeChildOwner_SpaceOfAnotherAccountWithNoTypedRow
 	model := openOnCoordinatorModel(t, ctx)
 	net, coord, network, sdk := model.net, model.coord, model.network, model.sdk
 	net.nodes.answerHeaders(func(string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
-		t.Error("a header was read")
+		assert.Fail(t, "a header was read")
 		return nil, spacesyncproto.ErrSpaceMissing
 	})
 	spaces := sdk.Spaces()
@@ -3725,7 +3725,7 @@ func TestSDK_Sharing_WaitsForTheFirstPush(t *testing.T) {
 	case err := <-done:
 		require.ErrorIs(t, err, space.ErrChildSpacesLimitReached)
 	case <-time.After(10 * time.Second):
-		t.Fatal("the call still waits for a push of a refused child")
+		require.FailNow(t, "the call still waits for a push of a refused child")
 	}
 }
 
@@ -4075,7 +4075,7 @@ func TestSDK_ChildCalls_MalformedSpaceId(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	net := installFakeNetwork(t)
-	sent := func(what string) func() { return func() { t.Errorf("%s reached the network", what) } }
+	sent := func(what string) func() { return func() { assert.Fail(t, what+" reached the network") } }
 	net.coord.sign = func() error { sent("SpaceSign")(); return nil }
 	net.coord.children = func(string) ([]*coordinatorproto.SpaceChild, error) { sent("SpaceChildren")(); return nil, nil }
 	net.coord.del = func(string) error { sent("SpaceDelete")(); return nil }

@@ -8,6 +8,8 @@ import (
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"storj.io/drpc/drpcerr"
 
 	"github.com/anyproto/any-sync-sdk/space"
@@ -50,9 +52,7 @@ func TestDecodeIdentityBadIdentity(t *testing.T) {
 func TestNetworkErrAclNotOnTheNetwork(t *testing.T) {
 	code := uint64(consensusproto.ErrCodes_ErrorOffset) + uint64(consensusproto.ErrCodes_LogNotFound)
 	answer := rpcerr.Unwrap(drpcerr.WithCode(errors.New("log not found"), code))
-	if err := networkErr("ChildMembers", answer); !errors.Is(err, space.ErrSpaceUnknown) {
-		t.Errorf("want ErrSpaceUnknown, got %v", err)
-	}
+	require.ErrorIs(t, networkErr("ChildMembers", answer), space.ErrSpaceUnknown)
 }
 
 // The coordinator's code for a deleted parent reads as
@@ -63,16 +63,9 @@ func TestNetworkErrParentSpaceDeleted(t *testing.T) {
 	code := uint64(coordinatorproto.ErrorCodes_ErrorOffset) + uint64(coordinatorproto.ErrorCodes_ParentSpaceDeleted)
 	answer := rpcerr.Unwrap(drpcerr.WithCode(errors.New("parent space is deleted"), code))
 	err := networkErr("DeleteChild", answer)
-	if !errors.Is(err, space.ErrParentSpaceDeleted) {
-		t.Errorf("want ErrParentSpaceDeleted, got %v", err)
-	}
-	if errors.Is(err, space.ErrParentSpaceNotAvailable) || errors.Is(err, space.ErrOffline) {
-		t.Errorf("reads as another error too: %v", err)
-	}
-	if got := refusalErr(space.RefusalParentDeleted); got != space.ErrParentSpaceDeleted {
-		t.Errorf("refusalErr: want ErrParentSpaceDeleted, got %v", got)
-	}
-	if got := refusalErr(space.RefusalParentNotAvailable); got != space.ErrParentSpaceNotAvailable {
-		t.Errorf("refusalErr: want ErrParentSpaceNotAvailable, got %v", got)
-	}
+	require.ErrorIs(t, err, space.ErrParentSpaceDeleted)
+	assert.NotErrorIs(t, err, space.ErrParentSpaceNotAvailable)
+	assert.NotErrorIs(t, err, space.ErrOffline)
+	assert.Equal(t, space.ErrParentSpaceDeleted, refusalErr(space.RefusalParentDeleted))
+	assert.Equal(t, space.ErrParentSpaceNotAvailable, refusalErr(space.RefusalParentNotAvailable))
 }

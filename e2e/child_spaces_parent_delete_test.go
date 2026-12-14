@@ -79,7 +79,8 @@ func childSpacesDeleteParent(t *testing.T, net *childNet) {
 		require.Equal(t, space.ChildStatusDeletionPending, status(), "the deleted child is pending")
 		err := owner.spaces().Delete(ctx, withOthers.Id())
 		if err == nil {
-			t.Fatalf("Delete took a parent whose child's deletion was pending a moment before; the child reads %s now (unknown: no longer listed)", status())
+			require.FailNowf(t, "Delete took a parent whose child's deletion was pending a moment before",
+				"the child reads %s now (unknown: no longer listed)", status())
 		}
 		require.ErrorIs(t, err, space.ErrSpaceHasChildren)
 		unchanged(t, withOthers)

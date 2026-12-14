@@ -86,16 +86,14 @@ func childSpacesScopes(t *testing.T, net *childNet) {
 				return slices.ContainsFunc(heads, func(h space.TreeHeads) bool { return h.TreeId == notes[i] })
 			}), "the parent's owner pulls the tree of the note in %s", c.Info().Name)
 		}
-		if waitFor(ctx, 5*time.Second, time.Second, func() bool {
+		require.False(t, waitFor(ctx, 5*time.Second, time.Second, func() bool {
 			for i, c := range scopes {
 				if readsNote(ctx, sealed[i], notes[i], "inside "+c.Info().Name) {
 					return true
 				}
 			}
 			return false
-		}) {
-			t.Fatalf("the parent's owner reads a child it is no member of")
-		}
+		}), "the parent's owner reads a child it is no member of")
 	})
 
 	t.Run("KeysRotateOnTheirOwn", func(t *testing.T) {

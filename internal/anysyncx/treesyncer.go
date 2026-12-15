@@ -62,6 +62,7 @@ type PeerSyncSnapshot struct {
 	LastComparedAt time.Time
 	PeerId         string
 	LastErr        string
+	Round          uint64
 	New            int
 	Changed        int
 	// Pending is the space-wide parked-tree count at the time of this
@@ -97,10 +98,12 @@ type PeerSyncSnapshot struct {
 type PeerRoundOutcome struct {
 	Err         error
 	PeerId      string
+	Round       uint64
 	New         int
 	Changed     int
 	Compared    bool
 	ReadSettled bool
+	Gated       bool
 }
 
 // PeerRoundCallback fires after every round completes. Wired by the App
@@ -141,9 +144,11 @@ type inlineRound struct {
 type roundSpec struct {
 	existing    []string
 	missing     []string
+	round       uint64
 	withheld    int
 	compared    bool
 	readSettled bool
+	gated       bool
 }
 
 type treeSyncerAdapter struct {
@@ -165,6 +170,9 @@ type treeSyncerAdapter struct {
 	onRound PeerRoundCallback
 	// onFetched reports a tree fetched whole from a peer. nil-safe.
 	onFetched TreeFetchedCallback
+	// allowPush reports whether outbound writes to a peer are currently
+	// allowed for this space; nil skips regime filtering in standalone tests.
+	allowPush func(peerId string) bool
 
 	// pendingMu guards pending: tree ids whose GetTree failed during a
 	// SyncAll round. The any-sync fetch may write a tree's changes to
@@ -284,7 +292,6 @@ func (t *treeSyncerAdapter) ShouldPull(ctx context.Context, objectId string, roo
 // SDK boot ordering, and silently bypassing it would re-create the
 // listener-loss bug this method exists to fix.
 func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, missing []string) error {
-	t.setLastWithheld(p.Id(), 0)
 	return t.syncRound(ctx, p, roundSpec{
 		existing:    existing,
 		missing:     missing,
@@ -298,13 +305,14 @@ func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, 
 // while accounting for withheld local-only trees so the round does not report
 // false convergence.
 func (t *treeSyncerAdapter) SyncGated(ctx context.Context, p peer.Peer, round treesyncer.GatedRound) error {
-	t.setLastWithheld(p.Id(), len(round.Existing)+len(round.Withheld))
 	return t.syncRound(ctx, p, roundSpec{
 		existing:    round.Existing,
 		missing:     round.Missing,
+		round:       round.Number,
 		withheld:    len(round.Withheld),
 		compared:    true,
 		readSettled: len(round.Existing) == 0 && len(round.Missing) == 0 && !round.OtherUnread,
+		gated:       true,
 	})
 }
 
@@ -312,33 +320,13 @@ func (t *treeSyncerAdapter) SyncGated(ctx context.Context, p peer.Peer, round tr
 // because the peer holds nothing this side lacks: parked trees still retry and
 // round callbacks replay the last round's withheld count without marking
 // uncompared local edits as synced.
-func (t *treeSyncerAdapter) SyncUnchanged(ctx context.Context, p peer.Peer) error {
+func (t *treeSyncerAdapter) SyncUnchanged(ctx context.Context, p peer.Peer, round uint64) error {
 	return t.syncRound(ctx, p, roundSpec{
-		withheld:    t.lastWithheld(p.Id()),
+		round:       round,
 		compared:    false,
 		readSettled: true,
+		gated:       true,
 	})
-}
-
-func (t *treeSyncerAdapter) setLastWithheld(peerId string, count int) {
-	if peerId == "" {
-		return
-	}
-	t.statsMu.Lock()
-	if t.withheld == nil {
-		t.withheld = make(map[string]int)
-	}
-	t.withheld[peerId] = count
-	t.statsMu.Unlock()
-}
-
-func (t *treeSyncerAdapter) lastWithheld(peerId string) int {
-	if peerId == "" {
-		return 0
-	}
-	t.statsMu.Lock()
-	defer t.statsMu.Unlock()
-	return t.withheld[peerId]
 }
 
 func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec roundSpec) (err error) {
@@ -351,10 +339,12 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 		t.record(PeerRoundOutcome{
 			Err:         err,
 			PeerId:      p.Id(),
+			Round:       spec.round,
 			New:         len(spec.missing),
 			Changed:     len(spec.existing) + spec.withheld,
 			Compared:    spec.compared,
 			ReadSettled: spec.readSettled,
+			Gated:       spec.gated,
 		})
 	}()
 	if t.registry == nil {
@@ -815,23 +805,51 @@ func (t *treeSyncerAdapter) record(out PeerRoundOutcome) {
 	t.pendingMu.Unlock()
 	now := t.nowTime()
 	readSettled := out.Err == nil && out.ReadSettled && pendingCount == 0
+
+	t.statsMu.Lock()
+	if t.allowPush != nil {
+		allowed := t.allowPush(out.PeerId)
+		if out.Gated == allowed {
+			t.statsMu.Unlock()
+			return
+		}
+	}
+	prev := t.stats[out.PeerId]
+	if out.Gated && out.Round > 0 && prev.Round > out.Round {
+		t.statsMu.Unlock()
+		return
+	}
+	if t.withheld == nil {
+		t.withheld = make(map[string]int)
+	}
+	if out.Gated {
+		if out.Compared {
+			t.withheld[out.PeerId] = out.Changed
+		} else {
+			out.Changed = t.withheld[out.PeerId]
+		}
+	} else {
+		t.withheld[out.PeerId] = 0
+		out.Round = 0
+	}
 	snap := PeerSyncSnapshot{
 		LastSyncAt:  now,
 		PeerId:      out.PeerId,
+		Round:       out.Round,
 		New:         out.New,
 		Changed:     out.Changed,
 		Pending:     pendingCount,
 		ReadSettled: readSettled,
 	}
-	if out.Compared && readSettled {
-		snap.LastComparedAt = now
+	if out.Compared {
+		if readSettled {
+			snap.LastComparedAt = now
+		}
+	} else {
+		snap.LastComparedAt = prev.LastComparedAt
 	}
 	if out.Err != nil {
 		snap.LastErr = out.Err.Error()
-	}
-	t.statsMu.Lock()
-	if !out.Compared {
-		snap.LastComparedAt = t.stats[out.PeerId].LastComparedAt
 	}
 	t.stats[out.PeerId] = snap
 	t.statsMu.Unlock()

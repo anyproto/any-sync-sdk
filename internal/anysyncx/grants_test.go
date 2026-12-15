@@ -544,7 +544,7 @@ func TestTreeSyncer_SyncGatedWithholdsLocalOnlyWithoutFalseConvergence(t *testin
 	// A follow-up SyncUnchanged round preserves all differing trees (prior Existing + Withheld)
 	// as withheld, refreshes LastSyncAt, marks ReadSettled, fires onRound, and retries parked trees.
 	ts.markPending("parked-1", true)
-	err = ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"})
+	err = ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}, 2)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"remote-1", "shared-1", "parked-1"}, reg.got(), "SyncUnchanged retries parked trees")
 	assert.Zero(t, lastOut.New)
@@ -565,7 +565,7 @@ func TestTreeSyncer_SyncGatedWithholdsLocalOnlyWithoutFalseConvergence(t *testin
 	tracker.HeadsChange("obj-local", []string{"h1"})
 	require.Equal(t, 1, tracker.PendingCount())
 	lastOut.Changed = -1
-	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}))
+	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}, 4))
 	assert.Zero(t, lastOut.New)
 	assert.Zero(t, lastOut.Changed)
 	assert.False(t, lastOut.Compared)
@@ -974,7 +974,7 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 	// carrying over LastComparedAt so t0 stays satisfied while a waiter started at t2 keeps waiting.
 	waitStart := comparedAt.Add(2 * time.Second)
 	now = comparedAt.Add(5 * time.Second)
-	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}))
+	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}, 2))
 	stats := a.PeerSyncStats("space-1")
 	nodeIdx := slices.IndexFunc(stats, func(s PeerSyncSnapshot) bool { return s.PeerId == "node-1" })
 	require.NotEqual(t, -1, nodeIdx)
@@ -992,7 +992,7 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 	}))
 	assert.False(t, a.ReadConverged("space-1"), "unread ACL or key-value store must keep ReadSettled false")
 	assert.False(t, a.ReadConvergedSince("space-1", waitStart))
-	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}))
+	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}, 4))
 	assert.False(t, a.ReadConvergedSince("space-1", waitStart), "late SyncUnchanged after unsettled SyncGated must not satisfy ReadConvergedSince")
 
 	// Once the follow-up compared round clears OtherUnread, ReadConvergedSince succeeds.
@@ -1187,7 +1187,7 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 	// Closed space unregistered before grant wake must never run SyncHeads.
 	closedSp := &fakeResumeSpace{id: "space-closed"}
 	syncHandler.RegisterSpace(closedSp.id, closedSp)
-	a.noteAuthSpaceLoaded(closedSp.id)
+	a.noteAuthSpaceLoaded(closedSp.id, false, closedSp)
 	syncHandler.UnregisterSpace(closedSp.id)
 	a.noteAuthSpaceClosed(closedSp.id)
 
@@ -1199,8 +1199,9 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 		for i := range 40 {
 			id := "dyn-" + time.Duration(i).String()
 			sp := &fakeResumeSpace{id: id}
+			wasWritable := ac.CanWrite(authproto.Permission_SyncWrite, id)
 			syncHandler.RegisterSpace(id, sp)
-			a.noteAuthSpaceLoaded(id)
+			a.noteAuthSpaceLoaded(id, wasWritable, sp)
 			if i%2 == 0 {
 				syncHandler.UnregisterSpace(id)
 				a.noteAuthSpaceClosed(id)
@@ -1215,4 +1216,137 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 	ac.setStateAndNotify(true, nil, authclient.State{Enforced: true, Fetched: true})
 	time.Sleep(30 * time.Millisecond)
 	assert.Zero(t, closedSp.calls.Load(), "closed space must never be resumed")
+
+	// A space whose load started while gated (wasWritable == false) and finished after
+	// a grant arrived (CanWrite == true) must be queued for resume immediately on load.
+	midGrantSp := &fakeResumeSpace{
+		id:      "space-loaded-mid-grant",
+		entered: make(chan struct{}, 1),
+	}
+	syncHandler.RegisterSpace(midGrantSp.id, midGrantSp)
+	a.noteAuthSpaceLoaded(midGrantSp.id, false, midGrantSp)
+	select {
+	case <-midGrantSp.entered:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "space loaded across false->true grant transition must resume")
+	}
+}
+
+func TestTreeSyncer_OutOfOrderGatedRoundsAndAllowPushRegimeFilter(t *testing.T) {
+	ctx := context.Background()
+	var (
+		allowPush atomic.Bool
+		rounds    int
+	)
+	ts := newTreeSyncer("space-1", &scriptedRegistry{}, func(PeerRoundOutcome) {
+		rounds++
+	})
+	ts.allowPush = func(string) bool { return allowPush.Load() }
+	now := time.Unix(1_700_001_000, 0)
+	ts.now = func() time.Time { return now }
+
+	p := fakePeer{id: "node-1"}
+	snapOf := func() PeerSyncSnapshot {
+		stats := ts.Stats()
+		require.Len(t, stats, 1)
+		return stats[0]
+	}
+
+	// Base settled round 3 at t0.
+	t0 := now
+	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{
+		Number:   3,
+		Withheld: []string{"w1"},
+	}))
+	s := snapOf()
+	assert.Equal(t, uint64(3), s.Round)
+	assert.True(t, s.ReadSettled)
+	assert.True(t, s.LastComparedAt.Equal(t0))
+	assert.Equal(t, 1, rounds)
+
+	// Overlapping gated rounds: SyncUnchanged(5) finishes BEFORE SyncGated(4, OtherUnread: true).
+	// Round 4 must be ignored and must not clear ReadSettled, LastComparedAt, or withheld count.
+	now = t0.Add(5 * time.Second)
+	require.NoError(t, ts.SyncUnchanged(ctx, p, 5))
+	s = snapOf()
+	assert.Equal(t, uint64(5), s.Round)
+	assert.True(t, s.ReadSettled)
+	assert.True(t, s.LastComparedAt.Equal(t0))
+	assert.Equal(t, 1, s.Changed)
+	assert.Equal(t, 2, rounds)
+
+	now = t0.Add(6 * time.Second)
+	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{
+		Number:      4,
+		Withheld:    []string{"w1", "w2", "w3"},
+		OtherUnread: true,
+	}))
+	s = snapOf()
+	assert.Equal(t, uint64(5), s.Round, "stale SyncGated(4) must not overwrite SyncUnchanged(5)")
+	assert.True(t, s.ReadSettled)
+	assert.True(t, s.LastComparedAt.Equal(t0))
+	assert.Equal(t, 1, s.Changed)
+	assert.Equal(t, 2, rounds, "dropped out-of-order round must not fire onRound")
+
+	// Overlapping compared rounds: SyncGated(7, OtherUnread: false) finishes BEFORE SyncGated(6, OtherUnread: true).
+	t7 := t0.Add(7 * time.Second)
+	now = t7
+	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{
+		Number:   7,
+		Withheld: []string{"w1"},
+	}))
+	now = t0.Add(8 * time.Second)
+	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{
+		Number:      6,
+		OtherUnread: true,
+	}))
+	s = snapOf()
+	assert.Equal(t, uint64(7), s.Round, "stale SyncGated(6) must not overwrite SyncGated(7)")
+	assert.True(t, s.ReadSettled)
+	assert.True(t, s.LastComparedAt.Equal(t7))
+	assert.Equal(t, 3, rounds)
+
+	// Grant arrives (allowPush == true): a pre-grant in-flight SyncGated finishing late is dropped,
+	// while writable SyncAll records with Round == 0.
+	allowPush.Store(true)
+	now = t0.Add(9 * time.Second)
+	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{
+		Number:      8,
+		OtherUnread: true,
+	}))
+	s = snapOf()
+	assert.Equal(t, uint64(7), s.Round, "pre-grant SyncGated finishing after allowPush=true must be dropped")
+	assert.True(t, s.ReadSettled)
+	assert.Equal(t, 3, rounds)
+
+	t10 := t0.Add(10 * time.Second)
+	now = t10
+	require.NoError(t, ts.SyncAll(ctx, p, nil, nil))
+	s = snapOf()
+	assert.Zero(t, s.Round)
+	assert.True(t, s.ReadSettled)
+	assert.True(t, s.LastComparedAt.Equal(t10))
+	assert.Equal(t, 4, rounds)
+
+	// Grant revoked / node denial (allowPush == false): SyncGated(9, OtherUnread: true) records unsettled state,
+	// and a pre-revocation in-flight SyncAll finishing late must be dropped without sweeping or marking settled.
+	allowPush.Store(false)
+	now = t0.Add(11 * time.Second)
+	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{
+		Number:      9,
+		Withheld:    []string{"w1"},
+		OtherUnread: true,
+	}))
+	s = snapOf()
+	assert.Equal(t, uint64(9), s.Round)
+	assert.False(t, s.ReadSettled)
+	assert.True(t, s.LastComparedAt.IsZero())
+	assert.Equal(t, 5, rounds)
+
+	now = t0.Add(12 * time.Second)
+	require.NoError(t, ts.SyncAll(ctx, p, nil, nil))
+	s = snapOf()
+	assert.Equal(t, uint64(9), s.Round, "pre-revocation SyncAll finishing after allowPush=false must be dropped")
+	assert.False(t, s.ReadSettled)
+	assert.Equal(t, 5, rounds, "dropped pre-revocation SyncAll must not fire onRound")
 }

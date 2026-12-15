@@ -403,10 +403,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		if spaceId == tsp.SpaceId() {
 			return false
 		}
-		if rec, ok := tsp.Get(context.Background(), spaceId); ok {
-			if rec.GuestKey != "" || rec.OwnRole == space.PermissionReader || rec.OwnRole == space.PermissionGuest {
-				return true
-			}
+		rec, hasRec := tsp.Get(context.Background(), spaceId)
+		if hasRec && rec.GuestKey != "" {
+			return true
 		}
 		if h, ok := app.PeekSpace(spaceId); ok {
 			if acl := h.Inner().Acl(); acl != nil {
@@ -414,12 +413,10 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 				state := acl.AclState()
 				perms := state.Permissions(state.Identity())
 				acl.RUnlock()
-				if perms == list.AclPermissionsReader || perms == list.AclPermissionsGuest {
-					return true
-				}
+				return perms == list.AclPermissionsReader || perms == list.AclPermissionsGuest
 			}
 		}
-		return false
+		return hasRec && (rec.OwnRole == space.PermissionReader || rec.OwnRole == space.PermissionGuest)
 	})
 	// Start the background workers only after the last fallible Open
 	// step — a failed Open must not leak goroutines polling a closed DB.

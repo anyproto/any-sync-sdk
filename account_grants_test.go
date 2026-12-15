@@ -1039,6 +1039,7 @@ func TestAccountGrants_LifecycleParkingResumeAndPersistence(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 	_, err = sdk3.tsp.SetOwnRole(ctx, readerSpace.Id(), space.PermissionReader)
 	require.NoError(t, err)
+	require.NoError(t, sdk3.app.EvictSpace(ctx, readerSpace.Id()))
 
 	writableSpace, err := sdk3.Spaces().Create(ctx, space.CreateRequest{Name: "Owned Space"})
 	require.NoError(t, err)
@@ -1474,4 +1475,22 @@ func TestAccountGrants_ReaderBootOwnRoleAndFileRetry(t *testing.T) {
 		return readerSDK2.Account().Grants().Fetched &&
 			readerSDK2.app.SyncStatus().Status(shared.Id()).State == space.SyncStateSynced
 	}, 5*time.Second, 20*time.Millisecond, "eager-loaded reader space must report Synced without opening via Spaces().Get")
+
+	// Live ACL promotion (Reader -> Writer) on an eager-loaded space where Spaces().Get has NOT started
+	// aclMirrorWatcher must flip SyncStatus to PlanRequired immediately from live PeekSpace ACL,
+	// rather than short-circuiting on stale rec.OwnRole == PermissionReader.
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Receipt: ownerGrant, Enforced: true})
+	require.NoError(t, shared.ACL().ChangePermissions(ctx, []space.PermissionChange{{
+		Identity:   readerAcc.pubKey.Account(),
+		Permission: space.PermissionWriter,
+	}}))
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Enforced: true, RetryAfter: 3600})
+
+	require.Eventually(t, func() bool {
+		_ = readerSDK2.app.SyncHeads(ctx, shared.Id())
+		return readerSDK2.app.SyncStatus().Status(shared.Id()).State == space.SyncStatePlanRequired
+	}, 5*time.Second, 20*time.Millisecond, "live Reader->Writer promotion must override cached rec.OwnRole=reader")
+	recAfterPromo, ok := readerSDK2.tsp.Get(ctx, shared.Id())
+	require.True(t, ok)
+	assert.Equal(t, space.PermissionReader, recAfterPromo.OwnRole, "cached row still holds stale reader role until aclMirror runs")
 }

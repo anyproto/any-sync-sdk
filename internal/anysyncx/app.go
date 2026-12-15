@@ -24,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/commonspace/pubsub"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
@@ -150,6 +151,7 @@ type App struct {
 	pubsub pubsub.Service
 
 	auth              authclient.Client
+	pushGate          syncdeps.PushGate
 	peerManagers      *peerManagerProvider
 	onAuthWake        atomic.Pointer[func()]
 	authWake          *mb.MB[struct{}]
@@ -450,6 +452,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		peerManagers:       peerManagers,
 	}
 	out.auth, _ = a.Component(authclient.CName).(authclient.Client)
+	out.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
 	cred.kick = sync.SyncSpaces
 	cred.canWrite = out.CanWrite
 	cred.onDenied = out.NoteCoordinatorGrantDenied
@@ -826,15 +829,24 @@ func (a *App) authObserverLoop(ctx context.Context) {
 	}
 }
 
-func (a *App) noteAuthSpaceLoaded(spaceId string) {
+func (a *App) noteAuthSpaceLoaded(spaceId string, wasWritable bool, sp commonspace.Space) {
 	if a.auth == nil || a.IsLocalOnly(spaceId) {
 		return
 	}
+	queued := false
 	a.authMu.Lock()
+	cur := a.CanWrite(authproto.Permission_SyncWrite, spaceId)
 	if a.authPrevSpaces != nil {
-		a.authPrevSpaces[spaceId] = a.CanWrite(authproto.Permission_SyncWrite, spaceId)
+		a.authPrevSpaces[spaceId] = cur
+		if !wasWritable && cur && sp != nil && a.authResumePending != nil {
+			a.authResumePending[spaceId] = sp
+			queued = true
+		}
 	}
 	a.authMu.Unlock()
+	if queued && a.authResumeWake != nil {
+		_ = a.authResumeWake.TryAdd(struct{}{})
+	}
 }
 
 func (a *App) noteAuthSpaceClosed(spaceId string) {
@@ -1286,6 +1298,11 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	}
 	ts := newTreeSyncer(spaceId, a.tree.registry, onRound)
 	ts.limits = a.treeLimits
+	if a.pushGate != nil && !a.IsLocalOnly(spaceId) {
+		ts.allowPush = func(peerId string) bool {
+			return a.pushGate.AllowPush(peerId, spaceId)
+		}
+	}
 	// A tree fetched whole from a responsible peer (node, LAN or global)
 	// is in sync with it: without this a space that converges through
 	// peer pulls alone would sit in Syncing until a fully empty round.

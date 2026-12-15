@@ -145,18 +145,6 @@ func (s *Service) SetQueue(q Enqueuer) { s.queue = q }
 // uploading to file nodes (after duplicate-content receipt adoption).
 func (s *Service) SetCanWriteFn(fn func(spaceId string) bool) { s.canWrite = fn }
 
-// New builds the Service over the local store and the broker client.
-func New(st *store.Store, br Broker) *Service {
-	return &Service{
-		store:       st,
-		broker:      br,
-		driving:     map[string]chan struct{}{},
-		memSpool:    defaultMemSpool,
-		durableWait: defaultDurableWait,
-		retryDelay:  durableRetryDelay,
-	}
-}
-
 // Add ingests r as a file bound to ownerId in spaceId: registers the
 // payloads row and, for the S3 tier, lands the CARv2 locally and
 // enqueues the durable phase. Add is local-only and never waits on the
@@ -351,13 +339,6 @@ func (s *Service) dropUnregistered(ctx context.Context, spaceId string, root cid
 	_ = s.store.Delete(ctx, spaceId, root)
 }
 
-// newAttachId names one attach's intent marker.
-func newAttachId() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
 // DriveDurable drives an already registered row to a verified receipt
 // (the queue worker path). Transport failures return at once — the
 // queue owns that backoff; only the broker's activation-window codes
@@ -527,6 +508,25 @@ func (s *Service) retryItem(ctx context.Context, call func() (fileprotov2.ErrCod
 		case <-timer.C:
 		}
 	}
+}
+
+// New builds the Service over the local store and the broker client.
+func New(st *store.Store, br Broker) *Service {
+	return &Service{
+		store:       st,
+		broker:      br,
+		driving:     map[string]chan struct{}{},
+		memSpool:    defaultMemSpool,
+		durableWait: defaultDurableWait,
+		retryDelay:  durableRetryDelay,
+	}
+}
+
+// newAttachId names one attach's intent marker.
+func newAttachId() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // itemRetryable classifies per-item outcomes: ErrUnexpected covers the

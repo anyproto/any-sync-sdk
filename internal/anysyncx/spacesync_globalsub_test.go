@@ -34,10 +34,12 @@ func (p *taggingStreamPool) RemoveTagsCtx(_ context.Context, tags ...string) err
 
 type fakePeerKinds struct {
 	local  []string
+	own    []string
 	global map[string][]string // spaceId → global peer ids
 }
 
 func (f *fakePeerKinds) HasLocalPeer(id string) bool { return slices.Contains(f.local, id) }
+func (f *fakePeerKinds) IsOwnPeer(id string) bool    { return slices.Contains(f.own, id) }
 func (f *fakePeerKinds) HasGlobalPeer(id string) bool {
 	for _, ids := range f.global {
 		if slices.Contains(ids, id) {

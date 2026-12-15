@@ -12,6 +12,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
@@ -315,6 +316,33 @@ func (h *spaceSyncHandler) StoreElements(stream spacesyncproto.DRPCSpaceSync_Sto
 	return sp.KeyValue().HandleStoreElementsRequest(stream.Context(), stream)
 }
 
+// SyncSpaces kicks a detached head-sync for whichever of the given
+// spaceIds are currently registered. The p2p exchange calls this when
+// a local peer's space set changes, so shared spaces converge with the
+// new peer immediately instead of on the next periodic diff tick.
+func (h *spaceSyncHandler) SyncSpaces(spaceIds []string) {
+	h.mu.RLock()
+	var sps []commonspace.Space
+	for _, id := range spaceIds {
+		if sp, ok := h.spaces[id]; ok {
+			sps = append(sps, sp)
+		}
+	}
+	h.mu.RUnlock()
+	if len(sps) == 0 {
+		return
+	}
+	go func() {
+		for _, sp := range sps {
+			ctx, cancel := context.WithTimeout(context.Background(), resyncTimeout)
+			if err := sp.SyncHeads(ctx); err != nil {
+				streamLog.Debug("p2p kick head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
+			}
+			cancel()
+		}
+	}()
+}
+
 // nodeStreamTag tags every outbound stream we open to a sync node.
 // Client streams are otherwise untagged (spaceId tags only land if a
 // node echoes a SpaceSubscription, which it doesn't), so this constant
@@ -333,6 +361,7 @@ const p2pStreamTag = "anysyncx/p2p-stream"
 type peerKinds interface {
 	HasLocalPeer(peerId string) bool
 	HasGlobalPeer(peerId string) bool
+	IsOwnPeer(peerId string) bool
 	GlobalPeerIds(spaceId string) []string
 }
 
@@ -350,7 +379,10 @@ type streamHandler struct {
 	// subs records the global peers that asked for pushes; shared with
 	// the peer managers, which read it at send time. nil when the
 	// global layer is off.
-	subs *globalSubs
+	subs      *globalSubs
+	startedAt time.Time
+	// lastAuthRefresh paces reconnect-triggered receipt refreshes.
+	lastAuthRefresh atomic.Int64
 	// resyncing coalesces concurrent recovery head-syncs: every node
 	// stream (re)open triggers kickResync, but only one pass runs at a
 	// time. See kickResync.
@@ -366,8 +398,13 @@ const resyncDebounce = 300 * time.Millisecond
 // unreachable node can't wedge the recovery goroutine.
 const resyncTimeout = 20 * time.Second
 
+const (
+	reconnectRefreshBootGrace = 2 * time.Second
+	reconnectRefreshDebounce  = 30 * time.Second
+)
+
 func newStreamHandler(sh *spaceSyncHandler) *streamHandler {
-	return &streamHandler{syncHandler: sh}
+	return &streamHandler{syncHandler: sh, startedAt: time.Now()}
 }
 
 func (h *streamHandler) Init(a *app.App) error {
@@ -389,10 +426,17 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Strea
 	}
 	ids := h.syncHandler.RegisteredSpaceIds()
 	// The preamble asks the peer to push every registered space. A
-	// global-only peer gets it only while no node stream is up: with
-	// a node reachable its pushes would duplicate the node's.
+	// global-only peer gets it only while no node stream is up, except
+	// own devices on spaces that cannot write to sync nodes.
 	if h.isGlobalOnly(p.Id()) && len(h.streamPool.Streams(nodeStreamTag)) > 0 {
-		ids = nil
+		app := h.syncHandler.app.Load()
+		if app != nil && h.peers != nil && h.peers.IsOwnPeer(p.Id()) {
+			ids = slices.DeleteFunc(ids, func(id string) bool {
+				return app.CanWrite(authproto.Permission_SyncWrite, id)
+			})
+		} else {
+			ids = nil
+		}
 	}
 	if len(ids) > 0 {
 		sub := &spacesyncproto.SpaceSubscription{
@@ -422,6 +466,7 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Strea
 	tag := p2pStreamTag
 	if len(h.nodeConf.NodeTypes(p.Id())) > 0 {
 		tag = nodeStreamTag
+		h.maybeRefreshAuth()
 	}
 	// The queue size is the per-stream write buffer: after the dial
 	// queue accepts a send, stream.write TryAdds into this queue and an
@@ -431,31 +476,17 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Strea
 	return objectStream, []string{tag}, outgoingQueueSize, nil
 }
 
-// SyncSpaces kicks a detached head-sync for whichever of the given
-// spaceIds are currently registered. The p2p exchange calls this when
-// a local peer's space set changes, so shared spaces converge with the
-// new peer immediately instead of on the next periodic diff tick.
-func (h *spaceSyncHandler) SyncSpaces(spaceIds []string) {
-	h.mu.RLock()
-	var sps []commonspace.Space
-	for _, id := range spaceIds {
-		if sp, ok := h.spaces[id]; ok {
-			sps = append(sps, sp)
-		}
-	}
-	h.mu.RUnlock()
-	if len(sps) == 0 {
+func (h *streamHandler) maybeRefreshAuth() {
+	if h.startedAt.IsZero() || time.Since(h.startedAt) < reconnectRefreshBootGrace {
 		return
 	}
-	go func() {
-		for _, sp := range sps {
-			ctx, cancel := context.WithTimeout(context.Background(), resyncTimeout)
-			if err := sp.SyncHeads(ctx); err != nil {
-				streamLog.Debug("p2p kick head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
-			}
-			cancel()
-		}
-	}()
+	app := h.syncHandler.app.Load()
+	if app == nil || !app.HasExpiredAuthReceipt() {
+		return
+	}
+	if tryEvery(&h.lastAuthRefresh, reconnectRefreshDebounce) {
+		app.AuthRefresh()
+	}
 }
 
 // kickResync schedules one recovery head-sync pass across all registered
@@ -519,16 +550,33 @@ func (h *streamHandler) globalSubSpaces(peerId string, spaceIds []string) []stri
 // frame) are therefore logged and swallowed; the change is reconciled by
 // head-sync. The errors are logged at debug because they are expected
 // during normal churn (offload, lazy load).
-func (h *streamHandler) HandleMessage(ctx context.Context, _ string, msg drpc.Message) error {
+func (h *streamHandler) HandleMessage(ctx context.Context, peerId string, msg drpc.Message) error {
 	headUpdate, ok := msg.(*objectmessages.HeadUpdate)
 	if !ok {
 		streamLog.Debug("unexpected stream message type", zap.String("type", fmt.Sprintf("%T", msg)))
 		return nil
 	}
+	if peerId == "" {
+		peerId, _ = peer.CtxPeerId(ctx)
+	}
+	if wd := headUpdate.WriteDenied(); wd != nil {
+		spaceId := wd.GetSpaceId()
+		perm := wd.GetPerm()
+		if perm == authproto.Permission_PermUnspecified {
+			perm = authproto.Permission_SyncWrite
+		}
+		objectmessages.FreeHeadUpdate(headUpdate)
+		if app := h.syncHandler.app.Load(); app != nil {
+			app.WriteDenied(peerId, perm, spaceId)
+		}
+		return nil
+	}
 	// Empty SpaceId — subscription control message.
 	if headUpdate.SpaceId() == "" {
 		var sub spacesyncproto.SpaceSubscription
-		if err := sub.UnmarshalVT(headUpdate.Bytes); err != nil {
+		err := sub.UnmarshalVT(headUpdate.Bytes)
+		objectmessages.FreeHeadUpdate(headUpdate)
+		if err != nil {
 			streamLog.Debug("decode subscription control", zap.Error(err))
 			return nil
 		}
@@ -538,7 +586,6 @@ func (h *streamHandler) HandleMessage(ctx context.Context, _ string, msg drpc.Me
 		if len(spaceIds) == 0 {
 			return nil
 		}
-		peerId, _ := peer.CtxPeerId(ctx)
 		if sub.Action == spacesyncproto.SpaceSubscriptionAction_Subscribe {
 			if err := h.streamPool.AddTagsCtx(ctx, spaceIds...); err != nil {
 				streamLog.Debug("add stream tags", zap.Error(err))
@@ -562,6 +609,7 @@ func (h *streamHandler) HandleMessage(ctx context.Context, _ string, msg drpc.Me
 		// device never loaded). Swallow — head-sync reconciles if we later
 		// load it.
 		streamLog.Debug("head update for unregistered space", zap.String("spaceId", headUpdate.SpaceId()))
+		objectmessages.FreeHeadUpdate(headUpdate)
 		return nil
 	}
 	if err := sp.HandleMessage(ctx, headUpdate); err != nil {

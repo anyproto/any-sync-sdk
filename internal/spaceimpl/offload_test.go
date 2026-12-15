@@ -462,8 +462,9 @@ func TestSettlesDelete(t *testing.T) {
 		{"derived", techspace.SpaceIndexRecord{Type: space.SpaceTypeAny, Derived: true, OwnRole: owner}, false},
 		{"another header type", techspace.SpaceIndexRecord{Type: "anytype.space", OwnRole: owner}, false},
 	}
+	svc := &Service{}
 	for _, tc := range cases {
-		assert.Equal(t, tc.want, settlesDelete(tc.rec), tc.name)
+		assert.Equal(t, tc.want, svc.settlesDelete(tc.rec), tc.name)
 	}
 }
 

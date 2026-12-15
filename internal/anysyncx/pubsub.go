@@ -15,6 +15,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/pubsub"
 	"github.com/anyproto/any-sync/commonspace/pubsub/pubsubproto"
@@ -60,6 +61,8 @@ const aclOpTimeout = 10 * time.Second
 // miss.
 const pubsubKeyCacheLimit = 1024
 
+type pubsubPublishKey struct{}
+
 // pubsubPeers is the engine's PeerProvider: the responsible sync node,
 // every connectable LAN peer sharing the space, and every global peer
 // sharing it that is ALREADY connected (pool.Pick — never a dial; the
@@ -85,11 +88,14 @@ func (p *pubsubPeers) SpacePeers(ctx context.Context, spaceId string) ([]peer.Pe
 	if a == nil || a.localOnly.has(spaceId) {
 		return nil, nil
 	}
+	isPublish, _ := ctx.Value(pubsubPublishKey{}).(bool)
 	pl := p.poolOf()
 	var peers []peer.Peer
-	if nodeIds := a.nodeConf.NodeIds(spaceId); len(nodeIds) > 0 {
-		if np, err := pl.GetOneOf(ctx, nodeIds); err == nil {
-			peers = append(peers, np)
+	if !isPublish || a.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+		if nodeIds := a.nodeConf.NodeIds(spaceId); len(nodeIds) > 0 {
+			if np, err := pl.GetOneOf(ctx, nodeIds); err == nil {
+				peers = append(peers, np)
+			}
 		}
 	}
 	for _, id := range a.peerStore.LocalPeerIds(spaceId) {
@@ -105,6 +111,16 @@ func (p *pubsubPeers) SpacePeers(ctx context.Context, spaceId string) ([]peer.Pe
 		}
 	}
 	return peers, nil
+}
+
+func (p *pubsubPeers) onStatus(peerId string, status *pubsubproto.Status) {
+	if status == nil {
+		return
+	}
+	logPubSubStatus(peerId, status)
+	if status.Code == pubsubproto.ErrCodes_GrantRequired && p.app != nil {
+		p.app.WriteDenied(peerId, authproto.Permission_SyncWrite, status.SpaceId)
+	}
 }
 
 // pubsubCrypto is the engine's Crypto: encrypt with the space's current
@@ -304,7 +320,8 @@ func (a *App) PubSubPublish(ctx context.Context, spaceId, topic string, payload 
 	if a.guestKeyFor(spaceId) != nil {
 		return ErrPubSubGuestSpace
 	}
-	return a.pubsub.Publish(context.WithoutCancel(ctx), spaceId, topic, payload)
+	pubCtx := context.WithValue(context.WithoutCancel(ctx), pubsubPublishKey{}, true)
+	return a.pubsub.Publish(pubCtx, spaceId, topic, payload)
 }
 
 // PubSubSubscribe registers h for topics matching pattern in spaceId

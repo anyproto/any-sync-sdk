@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	anyauth "github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list/listtest"
@@ -22,6 +23,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"storj.io/drpc"
+
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 var errStaleHead = errors.New("record is not built on the head")
@@ -390,4 +393,56 @@ func TestUnanswered_ErrorsOfAPublish(t *testing.T) {
 	t.Run("the watcher stops", func(t *testing.T) {
 		assert.False(t, unanswered(context.Canceled))
 	})
+}
+
+func TestIsPlanRequiredRotationErr(t *testing.T) {
+	assert.True(t, isPlanRequiredRotationErr(space.ErrPlanRequired))
+	assert.True(t, isPlanRequiredRotationErr(anyauth.ErrGrantRequired))
+	assert.False(t, isPlanRequiredRotationErr(anynet.ErrUnableToConnect))
+	assert.False(t, isPlanRequiredRotationErr(list.ErrInsufficientPermissions))
+	assert.False(t, isPlanRequiredRotationErr(nil))
+}
+
+func TestService_WakePlanRequiredRotations(t *testing.T) {
+	w1 := &aclMirrorWatcher{id: "space.1", kickCh: make(chan struct{}, 1), stopCh: make(chan struct{}), attempts: aclMirrorRetryMax}
+	w2 := &aclMirrorWatcher{id: "space.2", kickCh: make(chan struct{}, 1), stopCh: make(chan struct{}), attempts: aclMirrorRetryMax}
+	w1.scheduleRetry(true)
+	t.Cleanup(func() {
+		w1.retryMu.Lock()
+		if w1.retryTimer != nil {
+			w1.retryTimer.Stop()
+		}
+		w1.retryMu.Unlock()
+	})
+
+	s := &Service{aclMirrorWatchers: map[string]*aclMirrorWatcher{
+		w1.id: w1,
+		w2.id: w2,
+	}}
+	kicked := func(w *aclMirrorWatcher) bool {
+		select {
+		case <-w.kickCh:
+			return true
+		default:
+			return false
+		}
+	}
+
+	s.WakePlanRequiredRotations()
+	assert.False(t, kicked(w1))
+	assert.False(t, kicked(w2))
+
+	w1.awaitsPlan.Store(true)
+	s.WakePlanRequiredRotations()
+	assert.True(t, kicked(w1), "watcher awaiting plan wakes immediately")
+	assert.False(t, kicked(w2), "watcher not awaiting plan is untouched")
+
+	w1.retryMu.Lock()
+	assert.Zero(t, w1.attempts, "retry budget resets on grant wake")
+	assert.Nil(t, w1.retryTimer, "5-minute retry timer is cancelled on grant wake")
+	w1.retryMu.Unlock()
+
+	s.WakePlanRequiredRotations()
+	assert.False(t, kicked(w1), "one wake per deferred failure")
+	assert.Equal(t, uint64(3), w1.planWakeSeq.Load())
 }

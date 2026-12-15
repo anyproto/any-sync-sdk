@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -36,11 +37,14 @@ type peerManagerProvider struct {
 	globalPeers  globalPeerSource
 	globalFanout int
 	subs         globalSubSource
+	canWrite     func(spaceId string) bool
 
 	// managers holds the live space managers so a newly connected
 	// global peer can be asked for pushes right away (wakeGlobalAsks).
-	managersMu sync.Mutex
-	managers   map[*spacePeerManager]struct{}
+	managersMu   sync.Mutex
+	managers     map[*spacePeerManager]struct{}
+	directMu     sync.Mutex
+	lastDirectAt map[string]time.Time
 }
 
 // localPeerSource is the slice of p2p.PeerStore the peer manager needs;
@@ -55,6 +59,7 @@ type localPeerSource interface {
 // here — only picked from the pool while already connected.
 type globalPeerSource interface {
 	GlobalPeerIds(spaceId string) []string
+	OwnGlobalPeerIds(spaceId string) []string
 }
 
 // globalSubSource lists the global peers that asked this device for
@@ -63,14 +68,14 @@ type globalSubSource interface {
 	Subscribers(spaceId string) []string
 }
 
-func newPeerManagerProvider(localOnly *localOnlySpaces, localPeers localPeerSource, globalPeers globalPeerSource, globalFanout int, subs globalSubSource) *peerManagerProvider {
+func newPeerManagerProvider(localOnly *localOnlySpaces, localPeers localPeerSource, globalPeers globalPeerSource, globalFanout int) *peerManagerProvider {
 	return &peerManagerProvider{
 		localOnly:    localOnly,
 		localPeers:   localPeers,
 		globalPeers:  globalPeers,
 		globalFanout: globalFanout,
-		subs:         subs,
 		managers:     map[*spacePeerManager]struct{}{},
+		lastDirectAt: map[string]time.Time{},
 	}
 }
 
@@ -79,25 +84,65 @@ func newPeerManagerProvider(localOnly *localOnlySpaces, localPeers localPeerSour
 // asks the newcomer for pushes without waiting for the next cadence.
 func (p *peerManagerProvider) wakeGlobalAsks() {
 	p.managersMu.Lock()
-	managers := make([]*spacePeerManager, 0, len(p.managers))
-	for m := range p.managers {
-		managers = append(managers, m)
-	}
+	managers := slices.Collect(maps.Keys(p.managers))
 	p.managersMu.Unlock()
 	for _, m := range managers {
 		m.wakeGlobalAsk()
 	}
 }
 
-func (p *peerManagerProvider) track(m *spacePeerManager) {
+func (p *peerManagerProvider) noteWritabilityChanged() {
 	p.managersMu.Lock()
-	p.managers[m] = struct{}{}
+	managers := slices.Collect(maps.Keys(p.managers))
 	p.managersMu.Unlock()
+	for _, m := range managers {
+		m.noteNodeState()
+	}
+}
+
+func (p *peerManagerProvider) track(m *spacePeerManager) {
 	m.onClose = func() {
 		p.managersMu.Lock()
 		delete(p.managers, m)
 		p.managersMu.Unlock()
+		p.clearDirectPeerUsed(m.spaceId)
 	}
+	p.managersMu.Lock()
+	p.managers[m] = struct{}{}
+	p.managersMu.Unlock()
+}
+
+func (p *peerManagerProvider) noteDirectPeerUsed(spaceId string, at time.Time) {
+	if p == nil || spaceId == "" {
+		return
+	}
+	p.directMu.Lock()
+	if p.lastDirectAt == nil {
+		p.lastDirectAt = make(map[string]time.Time)
+	}
+	if at.After(p.lastDirectAt[spaceId]) {
+		p.lastDirectAt[spaceId] = at
+	}
+	p.directMu.Unlock()
+}
+
+func (p *peerManagerProvider) usedDirectPeerSince(spaceId string, since time.Time) bool {
+	if p == nil || spaceId == "" || since.IsZero() {
+		return false
+	}
+	p.directMu.Lock()
+	at := p.lastDirectAt[spaceId]
+	p.directMu.Unlock()
+	return !at.IsZero() && !at.Before(since)
+}
+
+func (p *peerManagerProvider) clearDirectPeerUsed(spaceId string) {
+	if p == nil || spaceId == "" {
+		return
+	}
+	p.directMu.Lock()
+	delete(p.lastDirectAt, spaceId)
+	p.directMu.Unlock()
 }
 
 func (p *peerManagerProvider) Init(_ *app.App) error { return nil }
@@ -107,9 +152,14 @@ func (p *peerManagerProvider) NewPeerManager(_ context.Context, spaceId string) 
 	if p.localOnly.has(spaceId) {
 		return &localPeerManager{}, nil
 	}
-	m := &spacePeerManager{spaceId: spaceId, localPeers: p.localPeers, globalPeers: p.globalPeers, globalFanout: p.globalFanout, subs: p.subs}
-	if p.globalPeers != nil {
-		p.track(m)
+	m := &spacePeerManager{
+		spaceId:      spaceId,
+		provider:     p,
+		localPeers:   p.localPeers,
+		globalPeers:  p.globalPeers,
+		globalFanout: p.globalFanout,
+		subs:         p.subs,
+		canWrite:     p.canWrite,
 	}
 	return m, nil
 }
@@ -143,6 +193,22 @@ type sendPool interface {
 	Streams(tags ...string) []drpc.Stream
 }
 
+type globalAskMode uint8
+
+const (
+	askModeNone globalAskMode = iota
+	askModeOwn
+	askModeAll
+)
+
+type globalTarget uint8
+
+const (
+	globalTargetAll globalTarget = iota
+	globalTargetOwn
+	globalTargetNonOwn
+)
+
 // spacePeerManager resolves nodes via nodeconf and ships messages
 // through the StreamPool for reactive push-based sync. Local-network
 // peers that share this space (from the p2p peer store) are folded
@@ -161,6 +227,7 @@ type sendPool interface {
 // dialed from here.
 type spacePeerManager struct {
 	spaceId           string
+	provider          *peerManagerProvider
 	nodeConf          nodeconf.Service
 	pool              pool.Pool
 	streamPool        sendPool
@@ -168,21 +235,22 @@ type spacePeerManager struct {
 	globalPeers       globalPeerSource
 	globalFanout      int
 	subs              globalSubSource
+	canWrite          func(spaceId string) bool
 	subscribeMsgRaw   []byte
 	unsubscribeMsgRaw []byte
 	// onClose unregisters the manager from its provider.
 	onClose func()
 
 	// globalRotation picks the next connected global peer for the
-	// periodic diff; globalSubscribed remembers that the global peers
-	// were asked for pushes, so the ask is withdrawn once a node is
-	// back. globalAskWake re-plans the ask out of cadence (a node
-	// stream transition, a newly connected peer).
-	globalMu         sync.Mutex
-	globalRotation   int
-	globalSubscribed bool
-	globalAskWake    chan struct{}
-	globalAskDone    chan struct{}
+	// periodic diff; globalAskMode remembers which global peers
+	// were asked for pushes, so the ask is withdrawn once a writable
+	// node is back. globalAskWake re-plans the ask out of cadence (a
+	// node stream or grant transition, a newly connected peer).
+	globalMu       sync.Mutex
+	globalRotation int
+	globalAskMode  globalAskMode
+	globalAskWake  chan struct{}
+	globalAskDone  chan struct{}
 	coalesced        map[string]drpc.Message
 	coalesceOrder    []string
 	coalesceSeq      int
@@ -228,6 +296,9 @@ func (m *spacePeerManager) Init(a *app.App) error {
 	m.parkWake = make(chan struct{}, 1)
 	m.parkDone = make(chan struct{})
 	m.globalAskWake = make(chan struct{}, 1)
+	if m.provider != nil && m.globalPeers != nil {
+		m.provider.track(m)
+	}
 	return nil
 }
 
@@ -251,18 +322,24 @@ func (m *spacePeerManager) Close(_ context.Context) error {
 		<-m.globalAskDone
 	}
 	m.globalMu.Lock()
-	subscribed := m.globalSubscribed
-	m.globalSubscribed = false
+	subscribed := m.globalAskMode
+	m.globalAskMode = askModeNone
 	m.globalMu.Unlock()
-	if subscribed {
+	switch subscribed {
+	case askModeAll:
 		// best effort, queued on the send pool: the worker runs the
 		// audience lookup later, so the ctx must outlive this call —
 		// every leg is bounded by p2p.PickTimeout anyway. A peer whose
 		// withdrawal is lost drops the ask when it expires.
-		m.sendGlobal(context.Background(), m.unsubscribeMsgRaw)
+		m.sendGlobal(context.Background(), m.unsubscribeMsgRaw, globalTargetAll)
+	case askModeOwn:
+		m.sendGlobal(context.Background(), m.unsubscribeMsgRaw, globalTargetOwn)
 	}
 	if m.onClose != nil {
 		m.onClose()
+	}
+	if m.provider != nil {
+		m.provider.clearDirectPeerUsed(m.spaceId)
 	}
 	m.globalMu.Lock()
 	if m.coalesceTimer != nil {
@@ -365,7 +442,25 @@ func nextSubscribeDelay(attempt int, ramp []time.Duration, healthy bool) time.Du
 // down (the stream was removed on read/write failure), so we should
 // re-broadcast Subscribe on the fast churn cadence to force a reopen.
 func (m *spacePeerManager) hasNodeStream() bool {
-	return len(m.streamPool.Streams(nodeStreamTag)) > 0
+	return m.streamPool != nil && len(m.streamPool.Streams(nodeStreamTag)) > 0
+}
+
+func (m *spacePeerManager) canWriteToNodes() bool {
+	return m.canWrite == nil || m.canWrite(m.spaceId)
+}
+
+func (m *spacePeerManager) hasWritableNode() bool {
+	return m.hasNodeStream() && m.canWriteToNodes()
+}
+
+func (m *spacePeerManager) wantGlobalAskMode() globalAskMode {
+	if !m.hasNodeStream() {
+		return askModeAll
+	}
+	if !m.canWriteToNodes() {
+		return askModeOwn
+	}
+	return askModeNone
 }
 
 // broadcastSubscribe is one Subscribe broadcast against m.runCtx with
@@ -401,11 +496,18 @@ func (m *spacePeerManager) GetResponsiblePeers(ctx context.Context) ([]peer.Peer
 			peers = append(peers, p)
 		}
 	}
-	peers = append(peers, m.getLocalPeers(ctx)...)
-	if m.globalFallback() {
-		if gp := m.nextGlobalPeer(ctx); gp != nil {
+	local := m.getLocalPeers(ctx)
+	peers = append(peers, local...)
+	usedDirect := len(local) > 0
+	if m.globalPeers != nil && !m.hasWritableNode() {
+		ownOnly := m.hasNodeStream()
+		if gp := m.nextGlobalPeer(ctx, ownOnly); gp != nil {
 			peers = append(peers, gp)
+			usedDirect = true
 		}
+	}
+	if usedDirect && m.provider != nil {
+		m.provider.noteDirectPeerUsed(m.spaceId, time.Now())
 	}
 	if len(peers) == 0 && nodeErr != nil {
 		return nil, nodeErr
@@ -413,21 +515,30 @@ func (m *spacePeerManager) GetResponsiblePeers(ctx context.Context) ([]peer.Peer
 	return peers, nil
 }
 
-// globalFallback reports whether global peers take part in this
-// space's sync right now: the layer is on and no node stream is up.
-func (m *spacePeerManager) globalFallback() bool {
-	return m.globalPeers != nil && !m.hasNodeStream()
-}
-
 // connectedGlobalPeers picks the global peers sharing this space that
-// are connected right now, best first, at most limit (0 = all). Each
-// lookup is bounded by p2p.PickTimeout and never dials.
-func (m *spacePeerManager) connectedGlobalPeers(ctx context.Context, limit int) []peer.Peer {
+// are connected right now and not already reachable over the LAN, best
+// first, at most limit (0 = all). When ownOnly is true, only own
+// devices of this account are returned. Each lookup is bounded by
+// p2p.PickTimeout and never dials.
+func (m *spacePeerManager) connectedGlobalPeers(ctx context.Context, limit int, ownOnly bool) []peer.Peer {
 	if m.globalPeers == nil {
 		return nil
 	}
+	var ids []string
+	if ownOnly {
+		ids = m.globalPeers.OwnGlobalPeerIds(m.spaceId)
+	} else {
+		ids = m.globalPeers.GlobalPeerIds(m.spaceId)
+	}
+	var local []string
+	if m.localPeers != nil {
+		local = m.localPeers.LocalPeerIds(m.spaceId)
+	}
 	var out []peer.Peer
-	for _, id := range m.globalPeers.GlobalPeerIds(m.spaceId) {
+	for _, id := range ids {
+		if slices.Contains(local, id) {
+			continue
+		}
 		if limit > 0 && len(out) >= limit {
 			break
 		}
@@ -441,7 +552,12 @@ func (m *spacePeerManager) connectedGlobalPeers(ctx context.Context, limit int) 
 // isGlobalOnly reports a peer known to this space through records only:
 // such a peer is never dialed from a sync path.
 func (m *spacePeerManager) isGlobalOnly(peerId string) bool {
-	if m.globalPeers == nil || !slices.Contains(m.globalPeers.GlobalPeerIds(m.spaceId), peerId) {
+	if m.globalPeers == nil {
+		return false
+	}
+	inGlobal := slices.Contains(m.globalPeers.GlobalPeerIds(m.spaceId), peerId) ||
+		slices.Contains(m.globalPeers.OwnGlobalPeerIds(m.spaceId), peerId)
+	if !inGlobal {
 		return false
 	}
 	return m.localPeers == nil || !slices.Contains(m.localPeers.LocalPeerIds(m.spaceId), peerId)
@@ -449,8 +565,8 @@ func (m *spacePeerManager) isGlobalOnly(peerId string) bool {
 
 // nextGlobalPeer rotates over the connected global peers so successive
 // diff ticks spread across them instead of always hitting the first.
-func (m *spacePeerManager) nextGlobalPeer(ctx context.Context) peer.Peer {
-	peers := m.connectedGlobalPeers(ctx, 0)
+func (m *spacePeerManager) nextGlobalPeer(ctx context.Context, ownOnly bool) peer.Peer {
+	peers := m.connectedGlobalPeers(ctx, 0, ownOnly)
 	if len(peers) == 0 {
 		return nil
 	}
@@ -553,6 +669,24 @@ func (m *spacePeerManager) GetNodePeers(ctx context.Context) ([]peer.Peer, error
 // backoff — a full queue means delay, not loss. A parked message
 // reports success: from the caller's perspective it is queued.
 func (m *spacePeerManager) BroadcastMessage(_ context.Context, msg drpc.Message) error {
+	if hu, ok := msg.(*objectmessages.HeadUpdate); ok && hu.SpaceId() != "" && !m.canWriteToNodes() {
+		pushGlobal := m.globalPushActive()
+		hasLocal := m.localPeers != nil && len(m.localPeers.LocalPeerIds(m.spaceId)) > 0
+		var err error
+		if hasLocal {
+			err = m.streamPool.Send(m.runCtx, msg, m.getLocalBroadcastPeers)
+			if errors.Is(err, mb.ErrOverflowed) {
+				m.park(msg)
+				err = nil
+			}
+		}
+		if pushGlobal {
+			m.coalesce(msg)
+		} else if !hasLocal {
+			objectmessages.FreeHeadUpdate(hu)
+		}
+		return err
+	}
 	err := m.streamPool.Send(m.runCtx, msg, m.getBroadcastPeers)
 	if errors.Is(err, mb.ErrOverflowed) {
 		m.park(msg)
@@ -565,14 +699,20 @@ func (m *spacePeerManager) BroadcastMessage(_ context.Context, msg drpc.Message)
 }
 
 // globalPushActive reports whether this space pushes to global peers
-// right now: always while no node stream is up, otherwise only while
-// some global peer holds a live ask. Reads the registry and the peer
-// store only — never the pool.
+// right now: always while no node stream is up, to own devices while
+// nodes refuse writes, and to explicit subscribers otherwise. Reads
+// the registry and the peer store only — never the pool.
 func (m *spacePeerManager) globalPushActive() bool {
 	if m.globalPeers == nil {
 		return false
 	}
-	return !m.hasNodeStream() || len(m.subscriberIds()) > 0
+	if !m.hasNodeStream() {
+		return true
+	}
+	if !m.canWriteToNodes() && len(m.globalPeers.OwnGlobalPeerIds(m.spaceId)) > 0 {
+		return true
+	}
+	return len(m.subscriberIds()) > 0
 }
 
 // subscriberIds lists the peers whose ask for this space is honoured
@@ -612,7 +752,7 @@ const globalCoalesceWindow = time.Second
 // under its own key. Nothing is queued while no global peer shares the
 // space.
 func (m *spacePeerManager) coalesce(msg drpc.Message) {
-	if len(m.globalPeers.GlobalPeerIds(m.spaceId)) == 0 {
+	if len(m.globalPeers.GlobalPeerIds(m.spaceId)) == 0 && len(m.globalPeers.OwnGlobalPeerIds(m.spaceId)) == 0 {
 		return
 	}
 	m.globalMu.Lock()
@@ -671,13 +811,44 @@ func (m *spacePeerManager) flushCoalesced() {
 }
 
 // getGlobalPeers is the fan-out audience of one coalesced batch: every
-// connected global peer while no node stream is up, the subscribed ones
+// connected global peer while no node stream is up, own devices plus
+// subscribed peers while nodes refuse writes, and the subscribed ones
 // otherwise.
 func (m *spacePeerManager) getGlobalPeers(ctx context.Context) ([]peer.Peer, error) {
 	if !m.hasNodeStream() {
-		return m.connectedGlobalPeers(ctx, m.globalFanout), nil
+		return m.connectedGlobalPeers(ctx, m.globalFanout, false), nil
+	}
+	if !m.canWriteToNodes() {
+		return m.ownAndSubscribedGlobalPeers(ctx, m.globalFanout), nil
 	}
 	return m.subscribedGlobalPeers(ctx, m.globalFanout), nil
+}
+
+func (m *spacePeerManager) ownAndSubscribedGlobalPeers(ctx context.Context, limit int) []peer.Peer {
+	var local []string
+	if m.localPeers != nil {
+		local = m.localPeers.LocalPeerIds(m.spaceId)
+	}
+	var out []peer.Peer
+	for _, p := range m.connectedGlobalPeers(ctx, 0, true) {
+		if slices.Contains(local, p.Id()) {
+			continue
+		}
+		out = append(out, p)
+		if limit > 0 && len(out) >= limit {
+			return out
+		}
+	}
+	for _, p := range m.subscribedGlobalPeers(ctx, 0) {
+		if slices.ContainsFunc(out, func(existing peer.Peer) bool { return existing.Id() == p.Id() }) {
+			continue
+		}
+		out = append(out, p)
+		if limit > 0 && len(out) >= limit {
+			return out
+		}
+	}
+	return out
 }
 
 // subscribedGlobalPeers lists the connected peers whose ask for this
@@ -696,16 +867,33 @@ func (m *spacePeerManager) subscribedGlobalPeers(ctx context.Context, limit int)
 	return out
 }
 
-// getBroadcastPeers is the push audience: every node peer plus every
-// connectable local peer sharing this space. GetNodePeers stays
-// nodes-only on purpose — callers asking for "the nodes" (e.g. the
-// space-delete flow) must not get LAN devices.
+// getBroadcastPeers is the push audience: every node peer (while
+// writable) plus every connectable local peer sharing this space.
+// GetNodePeers stays nodes-only on purpose — callers asking for "the
+// nodes" (e.g. the space-delete flow) must not get LAN devices.
 func (m *spacePeerManager) getBroadcastPeers(ctx context.Context) ([]peer.Peer, error) {
+	if !m.canWriteToNodes() {
+		return m.getLocalPeers(ctx), nil
+	}
 	peers, err := m.GetNodePeers(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return append(peers, m.getLocalPeers(ctx)...), nil
+}
+
+func (m *spacePeerManager) getLocalBroadcastPeers(ctx context.Context) ([]peer.Peer, error) {
+	return m.getLocalPeers(ctx), nil
+}
+
+func (m *spacePeerManager) isNodePeer(peerId string) bool {
+	if m.nodeConf == nil || peerId == "" {
+		return false
+	}
+	if slices.Contains(m.nodeConf.NodeIds(m.spaceId), peerId) {
+		return true
+	}
+	return len(m.nodeConf.NodeTypes(peerId)) > 0
 }
 
 // Park-buffer bounds. Broadcast messages keep their payload (raw
@@ -854,6 +1042,10 @@ func (m *spacePeerManager) flushParked() bool {
 // peer is picked, never dialed; nodes and LAN peers are dialed as
 // before.
 func (m *spacePeerManager) SendMessage(ctx context.Context, peerId string, msg drpc.Message) error {
+	if hu, ok := msg.(*objectmessages.HeadUpdate); ok && hu.SpaceId() != "" && !m.canWriteToNodes() && m.isNodePeer(peerId) {
+		objectmessages.FreeHeadUpdate(hu)
+		return nil
+	}
 	return m.streamPool.Send(ctx, msg, func(ctx context.Context) ([]peer.Peer, error) {
 		var (
 			p   peer.Peer
@@ -895,18 +1087,16 @@ func (m *spacePeerManager) KeepAlive(ctx context.Context) {
 	m.noteNodeState()
 }
 
-// noteNodeState re-plans the global ask when the node stream state no
-// longer matches it: a node stream that dropped means the global peers
-// must be asked now, one that came back means the ask is withdrawn.
-// The ask loop does the sending, so this rides KeepAlive's churn
-// cadence without sending on it.
+// noteNodeState re-plans the global ask when the node stream or grant
+// state no longer matches it. The ask loop does the sending, so this
+// rides KeepAlive's churn cadence without sending on it.
 func (m *spacePeerManager) noteNodeState() {
 	if m.globalPeers == nil {
 		return
 	}
-	nodeUp := m.hasNodeStream()
+	want := m.wantGlobalAskMode()
 	m.globalMu.Lock()
-	transition := m.globalSubscribed == nodeUp
+	transition := m.globalAskMode != want
 	m.globalMu.Unlock()
 	if transition {
 		m.wakeGlobalAsk()
@@ -944,20 +1134,32 @@ func (m *spacePeerManager) globalAskLoop() {
 	}
 }
 
-// globalAskStep sends one round: Subscribe to the connected global
-// peers while no node stream is up, one Unsubscribe when a node stream
-// is back after an ask.
+// globalAskStep sends one round: Subscribe to all connected global
+// peers while no node stream is up, Subscribe to own global devices
+// while a node stream is up without write grants (withdrawing from
+// non-own global peers if previously asked), and Unsubscribe when a
+// writable node stream is back.
 func (m *spacePeerManager) globalAskStep() {
-	nodeUp := m.hasNodeStream()
+	want := m.wantGlobalAskMode()
 	m.globalMu.Lock()
-	was := m.globalSubscribed
-	m.globalSubscribed = !nodeUp
+	was := m.globalAskMode
+	m.globalAskMode = want
 	m.globalMu.Unlock()
-	switch {
-	case !nodeUp:
-		m.sendGlobal(m.runCtx, m.subscribeMsgRaw)
-	case was:
-		m.sendGlobal(m.runCtx, m.unsubscribeMsgRaw)
+	switch want {
+	case askModeAll:
+		m.sendGlobal(m.runCtx, m.subscribeMsgRaw, globalTargetAll)
+	case askModeOwn:
+		if was == askModeAll {
+			m.sendGlobal(m.runCtx, m.unsubscribeMsgRaw, globalTargetNonOwn)
+		}
+		m.sendGlobal(m.runCtx, m.subscribeMsgRaw, globalTargetOwn)
+	case askModeNone:
+		switch was {
+		case askModeAll:
+			m.sendGlobal(m.runCtx, m.unsubscribeMsgRaw, globalTargetAll)
+		case askModeOwn:
+			m.sendGlobal(m.runCtx, m.unsubscribeMsgRaw, globalTargetOwn)
+		}
 	}
 }
 
@@ -965,12 +1167,23 @@ func (m *spacePeerManager) globalAskStep() {
 // renewed: three ask cadences, so one lost refresh costs nothing.
 const globalSubExpiry = 3 * subscribeRefresh
 
-// sendGlobal sends one control message to every connected global peer
-// sharing this space that is not reachable over the LAN; nothing is
-// dialed, and nothing is queued while no global peer shares the space.
-func (m *spacePeerManager) sendGlobal(ctx context.Context, payload []byte) {
-	if m.globalPeers == nil || len(m.globalPeers.GlobalPeerIds(m.spaceId)) == 0 {
+// sendGlobal sends one control message to connected global peers
+// sharing this space matching target that are not reachable over the
+// LAN; nothing is dialed, and nothing is queued when no candidate
+// shares the space.
+func (m *spacePeerManager) sendGlobal(ctx context.Context, payload []byte, target globalTarget) {
+	if m.globalPeers == nil {
 		return
+	}
+	switch target {
+	case globalTargetOwn:
+		if len(m.globalPeers.OwnGlobalPeerIds(m.spaceId)) == 0 {
+			return
+		}
+	default:
+		if len(m.globalPeers.GlobalPeerIds(m.spaceId)) == 0 {
+			return
+		}
 	}
 	msg := &spacesyncproto.ObjectSyncMessage{Payload: payload}
 	_ = m.streamPool.Send(ctx, msg, func(ctx context.Context) ([]peer.Peer, error) {
@@ -978,13 +1191,20 @@ func (m *spacePeerManager) sendGlobal(ctx context.Context, payload []byte) {
 		if m.localPeers != nil {
 			local = m.localPeers.LocalPeerIds(m.spaceId)
 		}
-		peers := m.connectedGlobalPeers(ctx, 0)
-		out := peers[:0]
-		for _, p := range peers {
-			if !slices.Contains(local, p.Id()) {
-				out = append(out, p)
-			}
+		var peers []peer.Peer
+		switch target {
+		case globalTargetOwn:
+			peers = m.connectedGlobalPeers(ctx, 0, true)
+		case globalTargetNonOwn:
+			own := m.globalPeers.OwnGlobalPeerIds(m.spaceId)
+			peers = slices.DeleteFunc(m.connectedGlobalPeers(ctx, 0, false), func(p peer.Peer) bool {
+				return slices.Contains(own, p.Id())
+			})
+		default:
+			peers = m.connectedGlobalPeers(ctx, 0, false)
 		}
-		return out, nil
+		return slices.DeleteFunc(peers, func(p peer.Peer) bool {
+			return slices.Contains(local, p.Id())
+		}), nil
 	})
 }

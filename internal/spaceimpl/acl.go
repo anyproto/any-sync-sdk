@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/acl/aclclient"
 	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
@@ -79,7 +81,7 @@ func (a *aclAPI) CreateInvite(ctx context.Context) (space.Invite, error) {
 		return space.Invite{}, fmt.Errorf("acl: replace invite: %w", err)
 	}
 	if err := addRecordWaitingForLog(ctx, cl, res.InviteRec); err != nil {
-		return space.Invite{}, fmt.Errorf("acl: publish invite: %w", err)
+		return space.Invite{}, fmt.Errorf("acl: publish invite: %w", translateACLError(err))
 	}
 	if err := a.s.persistIssuedKey(ctx, techspace.IssuedKeyMember, res.InviteKey); err != nil {
 		return space.Invite{}, err
@@ -178,11 +180,18 @@ func ensureShareable(ctx context.Context, s *spaceImpl) error {
 	if !s.localIdentityIsOwner(ctx) {
 		return nil
 	}
+	if !s.app.CanWrite(authproto.Permission_SyncWrite, s.id) {
+		return fmt.Errorf("acl: make shareable: %w", space.ErrPlanRequired)
+	}
 	coord := s.app.Coordinator()
 	// lastErr is the coordinator's last "space not exists".
 	var lastErr error
 	for i := 0; i < maxAttempts; i++ {
 		if err := coord.SpaceMakeShareable(ctx, s.id); err != nil {
+			if anyauth.IsGrantDenied(err) {
+				s.app.NoteCoordinatorGrantDenied(s.id)
+				return fmt.Errorf("acl: make shareable: %w", space.ErrPlanRequired)
+			}
 			if !isSpaceNotPushedYet(err) {
 				if lastErr != nil && ctx.Err() != nil {
 					// The context ended in a request of the wait.
@@ -228,7 +237,7 @@ func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) error 
 		return err
 	}
 	if err := cl.RevokeInvite(ctx, inviteRecordId); err != nil {
-		return err
+		return translateACLError(err)
 	}
 	a.clearStaleMemberCustody(ctx)
 	return nil
@@ -240,7 +249,7 @@ func (a *aclAPI) RevokeAllInvites(ctx context.Context) error {
 		return err
 	}
 	if err := cl.RevokeAllInvites(ctx); err != nil {
-		return err
+		return translateACLError(err)
 	}
 	a.clearStaleMemberCustody(ctx)
 	return nil
@@ -286,10 +295,10 @@ func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm
 	if err != nil {
 		return err
 	}
-	return mapNoSuchRequest(cl.AcceptRequest(ctx, list.RequestAcceptPayload{
+	return translateACLError(mapNoSuchRequest(cl.AcceptRequest(ctx, list.RequestAcceptPayload{
 		RequestRecordId: requestRecordId,
 		Permissions:     toAclPermissions(perm),
-	}))
+	})))
 }
 
 func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
@@ -301,7 +310,7 @@ func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
 	if err != nil {
 		return err
 	}
-	return mapNoSuchRequest(cl.DeclineRequest(ctx, pk))
+	return translateACLError(mapNoSuchRequest(cl.DeclineRequest(ctx, pk)))
 }
 
 func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) error {
@@ -328,7 +337,7 @@ func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.Permissi
 			Permissions: toAclPermissions(ch.Permission),
 		})
 	}
-	return cl.ChangePermissions(ctx, list.PermissionChangesPayload{Changes: out})
+	return translateACLError(cl.ChangePermissions(ctx, list.PermissionChangesPayload{Changes: out}))
 }
 
 func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) error {
@@ -351,10 +360,10 @@ func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) error 
 	if err != nil {
 		return err
 	}
-	return cl.RemoveAccounts(ctx, list.AccountRemovePayload{
+	return translateACLError(cl.RemoveAccounts(ctx, list.AccountRemovePayload{
 		Identities: pks,
 		Change:     change,
-	})
+	}))
 }
 
 func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) error {
@@ -426,7 +435,7 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) er
 		if errors.Is(err, list.ErrDuplicateAccounts) {
 			return fmt.Errorf("acl: AddAccounts: %w: %w", space.ErrAlreadyMember, err)
 		}
-		return err
+		return translateACLError(err)
 	}
 	// Membership is effective; notify the added accounts via the
 	// coordinator inbox (durable, retried) so the space surfaces on their
@@ -468,7 +477,7 @@ func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerP
 	if err != nil {
 		return err
 	}
-	return cl.OwnershipChange(ctx, pk, toAclPermissions(oldOwnerPerm))
+	return translateACLError(cl.OwnershipChange(ctx, pk, toAclPermissions(oldOwnerPerm)))
 }
 
 func (a *aclAPI) RequestSelfRemove(ctx context.Context) error {
@@ -476,7 +485,7 @@ func (a *aclAPI) RequestSelfRemove(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return cl.RequestSelfRemove(ctx)
+	return translateACLError(cl.RequestSelfRemove(ctx))
 }
 
 func (a *aclAPI) CancelJoinRequest(ctx context.Context) error {
@@ -484,7 +493,7 @@ func (a *aclAPI) CancelJoinRequest(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return cl.CancelRequest(ctx)
+	return translateACLError(cl.CancelRequest(ctx))
 }
 
 // requireOwner refuses a caller that is not the space's owner with
@@ -561,7 +570,7 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
 			Permissions: list.AclPermissionsGuest,
 		}}})
 	}); err != nil {
-		return space.Invite{}, fmt.Errorf("acl: add guest account: %w", err)
+		return space.Invite{}, fmt.Errorf("acl: add guest account: %w", translateACLError(err))
 	}
 	if err := a.s.persistIssuedKey(ctx, techspace.IssuedKeyGuest, guestKey); err != nil {
 		return space.Invite{}, err
@@ -640,7 +649,7 @@ func (a *aclAPI) removeAllGuestIdentities(ctx context.Context) error {
 		Identities: guests,
 		Change:     change,
 	}); err != nil {
-		return fmt.Errorf("acl: remove guest accounts: %w", err)
+		return fmt.Errorf("acl: remove guest accounts: %w", translateACLError(err))
 	}
 	return nil
 }
@@ -671,7 +680,7 @@ func (a *aclAPI) StopSharing(ctx context.Context) error {
 		return err
 	}
 	if err := cl.StopSharing(ctx, change); err != nil {
-		return err
+		return translateACLError(err)
 	}
 	// StopSharing revokes every invite as a side effect.
 	a.clearStaleMemberCustody(ctx)
@@ -787,6 +796,19 @@ func newReadKeyChange() (list.ReadKeyChangePayload, error) {
 func mapNoSuchRequest(err error) error {
 	if errors.Is(err, list.ErrNoSuchRequest) {
 		return fmt.Errorf("%w: %w", space.ErrAclRecordNotFound, err)
+	}
+	return err
+}
+
+func translateACLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, space.ErrPlanRequired) {
+		return err
+	}
+	if anyauth.IsGrantDenied(err) {
+		return fmt.Errorf("%w: %w", space.ErrPlanRequired, err)
 	}
 	return err
 }

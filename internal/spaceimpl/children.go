@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/anyproto/any-sync/app/logger"
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/consensus/consensusproto/consensuserr"
@@ -42,8 +44,9 @@ func (s *Service) CreateChild(ctx context.Context, req space.CreateChildRequest)
 		return nil, fmt.Errorf("spaceimpl: CreateChild: parent %q is %s: %w", parentId, why, space.ErrParentSpaceInvalid)
 	}
 	// A row with no role yet is not judged.
-	if parent.OwnRole == space.PermissionReader || parent.OwnRole == space.PermissionGuest {
-		return nil, fmt.Errorf("spaceimpl: CreateChild: role %s in parent %q: %w", parent.OwnRole, parentId, space.ErrParentPermissionDenied)
+	role := s.effectiveOwnRole(parent)
+	if role == space.PermissionReader || role == space.PermissionGuest {
+		return nil, fmt.Errorf("spaceimpl: CreateChild: role %s in parent %q: %w", role, parentId, space.ErrParentPermissionDenied)
 	}
 	return s.create(ctx, space.CreateRequest{
 		Name:         req.Name,
@@ -118,6 +121,7 @@ func (s *Service) RetryPush(ctx context.Context, spaceId string) error {
 	if !s.app.SpaceExists(spaceId) {
 		return fmt.Errorf("spaceimpl: RetryPush: space %q: %w", spaceId, space.ErrSpaceNotStored)
 	}
+	s.app.RefreshAuthOnManualAction(authproto.Permission_SyncWrite, spaceId)
 	err = s.app.SignSpace(ctx, spaceId)
 	if errors.Is(err, coordinatorproto.ErrAccountIsDeleted) {
 		return fmt.Errorf("spaceimpl: RetryPush: %w: %w", space.ErrAccountDeleted, err)
@@ -435,6 +439,10 @@ func networkErr(op string, err error) error {
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, space.ErrPlanRequired):
+		return fmt.Errorf("spaceimpl: %s: %w", op, err)
+	case anyauth.IsGrantDenied(err):
+		return fmt.Errorf("spaceimpl: %s: %w: %w", op, space.ErrPlanRequired, err)
 	case errors.Is(err, anynet.ErrUnableToConnect):
 		return fmt.Errorf("spaceimpl: %s: %w: %w", op, space.ErrOffline, err)
 	case errors.Is(err, coordinatorproto.ErrSpaceNotExists),

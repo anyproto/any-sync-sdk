@@ -35,6 +35,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/pushclient"
+	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -90,22 +91,14 @@ type aclMirrorWatcher struct {
 	// awaitsNetwork is set while a rotation was not published because
 	// the network did not answer (rotation.go).
 	awaitsNetwork atomic.Bool
+	// awaitsPlan is set while a rotation was deferred for lack of a
+	// sync-write grant (rotation.go).
+	awaitsPlan  atomic.Bool
+	planWakeSeq atomic.Uint64
 }
 
-func newAclMirrorWatcher(s *Service, spaceId string) *aclMirrorWatcher {
-	w := &aclMirrorWatcher{
-		s:      s,
-		id:     spaceId,
-		kickCh: make(chan struct{}, 1),
-		stopCh: make(chan struct{}),
-	}
-	w.ctx, w.cancel = context.WithCancel(context.Background())
-	// Prime one pass so the row is mirrored at wiring time without
-	// waiting for an ACL record.
-	w.kickCh <- struct{}{}
-	w.wg.Add(1)
+func (w *aclMirrorWatcher) start() {
 	go w.loop()
-	return w
 }
 
 // UpdateAcl satisfies headupdater.AclUpdater (via the aclKickMux).
@@ -118,6 +111,10 @@ func (w *aclMirrorWatcher) UpdateAcl(list.AclList) {
 func (w *aclMirrorWatcher) resetAndKick() {
 	w.retryMu.Lock()
 	w.attempts = 0
+	if w.retryTimer != nil {
+		w.retryTimer.Stop()
+		w.retryTimer = nil
+	}
 	w.retryMu.Unlock()
 	w.kick()
 }
@@ -244,8 +241,8 @@ func (w *aclMirrorWatcher) mirror() bool {
 // PermissionNone is "unknown / not a member" — the gate is left as-is
 // and any-sync's AddContent check stays the authority.
 func (w *aclMirrorWatcher) mirrorWriteGate(cur techspace.SpaceIndexRecord, role space.Permission) {
-	st := w.s.peekStore(w.id)
-	if st == nil {
+	st := w.activeStore()
+	if st == nil || w.ctx.Err() != nil {
 		return
 	}
 	switch {
@@ -254,6 +251,19 @@ func (w *aclMirrorWatcher) mirrorWriteGate(cur techspace.SpaceIndexRecord, role 
 	case role != space.PermissionNone:
 		st.SetWriteGateErr(nil)
 	}
+}
+
+func (w *aclMirrorWatcher) activeStore() *spaceobjects.Store {
+	if w.ctx.Err() != nil || w.s == nil {
+		return nil
+	}
+	w.s.mu.Lock()
+	var st *spaceobjects.Store
+	if !w.s.closing && w.s.offloading[w.id] == nil && w.s.aclMirrorWatchers[w.id] == w {
+		st = w.s.stores[w.id]
+	}
+	w.s.mu.Unlock()
+	return st
 }
 
 // mirrorGuestRevoked maintains the guestRevoked localStatus on a
@@ -299,6 +309,10 @@ func (w *aclMirrorWatcher) mirrorOwnRole(ctx context.Context, cur techspace.Spac
 	if _, err := w.s.tsp.SetOwnRole(ctx, w.id, role); err != nil {
 		aclMirrorLog.Warn("mirror own role write failed", zap.String("spaceId", w.id), zap.Error(err))
 		return false
+	}
+	if w.s.app != nil && w.s.app.SyncStatus() != nil {
+		w.s.app.SyncStatus().Refresh(w.id)
+		w.s.app.SyncStatus().PresenceChanged()
 	}
 	return true
 }
@@ -348,4 +362,19 @@ func (w *aclMirrorWatcher) mirrorPushKeys(ctx context.Context, cur techspace.Spa
 		return false
 	}
 	return true
+}
+
+func newAclMirrorWatcher(s *Service, spaceId string) *aclMirrorWatcher {
+	w := &aclMirrorWatcher{
+		s:      s,
+		id:     spaceId,
+		kickCh: make(chan struct{}, 1),
+		stopCh: make(chan struct{}),
+	}
+	w.ctx, w.cancel = context.WithCancel(context.Background())
+	// Prime one pass so the row is mirrored at wiring time without
+	// waiting for an ACL record.
+	w.kickCh <- struct{}{}
+	w.wg.Add(1)
+	return w
 }

@@ -7,14 +7,19 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app"
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/consensus/consensusproto"
 	anynet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/node/nodeclient"
 	"github.com/anyproto/any-sync/nodeconf"
 	"storj.io/drpc"
+
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // NodeClient is any-sync's node client with the read of a space header.
@@ -30,8 +35,10 @@ const nodePullTimeout = 5 * time.Second
 
 type nodeClient struct {
 	nodeclient.NodeClient
-	pool     pool.Pool
-	nodeConf nodeconf.Service
+	pool          pool.Pool
+	nodeConf      nodeconf.Service
+	canWrite      func(perm authproto.Permission, spaceId string) bool
+	onWriteDenied func(peerId string, perm authproto.Permission, spaceId string)
 	// turn is the time each node has to serve SpaceHeader.
 	turn time.Duration
 }
@@ -92,8 +99,39 @@ func (c *nodeClient) pullFrom(ctx context.Context, nodeId, spaceId string) (res 
 	return res, true, err
 }
 
-func newNodeClient() NodeClient {
-	return &nodeClient{NodeClient: nodeclient.New(), turn: nodePullTimeout}
+func (c *nodeClient) AclAddRecord(ctx context.Context, spaceId string, rec *consensusproto.RawRecord) (recWithId *consensusproto.RawRecordWithId, err error) {
+	if c.canWrite != nil && !c.canWrite(authproto.Permission_SyncWrite, spaceId) {
+		return nil, space.ErrPlanRequired
+	}
+	data, err := rec.MarshalVT()
+	if err != nil {
+		return nil, err
+	}
+	p, err := c.pool.GetOneOf(ctx, c.nodeConf.NodeIds(spaceId))
+	if err != nil {
+		return nil, err
+	}
+	err = p.DoDrpc(ctx, func(conn drpc.Conn) error {
+		res, callErr := spacesyncproto.NewDRPCSpaceSyncClient(conn).AclAddRecord(ctx, &spacesyncproto.AclAddRecordRequest{
+			SpaceId: spaceId,
+			Payload: data,
+		})
+		if callErr != nil {
+			return rpcerr.Unwrap(callErr)
+		}
+		recWithId = &consensusproto.RawRecordWithId{
+			Payload: res.Payload,
+			Id:      res.RecordId,
+		}
+		return nil
+	})
+	if anyauth.IsGrantDenied(err) {
+		if c.onWriteDenied != nil {
+			c.onWriteDenied(p.Id(), authproto.Permission_SyncWrite, spaceId)
+		}
+		return nil, space.ErrPlanRequired
+	}
+	return recWithId, err
 }
 
 // SpaceHeader reads the header of spaceId from the nodes and stores
@@ -109,6 +147,18 @@ func (a *App) SpaceHeader(ctx context.Context, spaceId string) (*spacesyncproto.
 		return nil, fmt.Errorf("anysyncx: space header %q: %w", spaceId, err)
 	}
 	return DecodeSpaceHeader(raw.RawHeader), nil
+}
+
+func newNodeClient(
+	canWrite func(perm authproto.Permission, spaceId string) bool,
+	onWriteDenied func(peerId string, perm authproto.Permission, spaceId string),
+) *nodeClient {
+	return &nodeClient{
+		NodeClient:    nodeclient.New(),
+		canWrite:      canWrite,
+		onWriteDenied: onWriteDenied,
+		turn:          nodePullTimeout,
+	}
 }
 
 // DecodeSpaceHeader parses a raw space header as storage and the wire

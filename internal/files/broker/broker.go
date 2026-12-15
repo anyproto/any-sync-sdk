@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	anyauth "github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotov2"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotov2/fileprotov2err"
 	"github.com/anyproto/any-sync/net/pool"
@@ -42,6 +43,7 @@ type Client struct {
 	peers         func() []string
 	networkId     string
 	fileNetworkId func() string
+	onWriteDenied func(peerId, spaceId string)
 	hc            *http.Client
 
 	// quotaPeer is the node that last answered SpaceQuota.
@@ -57,6 +59,12 @@ func New(p pool.Pool, peers func() []string, networkId string, fileNetworkId fun
 	return &Client{pool: p, peers: peers, networkId: networkId, fileNetworkId: fileNetworkId, hc: http.DefaultClient}
 }
 
+// SetOnWriteDenied registers a callback invoked when a fileV2 node
+// refuses an upload or receipt-signing request for lack of a grant.
+func (c *Client) SetOnWriteDenied(fn func(peerId, spaceId string)) {
+	c.onWriteDenied = fn
+}
+
 // NetworkId returns the network the client verifies receipts against.
 func (c *Client) NetworkId() string { return c.networkId }
 
@@ -64,7 +72,7 @@ func (c *Client) NetworkId() string { return c.networkId }
 // on dial errors and on the whole-RPC NotResponsible routing signal;
 // any other RPC error is final (auth / malformed — another peer would
 // answer the same).
-func (c *Client) do(ctx context.Context, fn func(cl fileprotov2.DRPCFileV2Client) error) error {
+func (c *Client) do(ctx context.Context, spaceId string, fn func(cl fileprotov2.DRPCFileV2Client) error) error {
 	peers := c.peers()
 	if len(peers) == 0 {
 		return ErrNoFileNodes
@@ -83,6 +91,12 @@ func (c *Client) do(ctx context.Context, fn func(cl fileprotov2.DRPCFileV2Client
 			return nil
 		}
 		lastErr = err
+		if spaceId != "" && anyauth.IsGrantDenied(err) {
+			if c.onWriteDenied != nil {
+				c.onWriteDenied(peerId, spaceId)
+			}
+			return err
+		}
 		if errors.Is(rpcerr.Unwrap(err), fileprotov2err.ErrNotResponsible) {
 			continue
 		}
@@ -94,7 +108,7 @@ func (c *Client) do(ctx context.Context, fn func(cl fileprotov2.DRPCFileV2Client
 // Info fetches the node-level metadata (publicReadBaseUrl et al) from
 // any responsible node.
 func (c *Client) Info(ctx context.Context) (resp *fileprotov2.InfoResponse, err error) {
-	err = c.do(ctx, func(cl fileprotov2.DRPCFileV2Client) error {
+	err = c.do(ctx, "", func(cl fileprotov2.DRPCFileV2Client) error {
 		resp, err = cl.Info(ctx, &fileprotov2.InfoRequest{})
 		return err
 	})
@@ -103,7 +117,7 @@ func (c *Client) Info(ctx context.Context) (resp *fileprotov2.InfoResponse, err 
 
 // Upload requests presigned upload targets for a batch of roots.
 func (c *Client) Upload(ctx context.Context, spaceId string, items []*fileprotov2.UploadRequestItem) (resp *fileprotov2.UploadResponse, err error) {
-	err = c.do(ctx, func(cl fileprotov2.DRPCFileV2Client) error {
+	err = c.do(ctx, spaceId, func(cl fileprotov2.DRPCFileV2Client) error {
 		resp, err = cl.Upload(ctx, &fileprotov2.UploadRequest{SpaceId: spaceId, Items: items})
 		return err
 	})
@@ -112,7 +126,7 @@ func (c *Client) Upload(ctx context.Context, spaceId string, items []*fileprotov
 
 // RequestSign requests durable-custody receipts for a batch of roots.
 func (c *Client) RequestSign(ctx context.Context, spaceId string, rootCids [][]byte) (resp *fileprotov2.RequestSignResponse, err error) {
-	err = c.do(ctx, func(cl fileprotov2.DRPCFileV2Client) error {
+	err = c.do(ctx, spaceId, func(cl fileprotov2.DRPCFileV2Client) error {
 		resp, err = cl.RequestSign(ctx, &fileprotov2.RequestSignRequest{SpaceId: spaceId, RootCids: rootCids})
 		return err
 	})
@@ -121,7 +135,7 @@ func (c *Client) RequestSign(ctx context.Context, spaceId string, rootCids [][]b
 
 // SpaceInfo fetches quota state for a batch of spaces.
 func (c *Client) SpaceInfo(ctx context.Context, spaceIds []string) (resp *fileprotov2.SpaceInfoResponse, err error) {
-	err = c.do(ctx, func(cl fileprotov2.DRPCFileV2Client) error {
+	err = c.do(ctx, "", func(cl fileprotov2.DRPCFileV2Client) error {
 		resp, err = cl.SpaceInfo(ctx, &fileprotov2.SpaceInfoRequest{SpaceIds: spaceIds})
 		return err
 	})

@@ -841,6 +841,44 @@ var (
 	ErrNetworkUnavailable = errors.New("space: network unavailable")
 )
 
+// GrantPerm names a network write permission covered by sync grants.
+type GrantPerm uint8
+
+const (
+	// GrantPermSyncWrite covers space, tree, key-value, ACL, and pubsub writes to sync nodes and the coordinator.
+	GrantPermSyncWrite GrantPerm = iota + 1
+	// GrantPermFileWrite covers file uploads and custody signing on file nodes.
+	GrantPermFileWrite
+)
+
+// String returns the permission's lowercase token.
+func (p GrantPerm) String() string {
+	switch p {
+	case GrantPermSyncWrite:
+		return "sync_write"
+	case GrantPermFileWrite:
+		return "file_write"
+	default:
+		return "unknown"
+	}
+}
+
+// GrantState summarizes the account's sync grant state on the network.
+type GrantState struct {
+	// ValidUntil is when the current sync receipt expires, zero when none is held.
+	ValidUntil time.Time
+	// Enforced reports whether the network requires sync grants for writes.
+	Enforced bool
+	// PlanRequired reports whether account-wide sync writes are currently blocked for lack of a grant.
+	PlanRequired bool
+	// SyncWrite reports whether account-wide sync writes are currently allowed.
+	SyncWrite bool
+	// FileWrite reports whether account-wide file uploads are currently allowed.
+	FileWrite bool
+	// Fetched reports whether the coordinator has answered a receipt fetch in this session.
+	Fetched bool
+}
+
 // AccountMetadata is the owner/member metadata attached to ACL join
 // records (identityRepo-backed on the wire).
 type AccountMetadata struct {

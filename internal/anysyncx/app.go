@@ -1,9 +1,11 @@
 package anysyncx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -13,6 +15,8 @@ import (
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/debugstat"
+	"github.com/anyproto/any-sync/auth/authclient"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/acl/aclclient"
 	"github.com/anyproto/any-sync/commonspace/acl/aclwaiter"
@@ -20,6 +24,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/commonspace/pubsub"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
@@ -37,6 +43,8 @@ import (
 	"github.com/anyproto/any-sync/nodeconf/nodeconfstore"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/anyproto/any-sync/util/syncqueues"
+	"github.com/cheggaaa/mb/v3"
+	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/auth"
 	"github.com/anyproto/any-sync-sdk/config"
@@ -142,6 +150,32 @@ type App struct {
 	// pub/sub). Registered as an app component; reached through the
 	// PubSub* pass-throughs.
 	pubsub pubsub.Service
+
+	auth              authclient.Client
+	pushGate          syncdeps.PushGate
+	peerManagers      *peerManagerProvider
+	onAuthWake        atomic.Pointer[func()]
+	authWake          *mb.MB[struct{}]
+	authResumeWake    *mb.MB[struct{}]
+	authCancel        context.CancelFunc
+	authUnsub         func()
+	authDone          chan struct{}
+	authResumeDone    chan struct{}
+	authStopOnce      sync.Once
+	authMu            sync.Mutex
+	authPrevDefault   bool
+	authPrevSpaces    map[string]bool
+	authResumePending map[string]commonspace.Space
+
+	authReceiptMu          sync.Mutex
+	authLastReceipt        []byte
+	authWithheldMu         sync.Mutex
+	authWithheld           map[string]uint64
+	authWithheldNext       uint64
+	authChangeSeq          atomic.Uint64
+	authClockOffsetSec     atomic.Int64
+	lastCoordDeniedRefresh atomic.Int64
+	lastManualAuthRefresh  atomic.Int64
 }
 
 // componentWrap, when set, may replace the coordinator client, the node
@@ -220,7 +254,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Membership: psMembership,
 		Crypto:     psCrypto,
 		Peers:      psPeers,
-		OnStatus:   logPubSubStatus,
+		OnStatus:   psPeers.onStatus,
 	})
 	// A handshaked local peer's shared space set changed — head-sync
 	// whatever we share with it right away rather than on the next
@@ -251,7 +285,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		global *p2p.Global
 		subs   *globalSubs
 	)
-	peerManagers := newPeerManagerProvider(localOnly, peerStore, globalPeersOrNil(peerStore, globalEnabled), globalCfg.MaxConnections, nil)
+	peerManagers := newPeerManagerProvider(localOnly, peerStore, globalPeersOrNil(peerStore, globalEnabled), globalCfg.MaxConnections)
 	if globalEnabled {
 		global = p2p.NewGlobal(globalCfg, keys.PeerId, keys.SignKey.GetPublic().Account(), peerStore, statusBook, addrBook)
 		// asks from global peers are recorded here and read by the
@@ -324,12 +358,13 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(nodeconfstore.New()).
 		Register(nodeconfsource.New()).
 		Register(nodeconf.New()).
-		Register(secureservice.New())
+		Register(wrapComponent(secureservice.New()))
 	registerTransports(a, globalEnabled)
 	var inbox inboxclient.InboxClient
 	if !cfg.Headless {
 		inbox = inboxclient.New()
 	}
+	rawNodes := newNodeClient(nil, nil)
 	a.Register(peerservice.New()).
 		Register(server.New()).
 		Register(stream).
@@ -338,8 +373,15 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(pool.New()).
 		Register(p2pSrv).
 		Register(peerManagers).
-		Register(wrapComponent(coordinatorclient.New())).
-		Register(wrapComponent(newNodeClient())).
+		Register(wrapComponent(coordinatorclient.New()))
+	var pushGate *trackingPushGate
+	if !cfg.Headless {
+		pushGate = &trackingPushGate{inner: wrapComponent(authclient.NewPushGate()).(syncdeps.PushGate)}
+		a.Register(newReceiptStore(filepath.Join(cfg.Storage.DataDir, receiptsDirName))).
+			Register(wrapComponent(authclient.New())).
+			Register(pushGate)
+	}
+	a.Register(wrapComponent(rawNodes)).
 		Register(storage).
 		Register(tree).
 		Register(syncqueues.New()).
@@ -417,8 +459,23 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		localOnly:          localOnly,
 		cred:               cred,
 		pubsub:             psvc,
+		peerManagers:       peerManagers,
+		authWake:           mb.New[struct{}](1),
+		authResumeWake:     mb.New[struct{}](1),
 	}
+	if pushGate != nil {
+		pushGate.onWithheld = out.noteSpacePushWithheld
+	}
+	out.auth, _ = a.Component(authclient.CName).(authclient.Client)
+	out.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
 	cred.kick = sync.SyncSpaces
+	cred.canWrite = out.CanWrite
+	cred.onDenied = out.NoteCoordinatorGrantDenied
+	rawNodes.canWrite = out.CanWrite
+	rawNodes.onWriteDenied = out.WriteDenied
+	peerManagers.canWrite = func(spaceId string) bool {
+		return out.CanWrite(authproto.Permission_SyncWrite, spaceId)
+	}
 	psPeers.app = out
 	psCrypto.app = out
 	psMembership.app = out
@@ -475,6 +532,9 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// rollup's Error state: nothing syncs until the app updates.
 	out.syncStatus.SetNetworkIncompatibleFn(func() bool {
 		return networkRefusesClient(nc.NetworkCompatibilityStatus())
+	})
+	out.syncStatus.SetCanWriteFn(func(spaceId string) bool {
+		return out.CanWrite(authproto.Permission_SyncWrite, spaceId)
 	})
 	// Connected direct peers (LAN or global) are responsible senders
 	// too, so a space synced purely peer-to-peer still advances to
@@ -541,6 +601,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// path sees the same map updated by space loads, and the app
 	// back-reference the peer-facing SpacePush handler loads through.
 	sync.headCache = out.headCache
+	out.startAuthObserver()
 	sync.app.Store(out)
 	return out, nil
 }
@@ -553,6 +614,7 @@ var ErrSpaceClosing = errors.New("anysyncx: space is closing")
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	a.StopAuthObserver()
 	a.CloseSyncJobs()
 	if a.spaceCache != nil {
 		_ = a.spaceCache.Close()
@@ -565,6 +627,585 @@ func (a *App) Close(ctx context.Context) error {
 		a.storage.closeAll()
 	}
 	return err
+}
+
+const (
+	authResumeConcurrency = 4
+	authResumeSyncTimeout = 20 * time.Second
+)
+
+// CanWrite reports whether writes with perm to spaceId are permitted by
+// the local sync-grant state. Always true in headless mode, when
+// grants are not enforced, and for local-only spaces.
+func (a *App) CanWrite(perm authproto.Permission, spaceId string) bool {
+	if a.auth == nil || (spaceId != "" && a.localOnly.has(spaceId)) {
+		return true
+	}
+	return a.auth.CanWrite(perm, spaceId)
+}
+
+// WriteDenied reports a node peer's grant denial for (perm, spaceId) to
+// the receipt client.
+func (a *App) WriteDenied(peerId string, perm authproto.Permission, spaceId string) {
+	if a.auth == nil || peerId == "" || (spaceId != "" && a.localOnly.has(spaceId)) {
+		return
+	}
+	a.auth.WriteDenied(peerId, perm, spaceId)
+}
+
+// AuthState returns the current sync receipt state.
+func (a *App) AuthState() authclient.State {
+	if a.auth == nil {
+		return authclient.State{}
+	}
+	return a.auth.State()
+}
+
+// AuthRefresh asks the receipt client to fetch a fresh receipt now.
+func (a *App) AuthRefresh() {
+	if a.auth != nil {
+		a.auth.Refresh()
+	}
+}
+
+const (
+	coordDeniedRefreshMinInterval = time.Minute
+	manualAuthRefreshMinInterval  = time.Minute
+)
+
+// NoteCoordinatorGrantDenied triggers a receipt refresh when the local
+// receipt snapshot still considered spaceId writable, debounced so repeated
+// coordinator denials against a still-live receipt do not force a fetch per
+// space push or profile retry.
+func (a *App) NoteCoordinatorGrantDenied(spaceId string) {
+	if a.CanWrite(authproto.Permission_SyncWrite, spaceId) &&
+		tryEvery(&a.lastCoordDeniedRefresh, coordDeniedRefreshMinInterval) {
+		a.AuthRefresh()
+	}
+}
+
+// RefreshAuthOnManualAction triggers a receipt refresh on an explicit
+// user-initiated retry when spaceId is currently write-gated, bounded by a
+// one-minute floor so repeated retries do not hammer the coordinator.
+func (a *App) RefreshAuthOnManualAction(perm authproto.Permission, spaceId string) {
+	if !a.CanWrite(perm, spaceId) &&
+		tryEvery(&a.lastManualAuthRefresh, manualAuthRefreshMinInterval) {
+		a.AuthRefresh()
+	}
+}
+
+// HasExpiredAuthReceipt reports whether an enforced receipt is held and
+// has expired (or every grant in it has expired) according to both the
+// receipt's timestamps and the receipt client's clock-offset-adjusted view.
+func (a *App) HasExpiredAuthReceipt() bool {
+	if a.auth == nil {
+		return false
+	}
+	st := a.auth.State()
+	if !st.Enforced || len(st.Receipt) == 0 {
+		return false
+	}
+	var signed authproto.SignedReceipt
+	if err := signed.UnmarshalVT(st.Receipt); err != nil {
+		return false
+	}
+	var payload authproto.ReceiptPayload
+	if err := payload.UnmarshalVT(signed.GetPayload()); err != nil {
+		return false
+	}
+	now := uint64(max(time.Now().Unix()+a.authClockOffsetSec.Load(), 0))
+	if len(payload.GetGrants()) == 0 {
+		end := payload.GetValidUntil()
+		if st.ValidUntil > 0 && (end == 0 || st.ValidUntil < end) {
+			end = st.ValidUntil
+		}
+		return end > 0 &&
+			end <= now &&
+			!a.auth.CanWrite(authproto.Permission_SyncWrite, "") &&
+			!a.auth.CanWrite(authproto.Permission_FileWrite, "")
+	}
+	for _, g := range payload.GetGrants() {
+		end := g.GetValidUntil()
+		if payload.GetValidUntil() > 0 && (end == 0 || payload.GetValidUntil() < end) {
+			end = payload.GetValidUntil()
+		}
+		if st.ValidUntil > 0 && (end == 0 || st.ValidUntil < end) {
+			end = st.ValidUntil
+		}
+		if end > now {
+			return false
+		}
+		var spaceIds []string
+		if g.GetAllSpaces() {
+			spaceIds = []string{""}
+		} else {
+			spaceIds = g.GetSpaces().GetSpaceIds()
+		}
+		for _, spaceId := range spaceIds {
+			for _, perm := range g.GetPerms() {
+				if a.auth.CanWrite(perm, spaceId) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// AuthExpectGrants starts post-purchase polling for newly issued grants.
+func (a *App) AuthExpectGrants() {
+	if a.auth != nil {
+		a.auth.ExpectGrants()
+	}
+}
+
+// AuthObserve registers fn for sync receipt and writability changes.
+func (a *App) AuthObserve(fn func(authclient.State)) (cancel func()) {
+	if a.auth == nil || fn == nil {
+		return func() {}
+	}
+	return a.auth.Observe(fn)
+}
+
+// SetOnAuthWake installs an SDK-level callback invoked by the auth
+// resume worker whenever the receipt state changes.
+func (a *App) SetOnAuthWake(fn func()) {
+	if fn == nil {
+		a.onAuthWake.Store(nil)
+		return
+	}
+	a.onAuthWake.Store(&fn)
+}
+
+// StopAuthObserver stops and joins the auth resume workers. Idempotent.
+func (a *App) StopAuthObserver() {
+	a.authStopOnce.Do(func() {
+		if a.authUnsub != nil {
+			a.authUnsub()
+		}
+		if a.authCancel != nil {
+			a.authCancel()
+		}
+		if a.authWake != nil {
+			_ = a.authWake.Close()
+		}
+		if a.authResumeWake != nil {
+			_ = a.authResumeWake.Close()
+		}
+		if a.authDone != nil {
+			<-a.authDone
+		}
+		if a.authResumeDone != nil {
+			<-a.authResumeDone
+		}
+	})
+}
+
+func (a *App) startAuthObserver() {
+	if a.auth == nil {
+		return
+	}
+	a.authMu.Lock()
+	if a.authWake == nil {
+		a.authWake = mb.New[struct{}](1)
+	}
+	if a.authResumeWake == nil {
+		a.authResumeWake = mb.New[struct{}](1)
+	}
+	authWake := a.authWake
+	a.authPrevDefault = a.CanWrite(authproto.Permission_SyncWrite, "")
+	a.authPrevSpaces = make(map[string]bool)
+	a.authResumePending = make(map[string]commonspace.Space)
+	if a.sync != nil {
+		for _, sp := range a.sync.snapshotSpaces() {
+			if !a.IsLocalOnly(sp.Id()) {
+				a.authPrevSpaces[sp.Id()] = a.CanWrite(authproto.Permission_SyncWrite, sp.Id())
+			}
+		}
+	}
+	a.authMu.Unlock()
+
+	a.noteAuthReceiptState(a.auth.State())
+	ctx, cancel := context.WithCancel(context.Background())
+	a.authCancel = cancel
+	a.authDone = make(chan struct{})
+	a.authResumeDone = make(chan struct{})
+	a.authUnsub = a.auth.Observe(func(st authclient.State) {
+		a.authChangeSeq.Add(1)
+		a.noteAuthReceiptState(st)
+		_ = authWake.TryAdd(struct{}{})
+	})
+	go a.authObserverLoop(ctx)
+	go a.authResumeLoop(ctx)
+}
+
+func (a *App) noteAuthReceiptState(st authclient.State) {
+	if !st.Fetched || len(st.Receipt) == 0 {
+		return
+	}
+	a.authReceiptMu.Lock()
+	same := bytes.Equal(a.authLastReceipt, st.Receipt)
+	if !same {
+		a.authLastReceipt = slices.Clone(st.Receipt)
+	}
+	a.authReceiptMu.Unlock()
+	if same {
+		return
+	}
+	var signed authproto.SignedReceipt
+	if err := signed.UnmarshalVT(st.Receipt); err != nil {
+		return
+	}
+	var payload authproto.ReceiptPayload
+	if err := payload.UnmarshalVT(signed.GetPayload()); err != nil {
+		return
+	}
+	if issued := payload.GetIssuedAt(); issued > 0 {
+		a.authClockOffsetSec.Store(int64(issued) - time.Now().Unix())
+	}
+}
+
+func (a *App) authObserverLoop(ctx context.Context) {
+	defer close(a.authDone)
+	for {
+		if _, err := a.authWake.WaitOne(ctx); err != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.handleAuthChange()
+	}
+}
+
+func (a *App) sampleAuthLoad(spaceId string) authLoadSnap {
+	return authLoadSnap{
+		authSeq:     a.authChangeSeq.Load(),
+		withheldSeq: a.spaceWithheldSeq(spaceId),
+		wasWritable: a.CanWrite(authproto.Permission_SyncWrite, spaceId),
+	}
+}
+
+func (a *App) noteSpacePushWithheld(spaceId string) {
+	if spaceId == "" || a.IsLocalOnly(spaceId) {
+		return
+	}
+	a.authWithheldMu.Lock()
+	if a.authWithheld == nil {
+		a.authWithheld = make(map[string]uint64)
+	}
+	a.authWithheldNext++
+	a.authWithheld[spaceId] = a.authWithheldNext
+	a.authWithheldMu.Unlock()
+}
+
+func (a *App) spaceWithheldSeq(spaceId string) uint64 {
+	a.authWithheldMu.Lock()
+	seq := a.authWithheld[spaceId]
+	a.authWithheldMu.Unlock()
+	return seq
+}
+
+func (a *App) clearSpacePushWithheld(spaceId string) {
+	a.authWithheldMu.Lock()
+	delete(a.authWithheld, spaceId)
+	a.authWithheldMu.Unlock()
+}
+
+func (a *App) noteAuthSpaceLoaded(spaceId string, snap authLoadSnap, sp commonspace.Space) {
+	if a.auth == nil || a.IsLocalOnly(spaceId) {
+		return
+	}
+	queued := false
+	var authResumeWake *mb.MB[struct{}]
+	a.authMu.Lock()
+	cur := a.CanWrite(authproto.Permission_SyncWrite, spaceId)
+	if a.authPrevSpaces != nil {
+		mayHaveWithheld := !snap.wasWritable ||
+			a.authChangeSeq.Load() != snap.authSeq ||
+			a.spaceWithheldSeq(spaceId) != snap.withheldSeq
+		shouldQueue := mayHaveWithheld && cur && sp != nil && a.authResumePending != nil
+		if shouldQueue {
+			a.authPrevSpaces[spaceId] = false
+			a.authResumePending[spaceId] = sp
+			queued = true
+			authResumeWake = a.authResumeWake
+		} else {
+			a.authPrevSpaces[spaceId] = cur
+		}
+	}
+	a.authMu.Unlock()
+	if queued && authResumeWake != nil {
+		_ = authResumeWake.TryAdd(struct{}{})
+	}
+}
+
+func (a *App) noteAuthSpaceClosed(spaceId string, sp commonspace.Space) {
+	clearWithheld := false
+	a.authMu.Lock()
+	reg, same := a.authSpaceMatchLocked(spaceId, sp)
+	if !reg || same || sp == nil {
+		delete(a.authPrevSpaces, spaceId)
+		delete(a.authResumePending, spaceId)
+		clearWithheld = true
+	} else if a.authResumePending[spaceId] == sp {
+		delete(a.authResumePending, spaceId)
+	}
+	a.authMu.Unlock()
+	if clearWithheld {
+		a.clearSpacePushWithheld(spaceId)
+	}
+}
+
+func (a *App) handleAuthChange() {
+	if a.peerManagers != nil {
+		a.peerManagers.noteWritabilityChanged()
+	}
+	if a.syncStatus != nil {
+		a.syncStatus.RefreshAll()
+		a.syncStatus.PresenceChanged()
+	}
+	a.enqueueNewlyWritableSpaces()
+	if fn := a.onAuthWake.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
+func (a *App) enqueueNewlyWritableSpaces() {
+	if a.sync == nil {
+		return
+	}
+	a.authMu.Lock()
+	spaces := a.sync.snapshotSpaces()
+	nowDefault := a.CanWrite(authproto.Permission_SyncWrite, "")
+	if a.authPrevSpaces == nil {
+		a.authPrevSpaces = make(map[string]bool, len(spaces))
+	}
+	if a.authResumePending == nil {
+		a.authResumePending = make(map[string]commonspace.Space)
+	}
+	nextSpaces := make(map[string]bool, len(spaces))
+	queued := false
+	for _, sp := range spaces {
+		id := sp.Id()
+		if a.IsLocalOnly(id) {
+			continue
+		}
+		prev, ok := a.authPrevSpaces[id]
+		if !ok {
+			prev = a.authPrevDefault
+		}
+		cur := a.CanWrite(authproto.Permission_SyncWrite, id)
+		_, alreadyPending := a.authResumePending[id]
+		qNow := !prev && cur
+		if qNow {
+			a.authResumePending[id] = sp
+			queued = true
+		} else if !cur {
+			delete(a.authResumePending, id)
+			alreadyPending = false
+		}
+		if cur && (alreadyPending || qNow) {
+			nextSpaces[id] = false
+		} else {
+			nextSpaces[id] = cur
+		}
+	}
+	a.authPrevDefault = nowDefault
+	a.authPrevSpaces = nextSpaces
+	a.authMu.Unlock()
+
+	if queued && a.authResumeWake != nil {
+		_ = a.authResumeWake.TryAdd(struct{}{})
+	}
+}
+
+func (a *App) authResumeLoop(ctx context.Context) {
+	defer close(a.authResumeDone)
+	for {
+		if _, err := a.authResumeWake.WaitOne(ctx); err != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.runPendingAuthResumes(ctx)
+	}
+}
+
+func (a *App) runPendingAuthResumes(ctx context.Context) {
+	for {
+		a.authMu.Lock()
+		if len(a.authResumePending) == 0 {
+			a.authMu.Unlock()
+			return
+		}
+		batch := slices.Collect(maps.Values(a.authResumePending))
+		clear(a.authResumePending)
+		a.authMu.Unlock()
+
+		batch = slices.DeleteFunc(batch, func(sp commonspace.Space) bool {
+			id := sp.Id()
+			if a.IsLocalOnly(id) {
+				return true
+			}
+			if a.sync != nil {
+				curSp, err := a.sync.getSpace(id)
+				if err != nil {
+					a.noteAuthSpaceClosed(id, sp)
+					return true
+				}
+				if curSp != sp {
+					a.dropStaleAuthResume(id, sp)
+					return true
+				}
+			}
+			if !a.CanWrite(authproto.Permission_SyncWrite, id) {
+				a.markAuthResumePendingGate(id, sp)
+				return true
+			}
+			return false
+		})
+		if len(batch) == 0 {
+			continue
+		}
+
+		sem := make(chan struct{}, authResumeConcurrency)
+		var wg sync.WaitGroup
+		for _, sp := range batch {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				wg.Wait()
+				return
+			}
+			wg.Add(1)
+			go func(sp commonspace.Space) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				id := sp.Id()
+				if a.sync != nil {
+					curSp, err := a.sync.getSpace(id)
+					if err != nil {
+						a.noteAuthSpaceClosed(id, sp)
+						return
+					}
+					if curSp != sp {
+						a.dropStaleAuthResume(id, sp)
+						return
+					}
+				}
+				start := a.sampleAuthLoad(id)
+				if !start.wasWritable {
+					a.markAuthResumePendingGate(id, sp)
+					return
+				}
+				syncCtx, cancel := context.WithTimeout(ctx, authResumeSyncTimeout)
+				defer cancel()
+				if err := sp.SyncHeads(syncCtx); err != nil {
+					streamLog.Debug("auth resume head-sync", zap.String("spaceId", id), zap.Error(err))
+				}
+				a.finishAuthResumeRound(ctx, id, sp, start)
+			}(sp)
+		}
+		wg.Wait()
+	}
+}
+
+func (a *App) dropStaleAuthResume(spaceId string, sp commonspace.Space) {
+	a.authMu.Lock()
+	if a.authResumePending[spaceId] == sp {
+		delete(a.authResumePending, spaceId)
+	}
+	a.authMu.Unlock()
+}
+
+func (a *App) markAuthResumePendingGate(spaceId string, sp commonspace.Space) {
+	clearWithheld := false
+	a.authMu.Lock()
+	reg, same := a.authSpaceMatchLocked(spaceId, sp)
+	switch {
+	case !reg:
+		delete(a.authPrevSpaces, spaceId)
+		delete(a.authResumePending, spaceId)
+		clearWithheld = true
+	case !same:
+		if a.authResumePending[spaceId] == sp {
+			delete(a.authResumePending, spaceId)
+		}
+	default:
+		if a.authPrevSpaces != nil {
+			a.authPrevSpaces[spaceId] = false
+		}
+	}
+	a.authMu.Unlock()
+	if clearWithheld {
+		a.clearSpacePushWithheld(spaceId)
+	}
+}
+
+func (a *App) finishAuthResumeRound(ctx context.Context, spaceId string, sp commonspace.Space, start authLoadSnap) {
+	var wake *mb.MB[struct{}]
+	a.authMu.Lock()
+	reg, same := a.authSpaceMatchLocked(spaceId, sp)
+	if !reg {
+		delete(a.authPrevSpaces, spaceId)
+		delete(a.authResumePending, spaceId)
+		a.authMu.Unlock()
+		a.clearSpacePushWithheld(spaceId)
+		return
+	}
+	if !same {
+		if a.authResumePending[spaceId] == sp {
+			delete(a.authResumePending, spaceId)
+		}
+		a.authMu.Unlock()
+		return
+	}
+	cur := a.CanWrite(authproto.Permission_SyncWrite, spaceId)
+	continuouslyWritable := cur &&
+		a.authChangeSeq.Load() == start.authSeq &&
+		a.spaceWithheldSeq(spaceId) == start.withheldSeq
+	switch {
+	case continuouslyWritable:
+		if a.authPrevSpaces != nil {
+			a.authPrevSpaces[spaceId] = true
+		}
+	case cur && ctx.Err() == nil:
+		if a.authPrevSpaces != nil {
+			a.authPrevSpaces[spaceId] = false
+		}
+		if a.authResumePending != nil {
+			a.authResumePending[spaceId] = sp
+			wake = a.authResumeWake
+		}
+	default:
+		if a.authPrevSpaces != nil {
+			a.authPrevSpaces[spaceId] = false
+		}
+	}
+	a.authMu.Unlock()
+	if wake != nil {
+		_ = wake.TryAdd(struct{}{})
+	}
+}
+
+func (a *App) authSpaceMatchLocked(spaceId string, sp commonspace.Space) (registered, same bool) {
+	if a.sync != nil {
+		curSp, err := a.sync.getSpace(spaceId)
+		if err != nil {
+			return false, false
+		}
+		return true, sp != nil && curSp == sp
+	}
+	_, ok := a.authPrevSpaces[spaceId]
+	if !ok {
+		return false, false
+	}
+	if pending, hasPending := a.authResumePending[spaceId]; hasPending && sp != nil && pending != sp {
+		return true, false
+	}
+	return true, true
 }
 
 // SyncStatus exposes the per-account sync-status registry. Its
@@ -822,11 +1463,12 @@ func (a *App) Headless() bool { return a.headless }
 // local-only spaces even if a peer names one directly.
 func (a *App) IsLocalOnly(spaceId string) bool { return a.localOnly.has(spaceId) }
 
-// LocalPeerHasSpace reports whether a LAN peer advertised sharing
-// spaceId in the exchange. The SpacePush handler uses it to bound
-// which spaces a peer may seed onto this device.
+// LocalPeerHasSpace reports whether a direct peer is known to share
+// spaceId (LAN exchange, global space record, or own-account device).
+// The SpacePush handler uses it to bound which spaces a peer may seed
+// onto this device.
 func (a *App) LocalPeerHasSpace(peerId, spaceId string) bool {
-	return slices.Contains(a.peerStore.SpaceIds(peerId), spaceId)
+	return a.peerStore.HasSpace(peerId, spaceId)
 }
 
 // MarkSpaceLocalOnly pins spaceId to this device: its peer manager
@@ -877,15 +1519,24 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	// tracker has never seen (cold-restored, no recent hook) also
 	// read as Synced. Non-zero counts or errors are no-ops here;
 	// the per-tree HeadsApply path still handles them.
-	onRound := func(peerId string, newCount, changedCount int, err error) {
-		a.nodeAnswered(spaceId, peerId)
-		if err != nil || newCount != 0 || changedCount != 0 {
+	var ts *treeSyncerAdapter
+	onRound := func(out PeerRoundOutcome) {
+		a.nodeAnswered(spaceId, out.PeerId)
+		if !out.Compared || out.Err != nil || out.New != 0 || out.Changed != 0 {
 			return
 		}
-		a.syncStatus.For(spaceId).BulkSyncedFromPeer(peerId)
+		if ts != nil && !ts.isCurrentRound(out) {
+			return
+		}
+		a.syncStatus.For(spaceId).BulkSyncedFromPeerSince(out.PeerId, out.StartedAt)
 	}
-	ts := newTreeSyncer(spaceId, a.tree.registry, onRound)
+	ts = newTreeSyncer(spaceId, a.tree.registry, onRound)
 	ts.limits = a.treeLimits
+	if a.pushGate != nil && !a.IsLocalOnly(spaceId) {
+		ts.allowPush = func(peerId string) bool {
+			return a.pushGate.AllowPush(peerId, spaceId)
+		}
+	}
 	// A tree fetched whole from a responsible peer (node, LAN or global)
 	// is in sync with it: without this a space that converges through
 	// peer pulls alone would sit in Syncing until a fully empty round.
@@ -921,6 +1572,118 @@ func (a *App) PeerSyncStats(spaceId string) []PeerSyncSnapshot {
 		return nil
 	}
 	return ts.Stats()
+}
+
+// ReadConverged reports whether spaceId has confirmed convergence with
+// a connected peer in this run — either full two-way sync, or a clean
+// inbound pull round while outbound sync-node writes are gated by
+// SyncStatePlanRequired.
+func (a *App) ReadConverged(spaceId string) bool {
+	return a.ReadConvergedSince(spaceId, time.Time{})
+}
+
+// ReadConvergedSince reports whether spaceId has confirmed convergence
+// with a currently connected responsible peer via a settled read round
+// completed at or after since when non-zero.
+func (a *App) ReadConvergedSince(spaceId string, since time.Time) bool {
+	st := a.syncStatus.Status(spaceId)
+	if st.State == space.SyncStateOffline || st.State == space.SyncStateError {
+		return false
+	}
+	if a.CanWrite(authproto.Permission_SyncWrite, spaceId) && a.syncStatus.Converged(spaceId) {
+		return true
+	}
+	if a.ParkedTreeCount(spaceId) > 0 || a.SyncingTreeCount(spaceId) > 0 {
+		return false
+	}
+	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
+		return p.ReadSettled &&
+			!p.LastSyncAt.IsZero() &&
+			(since.IsZero() || (!p.LastComparedAt.IsZero() && !p.LastComparedAt.Before(since))) &&
+			p.LastErr == "" &&
+			p.Pending == 0 &&
+			a.isLiveResponsiblePeer(spaceId, p.PeerId)
+	})
+}
+
+// ReadConvergedOrMissing reports whether spaceId has either completed a
+// settled read round at or after since, or is confirmed absent on every
+// responsible sync node while outbound sync-node writes are gated and
+// no responsible direct peers are connected for the space.
+func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since time.Time) bool {
+	if a.ReadConvergedSince(spaceId, since) {
+		return true
+	}
+	st := a.syncStatus.Status(spaceId)
+	if st.State == space.SyncStateOffline ||
+		st.State == space.SyncStateError ||
+		st.NetworkPeers == 0 ||
+		a.hasDirectReadPeer(spaceId, since, st) ||
+		a.ParkedTreeCount(spaceId) > 0 ||
+		a.SyncingTreeCount(spaceId) > 0 ||
+		a.CanWrite(authproto.Permission_SyncWrite, spaceId) ||
+		a.hasRecordedNodeRound(spaceId) ||
+		a.nodes == nil {
+		return false
+	}
+	_, err := a.nodes.SpaceHeader(ctx, spaceId)
+	return errors.Is(err, spacesyncproto.ErrSpaceMissing)
+}
+
+func (a *App) hasDirectReadPeer(spaceId string, since time.Time, st space.SpaceSyncStatus) bool {
+	if st.LocalPeers > 0 {
+		return true
+	}
+	if a.peerManagers != nil && a.peerManagers.usedDirectPeerSince(spaceId, since) {
+		return true
+	}
+	if st.GlobalPeers == 0 || (a.peerManagers != nil && a.peerManagers.globalPeers == nil) {
+		return false
+	}
+	if a.peerStore == nil || a.a == nil {
+		return true
+	}
+	pl, ok := a.a.Component(pool.CName).(pool.Pool)
+	if !ok {
+		return true
+	}
+	ownOnly := a.streamPool == nil || len(a.streamPool.Streams(nodeStreamTag)) > 0
+	var ids []string
+	if ownOnly {
+		ids = a.peerStore.OwnGlobalPeerIds(spaceId)
+	} else {
+		ids = a.peerStore.GlobalPeerIds(spaceId)
+	}
+	return slices.ContainsFunc(ids, func(id string) bool {
+		return pickNow(pl, id)
+	})
+}
+
+func (a *App) hasRecordedNodeRound(spaceId string) bool {
+	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
+		return !p.LastSyncAt.IsZero() &&
+			p.LastErr == "" &&
+			(a.nodeConf == nil || slices.Contains(a.nodeConf.NodeIds(spaceId), p.PeerId))
+	})
+}
+
+func (a *App) isLiveResponsiblePeer(spaceId, peerId string) bool {
+	if peerId == "" {
+		return false
+	}
+	if a.nodeConf == nil || a.a == nil {
+		return true
+	}
+	pl, ok := a.a.Component(pool.CName).(pool.Pool)
+	if !ok || !pickNow(pl, peerId) {
+		return false
+	}
+	if slices.Contains(a.nodeConf.NodeIds(spaceId), peerId) {
+		return true
+	}
+	return a.peerStore != nil &&
+		(slices.Contains(a.peerStore.LocalPeerIds(spaceId), peerId) ||
+			slices.Contains(a.peerStore.GlobalPeerIds(spaceId), peerId))
 }
 
 // ParkedTreeCount returns the number of trees parked for retry in
@@ -1091,6 +1854,32 @@ func (a *App) P2PStatus() sdkp2p.Status {
 	return st
 }
 
+type authLoadSnap struct {
+	authSeq     uint64
+	withheldSeq uint64
+	wasWritable bool
+}
+
+type trackingPushGate struct {
+	inner      syncdeps.PushGate
+	onWithheld func(spaceId string)
+}
+
+func (g *trackingPushGate) Init(a *app.App) error { return g.inner.Init(a) }
+func (g *trackingPushGate) Name() string          { return g.inner.Name() }
+
+func (g *trackingPushGate) AllowPush(peerId, spaceId string) bool {
+	ok := g.inner.AllowPush(peerId, spaceId)
+	if !ok && spaceId != "" && g.onWithheld != nil {
+		g.onWithheld(spaceId)
+	}
+	return ok
+}
+
+func (g *trackingPushGate) PushFailed(peerId, spaceId string, err error) {
+	g.inner.PushFailed(peerId, spaceId, err)
+}
+
 // loadAccountKeys decodes the raw seeds from the auth.Provider into
 // any-sync crypto keys. Both keys are required — empty seeds are a
 // caller bug.
@@ -1119,3 +1908,25 @@ func loadAccountKeys(ctx context.Context, p auth.Provider) (*accountdata.Account
 
 // quiet "imported and not used" if accountservice changes.
 var _ = accountservice.CName
+
+var monoEpoch = time.Now()
+
+func monoElapsed(epoch, now time.Time) int64 {
+	return max(int64(now.Sub(epoch))+1, 1)
+}
+
+func tryEvery(last *atomic.Int64, interval time.Duration) bool {
+	return tryEveryAt(last, monoElapsed(monoEpoch, time.Now()), interval)
+}
+
+func tryEveryAt(last *atomic.Int64, now int64, interval time.Duration) bool {
+	for {
+		prev := last.Load()
+		if prev != 0 && now-prev < int64(interval) {
+			return false
+		}
+		if last.CompareAndSwap(prev, now) {
+			return true
+		}
+	}
+}

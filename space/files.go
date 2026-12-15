@@ -61,9 +61,10 @@ type Files interface {
 
 	// Status derives the file's durability state on read: durable
 	// (verified receipt on the row, inline included), in-flight
-	// (registered; backup pending or being driven), or limited (the
+	// (registered; backup pending or being driven), limited (the
 	// network refused backup for storage limit; retried on a slow
-	// cadence and on Retry).
+	// cadence and on Retry), or plan_required (backup waits for a
+	// file-write sync grant).
 	Status(ctx context.Context, fileId string) (FileStatus, error)
 
 	// SubscribeStatus delivers FileStatus events for this space's
@@ -84,9 +85,10 @@ type Files interface {
 	Pin(ctx context.Context, fileId string) error
 
 	// Retry makes the file's pending background work due immediately —
-	// a limited file after a quota raise, or any stalled backup. No-op
-	// with no pending work; re-enqueues the backup when the row is
-	// unsigned and the bytes are local.
+	// a limited file after a quota raise, or any stalled backup or pin.
+	// No-op with no pending work; for callers with write permission in
+	// the space, re-enqueues the backup when the row is unsigned and
+	// the bytes are local (readers only retry pending pins).
 	Retry(ctx context.Context, fileId string) error
 
 	// Offload drops the file's local bytes, keeping the file itself —
@@ -154,6 +156,8 @@ const (
 	FileStateInFlight FileSyncState = "inflight"
 	// FileStateLimited — the network refused backup (storage limit).
 	FileStateLimited FileSyncState = "limited"
+	// FileStatePlanRequired — backup waits for a file-write sync grant.
+	FileStatePlanRequired FileSyncState = "plan_required"
 )
 
 // FileStatus is the point-in-time durability + availability view of
@@ -173,10 +177,11 @@ type FileStatus struct {
 
 // FileStats are per-space aggregate counts.
 type FileStats struct {
-	Total    int
-	Durable  int
-	InFlight int
-	Limited  int
+	Total        int
+	Durable      int
+	InFlight     int
+	Limited      int
+	PlanRequired int
 }
 
 // Variant selects which representation of a file to open. Variants

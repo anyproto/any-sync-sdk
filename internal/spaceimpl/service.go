@@ -973,21 +973,19 @@ func (s *Service) ensureAclMirror(spaceId string, acl list.AclList, live func() 
 		return
 	}
 	s.mu.Lock()
-	_, dup := s.aclMirrorWatchers[spaceId]
-	s.mu.Unlock()
-	if dup {
+	if s.closing || s.offloading[spaceId] != nil || !live() {
+		s.mu.Unlock()
+		return
+	}
+	if _, dup := s.aclMirrorWatchers[spaceId]; dup {
+		s.mu.Unlock()
 		return
 	}
 	w := newAclMirrorWatcher(s, spaceId)
-	s.mu.Lock()
-	if _, raced := s.aclMirrorWatchers[spaceId]; raced {
-		s.mu.Unlock()
-		w.stop()
-		return
-	}
 	s.aclMirrorWatchers[spaceId] = w
 	s.watchers.register(w)
 	s.mu.Unlock()
+	w.start()
 	var mux *aclKickMux
 	if acl != nil {
 		mux = s.aclKickFanout(spaceId, acl)
@@ -1001,11 +999,13 @@ func (s *Service) ensureAclMirror(spaceId string, acl list.AclList, live func() 
 		w.kick()
 	}
 	s.mu.Lock()
-	if live() {
+	if !s.closing && s.offloading[spaceId] == nil && live() {
 		s.mu.Unlock()
 		return
 	}
-	delete(s.aclMirrorWatchers, spaceId)
+	if s.aclMirrorWatchers[spaceId] == w {
+		delete(s.aclMirrorWatchers, spaceId)
+	}
 	s.mu.Unlock()
 	if mux != nil {
 		mux.remove(w)
@@ -1016,9 +1016,9 @@ func (s *Service) ensureAclMirror(spaceId string, acl list.AclList, live func() 
 
 // StartAclMirror starts the ACL mirror watcher of a loaded space
 // without the rest of the wiring a Get does. The boot pass calls it for
-// the child spaces it loads, after it built their store: the watcher is
-// what ends a pending key rotation (rotation.go), and a device of an
-// Admin or the Owner of a child ends one without waiting for a Get.
+// every space it loads after building its store so OwnRole, push keys,
+// and pending child key rotations (rotation.go) stay current without
+// waiting for a Get.
 func (s *Service) StartAclMirror(ctx context.Context, spaceId string) {
 	handle, ok := s.app.PickSpace(ctx, spaceId)
 	if !ok {
@@ -1028,6 +1028,30 @@ func (s *Service) StartAclMirror(ctx context.Context, spaceId string) {
 		_, live := s.stores[spaceId]
 		return live
 	})
+}
+
+// effectiveOwnRole returns this account's live ACL permission when
+// rec.Id is loaded in memory (for non-guest-key rows), falling back to
+// rec.OwnRole when the space is unloaded.
+func (s *Service) effectiveOwnRole(rec techspace.SpaceIndexRecord) space.Permission {
+	if rec.GuestKey != "" {
+		if rec.OwnRole != space.PermissionNone {
+			return rec.OwnRole
+		}
+		return space.PermissionGuest
+	}
+	if s.app != nil {
+		if h, ok := s.app.PeekSpace(rec.Id); ok {
+			if acl := h.Inner().Acl(); acl != nil {
+				acl.RLock()
+				state := acl.AclState()
+				role := fromAclPermissions(state.Permissions(state.Identity()))
+				acl.RUnlock()
+				return role
+			}
+		}
+	}
+	return rec.OwnRole
 }
 
 // spaceIndexTreeId is the id of spaceId's derived spaceIndex tree, a
@@ -1366,10 +1390,11 @@ func (s *Service) SyncSpaceList(ctx context.Context) error {
 func (s *Service) WaitListSynced(ctx context.Context) error {
 	backoff := time.Second
 	for {
+		roundStart := time.Now()
 		if s.tsp.SpaceId() != "" &&
 			s.tsp.SyncHeads(ctx) == nil &&
 			s.app.ParkedTreeCount(s.tsp.SpaceId()) == 0 &&
-			s.app.SyncStatus().Status(s.tsp.SpaceId()).State == space.SyncStateSynced {
+			s.app.ReadConvergedSince(s.tsp.SpaceId(), roundStart) {
 			return nil
 		}
 		select {
@@ -1622,7 +1647,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	// or may own, is settled before it is written: with the index for
 	// the children it holds, and with the coordinator. Without an
 	// answer that settles the delete nothing is written.
-	if settlesDelete(rec) {
+	if s.settlesDelete(rec) {
 		child, err := s.heldChildOf(ctx, spaceId)
 		if err != nil {
 			return fmt.Errorf("spaceimpl: Delete: space %q: read its children from the index: %w", spaceId, err)
@@ -1676,6 +1701,26 @@ func (s *Service) heldChildOf(ctx context.Context, parentSpaceId string) (string
 		return "", nil
 	}
 	return rows[i].Id, nil
+}
+
+// settlesDelete reports a row whose delete is settled with the
+// coordinator before it is written: an organization that the account
+// owns, or may own: its row shows no role, right after Create and on a
+// device that never loaded the space. A
+// row whose header was never read (no type) says neither that the
+// space is an organization nor, without a mirrored role, whose it is.
+// It could be a child of an organization the account owns, which a
+// signed delete would delete for all its members, so such a row is
+// only removed from the account.
+func (s *Service) settlesDelete(rec techspace.SpaceIndexRecord) bool {
+	if notAParent(rec) != "" {
+		return false
+	}
+	role := s.effectiveOwnRole(rec)
+	if role == space.PermissionOwner {
+		return true
+	}
+	return rec.Type != "" && role == space.PermissionNone
 }
 
 // Subscribe delivers live space-list deltas. It registers a sub on the
@@ -2312,7 +2357,7 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 			member = res.granted
 		}
 		if !member || !exists {
-			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
+			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", translateACLError(err))
 		}
 		// An active row is a member asking again.
 		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
@@ -2417,9 +2462,9 @@ func (s *Service) CancelJoin(ctx context.Context, spaceId string) error {
 	// node reject the record instead, with an opaque transport error —
 	// one re-snapshot tells the two apart, so a benign race never
 	// surfaces as a hard failure.
-	err := jc.CancelJoin(ctx, spaceId)
-	if err != nil && !errors.Is(err, list.ErrNoSuchRecord) && ctx.Err() == nil {
-		err = jc.CancelJoin(ctx, spaceId)
+	err := translateACLError(jc.CancelJoin(ctx, spaceId))
+	if err != nil && !errors.Is(err, list.ErrNoSuchRecord) && !errors.Is(err, space.ErrPlanRequired) && ctx.Err() == nil {
+		err = translateACLError(jc.CancelJoin(ctx, spaceId))
 	}
 	if err != nil {
 		if errors.Is(err, list.ErrNoSuchRecord) {
@@ -3235,25 +3280,6 @@ func mapStatus(typ, local, remote string) space.Status {
 	default:
 		return space.StatusActive
 	}
-}
-
-// settlesDelete reports a row whose delete is settled with the
-// coordinator before it is written: an organization that the account
-// owns, or may own: its row shows no role, right after Create and on a
-// device that never loaded the space. A
-// row whose header was never read (no type) says neither that the
-// space is an organization nor, without a mirrored role, whose it is.
-// It could be a child of an organization the account owns, which a
-// signed delete would delete for all its members, so such a row is
-// only removed from the account.
-func settlesDelete(rec techspace.SpaceIndexRecord) bool {
-	if notAParent(rec) != "" {
-		return false
-	}
-	if rec.OwnRole == space.PermissionOwner {
-		return true
-	}
-	return rec.Type != "" && rec.OwnRole == space.PermissionNone
 }
 
 // nothingToDelete reports an answer of the coordinator to a signed

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 )
@@ -82,6 +83,10 @@ var (
 	// deletion until it is reverted, so every ACL write on them returns
 	// it meanwhile.
 	ErrCoordinatorSpaceDeleted = coordinatorproto.ErrSpaceIsDeleted
+
+	// ErrPlanRequired is returned when a network write is refused because
+	// the account holds no sync grant covering it.
+	ErrPlanRequired = auth.ErrGrantRequired
 )
 
 // ACL is the owner/admin-side ACL surface: invite lifecycle, join

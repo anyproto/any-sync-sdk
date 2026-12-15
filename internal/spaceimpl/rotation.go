@@ -41,6 +41,7 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 	if acl == nil {
 		return true
 	}
+	wasWritable := w.s.app != nil && w.s.app.CanWrite(authproto.Permission_SyncWrite, w.id)
 	if err := rotateIfPending(ctx, acl, handle.Inner().AclClient().AddRecord); err != nil {
 		// Offline, or another device rotated first: the next pass finds
 		// the rotation still pending, or done. A stopped watcher has no
@@ -49,7 +50,8 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 		switch {
 		case isPlanRequiredRotationErr(err):
 			w.awaitsPlan.Store(true)
-			if w.s.app != nil &&
+			if !wasWritable &&
+				w.s.app != nil &&
 				w.s.app.CanWrite(authproto.Permission_SyncWrite, w.id) &&
 				w.awaitsPlan.CompareAndSwap(true, false) {
 				w.resetAndKick()

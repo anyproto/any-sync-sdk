@@ -189,7 +189,7 @@ func ensureShareable(ctx context.Context, s *spaceImpl) error {
 	for i := 0; i < maxAttempts; i++ {
 		if err := coord.SpaceMakeShareable(ctx, s.id); err != nil {
 			if anyauth.IsGrantDenied(err) {
-				s.app.AuthRefresh()
+				s.app.NoteCoordinatorGrantDenied(s.id)
 				return fmt.Errorf("acl: make shareable: %w", space.ErrPlanRequired)
 			}
 			if !isSpaceNotPushedYet(err) {

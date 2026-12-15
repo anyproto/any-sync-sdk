@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -43,6 +44,8 @@ func (f *fakePool) GetOneOf(_ context.Context, ids []string) (peer.Peer, error) 
 	return nil, errPeerUnreachable
 }
 
+func (f *fakePool) Init(*app.App) error                      { return nil }
+func (f *fakePool) Name() string                             { return pool.CName }
 func (f *fakePool) AddPeer(context.Context, peer.Peer) error { return nil }
 func (f *fakePool) Pick(_ context.Context, id string) (peer.Peer, error) {
 	if p, ok := f.peers[id]; ok {

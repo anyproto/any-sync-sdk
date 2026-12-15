@@ -23,6 +23,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/commonspace/pubsub"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
@@ -448,7 +449,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	out.auth, _ = a.Component(authclient.CName).(authclient.Client)
 	cred.kick = sync.SyncSpaces
 	cred.canWrite = out.CanWrite
-	cred.onDenied = out.AuthRefresh
+	cred.onDenied = out.NoteCoordinatorGrantDenied
 	rawNodes.canWrite = out.CanWrite
 	rawNodes.onWriteDenied = out.WriteDenied
 	peerManagers.canWrite = func(spaceId string) bool {
@@ -646,14 +647,50 @@ func (a *App) AuthRefresh() {
 	}
 }
 
-// HasExpiredAuthReceipt reports whether a receipt is currently held and
-// its expiry timestamp has passed.
+// NoteCoordinatorGrantDenied triggers a receipt refresh only when the
+// local receipt snapshot still considered spaceId writable, avoiding
+// forced coordinator fetches while retryAfter is active.
+func (a *App) NoteCoordinatorGrantDenied(spaceId string) {
+	if a.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+		a.AuthRefresh()
+	}
+}
+
+// HasExpiredAuthReceipt reports whether an enforced receipt is held and
+// every grant in it has expired according to the receipt client's
+// clock-offset-adjusted view.
 func (a *App) HasExpiredAuthReceipt() bool {
 	if a.auth == nil {
 		return false
 	}
 	st := a.auth.State()
-	return len(st.Receipt) > 0 && st.ValidUntil > 0 && uint64(time.Now().Unix()) >= st.ValidUntil
+	if !st.Enforced || len(st.Receipt) == 0 {
+		return false
+	}
+	var signed authproto.SignedReceipt
+	if err := signed.UnmarshalVT(st.Receipt); err != nil {
+		return false
+	}
+	var payload authproto.ReceiptPayload
+	if err := payload.UnmarshalVT(signed.GetPayload()); err != nil {
+		return false
+	}
+	for _, g := range payload.GetGrants() {
+		var spaceIds []string
+		if g.GetAllSpaces() {
+			spaceIds = []string{""}
+		} else {
+			spaceIds = g.GetSpaces().GetSpaceIds()
+		}
+		for _, spaceId := range spaceIds {
+			for _, perm := range g.GetPerms() {
+				if a.auth.CanWrite(perm, spaceId) {
+					return false
+				}
+			}
+		}
+	}
+	return len(payload.GetGrants()) > 0
 }
 
 // AuthExpectGrants starts post-purchase polling for newly issued grants.
@@ -746,6 +783,24 @@ func (a *App) authObserverLoop(ctx context.Context) {
 		}
 		a.handleAuthChange()
 	}
+}
+
+func (a *App) noteAuthSpaceLoaded(spaceId string) {
+	if a.auth == nil || a.IsLocalOnly(spaceId) {
+		return
+	}
+	a.authMu.Lock()
+	if a.authPrevSpaces != nil {
+		a.authPrevSpaces[spaceId] = a.CanWrite(authproto.Permission_SyncWrite, spaceId)
+	}
+	a.authMu.Unlock()
+}
+
+func (a *App) noteAuthSpaceClosed(spaceId string) {
+	a.authMu.Lock()
+	delete(a.authPrevSpaces, spaceId)
+	delete(a.authResumePending, spaceId)
+	a.authMu.Unlock()
 }
 
 func (a *App) handleAuthChange() {
@@ -1229,24 +1284,50 @@ func (a *App) ReadConverged(spaceId string) bool {
 }
 
 // ReadConvergedSince reports whether spaceId has confirmed convergence
-// with a currently connected responsible peer, requiring the gated
-// pull round to have completed at or after since when non-zero.
+// with a currently connected responsible peer via a settled read round
+// completed at or after since when non-zero.
 func (a *App) ReadConvergedSince(spaceId string, since time.Time) bool {
-	if a.syncStatus.Converged(spaceId) {
-		return true
-	}
-	if a.syncStatus.Status(spaceId).State != space.SyncStatePlanRequired ||
-		a.ParkedTreeCount(spaceId) > 0 ||
-		a.SyncingTreeCount(spaceId) > 0 {
+	if a.ParkedTreeCount(spaceId) > 0 || a.SyncingTreeCount(spaceId) > 0 {
 		return false
 	}
+	st := a.syncStatus.Status(spaceId)
+	if st.State == space.SyncStateOffline || st.State == space.SyncStateError {
+		return false
+	}
+	if since.IsZero() && a.CanWrite(authproto.Permission_SyncWrite, spaceId) && a.syncStatus.Converged(spaceId) {
+		return true
+	}
 	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
-		return !p.LastSyncAt.IsZero() &&
+		return p.ReadSettled &&
+			!p.LastSyncAt.IsZero() &&
 			(since.IsZero() || !p.LastSyncAt.Before(since)) &&
 			p.LastErr == "" &&
 			p.Pending == 0 &&
 			a.isLiveResponsiblePeer(spaceId, p.PeerId)
 	})
+}
+
+// ReadConvergedOrMissing reports whether spaceId has either completed a
+// settled read round at or after since, or is confirmed absent on every
+// responsible sync node while outbound sync-node writes are gated and
+// no direct peers are connected for the space.
+func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since time.Time) bool {
+	if a.ReadConvergedSince(spaceId, since) {
+		return true
+	}
+	st := a.syncStatus.Status(spaceId)
+	if st.State == space.SyncStateOffline ||
+		st.State == space.SyncStateError ||
+		st.NetworkPeers == 0 ||
+		st.LocalPeers+st.GlobalPeers > 0 ||
+		a.ParkedTreeCount(spaceId) > 0 ||
+		a.SyncingTreeCount(spaceId) > 0 ||
+		a.CanWrite(authproto.Permission_SyncWrite, spaceId) ||
+		a.nodes == nil {
+		return false
+	}
+	_, err := a.nodes.SpaceHeader(ctx, spaceId)
+	return errors.Is(err, spacesyncproto.ErrSpaceMissing)
 }
 
 func (a *App) isLiveResponsiblePeer(spaceId, peerId string) bool {

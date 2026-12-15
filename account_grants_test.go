@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,10 +26,12 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/list/listtest"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc"
@@ -39,6 +43,7 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/handler"
@@ -144,27 +149,140 @@ func (grantsLiveConfStore) SaveLast(context.Context, nodeconf.Configuration) err
 	return nil
 }
 
+type grantsLiveTree struct {
+	root    *treechangeproto.RawTreeChangeWithId
+	heads   []string
+	changes []*treechangeproto.RawTreeChangeWithId
+}
+
+type grantsTreeUpdate struct {
+	spaceId  string
+	objectId string
+	root     *treechangeproto.RawTreeChangeWithId
+	heads    []string
+	changes  []*treechangeproto.RawTreeChangeWithId
+}
+
 type grantsLiveNode struct {
 	coordinatorproto.DRPCCoordinatorUnimplementedServer
 
-	auth       anyauth.AuthService
-	netKey     crypto.PrivKey
-	nodeConf   string
-	mu         sync.Mutex
-	receipt    *coordinatorproto.GetSyncReceiptResponse
-	spaces     map[string]*spacesyncproto.SpacePayload
-	aclRecords map[string][]*consensusproto.RawRecordWithId
+	auth         anyauth.AuthService
+	pool         pool.Pool
+	netKey       crypto.PrivKey
+	nodeConf     string
+	forceDenyAcl atomic.Bool
+	aclCalls     atomic.Int64
+	mu           sync.Mutex
+	receipt      *coordinatorproto.GetSyncReceiptResponse
+	spaces       map[string]*spacesyncproto.SpacePayload
+	aclRecords   map[string][]*consensusproto.RawRecordWithId
+	trees        map[string]map[string]*grantsLiveTree
 }
 
 func (n *grantsLiveNode) Name() string { return "test.grantsLiveNode" }
 
 func (n *grantsLiveNode) Init(a *app.App) error {
 	n.auth = a.MustComponent(anyauth.CName).(anyauth.AuthService)
+	n.pool = a.MustComponent(pool.CName).(pool.Pool)
 	srv := a.MustComponent(rpcserver.CName).(rpcserver.DRPCServer)
 	if err := coordinatorproto.DRPCRegisterCoordinator(srv, n); err != nil {
 		return err
 	}
 	return spacesyncproto.DRPCRegisterSpaceSync(srv, &grantsLiveSyncServer{node: n})
+}
+
+func (n *grantsLiveNode) treeCount(spaceId string) int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.trees[spaceId])
+}
+
+func (n *grantsLiveNode) upsertTree(u grantsTreeUpdate) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.trees[u.spaceId] == nil {
+		n.trees[u.spaceId] = map[string]*grantsLiveTree{}
+	}
+	tr := n.trees[u.spaceId][u.objectId]
+	if tr == nil {
+		tr = &grantsLiveTree{}
+		n.trees[u.spaceId][u.objectId] = tr
+	}
+	if tr.root == nil && u.root != nil {
+		tr.root = u.root
+	}
+	have := make(map[string]struct{}, len(tr.changes)+1)
+	if tr.root != nil {
+		have[tr.root.Id] = struct{}{}
+	}
+	for _, ch := range tr.changes {
+		have[ch.Id] = struct{}{}
+	}
+	if tr.root != nil && len(tr.changes) == 0 {
+		tr.changes = append(tr.changes, tr.root)
+	}
+	for _, ch := range u.changes {
+		if ch == nil {
+			continue
+		}
+		if _, exists := have[ch.Id]; !exists {
+			tr.changes = append(tr.changes, ch)
+			have[ch.Id] = struct{}{}
+		}
+	}
+	for _, h := range u.heads {
+		if _, ok := have[h]; !ok {
+			return false
+		}
+	}
+	if len(u.heads) > 0 {
+		tr.heads = slices.Clone(u.heads)
+	}
+	return true
+}
+
+func (n *grantsLiveNode) pullTreeFromPeer(ctx context.Context, peerId string, u grantsTreeUpdate) {
+	if peerId == "" || n.pool == nil {
+		return
+	}
+	p, err := n.pool.Get(ctx, peerId)
+	if err != nil {
+		return
+	}
+	reqBytes, err := treechangeproto.WrapFullRequest(&treechangeproto.TreeFullSyncRequest{}, u.root).MarshalVT()
+	if err != nil {
+		return
+	}
+	_ = p.DoDrpc(ctx, func(conn drpc.Conn) error {
+		st, callErr := spacesyncproto.NewDRPCSpaceSyncClient(conn).ObjectSyncRequestStream(ctx, &spacesyncproto.ObjectSyncMessage{
+			SpaceId:  u.spaceId,
+			ObjectId: u.objectId,
+			Payload:  reqBytes,
+		})
+		if callErr != nil {
+			return callErr
+		}
+		defer func() { _ = st.Close() }()
+		for {
+			msg, recvErr := st.Recv()
+			if recvErr != nil {
+				return nil
+			}
+			var tsm treechangeproto.TreeSyncMessage
+			if err := tsm.UnmarshalVT(msg.GetPayload()); err != nil {
+				return err
+			}
+			if rsp := tsm.GetContent().GetFullSyncResponse(); rsp != nil {
+				n.upsertTree(grantsTreeUpdate{
+					spaceId:  u.spaceId,
+					objectId: u.objectId,
+					root:     tsm.GetRootChange(),
+					heads:    rsp.GetHeads(),
+					changes:  rsp.GetChanges(),
+				})
+			}
+		}
+	})
 }
 
 func (n *grantsLiveNode) setReceipt(resp *coordinatorproto.GetSyncReceiptResponse) {
@@ -249,6 +367,19 @@ func (s *grantsLiveSyncServer) SpacePush(ctx context.Context, req *spacesyncprot
 		}}
 	}
 	n.mu.Unlock()
+	if settingsId := req.GetPayload().GetSpaceSettingsPayloadId(); settingsId != "" {
+		root := &treechangeproto.RawTreeChangeWithId{
+			Id:        settingsId,
+			RawChange: req.GetPayload().GetSpaceSettingsPayload(),
+		}
+		n.upsertTree(grantsTreeUpdate{
+			spaceId:  spaceId,
+			objectId: settingsId,
+			root:     root,
+			heads:    []string{settingsId},
+			changes:  []*treechangeproto.RawTreeChangeWithId{root},
+		})
+	}
 	return &spacesyncproto.SpacePushResponse{}, nil
 }
 
@@ -264,36 +395,124 @@ func (s *grantsLiveSyncServer) SpacePull(_ context.Context, req *spacesyncproto.
 }
 
 func (s *grantsLiveSyncServer) ObjectSyncStream(stream spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream) error {
+	n := s.node
+	ctx := stream.Context()
+	peerId, _ := peer.CtxPeerId(ctx)
 	for {
-		if _, err := stream.Recv(); err != nil {
+		msg, err := stream.Recv()
+		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return err
 		}
+		if msg.GetSpaceId() == "" || msg.GetObjectId() == "" || len(msg.GetPayload()) == 0 {
+			continue
+		}
+		if !n.auth.IsAllow(ctx, anyauth.Action{SpaceId: msg.GetSpaceId(), Op: "ObjectSyncStream", Perm: authproto.Permission_SyncWrite}) {
+			_ = stream.Send(&spacesyncproto.ObjectSyncMessage{
+				WriteDenied: &spacesyncproto.WriteDenied{
+					SpaceId: msg.GetSpaceId(),
+					Perm:    authproto.Permission_SyncWrite,
+				},
+			})
+			continue
+		}
+		var tsm treechangeproto.TreeSyncMessage
+		if err := tsm.UnmarshalVT(msg.GetPayload()); err != nil {
+			continue
+		}
+		if hu := tsm.GetContent().GetHeadUpdate(); hu != nil {
+			u := grantsTreeUpdate{
+				spaceId:  msg.GetSpaceId(),
+				objectId: msg.GetObjectId(),
+				root:     tsm.GetRootChange(),
+				heads:    hu.GetHeads(),
+				changes:  hu.GetChanges(),
+			}
+			if !n.upsertTree(u) {
+				n.pullTreeFromPeer(ctx, peerId, u)
+			}
+		}
 	}
+}
+
+func (s *grantsLiveSyncServer) ObjectSyncRequestStream(msg *spacesyncproto.ObjectSyncMessage, stream spacesyncproto.DRPCSpaceSync_ObjectSyncRequestStreamStream) error {
+	n := s.node
+	n.mu.Lock()
+	spaceTrees := n.trees[msg.GetSpaceId()]
+	var tr *grantsLiveTree
+	if spaceTrees != nil {
+		if orig := spaceTrees[msg.GetObjectId()]; orig != nil {
+			tr = &grantsLiveTree{
+				root:    orig.root,
+				heads:   slices.Clone(orig.heads),
+				changes: slices.Clone(orig.changes),
+			}
+		}
+	}
+	n.mu.Unlock()
+	if tr == nil || tr.root == nil {
+		return treechangeproto.ErrGetTree
+	}
+	var tsm treechangeproto.TreeSyncMessage
+	if err := tsm.UnmarshalVT(msg.GetPayload()); err != nil {
+		return err
+	}
+	req := tsm.GetContent().GetFullSyncRequest()
+	if req == nil {
+		return treechangeproto.ErrGetTree
+	}
+	rsp := &treechangeproto.TreeFullSyncResponse{
+		Heads:        tr.heads,
+		SnapshotPath: []string{tr.root.Id},
+	}
+	if !req.GetProbe() {
+		rsp.Changes = tr.changes
+	}
+	payload, err := treechangeproto.WrapFullResponse(rsp, tr.root).MarshalVT()
+	if err != nil {
+		return err
+	}
+	return stream.Send(&spacesyncproto.ObjectSyncMessage{
+		SpaceId:  msg.GetSpaceId(),
+		ObjectId: msg.GetObjectId(),
+		Payload:  payload,
+	})
 }
 
 func (s *grantsLiveSyncServer) HeadSync(ctx context.Context, req *spacesyncproto.HeadSyncRequest) (*spacesyncproto.HeadSyncResponse, error) {
 	n := s.node
+	hasher := ldiff.NewHasher()
+	defer ldiff.ReleaseHasher(hasher)
+
 	n.mu.Lock()
 	payload := n.spaces[req.GetSpaceId()]
-	recs := n.aclRecords[req.GetSpaceId()]
+	recs := slices.Clone(n.aclRecords[req.GetSpaceId()])
+	var treeElems []ldiff.Element
+	for objId, tr := range n.trees[req.GetSpaceId()] {
+		if len(tr.heads) == 0 || (len(tr.heads) == 1 && tr.heads[0] == objId) {
+			continue
+		}
+		sorted := slices.Clone(tr.heads)
+		slices.Sort(sorted)
+		treeElems = append(treeElems, ldiff.Element{
+			Id:   objId,
+			Head: hasher.HashId(strings.Join(sorted, "")),
+		})
+	}
 	n.mu.Unlock()
 	if payload == nil {
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
 	d := ldiff.New(32, 256)
-	if payload.GetSpaceSettingsPayloadId() != "" {
-		d.Set(ldiff.Element{
-			Id:   payload.GetSpaceSettingsPayloadId(),
-			Head: payload.GetSpaceSettingsPayloadId(),
-		})
+	for _, el := range treeElems {
+		d.Set(el)
 	}
 	if len(recs) > 0 {
 		d.Set(ldiff.Element{
 			Id:   recs[0].Id,
-			Head: recs[len(recs)-1].Id,
+			Head: hasher.HashId(recs[len(recs)-1].Id),
 		})
 	}
 	return headsync.HandleRangeRequest(ctx, d, req)
@@ -316,7 +535,8 @@ func (s *grantsLiveSyncServer) StoreElements(stream spacesyncproto.DRPCSpaceSync
 
 func (s *grantsLiveSyncServer) AclAddRecord(ctx context.Context, req *spacesyncproto.AclAddRecordRequest) (*spacesyncproto.AclAddRecordResponse, error) {
 	n := s.node
-	if !n.auth.IsAllow(ctx, anyauth.Action{SpaceId: req.GetSpaceId(), Op: "AclAddRecord", Perm: authproto.Permission_SyncWrite}) {
+	n.aclCalls.Add(1)
+	if n.forceDenyAcl.Load() || !n.auth.IsAllow(ctx, anyauth.Action{SpaceId: req.GetSpaceId(), Op: "AclAddRecord", Perm: authproto.Permission_SyncWrite}) {
 		return nil, anyauth.ErrGrantRequired
 	}
 	var rawRec consensusproto.RawRecord
@@ -411,6 +631,7 @@ func startGrantsLiveNode(t *testing.T) *grantsLiveNode {
 		netKey:     netKey,
 		spaces:     map[string]*spacesyncproto.SpacePayload{},
 		aclRecords: map[string][]*consensusproto.RawRecordWithId{},
+		trees:      map[string]map[string]*grantsLiveTree{},
 		receipt:    &coordinatorproto.GetSyncReceiptResponse{Enforced: true, RetryAfter: 60},
 	}
 	y := yamux.New()
@@ -857,37 +1078,15 @@ func TestAccountGrants_WaitListAndWaitIndexSyncedWithoutGrant_AndRotationResume(
 		Identity:   member.SignKey.GetPublic().Account(),
 		Permission: space.PermissionReader,
 	}}))
-
-	// Revoke all grants so the network enforces PlanRequired.
-	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Enforced: true, RetryAfter: 3600})
-	sdk1.Account().RefreshGrants()
+	require.NoError(t, sdk1.Spaces().SyncSpaceList(ctx))
 	require.Eventually(t, func() bool {
-		return sdk1.Account().Grants().PlanRequired
-	}, 5*time.Second, 20*time.Millisecond)
+		return node.treeCount(sdk1.tsp.SpaceId()) >= 2 &&
+			node.treeCount(org1.Id()) >= 2 &&
+			node.treeCount(child1.Id()) >= 2
+	}, 5*time.Second, 20*time.Millisecond, "device 1 trees must land on live node before revoking grants")
 
-	// Device 2 (same account key, fresh device key + fresh dataDir) restores without a grant:
-	// both WaitListSynced (with local EnsureCRDTVersion withheld) and WaitIndexSynced succeed.
-	_, dev2Priv, err := ed25519.GenerateKey(rand.Reader)
-	require.NoError(t, err)
-	acc1Dev2 := &grantsSeedProvider{account: acc1.account, device: dev2Priv, pubKey: acc1.pubKey}
-
-	sdk2, err := Open(ctx, openCfg(t.TempDir()), acc1Dev2)
-	require.NoError(t, err)
-	defer func() { _ = sdk2.Close() }()
-	require.Eventually(t, func() bool {
-		return sdk2.Account().Grants().Fetched && sdk2.Account().Grants().PlanRequired
-	}, 5*time.Second, 20*time.Millisecond)
-
-	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer waitCancel()
-	require.NoError(t, sdk2.Spaces().WaitListSynced(waitCtx))
-
-	derived2, err := sdk2.Spaces().Derive(ctx, space.DeriveRequest{Seed: []byte("nameless-derived")})
-	require.NoError(t, err)
-	require.NoError(t, derived2.WaitIndexSynced(waitCtx))
-
-	// Apply an accepted parent-admin AccountRemoveNoRotate record on child1 while sdk1 has NO grant:
-	// child1 enters RotationPending, its watcher tries to rotate, hits ErrPlanRequired, and defers on awaitsPlan.
+	// Node denies AclAddRecord while sdk1 STILL holds a valid grant (CanWrite == true):
+	// completeRotation must pause on the retry timer rather than re-kicking in a tight loop.
 	csHandle, err := sdk1.app.GetSpace(ctx, child1.Id())
 	require.NoError(t, err)
 	acl := csHandle.Inner().Acl()
@@ -904,6 +1103,8 @@ func TestAccountGrants_WaitListAndWaitIndexSyncedWithoutGrant_AndRotationResume(
 	acceptedRemoval, err := node.acceptRecord(removal)
 	require.NoError(t, err)
 
+	node.forceDenyAcl.Store(true)
+	callsBefore := node.aclCalls.Load()
 	node.mu.Lock()
 	node.aclRecords[child1.Id()] = append(node.aclRecords[child1.Id()], acceptedRemoval)
 	recordsBeforeGrant := len(node.aclRecords[child1.Id()])
@@ -916,7 +1117,51 @@ func TestAccountGrants_WaitListAndWaitIndexSyncedWithoutGrant_AndRotationResume(
 	pending, err := child1.ACL().RotationPending(ctx)
 	require.NoError(t, err)
 	require.True(t, pending)
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(400 * time.Millisecond)
+	assert.LessOrEqual(t, node.aclCalls.Load()-callsBefore, int64(2), "refused rotation while CanWrite==true must pause instead of spinning")
+
+	// Revoke all grants so the network enforces PlanRequired, then lift forceDenyAcl.
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Enforced: true, RetryAfter: 3600})
+	sdk1.Account().RefreshGrants()
+	require.Eventually(t, func() bool {
+		return sdk1.Account().Grants().PlanRequired
+	}, 5*time.Second, 20*time.Millisecond)
+	node.forceDenyAcl.Store(false)
+
+	// Device 2 (same account key, fresh device key + fresh dataDir) restores without a grant:
+	// WaitListSynced must not return until device 1's space list has actually been pulled and projected.
+	_, dev2Priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	acc1Dev2 := &grantsSeedProvider{account: acc1.account, device: dev2Priv, pubKey: acc1.pubKey}
+
+	sdk2, err := Open(ctx, openCfg(t.TempDir()), acc1Dev2)
+	require.NoError(t, err)
+	defer func() { _ = sdk2.Close() }()
+	require.Eventually(t, func() bool {
+		return sdk2.Account().Grants().Fetched && sdk2.Account().Grants().PlanRequired
+	}, 5*time.Second, 20*time.Millisecond)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer waitCancel()
+	require.NoError(t, sdk2.Spaces().WaitListSynced(waitCtx))
+
+	infos, err := sdk2.Spaces().List(ctx)
+	require.NoError(t, err)
+	listedIds := make([]string, 0, len(infos))
+	for _, info := range infos {
+		listedIds = append(listedIds, info.Id)
+	}
+	assert.Contains(t, listedIds, org1.Id(), "WaitListSynced must deliver device 1's org space without a grant")
+	assert.Contains(t, listedIds, child1.Id(), "WaitListSynced must deliver device 1's child space without a grant")
+
+	org2, err := sdk2.Spaces().Get(ctx, org1.Id())
+	require.NoError(t, err)
+	require.NoError(t, org2.WaitIndexSynced(waitCtx))
+	assert.Equal(t, "Org", org2.Info().Name)
+
+	derived2, err := sdk2.Spaces().Derive(ctx, space.DeriveRequest{Seed: []byte("nameless-derived")})
+	require.NoError(t, err)
+	require.NoError(t, derived2.WaitIndexSynced(waitCtx))
 	assert.Equal(t, recordsBeforeGrant, node.aclRecordCount(child1.Id()), "rotation cannot publish without a grant")
 
 	// Grant arrives: WakePlanRequiredRotations immediately publishes the deferred read-key rotation (<2s, vs 5m retry timer).
@@ -939,4 +1184,34 @@ func TestAccountGrants_WaitListAndWaitIndexSyncedWithoutGrant_AndRotationResume(
 		p, pErr := child1.ACL().RotationPending(ctx)
 		return pErr == nil && !p && node.aclRecordCount(child1.Id()) == recordsBeforeGrant+1
 	}, 5*time.Second, 20*time.Millisecond, "deferred ACL read-key rotation publishes immediately when grant arrives")
+}
+
+func TestAccountGrants_WaitListAndWaitIndexSynced_NeverGrantedAccount(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	node := startGrantsLiveNode(t)
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Enforced: true, RetryAfter: 3600})
+	acc := newGrantsSeedProvider(t)
+	p2pOff := false
+	sdk, err := Open(ctx, config.Config{
+		Storage: config.Storage{DataDir: t.TempDir(), Topology: config.StorageShared},
+		Network: config.Network{NodeConfYAML: []byte(node.nodeConf)},
+		P2P:     config.P2P{Enabled: &p2pOff},
+	}, acc)
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+
+	require.Eventually(t, func() bool {
+		g := sdk.Account().Grants()
+		return g.Fetched && g.PlanRequired
+	}, 5*time.Second, 20*time.Millisecond)
+
+	waitCtx, waitCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer waitCancel()
+	require.NoError(t, sdk.Spaces().WaitListSynced(waitCtx))
+
+	derived, err := sdk.Spaces().Derive(ctx, space.DeriveRequest{Seed: []byte("never-pushed-derived")})
+	require.NoError(t, err)
+	require.NoError(t, derived.WaitIndexSynced(waitCtx))
 }

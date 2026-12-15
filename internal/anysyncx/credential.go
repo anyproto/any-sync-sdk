@@ -69,7 +69,7 @@ type credentialProvider struct {
 	nodeConf    nodeconf.Service
 	localOnly   *localOnlySpaces
 	canWrite    func(perm authproto.Permission, spaceId string) bool
-	onDenied    func()
+	onDenied    func(spaceId string)
 
 	// onChildSign is told each answer of the coordinator to a request
 	// to sign a child space: the check the child failed, RefusalNone
@@ -143,13 +143,6 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 	if !isP2PTarget && !canWrite {
 		return nil, space.ErrPlanRequired
 	}
-	// A child refused for a deleted parent does not wait for it: the
-	// coordinator answers for that parent.
-	if child && recorded != space.RefusalParentDeleted {
-		if err := c.awaitsParent(ctx, header.Id, hdr.ParentSpaceId, now); err != nil {
-			return nil, fmt.Errorf("anysyncx: space %s: %w", header.Id, err)
-		}
-	}
 	if child && !now {
 		if err := c.waiting(header.Id, recorded, known); err != nil {
 			return nil, err
@@ -158,13 +151,20 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 	if isP2PTarget && !canWrite {
 		return nil, nil
 	}
+	// A child refused for a deleted parent does not wait for it: the
+	// coordinator answers for that parent.
+	if child && recorded != space.RefusalParentDeleted {
+		if err := c.awaitsParent(ctx, header.Id, hdr.ParentSpaceId, now); err != nil {
+			return nil, fmt.Errorf("anysyncx: space %s: %w", header.Id, err)
+		}
+	}
 	receipt, err := c.coordClient.SpaceSign(ctx, coordinatorclient.SpaceSignPayload{
 		SpaceId:     header.Id,
 		SpaceHeader: header.RawHeader,
 	})
 	if anyauth.IsGrantDenied(err) {
 		if c.onDenied != nil {
-			c.onDenied()
+			c.onDenied(header.Id)
 		}
 		return nil, space.ErrPlanRequired
 	}

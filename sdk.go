@@ -1622,7 +1622,7 @@ func (a *accountImpl) pushPrepared(ctx context.Context, rec techspace.ProfileRec
 		Signature: signature,
 	}}); err != nil {
 		if anyauth.IsGrantDenied(err) {
-			a.app.AuthRefresh()
+			a.app.NoteCoordinatorGrantDenied("")
 			return fmt.Errorf("anysyncsdk: publish profile: %w", space.ErrPlanRequired)
 		}
 		return err

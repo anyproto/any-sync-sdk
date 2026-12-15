@@ -74,6 +74,7 @@ func (s *spaceWrapper) Close() error {
 		s.app.unregisterTreeSyncer(s.id, s.ts)
 	}
 	s.app.sync.UnregisterSpace(s.id)
+	s.app.noteAuthSpaceClosed(s.id)
 	if s.app.global != nil {
 		s.app.global.SpaceUnloaded(s.id)
 	}
@@ -92,6 +93,7 @@ func (s *spaceWrapper) TryClose(ttl time.Duration) (bool, error) {
 			s.app.unregisterTreeSyncer(s.id, s.ts)
 		}
 		s.app.sync.UnregisterSpace(s.id)
+		s.app.noteAuthSpaceClosed(s.id)
 		if s.app.global != nil {
 			s.app.global.SpaceUnloaded(s.id)
 		}
@@ -188,6 +190,7 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 	}
 	a.registerTreeSyncer(id, ts)
 	a.sync.RegisterSpace(id, cs)
+	a.noteAuthSpaceLoaded(id)
 
 	// Register system trees the rollup must ignore. ACL fires only
 	// HeadsReceive (which the tracker no-ops anyway), but the settings

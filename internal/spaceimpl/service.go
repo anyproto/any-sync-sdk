@@ -1370,7 +1370,7 @@ func (s *Service) WaitListSynced(ctx context.Context) error {
 		if s.tsp.SpaceId() != "" &&
 			s.tsp.SyncHeads(ctx) == nil &&
 			s.app.ParkedTreeCount(s.tsp.SpaceId()) == 0 &&
-			s.app.ReadConvergedSince(s.tsp.SpaceId(), roundStart) {
+			s.app.ReadConvergedOrMissing(ctx, s.tsp.SpaceId(), roundStart) {
 			return nil
 		}
 		select {

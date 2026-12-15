@@ -58,8 +58,9 @@ var ErrTreeTypeSkipped = errors.New("anysyncx: tree type not selected for sync")
 // PeerSyncSnapshot is the latest per-peer headsync result the
 // adapter has observed. Returned by Stats() — debug surface only.
 type PeerSyncSnapshot struct {
-	PeerId     string
 	LastSyncAt time.Time
+	PeerId     string
+	LastErr    string
 	New        int
 	Changed    int
 	// Pending is the space-wide parked-tree count at the time of this
@@ -68,7 +69,10 @@ type PeerSyncSnapshot struct {
 	// row of the same round; kept per-row so the debug surface needs no
 	// second query.
 	Pending int
-	LastErr string
+	// ReadSettled reports that the round completed with no unread
+	// existing or missing trees remaining on the peer and no parked
+	// trees locally.
+	ReadSettled bool
 }
 
 // treeSyncerAdapter is registered by anysyncx as the per-space
@@ -91,11 +95,12 @@ type PeerSyncSnapshot struct {
 // PeerRoundOutcome reports the result of one SyncAll, SyncGated, or
 // SyncUnchanged round against a peer.
 type PeerRoundOutcome struct {
-	Err      error
-	PeerId   string
-	New      int
-	Changed  int
-	Compared bool
+	Err         error
+	PeerId      string
+	New         int
+	Changed     int
+	Compared    bool
+	ReadSettled bool
 }
 
 // PeerRoundCallback fires after every round completes. Wired by the App
@@ -134,10 +139,11 @@ type inlineRound struct {
 }
 
 type roundSpec struct {
-	existing []string
-	missing  []string
-	withheld int
-	compared bool
+	existing    []string
+	missing     []string
+	withheld    int
+	compared    bool
+	readSettled bool
 }
 
 type treeSyncerAdapter struct {
@@ -280,9 +286,10 @@ func (t *treeSyncerAdapter) ShouldPull(ctx context.Context, objectId string, roo
 func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, missing []string) error {
 	t.setLastWithheld(p.Id(), 0)
 	return t.syncRound(ctx, p, roundSpec{
-		existing: existing,
-		missing:  missing,
-		compared: true,
+		existing:    existing,
+		missing:     missing,
+		compared:    true,
+		readSettled: len(existing) == 0 && len(missing) == 0,
 	})
 }
 
@@ -291,12 +298,13 @@ func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, 
 // while accounting for withheld local-only trees so the round does not report
 // false convergence.
 func (t *treeSyncerAdapter) SyncGated(ctx context.Context, p peer.Peer, round treesyncer.GatedRound) error {
-	t.setLastWithheld(p.Id(), len(round.Withheld))
+	t.setLastWithheld(p.Id(), len(round.Existing)+len(round.Withheld))
 	return t.syncRound(ctx, p, roundSpec{
-		existing: round.Existing,
-		missing:  round.Missing,
-		withheld: len(round.Withheld),
-		compared: true,
+		existing:    round.Existing,
+		missing:     round.Missing,
+		withheld:    len(round.Withheld),
+		compared:    true,
+		readSettled: len(round.Existing) == 0 && len(round.Missing) == 0,
 	})
 }
 
@@ -306,8 +314,9 @@ func (t *treeSyncerAdapter) SyncGated(ctx context.Context, p peer.Peer, round tr
 // uncompared local edits as synced.
 func (t *treeSyncerAdapter) SyncUnchanged(ctx context.Context, p peer.Peer) error {
 	return t.syncRound(ctx, p, roundSpec{
-		withheld: t.lastWithheld(p.Id()),
-		compared: false,
+		withheld:    t.lastWithheld(p.Id()),
+		compared:    false,
+		readSettled: true,
 	})
 }
 
@@ -340,11 +349,12 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 	defer t.job.leaveRound()
 	defer func() {
 		t.record(PeerRoundOutcome{
-			Err:      err,
-			PeerId:   p.Id(),
-			New:      len(spec.missing),
-			Changed:  len(spec.existing) + spec.withheld,
-			Compared: spec.compared,
+			Err:         err,
+			PeerId:      p.Id(),
+			New:         len(spec.missing),
+			Changed:     len(spec.existing) + spec.withheld,
+			Compared:    spec.compared,
+			ReadSettled: spec.readSettled,
 		})
 	}()
 	if t.registry == nil {
@@ -804,11 +814,12 @@ func (t *treeSyncerAdapter) record(out PeerRoundOutcome) {
 	pendingCount := len(t.pending)
 	t.pendingMu.Unlock()
 	snap := PeerSyncSnapshot{
-		PeerId:     out.PeerId,
-		LastSyncAt: t.nowTime(),
-		New:        out.New,
-		Changed:    out.Changed,
-		Pending:    pendingCount,
+		PeerId:      out.PeerId,
+		LastSyncAt:  t.nowTime(),
+		New:         out.New,
+		Changed:     out.Changed,
+		Pending:     pendingCount,
+		ReadSettled: out.Err == nil && out.ReadSettled && pendingCount == 0,
 	}
 	if out.Err != nil {
 		snap.LastErr = out.Err.Error()

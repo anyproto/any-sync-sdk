@@ -1,6 +1,7 @@
 package crdt
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -80,6 +81,23 @@ func TestMaxObjectApplySeq(t *testing.T) {
 	got, err = MaxObjectApplySeq(ctx, coll, "s")
 	require.NoError(t, err)
 	assert.Equal(t, uint64(35), got, "max within space, ignores other spaces")
+}
+
+func TestMaxObjectApplySeq_SeeksSparseIndex(t *testing.T) {
+	_, coll := openMetaColl(t)
+	require.NoError(t, EnsureMetaIndexes(ctx, coll))
+	for i := 1; i <= 200; i++ {
+		require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: fmt.Sprintf("o%03d", i), SpaceId: "s", MaxAddSeq: uint64(i), MaxApplySeq: uint64(i)}))
+	}
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "legacy", SpaceId: "s", MaxAddSeq: 500}))
+
+	explain, err := maxApplySeqQuery(coll, "s").Explain(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, explain.Plan, "IndexSeek  Index: idx__meta_sp_as", explain.Plan)
+
+	got, err := MaxObjectApplySeq(ctx, coll, "s")
+	require.NoError(t, err)
+	assert.Equal(t, uint64(200), got)
 }
 
 // TestBackfillApplySeq seeds applySeq := addSeq on legacy rows exactly

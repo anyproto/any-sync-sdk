@@ -148,8 +148,10 @@ type Queue struct {
 	spaceWritable   map[string]bool
 	spaceGen        map[string]uint64
 	spaceWakeSeq    map[string]uint64
+	spaceClaims     map[string]int
 	jobTracks       map[string]jobTrack
 	nextJobGen      uint64
+	nextSpaceGen    uint64
 	lastKind        string
 	hasDefault      bool
 	defaultWritable bool
@@ -217,10 +219,7 @@ func (q *Queue) seedPersistedDurableTracksLocked() {
 			continue
 		}
 		w := q.canWrite == nil || q.canWrite(job.SpaceId)
-		if q.spaceWritable == nil {
-			q.spaceWritable = make(map[string]bool)
-		}
-		q.spaceWritable[job.SpaceId] = w
+		q.setSpaceWritableLocked(job.SpaceId, w)
 		isDue := job.NextAt.Unix() <= 0
 		q.setJobTrackLocked(id, !job.PlanRequired && w, !isDue && !job.Limited && (!w || job.PlanRequired))
 	}
@@ -344,14 +343,7 @@ func (q *Queue) upsert(ctx context.Context, job *Job, mod query.ModifyFunc) erro
 	_, err := q.coll.UpsertId(ctx, id, mod)
 	if err == nil && job.Kind == KindDurable {
 		writable := q.canWrite == nil || q.canWrite(job.SpaceId)
-		if q.spaceWritable == nil {
-			q.spaceWritable = make(map[string]bool)
-		}
-		if q.spaceGen == nil {
-			q.spaceGen = make(map[string]uint64)
-		}
-		q.spaceGen[job.SpaceId]++
-		q.spaceWritable[job.SpaceId] = writable
+		q.setSpaceWritableLocked(job.SpaceId, writable)
 		prevNeed := q.jobTracks[id].needsWake
 		isDue := job.NextAt.Unix() <= 0
 		q.setJobTrackLocked(id, !job.PlanRequired && writable, !isDue && !job.Limited && (!writable || prevNeed))
@@ -425,10 +417,7 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 	_, err := q.coll.UpdateId(ctx, id, mod)
 	if err == nil && kind == KindDurable {
 		writable := q.canWrite == nil || q.canWrite(spaceId)
-		if q.spaceWritable == nil {
-			q.spaceWritable = make(map[string]bool)
-		}
-		q.spaceWritable[spaceId] = writable
+		q.setSpaceWritableLocked(spaceId, writable)
 		q.setJobTrackLocked(id, writable, false)
 	}
 	q.mu.Unlock()
@@ -493,6 +482,7 @@ func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
 				q.spaceWritable[sp] = canWrite == nil || canWrite(sp)
 			}
 		}
+		q.pruneSpaceWakeLocked()
 		q.mu.Unlock()
 		return
 	}
@@ -613,6 +603,7 @@ func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
 			q.spaceWritable[sp] = canWrite == nil || canWrite(sp)
 		}
 	}
+	q.pruneSpaceWakeLocked()
 	q.mu.Unlock()
 
 	for _, item := range notified {
@@ -659,6 +650,13 @@ func (q *Queue) RemoveSpace(ctx context.Context, spaceId string) error {
 			return err
 		}
 	}
+	q.mu.Lock()
+	delete(q.spaceWritable, spaceId)
+	if q.spaceClaims[spaceId] == 0 {
+		delete(q.spaceWakeSeq, spaceId)
+		delete(q.spaceGen, spaceId)
+	}
+	q.mu.Unlock()
 	return nil
 }
 
@@ -725,6 +723,18 @@ func (q *Queue) dispatchDue() {
 			claimed.cancel()
 			q.mu.Lock()
 			delete(q.running, claimed.job.id())
+			if claimed.job.Kind == KindDurable {
+				sp := claimed.job.SpaceId
+				if q.spaceClaims[sp] <= 1 {
+					delete(q.spaceClaims, sp)
+				} else {
+					q.spaceClaims[sp]--
+				}
+				if _, ok := q.spaceWritable[sp]; !ok && q.spaceClaims[sp] == 0 {
+					delete(q.spaceWakeSeq, sp)
+					delete(q.spaceGen, sp)
+				}
+			}
 			q.mu.Unlock()
 			<-q.slots
 			q.Kick()
@@ -752,11 +762,18 @@ func (q *Queue) claimNextDue() (claimedJob, bool) {
 	ctx, cancel := context.WithTimeout(q.ctx, jobTimeout(job.Kind))
 	q.running[job.id()] = cancel
 	q.lastKind = job.Kind
-	if q.spaceWakeSeq == nil {
-		q.spaceWakeSeq = make(map[string]uint64)
+	var wakeSeq uint64
+	if job.Kind == KindDurable {
+		if q.spaceClaims == nil {
+			q.spaceClaims = make(map[string]int)
+		}
+		q.spaceClaims[job.SpaceId]++
+		if q.spaceWakeSeq == nil {
+			q.spaceWakeSeq = make(map[string]uint64)
+		}
+		wakeSeq = q.spaceWakeSeq[job.SpaceId]
+		q.spaceWakeSeq[job.SpaceId] = wakeSeq
 	}
-	wakeSeq := q.spaceWakeSeq[job.SpaceId]
-	q.spaceWakeSeq[job.SpaceId] = wakeSeq
 	return claimedJob{ctx: ctx, cancel: cancel, job: job, wakeSeq: wakeSeq}, true
 }
 
@@ -888,10 +905,7 @@ func (q *Queue) runOne(claimed claimedJob) {
 	})
 	_, uerr := q.coll.UpdateId(settleCtx, job.id(), mod)
 	if uerr == nil && job.Kind == KindDurable {
-		if q.spaceWritable == nil {
-			q.spaceWritable = make(map[string]bool)
-		}
-		q.spaceWritable[job.SpaceId] = writable
+		q.setSpaceWritableLocked(job.SpaceId, writable)
 		needsWake := !wokeRace && (job.PlanRequired || (!job.Limited && !writable))
 		q.setJobTrackLocked(job.id(), !job.PlanRequired && writable, needsWake)
 	}
@@ -915,6 +929,32 @@ func (q *Queue) setJobTrackLocked(id string, emittedWritable, needsWake bool) {
 		hasEmitted:      true,
 		emittedWritable: emittedWritable,
 		needsWake:       needsWake,
+	}
+}
+
+func (q *Queue) setSpaceWritableLocked(spaceId string, writable bool) {
+	if q.spaceWritable == nil {
+		q.spaceWritable = make(map[string]bool)
+	}
+	if q.spaceGen == nil {
+		q.spaceGen = make(map[string]uint64)
+	}
+	q.nextSpaceGen++
+	q.spaceGen[spaceId] = q.nextSpaceGen
+	q.spaceWritable[spaceId] = writable
+}
+
+func (q *Queue) pruneSpaceWakeLocked() {
+	for sp := range q.spaceWakeSeq {
+		if _, ok := q.spaceWritable[sp]; !ok && q.spaceClaims[sp] == 0 {
+			delete(q.spaceWakeSeq, sp)
+			delete(q.spaceGen, sp)
+		}
+	}
+	for sp := range q.spaceGen {
+		if _, ok := q.spaceWritable[sp]; !ok && q.spaceClaims[sp] == 0 {
+			delete(q.spaceGen, sp)
+		}
 	}
 }
 
@@ -943,6 +983,7 @@ func NewQueue(ctx context.Context, db anystore.DB, runner Runner, onChange OnCha
 		spaceWritable: map[string]bool{},
 		spaceGen:      map[string]uint64{},
 		spaceWakeSeq:  map[string]uint64{},
+		spaceClaims:   map[string]int{},
 		jobTracks:     map[string]jobTrack{},
 		ctx:           qctx,
 		cancel:        cancel,

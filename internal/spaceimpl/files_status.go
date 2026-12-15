@@ -230,15 +230,20 @@ func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileSt
 		return st, nil
 	}
 	st.State = space.FileStateInFlight
-	if q := s.parent.fqueue; q != nil && s.canWrite(ctx) {
+	canWriteSpace := s.canWrite(ctx)
+	if q := s.parent.fqueue; q != nil {
 		if job, ok, err := q.Get(ctx, status.KindDurable, s.id, fileId); err == nil && ok {
-			st.Attempts = job.Attempts
-			st.LastErr = job.LastErr
 			switch {
-			case job.PlanRequired || (!job.Limited && !s.app.CanWrite(authproto.Permission_FileWrite, s.id)):
-				st.State = space.FileStatePlanRequired
 			case job.Limited:
+				st.Attempts = job.Attempts
+				st.LastErr = job.LastErr
 				st.State = space.FileStateLimited
+			case canWriteSpace:
+				st.Attempts = job.Attempts
+				st.LastErr = job.LastErr
+				if job.PlanRequired || !s.app.CanWrite(authproto.Permission_FileWrite, s.id) {
+					st.State = space.FileStatePlanRequired
+				}
 			}
 		}
 	}

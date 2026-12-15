@@ -779,6 +779,15 @@ func TestQueue_WakePlanRequired_RacesInFlightPlanRequiredSettlement(t *testing.T
 		_, ok, gerr := q.Get(ctx, KindDurable, "sp1", "f-race")
 		return gerr == nil && !ok
 	})
+
+	// Once all durable jobs and in-flight claims for sp1 have drained, WakePlanRequired / RemoveSpace prunes spaceWakeSeq.
+	q.WakePlanRequired(canWrite)
+	waitFor(t, func() bool {
+		q.mu.Lock()
+		_, hasWake := q.spaceWakeSeq["sp1"]
+		q.mu.Unlock()
+		return !hasWake
+	})
 }
 
 func TestQueue_WakePlanRequired_ConcurrentEnqueueAdvancesSpaceWritable(t *testing.T) {
@@ -1256,5 +1265,43 @@ func TestQueue_WakePlanRequired_PerJobBaselinesAndSerializedWakes(t *testing.T) 
 		require.NotEmpty(t, observed)
 		assert.Equal(t, space.FileStatePlanRequired, observed[len(observed)-1])
 		mu.Unlock()
+	})
+
+	t.Run("space_gen_monotonic_across_remove_space_aba", func(t *testing.T) {
+		ctx := context.Background()
+		h := newHarness(t, true, func(_ Job, _ bool) error { return nil })
+
+		require.NoError(t, h.q.EnqueueDelayed(ctx, KindDurable, "sp1", "f-old", time.Hour))
+		require.NoError(t, h.q.Remove(ctx, KindDurable, "sp1", "f-old"))
+
+		inEmptyScan := make(chan struct{})
+		reInserted := make(chan struct{})
+		var midErr error
+		go func() {
+			<-inEmptyScan
+			if err := h.q.RemoveSpace(ctx, "sp1"); err != nil {
+				midErr = err
+				close(reInserted)
+				return
+			}
+			midErr = h.q.EnqueueDelayed(ctx, KindDurable, "sp1", "f-new", time.Hour)
+			close(reInserted)
+		}()
+		var defCalls atomic.Int32
+		h.q.WakePlanRequired(func(sp string) bool {
+			if sp == "" && defCalls.Add(1) == 1 {
+				close(inEmptyScan)
+				<-reInserted
+			}
+			return h.canWrite(sp)
+		})
+		require.NoError(t, midErr)
+
+		h.q.mu.Lock()
+		_, hasWritable := h.q.spaceWritable["sp1"]
+		gen := h.q.spaceGen["sp1"]
+		h.q.mu.Unlock()
+		assert.True(t, hasWritable, "monotonic nextSpaceGen must prevent Phase 3 from deleting newly re-inserted spaceWritable via ABA")
+		assert.Greater(t, gen, uint64(1))
 	})
 }

@@ -1187,16 +1187,38 @@ func TestReadConvergedOrMissing_GlobalPeerVetoMatchesResponsiblePeers(t *testing
 	assert.True(t, a.ReadConvergedOrMissing(ctx, "space-1", roundStart.Add(time.Millisecond)))
 	assert.Equal(t, int64(2), headerCalls.Load())
 
-	// Once a direct peer actually answered a round in PeerSyncStats (proving it holds the space),
-	// SpaceMissing stays vetoed even if the round is still unsettled.
+	// A pre-since round from a direct peer that is now excluded (ownOnly while node stream is up)
+	// or offline must NOT stickily veto SpaceMissing on later rounds; only direct-peer usage at/after
+	// since or an error-free round from a responsible sync node vetoes the SpaceHeader absence probe.
 	ts := newTreeSyncer("space-1", &scriptedRegistry{}, nil)
 	require.NoError(t, ts.SyncGated(ctx, fakePeer{id: "foreign-g1"}, treesyncer.GatedRound{
 		Number:      1,
 		OtherUnread: true,
 	}))
 	a.syncers["space-1"] = ts
-	assert.False(t, a.ReadConvergedOrMissing(ctx, "space-1", roundStart.Add(time.Second)))
-	assert.Equal(t, int64(2), headerCalls.Load())
+	laterStart := roundStart.Add(time.Second)
+	assert.True(t, a.ReadConvergedOrMissing(ctx, "space-1", laterStart), "old pre-since direct-peer round must not permanently veto SpaceMissing")
+	assert.Equal(t, int64(3), headerCalls.Load())
+
+	a.peerManagers.noteDirectPeerUsed("space-1", laterStart)
+	assert.False(t, a.ReadConvergedOrMissing(ctx, "space-1", laterStart), "direct peer used at or after since vetoes SpaceMissing")
+	assert.Equal(t, int64(3), headerCalls.Load())
+
+	require.NoError(t, ts.SyncGated(ctx, fakePeer{id: "node-1"}, treesyncer.GatedRound{
+		Number:      2,
+		OtherUnread: true,
+	}))
+	assert.False(t, a.ReadConvergedOrMissing(ctx, "space-1", laterStart.Add(time.Second)), "recorded responsible-node round vetoes SpaceMissing")
+	assert.Equal(t, int64(3), headerCalls.Load())
+
+	// Closing a LAN-only spacePeerManager (globalPeers == nil) still clears lastDirectAt.
+	lanOnlyProv := newPeerManagerProvider(a.localOnly, ps, nil, 0)
+	pmComp, err := lanOnlyProv.NewPeerManager(ctx, "space-lan-only")
+	require.NoError(t, err)
+	lanOnlyProv.noteDirectPeerUsed("space-lan-only", laterStart)
+	require.True(t, lanOnlyProv.usedDirectPeerSince("space-lan-only", laterStart))
+	require.NoError(t, pmComp.(*spacePeerManager).Close(ctx))
+	assert.False(t, lanOnlyProv.usedDirectPeerSince("space-lan-only", laterStart))
 }
 
 func TestTryEvery_UsesMonotonicClock(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/ldiff"
 	anyauth "github.com/anyproto/any-sync/auth"
@@ -1525,8 +1526,23 @@ func TestAccountGrants_ReaderBootOwnRoleAndFileRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		st, sErr := readerSpace2.Files().Status(ctx, writerFile.FileId)
-		return sErr == nil && st.State == space.FileStatePlanRequired
+		job, ok, jErr := readerSDK2.filesQueue.Get(ctx, status.KindDurable, shared.Id(), writerFile.FileId)
+		return sErr == nil && st.State == space.FileStatePlanRequired && jErr == nil && ok && job.PlanRequired
 	}, 5*time.Second, 20*time.Millisecond)
+
+	// Also persist a storage-quota-limited durable row in the space before demoting to Reader:
+	// demotion must hide PlanRequired (mapping to InFlight) while preserving Limited status and stats.
+	qColl, err := readerSDK2.db.Collection(ctx, status.QueueCollection)
+	require.NoError(t, err)
+	limDoc := anyenc.MustParseJson(fmt.Sprintf(
+		`{"id":%q,"kind":%q,"sp":%q,"fid":%q,"att":1,"next":%d,"lastErr":"storage limit exceeded","lim":true}`,
+		status.KindDurable+"/"+shared.Id()+"/"+fileInfo.FileId,
+		status.KindDurable,
+		shared.Id(),
+		fileInfo.FileId,
+		time.Now().Add(time.Hour).Unix(),
+	))
+	require.NoError(t, qColl.UpsertOne(ctx, limDoc))
 
 	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Receipt: ownerGrant, Enforced: true})
 	require.NoError(t, shared.ACL().ChangePermissions(ctx, []space.PermissionChange{{
@@ -1540,9 +1556,13 @@ func TestAccountGrants_ReaderBootOwnRoleAndFileRetry(t *testing.T) {
 		st, sErr := readerSpace2.Files().Status(ctx, writerFile.FileId)
 		return sErr == nil && st.State == space.FileStateInFlight
 	}, 5*time.Second, 20*time.Millisecond, "demoted writer must see InFlight rather than PlanRequired")
+	limSt, err := readerSpace2.Files().Status(ctx, fileInfo.FileId)
+	require.NoError(t, err)
+	assert.Equal(t, space.FileStateLimited, limSt.State, "demoted writer must still see FileStateLimited on quota-parked file")
 	demotedStats, err := readerSpace2.Files().Stats(ctx)
 	require.NoError(t, err)
 	assert.Zero(t, demotedStats.PlanRequired)
+	assert.Equal(t, 1, demotedStats.Limited)
 
 	jobBeforeRetry, hasJob, err := readerSDK2.filesQueue.Get(ctx, status.KindDurable, shared.Id(), writerFile.FileId)
 	require.NoError(t, err)

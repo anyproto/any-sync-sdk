@@ -451,10 +451,11 @@ func (f *filesAPI) SubscribeStatus(cb func(space.FileStatus)) (unsubscribe func(
 // Stats aggregates this space's durability counts. See space.Files.
 func (f *filesAPI) Stats(ctx context.Context) (space.FileStats, error) {
 	var stats space.FileStats
+	canWriteSpace := f.s.canWrite(ctx)
 	canWriteFile := f.s.app.CanWrite(authproto.Permission_FileWrite, f.s.id)
 	limited := map[string]bool{}
 	planReq := map[string]bool{}
-	if q := f.s.parent.fqueue; q != nil && f.s.canWrite(ctx) {
+	if q := f.s.parent.fqueue; q != nil {
 		jobs, err := q.ListSpace(ctx, f.s.id)
 		if err != nil {
 			return space.FileStats{}, err
@@ -464,10 +465,10 @@ func (f *filesAPI) Stats(ctx context.Context) (space.FileStats, error) {
 				continue
 			}
 			switch {
-			case j.PlanRequired || (!j.Limited && !canWriteFile):
-				planReq[j.FileId] = true
 			case j.Limited:
 				limited[j.FileId] = true
+			case canWriteSpace && (j.PlanRequired || !canWriteFile):
+				planReq[j.FileId] = true
 			}
 		}
 	}

@@ -1622,7 +1622,7 @@ func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since 
 		a.ParkedTreeCount(spaceId) > 0 ||
 		a.SyncingTreeCount(spaceId) > 0 ||
 		a.CanWrite(authproto.Permission_SyncWrite, spaceId) ||
-		a.hasRecordedPeerRound(spaceId) ||
+		a.hasRecordedNodeRound(spaceId) ||
 		a.nodes == nil {
 		return false
 	}
@@ -1659,17 +1659,11 @@ func (a *App) hasDirectReadPeer(spaceId string, since time.Time, st space.SpaceS
 	})
 }
 
-func (a *App) hasRecordedPeerRound(spaceId string) bool {
+func (a *App) hasRecordedNodeRound(spaceId string) bool {
 	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
-		if p.LastSyncAt.IsZero() || p.LastErr != "" {
-			return false
-		}
-		if a.nodeConf == nil || slices.Contains(a.nodeConf.NodeIds(spaceId), p.PeerId) {
-			return true
-		}
-		return a.peerStore != nil &&
-			(slices.Contains(a.peerStore.LocalPeerIds(spaceId), p.PeerId) ||
-				slices.Contains(a.peerStore.GlobalPeerIds(spaceId), p.PeerId))
+		return !p.LastSyncAt.IsZero() &&
+			p.LastErr == "" &&
+			(a.nodeConf == nil || slices.Contains(a.nodeConf.NodeIds(spaceId), p.PeerId))
 	})
 }
 

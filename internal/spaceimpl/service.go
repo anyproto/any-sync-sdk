@@ -973,21 +973,19 @@ func (s *Service) ensureAclMirror(spaceId string, acl list.AclList, live func() 
 		return
 	}
 	s.mu.Lock()
-	_, dup := s.aclMirrorWatchers[spaceId]
-	s.mu.Unlock()
-	if dup {
+	if s.closing || s.offloading[spaceId] != nil || !live() {
+		s.mu.Unlock()
+		return
+	}
+	if _, dup := s.aclMirrorWatchers[spaceId]; dup {
+		s.mu.Unlock()
 		return
 	}
 	w := newAclMirrorWatcher(s, spaceId)
-	s.mu.Lock()
-	if _, raced := s.aclMirrorWatchers[spaceId]; raced {
-		s.mu.Unlock()
-		w.stop()
-		return
-	}
 	s.aclMirrorWatchers[spaceId] = w
 	s.watchers.register(w)
 	s.mu.Unlock()
+	w.start()
 	var mux *aclKickMux
 	if acl != nil {
 		mux = s.aclKickFanout(spaceId, acl)
@@ -1001,11 +999,13 @@ func (s *Service) ensureAclMirror(spaceId string, acl list.AclList, live func() 
 		w.kick()
 	}
 	s.mu.Lock()
-	if live() {
+	if !s.closing && s.offloading[spaceId] == nil && live() {
 		s.mu.Unlock()
 		return
 	}
-	delete(s.aclMirrorWatchers, spaceId)
+	if s.aclMirrorWatchers[spaceId] == w {
+		delete(s.aclMirrorWatchers, spaceId)
+	}
 	s.mu.Unlock()
 	if mux != nil {
 		mux.remove(w)

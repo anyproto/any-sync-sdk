@@ -338,6 +338,9 @@ func (m *spacePeerManager) Close(_ context.Context) error {
 	if m.onClose != nil {
 		m.onClose()
 	}
+	if m.provider != nil {
+		m.provider.clearDirectPeerUsed(m.spaceId)
+	}
 	m.globalMu.Lock()
 	if m.coalesceTimer != nil {
 		m.coalesceTimer.Stop()

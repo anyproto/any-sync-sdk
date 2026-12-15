@@ -166,17 +166,19 @@ type grantsTreeUpdate struct {
 type grantsLiveNode struct {
 	coordinatorproto.DRPCCoordinatorUnimplementedServer
 
-	auth         anyauth.AuthService
-	pool         pool.Pool
-	netKey       crypto.PrivKey
-	nodeConf     string
-	forceDenyAcl atomic.Bool
-	aclCalls     atomic.Int64
-	mu           sync.Mutex
-	receipt      *coordinatorproto.GetSyncReceiptResponse
-	spaces       map[string]*spacesyncproto.SpacePayload
-	aclRecords   map[string][]*consensusproto.RawRecordWithId
-	trees        map[string]map[string]*grantsLiveTree
+	auth           anyauth.AuthService
+	pool           pool.Pool
+	netKey         crypto.PrivKey
+	nodeConf       string
+	forceDenyAcl   atomic.Bool
+	aclCalls       atomic.Int64
+	holdObjectPull atomic.Pointer[chan struct{}]
+	pullStarted    atomic.Pointer[chan struct{}]
+	mu             sync.Mutex
+	receipt        *coordinatorproto.GetSyncReceiptResponse
+	spaces         map[string]*spacesyncproto.SpacePayload
+	aclRecords     map[string][]*consensusproto.RawRecordWithId
+	trees          map[string]map[string]*grantsLiveTree
 }
 
 func (n *grantsLiveNode) Name() string { return "test.grantsLiveNode" }
@@ -204,30 +206,52 @@ func (n *grantsLiveNode) upsertTree(u grantsTreeUpdate) bool {
 		n.trees[u.spaceId] = map[string]*grantsLiveTree{}
 	}
 	tr := n.trees[u.spaceId][u.objectId]
-	if tr == nil {
-		tr = &grantsLiveTree{}
-		n.trees[u.spaceId][u.objectId] = tr
+	root := u.root
+	var existing []*treechangeproto.RawTreeChangeWithId
+	if tr != nil {
+		if tr.root != nil {
+			root = tr.root
+		}
+		existing = tr.changes
 	}
-	if tr.root == nil && u.root != nil {
-		tr.root = u.root
+	merged := slices.Clone(existing)
+	have := make(map[string]struct{}, len(existing)+len(u.changes)+1)
+	if root != nil {
+		have[root.Id] = struct{}{}
 	}
-	have := make(map[string]struct{}, len(tr.changes)+1)
-	if tr.root != nil {
-		have[tr.root.Id] = struct{}{}
-	}
-	for _, ch := range tr.changes {
+	for _, ch := range merged {
 		have[ch.Id] = struct{}{}
 	}
-	if tr.root != nil && len(tr.changes) == 0 {
-		tr.changes = append(tr.changes, tr.root)
+	if root != nil && len(merged) == 0 {
+		merged = append(merged, root)
 	}
 	for _, ch := range u.changes {
 		if ch == nil {
 			continue
 		}
 		if _, exists := have[ch.Id]; !exists {
-			tr.changes = append(tr.changes, ch)
+			merged = append(merged, ch)
 			have[ch.Id] = struct{}{}
+		}
+	}
+	parents := make(map[string]struct{}, len(merged))
+	for _, ch := range merged {
+		if ch == nil || (root != nil && ch.Id == root.Id) {
+			continue
+		}
+		var raw treechangeproto.RawTreeChange
+		if err := raw.UnmarshalVT(ch.GetRawChange()); err != nil {
+			return false
+		}
+		var tc treechangeproto.TreeChange
+		if err := tc.UnmarshalVT(raw.GetPayload()); err != nil {
+			return false
+		}
+		for _, pid := range tc.GetTreeHeadIds() {
+			if _, ok := have[pid]; !ok {
+				return false
+			}
+			parents[pid] = struct{}{}
 		}
 	}
 	for _, h := range u.heads {
@@ -235,7 +259,24 @@ func (n *grantsLiveNode) upsertTree(u grantsTreeUpdate) bool {
 			return false
 		}
 	}
-	if len(u.heads) > 0 {
+	leaves := make([]string, 0, len(u.heads)+1)
+	for _, ch := range merged {
+		if ch == nil {
+			continue
+		}
+		if _, isParent := parents[ch.Id]; !isParent {
+			leaves = append(leaves, ch.Id)
+		}
+	}
+	if tr == nil {
+		tr = &grantsLiveTree{}
+		n.trees[u.spaceId][u.objectId] = tr
+	}
+	tr.root = root
+	tr.changes = merged
+	if len(leaves) > 0 {
+		tr.heads = leaves
+	} else if len(u.heads) > 0 {
 		tr.heads = slices.Clone(u.heads)
 	}
 	return true
@@ -439,6 +480,19 @@ func (s *grantsLiveSyncServer) ObjectSyncStream(stream spacesyncproto.DRPCSpaceS
 
 func (s *grantsLiveSyncServer) ObjectSyncRequestStream(msg *spacesyncproto.ObjectSyncMessage, stream spacesyncproto.DRPCSpaceSync_ObjectSyncRequestStreamStream) error {
 	n := s.node
+	if started := n.pullStarted.Load(); started != nil {
+		select {
+		case *started <- struct{}{}:
+		default:
+		}
+	}
+	if hold := n.holdObjectPull.Load(); hold != nil {
+		select {
+		case <-*hold:
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		}
+	}
 	n.mu.Lock()
 	spaceTrees := n.trees[msg.GetSpaceId()]
 	var tr *grantsLiveTree
@@ -452,15 +506,24 @@ func (s *grantsLiveSyncServer) ObjectSyncRequestStream(msg *spacesyncproto.Objec
 		}
 	}
 	n.mu.Unlock()
-	if tr == nil || tr.root == nil {
-		return treechangeproto.ErrGetTree
-	}
 	var tsm treechangeproto.TreeSyncMessage
 	if err := tsm.UnmarshalVT(msg.GetPayload()); err != nil {
 		return err
 	}
 	req := tsm.GetContent().GetFullSyncRequest()
 	if req == nil {
+		return treechangeproto.ErrGetTree
+	}
+	if tr == nil || tr.root == nil {
+		if !req.GetProbe() && len(req.GetHeads()) > 0 && tsm.GetRootChange() != nil &&
+			n.auth.IsAllow(stream.Context(), anyauth.Action{SpaceId: msg.GetSpaceId(), Op: "ObjectSyncRequestStream", Perm: authproto.Permission_SyncWrite}) {
+			peerId, _ := peer.CtxPeerId(stream.Context())
+			n.pullTreeFromPeer(stream.Context(), peerId, grantsTreeUpdate{
+				spaceId:  msg.GetSpaceId(),
+				objectId: msg.GetObjectId(),
+				root:     tsm.GetRootChange(),
+			})
+		}
 		return treechangeproto.ErrGetTree
 	}
 	rsp := &treechangeproto.TreeFullSyncResponse{
@@ -814,10 +877,18 @@ func TestAccountGrants_LifecycleParkingResumeAndPersistence(t *testing.T) {
 
 	fetchesBefore := coord.fetchCount()
 	_ = org.SyncHeads(ctx)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, fetchesBefore, coord.fetchCount(), "programmatic SyncHeads must not bypass retryAfter")
+
 	err = sdk.Spaces().RetryPush(ctx, child.Id())
 	require.ErrorIs(t, err, space.ErrPlanRequired)
 	require.NoError(t, org.Files().Retry(ctx, fileInfo.FileId))
-	assert.Equal(t, fetchesBefore, coord.fetchCount(), "SyncHeads, RetryPush, and Files.Retry must not bypass retryAfter")
+	require.NoError(t, org.Files().Retry(ctx, fileInfo.FileId))
+	require.Eventually(t, func() bool {
+		return coord.fetchCount() == fetchesBefore+1
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, fetchesBefore+1, coord.fetchCount(), "manual retries allow at most one receipt check per minute")
 
 	_, err = org.ACL().CreateInvite(ctx)
 	require.ErrorIs(t, err, space.ErrPlanRequired)
@@ -1129,7 +1200,17 @@ func TestAccountGrants_WaitListAndWaitIndexSyncedWithoutGrant_AndRotationResume(
 	node.forceDenyAcl.Store(false)
 
 	// Device 2 (same account key, fresh device key + fresh dataDir) restores without a grant:
-	// WaitListSynced must not return until device 1's space list has actually been pulled and projected.
+	// hold ObjectSyncRequestStream until WaitListSynced has entered its first unsettled round,
+	// proving WaitListSynced waits for Existing tree reads to settle before returning.
+	holdPull := make(chan struct{})
+	pullStarted := make(chan struct{}, 1)
+	node.holdObjectPull.Store(&holdPull)
+	node.pullStarted.Store(&pullStarted)
+	defer func() {
+		node.holdObjectPull.Store(nil)
+		node.pullStarted.Store(nil)
+	}()
+
 	_, dev2Priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	acc1Dev2 := &grantsSeedProvider{account: acc1.account, device: dev2Priv, pubKey: acc1.pubKey}
@@ -1143,7 +1224,22 @@ func TestAccountGrants_WaitListAndWaitIndexSyncedWithoutGrant_AndRotationResume(
 
 	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer waitCancel()
-	require.NoError(t, sdk2.Spaces().WaitListSynced(waitCtx))
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- sdk2.Spaces().WaitListSynced(waitCtx)
+	}()
+	select {
+	case <-pullStarted:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "timed out waiting for device 2 to request techspace tree")
+	}
+	select {
+	case werr := <-waitDone:
+		require.FailNowf(t, "WaitListSynced returned while Existing tree pull was still held", "err=%v", werr)
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(holdPull)
+	require.NoError(t, <-waitDone)
 
 	infos, err := sdk2.Spaces().List(ctx)
 	require.NoError(t, err)
@@ -1207,11 +1303,38 @@ func TestAccountGrants_WaitListAndWaitIndexSynced_NeverGrantedAccount(t *testing
 		return g.Fetched && g.PlanRequired
 	}, 5*time.Second, 20*time.Millisecond)
 
+	// Without a grant and with the tech space absent on the sync node (and no P2P peers),
+	// WaitListSynced keeps waiting rather than reporting an unpushed account list as converged.
+	shortWaitCtx, shortWaitCancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer shortWaitCancel()
+	require.ErrorIs(t, sdk.Spaces().WaitListSynced(shortWaitCtx), context.DeadlineExceeded)
+
+	// WaitIndexSynced on an unseeded 1-1 space (which never seeds spaceIndex metadata locally)
+	// returns cleanly once every responsible node confirms ErrSpaceMissing.
+	peerAcc, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	oneToOne, err := sdk.Spaces().OneToOne(ctx, peerAcc.SignKey.GetPublic().Account())
+	require.NoError(t, err)
 	waitCtx, waitCancel := context.WithTimeout(ctx, 4*time.Second)
 	defer waitCancel()
-	require.NoError(t, sdk.Spaces().WaitListSynced(waitCtx))
+	require.NoError(t, oneToOne.WaitIndexSynced(waitCtx))
 
-	derived, err := sdk.Spaces().Derive(ctx, space.DeriveRequest{Seed: []byte("never-pushed-derived")})
+	// Once a grant arrives, WaitListSynced pushes the tech space and converges.
+	nowUnix := uint64(time.Now().Unix())
+	grantRaw, err := anyauth.IssueReceipt(node.netKey, anyauth.ReceiptParams{
+		Account:    acc.pubKey,
+		IssuedAt:   nowUnix,
+		ValidUntil: nowUnix + 3600,
+		Grants: []*authproto.Grant{{
+			Perms:      []authproto.Permission{authproto.Permission_SyncWrite},
+			ValidUntil: nowUnix + 3600,
+			Scope:      &authproto.Grant_AllSpaces{AllSpaces: true},
+		}},
+	})
 	require.NoError(t, err)
-	require.NoError(t, derived.WaitIndexSynced(waitCtx))
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Receipt: grantRaw, Enforced: true})
+	sdk.Account().ExpectGrants()
+	grantWaitCtx, grantWaitCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer grantWaitCancel()
+	require.NoError(t, sdk.Spaces().WaitListSynced(grantWaitCtx))
 }

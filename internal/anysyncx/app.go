@@ -163,6 +163,9 @@ type App struct {
 	authPrevDefault   bool
 	authPrevSpaces    map[string]bool
 	authResumePending map[string]commonspace.Space
+
+	lastCoordDeniedRefresh atomic.Int64
+	lastManualAuthRefresh  atomic.Int64
 }
 
 // componentWrap, when set, may replace the coordinator client, the node
@@ -647,18 +650,35 @@ func (a *App) AuthRefresh() {
 	}
 }
 
-// NoteCoordinatorGrantDenied triggers a receipt refresh only when the
-// local receipt snapshot still considered spaceId writable, avoiding
-// forced coordinator fetches while retryAfter is active.
+const (
+	coordDeniedRefreshMinInterval = time.Minute
+	manualAuthRefreshMinInterval  = time.Minute
+)
+
+// NoteCoordinatorGrantDenied triggers a receipt refresh when the local
+// receipt snapshot still considered spaceId writable, debounced so repeated
+// coordinator denials against a still-live receipt do not force a fetch per
+// space push or profile retry.
 func (a *App) NoteCoordinatorGrantDenied(spaceId string) {
-	if a.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+	if a.CanWrite(authproto.Permission_SyncWrite, spaceId) &&
+		tryEvery(&a.lastCoordDeniedRefresh, coordDeniedRefreshMinInterval) {
+		a.AuthRefresh()
+	}
+}
+
+// RefreshAuthOnManualAction triggers a receipt refresh on an explicit
+// user-initiated retry when spaceId is currently write-gated, bounded by a
+// one-minute floor so repeated retries do not hammer the coordinator.
+func (a *App) RefreshAuthOnManualAction(perm authproto.Permission, spaceId string) {
+	if !a.CanWrite(perm, spaceId) &&
+		tryEvery(&a.lastManualAuthRefresh, manualAuthRefreshMinInterval) {
 		a.AuthRefresh()
 	}
 }
 
 // HasExpiredAuthReceipt reports whether an enforced receipt is held and
-// every grant in it has expired according to the receipt client's
-// clock-offset-adjusted view.
+// every grant in it has expired according to both the receipt's timestamps
+// and the receipt client's clock-offset-adjusted view.
 func (a *App) HasExpiredAuthReceipt() bool {
 	if a.auth == nil {
 		return false
@@ -675,7 +695,21 @@ func (a *App) HasExpiredAuthReceipt() bool {
 	if err := payload.UnmarshalVT(signed.GetPayload()); err != nil {
 		return false
 	}
+	if len(payload.GetGrants()) == 0 {
+		return false
+	}
+	now := uint64(time.Now().Unix())
 	for _, g := range payload.GetGrants() {
+		end := g.GetValidUntil()
+		if payload.GetValidUntil() > 0 && (end == 0 || payload.GetValidUntil() < end) {
+			end = payload.GetValidUntil()
+		}
+		if st.ValidUntil > 0 && (end == 0 || st.ValidUntil < end) {
+			end = st.ValidUntil
+		}
+		if end > now {
+			return false
+		}
 		var spaceIds []string
 		if g.GetAllSpaces() {
 			spaceIds = []string{""}
@@ -690,7 +724,7 @@ func (a *App) HasExpiredAuthReceipt() bool {
 			}
 		}
 	}
-	return len(payload.GetGrants()) > 0
+	return true
 }
 
 // AuthExpectGrants starts post-purchase polling for newly issued grants.
@@ -1294,7 +1328,7 @@ func (a *App) ReadConvergedSince(spaceId string, since time.Time) bool {
 	if st.State == space.SyncStateOffline || st.State == space.SyncStateError {
 		return false
 	}
-	if since.IsZero() && a.CanWrite(authproto.Permission_SyncWrite, spaceId) && a.syncStatus.Converged(spaceId) {
+	if a.CanWrite(authproto.Permission_SyncWrite, spaceId) && a.syncStatus.Converged(spaceId) {
 		return true
 	}
 	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
@@ -1323,11 +1357,20 @@ func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since 
 		a.ParkedTreeCount(spaceId) > 0 ||
 		a.SyncingTreeCount(spaceId) > 0 ||
 		a.CanWrite(authproto.Permission_SyncWrite, spaceId) ||
+		a.hasResponsibleNodeRound(spaceId) ||
 		a.nodes == nil {
 		return false
 	}
 	_, err := a.nodes.SpaceHeader(ctx, spaceId)
 	return errors.Is(err, spacesyncproto.ErrSpaceMissing)
+}
+
+func (a *App) hasResponsibleNodeRound(spaceId string) bool {
+	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
+		return !p.LastSyncAt.IsZero() &&
+			p.LastErr == "" &&
+			(a.nodeConf == nil || slices.Contains(a.nodeConf.NodeIds(spaceId), p.PeerId))
+	})
 }
 
 func (a *App) isLiveResponsiblePeer(spaceId, peerId string) bool {

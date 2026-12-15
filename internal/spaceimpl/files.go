@@ -526,6 +526,7 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	if err != nil {
 		return err
 	}
+	f.s.parent.app.RefreshAuthOnManualAction(authproto.Permission_FileWrite, f.s.id)
 	kickedDurable, err := q.KickJob(ctx, status.KindDurable, f.s.id, fileId)
 	if err != nil {
 		return err
@@ -544,7 +545,7 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	}
 	info, err := f.s.parent.filesStore().Info(ctx, f.s.id, root)
 	if err != nil || info.State != filestore.StateComplete {
-		return nil // nothing local to upload; SYN-24 P2P may change this
+		return nil // nothing local to upload
 	}
 	return q.Enqueue(ctx, status.KindDurable, f.s.id, fileId)
 }

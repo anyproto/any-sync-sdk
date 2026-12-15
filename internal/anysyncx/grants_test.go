@@ -160,10 +160,14 @@ func (s *fakeResumeSpace) SyncHeads(ctx context.Context) error {
 
 type stubSpacePullNode struct {
 	NodeClient
-	err error
+	calls *atomic.Int64
+	err   error
 }
 
 func (n stubSpacePullNode) SpaceHeader(context.Context, string) (*spacesyncproto.RawSpaceHeaderWithId, error) {
+	if n.calls != nil {
+		n.calls.Add(1)
+	}
 	return nil, n.err
 }
 
@@ -732,6 +736,46 @@ func TestStreamHandler_MaybeRefreshAuth_RespectsRetryAfterUntilReceiptExpires(t 
 	assert.Equal(t, 1, ac.refreshCount())
 	sh.maybeRefreshAuth()
 	assert.Equal(t, 1, ac.refreshCount(), "second reconnect inside debounce window must not double-fetch")
+
+	// A per-space grant that is still unexpired (ValidUntil > now) but node-denied (CanWrite == false)
+	// is NOT an expired receipt and must not force reconnect refreshes.
+	perSpaceReceipt, err := anyauth.IssueReceipt(netKey, anyauth.ReceiptParams{
+		Account:    acc.SignKey.GetPublic(),
+		IssuedAt:   futureValidUntil - 3600,
+		ValidUntil: futureValidUntil,
+		Grants: []*authproto.Grant{{
+			Perms:      []authproto.Permission{authproto.Permission_SyncWrite},
+			ValidUntil: futureValidUntil,
+			Scope:      &authproto.Grant_Spaces{Spaces: &authproto.SpaceList{SpaceIds: []string{"space-denied"}}},
+		}},
+	})
+	require.NoError(t, err)
+	ac.setStateAndNotify(false, map[string]bool{"space-denied": false}, authclient.State{
+		Receipt:    perSpaceReceipt,
+		ValidUntil: futureValidUntil,
+		Enforced:   true,
+		Fetched:    true,
+	})
+	assert.False(t, app.HasExpiredAuthReceipt(), "node-denied per-space grant with live ValidUntil must not read as expired")
+}
+
+func TestApp_NoteCoordinatorGrantDeniedAndManualAction_Debounce(t *testing.T) {
+	ac := &fakeAuthClient{writable: true}
+	a := &App{auth: ac, localOnly: newLocalOnlySpaces()}
+
+	a.NoteCoordinatorGrantDenied("space-1")
+	a.NoteCoordinatorGrantDenied("space-2")
+	assert.Equal(t, 1, ac.refreshCount(), "repeated coordinator denials while writable must debounce")
+
+	// While writable, manual retry does not force a receipt refresh.
+	a.RefreshAuthOnManualAction(authproto.Permission_FileWrite, "space-1")
+	assert.Equal(t, 1, ac.refreshCount())
+
+	// Once gated, the first manual retry refreshes immediately and subsequent calls within a minute debounce.
+	ac.setStateAndNotify(false, nil, authclient.State{Enforced: true, Fetched: true})
+	a.RefreshAuthOnManualAction(authproto.Permission_FileWrite, "space-1")
+	a.RefreshAuthOnManualAction(authproto.Permission_SyncWrite, "space-1")
+	assert.Equal(t, 2, ac.refreshCount())
 }
 
 func TestAuthObserver_ResumesOnlySpacesThatGainedWritabilityAndNeverBlocksObserver(t *testing.T) {
@@ -813,12 +857,13 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 	innerApp := new(app.App)
 	innerApp.Register(pl)
 
+	var headerCalls atomic.Int64
 	a := &App{
 		a:          innerApp,
 		auth:       &fakeAuthClient{writable: false},
 		nodeConf:   &fakeNodeConf{nodeIds: []string{"node-1"}},
 		peerStore:  ps,
-		nodes:      stubSpacePullNode{err: spacesyncproto.ErrSpaceMissing},
+		nodes:      stubSpacePullNode{calls: &headerCalls, err: spacesyncproto.ErrSpaceMissing},
 		syncStatus: svc,
 		syncers:    map[string]*treeSyncerAdapter{"space-1": ts},
 		localOnly:  newLocalOnlySpaces(),
@@ -829,6 +874,7 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 	// When no round reached the tree syncer because every responsible node lacks the space,
 	// ReadConvergedOrMissing returns true via SpaceHeader == ErrSpaceMissing (unless direct peers exist).
 	assert.True(t, a.ReadConvergedOrMissing(context.Background(), "space-1", now))
+	assert.Equal(t, int64(1), headerCalls.Load())
 	peerCounts = func(string) (int, int, int) { return 1, 1, 0 }
 	assert.False(t, a.ReadConvergedOrMissing(context.Background(), "space-1", now), "connected direct peer requires a real converged round")
 	peerCounts = func(string) (int, int, int) { return 1, 0, 0 }
@@ -839,12 +885,16 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 	svc.For("space-1").BulkSyncedFromPeer("node-1")
 	require.True(t, svc.Converged("space-1"))
 
-	// A gated round that still has Existing or Missing trees in flight is NOT read-settled yet.
+	// A gated round that still has Existing or Missing trees in flight is NOT read-settled yet,
+	// and ReadConvergedOrMissing must NOT call SpaceHeader once a responsible node has answered a round.
+	beforeUnsettledCalls := headerCalls.Load()
 	require.NoError(t, ts.SyncGated(context.Background(), fakePeer{id: "node-1"}, treesyncer.GatedRound{
 		Existing: []string{"unread-tree"},
 	}))
 	assert.False(t, a.ReadConverged("space-1"), "queued Existing read must not report early convergence even when tracker.Converged is true")
 	assert.False(t, a.ReadConvergedSince("space-1", now))
+	assert.False(t, a.ReadConvergedOrMissing(context.Background(), "space-1", now))
+	assert.Equal(t, beforeUnsettledCalls, headerCalls.Load(), "recorded round from responsible node proves space exists without SpaceHeader pull")
 
 	// A non-responsible peer row does not satisfy isLiveResponsiblePeer.
 	require.NoError(t, ts.SyncGated(context.Background(), fakePeer{id: "stranger"}, treesyncer.GatedRound{}))

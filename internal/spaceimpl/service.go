@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -204,6 +205,7 @@ type Service struct {
 	// `push` + `ownRole` fields. Same sticky Service-level-singleton
 	// lifecycle as the watchers above.
 	aclMirrorWatchers map[string]*aclMirrorWatcher
+	planWakeSeq       atomic.Uint64
 
 	// aclMuxes fans each space's single syncacl AclUpdater slot out to
 	// its subscribers (member + ACL mirror watchers) — see aclkick.go.
@@ -1028,6 +1030,38 @@ func (s *Service) StartAclMirror(ctx context.Context, spaceId string) {
 		_, live := s.stores[spaceId]
 		return live
 	})
+}
+
+// MirrorOwnRole writes cur.Id's current ACL role onto its tech-space row
+// when the space is loaded and cur.OwnRole differs, without starting a
+// persistent watcher.
+func (s *Service) MirrorOwnRole(ctx context.Context, cur techspace.SpaceIndexRecord) {
+	if s.tsp == nil || s.app == nil {
+		return
+	}
+	handle, ok := s.app.PickSpace(ctx, cur.Id)
+	if !ok {
+		return
+	}
+	acl := handle.Inner().Acl()
+	if acl == nil {
+		return
+	}
+	acl.RLock()
+	state := acl.AclState()
+	role := fromAclPermissions(state.Permissions(state.Identity()))
+	acl.RUnlock()
+	if cur.OwnRole == role {
+		return
+	}
+	if _, err := s.tsp.SetOwnRole(ctx, cur.Id, role); err != nil {
+		aclMirrorLog.Warn("mirror own role write failed", zap.String("spaceId", cur.Id), zap.Error(err))
+		return
+	}
+	if s.app.SyncStatus() != nil {
+		s.app.SyncStatus().Refresh(cur.Id)
+		s.app.SyncStatus().PresenceChanged()
+	}
 }
 
 // spaceIndexTreeId is the id of spaceId's derived spaceIndex tree, a

@@ -674,3 +674,100 @@ func TestQueue_WakePlanRequired_NotifiesBackedOffJobsOnLapseAndGrantArrival(t *t
 		return err == nil && !ok
 	})
 }
+
+func TestQueue_WakePlanRequired_EnqueueBeforeWakeDoesNotHideTransition(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu       sync.Mutex
+		writable = false
+	)
+	canWrite := func(string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return writable
+	}
+
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "q.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	q, err := NewQueue(ctx, db, func(context.Context, Job) error {
+		if !canWrite("") {
+			return ErrPlanRequired
+		}
+		return nil
+	}, nil)
+	require.NoError(t, err)
+	q.SetCanWriteFn(canWrite)
+	q.Run()
+	t.Cleanup(q.Close)
+
+	// File A is scheduled delayed (takeover stagger) while the space is non-writable (PlanRequired == false, NextAt in future).
+	require.NoError(t, q.EnqueueDelayed(ctx, KindDurable, "sp1", "file-a", time.Hour))
+
+	// Grant arrives, and File B is enqueued in the SAME space BEFORE WakePlanRequired runs.
+	mu.Lock()
+	writable = true
+	mu.Unlock()
+	require.NoError(t, q.Enqueue(ctx, KindDurable, "sp1", "file-b"))
+
+	// WakePlanRequired must still detect false -> true for sp1 and wake File A immediately.
+	q.WakePlanRequired(canWrite)
+	waitFor(t, func() bool {
+		_, okA, errA := q.Get(ctx, KindDurable, "sp1", "file-a")
+		_, okB, errB := q.Get(ctx, KindDurable, "sp1", "file-b")
+		return errA == nil && !okA && errB == nil && !okB
+	})
+}
+
+func TestQueue_WakePlanRequired_RacesInFlightPlanRequiredSettlement(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu       sync.Mutex
+		writable = false
+	)
+	canWrite := func(string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return writable
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "q.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	q, err := NewQueue(ctx, db, func(_ context.Context, _ Job) error {
+		if !canWrite("") {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+			return ErrPlanRequired
+		}
+		return nil
+	}, nil)
+	require.NoError(t, err)
+	q.SetCanWriteFn(canWrite)
+	q.Run()
+	t.Cleanup(q.Close)
+
+	require.NoError(t, q.Enqueue(ctx, KindDurable, "sp1", "f-race"))
+	<-entered
+
+	// Grant arrives and WakePlanRequired completes BEFORE the failing attempt settles PlanRequired=true.
+	mu.Lock()
+	writable = true
+	mu.Unlock()
+	q.WakePlanRequired(canWrite)
+	close(release)
+
+	// Settlement must notice the concurrent grant wake and re-run immediately instead of parking for planReqBackoff.
+	waitFor(t, func() bool {
+		_, ok, gerr := q.Get(ctx, KindDurable, "sp1", "f-race")
+		return gerr == nil && !ok
+	})
+}

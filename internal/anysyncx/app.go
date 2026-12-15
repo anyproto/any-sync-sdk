@@ -677,8 +677,8 @@ func (a *App) RefreshAuthOnManualAction(perm authproto.Permission, spaceId strin
 }
 
 // HasExpiredAuthReceipt reports whether an enforced receipt is held and
-// every grant in it has expired according to both the receipt's timestamps
-// and the receipt client's clock-offset-adjusted view.
+// has expired (or every grant in it has expired) according to both the
+// receipt's timestamps and the receipt client's clock-offset-adjusted view.
 func (a *App) HasExpiredAuthReceipt() bool {
 	if a.auth == nil {
 		return false
@@ -695,10 +695,17 @@ func (a *App) HasExpiredAuthReceipt() bool {
 	if err := payload.UnmarshalVT(signed.GetPayload()); err != nil {
 		return false
 	}
-	if len(payload.GetGrants()) == 0 {
-		return false
-	}
 	now := uint64(time.Now().Unix())
+	if len(payload.GetGrants()) == 0 {
+		end := payload.GetValidUntil()
+		if st.ValidUntil > 0 && (end == 0 || st.ValidUntil < end) {
+			end = st.ValidUntil
+		}
+		return end > 0 &&
+			end <= now &&
+			!a.auth.CanWrite(authproto.Permission_SyncWrite, "") &&
+			!a.auth.CanWrite(authproto.Permission_FileWrite, "")
+	}
 	for _, g := range payload.GetGrants() {
 		end := g.GetValidUntil()
 		if payload.GetValidUntil() > 0 && (end == 0 || payload.GetValidUntil() < end) {
@@ -845,20 +852,19 @@ func (a *App) handleAuthChange() {
 		a.syncStatus.RefreshAll()
 		a.syncStatus.PresenceChanged()
 	}
+	a.enqueueNewlyWritableSpaces()
 	if fn := a.onAuthWake.Load(); fn != nil {
 		(*fn)()
 	}
-	a.enqueueNewlyWritableSpaces()
 }
 
 func (a *App) enqueueNewlyWritableSpaces() {
 	if a.sync == nil {
 		return
 	}
+	a.authMu.Lock()
 	spaces := a.sync.snapshotSpaces()
 	nowDefault := a.CanWrite(authproto.Permission_SyncWrite, "")
-
-	a.authMu.Lock()
 	if a.authPrevSpaces == nil {
 		a.authPrevSpaces = make(map[string]bool, len(spaces))
 	}
@@ -919,7 +925,15 @@ func (a *App) runPendingAuthResumes(ctx context.Context) {
 		a.authMu.Unlock()
 
 		batch = slices.DeleteFunc(batch, func(sp commonspace.Space) bool {
-			return a.IsLocalOnly(sp.Id()) || !a.CanWrite(authproto.Permission_SyncWrite, sp.Id())
+			if a.IsLocalOnly(sp.Id()) || !a.CanWrite(authproto.Permission_SyncWrite, sp.Id()) {
+				return true
+			}
+			if a.sync != nil {
+				if _, err := a.sync.getSpace(sp.Id()); err != nil {
+					return true
+				}
+			}
+			return false
 		})
 		if len(batch) == 0 {
 			continue
@@ -1321,15 +1335,15 @@ func (a *App) ReadConverged(spaceId string) bool {
 // with a currently connected responsible peer via a settled read round
 // completed at or after since when non-zero.
 func (a *App) ReadConvergedSince(spaceId string, since time.Time) bool {
-	if a.ParkedTreeCount(spaceId) > 0 || a.SyncingTreeCount(spaceId) > 0 {
-		return false
-	}
 	st := a.syncStatus.Status(spaceId)
 	if st.State == space.SyncStateOffline || st.State == space.SyncStateError {
 		return false
 	}
 	if a.CanWrite(authproto.Permission_SyncWrite, spaceId) && a.syncStatus.Converged(spaceId) {
 		return true
+	}
+	if a.ParkedTreeCount(spaceId) > 0 || a.SyncingTreeCount(spaceId) > 0 {
+		return false
 	}
 	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
 		return p.ReadSettled &&
@@ -1344,7 +1358,7 @@ func (a *App) ReadConvergedSince(spaceId string, since time.Time) bool {
 // ReadConvergedOrMissing reports whether spaceId has either completed a
 // settled read round at or after since, or is confirmed absent on every
 // responsible sync node while outbound sync-node writes are gated and
-// no direct peers are connected for the space.
+// no responsible direct peers are connected for the space.
 func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since time.Time) bool {
 	if a.ReadConvergedSince(spaceId, since) {
 		return true
@@ -1353,7 +1367,7 @@ func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since 
 	if st.State == space.SyncStateOffline ||
 		st.State == space.SyncStateError ||
 		st.NetworkPeers == 0 ||
-		st.LocalPeers+st.GlobalPeers > 0 ||
+		a.hasDirectReadPeer(spaceId, st) ||
 		a.ParkedTreeCount(spaceId) > 0 ||
 		a.SyncingTreeCount(spaceId) > 0 ||
 		a.CanWrite(authproto.Permission_SyncWrite, spaceId) ||
@@ -1363,6 +1377,32 @@ func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since 
 	}
 	_, err := a.nodes.SpaceHeader(ctx, spaceId)
 	return errors.Is(err, spacesyncproto.ErrSpaceMissing)
+}
+
+func (a *App) hasDirectReadPeer(spaceId string, st space.SpaceSyncStatus) bool {
+	if st.LocalPeers > 0 {
+		return true
+	}
+	if st.GlobalPeers == 0 || (a.peerManagers != nil && a.peerManagers.globalPeers == nil) {
+		return false
+	}
+	if a.peerStore == nil || a.a == nil {
+		return true
+	}
+	pl, ok := a.a.Component(pool.CName).(pool.Pool)
+	if !ok {
+		return true
+	}
+	ownOnly := a.streamPool == nil || len(a.streamPool.Streams(nodeStreamTag)) > 0
+	var ids []string
+	if ownOnly {
+		ids = a.peerStore.OwnGlobalPeerIds(spaceId)
+	} else {
+		ids = a.peerStore.GlobalPeerIds(spaceId)
+	}
+	return slices.ContainsFunc(ids, func(id string) bool {
+		return pickNow(pl, id)
+	})
 }
 
 func (a *App) hasResponsibleNodeRound(spaceId string) bool {
@@ -1589,8 +1629,14 @@ func loadAccountKeys(ctx context.Context, p auth.Provider) (*accountdata.Account
 // quiet "imported and not used" if accountservice changes.
 var _ = accountservice.CName
 
+var monoEpoch = time.Now()
+
+func monoNow() int64 {
+	return max(int64(time.Since(monoEpoch))+1, 1)
+}
+
 func tryEvery(last *atomic.Int64, interval time.Duration) bool {
-	now := time.Now().UnixNano()
+	now := monoNow()
 	for {
 		prev := last.Load()
 		if prev != 0 && now-prev < int64(interval) {

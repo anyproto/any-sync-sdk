@@ -81,10 +81,7 @@ func newPeerManagerProvider(localOnly *localOnlySpaces, localPeers localPeerSour
 // asks the newcomer for pushes without waiting for the next cadence.
 func (p *peerManagerProvider) wakeGlobalAsks() {
 	p.managersMu.Lock()
-	managers := make([]*spacePeerManager, 0, len(p.managers))
-	for m := range p.managers {
-		managers = append(managers, m)
-	}
+	managers := slices.Collect(maps.Keys(p.managers))
 	p.managersMu.Unlock()
 	for _, m := range managers {
 		m.wakeGlobalAsk()
@@ -101,14 +98,14 @@ func (p *peerManagerProvider) noteWritabilityChanged() {
 }
 
 func (p *peerManagerProvider) track(m *spacePeerManager) {
-	p.managersMu.Lock()
-	p.managers[m] = struct{}{}
-	p.managersMu.Unlock()
 	m.onClose = func() {
 		p.managersMu.Lock()
 		delete(p.managers, m)
 		p.managersMu.Unlock()
 	}
+	p.managersMu.Lock()
+	p.managers[m] = struct{}{}
+	p.managersMu.Unlock()
 }
 
 func (p *peerManagerProvider) Init(_ *app.App) error { return nil }
@@ -120,14 +117,12 @@ func (p *peerManagerProvider) NewPeerManager(_ context.Context, spaceId string) 
 	}
 	m := &spacePeerManager{
 		spaceId:      spaceId,
+		provider:     p,
 		localPeers:   p.localPeers,
 		globalPeers:  p.globalPeers,
 		globalFanout: p.globalFanout,
 		subs:         p.subs,
 		canWrite:     p.canWrite,
-	}
-	if p.globalPeers != nil {
-		p.track(m)
 	}
 	return m, nil
 }
@@ -195,6 +190,7 @@ const (
 // dialed from here.
 type spacePeerManager struct {
 	spaceId           string
+	provider          *peerManagerProvider
 	nodeConf          nodeconf.Service
 	pool              pool.Pool
 	streamPool        sendPool
@@ -263,6 +259,9 @@ func (m *spacePeerManager) Init(a *app.App) error {
 	m.parkWake = make(chan struct{}, 1)
 	m.parkDone = make(chan struct{})
 	m.globalAskWake = make(chan struct{}, 1)
+	if m.provider != nil && m.globalPeers != nil {
+		m.provider.track(m)
+	}
 	return nil
 }
 
@@ -403,7 +402,7 @@ func nextSubscribeDelay(attempt int, ramp []time.Duration, healthy bool) time.Du
 // down (the stream was removed on read/write failure), so we should
 // re-broadcast Subscribe on the fast churn cadence to force a reopen.
 func (m *spacePeerManager) hasNodeStream() bool {
-	return len(m.streamPool.Streams(nodeStreamTag)) > 0
+	return m.streamPool != nil && len(m.streamPool.Streams(nodeStreamTag)) > 0
 }
 
 func (m *spacePeerManager) canWriteToNodes() bool {

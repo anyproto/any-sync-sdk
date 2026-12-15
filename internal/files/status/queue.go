@@ -109,9 +109,10 @@ const (
 var triedJobs = query.Key{Path: []string{fieldLastErr}, Filter: query.NewComp(query.CompOpGt, "")}
 
 type claimedJob struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	job    Job
+	ctx     context.Context
+	cancel  context.CancelFunc
+	job     Job
+	wakeSeq uint64
 }
 
 // Queue is the persistent work queue. One per SDK.
@@ -132,6 +133,7 @@ type Queue struct {
 	canWrite        func(spaceId string) bool
 	spaceWritable   map[string]bool
 	spaceGen        map[string]uint64
+	wakeSeq         uint64
 	lastKind        string
 	hasDefault      bool
 	defaultWritable bool
@@ -312,11 +314,13 @@ func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error
 		if q.spaceWritable == nil {
 			q.spaceWritable = make(map[string]bool)
 		}
-		if q.spaceGen == nil {
-			q.spaceGen = make(map[string]uint64)
+		if _, exists := q.spaceWritable[job.SpaceId]; !exists {
+			if q.spaceGen == nil {
+				q.spaceGen = make(map[string]uint64)
+			}
+			q.spaceGen[job.SpaceId]++
+			q.spaceWritable[job.SpaceId] = q.canWrite(job.SpaceId)
 		}
-		q.spaceGen[job.SpaceId]++
-		q.spaceWritable[job.SpaceId] = q.canWrite(job.SpaceId)
 	}
 	_, err := q.coll.UpsertId(ctx, job.id(), mod)
 	q.mu.Unlock()
@@ -401,6 +405,13 @@ func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
 	if q == nil || q.ctx.Err() != nil {
 		return
 	}
+	q.mu.Lock()
+	q.wakeSeq++
+	prevWritable := maps.Clone(q.spaceWritable)
+	prevGen := maps.Clone(q.spaceGen)
+	defaultWasWritable := !q.hasDefault || q.defaultWritable
+	q.mu.Unlock()
+
 	filter := query.Key{Path: []string{fieldKind}, Filter: query.NewComp(query.CompOpEq, KindDurable)}
 	iter, err := q.coll.Find(filter).Iter(q.ctx)
 	if err != nil {
@@ -418,12 +429,6 @@ func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
 		}
 	}
 	_ = iter.Close()
-
-	q.mu.Lock()
-	prevWritable := maps.Clone(q.spaceWritable)
-	prevGen := maps.Clone(q.spaceGen)
-	defaultWasWritable := !q.hasDefault || q.defaultWritable
-	q.mu.Unlock()
 
 	nowDefault := canWrite == nil || canWrite("")
 	if len(durable) == 0 {
@@ -484,6 +489,10 @@ func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
 				changed := v.GetFloat64(fieldNext) != 0
 				if changed {
 					v.Set(fieldNext, a.NewNumberFloat64(0))
+				}
+				if v.GetBool(fieldPlanReq) {
+					v.Del(fieldPlanReq)
+					changed = true
 				}
 				updated = jobFromValue(v)
 				return v, changed, nil
@@ -612,7 +621,7 @@ func (q *Queue) dispatchDue() {
 		q.wg.Add(1)
 		go func() {
 			defer q.wg.Done()
-			q.runOne(claimed.ctx, claimed.job)
+			q.runOne(claimed)
 			claimed.cancel()
 			q.mu.Lock()
 			delete(q.running, claimed.job.id())
@@ -643,7 +652,7 @@ func (q *Queue) claimNextDue() (claimedJob, bool) {
 	ctx, cancel := context.WithTimeout(q.ctx, jobTimeout(job.Kind))
 	q.running[job.id()] = cancel
 	q.lastKind = job.Kind
-	return claimedJob{ctx: ctx, cancel: cancel, job: job}, true
+	return claimedJob{ctx: ctx, cancel: cancel, job: job, wakeSeq: q.wakeSeq}, true
 }
 
 func (q *Queue) pickDueLocked() (Job, bool) {
@@ -685,7 +694,8 @@ func (q *Queue) pickDueLocked() (Job, bool) {
 	return *pick, true
 }
 
-func (q *Queue) runOne(ctx context.Context, job Job) {
+func (q *Queue) runOne(claimed claimedJob) {
+	ctx, job := claimed.ctx, claimed.job
 	err := q.runner(ctx, job)
 	if err == nil && ctx.Err() != nil {
 		// A nil from a runner whose context ended is not a verdict: a
@@ -704,8 +714,14 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 	if err == nil {
 		job.Limited = false
 		job.PlanRequired = false
-		if derr := q.coll.DeleteId(settleCtx, job.id()); derr != nil && !errors.Is(derr, anystore.ErrDocNotFound) {
-			log.Warn("dequeue failed", zap.String("job", job.id()), zap.Error(derr))
+		q.mu.Lock()
+		derr := q.coll.DeleteId(settleCtx, job.id())
+		q.mu.Unlock()
+		if derr != nil {
+			if !errors.Is(derr, anystore.ErrDocNotFound) {
+				log.Warn("dequeue failed", zap.String("job", job.id()), zap.Error(derr))
+			}
+			return
 		}
 		q.notify(job, true)
 		return
@@ -734,6 +750,14 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 			zap.Int("attempts", job.Attempts), zap.Bool("limited", job.Limited), zap.Error(err))
 	}
 	job.NextAt = time.Now().Add(delay)
+	q.mu.Lock()
+	if job.PlanRequired &&
+		job.Kind == KindDurable &&
+		q.wakeSeq != claimed.wakeSeq &&
+		(q.canWrite == nil || q.canWrite(job.SpaceId)) {
+		job.PlanRequired = false
+		job.NextAt = time.Unix(0, 0)
+	}
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(fieldAtt, a.NewNumberInt(job.Attempts))
 		v.Set(fieldNext, a.NewNumberFloat64(float64(job.NextAt.Unix())))
@@ -750,8 +774,13 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 		}
 		return v, true, nil
 	})
-	if _, uerr := q.coll.UpdateId(settleCtx, job.id(), mod); uerr != nil && !errors.Is(uerr, anystore.ErrDocNotFound) {
-		log.Warn("job update failed", zap.String("job", job.id()), zap.Error(uerr))
+	_, uerr := q.coll.UpdateId(settleCtx, job.id(), mod)
+	q.mu.Unlock()
+	if uerr != nil {
+		if !errors.Is(uerr, anystore.ErrDocNotFound) {
+			log.Warn("job update failed", zap.String("job", job.id()), zap.Error(uerr))
+		}
+		return
 	}
 	q.notify(job, false)
 }

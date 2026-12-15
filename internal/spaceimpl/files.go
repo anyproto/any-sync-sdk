@@ -526,7 +526,10 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	if err != nil {
 		return err
 	}
-	f.s.parent.app.RefreshAuthOnManualAction(authproto.Permission_FileWrite, f.s.id)
+	canWrite := f.s.canWrite(ctx)
+	if canWrite {
+		f.s.parent.app.RefreshAuthOnManualAction(authproto.Permission_FileWrite, f.s.id)
+	}
 	kickedDurable, err := q.KickJob(ctx, status.KindDurable, f.s.id, fileId)
 	if err != nil {
 		return err
@@ -534,7 +537,7 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	if _, err = q.KickJob(ctx, status.KindPin, f.s.id, fileId); err != nil {
 		return err
 	}
-	if kickedDurable || row.Inline() || row.NetworkSign != "" {
+	if kickedDurable || row.Inline() || row.NetworkSign != "" || !canWrite {
 		return nil
 	}
 	// Unsigned with no pending job (e.g. the row predates the queue or

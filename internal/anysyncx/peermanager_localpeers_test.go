@@ -73,6 +73,8 @@ type fakeNodeConf struct {
 	nodeIds []string
 }
 
+func (f *fakeNodeConf) Init(*app.App) error     { return nil }
+func (f *fakeNodeConf) Name() string            { return nodeconf.CName }
 func (f *fakeNodeConf) NodeIds(string) []string { return f.nodeIds }
 func (f *fakeNodeConf) NodeTypes(id string) []nodeconf.NodeType {
 	if slices.Contains(f.nodeIds, id) {

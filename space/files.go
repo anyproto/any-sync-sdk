@@ -61,9 +61,10 @@ type Files interface {
 
 	// Status derives the file's durability state on read: durable
 	// (verified receipt on the row, inline included), in-flight
-	// (registered; backup pending or being driven), or limited (the
+	// (registered; backup pending or being driven), limited (the
 	// network refused backup for storage limit; retried on a slow
-	// cadence and on Retry).
+	// cadence and on Retry), or plan_required (backup waits for a
+	// file-write sync grant).
 	Status(ctx context.Context, fileId string) (FileStatus, error)
 
 	// SubscribeStatus delivers FileStatus events for this space's

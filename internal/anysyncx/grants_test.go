@@ -25,10 +25,12 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
+	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/cheggaaa/mb/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"storj.io/drpc"
 	"storj.io/drpc/drpcerr"
 
 	"github.com/anyproto/any-sync-sdk/internal/p2p"
@@ -184,6 +186,21 @@ func (n *aclDenyNode) AclAddRecord(context.Context, *spacesyncproto.AclAddRecord
 	}
 	return &spacesyncproto.AclAddRecordResponse{RecordId: "rec-1", Payload: []byte("ok")}, nil
 }
+
+type testStreamPoolComp struct {
+	streampool.StreamPool
+	send recordingSendPool
+}
+
+func (p *testStreamPoolComp) Init(*app.App) error { return nil }
+func (p *testStreamPoolComp) Name() string        { return streampool.CName }
+func (p *testStreamPoolComp) Send(ctx context.Context, msg drpc.Message, getter streampool.PeerGetter) error {
+	return p.send.Send(ctx, msg, getter)
+}
+func (p *testStreamPoolComp) Streams(tags ...string) []drpc.Stream {
+	return p.send.Streams(tags...)
+}
+func (p *testStreamPoolComp) setNodeUp(up bool) { p.send.setNodeUp(up) }
 
 func TestStreamHandler_WriteDeniedNoticeAndReconnectRefresh(t *testing.T) {
 	ac := &fakeAuthClient{writable: true}
@@ -747,6 +764,34 @@ func TestStreamHandler_MaybeRefreshAuth_RespectsRetryAfterUntilReceiptExpires(t 
 	sh.maybeRefreshAuth()
 	assert.Equal(t, 1, ac.refreshCount(), "second reconnect inside debounce window must not double-fetch")
 
+	// An expired signed receipt WITHOUT grants must report HasExpiredAuthReceipt == true
+	// and trigger maybeRefreshAuth on reconnect once the debounce window has elapsed.
+	pastValidUntil := uint64(time.Now().Add(-time.Minute).Unix())
+	expiredEmptyReceipt, err := anyauth.IssueReceipt(netKey, anyauth.ReceiptParams{
+		Account:    acc.SignKey.GetPublic(),
+		IssuedAt:   pastValidUntil - 3600,
+		ValidUntil: pastValidUntil,
+	})
+	require.NoError(t, err)
+	ac.setStateAndNotify(true, nil, authclient.State{
+		Receipt:    expiredEmptyReceipt,
+		ValidUntil: pastValidUntil,
+		Enforced:   true,
+		Fetched:    true,
+	})
+	assert.False(t, app.HasExpiredAuthReceipt(), "clock-skewed empty receipt while CanWrite holds must not read as expired")
+
+	ac.setStateAndNotify(false, nil, authclient.State{
+		Receipt:    expiredEmptyReceipt,
+		ValidUntil: pastValidUntil,
+		Enforced:   true,
+		Fetched:    true,
+	})
+	assert.True(t, app.HasExpiredAuthReceipt(), "expired empty signed receipt must read as expired")
+	sh.lastAuthRefresh.Store(0)
+	sh.maybeRefreshAuth()
+	assert.Equal(t, 2, ac.refreshCount(), "reconnect after empty receipt expiry overrides retryAfter")
+
 	// A per-space grant that is still unexpired (ValidUntil > now) but node-denied (CanWrite == false)
 	// is NOT an expired receipt and must not force reconnect refreshes.
 	perSpaceReceipt, err := anyauth.IssueReceipt(netKey, anyauth.ReceiptParams{
@@ -917,19 +962,25 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 	delete(ts.stats, "lan-1")
 
 	// Clean gated round with only withheld local changes satisfies ReadConverged at or before round timestamp.
+	comparedAt := now
 	require.NoError(t, ts.SyncGated(context.Background(), fakePeer{id: "node-1"}, treesyncer.GatedRound{
 		Withheld: []string{"local-change"},
 	}))
 	assert.True(t, a.ReadConverged("space-1"))
-	assert.True(t, a.ReadConvergedSince("space-1", now))
-	assert.False(t, a.ReadConvergedSince("space-1", now.Add(time.Second)), "stale row from an earlier round must not satisfy a newer SyncHeads check")
+	assert.True(t, a.ReadConvergedSince("space-1", comparedAt))
+	assert.False(t, a.ReadConvergedSince("space-1", comparedAt.Add(time.Second)), "stale row from an earlier round must not satisfy a newer SyncHeads check")
 
 	// An uncompared periodic SyncUnchanged round refreshes LastSyncAt and keeps ReadConverged true,
-	// without satisfying ReadConvergedSince for a waiter that started after the last compared round.
-	waitStart := now.Add(2 * time.Second)
-	now = now.Add(5 * time.Second)
+	// carrying over LastComparedAt so t0 stays satisfied while a waiter started at t2 keeps waiting.
+	waitStart := comparedAt.Add(2 * time.Second)
+	now = comparedAt.Add(5 * time.Second)
 	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}))
+	stats := a.PeerSyncStats("space-1")
+	nodeIdx := slices.IndexFunc(stats, func(s PeerSyncSnapshot) bool { return s.PeerId == "node-1" })
+	require.NotEqual(t, -1, nodeIdx)
+	assert.True(t, stats[nodeIdx].LastSyncAt.Equal(now), "SyncUnchanged refreshes LastSyncAt")
 	assert.True(t, a.ReadConverged("space-1"))
+	assert.True(t, a.ReadConvergedSince("space-1", comparedAt), "carried-over LastComparedAt keeps ReadConvergedSince(t0) true")
 	assert.False(t, a.ReadConvergedSince("space-1", waitStart), "uncompared SyncUnchanged must not satisfy ReadConvergedSince past LastComparedAt")
 
 	// A compared SyncGated round with OtherUnread set keeps ReadSettled false even when tree lists are empty,
@@ -966,4 +1017,202 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 	ts.markPending("parked-tree", true)
 	ts.record(PeerRoundOutcome{PeerId: "node-1", Changed: 1, Compared: true, ReadSettled: true})
 	assert.False(t, a.ReadConverged("space-1"))
+}
+
+func TestPeerManagerProvider_AuthChangeBeforeAndDuringInit_NoPanicOrRace(t *testing.T) {
+	ctx := context.Background()
+	var writable atomic.Bool
+	writable.Store(true)
+
+	p := newPeerManagerProvider(
+		newLocalOnlySpaces(),
+		&fakeLocalPeers{},
+		&fakeGlobalPeers{ids: []string{"g1"}, ownIds: []string{"g1"}},
+		2,
+	)
+	p.canWrite = func(string) bool { return writable.Load() }
+
+	send := &testStreamPoolComp{}
+	send.setNodeUp(true)
+	baseApp := new(app.App)
+	baseApp.Register(&fakeNodeConf{nodeIds: []string{"node-1"}}).
+		Register(&fakePool{peers: map[string]peer.Peer{"node-1": fakePeer{id: "node-1"}}}).
+		Register(send)
+
+	// Window between NewPeerManager and Init: auth changes and global-peer wakes must not touch uninitialized fields.
+	pm, err := p.NewPeerManager(ctx, "space-1")
+	require.NoError(t, err)
+	writable.Store(false)
+	p.noteWritabilityChanged()
+	p.wakeGlobalAsks()
+
+	child := baseApp.ChildApp().Register(pm)
+	require.NoError(t, pm.Init(child))
+	spm := pm.(*spacePeerManager)
+	p.noteWritabilityChanged()
+	select {
+	case <-spm.globalAskWake:
+	default:
+		require.FailNow(t, "initialized manager must wake on writability transition")
+	}
+	require.NoError(t, spm.Close(ctx))
+	p.managersMu.Lock()
+	assert.Empty(t, p.managers)
+	p.managersMu.Unlock()
+
+	// Concurrent stress under -race: NewPeerManager -> Init -> Close vs noteWritabilityChanged / wakeGlobalAsks.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			writable.Store(!writable.Load())
+			p.noteWritabilityChanged()
+			p.wakeGlobalAsks()
+		}
+	}()
+	for range 50 {
+		m, err := p.NewPeerManager(ctx, "space-race")
+		require.NoError(t, err)
+		c := baseApp.ChildApp().Register(m)
+		require.NoError(t, m.Init(c))
+		require.NoError(t, m.(*spacePeerManager).Close(ctx))
+	}
+	close(stop)
+	wg.Wait()
+	p.managersMu.Lock()
+	assert.Empty(t, p.managers)
+	p.managersMu.Unlock()
+}
+
+func TestReadConvergedSince_WritableConvergedIgnoresParkedTrees(t *testing.T) {
+	ac := &fakeAuthClient{writable: true}
+	svc := syncstatus.NewService()
+	svc.SetCanWriteFn(func(spaceId string) bool { return ac.CanWrite(authproto.Permission_SyncWrite, spaceId) })
+	svc.SetPeerCountsFn(func(string) (int, int, int) { return 1, 0, 0 })
+	svc.For("space-1").BulkSyncedFromPeer("node-1")
+	require.True(t, svc.Converged("space-1"))
+
+	ts := newTreeSyncer("space-1", &scriptedRegistry{}, nil)
+	ts.markPending("unrelated-parked-tree", true)
+
+	a := &App{
+		auth:       ac,
+		syncStatus: svc,
+		syncers:    map[string]*treeSyncerAdapter{"space-1": ts},
+		localOnly:  newLocalOnlySpaces(),
+	}
+	require.Positive(t, a.ParkedTreeCount("space-1"))
+	assert.True(t, a.ReadConvergedSince("space-1", time.Now()), "writable converged space matches main WaitIndexSynced semantics")
+
+	ac.setStateAndNotify(false, nil, authclient.State{Enforced: true, Fetched: true})
+	assert.False(t, a.ReadConvergedSince("space-1", time.Time{}), "plan-gated space blocks ReadConverged while a tree is parked")
+}
+
+func TestReadConvergedOrMissing_GlobalPeerVetoMatchesResponsiblePeers(t *testing.T) {
+	ctx := context.Background()
+	svc := syncstatus.NewService()
+	svc.SetCanWriteFn(func(string) bool { return false })
+	svc.SetPeerCountsFn(func(string) (int, int, int) { return 1, 0, 1 })
+	_ = svc.For("space-1")
+
+	ps := p2p.NewPeerStore()
+	ps.UpdateGlobalPeer("foreign-g1", []string{"space-1"})
+	pl := &fakePool{peers: map[string]peer.Peer{
+		"node-1":     fakePeer{id: "node-1"},
+		"foreign-g1": fakePeer{id: "foreign-g1"},
+		"own-g1":     fakePeer{id: "own-g1"},
+	}}
+	send := &testStreamPoolComp{}
+	send.setNodeUp(true)
+	innerApp := new(app.App)
+	innerApp.Register(pl).Register(send)
+
+	var headerCalls atomic.Int64
+	a := &App{
+		a:          innerApp,
+		streamPool: send,
+		auth:       &fakeAuthClient{writable: false},
+		nodeConf:   &fakeNodeConf{nodeIds: []string{"node-1"}},
+		peerStore:  ps,
+		nodes:      stubSpacePullNode{calls: &headerCalls, err: spacesyncproto.ErrSpaceMissing},
+		syncStatus: svc,
+		syncers:    map[string]*treeSyncerAdapter{},
+		localOnly:  newLocalOnlySpaces(),
+	}
+
+	// Foreign global peer is excluded from GetResponsiblePeers while a node stream is open, so it must not veto SpaceMissing.
+	assert.True(t, a.ReadConvergedOrMissing(ctx, "space-1", time.Now()))
+	assert.Equal(t, int64(1), headerCalls.Load())
+
+	// Without a node stream, foreign global peers ARE included in GetResponsiblePeers, so absence is vetoed.
+	send.setNodeUp(false)
+	assert.False(t, a.ReadConvergedOrMissing(ctx, "space-1", time.Now()))
+	assert.Equal(t, int64(1), headerCalls.Load())
+
+	// With a node stream open, an own-account global peer IS included in GetResponsiblePeers, so absence is vetoed.
+	send.setNodeUp(true)
+	ps.UpdateAccountPeer("own-g1")
+	assert.False(t, a.ReadConvergedOrMissing(ctx, "space-1", time.Now()))
+	assert.Equal(t, int64(1), headerCalls.Load())
+}
+
+func TestTryEvery_UsesMonotonicClock(t *testing.T) {
+	var last atomic.Int64
+	require.True(t, tryEvery(&last, 30*time.Millisecond))
+	require.False(t, tryEvery(&last, 30*time.Millisecond))
+	require.Positive(t, last.Load())
+	time.Sleep(35 * time.Millisecond)
+	require.True(t, tryEvery(&last, 30*time.Millisecond))
+}
+
+func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T) {
+	ac := &fakeAuthClient{writable: false, state: authclient.State{Enforced: true, Fetched: true}}
+	syncHandler := newSpaceSyncHandler()
+	a := &App{
+		auth:       ac,
+		sync:       syncHandler,
+		localOnly:  newLocalOnlySpaces(),
+		syncStatus: syncstatus.NewService(),
+	}
+	a.startAuthObserver()
+	t.Cleanup(a.StopAuthObserver)
+
+	// Closed space unregistered before grant wake must never run SyncHeads.
+	closedSp := &fakeResumeSpace{id: "space-closed"}
+	syncHandler.RegisterSpace(closedSp.id, closedSp)
+	a.noteAuthSpaceLoaded(closedSp.id)
+	syncHandler.UnregisterSpace(closedSp.id)
+	a.noteAuthSpaceClosed(closedSp.id)
+
+	// Concurrent loads and unloads while grants toggle under -race.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 40 {
+			id := "dyn-" + time.Duration(i).String()
+			sp := &fakeResumeSpace{id: id}
+			syncHandler.RegisterSpace(id, sp)
+			a.noteAuthSpaceLoaded(id)
+			if i%2 == 0 {
+				syncHandler.UnregisterSpace(id)
+				a.noteAuthSpaceClosed(id)
+			}
+		}
+	}()
+
+	for i := range 20 {
+		ac.setStateAndNotify(i%2 == 1, nil, authclient.State{Enforced: true, Fetched: true})
+	}
+	wg.Wait()
+	ac.setStateAndNotify(true, nil, authclient.State{Enforced: true, Fetched: true})
+	time.Sleep(30 * time.Millisecond)
+	assert.Zero(t, closedSp.calls.Load(), "closed space must never be resumed")
 }

@@ -34,6 +34,9 @@ import (
 // registered and locally available; it is not durable.
 var ErrLimited = errors.New("fileupload: storage limit exceeded")
 
+// ErrPlanRequired — backup requires a file-write sync grant.
+var ErrPlanRequired = errors.New("fileupload: sync plan required")
+
 const (
 	// defaultMemSpool is the spool's in-memory threshold; larger inputs
 	// spill to a temp file in the store scratch dir.
@@ -119,9 +122,10 @@ type Result struct {
 
 // Service is the upload orchestrator. One per SDK.
 type Service struct {
-	store  *store.Store
-	broker Broker
-	queue  Enqueuer // nil until SetQueue
+	store    *store.Store
+	broker   Broker
+	queue    Enqueuer // nil until SetQueue
+	canWrite func(spaceId string) bool
 
 	// driving serializes DriveDurable per root, so rows that share
 	// content never upload it side by side.
@@ -136,6 +140,10 @@ type Service struct {
 
 // SetQueue wires the persistent retry queue (sdk.Open, once).
 func (s *Service) SetQueue(q Enqueuer) { s.queue = q }
+
+// SetCanWriteFn wires the per-space file-write grant gate checked before
+// uploading to file nodes (after duplicate-content receipt adoption).
+func (s *Service) SetCanWriteFn(fn func(spaceId string) bool) { s.canWrite = fn }
 
 // New builds the Service over the local store and the broker client.
 func New(st *store.Store, br Broker) *Service {
@@ -388,6 +396,9 @@ func (s *Service) DriveDurable(ctx context.Context, reg Registrar, spaceId, owne
 	}
 	sign, ok := s.siblingSign(ctx, reg, spaceId, root, fileId)
 	if !ok {
+		if s.canWrite != nil && !s.canWrite(spaceId) {
+			return ErrPlanRequired
+		}
 		if sign, err = s.makeDurable(ctx, spaceId, root, size); err != nil {
 			return err
 		}

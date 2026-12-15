@@ -68,11 +68,8 @@ func (s *Service) RunFileJob(ctx context.Context, job status.Job) error {
 		if row.ObjectId == "" {
 			return fmt.Errorf("files: row %s has no objectId; cannot resolve its payloads object", job.FileId)
 		}
-		if !s.app.CanWrite(authproto.Permission_FileWrite, job.SpaceId) {
-			return status.ErrPlanRequired
-		}
 		err = s.files.DriveDurable(ctx, payloadsRegistrar{p: pa}, job.SpaceId, row.ObjectId, job.FileId)
-		if anyauth.IsGrantDenied(err) {
+		if errors.Is(err, upload.ErrPlanRequired) || anyauth.IsGrantDenied(err) {
 			return fmt.Errorf("%w: %s", status.ErrPlanRequired, job.FileId)
 		}
 		if errors.Is(err, upload.ErrLimited) {
@@ -209,8 +206,8 @@ func (s *Service) ResolveIntent(ctx context.Context, spaceId, ownerId string, ro
 }
 
 // fileStatus derives one file's FileStatus on read: the row decides
-// durable; a pending queue job refines in-flight vs limited and
-// carries attempt diagnostics.
+// durable; a pending queue job refines in-flight vs limited or
+// plan_required and carries attempt diagnostics.
 func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileStatus, error) {
 	row, err := s.PayloadsInternal().FindRow(ctx, fileId)
 	if err != nil {

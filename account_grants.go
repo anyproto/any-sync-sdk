@@ -73,7 +73,8 @@ func (a *accountImpl) CanWrite(perm space.GrantPerm, spaceId string) bool {
 	return a.app.CanWrite(ap, spaceId)
 }
 
-// SubscribeGrants registers cb for sync grant state transitions.
+// SubscribeGrants delivers the latest sync grant state on changes;
+// rapid changes may coalesce.
 func (a *accountImpl) SubscribeGrants(cb func(space.GrantState)) (cancel func()) {
 	if cb == nil {
 		return func() {}

@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	anyauth "github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
 	"github.com/anyproto/any-sync/identityrepo/identityrepoproto"
 	"github.com/anyproto/any-sync/net/pool"
@@ -303,9 +304,11 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		_ = db.Close()
 		return nil, fmt.Errorf("anysyncsdk: open files queue: %w", err)
 	}
-	filesQueue.SetCanWriteFn(func(spaceId string) bool {
+	canWriteFile := func(spaceId string) bool {
 		return app.CanWrite(authproto.Permission_FileWrite, spaceId)
-	})
+	}
+	filesQueue.SetCanWriteFn(canWriteFile)
+	filesUpload.SetCanWriteFn(canWriteFile)
 	filesUpload.SetQueue(filesQueue)
 	filesFetch := fetch.New(filesStore, baseURL)
 	// P2P files: serve our stored CAR objects to LAN peers and
@@ -397,9 +400,21 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		if app.CanWrite(authproto.Permission_SyncWrite, spaceId) {
 			return true
 		}
-		if spaceId != tsp.SpaceId() {
-			if rec, ok := tsp.Get(context.Background(), spaceId); ok {
-				if rec.GuestKey != "" || rec.OwnRole == space.PermissionReader || rec.OwnRole == space.PermissionGuest {
+		if spaceId == tsp.SpaceId() {
+			return false
+		}
+		if rec, ok := tsp.Get(context.Background(), spaceId); ok {
+			if rec.GuestKey != "" || rec.OwnRole == space.PermissionReader || rec.OwnRole == space.PermissionGuest {
+				return true
+			}
+		}
+		if h, ok := app.PeekSpace(spaceId); ok {
+			if acl := h.Inner().Acl(); acl != nil {
+				acl.RLock()
+				state := acl.AclState()
+				perms := state.Permissions(state.Identity())
+				acl.RUnlock()
+				if perms == list.AclPermissionsReader || perms == list.AclPermissionsGuest {
 					return true
 				}
 			}
@@ -736,6 +751,8 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// that does it starts here for a child, not at its first Get.
 		if spaceimpl.IsChild(rec) {
 			s.spaces.StartAclMirror(ctx, rec.Id)
+		} else {
+			s.spaces.MirrorOwnRole(ctx, rec)
 		}
 	}
 
@@ -1233,9 +1250,10 @@ type AccountAPI interface {
 	// account-wide grants.
 	CanWrite(perm space.GrantPerm, spaceId string) bool
 
-	// SubscribeGrants calls cb after each sync grant state change.
-	// Ordered and delivered from a single goroutine; Close does not join
-	// a running callback, so cb may close the SDK.
+	// SubscribeGrants delivers the latest sync grant state on changes;
+	// rapid changes may coalesce. Ordered and delivered from a single
+	// goroutine; Close does not join a running callback, so cb may close
+	// the SDK.
 	SubscribeGrants(cb func(space.GrantState)) (cancel func())
 
 	// RefreshGrants asks the coordinator for a fresh sync receipt now.

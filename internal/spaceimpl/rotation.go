@@ -31,6 +31,9 @@ import (
 // and the pass is to be retried. It never loads the space: the mirror
 // half of the pass does, and retries a space that does not load.
 func (w *aclMirrorWatcher) completeRotation() bool {
+	if w.s.app == nil {
+		return true
+	}
 	ctx, cancel := context.WithTimeout(w.ctx, aclMirrorTimeout)
 	defer cancel()
 	handle, ok := w.s.app.PickSpace(ctx, w.id)
@@ -41,7 +44,7 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 	if acl == nil {
 		return true
 	}
-	wasWritable := w.s.app != nil && w.s.app.CanWrite(authproto.Permission_SyncWrite, w.id)
+	wakeSeq := w.s.planWakeSeq.Load()
 	if err := rotateIfPending(ctx, acl, handle.Inner().AclClient().AddRecord); err != nil {
 		// Offline, or another device rotated first: the next pass finds
 		// the rotation still pending, or done. A stopped watcher has no
@@ -50,8 +53,7 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 		switch {
 		case isPlanRequiredRotationErr(err):
 			w.awaitsPlan.Store(true)
-			if !wasWritable &&
-				w.s.app != nil &&
+			if w.s.planWakeSeq.Load() != wakeSeq &&
 				w.s.app.CanWrite(authproto.Permission_SyncWrite, w.id) &&
 				w.awaitsPlan.CompareAndSwap(true, false) {
 				w.resetAndKick()
@@ -61,6 +63,8 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 		}
 		return w.ctx.Err() != nil
 	}
+	w.awaitsPlan.Store(false)
+	w.awaitsNetwork.Store(false)
 	return true
 }
 
@@ -79,6 +83,7 @@ func (s *Service) nodeRound(spaceId string) {
 // WakePlanRequiredRotations retries every pending read-key rotation
 // deferred for lack of a sync-write grant once its space is writable.
 func (s *Service) WakePlanRequiredRotations() {
+	s.planWakeSeq.Add(1)
 	s.mu.Lock()
 	watchers := slices.Collect(maps.Values(s.aclMirrorWatchers))
 	s.mu.Unlock()

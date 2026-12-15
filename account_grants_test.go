@@ -48,6 +48,8 @@ import (
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
+	"github.com/anyproto/any-sync-sdk/internal/files/status"
+	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -172,6 +174,7 @@ type grantsLiveNode struct {
 	nodeConf       string
 	forceDenyAcl   atomic.Bool
 	aclCalls       atomic.Int64
+	receiptCalls   atomic.Int64
 	holdObjectPull atomic.Pointer[chan struct{}]
 	pullStarted    atomic.Pointer[chan struct{}]
 	mu             sync.Mutex
@@ -352,6 +355,7 @@ func (n *grantsLiveNode) acceptRecord(rec *consensusproto.RawRecord) (*consensus
 }
 
 func (n *grantsLiveNode) GetSyncReceipt(context.Context, *coordinatorproto.GetSyncReceiptRequest) (*coordinatorproto.GetSyncReceiptResponse, error) {
+	n.receiptCalls.Add(1)
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.receipt == nil {
@@ -494,6 +498,7 @@ func (s *grantsLiveSyncServer) ObjectSyncRequestStream(msg *spacesyncproto.Objec
 		}
 	}
 	n.mu.Lock()
+	aclRecs := slices.Clone(n.aclRecords[msg.GetSpaceId()])
 	spaceTrees := n.trees[msg.GetSpaceId()]
 	var tr *grantsLiveTree
 	if spaceTrees != nil {
@@ -506,6 +511,20 @@ func (s *grantsLiveSyncServer) ObjectSyncRequestStream(msg *spacesyncproto.Objec
 		}
 	}
 	n.mu.Unlock()
+	if len(aclRecs) > 0 && msg.GetObjectId() == aclRecs[0].Id {
+		payload, err := consensusproto.WrapFullResponse(&consensusproto.LogFullSyncResponse{
+			Head:    aclRecs[len(aclRecs)-1].Id,
+			Records: aclRecs[1:],
+		}, aclRecs[0]).MarshalVT()
+		if err != nil {
+			return err
+		}
+		return stream.Send(&spacesyncproto.ObjectSyncMessage{
+			SpaceId:  msg.GetSpaceId(),
+			ObjectId: msg.GetObjectId(),
+			Payload:  payload,
+		})
+	}
 	var tsm treechangeproto.TreeSyncMessage
 	if err := tsm.UnmarshalVT(msg.GetPayload()); err != nil {
 		return err
@@ -1337,4 +1356,122 @@ func TestAccountGrants_WaitListAndWaitIndexSynced_NeverGrantedAccount(t *testing
 	grantWaitCtx, grantWaitCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer grantWaitCancel()
 	require.NoError(t, sdk.Spaces().WaitListSynced(grantWaitCtx))
+}
+
+func TestAccountGrants_ReaderBootOwnRoleAndFileRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	node := startGrantsLiveNode(t)
+	ownerAcc := newGrantsSeedProvider(t)
+	readerAcc := newGrantsSeedProvider(t)
+
+	nowUnix := uint64(time.Now().Unix())
+	ownerGrant, err := anyauth.IssueReceipt(node.netKey, anyauth.ReceiptParams{
+		Account:    ownerAcc.pubKey,
+		IssuedAt:   nowUnix,
+		ValidUntil: nowUnix + 3600,
+		Grants: []*authproto.Grant{{
+			Perms:      []authproto.Permission{authproto.Permission_SyncWrite},
+			ValidUntil: nowUnix + 3600,
+			Scope:      &authproto.Grant_AllSpaces{AllSpaces: true},
+		}},
+	})
+	require.NoError(t, err)
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Receipt: ownerGrant, Enforced: true})
+
+	p2pOff := false
+	openCfg := func(dir string) config.Config {
+		return config.Config{
+			Storage: config.Storage{DataDir: dir, Topology: config.StorageShared},
+			Network: config.Network{NodeConfYAML: []byte(node.nodeConf)},
+			P2P:     config.P2P{Enabled: &p2pOff},
+		}
+	}
+
+	ownerSDK, err := Open(ctx, openCfg(t.TempDir()), ownerAcc)
+	require.NoError(t, err)
+	defer func() { _ = ownerSDK.Close() }()
+
+	shared, err := ownerSDK.Spaces().Create(ctx, space.CreateRequest{Name: "Shared Reader Space"})
+	require.NoError(t, err)
+	objId, err := shared.Objects().Create(ctx, space.CreateObjectOpts{Type: "grants-note"})
+	require.NoError(t, err)
+	blob := bytes.Repeat([]byte("reader-unsigned-file-content-"), 300)
+	fileInfo, err := shared.Files().Attach(ctx, objId, bytes.NewReader(blob), space.AttachOpts{
+		Name: "shared.bin",
+		Mime: "application/octet-stream",
+	})
+	require.NoError(t, err)
+	require.False(t, fileInfo.Inline)
+	require.False(t, fileInfo.Durable)
+
+	require.NoError(t, shared.ACL().AddAccounts(ctx, []space.MemberAdd{{
+		Identity:   readerAcc.pubKey.Account(),
+		Permission: space.PermissionReader,
+	}}))
+	require.NoError(t, shared.SyncHeads(ctx))
+	require.Eventually(t, func() bool {
+		return node.treeCount(shared.Id()) >= 3
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Reader account has no sync or file grants.
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Enforced: true, RetryAfter: 3600})
+	readerDir := t.TempDir()
+	readerSDK, err := Open(ctx, openCfg(readerDir), readerAcc)
+	require.NoError(t, err)
+
+	require.NoError(t, readerSDK.Spaces().Track(ctx, shared.Id()))
+	readerSpace, err := readerSDK.Spaces().Get(ctx, shared.Id())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		if err := readerSpace.SyncHeads(ctx); err != nil {
+			return false
+		}
+		_, err := readerSpace.Files().Get(ctx, fileInfo.FileId)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Seed the reader's local file store row as complete (simulating a P2P block fetch),
+	// and verify Retry does NOT enqueue a durable upload job or mark the file plan_required.
+	ownerFilesColl, err := ownerSDK.db.Collection(ctx, filestore.FilesCollection)
+	require.NoError(t, err)
+	localDoc, err := ownerFilesColl.FindId(ctx, shared.Id()+"/"+fileInfo.RootCid)
+	require.NoError(t, err)
+	readerFilesColl, err := readerSDK.db.Collection(ctx, filestore.FilesCollection)
+	require.NoError(t, err)
+	require.NoError(t, readerFilesColl.UpsertOne(ctx, localDoc.Value()))
+
+	require.Eventually(t, func() bool {
+		return readerSDK.Account().Grants().Fetched
+	}, 5*time.Second, 20*time.Millisecond)
+	fetchesBeforeRetry := node.receiptCalls.Load()
+	require.NoError(t, readerSpace.Files().Retry(ctx, fileInfo.FileId))
+	_, hasDurableJob, err := readerSDK.filesQueue.Get(ctx, status.KindDurable, shared.Id(), fileInfo.FileId)
+	require.NoError(t, err)
+	assert.False(t, hasDurableJob, "reader Retry must not enqueue a KindDurable backup job")
+	fst, err := readerSpace.Files().Status(ctx, fileInfo.FileId)
+	require.NoError(t, err)
+	assert.True(t, fst.Cached)
+	assert.Equal(t, space.FileStateInFlight, fst.State)
+	assert.Equal(t, fetchesBeforeRetry, node.receiptCalls.Load(), "reader Retry must not refresh FileWrite grants")
+
+	// Clear the device-local OwnRole field and restart WITHOUT calling Spaces().Get:
+	// boot eager-load must mirror OwnRole=reader and report SyncStateSynced, not PlanRequired.
+	_, err = readerSDK.tsp.SetOwnRole(ctx, shared.Id(), space.PermissionNone)
+	require.NoError(t, err)
+	require.NoError(t, readerSDK.Close())
+
+	readerSDK2, err := Open(ctx, openCfg(readerDir), readerAcc)
+	require.NoError(t, err)
+	defer func() { _ = readerSDK2.Close() }()
+
+	<-readerSDK2.bootstrapDone
+	rec, ok := readerSDK2.tsp.Get(ctx, shared.Id())
+	require.True(t, ok)
+	assert.Equal(t, space.PermissionReader, rec.OwnRole)
+	require.Eventually(t, func() bool {
+		return readerSDK2.Account().Grants().Fetched &&
+			readerSDK2.app.SyncStatus().Status(shared.Id()).State == space.SyncStateSynced
+	}, 5*time.Second, 20*time.Millisecond, "eager-loaded reader space must report Synced without opening via Spaces().Get")
 }

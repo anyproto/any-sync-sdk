@@ -444,4 +444,5 @@ func TestService_WakePlanRequiredRotations(t *testing.T) {
 
 	s.WakePlanRequiredRotations()
 	assert.False(t, kicked(w1), "one wake per deferred failure")
+	assert.Equal(t, uint64(3), s.planWakeSeq.Load())
 }

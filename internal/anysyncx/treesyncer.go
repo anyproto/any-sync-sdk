@@ -58,11 +58,12 @@ var ErrTreeTypeSkipped = errors.New("anysyncx: tree type not selected for sync")
 // PeerSyncSnapshot is the latest per-peer headsync result the
 // adapter has observed. Returned by Stats() — debug surface only.
 type PeerSyncSnapshot struct {
-	LastSyncAt time.Time
-	PeerId     string
-	LastErr    string
-	New        int
-	Changed    int
+	LastSyncAt     time.Time
+	LastComparedAt time.Time
+	PeerId         string
+	LastErr        string
+	New            int
+	Changed        int
 	// Pending is the space-wide parked-tree count at the time of this
 	// round (see treeSyncerAdapter.pending) — nonzero means some trees'
 	// GetTree failed and is awaiting retry. Same value on every peer's
@@ -70,8 +71,7 @@ type PeerSyncSnapshot struct {
 	// second query.
 	Pending int
 	// ReadSettled reports that the round completed with no unread
-	// existing or missing trees remaining on the peer and no parked
-	// trees locally.
+	// objects remaining on the peer and no parked trees locally.
 	ReadSettled bool
 }
 
@@ -304,7 +304,7 @@ func (t *treeSyncerAdapter) SyncGated(ctx context.Context, p peer.Peer, round tr
 		missing:     round.Missing,
 		withheld:    len(round.Withheld),
 		compared:    true,
-		readSettled: len(round.Existing) == 0 && len(round.Missing) == 0,
+		readSettled: len(round.Existing) == 0 && len(round.Missing) == 0 && !round.OtherUnread,
 	})
 }
 
@@ -813,18 +813,26 @@ func (t *treeSyncerAdapter) record(out PeerRoundOutcome) {
 	t.pendingMu.Lock()
 	pendingCount := len(t.pending)
 	t.pendingMu.Unlock()
+	now := t.nowTime()
+	readSettled := out.Err == nil && out.ReadSettled && pendingCount == 0
 	snap := PeerSyncSnapshot{
+		LastSyncAt:  now,
 		PeerId:      out.PeerId,
-		LastSyncAt:  t.nowTime(),
 		New:         out.New,
 		Changed:     out.Changed,
 		Pending:     pendingCount,
-		ReadSettled: out.Err == nil && out.ReadSettled && pendingCount == 0,
+		ReadSettled: readSettled,
+	}
+	if out.Compared && readSettled {
+		snap.LastComparedAt = now
 	}
 	if out.Err != nil {
 		snap.LastErr = out.Err.Error()
 	}
 	t.statsMu.Lock()
+	if !out.Compared {
+		snap.LastComparedAt = t.stats[out.PeerId].LastComparedAt
+	}
 	t.stats[out.PeerId] = snap
 	t.statsMu.Unlock()
 	if t.onRound != nil {

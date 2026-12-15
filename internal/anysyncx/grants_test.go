@@ -553,6 +553,16 @@ func TestTreeSyncer_SyncGatedWithholdsLocalOnlyWithoutFalseConvergence(t *testin
 	assert.Zero(t, lastOut.Changed)
 	assert.False(t, lastOut.Compared)
 	assert.Equal(t, 1, tracker.PendingCount(), "uncompared SyncUnchanged must not sweep new local edits")
+
+	// A gated round whose non-tree objects (ACL or key-value store) are still unread
+	// must not mark the peer snapshot ReadSettled until OtherUnread clears.
+	require.NoError(t, ts.SyncGated(context.Background(), fakePeer{id: "node-1"}, treesyncer.GatedRound{
+		Withheld:    []string{"local-only-1"},
+		OtherUnread: true,
+	}))
+	assert.True(t, lastOut.Compared)
+	assert.False(t, lastOut.ReadSettled)
+	assert.False(t, ts.Stats()[0].ReadSettled)
 }
 
 func TestAppSpaceRegister_BypassesPushGateForAccountDeletion(t *testing.T) {
@@ -913,6 +923,34 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 	assert.True(t, a.ReadConverged("space-1"))
 	assert.True(t, a.ReadConvergedSince("space-1", now))
 	assert.False(t, a.ReadConvergedSince("space-1", now.Add(time.Second)), "stale row from an earlier round must not satisfy a newer SyncHeads check")
+
+	// An uncompared periodic SyncUnchanged round refreshes LastSyncAt and keeps ReadConverged true,
+	// without satisfying ReadConvergedSince for a waiter that started after the last compared round.
+	waitStart := now.Add(2 * time.Second)
+	now = now.Add(5 * time.Second)
+	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}))
+	assert.True(t, a.ReadConverged("space-1"))
+	assert.False(t, a.ReadConvergedSince("space-1", waitStart), "uncompared SyncUnchanged must not satisfy ReadConvergedSince past LastComparedAt")
+
+	// A compared SyncGated round with OtherUnread set keeps ReadSettled false even when tree lists are empty,
+	// and clears LastComparedAt so an overlapping late SyncUnchanged cannot satisfy ReadConvergedSince.
+	now = now.Add(time.Second)
+	require.NoError(t, ts.SyncGated(context.Background(), fakePeer{id: "node-1"}, treesyncer.GatedRound{
+		Withheld:    []string{"local-change"},
+		OtherUnread: true,
+	}))
+	assert.False(t, a.ReadConverged("space-1"), "unread ACL or key-value store must keep ReadSettled false")
+	assert.False(t, a.ReadConvergedSince("space-1", waitStart))
+	require.NoError(t, ts.SyncUnchanged(context.Background(), fakePeer{id: "node-1"}))
+	assert.False(t, a.ReadConvergedSince("space-1", waitStart), "late SyncUnchanged after unsettled SyncGated must not satisfy ReadConvergedSince")
+
+	// Once the follow-up compared round clears OtherUnread, ReadConvergedSince succeeds.
+	now = now.Add(time.Second)
+	require.NoError(t, ts.SyncGated(context.Background(), fakePeer{id: "node-1"}, treesyncer.GatedRound{
+		Withheld: []string{"local-change"},
+	}))
+	assert.True(t, a.ReadConverged("space-1"))
+	assert.True(t, a.ReadConvergedSince("space-1", waitStart))
 
 	// Disconnecting node-1 from pool invalidates its row in isLiveResponsiblePeer.
 	delete(pl.peers, "node-1")

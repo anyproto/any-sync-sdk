@@ -1334,7 +1334,7 @@ func (a *App) ReadConvergedSince(spaceId string, since time.Time) bool {
 	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
 		return p.ReadSettled &&
 			!p.LastSyncAt.IsZero() &&
-			(since.IsZero() || !p.LastSyncAt.Before(since)) &&
+			(since.IsZero() || (!p.LastComparedAt.IsZero() && !p.LastComparedAt.Before(since))) &&
 			p.LastErr == "" &&
 			p.Pending == 0 &&
 			a.isLiveResponsiblePeer(spaceId, p.PeerId)

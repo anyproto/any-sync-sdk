@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -205,7 +204,6 @@ type Service struct {
 	// `push` + `ownRole` fields. Same sticky Service-level-singleton
 	// lifecycle as the watchers above.
 	aclMirrorWatchers map[string]*aclMirrorWatcher
-	planWakeSeq       atomic.Uint64
 
 	// aclMuxes fans each space's single syncacl AclUpdater slot out to
 	// its subscribers (member + ACL mirror watchers) — see aclkick.go.
@@ -1018,9 +1016,9 @@ func (s *Service) ensureAclMirror(spaceId string, acl list.AclList, live func() 
 
 // StartAclMirror starts the ACL mirror watcher of a loaded space
 // without the rest of the wiring a Get does. The boot pass calls it for
-// the child spaces it loads, after it built their store: the watcher is
-// what ends a pending key rotation (rotation.go), and a device of an
-// Admin or the Owner of a child ends one without waiting for a Get.
+// every space it loads after building its store so OwnRole, push keys,
+// and pending child key rotations (rotation.go) stay current without
+// waiting for a Get.
 func (s *Service) StartAclMirror(ctx context.Context, spaceId string) {
 	handle, ok := s.app.PickSpace(ctx, spaceId)
 	if !ok {
@@ -1032,36 +1030,28 @@ func (s *Service) StartAclMirror(ctx context.Context, spaceId string) {
 	})
 }
 
-// MirrorOwnRole writes cur.Id's current ACL role onto its tech-space row
-// when the space is loaded and cur.OwnRole differs, without starting a
-// persistent watcher.
-func (s *Service) MirrorOwnRole(ctx context.Context, cur techspace.SpaceIndexRecord) {
-	if s.tsp == nil || s.app == nil {
-		return
+// effectiveOwnRole returns this account's live ACL permission when
+// rec.Id is loaded in memory (for non-guest-key rows), falling back to
+// rec.OwnRole when the space is unloaded.
+func (s *Service) effectiveOwnRole(rec techspace.SpaceIndexRecord) space.Permission {
+	if rec.GuestKey != "" {
+		if rec.OwnRole != space.PermissionNone {
+			return rec.OwnRole
+		}
+		return space.PermissionGuest
 	}
-	handle, ok := s.app.PickSpace(ctx, cur.Id)
-	if !ok {
-		return
+	if s.app != nil {
+		if h, ok := s.app.PeekSpace(rec.Id); ok {
+			if acl := h.Inner().Acl(); acl != nil {
+				acl.RLock()
+				state := acl.AclState()
+				role := fromAclPermissions(state.Permissions(state.Identity()))
+				acl.RUnlock()
+				return role
+			}
+		}
 	}
-	acl := handle.Inner().Acl()
-	if acl == nil {
-		return
-	}
-	acl.RLock()
-	state := acl.AclState()
-	role := fromAclPermissions(state.Permissions(state.Identity()))
-	acl.RUnlock()
-	if cur.OwnRole == role {
-		return
-	}
-	if _, err := s.tsp.SetOwnRole(ctx, cur.Id, role); err != nil {
-		aclMirrorLog.Warn("mirror own role write failed", zap.String("spaceId", cur.Id), zap.Error(err))
-		return
-	}
-	if s.app.SyncStatus() != nil {
-		s.app.SyncStatus().Refresh(cur.Id)
-		s.app.SyncStatus().PresenceChanged()
-	}
+	return rec.OwnRole
 }
 
 // spaceIndexTreeId is the id of spaceId's derived spaceIndex tree, a
@@ -1657,7 +1647,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	// or may own, is settled before it is written: with the index for
 	// the children it holds, and with the coordinator. Without an
 	// answer that settles the delete nothing is written.
-	if settlesDelete(rec) {
+	if s.settlesDelete(rec) {
 		child, err := s.heldChildOf(ctx, spaceId)
 		if err != nil {
 			return fmt.Errorf("spaceimpl: Delete: space %q: read its children from the index: %w", spaceId, err)
@@ -1711,6 +1701,26 @@ func (s *Service) heldChildOf(ctx context.Context, parentSpaceId string) (string
 		return "", nil
 	}
 	return rows[i].Id, nil
+}
+
+// settlesDelete reports a row whose delete is settled with the
+// coordinator before it is written: an organization that the account
+// owns, or may own: its row shows no role, right after Create and on a
+// device that never loaded the space. A
+// row whose header was never read (no type) says neither that the
+// space is an organization nor, without a mirrored role, whose it is.
+// It could be a child of an organization the account owns, which a
+// signed delete would delete for all its members, so such a row is
+// only removed from the account.
+func (s *Service) settlesDelete(rec techspace.SpaceIndexRecord) bool {
+	if notAParent(rec) != "" {
+		return false
+	}
+	role := s.effectiveOwnRole(rec)
+	if role == space.PermissionOwner {
+		return true
+	}
+	return rec.Type != "" && role == space.PermissionNone
 }
 
 // Subscribe delivers live space-list deltas. It registers a sub on the
@@ -3270,25 +3280,6 @@ func mapStatus(typ, local, remote string) space.Status {
 	default:
 		return space.StatusActive
 	}
-}
-
-// settlesDelete reports a row whose delete is settled with the
-// coordinator before it is written: an organization that the account
-// owns, or may own: its row shows no role, right after Create and on a
-// device that never loaded the space. A
-// row whose header was never read (no type) says neither that the
-// space is an organization nor, without a mirrored role, whose it is.
-// It could be a child of an organization the account owns, which a
-// signed delete would delete for all its members, so such a row is
-// only removed from the account.
-func settlesDelete(rec techspace.SpaceIndexRecord) bool {
-	if notAParent(rec) != "" {
-		return false
-	}
-	if rec.OwnRole == space.PermissionOwner {
-		return true
-	}
-	return rec.Type != "" && rec.OwnRole == space.PermissionNone
 }
 
 // nothingToDelete reports an answer of the coordinator to a signed

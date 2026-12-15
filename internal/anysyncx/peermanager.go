@@ -41,8 +41,10 @@ type peerManagerProvider struct {
 
 	// managers holds the live space managers so a newly connected
 	// global peer can be asked for pushes right away (wakeGlobalAsks).
-	managersMu sync.Mutex
-	managers   map[*spacePeerManager]struct{}
+	managersMu   sync.Mutex
+	managers     map[*spacePeerManager]struct{}
+	directMu     sync.Mutex
+	lastDirectAt map[string]time.Time
 }
 
 // localPeerSource is the slice of p2p.PeerStore the peer manager needs;
@@ -73,6 +75,7 @@ func newPeerManagerProvider(localOnly *localOnlySpaces, localPeers localPeerSour
 		globalPeers:  globalPeers,
 		globalFanout: globalFanout,
 		managers:     map[*spacePeerManager]struct{}{},
+		lastDirectAt: map[string]time.Time{},
 	}
 }
 
@@ -102,10 +105,44 @@ func (p *peerManagerProvider) track(m *spacePeerManager) {
 		p.managersMu.Lock()
 		delete(p.managers, m)
 		p.managersMu.Unlock()
+		p.clearDirectPeerUsed(m.spaceId)
 	}
 	p.managersMu.Lock()
 	p.managers[m] = struct{}{}
 	p.managersMu.Unlock()
+}
+
+func (p *peerManagerProvider) noteDirectPeerUsed(spaceId string, at time.Time) {
+	if p == nil || spaceId == "" {
+		return
+	}
+	p.directMu.Lock()
+	if p.lastDirectAt == nil {
+		p.lastDirectAt = make(map[string]time.Time)
+	}
+	if at.After(p.lastDirectAt[spaceId]) {
+		p.lastDirectAt[spaceId] = at
+	}
+	p.directMu.Unlock()
+}
+
+func (p *peerManagerProvider) usedDirectPeerSince(spaceId string, since time.Time) bool {
+	if p == nil || spaceId == "" || since.IsZero() {
+		return false
+	}
+	p.directMu.Lock()
+	at := p.lastDirectAt[spaceId]
+	p.directMu.Unlock()
+	return !at.IsZero() && !at.Before(since)
+}
+
+func (p *peerManagerProvider) clearDirectPeerUsed(spaceId string) {
+	if p == nil || spaceId == "" {
+		return
+	}
+	p.directMu.Lock()
+	delete(p.lastDirectAt, spaceId)
+	p.directMu.Unlock()
 }
 
 func (p *peerManagerProvider) Init(_ *app.App) error { return nil }
@@ -456,12 +493,18 @@ func (m *spacePeerManager) GetResponsiblePeers(ctx context.Context) ([]peer.Peer
 			peers = append(peers, p)
 		}
 	}
-	peers = append(peers, m.getLocalPeers(ctx)...)
+	local := m.getLocalPeers(ctx)
+	peers = append(peers, local...)
+	usedDirect := len(local) > 0
 	if m.globalPeers != nil && !m.hasWritableNode() {
 		ownOnly := m.hasNodeStream()
 		if gp := m.nextGlobalPeer(ctx, ownOnly); gp != nil {
 			peers = append(peers, gp)
+			usedDirect = true
 		}
+	}
+	if usedDirect && m.provider != nil {
+		m.provider.noteDirectPeerUsed(m.spaceId, time.Now())
 	}
 	if len(peers) == 0 && nodeErr != nil {
 		return nil, nodeErr

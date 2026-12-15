@@ -230,7 +230,7 @@ func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileSt
 		return st, nil
 	}
 	st.State = space.FileStateInFlight
-	if q := s.parent.fqueue; q != nil {
+	if q := s.parent.fqueue; q != nil && s.canWrite(ctx) {
 		if job, ok, err := q.Get(ctx, status.KindDurable, s.id, fileId); err == nil && ok {
 			st.Attempts = job.Attempts
 			st.LastErr = job.LastErr

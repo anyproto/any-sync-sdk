@@ -44,8 +44,9 @@ func (s *Service) CreateChild(ctx context.Context, req space.CreateChildRequest)
 		return nil, fmt.Errorf("spaceimpl: CreateChild: parent %q is %s: %w", parentId, why, space.ErrParentSpaceInvalid)
 	}
 	// A row with no role yet is not judged.
-	if parent.OwnRole == space.PermissionReader || parent.OwnRole == space.PermissionGuest {
-		return nil, fmt.Errorf("spaceimpl: CreateChild: role %s in parent %q: %w", parent.OwnRole, parentId, space.ErrParentPermissionDenied)
+	role := s.effectiveOwnRole(parent)
+	if role == space.PermissionReader || role == space.PermissionGuest {
+		return nil, fmt.Errorf("spaceimpl: CreateChild: role %s in parent %q: %w", role, parentId, space.ErrParentPermissionDenied)
 	}
 	return s.create(ctx, space.CreateRequest{
 		Name:         req.Name,

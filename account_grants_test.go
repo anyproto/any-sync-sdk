@@ -1394,7 +1394,10 @@ func TestAccountGrants_ReaderBootOwnRoleAndFileRetry(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = ownerSDK.Close() }()
 
-	shared, err := ownerSDK.Spaces().Create(ctx, space.CreateRequest{Name: "Shared Reader Space"})
+	shared, err := ownerSDK.Spaces().Create(ctx, space.CreateRequest{
+		Name:      "Shared Reader Org",
+		SpaceType: space.SpaceTypeOrganization,
+	})
 	require.NoError(t, err)
 	objId, err := shared.Objects().Create(ctx, space.CreateObjectOpts{Type: "grants-note"})
 	require.NoError(t, err)
@@ -1468,17 +1471,24 @@ func TestAccountGrants_ReaderBootOwnRoleAndFileRetry(t *testing.T) {
 	defer func() { _ = readerSDK2.Close() }()
 
 	<-readerSDK2.bootstrapDone
-	rec, ok := readerSDK2.tsp.Get(ctx, shared.Id())
-	require.True(t, ok)
-	assert.Equal(t, space.PermissionReader, rec.OwnRole)
 	require.Eventually(t, func() bool {
-		return readerSDK2.Account().Grants().Fetched &&
+		rec, ok := readerSDK2.tsp.Get(ctx, shared.Id())
+		return ok &&
+			rec.OwnRole == space.PermissionReader &&
+			readerSDK2.Account().Grants().Fetched &&
 			readerSDK2.app.SyncStatus().Status(shared.Id()).State == space.SyncStateSynced
-	}, 5*time.Second, 20*time.Millisecond, "eager-loaded reader space must report Synced without opening via Spaces().Get")
+	}, 5*time.Second, 20*time.Millisecond, "eager-loaded reader space must mirror OwnRole=reader and report Synced without opening via Spaces().Get")
 
-	// Live ACL promotion (Reader -> Writer) on an eager-loaded space where Spaces().Get has NOT started
-	// aclMirrorWatcher must flip SyncStatus to PlanRequired immediately from live PeekSpace ACL,
-	// rather than short-circuiting on stale rec.OwnRole == PermissionReader.
+	// Live ACL promotion (Reader -> Writer) on an eager-loaded space where Spaces().Get was never called:
+	// 1. Before promotion, CreateChild fails with ErrParentPermissionDenied.
+	// 2. After promotion, boot-started aclMirrorWatcher updates rec.OwnRole to Writer, SyncStatus flips to PlanRequired,
+	//    and CreateChild succeeds even if rec.OwnRole is forced back to Reader (live ACL consulted).
+	_, err = readerSDK2.Spaces().CreateChild(ctx, space.CreateChildRequest{
+		ParentSpaceId: shared.Id(),
+		Name:          "Denied Before Promotion",
+	})
+	require.ErrorIs(t, err, space.ErrParentPermissionDenied)
+
 	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Receipt: ownerGrant, Enforced: true})
 	require.NoError(t, shared.ACL().ChangePermissions(ctx, []space.PermissionChange{{
 		Identity:   readerAcc.pubKey.Account(),
@@ -1488,9 +1498,75 @@ func TestAccountGrants_ReaderBootOwnRoleAndFileRetry(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		_ = readerSDK2.app.SyncHeads(ctx, shared.Id())
-		return readerSDK2.app.SyncStatus().Status(shared.Id()).State == space.SyncStatePlanRequired
-	}, 5*time.Second, 20*time.Millisecond, "live Reader->Writer promotion must override cached rec.OwnRole=reader")
-	recAfterPromo, ok := readerSDK2.tsp.Get(ctx, shared.Id())
-	require.True(t, ok)
-	assert.Equal(t, space.PermissionReader, recAfterPromo.OwnRole, "cached row still holds stale reader role until aclMirror runs")
+		r, ok := readerSDK2.tsp.Get(ctx, shared.Id())
+		return ok &&
+			r.OwnRole == space.PermissionWriter &&
+			readerSDK2.app.SyncStatus().Status(shared.Id()).State == space.SyncStatePlanRequired
+	}, 5*time.Second, 20*time.Millisecond, "boot aclMirrorWatcher mirrors Reader->Writer and flips SyncStatus to PlanRequired")
+
+	// Force stale Reader onto the row and verify CreateChild still consults live ACL Writer without Spaces().Get.
+	_, err = readerSDK2.tsp.SetOwnRole(ctx, shared.Id(), space.PermissionReader)
+	require.NoError(t, err)
+	promotedChild, err := readerSDK2.Spaces().CreateChild(ctx, space.CreateChildRequest{
+		ParentSpaceId: shared.Id(),
+		Name:          "Allowed After Promotion",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, shared.Id(), promotedChild.Info().ParentSpaceId)
+
+	// Writer attaches an unsigned file (parking in FileStatePlanRequired), then is demoted back to Reader:
+	// file Status and Stats must report InFlight (not PlanRequired), and Retry must not kick the durable job.
+	readerSpace2, err := readerSDK2.Spaces().Get(ctx, shared.Id())
+	require.NoError(t, err)
+	writerFile, err := readerSpace2.Files().Attach(ctx, objId, bytes.NewReader(bytes.Repeat([]byte("writer-demoted-file-"), 350)), space.AttachOpts{
+		Name: "demoted.bin",
+		Mime: "application/octet-stream",
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		st, sErr := readerSpace2.Files().Status(ctx, writerFile.FileId)
+		return sErr == nil && st.State == space.FileStatePlanRequired
+	}, 5*time.Second, 20*time.Millisecond)
+
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Receipt: ownerGrant, Enforced: true})
+	require.NoError(t, shared.ACL().ChangePermissions(ctx, []space.PermissionChange{{
+		Identity:   readerAcc.pubKey.Account(),
+		Permission: space.PermissionReader,
+	}}))
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Enforced: true, RetryAfter: 3600})
+
+	require.Eventually(t, func() bool {
+		_ = readerSpace2.SyncHeads(ctx)
+		st, sErr := readerSpace2.Files().Status(ctx, writerFile.FileId)
+		return sErr == nil && st.State == space.FileStateInFlight
+	}, 5*time.Second, 20*time.Millisecond, "demoted writer must see InFlight rather than PlanRequired")
+	demotedStats, err := readerSpace2.Files().Stats(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, demotedStats.PlanRequired)
+
+	jobBeforeRetry, hasJob, err := readerSDK2.filesQueue.Get(ctx, status.KindDurable, shared.Id(), writerFile.FileId)
+	require.NoError(t, err)
+	require.True(t, hasJob)
+	require.True(t, jobBeforeRetry.PlanRequired)
+	callsBeforeDemotedRetry := node.receiptCalls.Load()
+	require.NoError(t, readerSpace2.Files().Retry(ctx, writerFile.FileId))
+	jobAfterRetry, hasJob, err := readerSDK2.filesQueue.Get(ctx, status.KindDurable, shared.Id(), writerFile.FileId)
+	require.NoError(t, err)
+	require.True(t, hasJob)
+	assert.True(t, jobAfterRetry.PlanRequired, "demoted writer Retry must not kick leftover KindDurable job")
+	assert.Equal(t, callsBeforeDemotedRetry, node.receiptCalls.Load())
+
+	// Reader -> Owner promotion: settlesDelete must consult live ACL Owner (returning ErrSpaceHasChildren
+	// because promotedChild exists), even if rec.OwnRole on the row still reads Reader.
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Receipt: ownerGrant, Enforced: true})
+	require.NoError(t, shared.ACL().OwnershipChange(ctx, readerAcc.pubKey.Account(), space.PermissionAdmin))
+	node.setReceipt(&coordinatorproto.GetSyncReceiptResponse{Enforced: true, RetryAfter: 3600})
+	require.Eventually(t, func() bool {
+		_ = readerSpace2.SyncHeads(ctx)
+		r, ok := readerSDK2.tsp.Get(ctx, shared.Id())
+		return ok && r.OwnRole == space.PermissionOwner
+	}, 5*time.Second, 20*time.Millisecond)
+	_, err = readerSDK2.tsp.SetOwnRole(ctx, shared.Id(), space.PermissionReader)
+	require.NoError(t, err)
+	require.ErrorIs(t, readerSDK2.Spaces().Delete(ctx, shared.Id()), space.ErrSpaceHasChildren)
 }

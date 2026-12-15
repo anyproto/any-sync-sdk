@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -586,4 +587,26 @@ func TestRollup_PlanRequiredPriorityAndTransitions(t *testing.T) {
 		space.SyncStatePlanRequired,
 		space.SyncStateSynced,
 	}, states())
+}
+
+func TestTracker_BulkSyncedFromPeerSince_PreservesEditAtExactRoundStartedAt(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+
+	tr := svc.For("space-1")
+	tr.HeadsChange("before", []string{"h1"})
+	tr.HeadsChange("exact", []string{"h2"})
+	tr.HeadsChange("after", []string{"h3"})
+
+	roundStartedAt := time.Unix(1_700_500_000, 123456789)
+	tr.mu.Lock()
+	tr.trees["before"].lastChanged = roundStartedAt.Add(-time.Nanosecond)
+	tr.trees["exact"].lastChanged = roundStartedAt
+	tr.trees["after"].lastChanged = roundStartedAt.Add(time.Nanosecond)
+	tr.mu.Unlock()
+
+	tr.BulkSyncedFromPeerSince("node-1", roundStartedAt)
+	assert.Equal(t, space.SyncStateSynced, tr.Object("before").State)
+	assert.Equal(t, space.SyncStateSyncing, tr.Object("exact").State, "edit at t == roundStartedAt must not be swept")
+	assert.Equal(t, space.SyncStateSyncing, tr.Object("after").State)
 }

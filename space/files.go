@@ -85,9 +85,10 @@ type Files interface {
 	Pin(ctx context.Context, fileId string) error
 
 	// Retry makes the file's pending background work due immediately —
-	// a limited file after a quota raise, or any stalled backup. No-op
-	// with no pending work; re-enqueues the backup when the row is
-	// unsigned and the bytes are local.
+	// a limited file after a quota raise, or any stalled backup or pin.
+	// No-op with no pending work; for callers with write permission in
+	// the space, re-enqueues the backup when the row is unsigned and
+	// the bytes are local (readers only retry pending pins).
 	Retry(ctx context.Context, fileId string) error
 
 	// Offload drops the file's local bytes, keeping the file itself —

@@ -51,9 +51,10 @@ type Tracker struct {
 // the heads we expect a responsible-node HeadsApply to acknowledge;
 // the row is Synced when pending empties.
 type treeState struct {
+	lastChanged time.Time
+	lastApplied time.Time
 	pending     []string
 	state       space.SyncState
-	lastApplied time.Time
 }
 
 // newTracker builds an empty Tracker for spaceId. excludedTrees
@@ -235,6 +236,7 @@ func (t *Tracker) HeadsChange(treeId string, heads []string) {
 	}
 	st := t.ensureTreeLocked(treeId)
 	st.pending = append(st.pending[:0], heads...)
+	st.lastChanged = time.Now()
 	st.state = space.SyncStateSyncing
 	ev := space.ObjectSyncStatus{ObjectId: treeId, State: st.state}
 	t.mu.Unlock()
@@ -266,6 +268,7 @@ func (t *Tracker) ObjectReceive(senderId, treeId string, heads []string) {
 	}
 	if len(st.pending) == 0 {
 		st.pending = append(st.pending[:0], heads...)
+		st.lastChanged = time.Now()
 	}
 	ev := space.ObjectSyncStatus{ObjectId: treeId, State: st.state}
 	t.mu.Unlock()
@@ -320,6 +323,14 @@ func (t *Tracker) HeadsApply(senderId, treeId string, heads []string, allAdded b
 // rule HeadsApply uses, prevents a stray reply from collapsing
 // the state machine.
 func (t *Tracker) BulkSyncedFromPeer(peerId string) {
+	t.BulkSyncedFromPeerSince(peerId, time.Time{})
+}
+
+// BulkSyncedFromPeerSince sweeps every locally-known tree that was not
+// modified at or after roundStartedAt to Synced when a responsible peer
+// reports a zero-diff round. When roundStartedAt is zero, every
+// recorded tree is swept.
+func (t *Tracker) BulkSyncedFromPeerSince(peerId string, roundStartedAt time.Time) {
 	if peerId == "" || !t.isResponsibleSender(peerId) {
 		return
 	}
@@ -331,6 +342,9 @@ func (t *Tracker) BulkSyncedFromPeer(peerId string) {
 	}
 	var events []space.ObjectSyncStatus
 	for treeId, st := range t.trees {
+		if !roundStartedAt.IsZero() && !st.lastChanged.IsZero() && !st.lastChanged.Before(roundStartedAt) {
+			continue
+		}
 		flipped := st.state != space.SyncStateSynced
 		st.pending = st.pending[:0]
 		st.state = space.SyncStateSynced

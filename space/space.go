@@ -240,12 +240,14 @@ type Space interface {
 	// the bundles registry ("wait for the space index, then see what is
 	// set up"). Two exits: the seeded metadata row is already projected
 	// locally (immediate, no network — offline-first), or a clean
-	// head-sync round completes with the sync-status rollup at Synced,
-	// which also covers spaces that never seed metadata (1-1 / nameless
-	// derived spaces) — there an absent index after convergence is the
-	// valid answer "nothing set up yet", not a wait-forever. While
-	// waiting it forces head-sync rounds; bounded only by ctx (an
-	// offline device with no local index keeps waiting).
+	// head-sync round settles against a connected responsible peer —
+	// including while outbound writes are gated by SyncStatePlanRequired
+	// once inbound reads settle or every responsible node confirms the
+	// space is absent — which also covers spaces that never seed
+	// metadata (1-1 / nameless derived spaces), where an absent index
+	// after convergence is the valid answer "nothing set up yet", not a
+	// wait-forever. While waiting it forces head-sync rounds; bounded
+	// only by ctx (an offline device with no local index keeps waiting).
 	WaitIndexSynced(ctx context.Context) error
 
 	// IndexSeeded reports whether the space's index metadata is on this

@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/net/peer"
@@ -158,6 +160,17 @@ func (s *fakeResumeSpace) SyncHeads(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+type stubPushGate struct {
+	allow func(peerId, spaceId string) bool
+}
+
+func (g stubPushGate) Init(*app.App) error           { return nil }
+func (g stubPushGate) Name() string                  { return syncdeps.CNamePushGate }
+func (g stubPushGate) PushFailed(string, string, error) {}
+func (g stubPushGate) AllowPush(peerId, spaceId string) bool {
+	return g.allow == nil || g.allow(peerId, spaceId)
 }
 
 type stubSpacePullNode struct {
@@ -1161,15 +1174,96 @@ func TestReadConvergedOrMissing_GlobalPeerVetoMatchesResponsiblePeers(t *testing
 	ps.UpdateAccountPeer("own-g1")
 	assert.False(t, a.ReadConvergedOrMissing(ctx, "space-1", time.Now()))
 	assert.Equal(t, int64(1), headerCalls.Load())
+
+	// If a direct peer was used during the round while the node stream was down, and the node stream
+	// opened right before ReadConvergedOrMissing ran, usedDirectPeerSince vetoes SpaceMissing for that round.
+	ps.RemoveAccountPeer("own-g1")
+	a.peerManagers = newPeerManagerProvider(a.localOnly, ps, ps, 2)
+	roundStart := time.Now()
+	a.peerManagers.noteDirectPeerUsed("space-1", roundStart)
+	assert.False(t, a.ReadConvergedOrMissing(ctx, "space-1", roundStart))
+	assert.Equal(t, int64(1), headerCalls.Load())
+	// A later round started after the node stream opened is not vetoed if the foreign peer never answered a round.
+	assert.True(t, a.ReadConvergedOrMissing(ctx, "space-1", roundStart.Add(time.Millisecond)))
+	assert.Equal(t, int64(2), headerCalls.Load())
+
+	// Once a direct peer actually answered a round in PeerSyncStats (proving it holds the space),
+	// SpaceMissing stays vetoed even if the round is still unsettled.
+	ts := newTreeSyncer("space-1", &scriptedRegistry{}, nil)
+	require.NoError(t, ts.SyncGated(ctx, fakePeer{id: "foreign-g1"}, treesyncer.GatedRound{
+		Number:      1,
+		OtherUnread: true,
+	}))
+	a.syncers["space-1"] = ts
+	assert.False(t, a.ReadConvergedOrMissing(ctx, "space-1", roundStart.Add(time.Second)))
+	assert.Equal(t, int64(2), headerCalls.Load())
 }
 
 func TestTryEvery_UsesMonotonicClock(t *testing.T) {
+	require.True(t, strings.Contains(monoEpoch.String(), " m="), "monoEpoch must carry a monotonic clock reading")
+
+	epoch := time.Now()
 	var last atomic.Int64
-	require.True(t, tryEvery(&last, 30*time.Millisecond))
-	require.False(t, tryEvery(&last, 30*time.Millisecond))
+	require.True(t, tryEveryAt(&last, monoElapsed(epoch, epoch), 30*time.Millisecond))
 	require.Positive(t, last.Load())
-	time.Sleep(35 * time.Millisecond)
-	require.True(t, tryEvery(&last, 30*time.Millisecond))
+	require.False(t, tryEveryAt(&last, monoElapsed(epoch, epoch.Add(29*time.Millisecond)), 30*time.Millisecond))
+	require.True(t, tryEveryAt(&last, monoElapsed(epoch, epoch.Add(30*time.Millisecond)), 30*time.Millisecond))
+	require.False(t, tryEveryAt(&last, monoElapsed(epoch, epoch.Add(30*time.Millisecond)), 30*time.Millisecond))
+}
+
+func TestHasExpiredAuthReceipt_CoordinatorClockOffset(t *testing.T) {
+	netKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	acc, err := accountdata.NewRandom()
+	require.NoError(t, err)
+
+	ac := &fakeAuthClient{writable: false}
+	a := &App{
+		auth:       ac,
+		localOnly:  newLocalOnlySpaces(),
+		syncStatus: syncstatus.NewService(),
+	}
+	a.startAuthObserver()
+	t.Cleanup(a.StopAuthObserver)
+
+	// Local clock is 2 hours AHEAD of coordinator: coordinator issues an empty receipt valid for 1 hour
+	// (IssuedAt = localNow - 2h, ValidUntil = localNow - 1h). Offset adjustment sees 1h remaining.
+	localNow := uint64(time.Now().Unix())
+	coordAheadIssued := localNow - 7200
+	coordAheadValid := localNow - 3600
+	aheadReceipt, err := anyauth.IssueReceipt(netKey, anyauth.ReceiptParams{
+		Account:    acc.SignKey.GetPublic(),
+		IssuedAt:   coordAheadIssued,
+		ValidUntil: coordAheadValid,
+	})
+	require.NoError(t, err)
+	ac.setStateAndNotify(false, nil, authclient.State{
+		Receipt:    aheadReceipt,
+		ValidUntil: coordAheadValid,
+		Enforced:   true,
+		Fetched:    true,
+	})
+	assert.False(t, a.HasExpiredAuthReceipt(), "fresh empty receipt must not read as expired when local clock is ahead of coordinator")
+
+	// Local clock is 2 hours BEHIND coordinator: once coordinator time advances past ValidUntil,
+	// offset adjustment detects expiry even though raw localNow < ValidUntil.
+	coordBehindIssued := localNow + 7200
+	coordBehindValid := coordBehindIssued + 60
+	behindReceipt, err := anyauth.IssueReceipt(netKey, anyauth.ReceiptParams{
+		Account:    acc.SignKey.GetPublic(),
+		IssuedAt:   coordBehindIssued,
+		ValidUntil: coordBehindValid,
+	})
+	require.NoError(t, err)
+	ac.setStateAndNotify(false, nil, authclient.State{
+		Receipt:    behindReceipt,
+		ValidUntil: coordBehindValid,
+		Enforced:   true,
+		Fetched:    true,
+	})
+	assert.False(t, a.HasExpiredAuthReceipt())
+	a.authClockOffsetSec.Add(61)
+	assert.True(t, a.HasExpiredAuthReceipt(), "empty receipt past coordinator ValidUntil must read as expired even when local clock is behind")
 }
 
 func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T) {
@@ -1184,12 +1278,16 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 	a.startAuthObserver()
 	t.Cleanup(a.StopAuthObserver)
 
-	// Closed space unregistered before grant wake must never run SyncHeads.
+	// Closed space unregistered before grant wake must never run SyncHeads, while surviving space must resume.
 	closedSp := &fakeResumeSpace{id: "space-closed"}
 	syncHandler.RegisterSpace(closedSp.id, closedSp)
-	a.noteAuthSpaceLoaded(closedSp.id, false, closedSp)
+	a.noteAuthSpaceLoaded(closedSp.id, authLoadSnap{authSeq: a.authChangeSeq.Load()}, closedSp)
 	syncHandler.UnregisterSpace(closedSp.id)
-	a.noteAuthSpaceClosed(closedSp.id)
+	a.noteAuthSpaceClosed(closedSp.id, closedSp)
+
+	survivingSp := &fakeResumeSpace{id: "space-surviving"}
+	syncHandler.RegisterSpace(survivingSp.id, survivingSp)
+	a.noteAuthSpaceLoaded(survivingSp.id, authLoadSnap{authSeq: a.authChangeSeq.Load()}, survivingSp)
 
 	// Concurrent loads and unloads while grants toggle under -race.
 	var wg sync.WaitGroup
@@ -1199,12 +1297,12 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 		for i := range 40 {
 			id := "dyn-" + time.Duration(i).String()
 			sp := &fakeResumeSpace{id: id}
-			wasWritable := ac.CanWrite(authproto.Permission_SyncWrite, id)
+			snap := a.sampleAuthLoad(id)
 			syncHandler.RegisterSpace(id, sp)
-			a.noteAuthSpaceLoaded(id, wasWritable, sp)
+			a.noteAuthSpaceLoaded(id, snap, sp)
 			if i%2 == 0 {
 				syncHandler.UnregisterSpace(id)
-				a.noteAuthSpaceClosed(id)
+				a.noteAuthSpaceClosed(id, sp)
 			}
 		}
 	}()
@@ -1213,8 +1311,11 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 		ac.setStateAndNotify(i%2 == 1, nil, authclient.State{Enforced: true, Fetched: true})
 	}
 	wg.Wait()
+	ac.setStateAndNotify(false, nil, authclient.State{Enforced: true, Fetched: true})
 	ac.setStateAndNotify(true, nil, authclient.State{Enforced: true, Fetched: true})
-	time.Sleep(30 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		return survivingSp.calls.Load() >= 1
+	}, 2*time.Second, 10*time.Millisecond, "surviving space must run resume SyncHeads")
 	assert.Zero(t, closedSp.calls.Load(), "closed space must never be resumed")
 
 	// A space whose load started while gated (wasWritable == false) and finished after
@@ -1224,12 +1325,172 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 		entered: make(chan struct{}, 1),
 	}
 	syncHandler.RegisterSpace(midGrantSp.id, midGrantSp)
-	a.noteAuthSpaceLoaded(midGrantSp.id, false, midGrantSp)
+	a.noteAuthSpaceLoaded(midGrantSp.id, authLoadSnap{authSeq: a.authChangeSeq.Load()}, midGrantSp)
 	select {
 	case <-midGrantSp.entered:
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "space loaded across false->true grant transition must resume")
 	}
+}
+
+func TestAuthObserver_LoadDipAndResumeFlapRequeueWritableRound(t *testing.T) {
+	ac := &fakeAuthClient{writable: true, state: authclient.State{Enforced: true, Fetched: true}}
+	syncHandler := newSpaceSyncHandler()
+	a := &App{
+		auth:       ac,
+		sync:       syncHandler,
+		localOnly:  newLocalOnlySpaces(),
+		syncStatus: syncstatus.NewService(),
+	}
+	a.startAuthObserver()
+	t.Cleanup(a.StopAuthObserver)
+
+	// Space starts loading while writable (wasWritable == true), grant dips true -> false -> true
+	// while cs.Init runs (before RegisterSpace), so wasWritable == true and cur == true at noteAuthSpaceLoaded,
+	// yet authChangeSeq != loadAuthSeq proves cs.Init may have withheld changes and must queue resume.
+	loadSnap := a.sampleAuthLoad("space-dip")
+	require.True(t, loadSnap.wasWritable)
+	ac.setStateAndNotify(false, nil, authclient.State{Enforced: true, Fetched: true})
+	ac.setStateAndNotify(true, nil, authclient.State{Enforced: true, Fetched: true})
+
+	dipSp := &fakeResumeSpace{
+		id:      "space-dip",
+		entered: make(chan struct{}, 2),
+	}
+	syncHandler.RegisterSpace(dipSp.id, dipSp)
+	a.noteAuthSpaceLoaded(dipSp.id, loadSnap, dipSp)
+	select {
+	case <-dipSp.entered:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "space whose load spanned a true->false->true grant dip must run resume SyncHeads")
+	}
+	require.Eventually(t, func() bool {
+		a.authMu.Lock()
+		defer a.authMu.Unlock()
+		return a.authPrevSpaces[dipSp.id]
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// WriteDenied does not increment authChangeSeq before authclient confirms via Observe.
+	seqBeforeDenied := a.authChangeSeq.Load()
+	a.WriteDenied("node-1", authproto.Permission_SyncWrite, dipSp.id)
+	assert.Equal(t, seqBeforeDenied, a.authChangeSeq.Load(), "WriteDenied must wait for confirmed Observe change before bumping authChangeSeq")
+
+	// trackingPushGate increments spaceWithheldSeq only when AllowPush returns false,
+	// catching wall-clock expiry + fetch recovery even before Observe fires.
+	var gateAllow atomic.Bool
+	gateAllow.Store(true)
+	gate := &trackingPushGate{
+		inner:      stubPushGate{allow: func(string, string) bool { return gateAllow.Load() }},
+		onWithheld: a.noteSpacePushWithheld,
+	}
+	withheldSnap := a.sampleAuthLoad("space-withheld-only")
+	require.True(t, gate.AllowPush("node-1", "space-withheld-only"))
+	assert.Equal(t, withheldSnap.withheldSeq, a.spaceWithheldSeq("space-withheld-only"))
+	gateAllow.Store(false)
+	require.False(t, gate.AllowPush("node-1", "space-withheld-only"))
+	assert.Greater(t, a.spaceWithheldSeq("space-withheld-only"), withheldSnap.withheldSeq)
+	gateAllow.Store(true)
+
+	withheldSp := &fakeResumeSpace{
+		id:      "space-withheld-only",
+		entered: make(chan struct{}, 2),
+	}
+	syncHandler.RegisterSpace(withheldSp.id, withheldSp)
+	a.noteAuthSpaceLoaded(withheldSp.id, withheldSnap, withheldSp)
+	select {
+	case <-withheldSp.entered:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "space that withheld a push during cs.Init must resume even before Observe bumps authChangeSeq")
+	}
+
+	// Grant flaps true -> false -> true while resume SyncHeads is in flight:
+	// authPrevSpaces stays false while in flight, and finishAuthResumeRound re-queues
+	// a fresh continuously-writable SyncHeads round before marking authPrevSpaces = true.
+	ac.setStateAndNotify(false, nil, authclient.State{Enforced: true, Fetched: true})
+	require.Eventually(t, func() bool {
+		a.authMu.Lock()
+		defer a.authMu.Unlock()
+		return !a.authPrevSpaces[dipSp.id]
+	}, 2*time.Second, 10*time.Millisecond)
+
+	flapSp := &fakeResumeSpace{
+		id:      "space-flap",
+		entered: make(chan struct{}, 4),
+		release: make(chan struct{}, 4),
+	}
+	syncHandler.RegisterSpace(flapSp.id, flapSp)
+	a.noteAuthSpaceLoaded(flapSp.id, a.sampleAuthLoad(flapSp.id), flapSp)
+
+	ac.setStateAndNotify(true, nil, authclient.State{Enforced: true, Fetched: true})
+	select {
+	case <-flapSp.entered:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "initial resume SyncHeads did not start")
+	}
+
+	a.authMu.Lock()
+	assert.False(t, a.authPrevSpaces[flapSp.id], "authPrevSpaces must stay false until SyncHeads completes continuously writable")
+	a.authMu.Unlock()
+
+	// Grant flaps true -> false -> true while round #1 is blocked inside SyncHeads.
+	ac.setStateAndNotify(false, nil, authclient.State{Enforced: true, Fetched: true})
+	ac.setStateAndNotify(true, nil, authclient.State{Enforced: true, Fetched: true})
+	flapSp.release <- struct{}{}
+
+	select {
+	case <-flapSp.entered:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "SyncHeads spanning a grant flap must re-run a continuously writable round")
+	}
+	close(flapSp.release)
+
+	require.Eventually(t, func() bool {
+		a.authMu.Lock()
+		defer a.authMu.Unlock()
+		return flapSp.calls.Load() >= 2 && a.authPrevSpaces[flapSp.id]
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Batch drained and filtered out while !CanWrite keeps authPrevSpaces = false,
+	// so a subsequent false -> true notification still queues resume.
+	filterSp := &fakeResumeSpace{
+		id:      "space-filter-drop",
+		entered: make(chan struct{}, 2),
+	}
+	syncHandler.RegisterSpace(filterSp.id, filterSp)
+	ac.mu.Lock()
+	ac.writable = false
+	ac.mu.Unlock()
+	a.authMu.Lock()
+	a.authPrevSpaces[filterSp.id] = true
+	a.authResumePending[filterSp.id] = filterSp
+	a.authMu.Unlock()
+	a.runPendingAuthResumes(context.Background())
+
+	a.authMu.Lock()
+	assert.False(t, a.authPrevSpaces[filterSp.id], "dropping a queued resume on !CanWrite must reset authPrevSpaces to false")
+	a.authMu.Unlock()
+
+	ac.setStateAndNotify(true, nil, authclient.State{Enforced: true, Fetched: true})
+	select {
+	case <-filterSp.entered:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "subsequent grant arrival after !CanWrite filter drop must resume")
+	}
+
+	// Evict + reload pointer identity: stale sp1 queued before reload as sp2 must neither run SyncHeads
+	// nor clobber sp2's authPrevSpaces / authResumePending state.
+	sp1 := &fakeResumeSpace{id: "space-reloaded"}
+	sp2 := &fakeResumeSpace{id: "space-reloaded"}
+	syncHandler.RegisterSpace(sp2.id, sp2)
+	a.authMu.Lock()
+	a.authPrevSpaces[sp2.id] = true
+	a.authResumePending[sp2.id] = sp1
+	a.authMu.Unlock()
+	a.runPendingAuthResumes(context.Background())
+	assert.Zero(t, sp1.calls.Load(), "stale evicted space instance must not run SyncHeads after reload")
+	a.authMu.Lock()
+	assert.True(t, a.authPrevSpaces[sp2.id], "stale space instance must not clobber reloaded space's authPrevSpaces")
+	a.authMu.Unlock()
 }
 
 func TestTreeSyncer_OutOfOrderGatedRoundsAndAllowPushRegimeFilter(t *testing.T) {
@@ -1328,10 +1589,33 @@ func TestTreeSyncer_OutOfOrderGatedRoundsAndAllowPushRegimeFilter(t *testing.T) 
 	assert.True(t, s.LastComparedAt.Equal(t10))
 	assert.Equal(t, 4, rounds)
 
-	// Grant revoked / node denial (allowPush == false): SyncGated(9, OtherUnread: true) records unsettled state,
-	// and a pre-revocation in-flight SyncAll finishing late must be dropped without sweeping or marking settled.
+	// Grant revoked / node denial (allowPush == false):
+	// 1. Even before any post-revocation SyncGated runs, Stats() hides the pre-revocation SyncAll settlement.
+	// 2. A post-revocation SyncUnchanged(8) does not copy LastComparedAt (t10) from the
+	//    pre-revocation !prev.Gated SyncAll snapshot onto a Gated: true snapshot.
+	// 3. A stale SyncGated(6) from before the writable window is still rejected by gatedMaxRound (8),
+	//    even though SyncAll recorded Round == 0.
 	allowPush.Store(false)
+	s = snapOf()
+	assert.False(t, s.ReadSettled, "pre-revocation SyncAll snapshot must not read as settled once allowPush=false")
+	assert.True(t, s.LastComparedAt.IsZero())
+
 	now = t0.Add(11 * time.Second)
+	require.NoError(t, ts.SyncUnchanged(ctx, p, 8))
+	s = snapOf()
+	assert.True(t, s.Gated)
+	assert.Equal(t, uint64(8), s.Round)
+	assert.True(t, s.LastComparedAt.IsZero(), "SyncUnchanged must not inherit LastComparedAt from pre-revocation SyncAll")
+	assert.Equal(t, 5, rounds)
+
+	now = t0.Add(11*time.Second + 500*time.Millisecond)
+	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{
+		Number:   6,
+		Withheld: []string{"w1"},
+	}))
+	assert.Equal(t, 5, rounds, "SyncGated(6) older than gatedMaxRound(8) across gated->writable->gated must be dropped")
+
+	now = t0.Add(12 * time.Second)
 	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{
 		Number:      9,
 		Withheld:    []string{"w1"},
@@ -1341,12 +1625,57 @@ func TestTreeSyncer_OutOfOrderGatedRoundsAndAllowPushRegimeFilter(t *testing.T) 
 	assert.Equal(t, uint64(9), s.Round)
 	assert.False(t, s.ReadSettled)
 	assert.True(t, s.LastComparedAt.IsZero())
-	assert.Equal(t, 5, rounds)
+	assert.Equal(t, 6, rounds)
 
-	now = t0.Add(12 * time.Second)
+	now = t0.Add(13 * time.Second)
 	require.NoError(t, ts.SyncAll(ctx, p, nil, nil))
 	s = snapOf()
 	assert.Equal(t, uint64(9), s.Round, "pre-revocation SyncAll finishing after allowPush=false must be dropped")
 	assert.False(t, s.ReadSettled)
-	assert.Equal(t, 5, rounds, "dropped pre-revocation SyncAll must not fire onRound")
+	assert.Equal(t, 6, rounds, "dropped pre-revocation SyncAll must not fire onRound")
+
+	// SyncGated starting at tStart < since and finishing at tFinish >= since stamps
+	// LastComparedAt = tStart (StartedAt), not tFinish, so ReadConvergedSince(since) stays false.
+	tStart := t0.Add(20 * time.Second)
+	tSince := t0.Add(21 * time.Second)
+	tFinish := t0.Add(22 * time.Second)
+	var nowCalls int
+	ts.now = func() time.Time {
+		nowCalls++
+		if nowCalls == 1 {
+			return tStart
+		}
+		return tFinish
+	}
+	require.NoError(t, ts.SyncGated(ctx, p, treesyncer.GatedRound{Number: 10}))
+	s = snapOf()
+	assert.True(t, s.LastSyncAt.Equal(tFinish))
+	assert.True(t, s.LastComparedAt.Equal(tStart), "LastComparedAt must anchor to round StartedAt, not completion time")
+
+	pl := &fakePool{peers: map[string]peer.Peer{"node-1": p}}
+	innerApp := new(app.App)
+	innerApp.Register(pl)
+	svc := syncstatus.NewService()
+	svc.SetCanWriteFn(func(string) bool { return false })
+	svc.SetPeerCountsFn(func(string) (int, int, int) { return 1, 0, 0 })
+	appForConv := &App{
+		a:          innerApp,
+		auth:       &fakeAuthClient{writable: false},
+		nodeConf:   &fakeNodeConf{nodeIds: []string{"node-1"}},
+		syncStatus: svc,
+		syncers:    map[string]*treeSyncerAdapter{"space-1": ts},
+		localOnly:  newLocalOnlySpaces(),
+	}
+	assert.True(t, appForConv.ReadConvergedSince("space-1", tStart))
+	assert.False(t, appForConv.ReadConvergedSince("space-1", tSince), "round started before since must not satisfy ReadConvergedSince")
+
+	// BulkSyncedFromPeerSince preserves local edits recorded at or after roundStartedAt.
+	tracker := svc.For("space-1")
+	tracker.HeadsChange("before-round", []string{"h1"})
+	time.Sleep(2 * time.Millisecond)
+	roundBegan := time.Now()
+	tracker.HeadsChange("at-or-after-round", []string{"h2"})
+	tracker.BulkSyncedFromPeerSince("node-1", roundBegan)
+	assert.Equal(t, space.SyncStateSynced, tracker.Object("before-round").State)
+	assert.Equal(t, space.SyncStateSyncing, tracker.Object("at-or-after-round").State, "edit made at or after roundStartedAt must stay Syncing")
 }

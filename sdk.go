@@ -743,14 +743,10 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// anything the forward catch-up or a lazy Get re-materialized.
 		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)),
 			zap.String("spaceId", rec.Id))
-		// A child space can wait for this device to change its read
-		// key (docs/child-spaces.md § Rotation pending). The watcher
-		// that does it starts here for a child, not at its first Get.
-		if spaceimpl.IsChild(rec) {
-			s.spaces.StartAclMirror(ctx, rec.Id)
-		} else {
-			s.spaces.MirrorOwnRole(ctx, rec)
-		}
+		// Start the ACL mirror watcher for every eager-loaded space so
+		// OwnRole, push keys, write gate, and any pending child key
+		// rotation stay current before the application's first Get.
+		s.spaces.StartAclMirror(ctx, rec.Id)
 	}
 
 	// Replay published read frontiers through the idempotent merge —

@@ -44,7 +44,7 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 	if acl == nil {
 		return true
 	}
-	wakeSeq := w.s.planWakeSeq.Load()
+	wakeSeq := w.planWakeSeq.Load()
 	if err := rotateIfPending(ctx, acl, handle.Inner().AclClient().AddRecord); err != nil {
 		// Offline, or another device rotated first: the next pass finds
 		// the rotation still pending, or done. A stopped watcher has no
@@ -53,7 +53,7 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 		switch {
 		case isPlanRequiredRotationErr(err):
 			w.awaitsPlan.Store(true)
-			if w.s.planWakeSeq.Load() != wakeSeq &&
+			if w.planWakeSeq.Load() != wakeSeq &&
 				w.s.app.CanWrite(authproto.Permission_SyncWrite, w.id) &&
 				w.awaitsPlan.CompareAndSwap(true, false) {
 				w.resetAndKick()
@@ -83,14 +83,15 @@ func (s *Service) nodeRound(spaceId string) {
 // WakePlanRequiredRotations retries every pending read-key rotation
 // deferred for lack of a sync-write grant once its space is writable.
 func (s *Service) WakePlanRequiredRotations() {
-	s.planWakeSeq.Add(1)
 	s.mu.Lock()
 	watchers := slices.Collect(maps.Values(s.aclMirrorWatchers))
 	s.mu.Unlock()
 	for _, w := range watchers {
-		if (s.app == nil || s.app.CanWrite(authproto.Permission_SyncWrite, w.id)) &&
-			w.awaitsPlan.CompareAndSwap(true, false) {
-			w.resetAndKick()
+		if s.app == nil || s.app.CanWrite(authproto.Permission_SyncWrite, w.id) {
+			w.planWakeSeq.Add(1)
+			if w.awaitsPlan.CompareAndSwap(true, false) {
+				w.resetAndKick()
+			}
 		}
 	}
 }

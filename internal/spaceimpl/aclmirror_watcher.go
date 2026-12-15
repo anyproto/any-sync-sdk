@@ -92,7 +92,8 @@ type aclMirrorWatcher struct {
 	awaitsNetwork atomic.Bool
 	// awaitsPlan is set while a rotation was deferred for lack of a
 	// sync-write grant (rotation.go).
-	awaitsPlan atomic.Bool
+	awaitsPlan  atomic.Bool
+	planWakeSeq atomic.Uint64
 }
 
 func newAclMirrorWatcher(s *Service, spaceId string) *aclMirrorWatcher {

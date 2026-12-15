@@ -454,7 +454,7 @@ func (f *filesAPI) Stats(ctx context.Context) (space.FileStats, error) {
 	canWriteFile := f.s.app.CanWrite(authproto.Permission_FileWrite, f.s.id)
 	limited := map[string]bool{}
 	planReq := map[string]bool{}
-	if q := f.s.parent.fqueue; q != nil {
+	if q := f.s.parent.fqueue; q != nil && f.s.canWrite(ctx) {
 		jobs, err := q.ListSpace(ctx, f.s.id)
 		if err != nil {
 			return space.FileStats{}, err
@@ -527,12 +527,13 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 		return err
 	}
 	canWrite := f.s.canWrite(ctx)
+	var kickedDurable bool
 	if canWrite {
 		f.s.parent.app.RefreshAuthOnManualAction(authproto.Permission_FileWrite, f.s.id)
-	}
-	kickedDurable, err := q.KickJob(ctx, status.KindDurable, f.s.id, fileId)
-	if err != nil {
-		return err
+		kickedDurable, err = q.KickJob(ctx, status.KindDurable, f.s.id, fileId)
+		if err != nil {
+			return err
+		}
 	}
 	if _, err = q.KickJob(ctx, status.KindPin, f.s.id, fileId); err != nil {
 		return err

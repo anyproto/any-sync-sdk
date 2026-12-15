@@ -1,6 +1,7 @@
 package anysyncx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -166,6 +167,13 @@ type App struct {
 	authPrevSpaces    map[string]bool
 	authResumePending map[string]commonspace.Space
 
+	authReceiptMu          sync.Mutex
+	authLastReceipt        []byte
+	authWithheldMu         sync.Mutex
+	authWithheld           map[string]uint64
+	authWithheldNext       uint64
+	authChangeSeq          atomic.Uint64
+	authClockOffsetSec     atomic.Int64
 	lastCoordDeniedRefresh atomic.Int64
 	lastManualAuthRefresh  atomic.Int64
 }
@@ -366,10 +374,12 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(p2pSrv).
 		Register(peerManagers).
 		Register(wrapComponent(coordinatorclient.New()))
+	var pushGate *trackingPushGate
 	if !cfg.Headless {
+		pushGate = &trackingPushGate{inner: wrapComponent(authclient.NewPushGate()).(syncdeps.PushGate)}
 		a.Register(newReceiptStore(filepath.Join(cfg.Storage.DataDir, receiptsDirName))).
 			Register(wrapComponent(authclient.New())).
-			Register(authclient.NewPushGate())
+			Register(pushGate)
 	}
 	a.Register(wrapComponent(rawNodes)).
 		Register(storage).
@@ -450,6 +460,11 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		cred:               cred,
 		pubsub:             psvc,
 		peerManagers:       peerManagers,
+		authWake:           mb.New[struct{}](1),
+		authResumeWake:     mb.New[struct{}](1),
+	}
+	if pushGate != nil {
+		pushGate.onWithheld = out.noteSpacePushWithheld
 	}
 	out.auth, _ = a.Component(authclient.CName).(authclient.Client)
 	out.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
@@ -586,8 +601,8 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// path sees the same map updated by space loads, and the app
 	// back-reference the peer-facing SpacePush handler loads through.
 	sync.headCache = out.headCache
-	sync.app.Store(out)
 	out.startAuthObserver()
+	sync.app.Store(out)
 	return out, nil
 }
 
@@ -698,7 +713,7 @@ func (a *App) HasExpiredAuthReceipt() bool {
 	if err := payload.UnmarshalVT(signed.GetPayload()); err != nil {
 		return false
 	}
-	now := uint64(time.Now().Unix())
+	now := uint64(max(time.Now().Unix()+a.authClockOffsetSec.Load(), 0))
 	if len(payload.GetGrants()) == 0 {
 		end := payload.GetValidUntil()
 		if st.ValidUntil > 0 && (end == 0 || st.ValidUntil < end) {
@@ -791,6 +806,13 @@ func (a *App) startAuthObserver() {
 		return
 	}
 	a.authMu.Lock()
+	if a.authWake == nil {
+		a.authWake = mb.New[struct{}](1)
+	}
+	if a.authResumeWake == nil {
+		a.authResumeWake = mb.New[struct{}](1)
+	}
+	authWake := a.authWake
 	a.authPrevDefault = a.CanWrite(authproto.Permission_SyncWrite, "")
 	a.authPrevSpaces = make(map[string]bool)
 	a.authResumePending = make(map[string]commonspace.Space)
@@ -803,17 +825,44 @@ func (a *App) startAuthObserver() {
 	}
 	a.authMu.Unlock()
 
-	a.authWake = mb.New[struct{}](1)
-	a.authResumeWake = mb.New[struct{}](1)
+	a.noteAuthReceiptState(a.auth.State())
 	ctx, cancel := context.WithCancel(context.Background())
 	a.authCancel = cancel
 	a.authDone = make(chan struct{})
 	a.authResumeDone = make(chan struct{})
-	a.authUnsub = a.auth.Observe(func(authclient.State) {
-		_ = a.authWake.TryAdd(struct{}{})
+	a.authUnsub = a.auth.Observe(func(st authclient.State) {
+		a.authChangeSeq.Add(1)
+		a.noteAuthReceiptState(st)
+		_ = authWake.TryAdd(struct{}{})
 	})
 	go a.authObserverLoop(ctx)
 	go a.authResumeLoop(ctx)
+}
+
+func (a *App) noteAuthReceiptState(st authclient.State) {
+	if !st.Fetched || len(st.Receipt) == 0 {
+		return
+	}
+	a.authReceiptMu.Lock()
+	same := bytes.Equal(a.authLastReceipt, st.Receipt)
+	if !same {
+		a.authLastReceipt = slices.Clone(st.Receipt)
+	}
+	a.authReceiptMu.Unlock()
+	if same {
+		return
+	}
+	var signed authproto.SignedReceipt
+	if err := signed.UnmarshalVT(st.Receipt); err != nil {
+		return
+	}
+	var payload authproto.ReceiptPayload
+	if err := payload.UnmarshalVT(signed.GetPayload()); err != nil {
+		return
+	}
+	if issued := payload.GetIssuedAt(); issued > 0 {
+		a.authClockOffsetSec.Store(int64(issued) - time.Now().Unix())
+	}
 }
 
 func (a *App) authObserverLoop(ctx context.Context) {
@@ -829,31 +878,83 @@ func (a *App) authObserverLoop(ctx context.Context) {
 	}
 }
 
-func (a *App) noteAuthSpaceLoaded(spaceId string, wasWritable bool, sp commonspace.Space) {
+func (a *App) sampleAuthLoad(spaceId string) authLoadSnap {
+	return authLoadSnap{
+		authSeq:     a.authChangeSeq.Load(),
+		withheldSeq: a.spaceWithheldSeq(spaceId),
+		wasWritable: a.CanWrite(authproto.Permission_SyncWrite, spaceId),
+	}
+}
+
+func (a *App) noteSpacePushWithheld(spaceId string) {
+	if spaceId == "" || a.IsLocalOnly(spaceId) {
+		return
+	}
+	a.authWithheldMu.Lock()
+	if a.authWithheld == nil {
+		a.authWithheld = make(map[string]uint64)
+	}
+	a.authWithheldNext++
+	a.authWithheld[spaceId] = a.authWithheldNext
+	a.authWithheldMu.Unlock()
+}
+
+func (a *App) spaceWithheldSeq(spaceId string) uint64 {
+	a.authWithheldMu.Lock()
+	seq := a.authWithheld[spaceId]
+	a.authWithheldMu.Unlock()
+	return seq
+}
+
+func (a *App) clearSpacePushWithheld(spaceId string) {
+	a.authWithheldMu.Lock()
+	delete(a.authWithheld, spaceId)
+	a.authWithheldMu.Unlock()
+}
+
+func (a *App) noteAuthSpaceLoaded(spaceId string, snap authLoadSnap, sp commonspace.Space) {
 	if a.auth == nil || a.IsLocalOnly(spaceId) {
 		return
 	}
 	queued := false
+	var authResumeWake *mb.MB[struct{}]
 	a.authMu.Lock()
 	cur := a.CanWrite(authproto.Permission_SyncWrite, spaceId)
 	if a.authPrevSpaces != nil {
-		a.authPrevSpaces[spaceId] = cur
-		if !wasWritable && cur && sp != nil && a.authResumePending != nil {
+		mayHaveWithheld := !snap.wasWritable ||
+			a.authChangeSeq.Load() != snap.authSeq ||
+			a.spaceWithheldSeq(spaceId) != snap.withheldSeq
+		shouldQueue := mayHaveWithheld && cur && sp != nil && a.authResumePending != nil
+		if shouldQueue {
+			a.authPrevSpaces[spaceId] = false
 			a.authResumePending[spaceId] = sp
 			queued = true
+			authResumeWake = a.authResumeWake
+		} else {
+			a.authPrevSpaces[spaceId] = cur
 		}
 	}
 	a.authMu.Unlock()
-	if queued && a.authResumeWake != nil {
-		_ = a.authResumeWake.TryAdd(struct{}{})
+	if queued && authResumeWake != nil {
+		_ = authResumeWake.TryAdd(struct{}{})
 	}
 }
 
-func (a *App) noteAuthSpaceClosed(spaceId string) {
+func (a *App) noteAuthSpaceClosed(spaceId string, sp commonspace.Space) {
+	clearWithheld := false
 	a.authMu.Lock()
-	delete(a.authPrevSpaces, spaceId)
-	delete(a.authResumePending, spaceId)
+	reg, same := a.authSpaceMatchLocked(spaceId, sp)
+	if !reg || same || sp == nil {
+		delete(a.authPrevSpaces, spaceId)
+		delete(a.authResumePending, spaceId)
+		clearWithheld = true
+	} else if a.authResumePending[spaceId] == sp {
+		delete(a.authResumePending, spaceId)
+	}
 	a.authMu.Unlock()
+	if clearWithheld {
+		a.clearSpacePushWithheld(spaceId)
+	}
 }
 
 func (a *App) handleAuthChange() {
@@ -895,12 +996,19 @@ func (a *App) enqueueNewlyWritableSpaces() {
 			prev = a.authPrevDefault
 		}
 		cur := a.CanWrite(authproto.Permission_SyncWrite, id)
-		nextSpaces[id] = cur
-		if !prev && cur {
+		_, alreadyPending := a.authResumePending[id]
+		qNow := !prev && cur
+		if qNow {
 			a.authResumePending[id] = sp
 			queued = true
 		} else if !cur {
 			delete(a.authResumePending, id)
+			alreadyPending = false
+		}
+		if cur && (alreadyPending || qNow) {
+			nextSpaces[id] = false
+		} else {
+			nextSpaces[id] = cur
 		}
 	}
 	a.authPrevDefault = nowDefault
@@ -937,13 +1045,24 @@ func (a *App) runPendingAuthResumes(ctx context.Context) {
 		a.authMu.Unlock()
 
 		batch = slices.DeleteFunc(batch, func(sp commonspace.Space) bool {
-			if a.IsLocalOnly(sp.Id()) || !a.CanWrite(authproto.Permission_SyncWrite, sp.Id()) {
+			id := sp.Id()
+			if a.IsLocalOnly(id) {
 				return true
 			}
 			if a.sync != nil {
-				if _, err := a.sync.getSpace(sp.Id()); err != nil {
+				curSp, err := a.sync.getSpace(id)
+				if err != nil {
+					a.noteAuthSpaceClosed(id, sp)
 					return true
 				}
+				if curSp != sp {
+					a.dropStaleAuthResume(id, sp)
+					return true
+				}
+			}
+			if !a.CanWrite(authproto.Permission_SyncWrite, id) {
+				a.markAuthResumePendingGate(id, sp)
+				return true
 			}
 			return false
 		})
@@ -964,18 +1083,129 @@ func (a *App) runPendingAuthResumes(ctx context.Context) {
 			go func(sp commonspace.Space) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if !a.CanWrite(authproto.Permission_SyncWrite, sp.Id()) {
+				id := sp.Id()
+				if a.sync != nil {
+					curSp, err := a.sync.getSpace(id)
+					if err != nil {
+						a.noteAuthSpaceClosed(id, sp)
+						return
+					}
+					if curSp != sp {
+						a.dropStaleAuthResume(id, sp)
+						return
+					}
+				}
+				start := a.sampleAuthLoad(id)
+				if !start.wasWritable {
+					a.markAuthResumePendingGate(id, sp)
 					return
 				}
 				syncCtx, cancel := context.WithTimeout(ctx, authResumeSyncTimeout)
 				defer cancel()
 				if err := sp.SyncHeads(syncCtx); err != nil {
-					streamLog.Debug("auth resume head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
+					streamLog.Debug("auth resume head-sync", zap.String("spaceId", id), zap.Error(err))
 				}
+				a.finishAuthResumeRound(ctx, id, sp, start)
 			}(sp)
 		}
 		wg.Wait()
 	}
+}
+
+func (a *App) dropStaleAuthResume(spaceId string, sp commonspace.Space) {
+	a.authMu.Lock()
+	if a.authResumePending[spaceId] == sp {
+		delete(a.authResumePending, spaceId)
+	}
+	a.authMu.Unlock()
+}
+
+func (a *App) markAuthResumePendingGate(spaceId string, sp commonspace.Space) {
+	clearWithheld := false
+	a.authMu.Lock()
+	reg, same := a.authSpaceMatchLocked(spaceId, sp)
+	switch {
+	case !reg:
+		delete(a.authPrevSpaces, spaceId)
+		delete(a.authResumePending, spaceId)
+		clearWithheld = true
+	case !same:
+		if a.authResumePending[spaceId] == sp {
+			delete(a.authResumePending, spaceId)
+		}
+	default:
+		if a.authPrevSpaces != nil {
+			a.authPrevSpaces[spaceId] = false
+		}
+	}
+	a.authMu.Unlock()
+	if clearWithheld {
+		a.clearSpacePushWithheld(spaceId)
+	}
+}
+
+func (a *App) finishAuthResumeRound(ctx context.Context, spaceId string, sp commonspace.Space, start authLoadSnap) {
+	var wake *mb.MB[struct{}]
+	a.authMu.Lock()
+	reg, same := a.authSpaceMatchLocked(spaceId, sp)
+	if !reg {
+		delete(a.authPrevSpaces, spaceId)
+		delete(a.authResumePending, spaceId)
+		a.authMu.Unlock()
+		a.clearSpacePushWithheld(spaceId)
+		return
+	}
+	if !same {
+		if a.authResumePending[spaceId] == sp {
+			delete(a.authResumePending, spaceId)
+		}
+		a.authMu.Unlock()
+		return
+	}
+	cur := a.CanWrite(authproto.Permission_SyncWrite, spaceId)
+	continuouslyWritable := cur &&
+		a.authChangeSeq.Load() == start.authSeq &&
+		a.spaceWithheldSeq(spaceId) == start.withheldSeq
+	switch {
+	case continuouslyWritable:
+		if a.authPrevSpaces != nil {
+			a.authPrevSpaces[spaceId] = true
+		}
+	case cur && ctx.Err() == nil:
+		if a.authPrevSpaces != nil {
+			a.authPrevSpaces[spaceId] = false
+		}
+		if a.authResumePending != nil {
+			a.authResumePending[spaceId] = sp
+			wake = a.authResumeWake
+		}
+	default:
+		if a.authPrevSpaces != nil {
+			a.authPrevSpaces[spaceId] = false
+		}
+	}
+	a.authMu.Unlock()
+	if wake != nil {
+		_ = wake.TryAdd(struct{}{})
+	}
+}
+
+func (a *App) authSpaceMatchLocked(spaceId string, sp commonspace.Space) (registered, same bool) {
+	if a.sync != nil {
+		curSp, err := a.sync.getSpace(spaceId)
+		if err != nil {
+			return false, false
+		}
+		return true, sp != nil && curSp == sp
+	}
+	_, ok := a.authPrevSpaces[spaceId]
+	if !ok {
+		return false, false
+	}
+	if pending, hasPending := a.authResumePending[spaceId]; hasPending && sp != nil && pending != sp {
+		return true, false
+	}
+	return true, true
 }
 
 // SyncStatus exposes the per-account sync-status registry. Its
@@ -1289,14 +1519,18 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	// tracker has never seen (cold-restored, no recent hook) also
 	// read as Synced. Non-zero counts or errors are no-ops here;
 	// the per-tree HeadsApply path still handles them.
+	var ts *treeSyncerAdapter
 	onRound := func(out PeerRoundOutcome) {
 		a.nodeAnswered(spaceId, out.PeerId)
 		if !out.Compared || out.Err != nil || out.New != 0 || out.Changed != 0 {
 			return
 		}
-		a.syncStatus.For(spaceId).BulkSyncedFromPeer(out.PeerId)
+		if ts != nil && !ts.isCurrentRound(out) {
+			return
+		}
+		a.syncStatus.For(spaceId).BulkSyncedFromPeerSince(out.PeerId, out.StartedAt)
 	}
-	ts := newTreeSyncer(spaceId, a.tree.registry, onRound)
+	ts = newTreeSyncer(spaceId, a.tree.registry, onRound)
 	ts.limits = a.treeLimits
 	if a.pushGate != nil && !a.IsLocalOnly(spaceId) {
 		ts.allowPush = func(peerId string) bool {
@@ -1384,11 +1618,11 @@ func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since 
 	if st.State == space.SyncStateOffline ||
 		st.State == space.SyncStateError ||
 		st.NetworkPeers == 0 ||
-		a.hasDirectReadPeer(spaceId, st) ||
+		a.hasDirectReadPeer(spaceId, since, st) ||
 		a.ParkedTreeCount(spaceId) > 0 ||
 		a.SyncingTreeCount(spaceId) > 0 ||
 		a.CanWrite(authproto.Permission_SyncWrite, spaceId) ||
-		a.hasResponsibleNodeRound(spaceId) ||
+		a.hasRecordedPeerRound(spaceId) ||
 		a.nodes == nil {
 		return false
 	}
@@ -1396,8 +1630,11 @@ func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since 
 	return errors.Is(err, spacesyncproto.ErrSpaceMissing)
 }
 
-func (a *App) hasDirectReadPeer(spaceId string, st space.SpaceSyncStatus) bool {
+func (a *App) hasDirectReadPeer(spaceId string, since time.Time, st space.SpaceSyncStatus) bool {
 	if st.LocalPeers > 0 {
+		return true
+	}
+	if a.peerManagers != nil && a.peerManagers.usedDirectPeerSince(spaceId, since) {
 		return true
 	}
 	if st.GlobalPeers == 0 || (a.peerManagers != nil && a.peerManagers.globalPeers == nil) {
@@ -1422,11 +1659,17 @@ func (a *App) hasDirectReadPeer(spaceId string, st space.SpaceSyncStatus) bool {
 	})
 }
 
-func (a *App) hasResponsibleNodeRound(spaceId string) bool {
+func (a *App) hasRecordedPeerRound(spaceId string) bool {
 	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
-		return !p.LastSyncAt.IsZero() &&
-			p.LastErr == "" &&
-			(a.nodeConf == nil || slices.Contains(a.nodeConf.NodeIds(spaceId), p.PeerId))
+		if p.LastSyncAt.IsZero() || p.LastErr != "" {
+			return false
+		}
+		if a.nodeConf == nil || slices.Contains(a.nodeConf.NodeIds(spaceId), p.PeerId) {
+			return true
+		}
+		return a.peerStore != nil &&
+			(slices.Contains(a.peerStore.LocalPeerIds(spaceId), p.PeerId) ||
+				slices.Contains(a.peerStore.GlobalPeerIds(spaceId), p.PeerId))
 	})
 }
 
@@ -1617,6 +1860,32 @@ func (a *App) P2PStatus() sdkp2p.Status {
 	return st
 }
 
+type authLoadSnap struct {
+	authSeq     uint64
+	withheldSeq uint64
+	wasWritable bool
+}
+
+type trackingPushGate struct {
+	inner      syncdeps.PushGate
+	onWithheld func(spaceId string)
+}
+
+func (g *trackingPushGate) Init(a *app.App) error { return g.inner.Init(a) }
+func (g *trackingPushGate) Name() string          { return g.inner.Name() }
+
+func (g *trackingPushGate) AllowPush(peerId, spaceId string) bool {
+	ok := g.inner.AllowPush(peerId, spaceId)
+	if !ok && spaceId != "" && g.onWithheld != nil {
+		g.onWithheld(spaceId)
+	}
+	return ok
+}
+
+func (g *trackingPushGate) PushFailed(peerId, spaceId string, err error) {
+	g.inner.PushFailed(peerId, spaceId, err)
+}
+
 // loadAccountKeys decodes the raw seeds from the auth.Provider into
 // any-sync crypto keys. Both keys are required — empty seeds are a
 // caller bug.
@@ -1648,12 +1917,15 @@ var _ = accountservice.CName
 
 var monoEpoch = time.Now()
 
-func monoNow() int64 {
-	return max(int64(time.Since(monoEpoch))+1, 1)
+func monoElapsed(epoch, now time.Time) int64 {
+	return max(int64(now.Sub(epoch))+1, 1)
 }
 
 func tryEvery(last *atomic.Int64, interval time.Duration) bool {
-	now := monoNow()
+	return tryEveryAt(last, monoElapsed(monoEpoch, time.Now()), interval)
+}
+
+func tryEveryAt(last *atomic.Int64, now int64, interval time.Duration) bool {
 	for {
 		prev := last.Load()
 		if prev != 0 && now-prev < int64(interval) {

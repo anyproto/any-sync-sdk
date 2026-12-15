@@ -90,6 +90,9 @@ type aclMirrorWatcher struct {
 	// awaitsNetwork is set while a rotation was not published because
 	// the network did not answer (rotation.go).
 	awaitsNetwork atomic.Bool
+	// awaitsPlan is set while a rotation was deferred for lack of a
+	// sync-write grant (rotation.go).
+	awaitsPlan atomic.Bool
 }
 
 func newAclMirrorWatcher(s *Service, spaceId string) *aclMirrorWatcher {
@@ -118,6 +121,10 @@ func (w *aclMirrorWatcher) UpdateAcl(list.AclList) {
 func (w *aclMirrorWatcher) resetAndKick() {
 	w.retryMu.Lock()
 	w.attempts = 0
+	if w.retryTimer != nil {
+		w.retryTimer.Stop()
+		w.retryTimer = nil
+	}
 	w.retryMu.Unlock()
 	w.kick()
 }
@@ -299,6 +306,10 @@ func (w *aclMirrorWatcher) mirrorOwnRole(ctx context.Context, cur techspace.Spac
 	if _, err := w.s.tsp.SetOwnRole(ctx, w.id, role); err != nil {
 		aclMirrorLog.Warn("mirror own role write failed", zap.String("spaceId", w.id), zap.Error(err))
 		return false
+	}
+	if w.s.app != nil && w.s.app.SyncStatus() != nil {
+		w.s.app.SyncStatus().Refresh(w.id)
+		w.s.app.SyncStatus().PresenceChanged()
 	}
 	return true
 }

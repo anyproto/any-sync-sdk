@@ -1366,10 +1366,11 @@ func (s *Service) SyncSpaceList(ctx context.Context) error {
 func (s *Service) WaitListSynced(ctx context.Context) error {
 	backoff := time.Second
 	for {
+		roundStart := time.Now()
 		if s.tsp.SpaceId() != "" &&
 			s.tsp.SyncHeads(ctx) == nil &&
 			s.app.ParkedTreeCount(s.tsp.SpaceId()) == 0 &&
-			s.app.ReadConverged(s.tsp.SpaceId()) {
+			s.app.ReadConvergedSince(s.tsp.SpaceId(), roundStart) {
 			return nil
 		}
 		select {

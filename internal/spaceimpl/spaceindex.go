@@ -297,6 +297,7 @@ func (s *spaceImpl) WaitIndexSynced(ctx context.Context) error {
 	}
 	backoff := time.Second
 	for {
+		roundStart := time.Now()
 		serr := s.app.SyncHeads(ctx, s.id)
 		if serr != nil {
 			lastErr = serr // offline round — keep waiting; the caller's ctx is the only deadline
@@ -309,7 +310,7 @@ func (s *spaceImpl) WaitIndexSynced(ctx context.Context) error {
 		// any-sync swallows per-peer failures; the rollup flips Synced
 		// only on HeadsApply from a responsible peer). Absent tree after
 		// convergence = index exists nowhere = done.
-		if serr == nil && s.app.ReadConverged(s.id) {
+		if serr == nil && s.app.ReadConvergedSince(s.id, roundStart) {
 			_, gerr := s.store.Get(ctx, objectId)
 			if gerr == nil || errors.Is(gerr, treestorage.ErrUnknownTreeId) {
 				return nil

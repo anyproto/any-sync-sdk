@@ -88,13 +88,20 @@ type PeerSyncSnapshot struct {
 // fetch stage writes storage only and leaves the build to the
 // registry.
 //
-// PeerRoundCallback fires after every SyncAll completes. Wired by
-// the App to route 0/0 success rounds into the syncstatus tracker
-// for the space-level "all synced" sweep. peerId is the responsible
-// peer (caller filters); newCount / changedCount are the post-
-// deletionState-filter sizes (what SyncAll actually acted on); err
-// is the SyncAll error, nil on success.
-type PeerRoundCallback func(peerId string, newCount, changedCount int, err error)
+// PeerRoundOutcome reports the result of one SyncAll, SyncGated, or
+// SyncUnchanged round against a peer.
+type PeerRoundOutcome struct {
+	Err      error
+	PeerId   string
+	New      int
+	Changed  int
+	Compared bool
+}
+
+// PeerRoundCallback fires after every round completes. Wired by the App
+// to route 0/0 compared success rounds into the syncstatus tracker for
+// the space-level "all synced" sweep.
+type PeerRoundCallback func(PeerRoundOutcome)
 
 // TreeFetchedCallback fires after a tree missing locally was fetched
 // from a peer during SyncAll, with the heads it now holds: the tree is
@@ -126,6 +133,13 @@ type inlineRound struct {
 	missing   []string
 }
 
+type roundSpec struct {
+	existing []string
+	missing  []string
+	withheld int
+	compared bool
+}
+
 type treeSyncerAdapter struct {
 	spaceId string
 	// registry is shared across all per-space treeSyncerAdapters; it
@@ -133,11 +147,12 @@ type treeSyncerAdapter struct {
 	// right listener for each.
 	registry SpaceRegistry
 
-	// statsMu guards stats. The map keys by peer.Id() and holds the
-	// latest snapshot per peer (one row per peer ever seen since
-	// boot). In-memory only; cleared on SDK restart.
-	statsMu sync.Mutex
-	stats   map[string]PeerSyncSnapshot
+	// statsMu guards stats and withheld. Both maps key by peer.Id() and
+	// hold the latest snapshot / withheld count per peer (one row per
+	// peer ever seen since boot). In-memory only; cleared on SDK restart.
+	statsMu  sync.Mutex
+	stats    map[string]PeerSyncSnapshot
+	withheld map[string]int
 
 	// onRound is the optional space-level "round done" callback —
 	// fires on every SyncAll. nil-safe.
@@ -182,15 +197,19 @@ type treeSyncerAdapter struct {
 	log logger.CtxLogger
 }
 
-// Compile-time check: the adapter implements any-sync's optional
-// PullFilter extension (selective sync by tree type).
-var _ treesyncer.PullFilter = (*treeSyncerAdapter)(nil)
+// Compile-time checks: the adapter implements any-sync's optional
+// PullFilter and GatedSyncer extensions.
+var (
+	_ treesyncer.PullFilter  = (*treeSyncerAdapter)(nil)
+	_ treesyncer.GatedSyncer = (*treeSyncerAdapter)(nil)
+)
 
 func newTreeSyncer(spaceId string, registry SpaceRegistry, onRound PeerRoundCallback) *treeSyncerAdapter {
 	t := &treeSyncerAdapter{
 		spaceId:  spaceId,
 		registry: registry,
 		stats:    map[string]PeerSyncSnapshot{},
+		withheld: map[string]int{},
 		onRound:  onRound,
 		pending:  map[string]parkedTree{},
 		limits:   newPeerLimits(),
@@ -259,7 +278,12 @@ func (t *treeSyncerAdapter) ShouldPull(ctx context.Context, objectId string, roo
 // SDK boot ordering, and silently bypassing it would re-create the
 // listener-loss bug this method exists to fix.
 func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, missing []string) error {
-	return t.syncRound(ctx, p, existing, missing, 0)
+	t.setLastWithheld(p.Id(), 0)
+	return t.syncRound(ctx, p, roundSpec{
+		existing: existing,
+		missing:  missing,
+		compared: true,
+	})
 }
 
 // SyncGated implements any-sync's optional treesyncer.GatedSyncer for peers
@@ -267,16 +291,62 @@ func (t *treeSyncerAdapter) SyncAll(ctx context.Context, p peer.Peer, existing, 
 // while accounting for withheld local-only trees so the round does not report
 // false convergence.
 func (t *treeSyncerAdapter) SyncGated(ctx context.Context, p peer.Peer, round treesyncer.GatedRound) error {
-	return t.syncRound(ctx, p, round.Existing, round.Missing, len(round.Withheld))
+	t.setLastWithheld(p.Id(), len(round.Withheld))
+	return t.syncRound(ctx, p, roundSpec{
+		existing: round.Existing,
+		missing:  round.Missing,
+		withheld: len(round.Withheld),
+		compared: true,
+	})
 }
 
-func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, existing, missing []string, withheld int) (err error) {
+// SyncUnchanged handles a gated periodic round that skipped object comparison
+// because the peer holds nothing this side lacks: parked trees still retry and
+// round callbacks replay the last round's withheld count without marking
+// uncompared local edits as synced.
+func (t *treeSyncerAdapter) SyncUnchanged(ctx context.Context, p peer.Peer) error {
+	return t.syncRound(ctx, p, roundSpec{
+		withheld: t.lastWithheld(p.Id()),
+		compared: false,
+	})
+}
+
+func (t *treeSyncerAdapter) setLastWithheld(peerId string, count int) {
+	if peerId == "" {
+		return
+	}
+	t.statsMu.Lock()
+	if t.withheld == nil {
+		t.withheld = make(map[string]int)
+	}
+	t.withheld[peerId] = count
+	t.statsMu.Unlock()
+}
+
+func (t *treeSyncerAdapter) lastWithheld(peerId string) int {
+	if peerId == "" {
+		return 0
+	}
+	t.statsMu.Lock()
+	defer t.statsMu.Unlock()
+	return t.withheld[peerId]
+}
+
+func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec roundSpec) (err error) {
 	gate, ok := t.job.enterRound()
 	if !ok {
 		return nil
 	}
 	defer t.job.leaveRound()
-	defer func() { t.record(p.Id(), len(missing), len(existing)+withheld, err) }()
+	defer func() {
+		t.record(PeerRoundOutcome{
+			Err:      err,
+			PeerId:   p.Id(),
+			New:      len(spec.missing),
+			Changed:  len(spec.existing) + spec.withheld,
+			Compared: spec.compared,
+		})
+	}()
 	if t.registry == nil {
 		return ErrSpaceRegistryUnset
 	}
@@ -288,12 +358,12 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, existing
 		t.syncInline(ctx, inlineRound{
 			activeCtx: gate.inlineCtx,
 			peer:      p,
-			existing:  existing,
-			missing:   missing,
+			existing:  spec.existing,
+			missing:   spec.missing,
 		})
 		return nil
 	}
-	return t.job.wait(ctx, gate.waitCtx, t.job.add(p, existing, missing, t.pendingIds()))
+	return t.job.wait(ctx, gate.waitCtx, t.job.add(p, spec.existing, spec.missing, t.pendingIds()))
 }
 
 // syncInline syncs a round's trees within the round, one at a time, in
@@ -726,28 +796,28 @@ func (t *treeSyncerAdapter) clearPending(id string) (recovered, missing bool) {
 // record stores the latest per-peer snapshot and fires the
 // onRound callback. Overwrites any prior row for peerId — only
 // the most recent round is retained.
-func (t *treeSyncerAdapter) record(peerId string, newCount, changedCount int, err error) {
-	if peerId == "" {
+func (t *treeSyncerAdapter) record(out PeerRoundOutcome) {
+	if out.PeerId == "" {
 		return
 	}
 	t.pendingMu.Lock()
 	pendingCount := len(t.pending)
 	t.pendingMu.Unlock()
 	snap := PeerSyncSnapshot{
-		PeerId:     peerId,
+		PeerId:     out.PeerId,
 		LastSyncAt: t.nowTime(),
-		New:        newCount,
-		Changed:    changedCount,
+		New:        out.New,
+		Changed:    out.Changed,
 		Pending:    pendingCount,
 	}
-	if err != nil {
-		snap.LastErr = err.Error()
+	if out.Err != nil {
+		snap.LastErr = out.Err.Error()
 	}
 	t.statsMu.Lock()
-	t.stats[peerId] = snap
+	t.stats[out.PeerId] = snap
 	t.statsMu.Unlock()
 	if t.onRound != nil {
-		t.onRound(peerId, newCount, changedCount, err)
+		t.onRound(out)
 	}
 }
 

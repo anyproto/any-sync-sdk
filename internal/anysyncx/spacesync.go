@@ -400,7 +400,7 @@ const resyncTimeout = 20 * time.Second
 
 const (
 	reconnectRefreshBootGrace = 2 * time.Second
-	reconnectRefreshDebounce  = 5 * time.Second
+	reconnectRefreshDebounce  = 30 * time.Second
 )
 
 func newStreamHandler(sh *spaceSyncHandler) *streamHandler {
@@ -480,10 +480,11 @@ func (h *streamHandler) maybeRefreshAuth() {
 	if h.startedAt.IsZero() || time.Since(h.startedAt) < reconnectRefreshBootGrace {
 		return
 	}
-	if !tryEvery(&h.lastAuthRefresh, reconnectRefreshDebounce) {
+	app := h.syncHandler.app.Load()
+	if app == nil || !app.HasExpiredAuthReceipt() {
 		return
 	}
-	if app := h.syncHandler.app.Load(); app != nil {
+	if tryEvery(&h.lastAuthRefresh, reconnectRefreshDebounce) {
 		app.AuthRefresh()
 	}
 }

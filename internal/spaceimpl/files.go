@@ -522,7 +522,6 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	if q == nil {
 		return errors.New("files: not configured")
 	}
-	f.s.app.RefreshIfDenied(authproto.Permission_FileWrite, f.s.id)
 	row, err := f.s.PayloadsInternal().FindRow(ctx, fileId)
 	if err != nil {
 		return err

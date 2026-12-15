@@ -303,6 +303,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		_ = db.Close()
 		return nil, fmt.Errorf("anysyncsdk: open files queue: %w", err)
 	}
+	filesQueue.SetCanWriteFn(func(spaceId string) bool {
+		return app.CanWrite(authproto.Permission_FileWrite, spaceId)
+	})
 	filesUpload.SetQueue(filesQueue)
 	filesFetch := fetch.New(filesStore, baseURL)
 	// P2P files: serve our stored CAR objects to LAN peers and
@@ -390,10 +393,24 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		}
 		return key
 	})
+	app.SyncStatus().SetCanWriteFn(func(spaceId string) bool {
+		if app.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+			return true
+		}
+		if spaceId != tsp.SpaceId() {
+			if rec, ok := tsp.Get(context.Background(), spaceId); ok {
+				if rec.GuestKey != "" || rec.OwnRole == space.PermissionReader || rec.OwnRole == space.PermissionGuest {
+					return true
+				}
+			}
+		}
+		return false
+	})
 	// Start the background workers only after the last fallible Open
 	// step — a failed Open must not leak goroutines polling a closed DB.
 	account := newAccountImpl(app, tsp, spaces, filesBroker, filesStore)
 	app.SetOnAuthWake(func() {
+		spaces.WakePlanRequiredRotations()
 		filesQueue.WakePlanRequired(func(spaceId string) bool {
 			return app.CanWrite(authproto.Permission_FileWrite, spaceId)
 		})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -147,15 +148,20 @@ type App struct {
 	// PubSub* pass-throughs.
 	pubsub pubsub.Service
 
-	auth             authclient.Client
-	peerManagers     *peerManagerProvider
-	lastRetryRefresh atomic.Int64
-	onAuthWake       atomic.Pointer[func()]
-	authWake         *mb.MB[struct{}]
-	authCancel       context.CancelFunc
-	authUnsub        func()
-	authDone         chan struct{}
-	authStopOnce     sync.Once
+	auth              authclient.Client
+	peerManagers      *peerManagerProvider
+	onAuthWake        atomic.Pointer[func()]
+	authWake          *mb.MB[struct{}]
+	authResumeWake    *mb.MB[struct{}]
+	authCancel        context.CancelFunc
+	authUnsub         func()
+	authDone          chan struct{}
+	authResumeDone    chan struct{}
+	authStopOnce      sync.Once
+	authMu            sync.Mutex
+	authPrevDefault   bool
+	authPrevSpaces    map[string]bool
+	authResumePending map[string]commonspace.Space
 }
 
 // componentWrap, when set, may replace the coordinator client, the node
@@ -602,7 +608,6 @@ func (a *App) Close(ctx context.Context) error {
 }
 
 const (
-	retryRefreshDebounce  = 2 * time.Second
 	authResumeConcurrency = 4
 	authResumeSyncTimeout = 20 * time.Second
 )
@@ -641,12 +646,14 @@ func (a *App) AuthRefresh() {
 	}
 }
 
-// RefreshIfDenied triggers a debounced receipt refresh when writes with
-// perm to spaceId are currently blocked.
-func (a *App) RefreshIfDenied(perm authproto.Permission, spaceId string) {
-	if !a.CanWrite(perm, spaceId) && tryEvery(&a.lastRetryRefresh, retryRefreshDebounce) {
-		a.AuthRefresh()
+// HasExpiredAuthReceipt reports whether a receipt is currently held and
+// its expiry timestamp has passed.
+func (a *App) HasExpiredAuthReceipt() bool {
+	if a.auth == nil {
+		return false
 	}
+	st := a.auth.State()
+	return len(st.Receipt) > 0 && st.ValidUntil > 0 && uint64(time.Now().Unix()) >= st.ValidUntil
 }
 
 // AuthExpectGrants starts post-purchase polling for newly issued grants.
@@ -674,7 +681,7 @@ func (a *App) SetOnAuthWake(fn func()) {
 	a.onAuthWake.Store(&fn)
 }
 
-// StopAuthObserver stops and joins the auth resume worker. Idempotent.
+// StopAuthObserver stops and joins the auth resume workers. Idempotent.
 func (a *App) StopAuthObserver() {
 	a.authStopOnce.Do(func() {
 		if a.authUnsub != nil {
@@ -686,8 +693,14 @@ func (a *App) StopAuthObserver() {
 		if a.authWake != nil {
 			_ = a.authWake.Close()
 		}
+		if a.authResumeWake != nil {
+			_ = a.authResumeWake.Close()
+		}
 		if a.authDone != nil {
 			<-a.authDone
+		}
+		if a.authResumeDone != nil {
+			<-a.authResumeDone
 		}
 	})
 }
@@ -696,14 +709,30 @@ func (a *App) startAuthObserver() {
 	if a.auth == nil {
 		return
 	}
+	a.authMu.Lock()
+	a.authPrevDefault = a.CanWrite(authproto.Permission_SyncWrite, "")
+	a.authPrevSpaces = make(map[string]bool)
+	a.authResumePending = make(map[string]commonspace.Space)
+	if a.sync != nil {
+		for _, sp := range a.sync.snapshotSpaces() {
+			if !a.IsLocalOnly(sp.Id()) {
+				a.authPrevSpaces[sp.Id()] = a.CanWrite(authproto.Permission_SyncWrite, sp.Id())
+			}
+		}
+	}
+	a.authMu.Unlock()
+
 	a.authWake = mb.New[struct{}](1)
+	a.authResumeWake = mb.New[struct{}](1)
 	ctx, cancel := context.WithCancel(context.Background())
 	a.authCancel = cancel
 	a.authDone = make(chan struct{})
+	a.authResumeDone = make(chan struct{})
 	a.authUnsub = a.auth.Observe(func(authclient.State) {
 		_ = a.authWake.TryAdd(struct{}{})
 	})
 	go a.authObserverLoop(ctx)
+	go a.authResumeLoop(ctx)
 }
 
 func (a *App) authObserverLoop(ctx context.Context) {
@@ -715,11 +744,11 @@ func (a *App) authObserverLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		a.handleAuthChange(ctx)
+		a.handleAuthChange()
 	}
 }
 
-func (a *App) handleAuthChange(ctx context.Context) {
+func (a *App) handleAuthChange() {
 	if a.peerManagers != nil {
 		a.peerManagers.noteWritabilityChanged()
 	}
@@ -730,33 +759,108 @@ func (a *App) handleAuthChange(ctx context.Context) {
 	if fn := a.onAuthWake.Load(); fn != nil {
 		(*fn)()
 	}
-	writable := slices.DeleteFunc(a.sync.snapshotSpaces(), func(sp commonspace.Space) bool {
-		return a.IsLocalOnly(sp.Id()) || !a.CanWrite(authproto.Permission_SyncWrite, sp.Id())
-	})
-	if len(writable) == 0 {
+	a.enqueueNewlyWritableSpaces()
+}
+
+func (a *App) enqueueNewlyWritableSpaces() {
+	if a.sync == nil {
 		return
 	}
-	sem := make(chan struct{}, authResumeConcurrency)
-	var wg sync.WaitGroup
-	for _, sp := range writable {
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			wg.Wait()
+	spaces := a.sync.snapshotSpaces()
+	nowDefault := a.CanWrite(authproto.Permission_SyncWrite, "")
+
+	a.authMu.Lock()
+	if a.authPrevSpaces == nil {
+		a.authPrevSpaces = make(map[string]bool, len(spaces))
+	}
+	if a.authResumePending == nil {
+		a.authResumePending = make(map[string]commonspace.Space)
+	}
+	nextSpaces := make(map[string]bool, len(spaces))
+	queued := false
+	for _, sp := range spaces {
+		id := sp.Id()
+		if a.IsLocalOnly(id) {
+			continue
+		}
+		prev, ok := a.authPrevSpaces[id]
+		if !ok {
+			prev = a.authPrevDefault
+		}
+		cur := a.CanWrite(authproto.Permission_SyncWrite, id)
+		nextSpaces[id] = cur
+		if !prev && cur {
+			a.authResumePending[id] = sp
+			queued = true
+		} else if !cur {
+			delete(a.authResumePending, id)
+		}
+	}
+	a.authPrevDefault = nowDefault
+	a.authPrevSpaces = nextSpaces
+	a.authMu.Unlock()
+
+	if queued && a.authResumeWake != nil {
+		_ = a.authResumeWake.TryAdd(struct{}{})
+	}
+}
+
+func (a *App) authResumeLoop(ctx context.Context) {
+	defer close(a.authResumeDone)
+	for {
+		if _, err := a.authResumeWake.WaitOne(ctx); err != nil {
 			return
 		}
-		wg.Add(1)
-		go func(sp commonspace.Space) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			syncCtx, cancel := context.WithTimeout(ctx, authResumeSyncTimeout)
-			defer cancel()
-			if err := sp.SyncHeads(syncCtx); err != nil {
-				streamLog.Debug("auth resume head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
-			}
-		}(sp)
+		if ctx.Err() != nil {
+			return
+		}
+		a.runPendingAuthResumes(ctx)
 	}
-	wg.Wait()
+}
+
+func (a *App) runPendingAuthResumes(ctx context.Context) {
+	for {
+		a.authMu.Lock()
+		if len(a.authResumePending) == 0 {
+			a.authMu.Unlock()
+			return
+		}
+		batch := slices.Collect(maps.Values(a.authResumePending))
+		clear(a.authResumePending)
+		a.authMu.Unlock()
+
+		batch = slices.DeleteFunc(batch, func(sp commonspace.Space) bool {
+			return a.IsLocalOnly(sp.Id()) || !a.CanWrite(authproto.Permission_SyncWrite, sp.Id())
+		})
+		if len(batch) == 0 {
+			continue
+		}
+
+		sem := make(chan struct{}, authResumeConcurrency)
+		var wg sync.WaitGroup
+		for _, sp := range batch {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				wg.Wait()
+				return
+			}
+			wg.Add(1)
+			go func(sp commonspace.Space) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if !a.CanWrite(authproto.Permission_SyncWrite, sp.Id()) {
+					return
+				}
+				syncCtx, cancel := context.WithTimeout(ctx, authResumeSyncTimeout)
+				defer cancel()
+				if err := sp.SyncHeads(syncCtx); err != nil {
+					streamLog.Debug("auth resume head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
+				}
+			}(sp)
+		}
+		wg.Wait()
+	}
 }
 
 // SyncStatus exposes the per-account sync-status registry. Its
@@ -1070,12 +1174,12 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	// tracker has never seen (cold-restored, no recent hook) also
 	// read as Synced. Non-zero counts or errors are no-ops here;
 	// the per-tree HeadsApply path still handles them.
-	onRound := func(peerId string, newCount, changedCount int, err error) {
-		a.nodeAnswered(spaceId, peerId)
-		if err != nil || newCount != 0 || changedCount != 0 {
+	onRound := func(out PeerRoundOutcome) {
+		a.nodeAnswered(spaceId, out.PeerId)
+		if !out.Compared || out.Err != nil || out.New != 0 || out.Changed != 0 {
 			return
 		}
-		a.syncStatus.For(spaceId).BulkSyncedFromPeer(peerId)
+		a.syncStatus.For(spaceId).BulkSyncedFromPeer(out.PeerId)
 	}
 	ts := newTreeSyncer(spaceId, a.tree.registry, onRound)
 	ts.limits = a.treeLimits
@@ -1121,15 +1225,47 @@ func (a *App) PeerSyncStats(spaceId string) []PeerSyncSnapshot {
 // inbound pull round while outbound sync-node writes are gated by
 // SyncStatePlanRequired.
 func (a *App) ReadConverged(spaceId string) bool {
+	return a.ReadConvergedSince(spaceId, time.Time{})
+}
+
+// ReadConvergedSince reports whether spaceId has confirmed convergence
+// with a currently connected responsible peer, requiring the gated
+// pull round to have completed at or after since when non-zero.
+func (a *App) ReadConvergedSince(spaceId string, since time.Time) bool {
 	if a.syncStatus.Converged(spaceId) {
 		return true
 	}
-	if a.syncStatus.Status(spaceId).State != space.SyncStatePlanRequired || a.ParkedTreeCount(spaceId) > 0 {
+	if a.syncStatus.Status(spaceId).State != space.SyncStatePlanRequired ||
+		a.ParkedTreeCount(spaceId) > 0 ||
+		a.SyncingTreeCount(spaceId) > 0 {
 		return false
 	}
 	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
-		return !p.LastSyncAt.IsZero() && p.LastErr == "" && p.Pending == 0
+		return !p.LastSyncAt.IsZero() &&
+			(since.IsZero() || !p.LastSyncAt.Before(since)) &&
+			p.LastErr == "" &&
+			p.Pending == 0 &&
+			a.isLiveResponsiblePeer(spaceId, p.PeerId)
 	})
+}
+
+func (a *App) isLiveResponsiblePeer(spaceId, peerId string) bool {
+	if peerId == "" {
+		return false
+	}
+	if a.nodeConf == nil || a.a == nil {
+		return true
+	}
+	pl, ok := a.a.Component(pool.CName).(pool.Pool)
+	if !ok || !pickNow(pl, peerId) {
+		return false
+	}
+	if slices.Contains(a.nodeConf.NodeIds(spaceId), peerId) {
+		return true
+	}
+	return a.peerStore != nil &&
+		(slices.Contains(a.peerStore.LocalPeerIds(spaceId), peerId) ||
+			slices.Contains(a.peerStore.GlobalPeerIds(spaceId), peerId))
 }
 
 // ParkedTreeCount returns the number of trees parked for retry in

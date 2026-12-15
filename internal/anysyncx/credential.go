@@ -120,12 +120,6 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 	if c.localOnly.has(header.Id) {
 		return nil, fmt.Errorf("%w: refusing coordinator receipt for %s", ErrSpaceLocalOnly, header.Id)
 	}
-	if targetPeer := peer.CtxPeerAddr(ctx); targetPeer != "" && c.nodeConf != nil && len(c.nodeConf.NodeTypes(targetPeer)) == 0 {
-		return nil, nil
-	}
-	if c.canWrite != nil && !c.canWrite(authproto.Permission_SyncWrite, header.Id) {
-		return nil, space.ErrPlanRequired
-	}
 	hdr := DecodeSpaceHeader(header.RawHeader)
 	child := hdr != nil && hdr.ParentSpaceId != ""
 	var (
@@ -141,6 +135,14 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 			return nil, fmt.Errorf("anysyncx: space %s: %w", header.Id, space.ErrSpaceDeleted)
 		}
 	}
+	isP2PTarget := false
+	if targetPeer := peer.CtxPeerAddr(ctx); targetPeer != "" && c.nodeConf != nil && len(c.nodeConf.NodeTypes(targetPeer)) == 0 {
+		isP2PTarget = true
+	}
+	canWrite := c.canWrite == nil || c.canWrite(authproto.Permission_SyncWrite, header.Id)
+	if !isP2PTarget && !canWrite {
+		return nil, space.ErrPlanRequired
+	}
 	// A child refused for a deleted parent does not wait for it: the
 	// coordinator answers for that parent.
 	if child && recorded != space.RefusalParentDeleted {
@@ -152,6 +154,9 @@ func (c *credentialProvider) sign(ctx context.Context, header *spacesyncproto.Ra
 		if err := c.waiting(header.Id, recorded, known); err != nil {
 			return nil, err
 		}
+	}
+	if isP2PTarget && !canWrite {
+		return nil, nil
 	}
 	receipt, err := c.coordClient.SpaceSign(ctx, coordinatorclient.SpaceSignPayload{
 		SpaceId:     header.Id,

@@ -3,12 +3,18 @@ package spaceimpl
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
+	"slices"
 
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	anynet "github.com/anyproto/any-sync/net"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 // A member removed from a child space by an Admin or the Owner of its
@@ -40,22 +46,20 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 		// the rotation still pending, or done. A stopped watcher has no
 		// next pass.
 		aclMirrorLog.Debug("rotation not published", zap.String("spaceId", w.id), zap.Error(err))
-		if unanswered(err) {
+		switch {
+		case isPlanRequiredRotationErr(err):
+			w.awaitsPlan.Store(true)
+			if w.s.app != nil &&
+				w.s.app.CanWrite(authproto.Permission_SyncWrite, w.id) &&
+				w.awaitsPlan.CompareAndSwap(true, false) {
+				w.resetAndKick()
+			}
+		case unanswered(err):
 			w.awaitsNetwork.Store(true)
 		}
 		return w.ctx.Err() != nil
 	}
 	return true
-}
-
-// unanswered reports that a publish ended with no answer of the
-// network: no node in reach, a connection that closed under the call,
-// or one that stalled until the time of the pass ran out. A refusal of
-// the record is an answer.
-func unanswered(err error) bool {
-	return errors.Is(err, anynet.ErrUnableToConnect) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, context.DeadlineExceeded)
 }
 
 // nodeRound is told that a tree node answered a head-sync round of
@@ -68,6 +72,34 @@ func (s *Service) nodeRound(spaceId string) {
 	if w != nil && w.awaitsNetwork.CompareAndSwap(true, false) {
 		w.kick()
 	}
+}
+
+// WakePlanRequiredRotations retries every pending read-key rotation
+// deferred for lack of a sync-write grant once its space is writable.
+func (s *Service) WakePlanRequiredRotations() {
+	s.mu.Lock()
+	watchers := slices.Collect(maps.Values(s.aclMirrorWatchers))
+	s.mu.Unlock()
+	for _, w := range watchers {
+		if (s.app == nil || s.app.CanWrite(authproto.Permission_SyncWrite, w.id)) &&
+			w.awaitsPlan.CompareAndSwap(true, false) {
+			w.resetAndKick()
+		}
+	}
+}
+
+// unanswered reports that a publish ended with no answer of the
+// network: no node in reach, a connection that closed under the call,
+// or one that stalled until the time of the pass ran out. A refusal of
+// the record is an answer.
+func unanswered(err error) bool {
+	return errors.Is(err, anynet.ErrUnableToConnect) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+func isPlanRequiredRotationErr(err error) bool {
+	return errors.Is(err, space.ErrPlanRequired) || anyauth.IsGrantDenied(err)
 }
 
 // rotateIfPending writes the read key change that ends a pending

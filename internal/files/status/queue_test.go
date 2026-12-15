@@ -594,3 +594,83 @@ func TestQueuePlanRequiredAndWake(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, j2.PlanRequired, "non-writable space stays parked")
 }
+
+func TestQueue_WakePlanRequired_NotifiesBackedOffJobsOnLapseAndGrantArrival(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu       sync.Mutex
+		writable = true
+		failNet  = true
+		events   []Job
+	)
+	canWrite := func(string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return writable
+	}
+
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "q.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	q, err := NewQueue(ctx, db, func(_ context.Context, _ Job) error {
+		mu.Lock()
+		shouldFail := failNet
+		can := writable
+		mu.Unlock()
+		if !can {
+			return ErrPlanRequired
+		}
+		if shouldFail {
+			return errors.New("temporary network failure")
+		}
+		return nil
+	}, func(job Job, done bool) {
+		if !done {
+			mu.Lock()
+			events = append(events, job)
+			mu.Unlock()
+		}
+	})
+	require.NoError(t, err)
+	q.SetCanWriteFn(canWrite)
+	q.Run()
+	t.Cleanup(q.Close)
+
+	// Enqueue while writable; job fails with a transient error and enters 30s backoff (PlanRequired == false).
+	require.NoError(t, q.Enqueue(ctx, KindDurable, "sp1", "f-backoff"))
+	waitFor(t, func() bool {
+		j, ok, _ := q.Get(ctx, KindDurable, "sp1", "f-backoff")
+		return ok && j.Attempts == 1 && !j.PlanRequired
+	})
+
+	mu.Lock()
+	eventsBeforeLapse := len(events)
+	writable = false
+	mu.Unlock()
+
+	// Grant lapses while job is in backoff: WakePlanRequired notifies subscribers immediately.
+	q.WakePlanRequired(canWrite)
+	mu.Lock()
+	afterLapse := len(events)
+	mu.Unlock()
+	assert.Equal(t, eventsBeforeLapse+1, afterLapse, "grant lapse notifies backed-off durable job immediately")
+
+	// Repeated auth notifications while still non-writable do not spam duplicate events.
+	q.WakePlanRequired(canWrite)
+	mu.Lock()
+	assert.Equal(t, afterLapse, len(events))
+	mu.Unlock()
+
+	// Grant arrives while job is still inside its 30s backoff: WakePlanRequired notifies and wakes immediately.
+	mu.Lock()
+	writable = true
+	failNet = false
+	mu.Unlock()
+	q.WakePlanRequired(canWrite)
+
+	waitFor(t, func() bool {
+		_, ok, err := q.Get(ctx, KindDurable, "sp1", "f-backoff")
+		return err == nil && !ok
+	})
+}

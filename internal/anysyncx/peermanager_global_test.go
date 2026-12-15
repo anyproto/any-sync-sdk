@@ -89,11 +89,6 @@ func (r *recordingSendPool) setNodeUp(up bool) {
 	r.mu.Unlock()
 }
 
-// fakeSubs is a global subscription registry with fixed contents.
-type fakeSubs struct{ ids map[string][]string }
-
-func (f *fakeSubs) Subscribers(spaceId string) []string { return f.ids[spaceId] }
-
 // sentPayloads lists the ObjectSyncMessage payloads sent so far, one
 // per Send, nil for other message kinds.
 func (r *recordingSendPool) sentPayloads() [][]byte {
@@ -113,6 +108,11 @@ func (r *recordingSendPool) sent() [][]string {
 	defer r.mu.Unlock()
 	return append([][]string(nil), r.audiences...)
 }
+
+// fakeSubs is a global subscription registry with fixed contents.
+type fakeSubs struct{ ids map[string][]string }
+
+func (f *fakeSubs) Subscribers(spaceId string) []string { return f.ids[spaceId] }
 
 type objMsg struct {
 	drpc.Message

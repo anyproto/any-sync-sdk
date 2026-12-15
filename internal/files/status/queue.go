@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -125,10 +126,15 @@ type Queue struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu       sync.Mutex
-	running  map[string]context.CancelFunc // job id → cancel of its attempt
-	blocked  map[string]int
-	lastKind string
+	mu              sync.Mutex
+	running         map[string]context.CancelFunc // job id → cancel of its attempt
+	blocked         map[string]int
+	canWrite        func(spaceId string) bool
+	spaceWritable   map[string]bool
+	spaceGen        map[string]uint64
+	lastKind        string
+	hasDefault      bool
+	defaultWritable bool
 }
 
 // NewQueue opens the queue over the shared files DB. Call Run to start
@@ -145,11 +151,31 @@ func NewQueue(ctx context.Context, db anystore.DB, runner Runner, onChange OnCha
 		onChange: onChange,
 		kick:     make(chan struct{}, 1),
 		slots:    make(chan struct{}, workers),
-		running:  map[string]context.CancelFunc{},
-		blocked:  map[string]int{},
-		ctx:      qctx,
+		running:       map[string]context.CancelFunc{},
+		blocked:       map[string]int{},
+		spaceWritable: map[string]bool{},
+		spaceGen:      map[string]uint64{},
+		ctx:           qctx,
 		cancel:   cancel,
 	}, nil
+}
+
+// SetCanWriteFn wires the per-space file-write grant check used to track
+// effective PlanRequired visibility transitions across pending durable jobs.
+func (q *Queue) SetCanWriteFn(fn func(spaceId string) bool) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.canWrite = fn
+	if fn != nil {
+		q.hasDefault = true
+		q.defaultWritable = fn("")
+	} else {
+		q.hasDefault = false
+		q.defaultWritable = true
+	}
+	q.mu.Unlock()
 }
 
 // Run starts the worker loop. Persisted jobs from a previous session
@@ -282,6 +308,16 @@ func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error
 		q.mu.Unlock()
 		return ErrSpaceBlocked
 	}
+	if job.Kind == KindDurable && q.canWrite != nil {
+		if q.spaceWritable == nil {
+			q.spaceWritable = make(map[string]bool)
+		}
+		if q.spaceGen == nil {
+			q.spaceGen = make(map[string]uint64)
+		}
+		q.spaceGen[job.SpaceId]++
+		q.spaceWritable[job.SpaceId] = q.canWrite(job.SpaceId)
+	}
 	_, err := q.coll.UpsertId(ctx, job.id(), mod)
 	q.mu.Unlock()
 	if err != nil {
@@ -358,60 +394,143 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 	return true, nil
 }
 
-// WakePlanRequired wakes every parked KindDurable job whose space has
-// become writable, notifying status listeners and kicking the worker.
+// WakePlanRequired reconciles pending KindDurable jobs after a grant state
+// change: waking jobs whose space gained writability and notifying status
+// listeners whenever a queued or backed-off job enters or leaves PlanRequired.
 func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
 	if q == nil || q.ctx.Err() != nil {
 		return
 	}
-	filter := query.Key{Path: []string{fieldPlanReq}, Filter: query.NewComp(query.CompOpEq, true)}
+	filter := query.Key{Path: []string{fieldKind}, Filter: query.NewComp(query.CompOpEq, KindDurable)}
 	iter, err := q.coll.Find(filter).Iter(q.ctx)
 	if err != nil {
 		return
 	}
-	var parked []Job
+	var durable []Job
 	for iter.Next() {
 		doc, err := iter.Doc()
 		if err != nil {
 			break
 		}
 		job := jobFromValue(doc.Value())
-		if job.Kind == KindDurable && (canWrite == nil || canWrite(job.SpaceId)) {
-			parked = append(parked, job)
+		if job.Kind == KindDurable {
+			durable = append(durable, job)
 		}
 	}
 	_ = iter.Close()
-	if len(parked) == 0 {
+
+	q.mu.Lock()
+	prevWritable := maps.Clone(q.spaceWritable)
+	prevGen := maps.Clone(q.spaceGen)
+	defaultWasWritable := !q.hasDefault || q.defaultWritable
+	q.mu.Unlock()
+
+	nowDefault := canWrite == nil || canWrite("")
+	if len(durable) == 0 {
+		q.mu.Lock()
+		q.hasDefault = true
+		q.defaultWritable = nowDefault
+		for sp := range q.spaceWritable {
+			if q.spaceGen[sp] == prevGen[sp] {
+				delete(q.spaceWritable, sp)
+			}
+		}
+		q.mu.Unlock()
 		return
 	}
+
 	settleCtx := context.WithoutCancel(q.ctx)
-	var woken []Job
-	for _, job := range parked {
-		var updated Job
-		mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
-			if !v.GetBool(fieldPlanReq) {
-				return v, false, nil
-			}
-			v.Set(fieldNext, a.NewNumberFloat64(0))
-			v.Del(fieldPlanReq)
-			updated = jobFromValue(v)
-			return v, true, nil
-		})
-		q.mu.Lock()
-		if q.blocked[job.SpaceId] > 0 {
-			q.mu.Unlock()
-			continue
+	nextWritable := make(map[string]bool, len(durable))
+	var notified []Job
+	kicked := false
+	for _, job := range durable {
+		writable := canWrite == nil || canWrite(job.SpaceId)
+		nextWritable[job.SpaceId] = writable
+		wasWritable, hadPrev := prevWritable[job.SpaceId]
+		if !hadPrev {
+			wasWritable = defaultWasWritable
 		}
-		res, uerr := q.coll.UpdateId(settleCtx, job.id(), mod)
-		q.mu.Unlock()
-		if uerr == nil && res.Modified > 0 {
-			woken = append(woken, updated)
+
+		switch {
+		case writable && job.PlanRequired:
+			var updated Job
+			mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+				if !v.GetBool(fieldPlanReq) {
+					return v, false, nil
+				}
+				v.Set(fieldNext, a.NewNumberFloat64(0))
+				v.Del(fieldPlanReq)
+				updated = jobFromValue(v)
+				return v, true, nil
+			})
+			q.mu.Lock()
+			if q.blocked[job.SpaceId] > 0 {
+				q.mu.Unlock()
+				continue
+			}
+			res, uerr := q.coll.UpdateId(settleCtx, job.id(), mod)
+			q.mu.Unlock()
+			if uerr == nil && res.Modified > 0 {
+				notified = append(notified, updated)
+				kicked = true
+			}
+		case writable && !job.Limited && !wasWritable:
+			var (
+				updated Job
+				found   bool
+			)
+			mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+				found = true
+				changed := v.GetFloat64(fieldNext) != 0
+				if changed {
+					v.Set(fieldNext, a.NewNumberFloat64(0))
+				}
+				updated = jobFromValue(v)
+				return v, changed, nil
+			})
+			q.mu.Lock()
+			if q.blocked[job.SpaceId] > 0 {
+				q.mu.Unlock()
+				continue
+			}
+			_, uerr := q.coll.UpdateId(settleCtx, job.id(), mod)
+			q.mu.Unlock()
+			if uerr == nil && found {
+				notified = append(notified, updated)
+				kicked = true
+			}
+		case !writable && !job.PlanRequired && !job.Limited && wasWritable:
+			q.mu.Lock()
+			blocked := q.blocked[job.SpaceId] > 0
+			q.mu.Unlock()
+			if !blocked {
+				notified = append(notified, job)
+			}
 		}
 	}
-	for _, job := range woken {
+
+	q.mu.Lock()
+	q.hasDefault = true
+	q.defaultWritable = nowDefault
+	if q.spaceWritable == nil {
+		q.spaceWritable = make(map[string]bool, len(nextWritable))
+	}
+	for sp, w := range nextWritable {
+		if q.spaceGen[sp] == prevGen[sp] {
+			q.spaceWritable[sp] = w
+		}
+	}
+	for sp := range q.spaceWritable {
+		if _, seen := nextWritable[sp]; !seen && q.spaceGen[sp] == prevGen[sp] {
+			delete(q.spaceWritable, sp)
+		}
+	}
+	q.mu.Unlock()
+
+	for _, job := range notified {
 		q.notify(job, false)
 	}
-	if len(woken) > 0 {
+	if kicked {
 		q.Kick()
 	}
 }

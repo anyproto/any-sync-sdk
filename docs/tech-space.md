@@ -330,7 +330,8 @@ the receipt's own end, so they change with every renewal.
 
 A device whose rights differ from a sibling's row, and whose receipt is not
 signed a minute after that row's, asks the coordinator for a receipt, at
-most every 10 s while that holds. So a grant one device gets reaches the
+most every 10 s while that holds; the pause doubles, up to 15 min, while the
+asks bring no new receipt, as when the coordinator is out of reach. So a grant one device gets reaches the
 account's other devices in about one row delivery plus one fetch, not at
 their next scheduled fetch (6 h for an empty receipt). A device whose rights
 change asks once more a minute later: a coordinator replica whose clock runs

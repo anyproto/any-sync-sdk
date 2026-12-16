@@ -489,15 +489,16 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// receipt through the tech-space key-value store, and ask for one
 	// when theirs gives other rights. A headless tech space is local-only,
 	// so the hint is wired here only.
-	grantSync := grantsync.New(
-		app,
-		func(ctx context.Context) (keyvaluestorage.Storage, error) {
+	grantSync := grantsync.New(grantsync.Deps{
+		Auth: app,
+		KVStore: func(ctx context.Context) (keyvaluestorage.Storage, error) {
 			return app.KeyValueStore(ctx, tsp.SpaceId())
 		},
-		app.AccountKeys().PeerKey.GetPublic().PeerId(),
-		grantsync.Config{},
-	)
-	app.OnKeyValues(tsp.SpaceId(), grantSync.OnKeyValues)
+		OnKeyValues: func(h grantsync.KeyValueHandler) func() {
+			return app.OnKeyValues(tsp.SpaceId(), h)
+		},
+		SelfPeerId: app.AccountKeys().PeerKey.GetPublic().PeerId(),
+	}, grantsync.Config{})
 	// The deletion reconciler's first pass reads the space index and
 	// prunes removed spaces' read frontiers, so it starts once the tech
 	// space is open, the orphan sweep has run and read sync is wired.

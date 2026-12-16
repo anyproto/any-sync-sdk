@@ -111,4 +111,4 @@ tlc -workers auto -cleanup -config GrantHintFollowOnHint.cfg GrantHintMC.tla    
 tlc -workers auto -cleanup -config GrantHintMarginAtSkew.cfg GrantHintMC.tla      # NoStuck: Margin must exceed the clock difference
 ```
 
-The passing configs write gigabytes of state files; pass `-metadir` on a disk with room. The smallest `Window` that holds is `Margin + Deliver + Pause` (5 with `Margin` 2, 6 with `Margin` 3). The model leaves out the auth client's re-polling after an answer drops a right (`noteLost`), so it covers the gain direction without relying on it.
+The passing configs write gigabytes of state files; pass `-metadir` on a disk with room. The smallest `Window` that holds is `Margin + Deliver + Pause` (5 with `Margin` 2, 6 with `Margin` 3). The service doubles the pause while its refreshes bring no new receipt; the model's `Pause` is the floor of that pause. The model leaves out the auth client's re-polling after an answer drops a right (`noteLost`), so it covers the gain direction without relying on it.

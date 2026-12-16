@@ -10,7 +10,8 @@
 //
 // A sibling's row is pending while its rights differ and this device's
 // receipt is not signed Margin after it; while one is, the device asks for a
-// receipt at most once per Pause. A device whose rights change asks once more
+// receipt at most once per Pause, a pause that doubles up to MaxPause while
+// the asks bring no new receipt. A device whose rights change asks once more
 // CacheAge later: a coordinator replica whose clock runs ahead can answer from
 // a cache older than a grant change and sign it after the fresh receipt.
 //
@@ -35,6 +36,7 @@ var log = logger.NewNamed("sdk.grantsync")
 
 const (
 	defaultPause    = 10 * time.Second
+	defaultMaxPause = 15 * time.Minute
 	defaultCacheAge = time.Minute
 	defaultMargin   = time.Minute
 )
@@ -46,13 +48,27 @@ type Auth interface {
 	AuthObserve(fn func(authclient.State)) (cancel func())
 }
 
-// KVStore returns the tech space's default key-value store.
-type KVStore func(ctx context.Context) (keyvaluestorage.Storage, error)
+// KeyValueHandler takes a batch of applied key-value writes.
+type KeyValueHandler = func(decryptor keyvaluestorage.Decryptor, kvs []innerstorage.KeyValue)
+
+// Deps is what the service uses of the SDK.
+type Deps struct {
+	Auth Auth
+	// KVStore opens the tech space's default key-value store.
+	KVStore func(ctx context.Context) (keyvaluestorage.Storage, error)
+	// OnKeyValues registers the handler of the tech space's applied key-value writes.
+	OnKeyValues func(h KeyValueHandler) (cancel func())
+	// SelfPeerId identifies this device's row.
+	SelfPeerId string
+}
 
 // Config tunes the service; a zero field takes its default.
 type Config struct {
 	// Pause is the least time between two refreshes that siblings' rows ask for.
 	Pause time.Duration
+	// MaxPause caps the pause, which doubles while the refreshes bring no new
+	// receipt, as when the coordinator is out of reach.
+	MaxPause time.Duration
 	// CacheAge is how long after a change of rights the device asks once more:
 	// the longest a coordinator replica serves a cached receipt.
 	CacheAge time.Duration
@@ -64,6 +80,9 @@ type Config struct {
 func (c Config) withDefaults() Config {
 	if c.Pause <= 0 {
 		c.Pause = defaultPause
+	}
+	if c.MaxPause < c.Pause {
+		c.MaxPause = max(defaultMaxPause, c.Pause)
 	}
 	if c.CacheAge <= 0 {
 		c.CacheAge = defaultCacheAge
@@ -82,17 +101,16 @@ type event struct {
 
 // Service publishes this device's row and refreshes its receipt for its siblings' rows.
 type Service struct {
-	auth       Auth
-	kvStore    KVStore
-	now        func() time.Time
-	events     *mb.MB[event]
-	ctx        context.Context
-	cancel     context.CancelFunc
-	done       chan struct{}
-	unobserve  func()
-	selfPeerId string
-	cfg        Config
-	closeOnce  sync.Once
+	deps        Deps
+	now         func() time.Time
+	events      *mb.MB[event]
+	ctx         context.Context
+	cancel      context.CancelFunc
+	done        chan struct{}
+	unobserve   func()
+	unsubscribe func()
+	cfg         Config
+	closeOnce   sync.Once
 
 	// the worker's own
 	rows        map[string]Row
@@ -100,34 +118,37 @@ type Service struct {
 	followAt    time.Time
 	mine        Row
 	published   Row
+	pause       time.Duration
 	hasMine     bool
+	answered    bool
+	loaded      bool
 }
 
-// New starts the service. selfPeerId identifies this device's row.
-func New(auth Auth, kvStore KVStore, selfPeerId string, cfg Config) *Service {
+// New starts the service. It registers its handlers before it reads the
+// store, so no row applied in between is missed.
+func New(deps Deps, cfg Config) *Service {
 	s := &Service{
-		auth:       auth,
-		kvStore:    kvStore,
-		now:        time.Now,
-		events:     mb.New[event](0),
-		done:       make(chan struct{}),
-		selfPeerId: selfPeerId,
-		cfg:        cfg.withDefaults(),
-		rows:       map[string]Row{},
+		deps:   deps,
+		now:    time.Now,
+		events: mb.New[event](0),
+		done:   make(chan struct{}),
+		cfg:    cfg.withDefaults(),
+		rows:   map[string]Row{},
 	}
+	s.pause = s.cfg.Pause
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	s.unobserve = auth.AuthObserve(func(authclient.State) {
+	s.unsubscribe = deps.OnKeyValues(s.onKeyValues)
+	s.unobserve = deps.Auth.AuthObserve(func(authclient.State) {
 		_ = s.events.TryAdd(event{})
 	})
 	go s.run()
 	return s
 }
 
-// OnKeyValues takes the tech space's applied key-value writes (wire via
-// App.OnKeyValues). It runs on any-sync's apply path and only enqueues.
-func (s *Service) OnKeyValues(decryptor keyvaluestorage.Decryptor, kvs []innerstorage.KeyValue) {
+// onKeyValues runs on any-sync's apply path and only enqueues.
+func (s *Service) onKeyValues(decryptor keyvaluestorage.Decryptor, kvs []innerstorage.KeyValue) {
 	for _, kv := range kvs {
-		if kv.Key != rowKey || kv.PeerId == s.selfPeerId {
+		if kv.Key != rowKey || kv.PeerId == s.deps.SelfPeerId {
 			continue
 		}
 		raw, err := decryptor(kv)
@@ -146,6 +167,7 @@ func (s *Service) OnKeyValues(decryptor keyvaluestorage.Decryptor, kvs []innerst
 // Close stops the service and waits for its worker. Idempotent.
 func (s *Service) Close() {
 	s.closeOnce.Do(func() {
+		s.unsubscribe()
 		s.unobserve()
 		s.cancel()
 		_ = s.events.Close()
@@ -155,7 +177,6 @@ func (s *Service) Close() {
 
 func (s *Service) run() {
 	defer close(s.done)
-	s.load()
 	s.step()
 	for {
 		ctx, cancel := s.ctx, context.CancelFunc(func() {})
@@ -168,8 +189,9 @@ func (s *Service) run() {
 			return
 		}
 		for _, ev := range evs {
-			if ev.peerId != "" {
+			if ev.peerId != "" && s.rows[ev.peerId] != ev.row {
 				s.rows[ev.peerId] = ev.row
+				s.pause = s.cfg.Pause
 			}
 		}
 		s.step()
@@ -177,12 +199,12 @@ func (s *Service) run() {
 }
 
 // load reads the rows already in the store: the siblings' and the one this
-// device wrote last.
-func (s *Service) load() {
-	store, err := s.kvStore(s.ctx)
+// device wrote last. It reports false when the store cannot be read.
+func (s *Service) load() bool {
+	store, err := s.deps.KVStore(s.ctx)
 	if err != nil {
 		log.Warn("open the tech space's key-value store", zap.Error(err))
-		return
+		return false
 	}
 	err = store.GetAll(s.ctx, rowKey, func(decryptor keyvaluestorage.Decryptor, values []innerstorage.KeyValue) error {
 		for _, kv := range values {
@@ -193,7 +215,7 @@ func (s *Service) load() {
 			row, ok := decodeRow(raw)
 			switch {
 			case !ok:
-			case kv.PeerId == s.selfPeerId:
+			case kv.PeerId == s.deps.SelfPeerId:
 				s.published = row
 			default:
 				s.rows[kv.PeerId] = row
@@ -203,21 +225,19 @@ func (s *Service) load() {
 	})
 	if err != nil {
 		log.Warn("read grants rows", zap.Error(err))
+		return false
 	}
+	return true
 }
 
 // step publishes this device's receipt when it is new and refreshes the
 // receipt when a sibling's row or a change of rights asks for it.
 func (s *Service) step() {
 	now := s.now()
-	if st := s.auth.AuthState(); st.Fetched {
-		if row, ok := rowOf(st.Receipt); ok {
-			if s.hasMine && row.Digest != s.mine.Digest {
-				s.followAt = now.Add(s.cfg.CacheAge)
-			}
-			s.mine, s.hasMine = row, true
-		}
+	if !s.loaded {
+		s.loaded = s.load()
 	}
+	s.noteMine(now)
 	if !s.hasMine {
 		return
 	}
@@ -226,18 +246,43 @@ func (s *Service) step() {
 	}
 	followDue := !s.followAt.IsZero() && !now.Before(s.followAt)
 	peerId, pending := s.pendingPeer()
-	hintDue := pending && !now.Before(s.lastRefresh.Add(s.cfg.Pause))
+	hintDue := pending && !now.Before(s.lastRefresh.Add(s.pause))
 	if !followDue && !hintDue {
 		return
 	}
 	if followDue {
 		s.followAt = time.Time{}
+	} else if !s.lastRefresh.IsZero() && !s.answered {
+		s.pause = min(2*s.pause, s.cfg.MaxPause)
 	}
-	s.lastRefresh = now
+	s.lastRefresh, s.answered = now, false
 	log.Info("ask for a new sync receipt",
 		zap.Bool("rightsChanged", followDue), zap.String("siblingPeerId", peerId),
 		zap.String("digest", s.mine.Digest), zap.Uint64("issuedAt", s.mine.IssuedAt))
-	s.auth.AuthRefresh()
+	s.deps.Auth.AuthRefresh()
+}
+
+// noteMine takes the receipt the auth client holds once the coordinator has
+// answered. A change of rights since the last one, or since the row published
+// before a restart, arms the follow-up.
+func (s *Service) noteMine(now time.Time) {
+	st := s.deps.Auth.AuthState()
+	if !st.Fetched {
+		return
+	}
+	row, ok := rowOf(st.Receipt)
+	if !ok || (s.hasMine && row == s.mine) {
+		return
+	}
+	prev := s.mine
+	if !s.hasMine {
+		prev = s.published
+	}
+	if prev.Digest != "" && row.Digest != prev.Digest {
+		s.followAt = now.Add(s.cfg.CacheAge)
+	}
+	s.mine, s.hasMine = row, true
+	s.answered, s.pause = true, s.cfg.Pause
 }
 
 // pendingPeer returns a sibling whose row asks for a refresh.
@@ -256,7 +301,7 @@ func (s *Service) publish() {
 	if err != nil {
 		return
 	}
-	store, err := s.kvStore(s.ctx)
+	store, err := s.deps.KVStore(s.ctx)
 	if err == nil {
 		err = store.Set(s.ctx, rowKey, raw)
 	}
@@ -277,11 +322,14 @@ func (s *Service) nextDue() (due time.Time) {
 	if !s.followAt.IsZero() {
 		earliest(s.followAt)
 	}
+	if !s.loaded {
+		earliest(s.now().Add(s.cfg.Pause))
+	}
 	if !s.hasMine {
 		return due
 	}
 	if _, pending := s.pendingPeer(); pending {
-		earliest(s.lastRefresh.Add(s.cfg.Pause))
+		earliest(s.lastRefresh.Add(s.pause))
 	}
 	if s.mine != s.published {
 		// a failed write is tried again

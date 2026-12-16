@@ -23,9 +23,14 @@ import (
 	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
 	"storj.io/drpc"
+
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 )
 
 var streamLog = logger.NewNamed("anysyncx.streamhandler")
+
+// Head-sync failures log once a minute per space.
+var kickLog, resyncLog, headUpdateLog logx.EveryKey
 
 // SpaceSyncHandlerCName is registered as our app component name. Has
 // to be unique across the app — any-sync's commonspace registers
@@ -336,7 +341,9 @@ func (h *spaceSyncHandler) SyncSpaces(spaceIds []string) {
 		for _, sp := range sps {
 			ctx, cancel := context.WithTimeout(context.Background(), resyncTimeout)
 			if err := sp.SyncHeads(ctx); err != nil {
-				streamLog.Debug("p2p kick head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
+				if held, ok := kickLog.Allow(sp.Id()); ok {
+					streamLog.Warn("p2p kick head-sync", zap.String("spaceId", sp.Id()), logx.Held(held), zap.Error(err))
+				}
 			}
 			cancel()
 		}
@@ -505,7 +512,9 @@ func (h *streamHandler) kickResync() {
 		for _, sp := range h.syncHandler.snapshotSpaces() {
 			ctx, cancel := context.WithTimeout(context.Background(), resyncTimeout)
 			if err := sp.SyncHeads(ctx); err != nil {
-				streamLog.Debug("resync head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
+				if held, ok := resyncLog.Allow(sp.Id()); ok {
+					streamLog.Warn("resync head-sync", zap.String("spaceId", sp.Id()), logx.Held(held), zap.Error(err))
+				}
 			}
 			cancel()
 		}
@@ -613,7 +622,9 @@ func (h *streamHandler) HandleMessage(ctx context.Context, peerId string, msg dr
 		return nil
 	}
 	if err := sp.HandleMessage(ctx, headUpdate); err != nil {
-		streamLog.Debug("apply head update", zap.String("spaceId", headUpdate.SpaceId()), zap.Error(err))
+		if held, ok := headUpdateLog.Allow(headUpdate.SpaceId()); ok {
+			streamLog.Warn("apply head update", zap.String("spaceId", headUpdate.SpaceId()), logx.Held(held), zap.Error(err))
+		}
 	}
 	return nil
 }

@@ -176,8 +176,8 @@ func (g *Global) accountLoop() {
 }
 
 // noteCycle records a cycle's outcome and returns the pause before the
-// next one; the first failure in a run is logged at Info, repeats at
-// Debug. Errors never carry the record address: the client strips URLs.
+// next one; each failure is logged, and retries are a minute apart or
+// more. Errors never carry the record address: the client strips URLs.
 func (a *accountLayer) noteCycle(err error) time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -193,11 +193,7 @@ func (a *accountLayer) noteCycle(err error) time.Duration {
 		delay *= 2
 	}
 	delay = min(delay, accountRetryMax)
-	if a.failures == 1 {
-		log.Info("account record cycle", zap.Error(err), zap.Duration("retry", delay))
-	} else {
-		log.Debug("account record cycle", zap.Error(err), zap.Int("failures", a.failures), zap.Duration("retry", delay))
-	}
+	log.Warn("account record cycle", zap.Error(err), zap.Int("failures", a.failures), zap.Duration("retry", delay))
 	return delay
 }
 

@@ -35,6 +35,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/files/upload"
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 	"github.com/anyproto/any-sync-sdk/internal/pushclient"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
 	"github.com/anyproto/any-sync-sdk/internal/readsync"
@@ -216,12 +217,15 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// peers before the space registry is wired. So it is opened, and
 	// moved, before the provider is asked for keys. A new account's file
 	// is created once the app has made the data dir.
+	// Each step logs its duration; a failed step is in the returned error.
+	steps := logx.NewSteps(log, "sdk open")
 	var db anystore.DB
 	if _, statErr := os.Stat(sdkDBPath); statErr == nil {
 		var err error
 		if db, err = openSDKDB(ctx, sdkDBPath); err != nil {
 			return nil, fmt.Errorf("anysyncsdk: open sdk db: %w", err)
 		}
+		steps.Step("sdk.db", nil)
 	}
 
 	app, err := anysyncx.New(ctx, cfg, provider)
@@ -231,12 +235,14 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		}
 		return nil, err
 	}
+	steps.Step("any-sync", nil)
 
 	if db == nil {
 		if db, err = openSDKDB(ctx, sdkDBPath); err != nil {
 			_ = app.Close(ctx)
 			return nil, fmt.Errorf("anysyncsdk: open sdk db: %w", err)
 		}
+		steps.Step("sdk.db", nil, zap.Bool("created", true))
 	}
 
 	tsp := techspace.New(app, db)
@@ -341,6 +347,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// the tech-space's own indexId back to techspace.
 	app.SetSpaceRegistry(spaces)
 	tsp.SetSweeper(spaces.Sweeper())
+	steps.Step("services", nil)
 
 	if _, err := crdt.UpgradeBaseline(ctx, db); err != nil {
 		_ = spaces.Close(ctx)
@@ -349,6 +356,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		_ = db.Close()
 		return nil, fmt.Errorf("anysyncsdk: upgrade crdt baseline: %w", err)
 	}
+	steps.Step("crdt upgrade", nil)
 
 	// A failed Open stops the space service's background loops, then
 	// any-sync, whose callbacks write sdk.db, and closes the db last.
@@ -359,6 +367,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		_ = db.Close()
 		return nil, fmt.Errorf("anysyncsdk: open techspace: %w", err)
 	}
+	steps.Step("tech space", nil)
 	// The CRDT version mark: an account a newer SDK has written refuses
 	// to open (space.ErrCRDTVersionNewer); an older or unmarked one is
 	// stamped with this SDK's version. Before any other boot work so a
@@ -379,6 +388,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// fails Open.
 	spaces.SweepOrphanCollections(ctx)
 	spaces.ReconcileUpgradeFlags(ctx)
+	steps.Step("collection sweep", nil)
 	// Guest-identity resolver for guest-mode (public-access) spaces:
 	// loadSpaceForCache opens a space whose row carries a guest key with
 	// an account-service override, signing as that shared identity. Must
@@ -440,6 +450,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// local-only inside tsp.Open.)
 	if cfg.Headless {
 		spaces.StartDeletionReconciler()
+		steps.Done()
 		return &SDK{
 			app:        app,
 			db:         db,
@@ -554,6 +565,8 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	sdk.followerDone = make(chan struct{})
 	go sdk.followIndex(bootstrapCtx)
 	account.startDeletionWatch()
+	steps.Step("account services", nil)
+	steps.Done()
 	return sdk, nil
 }
 
@@ -635,6 +648,10 @@ func (s *SDK) bootstrap(ctx context.Context) {
 			log.Warn("bootstrap: "+msg, append(fields, zap.Error(err))...)
 		}
 	}
+	steps := logx.NewSteps(log, "sdk bootstrap")
+	log.Info("sdk bootstrap", zap.String("step", "start"))
+	var pass bootstrapPass
+	defer func() { steps.Done(pass.fields(ctx)...) }()
 
 	// Republish the locally-stored profile to identityRepo on every
 	// boot. Heart's ownProfileSubscription does the equivalent (reads
@@ -649,6 +666,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 	// mirror waits for it rather than publish a profile without it.
 	warn("republish profile", s.account.republishStoredProfile(ctx))
 	s.account.startProfileSync()
+	steps.Step("profile", nil)
 
 	// Eager-load every non-deleted space from the tech-space index so
 	// per-space headsync / syncacl start running at boot rather than
@@ -678,6 +696,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		if ctx.Err() != nil {
 			// Close cancelled the pass; the remaining spaces never
 			// enter the caughtUp allowlist, so the next boot replays.
+			steps.Step("spaces", nil, pass.spaceFields()...)
 			return
 		}
 		rec, ok := s.tsp.Get(ctx, boot.Id)
@@ -721,8 +740,12 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		if !s.app.SpaceExists(rec.Id) {
 			continue
 		}
+		spaceStart := time.Now()
 		if _, err := s.app.GetSpace(ctx, rec.Id); err != nil {
 			warn("eager-load space", err, zap.String("spaceId", rec.Id))
+			if ctx.Err() == nil {
+				pass.failed++
+			}
 			continue
 		}
 		// Catch up any trees that advanced while we were offline (or
@@ -747,7 +770,9 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// OwnRole, push keys, write gate, and any pending child key
 		// rotation stay current before the application's first Get.
 		s.spaces.StartAclMirror(ctx, rec.Id)
+		pass.loaded(rec.Id, time.Since(spaceStart))
 	}
+	steps.Step("spaces", nil, pass.spaceFields()...)
 
 	// Replay published read frontiers through the idempotent merge —
 	// covers marks made by other devices while this one was offline and
@@ -756,6 +781,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 	// Run/StoreFor established tracking for. One pass over the
 	// tech-space store for ALL spaces; cheap when nothing changed.
 	warn("reconcile read state", s.readSync.ReconcileAll(ctx))
+	steps.Step("read state", nil)
 }
 
 // registerIndexWatch wires the tech-space index change hooks. Always:
@@ -876,6 +902,7 @@ func watchSpaceIndex(tsp *techspace.Service, onChange func()) (stop func()) {
 // spaces, the tech space, the any-sync app, and finally the SDK DB.
 func (s *SDK) Close() error {
 	ctx := context.Background()
+	steps := logx.NewSteps(log, "sdk close")
 	// Cancel and JOIN the bootstrap pass before any teardown: it
 	// touches readSync, spaces, tsp, db and app, all of which are
 	// closed below — including the case of a cold GetSpace hanging on
@@ -884,6 +911,7 @@ func (s *SDK) Close() error {
 		// The sync jobs stop before anything they write to closes; what
 		// they still hold stays counted for the watermark gate below.
 		s.app.CloseSyncJobs()
+		steps.Step("sync jobs", nil)
 	}
 	if s.bootstrapDone != nil {
 		s.bootstrapCancel()
@@ -891,33 +919,41 @@ func (s *SDK) Close() error {
 		if s.followerDone != nil {
 			<-s.followerDone
 		}
+		steps.Step("bootstrap", nil)
 		// Everything is still up — snapshot the per-space watermarks
 		// now, while head stores and sdk.db are readable.
-		s.snapshotWatermarks(ctx)
+		saved, skipped := s.snapshotWatermarks(ctx)
+		steps.Step("watermarks", nil, zap.Int("saved", saved), zap.Int("skipped", skipped))
 	}
 	if s.stopIndexWatch != nil {
 		s.stopIndexWatch()
+		steps.Step("index watch", nil)
 	}
 	if s.account != nil {
 		s.account.close()
+		steps.Step("account", nil)
 	}
 	if s.app != nil {
 		s.app.StopAuthObserver()
+		steps.Step("auth observer", nil)
 	}
 	if s.readSync != nil {
 		s.readSync.Close()
+		steps.Step("read sync", nil)
 	}
 	if s.filesGC != nil {
 		s.filesGC.Close()
+		steps.Step("files gc", nil)
 	}
 	if s.filesQueue != nil {
 		s.filesQueue.Close()
+		steps.Step("files queue", nil)
 	}
 	if s.spaces != nil {
-		_ = s.spaces.Close(ctx)
+		steps.Step("spaces", s.spaces.Close(ctx))
 	}
 	if s.tsp != nil {
-		_ = s.tsp.Close(ctx)
+		steps.Step("tech space", s.tsp.Close(ctx))
 	}
 	// any-sync's per-space loops (deletion, sync, selective sync) call
 	// back into the stores and write sdk.db until app.Close stops them,
@@ -926,10 +962,15 @@ func (s *SDK) Close() error {
 	var err error
 	if s.app != nil {
 		err = s.app.Close(ctx)
+		steps.Step("any-sync", err)
 	}
 	if s.db != nil {
-		_ = s.db.Close()
+		// db.Close drops the error of its own checkpoint; this one
+		// reports it and leaves the close nothing to copy.
+		steps.Step("sdk.db checkpoint", s.db.Flush(ctx, 0, anystore.FlushModeCheckpointPassive))
+		steps.Step("sdk.db", s.db.Close())
 	}
+	steps.Done()
 	return err
 }
 
@@ -951,11 +992,12 @@ func (s *SDK) Close() error {
 // (any-sync has no stop-intake hook): a tree a peer pushes while Close
 // runs is stored before its replay ends and is covered by neither
 // guard.
-func (s *SDK) snapshotWatermarks(ctx context.Context) {
+func (s *SDK) snapshotWatermarks(ctx context.Context) (saved, skipped int) {
 	for _, id := range s.caughtUpIds() {
 		if n := s.parkedTreeCount(id); n > 0 {
 			log.Info("close: watermark snapshot skipped — parked trees keep the boot replay",
 				zap.String("spaceId", id), zap.Int("parked", n))
+			skipped++
 			continue
 		}
 		// An object with a stored change its apply never committed is
@@ -964,6 +1006,7 @@ func (s *SDK) snapshotWatermarks(ctx context.Context) {
 		if n := s.applyGapCount(id); n > 0 {
 			log.Info("close: watermark snapshot skipped — unapplied changes keep the boot replay",
 				zap.String("spaceId", id), zap.Int("objects", n))
+			skipped++
 			continue
 		}
 		handle, ok := s.app.PickSpace(ctx, id)
@@ -972,8 +1015,11 @@ func (s *SDK) snapshotWatermarks(ctx context.Context) {
 		}
 		if err := spacesync.SnapshotWatermark(ctx, s.db, handle, id); err != nil {
 			log.Warn("close: snapshot watermark", zap.String("spaceId", id), zap.Error(err))
+			continue
 		}
+		saved++
 	}
+	return saved, skipped
 }
 
 // parkedCountHook overrides parkedTreeCount in tests — a seam for
@@ -1914,4 +1960,33 @@ func (a *accountImpl) syncPush() bool {
 // Idempotent: the first call wins.
 func InitPageBuffer() {
 	anystore.InitPageBuffer(4096, (1<<27)/4096)
+}
+
+// bootstrapPass counts what the bootstrap pass loaded, for its log lines.
+type bootstrapPass struct {
+	slowestId string
+	slowest   time.Duration
+	spaces    int
+	failed    int
+}
+
+// loaded records one space the pass loaded.
+func (p *bootstrapPass) loaded(spaceId string, d time.Duration) {
+	p.spaces++
+	if d > p.slowest {
+		p.slowestId, p.slowest = spaceId, d
+	}
+}
+
+// spaceFields are the fields of the pass's "spaces" step.
+func (p *bootstrapPass) spaceFields() []zap.Field {
+	return []zap.Field{
+		zap.Int("loaded", p.spaces), zap.Int("failed", p.failed),
+		zap.String("slowestSpaceId", p.slowestId), zap.Duration("slowest", p.slowest),
+	}
+}
+
+// fields are the fields of the pass's last line.
+func (p *bootstrapPass) fields(ctx context.Context) []zap.Field {
+	return []zap.Field{zap.Int("loaded", p.spaces), zap.Bool("cancelled", ctx.Err() != nil)}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -69,6 +70,8 @@ func (s *spaceWrapper) SyncHeads(ctx context.Context) error { return s.cs.SyncHe
 // closing the commonspace. EvictSpace and App.Close drain active sync
 // jobs beforehand while the cache entry is still reachable.
 func (s *spaceWrapper) Close() error {
+	start := time.Now()
+	defer func() { s.app.spaceCloses.add(s.id, time.Since(start)) }()
 	if s.ts != nil {
 		s.ts.job.abort()
 		s.app.unregisterTreeSyncer(s.id, s.ts)
@@ -99,6 +102,37 @@ func (s *spaceWrapper) TryClose(ttl time.Duration) (bool, error) {
 		}
 	}
 	return closed, err
+}
+
+// closeStat counts space closes and keeps the slowest one.
+type closeStat struct {
+	slowestId string
+	slowest   time.Duration
+	n         int
+	mu        sync.Mutex
+}
+
+// add records one close of spaceId that took d.
+func (c *closeStat) add(spaceId string, d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.n++
+	if d > c.slowest {
+		c.slowestId, c.slowest = spaceId, d
+	}
+}
+
+// get returns the closes recorded since the last reset and the slowest.
+func (c *closeStat) get() (n int, slowestId string, slowest time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n, c.slowestId, c.slowest
+}
+
+func (c *closeStat) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.n, c.slowestId, c.slowest = 0, "", 0
 }
 
 // spaceCache is the ocache plus its non-blocking Peek.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,8 +23,8 @@ var testConfig = Config{Pause: 30 * time.Millisecond, CacheAge: 80 * time.Millis
 // fakeAuth is a receipt client whose state the test sets.
 type fakeAuth struct {
 	observers map[int]func(authclient.State)
-	st        authclient.State
 	times     []time.Time
+	st        authclient.State
 	mu        sync.Mutex
 	nextObs   int
 }
@@ -98,8 +99,9 @@ type fakeStore struct {
 	handler KeyValueHandler
 	mu      sync.Mutex
 	sets    int
-	// openErrs is how many opens of the store fail
+	// openErrs and setErrs are how many opens of the store and writes fail
 	openErrs int
+	setErrs  int
 	// handledAtLoad tells whether the handler was registered when GetAll ran
 	handledAtLoad bool
 }
@@ -118,19 +120,30 @@ func (s *fakeStore) put(key, peerId string, raw []byte) {
 }
 
 func (s *fakeStore) Set(_ context.Context, key string, value []byte) error {
-	s.put(key, selfPeer, value)
 	s.mu.Lock()
+	if s.setErrs > 0 {
+		s.setErrs--
+		s.mu.Unlock()
+		return errors.New("write failed")
+	}
 	s.sets++
 	s.mu.Unlock()
+	s.put(key, selfPeer, value)
 	return nil
 }
 
-func (s *fakeStore) GetAll(_ context.Context, key string, get func(keyvaluestorage.Decryptor, []innerstorage.KeyValue) error) error {
+// GetAll reads by prefix, as the real store does.
+func (s *fakeStore) GetAll(_ context.Context, prefix string, get func(keyvaluestorage.Decryptor, []innerstorage.KeyValue) error) error {
 	s.mu.Lock()
 	s.handledAtLoad = s.handler != nil
 	var kvs []innerstorage.KeyValue
-	for peerId, raw := range s.values[key] {
-		kvs = append(kvs, keyValue(key, peerId, raw))
+	for key, values := range s.values {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		for peerId, raw := range values {
+			kvs = append(kvs, keyValue(key, peerId, raw))
+		}
 	}
 	s.mu.Unlock()
 	return get(plain, kvs)
@@ -150,12 +163,6 @@ func (s *fakeStore) setCount() int {
 	defer s.mu.Unlock()
 	return s.sets
 }
-
-func keyValue(key, peerId string, raw []byte) innerstorage.KeyValue {
-	return innerstorage.KeyValue{Key: key, PeerId: peerId, Value: innerstorage.Value{Value: raw}}
-}
-
-func plain(kv innerstorage.KeyValue) ([]byte, error) { return kv.Value.Value, nil }
 
 func (s *fakeStore) deps(auth *fakeAuth) Deps {
 	return Deps{
@@ -195,6 +202,12 @@ func (s *fakeStore) deliver(t *testing.T, peerId string, row Row) {
 	require.NotNil(t, h)
 	deliverTo(t, h, keyValue(rowKey, peerId, encoded(t, row)))
 }
+
+func keyValue(key, peerId string, raw []byte) innerstorage.KeyValue {
+	return innerstorage.KeyValue{Key: key, PeerId: peerId, Value: innerstorage.Value{Value: raw}}
+}
+
+func plain(kv innerstorage.KeyValue) ([]byte, error) { return kv.Value.Value, nil }
 
 func deliverTo(t *testing.T, h KeyValueHandler, kvs ...innerstorage.KeyValue) {
 	t.Helper()
@@ -393,6 +406,64 @@ func TestService_BacksOffWithoutNewReceipt(t *testing.T) {
 	before := auth.refreshCount()
 	auth.set(is.receipt(t, 101))
 	require.Eventually(t, func() bool { return auth.refreshCount() > before }, 100*time.Millisecond, tick)
+}
+
+func TestService_RestartWithFailedLoad(t *testing.T) {
+	is := newIssuer(t)
+	store := newFakeStore()
+	held := rowFor(t, is.receipt(t, 100, allSpaces(5000, syncWrite)))
+	store.put(rowKey, selfPeer, encoded(t, held))
+	store.openErrs = 1
+	auth := newFakeAuth(is.receipt(t, 200))
+
+	startService(t, auth, store)
+	// the change against the row read on the retry still gets its follow-up
+	require.Eventually(t, func() bool { return auth.refreshCount() == 1 }, settle, tick)
+	assert.Equal(t, 1, store.setCount())
+	assert.Equal(t, rowFor(t, is.receipt(t, 200)), store.own(t))
+}
+
+func TestService_RetriesPublish(t *testing.T) {
+	is := newIssuer(t)
+	mine := is.receipt(t, 100)
+	auth, store := newFakeAuth(mine), newFakeStore()
+	store.setErrs = 2
+
+	startService(t, auth, store)
+	require.Eventually(t, func() bool { return store.setCount() == 1 }, settle, tick)
+	assert.Equal(t, rowFor(t, mine), store.own(t))
+}
+
+func TestService_LoadSkipsKeysUnderThePrefix(t *testing.T) {
+	is := newIssuer(t)
+	auth, store := newFakeAuth(is.receipt(t, 100)), newFakeStore()
+	store.put(rowKey+"/other", "sibling", encoded(t, rowFor(t, is.receipt(t, 150, allSpaces(5000, syncWrite)))))
+
+	startService(t, auth, store)
+	require.Eventually(t, func() bool { return store.setCount() == 1 }, settle, tick)
+	time.Sleep(4 * testConfig.Pause)
+	assert.Zero(t, auth.refreshCount())
+}
+
+func TestService_OnlyAPendingRowRestartsThePause(t *testing.T) {
+	is := newIssuer(t)
+	cfg := Config{Pause: 20 * time.Millisecond, MaxPause: 320 * time.Millisecond, CacheAge: time.Hour, Margin: time.Minute}
+	auth, store := newFakeAuth(is.receipt(t, 100)), newFakeStore()
+	startServiceWith(t, auth, store, cfg)
+
+	store.deliver(t, "a", rowFor(t, is.receipt(t, 150, allSpaces(5000, syncWrite))))
+	// asks at 0, 20, 60 and 140 ms leave a pause of 160 ms
+	require.Eventually(t, func() bool { return auth.refreshCount() == 4 }, settle, tick)
+	fourth := auth.refreshTimes()[3]
+
+	// a sibling on the same rights changes nothing
+	store.deliver(t, "b", rowFor(t, is.receipt(t, 160)))
+	require.Eventually(t, func() bool { return auth.refreshCount() == 5 }, time.Second, tick)
+	assert.GreaterOrEqual(t, auth.refreshTimes()[4].Sub(fourth), 160*time.Millisecond-2*time.Millisecond)
+
+	// a new pending row is asked about after one Pause
+	store.deliver(t, "c", rowFor(t, is.receipt(t, 170, allSpaces(5000, fileWrite))))
+	require.Eventually(t, func() bool { return auth.refreshCount() == 6 }, 150*time.Millisecond, tick)
 }
 
 func TestService_Close(t *testing.T) {

@@ -330,14 +330,17 @@ the receipt's own end, so they change with every renewal.
 
 A device whose rights differ from a sibling's row, and whose receipt is not
 signed a minute after that row's, asks the coordinator for a receipt, at
-most every 10 s while that holds; the pause doubles, up to 15 min, while the
-asks bring no new receipt, as when the coordinator is out of reach. So a grant one device gets reaches the
-account's other devices in about one row delivery plus one fetch, not at
-their next scheduled fetch (6 h for an empty receipt). A device whose rights
-change asks once more a minute later: a coordinator replica whose clock runs
-ahead can answer from a cache older than a grant change and sign it after
-the fresh receipt. Headless SDKs keep the tech space local-only and take no
-part. Model: `tla/GrantHint.tla`.
+most every 10 s while that holds. The pause doubles, up to 15 min, while the
+asks bring no new receipt, as when the coordinator is out of reach. So a
+grant one device gets reaches the account's other devices in about one row
+delivery plus one fetch, not at their next scheduled fetch (6 h for an empty
+receipt). A device whose rights change asks once more a minute later: a
+coordinator replica whose clock runs ahead can answer from a cache older
+than a grant change and sign it after the fresh receipt.
+
+A row goes to the sync nodes only from a device that may write to them;
+the others share theirs with local and p2p peers. Headless SDKs keep the
+tech space local-only and take no part. Model: `tla/GrantHint.tla`.
 
 ### Account-values carriers
 

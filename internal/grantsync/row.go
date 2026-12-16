@@ -5,9 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
-	"strings"
+	"strconv"
 
 	"github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 )
 
 // rowKey is the key of every device's row in the tech space's key-value store.
@@ -25,7 +26,7 @@ type Row struct {
 // seconds after the sibling's. A receipt signed that much later has already
 // seen whatever the sibling's receipt reflects.
 func (r Row) pendingFor(mine Row, margin uint64) bool {
-	return r.Digest != mine.Digest && mine.IssuedAt < r.IssuedAt+margin
+	return r.Digest != mine.Digest && (mine.IssuedAt < r.IssuedAt || mine.IssuedAt-r.IssuedAt < margin)
 }
 
 // rowOf returns the row of a raw receipt; ok is false for none or one that
@@ -38,32 +39,47 @@ func rowOf(raw []byte) (row Row, ok bool) {
 	if err != nil {
 		return Row{}, false
 	}
-	var rights []string
-	for _, g := range payload.GetGrants() {
+	return Row{Digest: digest(rightsOf(payload.GetGrants())), IssuedAt: payload.GetIssuedAt()}, true
+}
+
+// rightsOf returns the permissions per scope the grants give, encoded as the
+// auth client encodes them: a permission by its number, so SDKs that know
+// different permissions agree on the same receipt.
+func rightsOf(grants []*authproto.Grant) (rights []string) {
+	for _, g := range grants {
 		var scopes []string
-		switch {
-		case g.GetAllSpaces():
+		switch scope := g.GetScope().(type) {
+		case *authproto.Grant_AllSpaces:
+			if !scope.AllSpaces {
+				continue
+			}
 			scopes = []string{"*"}
-		case g.GetSpaces() != nil:
-			scopes = g.GetSpaces().GetSpaceIds()
+		case *authproto.Grant_Spaces:
+			scopes = scope.Spaces.GetSpaceIds()
 		default:
 			scopes = []string{"?"}
 		}
 		for _, perm := range g.GetPerms() {
+			if perm == authproto.Permission_PermUnspecified {
+				continue
+			}
 			for _, scope := range scopes {
-				rights = append(rights, perm.String()+":"+scope)
+				if scope != "" {
+					rights = append(rights, strconv.Itoa(int(perm))+"/"+scope)
+				}
 			}
 		}
 	}
-	return Row{Digest: digest(rights), IssuedAt: payload.GetIssuedAt()}, true
+	return rights
 }
 
 // digest hashes a set of rights. Grant ends are left out: the coordinator caps
 // every end at the receipt's own, so they change with every renewal.
 func digest(rights []string) string {
-	slices.Sort(rights)
-	rights = slices.Compact(rights)
-	sum := sha256.Sum256([]byte(strings.Join(rights, "\n")))
+	rights = slices.Compact(slices.Sorted(slices.Values(rights)))
+	// a list of strings always encodes
+	raw, _ := json.Marshal(rights)
+	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:16])
 }
 

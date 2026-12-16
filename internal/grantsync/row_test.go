@@ -1,6 +1,7 @@
 package grantsync
 
 import (
+	"math"
 	"testing"
 
 	"github.com/anyproto/any-sync/auth"
@@ -91,7 +92,7 @@ func TestRowOf_NotAReceipt(t *testing.T) {
 
 func TestRow_PendingFor(t *testing.T) {
 	const margin = 60
-	granted, empty := digest([]string{"SyncWrite:*"}), digest(nil)
+	granted, empty := digest([]string{"1/*"}), digest(nil)
 	cases := []struct {
 		name    string
 		sibling Row
@@ -122,4 +123,26 @@ func TestDecodeRow(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = decodeRow([]byte(`nope`))
 	assert.False(t, ok)
+}
+
+func TestRightsOf(t *testing.T) {
+	unknown := authproto.Permission(99)
+	rights := rightsOf([]*authproto.Grant{
+		allSpaces(500, syncWrite, unknown, authproto.Permission_PermUnspecified),
+		{Perms: []authproto.Permission{fileWrite}, Scope: &authproto.Grant_AllSpaces{AllSpaces: false}},
+		someSpaces(500, []string{"s1", ""}, fileWrite),
+		{Perms: []authproto.Permission{syncWrite}},
+	})
+	// permissions by number, as the auth client keys them: SDKs that do not
+	// know a permission agree with those that do
+	assert.ElementsMatch(t, []string{"1/*", "99/*", "2/s1", "1/?"}, rights)
+}
+
+func TestRow_PendingForNearTheEndOfTime(t *testing.T) {
+	const margin = 60
+	granted, empty := digest([]string{"1/*"}), digest(nil)
+	end := uint64(math.MaxUint64)
+	assert.True(t, Row{granted, end - 10}.pendingFor(Row{empty, end - 5}, margin))
+	assert.False(t, Row{granted, 10}.pendingFor(Row{empty, end}, margin))
+	assert.True(t, Row{granted, end}.pendingFor(Row{empty, 10}, margin))
 }

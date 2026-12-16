@@ -101,41 +101,44 @@ type event struct {
 
 // Service publishes this device's row and refreshes its receipt for its siblings' rows.
 type Service struct {
-	deps        Deps
-	now         func() time.Time
-	events      *mb.MB[event]
 	ctx         context.Context
+	events      *mb.MB[event]
+	now         func() time.Time
 	cancel      context.CancelFunc
 	done        chan struct{}
 	unobserve   func()
 	unsubscribe func()
-	cfg         Config
-	closeOnce   sync.Once
-
 	// the worker's own
 	rows        map[string]Row
+	deps        Deps
 	lastRefresh time.Time
 	followAt    time.Time
 	mine        Row
 	published   Row
+	cfg         Config
 	pause       time.Duration
+	margin      uint64
+	closeOnce   sync.Once
 	hasMine     bool
-	answered    bool
-	loaded      bool
+	// answered tells whether a new receipt or a new pending row came since the last ask
+	answered bool
+	loaded   bool
 }
 
 // New starts the service. It registers its handlers before it reads the
 // store, so no row applied in between is missed.
 func New(deps Deps, cfg Config) *Service {
 	s := &Service{
-		deps:   deps,
-		now:    time.Now,
+		deps: deps,
+		// wall time, as the auth client keeps: a pause spans a sleep of the device
+		now:    func() time.Time { return time.Now().Round(0) },
 		events: mb.New[event](0),
 		done:   make(chan struct{}),
 		cfg:    cfg.withDefaults(),
 		rows:   map[string]Row{},
 	}
 	s.pause = s.cfg.Pause
+	s.margin = uint64((s.cfg.Margin + time.Second - 1) / time.Second)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.unsubscribe = deps.OnKeyValues(s.onKeyValues)
 	s.unobserve = deps.Auth.AuthObserve(func(authclient.State) {
@@ -189,12 +192,22 @@ func (s *Service) run() {
 			return
 		}
 		for _, ev := range evs {
-			if ev.peerId != "" && s.rows[ev.peerId] != ev.row {
-				s.rows[ev.peerId] = ev.row
-				s.pause = s.cfg.Pause
+			if ev.peerId != "" {
+				s.takeRow(ev.peerId, ev.row)
 			}
 		}
 		s.step()
+	}
+}
+
+// takeRow keeps a sibling's row. A new pending row restarts the pause.
+func (s *Service) takeRow(peerId string, row Row) {
+	if s.rows[peerId] == row {
+		return
+	}
+	s.rows[peerId] = row
+	if s.hasMine && row.pendingFor(s.mine, s.margin) {
+		s.pause, s.answered = s.cfg.Pause, true
 	}
 }
 
@@ -208,6 +221,10 @@ func (s *Service) load() bool {
 	}
 	err = store.GetAll(s.ctx, rowKey, func(decryptor keyvaluestorage.Decryptor, values []innerstorage.KeyValue) error {
 		for _, kv := range values {
+			// the read is by prefix
+			if kv.Key != rowKey {
+				continue
+			}
 			raw, err := decryptor(kv)
 			if err != nil {
 				continue
@@ -233,17 +250,23 @@ func (s *Service) load() bool {
 // step publishes this device's receipt when it is new and refreshes the
 // receipt when a sibling's row or a change of rights asks for it.
 func (s *Service) step() {
-	now := s.now()
-	if !s.loaded {
-		s.loaded = s.load()
+	if s.ctx.Err() != nil {
+		return
 	}
-	s.noteMine(now)
+	// the published row is what a change of rights after a restart is told by
+	if !s.loaded {
+		if s.loaded = s.load(); !s.loaded {
+			return
+		}
+	}
+	s.noteMine()
 	if !s.hasMine {
 		return
 	}
 	if s.mine != s.published {
 		s.publish()
 	}
+	now := s.now()
 	followDue := !s.followAt.IsZero() && !now.Before(s.followAt)
 	peerId, pending := s.pendingPeer()
 	hintDue := pending && !now.Before(s.lastRefresh.Add(s.pause))
@@ -265,7 +288,7 @@ func (s *Service) step() {
 // noteMine takes the receipt the auth client holds once the coordinator has
 // answered. A change of rights since the last one, or since the row published
 // before a restart, arms the follow-up.
-func (s *Service) noteMine(now time.Time) {
+func (s *Service) noteMine() {
 	st := s.deps.Auth.AuthState()
 	if !st.Fetched {
 		return
@@ -279,7 +302,7 @@ func (s *Service) noteMine(now time.Time) {
 		prev = s.published
 	}
 	if prev.Digest != "" && row.Digest != prev.Digest {
-		s.followAt = now.Add(s.cfg.CacheAge)
+		s.followAt = s.now().Add(s.cfg.CacheAge)
 	}
 	s.mine, s.hasMine = row, true
 	s.answered, s.pause = true, s.cfg.Pause
@@ -287,9 +310,8 @@ func (s *Service) noteMine(now time.Time) {
 
 // pendingPeer returns a sibling whose row asks for a refresh.
 func (s *Service) pendingPeer() (peerId string, ok bool) {
-	margin := uint64(s.cfg.Margin / time.Second)
 	for id, row := range s.rows {
-		if row.pendingFor(s.mine, margin) {
+		if row.pendingFor(s.mine, s.margin) {
 			return id, true
 		}
 	}

@@ -79,3 +79,36 @@ The model covers the core record-apply algorithm and leaves out:
 - **Concurrent `$set` vs `$addToSet` on undeclared `Dynamic` fields (`DAGMixedSetAdd.cfg`):** undeclared `Dynamic` fields carry no per-element `_ver` node, so concurrent `$set` vs `$addToSet`/`$pull` diverges there; declared `KindArray` fields converge via hashed LWW-Element-Set (`OrderedSetCheck4.cfg`, `docs/crdt-spec.md §5.3–5.4`, `§15.4`).
 - **`$inc` replay (`DAGIncReplay.cfg`):** `$inc` does not stamp `_ver`, so re-applying an already-applied `$inc` change increments the counter again.
 - **`$incGated` under concurrent delivery (`IncGatedDiverge.cfg`):** LWW on post-mutation value, not a CRDT counter (`docs/crdt-spec.md §15.6`).
+
+# Grant hint (`GrantHint.tla`)
+
+Model of `internal/grantsync`: the devices of an account share the rights and signing time of their sync receipts through the tech space's key-value store, and a device whose rights differ from a newer sibling row asks the coordinator for a receipt. The model has coordinator replicas with per-replica receipt caches (cleared on a grant change only on the replica that takes it) and clocks running ahead, the auth client's keep-the-newer and unsettled-refetch rules, own-schedule fetches, bounded row delivery, and devices going offline for good.
+
+| File | Purpose |
+|------|---------|
+| `GrantHint.tla` | The protocol; `Variant` injects one known mistake |
+| `GrantHintMC.tla` | Replica clock offsets and device symmetry for the configs |
+
+Properties:
+
+- `NoStuck`: once a device that stays online took a receipt computed after the last grant change, or the store holds a row of one, no behavior comes to rest with an online device on other rights. No own-schedule fetch is needed.
+- `Quiet`: hint refreshes stop within `Window` of the last grant change or own-schedule fetch: no device keeps another asking.
+
+```bash
+cd tla
+# Passing (exhaustive, 0 errors): 2 devices, 2 replicas, MaxT 10, 2 grant changes, 2 own fetches, 1 device offline
+tlc -workers auto -cleanup -config GrantHint.cfg GrantHintMC.tla          # 42,256,953 distinct states
+tlc -workers auto -cleanup -config GrantHintFromNone.cfg GrantHintMC.tla  # starts without a grant; 42,256,953 distinct states
+tlc -workers auto -cleanup -config GrantHintSkew2.cfg GrantHintMC.tla     # clocks 2 apart, Margin 3; 66,635,287 distinct states
+
+# Each fails, with the invariant it breaks:
+tlc -workers auto -cleanup -config GrantHintHashEnds.cfg GrantHintMC.tla          # Quiet: renewals re-trigger the siblings
+tlc -workers auto -cleanup -config GrantHintSettleFirstAnswer.cfg GrantHintMC.tla # NoStuck: a pre-change cached answer settles the row
+tlc -workers auto -cleanup -config GrantHintEqualityOnly.cfg GrantHintMC.tla      # Quiet: an offline device's old row keeps the others asking
+tlc -workers auto -cleanup -config GrantHintPublishOnChange.cfg GrantHintMC.tla   # NoStuck: a re-grant on a device that kept the rights is never announced
+tlc -workers auto -cleanup -config GrantHintNoFollowUp.cfg GrantHintMC.tla        # NoStuck: a pre-change cache on a fast-clock replica, signed later, is taken
+tlc -workers auto -cleanup -config GrantHintFollowOnHint.cfg GrantHintMC.tla      # NoStuck: the same through the auth client's own fetches
+tlc -workers auto -cleanup -config GrantHintMarginAtSkew.cfg GrantHintMC.tla      # NoStuck: Margin must exceed the clock difference
+```
+
+The passing configs write gigabytes of state files; pass `-metadir` on a disk with room. The smallest `Window` that holds is `Margin + Deliver + Pause` (5 with `Margin` 2, 6 with `Margin` 3). The model leaves out the auth client's re-polling after an answer drops a right (`noteLost`), so it covers the gain direction without relying on it.

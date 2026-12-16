@@ -35,6 +35,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/files/upload"
+	"github.com/anyproto/any-sync-sdk/internal/grantsync"
 	"github.com/anyproto/any-sync-sdk/internal/pushclient"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
 	"github.com/anyproto/any-sync-sdk/internal/readsync"
@@ -61,6 +62,7 @@ type SDK struct {
 	filesQueue *status.Queue
 	filesGC    *gc.Service
 	readSync   *readsync.Service
+	grantSync  *grantsync.Service
 	// stopIndexWatch stops the tech-space index watcher that kicks the
 	// join controller on every index change and, with p2p on, LAN
 	// re-handshakes and the index follower when the known-space set
@@ -482,6 +484,20 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	)
 	app.OnKeyValues(tsp.SpaceId(), readSync.OnKeyValues)
 	spaces.SetReadSync(readSync)
+
+	// Grant hint: tell the account's other devices about a new sync
+	// receipt through the tech-space key-value store, and ask for one
+	// when theirs gives other rights. A headless tech space is local-only,
+	// so the hint is wired here only.
+	grantSync := grantsync.New(
+		app,
+		func(ctx context.Context) (keyvaluestorage.Storage, error) {
+			return app.KeyValueStore(ctx, tsp.SpaceId())
+		},
+		app.AccountKeys().PeerKey.GetPublic().PeerId(),
+		grantsync.Config{},
+	)
+	app.OnKeyValues(tsp.SpaceId(), grantSync.OnKeyValues)
 	// The deletion reconciler's first pass reads the space index and
 	// prunes removed spaces' read frontiers, so it starts once the tech
 	// space is open, the orphan sweep has run and read sync is wired.
@@ -515,6 +531,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		filesQueue: filesQueue,
 		filesGC:    filesGC,
 		readSync:   readSync,
+		grantSync:  grantSync,
 		indexGrew:  make(chan struct{}, 1),
 	}
 	sdk.registerIndexWatch()
@@ -906,6 +923,9 @@ func (s *SDK) Close() error {
 	}
 	if s.readSync != nil {
 		s.readSync.Close()
+	}
+	if s.grantSync != nil {
+		s.grantSync.Close()
 	}
 	if s.filesGC != nil {
 		s.filesGC.Close()

@@ -320,6 +320,24 @@ and merged into the other devices' read-state engines. The owner-only ACL
 keeps read positions invisible to other members. See
 `read-tracking-proposal.md`.
 
+### Grant hint (key-value store)
+
+Each device publishes its sync receipt to the tech space's key-value store
+under `grants/receipt`, one row per device: the digest of the receipt's
+rights and the coordinator time it was signed at, rewritten with every new
+receipt. Grant ends stay out of the digest: the coordinator caps them at
+the receipt's own end, so they change with every renewal.
+
+A device whose rights differ from a sibling's row, and whose receipt is not
+signed a minute after that row's, asks the coordinator for a receipt, at
+most every 10 s while that holds. So a grant one device gets reaches the
+account's other devices in about one row delivery plus one fetch, not at
+their next scheduled fetch (6 h for an empty receipt). A device whose rights
+change asks once more a minute later: a coordinator replica whose clock runs
+ahead can answer from a cache older than a grant change and sign it after
+the fresh receipt. Headless SDKs keep the tech space local-only and take no
+part. Model: `tla/GrantHint.tla`.
+
 ### Account-values carriers
 
 For every space the account participates in, the tech space hosts one

@@ -139,7 +139,7 @@ func encodeSettingsValue(a *anyenc.Arena, v any) (*anyenc.Value, error) {
 // guards with an existence check so callers get an error instead).
 //
 // Handler note: SpaceIndexHandler guards only `type` (pinned) and the
-// status fields (terminal delete) — `settings` passes untouched, so a
+// status fields (leavesDeleted) — `settings` passes untouched, so a
 // deleted row's settings stay editable by design (the tombstone row is
 // still the account's record of the space).
 func (s *Service) SetSettings(ctx context.Context, spaceId string, set map[string]any, unset []string) (object.WriteResult, error) {

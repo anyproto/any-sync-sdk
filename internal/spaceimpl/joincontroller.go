@@ -49,12 +49,14 @@ type joinWaiter struct {
 }
 
 // joinResolution is what one chain snapshot says about this account's
-// join on a space: granted (a member — load, nothing to wait for), a
-// pending request (head is a chain head at-or-after it, so a waiter
-// built on it can detect a decline), or neither (the request is gone,
-// or never landed). err is an unreadable chain (offline).
+// join on a space: granted (a member — load, nothing to wait for; owner
+// when the account owns the space), a pending request (head is a chain
+// head at-or-after it, so a waiter built on it can detect a decline), or
+// neither (the request is gone, or never landed). err is an unreadable
+// chain (offline).
 type joinResolution struct {
 	granted bool
+	owner   bool
 	head    string
 	err     error
 }
@@ -76,8 +78,8 @@ func (s *Service) resolveJoin(ctx context.Context, spaceId string) joinResolutio
 		return joinResolution{err: err}
 	}
 	st := acl.AclState()
-	if !st.Permissions(st.Identity()).NoPermissions() {
-		return joinResolution{granted: true}
+	if perms := st.Permissions(st.Identity()); !perms.NoPermissions() {
+		return joinResolution{granted: true, owner: perms.IsOwner()}
 	}
 	if _, err := st.JoinRecord(st.Identity(), false); err == nil {
 		return joinResolution{head: acl.Head().Id}

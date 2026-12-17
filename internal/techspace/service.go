@@ -554,7 +554,7 @@ func (s *Service) inviteNotifyOp(ctx context.Context, spaceId, identity string, 
 
 // SetRemoteStatus updates the SYNCED remoteStatus field — account-wide
 // state that propagates to every device. Used for account-wide delete
-// (status=StatusDeleted); the handler keeps deleted terminal.
+// (status=StatusDeleted); only a re-join leaves it.
 func (s *Service) SetRemoteStatus(ctx context.Context, spaceId, status string) (object.WriteResult, error) {
 	return s.setRowField(ctx, spaceId, FieldRemoteStatus, false, func(a *anyenc.Arena) *anyenc.Value {
 		return a.NewString(status)

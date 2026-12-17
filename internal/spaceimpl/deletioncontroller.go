@@ -151,11 +151,18 @@ func (s *Service) offloadDeletedOneToOnes(ctx context.Context, rows []techspace.
 		if !oneToOne && !guest && !regularDeleted {
 			continue
 		}
-		if s.app.SpaceExists(r.Id) {
+		if s.app.SpaceExists(r.Id) && s.stillDeleted(ctx, r) {
 			delLog.Info("offloading marker-deleted space", zap.String("spaceId", r.Id))
 			_ = s.OffloadSpace(ctx, r.Id)
 		}
 	}
+}
+
+// stillDeleted re-reads a row listed as deleted before its local state is
+// wiped: a re-join can revive it while the pass runs.
+func (s *Service) stillDeleted(ctx context.Context, listed techspace.SpaceIndexRecord) bool {
+	rec, ok := s.tsp.Get(ctx, listed.Id)
+	return ok && rec.RemoteStatus == listed.RemoteStatus
 }
 
 // shouldPruneReadState gates the read-frontier prune on SYNCED removal
@@ -187,7 +194,7 @@ func (s *Service) pruneRemovedSpacesReadState(ctx context.Context, rows []techsp
 		if ctx.Err() != nil {
 			return
 		}
-		if !shouldPruneReadState(r) {
+		if !shouldPruneReadState(r) || !s.stillDeleted(ctx, r) {
 			continue
 		}
 		if err := rs.PruneSpace(ctx, r.Id); err != nil {

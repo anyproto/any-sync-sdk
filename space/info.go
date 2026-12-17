@@ -156,9 +156,9 @@ const (
 	// StatusDeleted is a deleted row: the synced tombstone Delete writes,
 	// or a join that ended without membership (the owner declined, or
 	// Service.CancelJoin withdrew it) — synced too, so the account's
-	// devices converge on it. The latter is re-joinable: Join with a
-	// valid invite returns it to StatusJoining, and a direct add by the
-	// owner surfaces it as StatusInvitePending.
+	// devices converge on it. Join with a valid invite returns either to
+	// StatusJoining, unless the account owns the space; a direct add by
+	// the owner surfaces the latter as StatusInvitePending.
 	StatusDeleted
 	StatusRemoteDead // network says space no longer exists
 	// StatusOneToOnePending is an incoming 1-1 (direct) space awaiting

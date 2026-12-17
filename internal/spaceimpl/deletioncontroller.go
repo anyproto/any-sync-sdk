@@ -266,6 +266,10 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 		}
 		delLog.Info("offloading remotely-deleted space", zap.String("spaceId", row.Id))
 		_ = s.OffloadSpace(ctx, row.Id)
+		// Nobody can join it again, so its account values go too.
+		if err := s.tsp.DropAccountValues(ctx, row.Id); err != nil {
+			delLog.Debug("drop account values", zap.String("spaceId", row.Id), zap.Error(err))
+		}
 	}
 }
 

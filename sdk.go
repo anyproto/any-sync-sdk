@@ -101,6 +101,14 @@ func (s *SDK) markCaughtUp(spaceId string) {
 	s.caughtUpMu.Unlock()
 }
 
+// unmarkCaughtUp takes an offloaded spaceId off the allowlist: joined
+// again in this session, it is pulled, not caught up.
+func (s *SDK) unmarkCaughtUp(spaceId string) {
+	s.caughtUpMu.Lock()
+	delete(s.caughtUp, spaceId)
+	s.caughtUpMu.Unlock()
+}
+
 // caughtUpIds snapshots the allowlist for iteration.
 func (s *SDK) caughtUpIds() []string {
 	s.caughtUpMu.Lock()
@@ -481,6 +489,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// Born-clean: a space created or derived this session enters the
 	// watermark allowlist directly — see SDK.caughtUp.
 	spaces.SetOnSpaceBorn(sdk.markCaughtUp)
+	spaces.SetOnSpaceOffloaded(sdk.unmarkCaughtUp)
 
 	// Open is done — local reads are safe from here. The account-facing
 	// boot work (profile republish, eager space loading + offline
@@ -653,7 +662,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// the node rejects with "space is deleted". If local storage
 		// still lingers (e.g. an offload that was interrupted, or one
 		// re-created by a previous build that eager-loaded tombstones),
-		// reclaim it now — OffloadSpace is idempotent and best-effort.
+		// reclaim it now — OffloadDeleted is idempotent and best-effort.
 		// Includes the 1-1 synced offload marker (oneToOneDeleted) — a
 		// deleted 1-1 must be offloaded, not eager-loaded, on every device.
 		// An ended join is skipped but its storage is kept: storage under
@@ -663,7 +672,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// offloading here would discard a member's local copy.
 		if rec.IsDeleted() {
 			if s.app.SpaceExists(rec.Id) && !rec.JoinEnded() {
-				_ = s.spaces.OffloadSpace(ctx, rec.Id)
+				_ = s.spaces.OffloadDeleted(ctx, rec.Id)
 			}
 			continue
 		}

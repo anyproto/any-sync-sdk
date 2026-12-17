@@ -153,7 +153,7 @@ func (s *Service) offloadDeletedOneToOnes(ctx context.Context, rows []techspace.
 		}
 		if s.app.SpaceExists(r.Id) {
 			delLog.Info("offloading marker-deleted space", zap.String("spaceId", r.Id))
-			_ = s.OffloadSpace(ctx, r.Id)
+			_ = s.OffloadDeleted(ctx, r.Id)
 		}
 	}
 }
@@ -243,7 +243,7 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 			return
 		}
 		delLog.Info("offloading remotely-deleted space", zap.String("spaceId", row.Id))
-		_ = s.OffloadSpace(ctx, row.Id)
+		_ = s.OffloadDeleted(ctx, row.Id)
 		// Nobody can join it again, so its account values go too.
 		if err := s.tsp.DropAccountValues(ctx, row.Id); err != nil {
 			delLog.Debug("drop account values", zap.String("spaceId", row.Id), zap.Error(err))

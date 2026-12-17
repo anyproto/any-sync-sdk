@@ -267,6 +267,10 @@ type Service struct {
 	// close-time watermark snapshot: the author device materializes its
 	// own writes by definition. Guarded by mu; set once from sdk.Open.
 	onSpaceBorn func(spaceId string)
+	// onSpaceOffloaded, when set, is called with the space id before an
+	// offload drops the space's collections. Guarded by mu; set once from
+	// sdk.Open.
+	onSpaceOffloaded func(spaceId string)
 
 	// One-to-one inbox (Layer-2 discovery, docs/one-to-one-spaces.md). inboxNotifier is the
 	// receive worker (coordinator push + poll → RegisterIncoming); the
@@ -797,6 +801,24 @@ func (s *Service) SetOnSpaceBorn(fn func(spaceId string)) {
 	s.mu.Lock()
 	s.onSpaceBorn = fn
 	s.mu.Unlock()
+}
+
+// SetOnSpaceOffloaded registers the offload hook (see the
+// onSpaceOffloaded field). Called once from sdk.Open.
+func (s *Service) SetOnSpaceOffloaded(fn func(spaceId string)) {
+	s.mu.Lock()
+	s.onSpaceOffloaded = fn
+	s.mu.Unlock()
+}
+
+// spaceOffloaded fires the onSpaceOffloaded hook, if any.
+func (s *Service) spaceOffloaded(spaceId string) {
+	s.mu.Lock()
+	fn := s.onSpaceOffloaded
+	s.mu.Unlock()
+	if fn != nil {
+		fn(spaceId)
+	}
 }
 
 // spaceBorn fires the onSpaceBorn hook, if any.
@@ -1498,7 +1520,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.OneToOneDeletedStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark 1-1 deleted: %w", err)
 		}
-		_ = s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadDeleted(ctx, spaceId)
 		// No coordinator kick: a 1-1 is never node-deleted. Other devices
 		// offload via their own reconciler when the synced marker arrives.
 		return nil
@@ -1511,7 +1533,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.GuestDeletedRemoteStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark guest space deleted: %w", err)
 		}
-		_ = s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadDeleted(ctx, spaceId)
 		return nil
 	case ok && rec.Derived:
 		return space.ErrIsDerivedSpace
@@ -1523,7 +1545,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusDeleted); err != nil {
 		return fmt.Errorf("spaceimpl: mark deleted: %w", err)
 	}
-	_ = s.OffloadSpace(ctx, spaceId)
+	_ = s.OffloadDeleted(ctx, spaceId)
 	s.kickDeletionReconciler()
 	return nil
 }

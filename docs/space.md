@@ -224,9 +224,11 @@ to outrank an older concurrent re-join on every device.
 
 **Known limit.** The `deleted` rule is checked against local pre-op
 state at arrival, while the value is per-path LWW. A `Delete`
-racing a synced `active` flip (join acceptance, `AcceptInvite`,
-`JoinGuest`, a 1-1 accept) can converge to `active` on one device and
-`deleted` on another. Carrying the tombstone on its own set-once field
+racing a synced `active` flip (join acceptance, the load of a re-joined
+space, `AcceptInvite`, `JoinGuest`, a 1-1 accept) or the end of a join
+can converge to that status on one device and `deleted` on another. A
+re-join is open to this from the moment its `joining` reaches the
+deleting device until the load ends. Carrying the tombstone on its own set-once field
 would make it order-independent.
 
 **Legacy rows.** Device-local join markers in `localStatus` (`joining`;

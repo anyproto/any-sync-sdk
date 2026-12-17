@@ -516,7 +516,9 @@ func TestSpaceIndexHandler_JoinStatusesNonTerminal(t *testing.T) {
 
 // Two devices of one account act on the row at the same time; each sees
 // its own changes first and the other's after. Both must read the same
-// status, whichever branch the tree orders first.
+// status, whichever branch the tree orders first. A delete written on top
+// of the other device's joining is not covered: see the known limit in
+// docs/space.md.
 func TestSpaceIndexHandler_ConcurrentRejoinConverges(t *testing.T) {
 	const spaceId = "space-shared"
 	arena := &anyenc.Arena{}

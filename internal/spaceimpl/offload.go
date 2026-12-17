@@ -18,6 +18,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 var offloadLog = logger.NewNamed("sdk.spaceoffload")
@@ -74,10 +75,15 @@ func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
 		return offloadErr
 	}
 
-	// 7. Drop the account-values carrier tree in tech space.
+	// 7. Drop the account-values carrier tree in tech space. A space the
+	// account can join again keeps it: dropped, the values come back only
+	// after a restart.
 	if s.tsp != nil {
-		if err := s.tsp.DropAccountValues(cleanupCtx, spaceId); err != nil {
-			offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
+		rec, ok := s.tsp.Get(cleanupCtx, spaceId)
+		if !ok || !rec.Rejoinable() || rec.OwnRole == space.PermissionOwner {
+			if err := s.tsp.DropAccountValues(cleanupCtx, spaceId); err != nil {
+				offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
+			}
 		}
 
 		// 8. Prune this space from the identities directory so spaceIds keeps

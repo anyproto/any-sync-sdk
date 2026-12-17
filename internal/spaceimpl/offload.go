@@ -64,6 +64,14 @@ func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
 			return fmt.Errorf("spaceimpl: OffloadSpace %s: claim storage: %w", spaceId, claimErr)
 		}
 	}
+	// Under the claim, so no load opens the storage after this read: a
+	// space joined again since the caller listed it stays.
+	if claim != nil && s.tsp != nil {
+		if rec, ok, err := s.tsp.Lookup(ctx, spaceId); err == nil && ok && !rec.IsDeleted() {
+			claim.Release()
+			return nil
+		}
+	}
 
 	// 1–6. Evict the any-sync space and stop watchers before taking the
 	// Store, then hold the per-space offload barrier across Store.Close,

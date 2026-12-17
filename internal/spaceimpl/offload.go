@@ -76,11 +76,11 @@ func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
 	}
 
 	// 7. Drop the account-values carrier tree in tech space. A space the
-	// account can join again keeps it: dropped, the values come back only
-	// after a restart.
+	// account can join again, or joined while this ran, keeps it: dropped,
+	// the values come back only after a restart.
 	if s.tsp != nil {
 		rec, ok := s.tsp.Get(cleanupCtx, spaceId)
-		if !ok || !rec.Rejoinable() || rec.OwnRole == space.PermissionOwner {
+		if !ok || rec.IsDeleted() && (!rec.Rejoinable() || rec.OwnRole == space.PermissionOwner) {
 			if err := s.tsp.DropAccountValues(cleanupCtx, spaceId); err != nil {
 				offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
 			}

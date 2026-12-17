@@ -115,12 +115,21 @@ func TestSDK_RejoinDeleted_AccountValues(t *testing.T) {
 
 	const key = "object:objects:record"
 	cid, _, _ := strings.Cut(sdk.tsp.SpaceId(), ".")
-	for spaceId, role := range map[string]space.Permission{cid + ".1": space.PermissionWriter, cid + ".2": space.PermissionOwner} {
+	for _, tc := range []struct {
+		name, spaceId, status string
+		role                  space.Permission
+		kept                  bool
+	}{
+		{"deleted", cid + ".1", techspace.StatusDeleted, space.PermissionWriter, true},
+		{"joined again during the offload", cid + ".2", techspace.JoiningRemoteStatus, space.PermissionWriter, true},
+		{"own", cid + ".3", techspace.StatusDeleted, space.PermissionOwner, false},
+	} {
+		spaceId := tc.spaceId
 		_, err := sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
-			Id: spaceId, Type: space.SpaceTypeAny, RemoteStatus: techspace.StatusDeleted,
+			Id: spaceId, Type: space.SpaceTypeAny, RemoteStatus: tc.status,
 		})
 		require.NoError(t, err)
-		_, err = sdk.tsp.SetOwnRole(ctx, spaceId, role)
+		_, err = sdk.tsp.SetOwnRole(ctx, spaceId, tc.role)
 		require.NoError(t, err)
 		arena := &anyenc.Arena{}
 		_, err = sdk.tsp.WriteAccountValues(ctx, spaceId, crdt.RecordChange{Id: key, Upsert: true, Ops: []crdt.Op{
@@ -131,6 +140,6 @@ func TestSDK_RejoinDeleted_AccountValues(t *testing.T) {
 		require.NoError(t, sdk.spaces.OffloadSpace(ctx, spaceId))
 		values, err := sdk.tsp.GetAccountValues(ctx, spaceId, key)
 		require.NoError(t, err)
-		assert.Equal(t, role != space.PermissionOwner, values != nil, "role %v", role)
+		assert.Equal(t, tc.kept, values != nil, tc.name)
 	}
 }

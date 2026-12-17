@@ -232,7 +232,7 @@ func TestSpaceIndexHandler_CreateWithoutTimestampSkipsCreatedAt(t *testing.T) {
 }
 
 // ----------------------------------------------------------------------------
-// BeforeModify — type is pinned, deleted is terminal
+// BeforeModify — type is pinned, deleted yields only to a re-join
 // ----------------------------------------------------------------------------
 
 func TestSpaceIndexHandler_NameEditPasses(t *testing.T) {
@@ -427,7 +427,7 @@ func TestSpaceIndexHandler_DeleteOpRejected(t *testing.T) {
 // ----------------------------------------------------------------------------
 
 // The invitePending → active and inviteDeclined → active transitions must
-// pass the handler: only StatusDeleted is terminal, and Accept flips
+// pass the handler: only StatusDeleted is guarded, and Accept flips
 // either invite state back to active.
 func TestSpaceIndexHandler_InviteStatusesNonTerminal(t *testing.T) {
 	ctrl := newSpaceIndexController(t)
@@ -463,8 +463,8 @@ func TestSpaceIndexHandler_InviteStatusesNonTerminal(t *testing.T) {
 // The synced join lifecycle is non-terminal in every direction the SDK
 // writes it — joining → joinEnded (decline / cancel) → joining (re-request)
 // → active (accepted and loaded) — and joinEnded → invitePending (a
-// direct add over an ended join). Only StatusDeleted is terminal, and it
-// stays so after joining. The handler deliberately adds no before-state
+// direct add over an ended join). StatusDeleted yields only to joining.
+// The handler deliberately adds no before-state
 // rules for these values: it sees the local pre-op state at arrival, so
 // an order-dependent rule would diverge across devices.
 func TestSpaceIndexHandler_JoinStatusesNonTerminal(t *testing.T) {
@@ -504,11 +504,91 @@ func TestSpaceIndexHandler_JoinStatusesNonTerminal(t *testing.T) {
 	set("v7", techspace.InvitePendingRemoteStatus)
 	assert.Equal(t, techspace.InvitePendingRemoteStatus, status(), "direct add registers over an ended join")
 
-	// Deleted stays terminal after a join.
-	set("v8", techspace.JoiningRemoteStatus)
-	set("v9", techspace.StatusDeleted)
-	set("v10", techspace.JoiningRemoteStatus)
-	assert.Equal(t, techspace.StatusDeleted, status(), "a re-request cannot revive a tombstone")
+	// Out of deleted only a re-join leads.
+	set("v8", techspace.StatusDeleted)
+	for i, refused := range []string{techspace.StatusActive, techspace.JoinEndedRemoteStatus, techspace.InvitePendingRemoteStatus} {
+		set(crdt.VersionId("v8"+string(rune('a'+i))), refused)
+		assert.Equal(t, techspace.StatusDeleted, status(), "%s does not revive a deleted row", refused)
+	}
+	set("v9", techspace.JoiningRemoteStatus)
+	assert.Equal(t, techspace.JoiningRemoteStatus, status(), "a re-join revives a deleted row")
+	set("v9a", techspace.StatusActive)
+	assert.Equal(t, techspace.StatusActive, status(), "loaded after the re-join")
+}
+
+// Two devices of one account act on the row at the same time; each sees
+// its own changes first and the other's after. Both must read the same
+// status, whichever branch the tree orders first.
+func TestSpaceIndexHandler_ConcurrentRejoinConverges(t *testing.T) {
+	const spaceId = "space-shared"
+	arena := &anyenc.Arena{}
+	type branch []string
+	rejoin := branch{techspace.JoiningRemoteStatus, techspace.StatusActive}
+	again := branch{techspace.StatusDeleted, techspace.JoiningRemoteStatus, techspace.StatusActive}
+	cases := map[string]struct {
+		base string
+		a, b branch
+	}{
+		"re-join against a repeated delete":          {techspace.StatusDeleted, rejoin, branch{techspace.StatusDeleted}},
+		"re-join on both devices":                    {techspace.StatusDeleted, rejoin, rejoin},
+		"delete and re-join against a delete":        {techspace.StatusActive, again, branch{techspace.StatusDeleted}},
+		"delete and re-join on both devices":         {techspace.StatusActive, again, again},
+		"declined re-join against a repeated delete": {techspace.StatusDeleted, branch{techspace.JoiningRemoteStatus, techspace.JoinEndedRemoteStatus}, branch{techspace.StatusDeleted}},
+	}
+	// run applies the branches in arrival order; first names the branch
+	// the tree orders first.
+	run := func(t *testing.T, base string, first, second branch, secondArrivesFirst bool) string {
+		ctrl := newSpaceIndexController(t)
+		apply := func(ver string, upsert bool, value string) {
+			require.NoError(t, ctrl.ApplyChange(t.Context(), makeChange(crdt.VersionId(ver), spaceId, upsert,
+				crdt.Op{Type: crdt.OpSet, Path: []string{techspace.FieldRemoteStatus}, Payload: arena.NewString(value)})))
+		}
+		applyAll := func(prefix string, br branch) {
+			for i, value := range br {
+				apply(prefix+string(rune('0'+i)), false, value)
+			}
+		}
+		apply("a", true, base)
+		if secondArrivesFirst {
+			applyAll("c", second)
+			applyAll("b", first)
+		} else {
+			applyAll("b", first)
+			applyAll("c", second)
+		}
+		rec := ctrl.Get(t.Context(), techspace.SpaceIndexDataset, spaceId)
+		require.NotNil(t, rec)
+		return rec.GetString(techspace.FieldRemoteStatus)
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			for _, order := range [][2]branch{{tc.a, tc.b}, {tc.b, tc.a}} {
+				inOrder := run(t, tc.base, order[0], order[1], false)
+				reversed := run(t, tc.base, order[0], order[1], true)
+				assert.Equal(t, inOrder, reversed, "tree order %v then %v", order[0], order[1])
+			}
+		})
+	}
+}
+
+func TestSpaceIndexRecord_Rejoinable(t *testing.T) {
+	deleted := techspace.StatusDeleted
+	for name, tc := range map[string]struct {
+		rec  techspace.SpaceIndexRecord
+		want bool
+	}{
+		"deleted":                {techspace.SpaceIndexRecord{RemoteStatus: deleted}, true},
+		"deleted, typed":         {techspace.SpaceIndexRecord{Type: space.SpaceTypeAny, RemoteStatus: deleted}, true},
+		"ended join":             {techspace.SpaceIndexRecord{RemoteStatus: techspace.JoinEndedRemoteStatus}, true},
+		"active":                 {techspace.SpaceIndexRecord{RemoteStatus: techspace.StatusActive}, false},
+		"derived":                {techspace.SpaceIndexRecord{RemoteStatus: deleted, Derived: true}, false},
+		"deleted 1-1":            {techspace.SpaceIndexRecord{Type: space.SpaceTypeOneToOne, RemoteStatus: techspace.OneToOneDeletedStatus}, false},
+		"1-1 with a tombstone":   {techspace.SpaceIndexRecord{Type: space.SpaceTypeOneToOne, RemoteStatus: deleted}, false},
+		"deleted guest":          {techspace.SpaceIndexRecord{GuestKey: "k", RemoteStatus: techspace.GuestDeletedRemoteStatus}, false},
+		"guest with a tombstone": {techspace.SpaceIndexRecord{GuestKey: "k", RemoteStatus: deleted}, false},
+	} {
+		assert.Equal(t, tc.want, tc.rec.Rejoinable(), name)
+	}
 }
 
 // DecodeSpaceIndexRecord reads the device-local direct-add notify outbox

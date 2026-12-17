@@ -188,7 +188,7 @@ func (s *Service) handleOneToOneInvite(ctx context.Context, m inbox.Message) err
 // Decode failures are non-retryable (the notifier logs and advances —
 // never wedge the cursor on a malformed body). An existing row for the
 // space no-ops — active membership, a pending join, sticky decline,
-// terminal delete, and duplicate delivery are all respected by the same
+// a delete, and duplicate delivery are all respected by the same
 // guard — with one exception: an ended join. That row records "not a
 // member" account-wide, and the direct add just made the account one,
 // so the invite registers over it and the accept path loads the space;

@@ -123,8 +123,8 @@ const (
 	FieldLocalStatus = "localStatus"
 	// FieldRemoteStatus is synced (account-wide). It carries the
 	// account-wide delete signal (StatusDeleted) so every device drops
-	// the space — the handler keeps that value terminal — and the
-	// account-wide pending states: the direct-add invite pair
+	// the space — the handler lets only a re-join leave that value — and
+	// the account-wide pending states: the direct-add invite pair
 	// (InvitePendingRemoteStatus / InviteDeclinedRemoteStatus) and the
 	// request-to-join pair (JoiningRemoteStatus / JoinEndedRemoteStatus).
 	// Pending states are synced so every device of the account classifies
@@ -313,8 +313,8 @@ const (
 	PushKeyEncKeyId = "encKeyId"
 )
 
-// Status lattice values. `Deleted` is terminal — once a record's
-// localStatus or remoteStatus reaches it, no further status edits land.
+// Status lattice values. A synced `Deleted` yields only to
+// JoiningRemoteStatus: a Join the network accepted.
 // Per docs/tech-space.md § "Key Decisions (continued)":
 // "deleted spaces stay in the index with status=deleted, never
 // physically removed."
@@ -324,7 +324,7 @@ const (
 	StatusDeleted  = "deleted"
 
 	// OneToOneDeletedStatus is the SYNCED remoteStatus written when a 1-1
-	// space is deleted. Unlike StatusDeleted it is NOT terminal and never
+	// space is deleted. Unlike StatusDeleted it yields to active and never
 	// drives a coordinator SpaceDelete: a derived 1-1 is not removed from
 	// the nodes, only offloaded on every device. It propagates the delete
 	// account-wide (each device offloads its local copy) yet stays
@@ -334,7 +334,7 @@ const (
 
 	// GuestDeletedRemoteStatus is the SYNCED remoteStatus written when a
 	// guest-mode (public-access) space is deleted. Like the 1-1 marker
-	// it is NOT terminal and never drives a coordinator SpaceDelete: a
+	// it yields to active and never drives a coordinator SpaceDelete: a
 	// guest space is not owned on the network, only offloaded on every
 	// device, and it stays re-addable — a later JoinGuest with a valid
 	// token flips the row back to active. Surfaced as
@@ -389,6 +389,18 @@ func (r SpaceIndexRecord) IsDeleted() bool {
 	return r.LocalDeleteStands()
 }
 
+// Rejoinable reports a deleted row Join may revive: an ended join, or the
+// synced tombstone of a regular space. Join still asks the network, which
+// refuses a space that is gone. 1-1 and guest rows come back through
+// OneToOne and JoinGuest; a derived space is never shared.
+func (r SpaceIndexRecord) Rejoinable() bool {
+	if r.JoinEnded() {
+		return true
+	}
+	return r.RemoteStatus == StatusDeleted &&
+		r.Type != space.SpaceTypeOneToOne && r.GuestKey == "" && !r.Derived
+}
+
 // LocalDeleteStands reports whether the DEVICE-LOCAL deleted marker
 // decides the row: only while the synced status carries no lifecycle of
 // its own (active, or absent). Nothing writes the marker any more — it is
@@ -420,17 +432,17 @@ func (r SpaceIndexRecord) JoinEnded() bool {
 // Sentinels — wrap crdt.ErrValidation in handler returns.
 var (
 	ErrTypeImmutable      = errors.New("techspace: `type` is pinned after first non-empty write")
-	ErrStatusTerminal     = errors.New("techspace: status=deleted is terminal")
+	ErrStatusTerminal     = errors.New("techspace: status=deleted yields only to a re-join")
 	ErrDeleteOpNotAllowed = errors.New("techspace: deletion is via remoteStatus=deleted, not a delete op")
 	ErrDerivedImmutable   = errors.New("techspace: `derived` is pinned after first true write")
 	ErrParentImmutable    = errors.New("techspace: `parentSpaceId` is pinned after first non-empty write")
 	ErrDerivedUndeletable = errors.New("techspace: derived rows refuse status=deleted")
 )
 
-// statusFields are the SYNCED fields whose terminal-Deleted rule is
-// enforced. localStatus is device-local (handler-exclusive, never
+// statusFields are the SYNCED fields whose Deleted rule (leavesDeleted)
+// is enforced. localStatus is device-local (handler-exclusive, never
 // synced) so it's absent here — only remoteStatus carries the
-// account-wide terminal delete.
+// account-wide delete.
 var statusFields = map[string]struct{}{
 	FieldRemoteStatus: {},
 }
@@ -443,8 +455,8 @@ var statusFields = map[string]struct{}{
 //     on join/track before the space's header is readable) and may be
 //     filled exactly once — from the loaded space's on-wire header —
 //     after which it is immutable;
-//   - `localStatus` / `remoteStatus` cannot move OUT of "deleted"
-//     (terminal — deleted spaces stay in the index);
+//   - `remoteStatus` moves out of "deleted" only to "joining" (a
+//     re-join); deleted spaces stay in the index;
 //   - `derived` is set-once like `type`, and derived rows refuse
 //     remoteStatus=deleted from any writer (see FieldDerived);
 //   - `parentSpaceId` is set-once like `type`: both come from the
@@ -503,7 +515,7 @@ func (SpaceIndexHandler) BeforeModify(ctx *crdt.ChangeCtx, _ *crdt.RecordChange,
 // a pin added to one path can't be bypassed through the other:
 //   - `type` / `derived` / `parentSpaceId` are set-once (see the Field
 //     docs);
-//   - status fields never move out of "deleted" (terminal);
+//   - status fields leave "deleted" only for "joining" (leavesDeleted);
 //   - a derived row refuses remoteStatus=deleted from any writer —
 //     derived spaces are permanent (space.ErrIsDerivedSpace), and the
 //     synced flag is only as strong as this apply-side gate.
@@ -518,7 +530,7 @@ func headRuleErr(head string, payload, before *anyenc.Value) error {
 		return fmt.Errorf("%w: %w", crdt.ErrValidation, ErrParentImmutable)
 	}
 	if _, isStatus := statusFields[head]; isStatus {
-		if currentStatus(before, head) == StatusDeleted {
+		if currentStatus(before, head) == StatusDeleted && !leavesDeleted(payloadString(payload)) {
 			return fmt.Errorf("%w: %w (field %q)", crdt.ErrValidation, ErrStatusTerminal, head)
 		}
 		if payloadString(payload) == StatusDeleted && currentDerived(before) {
@@ -526,6 +538,13 @@ func headRuleErr(head string, payload, before *anyenc.Value) error {
 		}
 	}
 	return nil
+}
+
+// leavesDeleted reports a status a deleted row accepts. A repeated delete
+// lands so that its version counts: dropped, an older concurrent re-join
+// would win on this device only.
+func leavesDeleted(status string) bool {
+	return status == JoiningRemoteStatus || status == StatusDeleted
 }
 
 // payloadString reads a string payload; "" for nil / non-string

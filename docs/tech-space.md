@@ -116,10 +116,10 @@ a space offloaded on one device must stay loaded on another. Legacy join
 markers (`joining`, and `deleted` over a synced `active`) are still read
 as a pending / ended join, never written.
 
-**`remoteStatus`** — `active`; the terminal tombstone `deleted`; the
-non-terminal offload markers `oneToOneDeleted` / `guestDeleted`; the
-direct-add pair `invitePending` / `inviteDeclined` (docs/direct-add-invites.md); the
-request-to-join pair `joining` / `joinEnded`
+**`remoteStatus`** — `active`; the tombstone `deleted`, which yields only
+to a re-join; the non-terminal offload markers `oneToOneDeleted` /
+`guestDeleted`; the direct-add pair `invitePending` / `inviteDeclined`
+(docs/direct-add-invites.md); the request-to-join pair `joining` / `joinEnded`
 (`space.md § Join lifecycle`). Pending states are synced so every
 device classifies a row the same way: none materializes a space the
 account is not a member of, and a verdict observed on one device
@@ -372,7 +372,8 @@ other space members.
 - **Write access.** The space index is written only through SDK methods.
   Clients store their own per-space data through `SetSettings`.
 - **Deletion.** Deleted spaces stay in the index as tombstones
-  (`remoteStatus=deleted`), never physically removed.
+  (`remoteStatus=deleted`), never physically removed. `Join` revives the
+  row of a space the account does not own (`space.md § Join lifecycle`).
 - **Validation on open.** `Spaces().Get` refuses rows the account is not
   a member of (`ErrSpaceNotAccepted`) and deleted rows
   (`ErrSpaceDeleted`). A row that passes but whose space fails to load

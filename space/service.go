@@ -20,14 +20,13 @@ var ErrSpaceNotAccepted = errors.New("space: not accepted; not materialized")
 
 // ErrSpaceDeleted is returned by Service.Get for a space whose index
 // row carries a deletion marker (local or synced, including the 1-1
-// offload marker), and by Join when the row is a synced tombstone (a
-// device-local ended join is not — Join revives it). The storage is
-// offloaded — loading would SpacePull a space the account removed,
-// which the nodes reject anyway. A deleted 1-1 is re-creatable via
-// Service.OneToOne, an ended join via Join; the synced tombstone Delete
-// writes is terminal. Children and the child-space calls made from the
-// parent side return it for a space the coordinator holds as deleted or
-// in deletion; DeleteChild of such a child is done and returns nil. It
+// offload marker), and by Join when the account cannot join the deleted
+// space again: it owns the space, or the row is a 1-1, guest or derived
+// one. The storage is offloaded: loading would pull a space the account
+// removed. A deleted 1-1 is re-creatable via Service.OneToOne, a space of
+// another account via Join. Children and the child-space calls made from
+// the parent side return it for a space the coordinator holds as deleted
+// or in deletion; DeleteChild of such a child is done and returns nil. It
 // is no proof that the space is gone for good: the coordinator lets the
 // space's own owner take back a deletion that owner started.
 var ErrSpaceDeleted = errors.New("space: deleted")
@@ -364,12 +363,14 @@ type Service interface {
 	// active for the rest. A row left by an earlier join that ended
 	// without membership (owner declined, or withdrawn via CancelJoin —
 	// surfaced as StatusDeleted) is revived: the request is posted again
-	// and the row returns to StatusJoining. A row the ACL already grants
-	// (accepted elsewhere, added directly) loads without a request; with
-	// a gone invite only a joining row does. A synced tombstone (Delete)
-	// is sticky and refused with ErrSpaceDeleted before anything reaches
-	// the network. An active member joining again gets ErrAlreadyMember;
-	// an active row the network ACL no longer grants, with the account's
+	// and the row returns to StatusJoining. So is the row of a space the
+	// account deleted: a member it still is loads the space without a
+	// request, a removed one asks again. ErrSpaceDeleted, with the row
+	// left deleted, for a space the account owns and for a deleted 1-1 or
+	// guest space. A row the ACL already grants (accepted elsewhere, added
+	// directly) loads without a request; with a gone invite only a joining
+	// row does. An active member joining again gets ErrAlreadyMember; an
+	// active row the network ACL no longer grants, with the account's
 	// request pending, returns to StatusJoining. A child space admits
 	// only members of its parent: ErrNotParentMember when the network
 	// refuses the join request of an account that is not one,
@@ -535,13 +536,13 @@ type Service interface {
 	// Delete tears down a space locally. For regular spaces this also
 	// flags the space as deleted on the network; for 1-1 spaces it is
 	// local-only (the space is always re-derivable). The record stays
-	// in List with Status = StatusDeleted. Seed-derived spaces are
+	// in List with Status = StatusDeleted, and Join brings back a space
+	// the account does not own. Seed-derived spaces are
 	// refused with ErrIsDerivedSpace (permanent), the tech space with
 	// ErrIsTechSpace, and an id with no index row with ErrSpaceUnknown.
 	// A row in StatusJoining is withdrawn (CancelJoin) rather than
 	// tombstoned: the request leaves the chain and the row reads
-	// StatusDeleted but stays re-joinable — a tombstone would leave the
-	// request pending and the space unjoinable for this account forever.
+	// StatusDeleted — a tombstone would leave the request pending.
 	// If the owner accepted meanwhile, the delete proceeds as for any
 	// member's space.
 	//

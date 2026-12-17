@@ -59,7 +59,7 @@ devices processes the message, and the row must carry pending to the rest.
 | `inviteDeclined`        | `StatusInviteDeclined` | `DeclineInvite`; sticky, non-terminal: `AcceptInvite` overrides it |
 
 - **No clobbering.** The inbox handler leaves an existing row alone: active
-  membership, a pending join, a sticky decline, a terminal delete, or a
+  membership, a pending join, a sticky decline, a deleted row, or a
   duplicate delivery. The one exception is an ended join. That row records
   "not a member" account-wide, the add just made the account one, and
   nothing else watches the ACL of a space the account never loaded, so the

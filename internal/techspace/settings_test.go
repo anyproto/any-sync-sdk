@@ -143,7 +143,7 @@ func TestSettings_MetadataMirrorDoesNotClobber(t *testing.T) {
 }
 
 // ----------------------------------------------------------------------------
-// Deleted rows — settings stay writable. The handler's terminal rule
+// Deleted rows — settings stay writable. The handler's deleted rule
 // guards only status fields (statusFields), so a tombstone row's
 // settings still land. Pinned behavior: the row remains the account's
 // record of the space, and per-space client state (e.g. "hide from

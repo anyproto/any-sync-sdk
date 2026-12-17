@@ -162,9 +162,16 @@ func (s *Service) offloadDeletedOneToOnes(ctx context.Context, rows []techspace.
 		}
 		if s.app.SpaceExists(r.Id) {
 			delLog.Info("offloading marker-deleted space", zap.String("spaceId", r.Id))
-			_ = s.OffloadSpace(ctx, r.Id)
+			_ = s.OffloadDeleted(ctx, r.Id)
 		}
 	}
+}
+
+// stillDeleted re-reads a row listed as deleted before its read state is
+// pruned: a re-join can revive it while the pass runs.
+func (s *Service) stillDeleted(ctx context.Context, listed techspace.SpaceIndexRecord) bool {
+	rec, ok := s.tsp.Get(ctx, listed.Id)
+	return ok && rec.RemoteStatus == listed.RemoteStatus
 }
 
 // shouldPruneReadState gates the read-frontier prune on SYNCED removal
@@ -196,7 +203,7 @@ func (s *Service) pruneRemovedSpacesReadState(ctx context.Context, rows []techsp
 		if ctx.Err() != nil {
 			return
 		}
-		if !shouldPruneReadState(r) {
+		if !shouldPruneReadState(r) || !s.stillDeleted(ctx, r) {
 			continue
 		}
 		if err := rs.PruneSpace(ctx, r.Id); err != nil {
@@ -258,7 +265,11 @@ func (s *Service) reconcileOne(ctx context.Context, row techspace.SpaceIndexReco
 			return
 		}
 		delLog.Info("offloading remotely-deleted space", zap.String("spaceId", row.Id))
-		_ = s.OffloadSpace(ctx, row.Id)
+		_ = s.OffloadDeleted(ctx, row.Id)
+		// Nobody can join it again, so its account values go too.
+		if err := s.tsp.DropAccountValues(ctx, row.Id); err != nil {
+			delLog.Debug("drop account values", zap.String("spaceId", row.Id), zap.Error(err))
+		}
 	}
 }
 

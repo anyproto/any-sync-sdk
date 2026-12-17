@@ -172,7 +172,7 @@ client (no storage, no pull).
 | `joining`             | `StatusJoining` | `Join`: request posted, or already on the chain (the joining client dedupes a repeat request from the same identity) |
 | `active`              | `StatusActive`  | the device whose waiter observes the acceptance, after its own load succeeds; other devices converge and load lazily |
 | `joinEnded`           | `StatusDeleted` | a waiter observing the owner's decline (any device holding a head), or `CancelJoin` (any device). Non-terminal and classified as deleted: `Get` refuses it, `Subscribe` emits `Removed`, `Join` revives it, a direct add (`AddAccounts`) registers over it as `invitePending` (docs/direct-add-invites.md) |
-| `deleted`             | `StatusDeleted` | `Delete`; terminal |
+| `deleted`             | `StatusDeleted` | `Delete`, or the reconciler for a space the network deleted. Only `Join` leaves it, to `joining` (§ Re-join below) |
 
 **Waiters.** The join controller runs one any-sync ACL waiter per joining
 row on every device. A waiter reports acceptance whenever the ACL grants
@@ -215,9 +215,24 @@ it first, or another device withdrew), one snapshot decides:
 - chain unreadable → the transport error; row untouched.
 
 **`Delete` on a joining row is a withdrawal**, routed through
-`CancelJoin`. A tombstone would leave the request on the chain, and the
-terminal `deleted` would make the space unjoinable for the account. If
-the owner accepted meanwhile, the delete proceeds as for a member.
+`CancelJoin`. A tombstone would leave the request on the chain. If the
+owner accepted meanwhile, the delete proceeds as for a member.
+
+**Re-join after `Delete`.** `Join` with a valid invite revives the
+deleted row of a regular space, on every device of the account:
+
+- still a member (`Delete` writes nothing to the ACL) → the row turns
+  `joining` and the space loads; no request, nothing to approve;
+- removed by the owner → an ordinary join request;
+- the account owns the space → `ErrSpaceDeleted`: the owner's delete is
+  the network's to finish;
+- the invite is gone or the network has deleted the space → the error of
+  the network; the row stays deleted.
+
+1-1 and guest rows come back through `OneToOne` and `JoinGuest`, derived
+spaces are never shared. A device on an SDK without this rule drops the
+revive and keeps the row deleted, also after it updates; a `Join` there
+writes a new one, which every device takes.
 
 **Heals.**
 
@@ -234,16 +249,19 @@ the owner accepted meanwhile, the delete proceeds as for a member.
   joining rows only: a direct add or a 1-1 moves to active through its
   own accept.
 
-**No handler transition rules for join values.** The space-index handler
-sees the local pre-op state at arrival and the CRDT is per-path LWW, so a
-"refuse X after Y" rule would diverge across devices. Only the monotone
-terminal `deleted` is enforced, and it covers `joining` / `joinEnded`.
+**One handler transition rule.** The space-index handler sees the local
+pre-op state at arrival and the CRDT is per-path LWW, so a "refuse X
+after Y" rule can diverge across devices. The one rule is that `deleted`
+yields only to `joining`. A repeated `deleted` lands too: its version has
+to outrank an older concurrent re-join on every device.
 
-**Known limit.** The terminal `deleted` rule is checked against local
-pre-op state at arrival, while the value is per-path LWW. A `Delete`
-racing a synced `active` flip (join acceptance, `AcceptInvite`,
-`JoinGuest`, a 1-1 accept) can converge to `active` on one device and
-`deleted` on another. Carrying the tombstone on its own set-once field
+**Known limit.** The `deleted` rule is checked against local pre-op
+state at arrival, while the value is per-path LWW. A `Delete`
+racing a synced `active` flip (join acceptance, the load of a re-joined
+space, `AcceptInvite`, `JoinGuest`, a 1-1 accept) or the end of a join
+can converge to that status on one device and `deleted` on another. A
+re-join is open to this from the moment its `joining` reaches the
+deleting device until the load ends. Carrying the tombstone on its own set-once field
 would make it order-independent.
 
 **Legacy rows.** Device-local join markers in `localStatus` (`joining`;
@@ -281,7 +299,8 @@ local half and a deferred network half.
 2. Offloads all local state immediately: closes the per-space watchers
    and Store, evicts the any-sync space, drops every SDK CRDT collection
    for the space, removes the any-sync per-space DB file, and GCs the
-   account-values carrier. Disk is reclaimed even offline.
+   account-values carrier (kept for a space the account can join again).
+   Disk is reclaimed even offline.
 3. Kicks the background deletion reconciler, which sends the signed
    `coordinator.SpaceDelete` when online. Owner-only: the coordinator
    rejects non-owners, so deleting a space you don't own only offloads
@@ -290,7 +309,8 @@ local half and a deferred network half.
 The reconciler also polls the coordinator (`StatusCheckMany`); a space it
 reports gone (deleted on another device, or the owner deleted a space you
 joined) is marked `deleted` and offloaded. The row is never physically
-removed: it stays in `List` with `StatusDeleted`. A space the
+removed: it stays in `List` with `StatusDeleted` until a re-join
+(§ Join lifecycle). A space the
 coordinator holds in pending deletion is not "gone": that deletion can
 be reverted, so the local copy stays until the coordinator reports the
 space deleted. A coordinator `NotExists` is not "gone" either: the

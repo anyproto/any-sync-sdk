@@ -271,6 +271,10 @@ type Service struct {
 	// close-time watermark snapshot: the author device materializes its
 	// own writes by definition. Guarded by mu; set once from sdk.Open.
 	onSpaceBorn func(spaceId string)
+	// onSpaceOffloaded, when set, is called with the space id before an
+	// offload drops the space's collections. Guarded by mu; set once from
+	// sdk.Open.
+	onSpaceOffloaded func(spaceId string)
 
 	// One-to-one inbox (Layer-2 discovery, docs/one-to-one-spaces.md). inboxNotifier is the
 	// receive worker (coordinator push + poll → RegisterIncoming); the
@@ -810,6 +814,24 @@ func (s *Service) SetOnSpaceBorn(fn func(spaceId string)) {
 	s.mu.Lock()
 	s.onSpaceBorn = fn
 	s.mu.Unlock()
+}
+
+// SetOnSpaceOffloaded registers the offload hook (see the
+// onSpaceOffloaded field). Called once from sdk.Open.
+func (s *Service) SetOnSpaceOffloaded(fn func(spaceId string)) {
+	s.mu.Lock()
+	s.onSpaceOffloaded = fn
+	s.mu.Unlock()
+}
+
+// spaceOffloaded fires the onSpaceOffloaded hook, if any.
+func (s *Service) spaceOffloaded(spaceId string) {
+	s.mu.Lock()
+	fn := s.onSpaceOffloaded
+	s.mu.Unlock()
+	if fn != nil {
+		fn(spaceId)
+	}
 }
 
 // spaceBorn fires the onSpaceBorn hook, if any.
@@ -1497,7 +1519,7 @@ func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord
 // The row must exist: the techspace write is a strict (non-upsert)
 // modify — on an absent id it would silently no-op — so the unknown-id
 // case is turned into an error here. Deleted rows pass: the handler's
-// terminal-delete rule guards only status fields, and a tombstone's
+// deleted rule guards only status fields, and a tombstone's
 // settings staying editable is deliberate (the row remains the
 // account's record of the space).
 func (s *Service) SetSettings(ctx context.Context, spaceId string, set map[string]any, unset []string) error {
@@ -1576,7 +1598,8 @@ func (s *Service) ListDevices(ctx context.Context) ([]space.Device, error) {
 //     non-owned space this offloads locally and the reconciler no-ops.
 //
 // The tech-space row is never physically removed — it stays in List with
-// Status = StatusDeleted as a sticky tombstone.
+// Status = StatusDeleted. Join revives the row of a space the account
+// does not own.
 //
 // 1-1 spaces take a separate path: they are derived (re-creatable) and not
 // owned on the network, so deleting one must NOT remove it from the nodes.
@@ -1600,12 +1623,10 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	rec, ok := s.tsp.Get(ctx, spaceId)
 	if ok && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusJoining {
 		// Removing a pending join is a withdrawal, not a tombstone: the
-		// request would otherwise stay on the ACL chain while the
-		// terminal deleted status made the space unjoinable for this
-		// account forever. CancelJoin leaves the same StatusDeleted the
-		// caller asked for, re-enterable. ErrJoinNotPending means the
-		// owner accepted meanwhile — a member's space now, deleted below
-		// like any other.
+		// request would otherwise stay on the ACL chain. CancelJoin leaves
+		// the same StatusDeleted the caller asked for. ErrJoinNotPending
+		// means the owner accepted meanwhile — a member's space now,
+		// deleted below like any other.
 		err := s.CancelJoin(ctx, spaceId)
 		if err == nil {
 			return nil
@@ -1619,7 +1640,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.OneToOneDeletedStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark 1-1 deleted: %w", err)
 		}
-		_ = s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadDeleted(ctx, spaceId)
 		// No coordinator kick: a 1-1 is never node-deleted. Other devices
 		// offload via their own reconciler when the synced marker arrives.
 		return nil
@@ -1632,7 +1653,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.GuestDeletedRemoteStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark guest space deleted: %w", err)
 		}
-		_ = s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadDeleted(ctx, spaceId)
 		return nil
 	case ok && rec.Derived:
 		return space.ErrIsDerivedSpace
@@ -1669,7 +1690,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusDeleted); err != nil {
 		return fmt.Errorf("spaceimpl: mark deleted: %w", err)
 	}
-	_ = s.OffloadSpace(ctx, spaceId)
+	_ = s.OffloadDeleted(ctx, spaceId)
 	s.kickDeletionReconciler()
 	return nil
 }
@@ -2317,15 +2338,12 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 	if err != nil {
 		return nil, fmt.Errorf("spaceimpl: Join: derive metadata key: %w", err)
 	}
-	// An existing row decides whether a request may be posted at all. A
-	// synced tombstone (Delete, the 1-1 / guest offload markers) is
-	// sticky: a request against it would land on the ACL with nothing
-	// local able to complete it. An ended join is the one deleted shape
-	// a re-request revives — checked before the RPC so a refused Join
-	// leaves no dangling request on the chain.
+	// An existing row decides whether a request may be posted at all —
+	// checked before the RPC so a refused Join leaves no dangling request
+	// on the chain.
 	rec, exists := s.tsp.Get(ctx, inv.SpaceId)
-	if exists && rec.IsDeleted() && !rec.JoinEnded() {
-		return nil, fmt.Errorf("spaceimpl: Join: space %q was deleted on this account (tombstones are sticky): %w",
+	if exists && rec.IsDeleted() && !rec.Rejoinable() {
+		return nil, fmt.Errorf("spaceimpl: Join: space %q was deleted on this account: %w",
 			inv.SpaceId, space.ErrSpaceDeleted)
 	}
 	if exists && rec.GuestKey != "" {
@@ -2357,11 +2375,20 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 			member = res.granted
 		}
 		if !member || !exists {
-			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", translateACLError(err))
+			err = translateACLError(err)
+			// The mirrored role only names the refusal here: the network
+			// gave no answer about the membership.
+			if rec.RemoteStatus == techspace.StatusDeleted && rec.OwnRole == space.PermissionOwner {
+				err = fmt.Errorf("%w: %w", space.ErrSpaceDeleted, err)
+			}
+			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
 		}
 		// An active row is a member asking again.
 		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
 			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
+		if rec.RemoteStatus == techspace.StatusDeleted {
+			return nil, s.rejoinDeleted(ctx, rec)
 		}
 		// Any other row: the account became a member by another route —
 		// accepted after a join from another device, or added directly —
@@ -2437,6 +2464,32 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 	s.stopJoinWaiter(inv.SpaceId)
 	s.kickJoinController()
 	return nil, ErrJoinPending
+}
+
+// rejoinDeleted revives the deleted row of a space whose ACL still grants
+// the account: no request, the space loads. The synced joining comes
+// first: the load flips only a row that left deleted, and any device
+// resumes from it. An owner's delete is the network's to finish, so that
+// row stays deleted.
+func (s *Service) rejoinDeleted(ctx context.Context, rec techspace.SpaceIndexRecord) error {
+	res := s.resolveJoin(ctx, rec.Id)
+	switch {
+	case res.err != nil:
+		return fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+	case res.owner:
+		return fmt.Errorf("spaceimpl: Join: space %q was deleted by this account, its owner: %w",
+			rec.Id, space.ErrSpaceDeleted)
+	case !res.granted:
+		// Removed since the refused request: the next Join posts one.
+		return fmt.Errorf("spaceimpl: Join: space %q: the account was just removed from the ACL", rec.Id)
+	}
+	if _, err := s.tsp.SetRemoteStatus(ctx, rec.Id, techspace.JoiningRemoteStatus); err != nil {
+		return fmt.Errorf("spaceimpl: mark joining: %w", err)
+	}
+	s.clearLegacyJoinMarker(ctx, rec)
+	s.stopJoinWaiter(rec.Id)
+	s.startJoinLoad(rec.Id)
+	return ErrJoinPending
 }
 
 // CancelJoin withdraws this account's pending join request — see

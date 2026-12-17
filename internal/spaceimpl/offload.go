@@ -18,6 +18,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 var offloadLog = logger.NewNamed("sdk.spaceoffload")
@@ -42,6 +43,18 @@ var offloadLog = logger.NewNamed("sdk.spaceoffload")
 // removal, since an orphaned job would retry against the deleted space
 // forever.
 func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
+	return s.offload(ctx, spaceId, false)
+}
+
+// OffloadDeleted is OffloadSpace for a space whose row was read as
+// deleted. The account can join such a space again at any moment, so the
+// row is read once more before anything goes: a space that is back stays,
+// and so does one whose row cannot be read, for the next attempt.
+func (s *Service) OffloadDeleted(ctx context.Context, spaceId string) error {
+	return s.offload(ctx, spaceId, true)
+}
+
+func (s *Service) offload(ctx context.Context, spaceId string, onlyDeleted bool) error {
 	if err := validateSpaceId(spaceId); err != nil {
 		return err
 	}
@@ -63,6 +76,19 @@ func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
 			return fmt.Errorf("spaceimpl: OffloadSpace %s: claim storage: %w", spaceId, claimErr)
 		}
 	}
+	if onlyDeleted {
+		// Under the claim, so no load opens the storage after this read.
+		rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+		if err != nil || ok && !rec.IsDeleted() {
+			if claim != nil {
+				claim.Release()
+			}
+			if err != nil {
+				return fmt.Errorf("spaceimpl: OffloadDeleted %s: read row: %w", spaceId, err)
+			}
+			return nil
+		}
+	}
 
 	// 1–6. Evict the any-sync space and stop watchers before taking the
 	// Store, then hold the per-space offload barrier across Store.Close,
@@ -74,10 +100,23 @@ func (s *Service) OffloadSpace(ctx context.Context, spaceId string) error {
 		return offloadErr
 	}
 
-	// 7. Drop the account-values carrier tree in tech space.
 	if s.tsp != nil {
-		if err := s.tsp.DropAccountValues(cleanupCtx, spaceId); err != nil {
-			offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
+		keepValues := false
+		if onlyDeleted {
+			rec, ok, err := s.tsp.Lookup(cleanupCtx, spaceId)
+			if err != nil || ok && !rec.IsDeleted() {
+				// Joined again while this ran: the tech-space state is live.
+				return offloadErr
+			}
+			keepValues = ok && rec.Rejoinable() && rec.OwnRole != space.PermissionOwner
+		}
+		// 7. Drop the account-values carrier tree in tech space. A space the
+		// account can join again keeps it: dropped, the values come back
+		// only after a restart.
+		if !keepValues {
+			if err := s.tsp.DropAccountValues(cleanupCtx, spaceId); err != nil {
+				offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
+			}
 		}
 
 		// 8. Prune this space from the identities directory so spaceIds keeps
@@ -120,6 +159,7 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 	}
 	store, endOffload := s.beginOffloadRuntime(spaceId)
 	defer endOffload()
+	s.spaceOffloaded(spaceId)
 	if s.fqueue != nil {
 		unblockQueue := s.fqueue.BlockSpace(spaceId)
 		defer unblockQueue()

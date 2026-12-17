@@ -495,6 +495,9 @@ func (s *Service) loadJoinedSpace(ctx context.Context, spaceId string) {
 	backoff := time.Second
 	const maxBackoff = 20 * time.Second
 	for {
+		if rec, ok := s.tsp.Get(ctx, spaceId); !ok || rec.RemoteStatus == techspace.StatusDeleted {
+			return
+		}
 		// load, not Get: the row stays "joining" until the load succeeds,
 		// and the pending guard must not see it.
 		if _, err := s.load(ctx, spaceId); err == nil {

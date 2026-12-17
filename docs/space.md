@@ -264,7 +264,8 @@ local half and a deferred network half.
 2. Offloads all local state immediately: closes the per-space watchers
    and Store, evicts the any-sync space, drops every SDK CRDT collection
    for the space, removes the any-sync per-space DB file, and GCs the
-   account-values carrier. Disk is reclaimed even offline.
+   account-values carrier (kept for a space the account can join again).
+   Disk is reclaimed even offline.
 3. Kicks the background deletion reconciler, which sends the signed
    `coordinator.SpaceDelete` when online. Owner-only: the coordinator
    rejects non-owners, so deleting a space you don't own only offloads

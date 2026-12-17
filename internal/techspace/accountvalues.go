@@ -180,8 +180,8 @@ func (s *Service) DeleteAccountValuesForObject(ctx context.Context, targetSpaceI
 // deterministic ids mean delete + re-derive = the same identity with
 // fresh history (history replacement). This must become record-level
 // GC (tombstone every carrier record, keep the empty derived tree).
-// Kept for now because the target space is being deleted account-wide
-// anyway and the call is best-effort.
+// Kept for now for spaces that do not come back through Join; the call is
+// best-effort.
 func (s *Service) DropAccountValues(ctx context.Context, targetSpaceId string) error {
 	obj, err := s.AccountValuesObject(ctx, targetSpaceId)
 	if err != nil {

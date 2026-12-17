@@ -197,6 +197,17 @@ func TestE2E_RejoinDeleted_StillMember(t *testing.T) {
 	n := newRejoinNet(t)
 	gone := n.invite()
 	token := n.invite()
+	// A value only the member's account sees.
+	read, err := n.shared.Types().AddProperty(n.ctx, n.typeId, space.PropertyDraft{
+		Name: "Read", Kind: space.PropertyKindBoolean, Scope: space.ScopeAccount,
+	})
+	require.NoError(t, err)
+	sp := n.reads(n.bobA)
+	require.True(t, waitFor(n.ctx, time.Minute, 500*time.Millisecond, func() bool {
+		_ = sp.SyncHeads(n.ctx)
+		_, err = sp.Properties().Set(n.ctx, n.objId, n.typeId, map[string]any{read: true})
+		return err == nil
+	}), "set the account value: %v", err)
 
 	for range 2 {
 		n.deleteOnA()
@@ -207,7 +218,13 @@ func TestE2E_RejoinDeleted_StillMember(t *testing.T) {
 		_, err = n.bobA.Spaces().Join(n.ctx, space.JoinRequest{Invite: token})
 		require.ErrorIs(t, err, space.ErrJoinPending)
 		n.both(space.StatusActive)
-		n.reads(n.bobB)
+		for _, d := range []*rejoinDevice{n.bobB, n.bobA} {
+			sp := n.reads(d)
+			require.True(t, waitFor(n.ctx, time.Minute, 500*time.Millisecond, func() bool {
+				rec, err := sp.Properties().Get(n.ctx, n.objId)
+				return err == nil && rec != nil && rec.GetBool(n.typeId, read)
+			}), "the account value is gone")
+		}
 		n.writes(n.reads(n.bobA))
 	}
 	_ = n.shared.SyncHeads(n.ctx)

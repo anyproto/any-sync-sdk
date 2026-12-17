@@ -2353,7 +2353,13 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 			member = res.granted
 		}
 		if !member || !exists {
-			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", translateACLError(err))
+			err = translateACLError(err)
+			// The mirrored role only names the refusal here: the network
+			// gave no answer about the membership.
+			if rec.RemoteStatus == techspace.StatusDeleted && rec.OwnRole == space.PermissionOwner {
+				err = fmt.Errorf("%w: %w", space.ErrSpaceDeleted, err)
+			}
+			return nil, fmt.Errorf("spaceimpl: RequestJoin: %w", err)
 		}
 		// An active row is a member asking again.
 		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
@@ -2451,6 +2457,9 @@ func (s *Service) rejoinDeleted(ctx context.Context, rec techspace.SpaceIndexRec
 	case res.owner:
 		return fmt.Errorf("spaceimpl: Join: space %q was deleted by this account, its owner: %w",
 			rec.Id, space.ErrSpaceDeleted)
+	case !res.granted:
+		// Removed since the refused request: the next Join posts one.
+		return fmt.Errorf("spaceimpl: Join: space %q: the account was just removed from the ACL", rec.Id)
 	}
 	if _, err := s.tsp.SetRemoteStatus(ctx, rec.Id, techspace.JoiningRemoteStatus); err != nil {
 		return fmt.Errorf("spaceimpl: mark joining: %w", err)

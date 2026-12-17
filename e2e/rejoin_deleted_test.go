@@ -306,14 +306,15 @@ func TestE2E_RejoinDeleted_OwnerDelete(t *testing.T) {
 	restore := spaceimpl.SetDeletionReconcileIntervalForTest(time.Second)
 	defer restore()
 	n := newRejoinNet(t)
+	revoked := n.invite()
 	token := n.invite()
 	n.deleteOnA()
 
 	require.NoError(t, n.alice.Spaces().Delete(n.ctx, n.shared.Id()))
-	_, err := n.alice.Spaces().Join(n.ctx, space.JoinRequest{Invite: token})
-	t.Logf("owner: Join after Delete: %v", err)
-	require.Error(t, err)
-	require.NotErrorIs(t, err, space.ErrJoinPending)
+	for name, invite := range map[string]string{"live": token, "revoked": revoked} {
+		_, err := n.alice.Spaces().Join(n.ctx, space.JoinRequest{Invite: invite})
+		require.ErrorIs(t, err, space.ErrSpaceDeleted, "%s invite", name)
+	}
 	assert.Equal(t, space.StatusDeleted, bobStatus(t, n.ctx, n.alice, n.shared.Id()))
 }
 

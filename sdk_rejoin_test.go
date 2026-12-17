@@ -3,7 +3,9 @@ package anysyncsdk
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,20 +29,89 @@ import (
 // ACL of any space.
 type fakeJoiner struct {
 	aclclient.AclJoiningClient
+	mu      sync.Mutex
 	refusal error
 	acl     list.AclList
 }
 
+func (f *fakeJoiner) set(refusal error, acl list.AclList) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refusal, f.acl = refusal, acl
+}
+
 func (f *fakeJoiner) RequestJoin(context.Context, string, list.RequestJoinPayload) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return "", f.refusal
 }
 
 func (f *fakeJoiner) AclGetRecords(ctx context.Context, _, _ string) ([]*consensusproto.RawRecordWithId, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.acl.RecordsAfter(ctx, "")
 }
 
-// An offload that starts after the space was joined again leaves its
-// storage alone.
+// installFakeJoiner makes the SDKs the test opens use the returned joiner.
+func installFakeJoiner(t *testing.T) *fakeJoiner {
+	joiner := &fakeJoiner{}
+	t.Cleanup(anysyncx.WrapComponentsForTest(func(c app.Component) app.Component {
+		if real, ok := c.(aclclient.AclJoiningClient); ok {
+			joiner.AclJoiningClient = real
+			return joiner
+		}
+		return c
+	}))
+	return joiner
+}
+
+// The load of a joined space goes on while the ACL grants the account and
+// ends with the join once it does not.
+func TestSDK_RejoinDeleted_LoadEnds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	joiner := installFakeJoiner(t)
+	dir := t.TempDir()
+	sdk, err := Open(ctx, wmConfig(t, dir), wmProvider(t, dir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+
+	cid, _, _ := strings.Cut(sdk.tsp.SpaceId(), ".")
+	spaceId := cid + ".1"
+	stranger, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	foreign, err := list.NewInMemoryDerivedAcl(spaceId, stranger)
+	require.NoError(t, err)
+	own, err := list.NewInMemoryDerivedAcl(spaceId, sdk.app.AccountKeys())
+	require.NoError(t, err)
+	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+		Id: spaceId, Type: space.SpaceTypeAny, RemoteStatus: techspace.JoinEndedRemoteStatus,
+	})
+	require.NoError(t, err)
+	inviteKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	token, err := space.EncodeInvite(space.Invite{SpaceId: spaceId, InviteKey: inviteKey})
+	require.NoError(t, err)
+	loading := func() bool {
+		buf := make([]byte, 4<<20)
+		return strings.Contains(string(buf[:runtime.Stack(buf, true)]), ").loadJoinedSpace(")
+	}
+
+	joiner.set(list.ErrInsufficientPermissions, own)
+	_, err = sdk.Spaces().Join(ctx, space.JoinRequest{Invite: token})
+	require.ErrorIs(t, err, space.ErrJoinPending)
+	require.Never(t, func() bool { return !loading() }, 2*time.Second, 50*time.Millisecond)
+
+	joiner.set(nil, foreign)
+	require.Eventually(t, func() bool { return !loading() }, 20*time.Second, 50*time.Millisecond)
+	rec, ok := sdk.tsp.Get(ctx, spaceId)
+	require.True(t, ok)
+	assert.True(t, rec.JoinEnded())
+}
+
+// An offload for a delete that starts after the space was joined again, or
+// cannot read its row, leaves the storage alone. OffloadSpace drops the
+// storage of an active space too.
 func TestSDK_RejoinDeleted_OffloadLate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -51,15 +122,27 @@ func TestSDK_RejoinDeleted_OffloadLate(t *testing.T) {
 	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Joined"})
 	require.NoError(t, err)
 
-	for _, tc := range []struct {
-		status string
-		kept   bool
-	}{{techspace.JoiningRemoteStatus, true}, {techspace.StatusDeleted, false}} {
-		_, err = sdk.tsp.SetRemoteStatus(ctx, sp.Id(), tc.status)
-		require.NoError(t, err)
-		require.NoError(t, sdk.spaces.OffloadSpace(ctx, sp.Id()))
-		assert.Equal(t, tc.kept, sdk.app.SpaceExists(sp.Id()), tc.status)
-	}
+	_, err = sdk.tsp.SetRemoteStatus(ctx, sp.Id(), techspace.JoiningRemoteStatus)
+	require.NoError(t, err)
+	require.NoError(t, sdk.spaces.OffloadDeleted(ctx, sp.Id()))
+	assert.True(t, sdk.app.SpaceExists(sp.Id()), "joined again")
+	assert.Contains(t, sdk.caughtUpIds(), sp.Id())
+
+	_, err = sdk.tsp.SetRemoteStatus(ctx, sp.Id(), techspace.StatusDeleted)
+	require.NoError(t, err)
+	ended, end := context.WithCancel(ctx)
+	end()
+	require.Error(t, sdk.spaces.OffloadDeleted(ended, sp.Id()))
+	assert.True(t, sdk.app.SpaceExists(sp.Id()), "row not read")
+
+	require.NoError(t, sdk.spaces.OffloadDeleted(ctx, sp.Id()))
+	assert.False(t, sdk.app.SpaceExists(sp.Id()), "deleted")
+	assert.NotContains(t, sdk.caughtUpIds(), sp.Id())
+
+	active, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Active"})
+	require.NoError(t, err)
+	require.NoError(t, sdk.spaces.OffloadSpace(ctx, active.Id()))
+	assert.False(t, sdk.app.SpaceExists(active.Id()), "active")
 }
 
 // A Join the network does not grant leaves the deleted row deleted, and
@@ -67,14 +150,7 @@ func TestSDK_RejoinDeleted_OffloadLate(t *testing.T) {
 func TestSDK_RejoinDeleted_Refused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	joiner := &fakeJoiner{}
-	t.Cleanup(anysyncx.WrapComponentsForTest(func(c app.Component) app.Component {
-		if real, ok := c.(aclclient.AclJoiningClient); ok {
-			joiner.AclJoiningClient = real
-			return joiner
-		}
-		return c
-	}))
+	joiner := installFakeJoiner(t)
 	dir := t.TempDir()
 	sdk, err := Open(ctx, wmConfig(t, dir), wmProvider(t, dir))
 	require.NoError(t, err)
@@ -113,7 +189,7 @@ func TestSDK_RejoinDeleted_Refused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := sdk.tsp.SetOwnRole(ctx, spaceId, tc.role)
 			require.NoError(t, err)
-			joiner.refusal, joiner.acl = tc.refusal, tc.acl
+			joiner.set(tc.refusal, tc.acl)
 
 			_, err = sdk.Spaces().Join(ctx, space.JoinRequest{Invite: token})
 			require.Error(t, err)
@@ -160,7 +236,7 @@ func TestSDK_RejoinDeleted_AccountValues(t *testing.T) {
 		}})
 		require.NoError(t, err)
 
-		require.NoError(t, sdk.spaces.OffloadSpace(ctx, spaceId))
+		require.NoError(t, sdk.spaces.OffloadDeleted(ctx, spaceId))
 		values, err := sdk.tsp.GetAccountValues(ctx, spaceId, key)
 		require.NoError(t, err)
 		assert.Equal(t, tc.kept, values != nil, tc.name)

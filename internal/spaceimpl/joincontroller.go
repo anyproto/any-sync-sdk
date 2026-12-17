@@ -495,10 +495,18 @@ func (s *Service) loadJoinedSpace(ctx context.Context, spaceId string) {
 	backoff := time.Second
 	const maxBackoff = 20 * time.Second
 	for {
-		// Only a row known to be gone or deleted ends the load: nothing
-		// starts it again after a failed read.
-		if rec, ok, err := s.tsp.Lookup(ctx, spaceId); err == nil && (!ok || rec.RemoteStatus == techspace.StatusDeleted) {
-			return
+		// Only a join known to be over ends the load: nothing starts it
+		// again after a failed read.
+		if rec, ok, err := s.tsp.Lookup(ctx, spaceId); err == nil {
+			if !ok || rec.RemoteStatus == techspace.StatusDeleted {
+				return
+			}
+			if rec.JoinEnded() {
+				// An ended join loads only for a member of the ACL.
+				if res := s.resolveJoin(ctx, spaceId); res.err == nil && !res.granted {
+					return
+				}
+			}
 		}
 		// load, not Get: the row stays "joining" until the load succeeds,
 		// and the pending guard must not see it.

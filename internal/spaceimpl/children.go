@@ -361,7 +361,7 @@ func (s *Service) DeleteChild(ctx context.Context, childSpaceId string) error {
 		s.kickDeletionReconciler()
 		return fmt.Errorf("spaceimpl: DeleteChild: mark deleted: %w", err)
 	}
-	_ = s.OffloadSpace(ctx, childSpaceId)
+	_ = s.OffloadDeleted(ctx, childSpaceId)
 	return nil
 }
 

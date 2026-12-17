@@ -160,15 +160,15 @@ func (s *Service) offloadDeletedOneToOnes(ctx context.Context, rows []techspace.
 		if !oneToOne && !guest && !regularDeleted {
 			continue
 		}
-		if s.app.SpaceExists(r.Id) && s.stillDeleted(ctx, r) {
+		if s.app.SpaceExists(r.Id) {
 			delLog.Info("offloading marker-deleted space", zap.String("spaceId", r.Id))
 			_ = s.OffloadSpace(ctx, r.Id)
 		}
 	}
 }
 
-// stillDeleted re-reads a row listed as deleted before its local state is
-// wiped: a re-join can revive it while the pass runs.
+// stillDeleted re-reads a row listed as deleted before its read state is
+// pruned: a re-join can revive it while the pass runs.
 func (s *Service) stillDeleted(ctx context.Context, listed techspace.SpaceIndexRecord) bool {
 	rec, ok := s.tsp.Get(ctx, listed.Id)
 	return ok && rec.RemoteStatus == listed.RemoteStatus

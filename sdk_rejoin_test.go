@@ -39,6 +39,29 @@ func (f *fakeJoiner) AclGetRecords(ctx context.Context, _, _ string) ([]*consens
 	return f.acl.RecordsAfter(ctx, "")
 }
 
+// An offload that starts after the space was joined again leaves its
+// storage alone.
+func TestSDK_RejoinDeleted_OffloadLate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	dir := t.TempDir()
+	sdk, err := Open(ctx, wmConfig(t, dir), wmProvider(t, dir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Joined"})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		status string
+		kept   bool
+	}{{techspace.JoiningRemoteStatus, true}, {techspace.StatusDeleted, false}} {
+		_, err = sdk.tsp.SetRemoteStatus(ctx, sp.Id(), tc.status)
+		require.NoError(t, err)
+		require.NoError(t, sdk.spaces.OffloadSpace(ctx, sp.Id()))
+		assert.Equal(t, tc.kept, sdk.app.SpaceExists(sp.Id()), tc.status)
+	}
+}
+
 // A Join the network does not grant leaves the deleted row deleted, and
 // names the delete of an owner.
 func TestSDK_RejoinDeleted_Refused(t *testing.T) {

@@ -64,7 +64,7 @@ func (a *aclAPI) client(ctx context.Context) (aclclient.AclSpaceClient, error) {
 // The caller's context bounds the wait for the first push only: see
 // afterFirstPush. One that ended before the call returns its error.
 func (a *aclAPI) CreateInvite(ctx context.Context) (_ space.Invite, err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	if err := ctx.Err(); err != nil {
 		return space.Invite{}, fmt.Errorf("acl: %w", err)
 	}
@@ -232,7 +232,7 @@ func isSpaceNotPushedYet(err error) bool {
 }
 
 func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	if inviteRecordId == "" {
 		return errors.New("acl: RevokeInvite: inviteRecordId required")
 	}
@@ -248,7 +248,7 @@ func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) (err e
 }
 
 func (a *aclAPI) RevokeAllInvites(ctx context.Context) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -288,7 +288,7 @@ func (a *aclAPI) clearStaleMemberCustody(ctx context.Context) {
 }
 
 func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm space.Permission) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	if requestRecordId == "" {
 		return errors.New("acl: AcceptRequest: requestRecordId required")
 	}
@@ -308,7 +308,7 @@ func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm
 }
 
 func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	pk, err := decodeIdentity(identity)
 	if err != nil {
 		return err
@@ -321,7 +321,7 @@ func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) (err error
 }
 
 func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	if len(changes) == 0 {
 		return errors.New("acl: ChangePermissions: empty changes")
 	}
@@ -349,7 +349,7 @@ func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.Permissi
 }
 
 func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	if len(identities) == 0 {
 		return errors.New("acl: RemoveAccounts: empty identities")
 	}
@@ -376,7 +376,7 @@ func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) (err e
 }
 
 func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("acl: %w", err)
 	}
@@ -479,7 +479,7 @@ func (a *aclAPI) holdsMember(ctx context.Context, accounts []list.AccountAdd) (b
 }
 
 func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerPerm space.Permission) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	pk, err := decodeIdentity(newOwner)
 	if err != nil {
 		return err
@@ -492,7 +492,7 @@ func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerP
 }
 
 func (a *aclAPI) RequestSelfRemove(ctx context.Context) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -501,7 +501,7 @@ func (a *aclAPI) RequestSelfRemove(ctx context.Context) (err error) {
 }
 
 func (a *aclAPI) CancelJoinRequest(ctx context.Context) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -541,7 +541,7 @@ func (a *aclAPI) requireOwner(ctx context.Context, op string) error {
 // guestRoleRefusal runs first: a context that ended before the call
 // returns its error, and a space with no guest role is refused.
 func (a *aclAPI) CreateGuestKey(ctx context.Context) (_ space.Invite, err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	if err := a.s.guestRoleRefusal(ctx, "CreateGuestKey"); err != nil {
 		return space.Invite{}, err
 	}
@@ -598,7 +598,7 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (_ space.Invite, err error)
 // custody — see space.ACL.RevokeGuestKey. A space with no guest role is
 // refused before anything else.
 func (a *aclAPI) RevokeGuestKey(ctx context.Context) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	if err := a.s.guestRoleRefusal(ctx, "RevokeGuestKey"); err != nil {
 		return err
 	}
@@ -686,7 +686,7 @@ func (a *aclAPI) RotationPending(ctx context.Context) (bool, error) {
 }
 
 func (a *aclAPI) StopSharing(ctx context.Context) (err error) {
-	defer func() { err = aclFailed(ctx, err) }()
+	defer typeACLError(ctx, &err)
 	change, err := newReadKeyChange()
 	if err != nil {
 		return err
@@ -827,6 +827,12 @@ func translateACLError(err error) error {
 		return fmt.Errorf("%w: %w", space.ErrPlanRequired, err)
 	}
 	return err
+}
+
+// typeACLError sets *err to its typed meaning (aclFailed). Deferred, it
+// keeps the caller's context: afterFirstPush rebinds ctx and cancels it.
+func typeACLError(ctx context.Context, err *error) {
+	*err = aclFailed(ctx, *err)
 }
 
 // aclFailed gives an ACL operation's failure its typed meaning: any-sync's

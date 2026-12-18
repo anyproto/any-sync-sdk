@@ -88,7 +88,7 @@ func (c *configAdapter) Name() string          { return "config" }
 func (c *configAdapter) GetSpace() commonconfig.Config {
 	return commonconfig.Config{
 		SyncPeriod:           30,
-		KeepTreeDataInMemory: true,
+		KeepTreeDataInMemory: false,
 	}
 }
 

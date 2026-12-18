@@ -3,8 +3,10 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
+	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -42,6 +44,8 @@ func (f *fakePool) GetOneOf(_ context.Context, ids []string) (peer.Peer, error) 
 	return nil, errPeerUnreachable
 }
 
+func (f *fakePool) Init(*app.App) error                      { return nil }
+func (f *fakePool) Name() string                             { return pool.CName }
 func (f *fakePool) AddPeer(context.Context, peer.Peer) error { return nil }
 func (f *fakePool) Pick(_ context.Context, id string) (peer.Peer, error) {
 	if p, ok := f.peers[id]; ok {
@@ -69,7 +73,15 @@ type fakeNodeConf struct {
 	nodeIds []string
 }
 
+func (f *fakeNodeConf) Init(*app.App) error     { return nil }
+func (f *fakeNodeConf) Name() string            { return nodeconf.CName }
 func (f *fakeNodeConf) NodeIds(string) []string { return f.nodeIds }
+func (f *fakeNodeConf) NodeTypes(id string) []nodeconf.NodeType {
+	if slices.Contains(f.nodeIds, id) {
+		return []nodeconf.NodeType{nodeconf.NodeTypeTree}
+	}
+	return nil
+}
 
 func newTestManager(nodes []string, local *fakeLocalPeers, reachable map[string]peer.Peer) *spacePeerManager {
 	m := &spacePeerManager{

@@ -86,7 +86,7 @@ need it to materialize storage.
 Pending is device-local because it is only this device's unresolved view.
 Accept and decline are account-wide decisions, so both are synced. Decline
 and delete use their own non-terminal status values rather than the regular
-`deleted`, which is terminal (the index handler refuses to move out of it):
+`deleted`, which the index handler lets only a re-join leave:
 a later explicit `OneToOne(peer)` must be able to override both.
 
 Transitions:

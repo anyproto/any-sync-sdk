@@ -27,6 +27,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
 
@@ -57,15 +58,18 @@ var storeLog = logger.NewNamed("sdk.spacestore")
 // forever — and since the type is content-addressable into the
 // header, you can't fix the space after the fact. Catch it here.
 //
-// The SDK mints only any.space; empty means the same. 1-1 spaces are
-// derived, never created, so their type is not accepted here.
+// Create mints any.space, which empty means too, and any.organization.
+// A space of an organization comes from CreateChild and a 1-1 space is
+// derived, so their types are not accepted here.
 func normalizeSpaceType(t string) (string, error) {
 	switch t {
 	case "", space.SpaceTypeAny:
 		return space.SpaceTypeAny, nil
+	case space.SpaceTypeOrganization:
+		return space.SpaceTypeOrganization, nil
 	default:
-		return "", fmt.Errorf("spaceimpl: %w: %q (allowed: %s or empty)",
-			space.ErrBadSpaceType, t, space.SpaceTypeAny)
+		return "", fmt.Errorf("spaceimpl: %w: %q (allowed: %s, %s or empty)",
+			space.ErrBadSpaceType, t, space.SpaceTypeAny, space.SpaceTypeOrganization)
 	}
 }
 
@@ -267,6 +271,10 @@ type Service struct {
 	// close-time watermark snapshot: the author device materializes its
 	// own writes by definition. Guarded by mu; set once from sdk.Open.
 	onSpaceBorn func(spaceId string)
+	// onSpaceOffloaded, when set, is called with the space id before an
+	// offload drops the space's collections. Guarded by mu; set once from
+	// sdk.Open.
+	onSpaceOffloaded func(spaceId string)
 
 	// One-to-one inbox (Layer-2 discovery, docs/one-to-one-spaces.md). inboxNotifier is the
 	// receive worker (coordinator push + poll → RegisterIncoming); the
@@ -320,6 +328,9 @@ func New(app *anysyncx.App, tsp *techspace.Service, indexer space.Indexer, db an
 		inviteKick:          make(chan struct{}, 1),
 	}
 	s.seedCtx, s.seedCancel = context.WithCancel(context.Background())
+	app.OnChildSign(s.childSignAnswered, s.recordedRow)
+	app.SetOwnFn(s.ownsOrMayOwn)
+	app.OnNodeRound(s.nodeRound)
 	s.startJoinController()
 	// Wire the Total source for the sync-status rollup. The rollup
 	// loop reads the per-space `objects` row count via the live Store
@@ -686,6 +697,12 @@ func (s *Service) buildStoreWithMeta(spaceId string, meta storeBuildMeta) *space
 // store handle without going through Get / Create / Derive.
 func (s *Service) StoreFor(spaceId string) *spaceobjects.Store { return s.storeFor(spaceId) }
 
+// HandleForTest returns the handle of spaceId with no load of the
+// space and no read of its row. Test seam.
+func (s *Service) HandleForTest(spaceId string) space.Space {
+	return newSpace(spaceId, s.app, s.tsp, s.storeFor(spaceId), s)
+}
+
 // StoreForReadSync returns spaceId's Store for background read-state sync,
 // failing fast while spaceId is offloading or deleted so a late KV merge
 // never resurrects a dead space's Store after OffloadSpace releases its barrier.
@@ -797,6 +814,24 @@ func (s *Service) SetOnSpaceBorn(fn func(spaceId string)) {
 	s.mu.Lock()
 	s.onSpaceBorn = fn
 	s.mu.Unlock()
+}
+
+// SetOnSpaceOffloaded registers the offload hook (see the
+// onSpaceOffloaded field). Called once from sdk.Open.
+func (s *Service) SetOnSpaceOffloaded(fn func(spaceId string)) {
+	s.mu.Lock()
+	s.onSpaceOffloaded = fn
+	s.mu.Unlock()
+}
+
+// spaceOffloaded fires the onSpaceOffloaded hook, if any.
+func (s *Service) spaceOffloaded(spaceId string) {
+	s.mu.Lock()
+	fn := s.onSpaceOffloaded
+	s.mu.Unlock()
+	if fn != nil {
+		fn(spaceId)
+	}
 }
 
 // spaceBorn fires the onSpaceBorn hook, if any.
@@ -938,58 +973,107 @@ func (s *Service) ensureSpaceIndexWiring(ctx context.Context, spaceId string) (s
 	}
 
 	// ACL mirror: ACL state → this space's tech-space row `push` +
-	// `ownRole` fields (aclmirror_watcher.go). Same dedup dance; the
-	// initial mirror pass is primed inside newAclMirrorWatcher.
-	// Registered on the space's ACL kick fan-out so read-key rotations
-	// and permission changes land promptly.
-	if s.tsp != nil {
-		s.mu.Lock()
-		_, dup := s.aclMirrorWatchers[spaceId]
+	// `ownRole` fields (aclmirror_watcher.go). Unwound when the space
+	// was torn down while it was wired (spaceIndexIds entry gone).
+	s.ensureAclMirror(spaceId, handle.Inner().Acl(), func() bool {
+		_, live := s.spaceIndexIds[spaceId]
+		return live
+	})
+	return objectId, nil
+}
+
+// ensureAclMirror starts spaceId's ACL mirror watcher, once per loaded
+// lifetime of the space, and registers it on the space's ACL kick
+// fan-out so read-key rotations and permission changes land promptly.
+// The initial mirror pass is primed inside newAclMirrorWatcher. live is
+// asked under s.mu once the watcher is wired: the wiring runs outside
+// the lock, and closeSpaceRuntime stops watchers and clears the maps
+// under it, so a watcher wired for a space torn down meanwhile is
+// unwound.
+func (s *Service) ensureAclMirror(spaceId string, acl list.AclList, live func() bool) {
+	if s.tsp == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closing || s.offloading[spaceId] != nil || !live() {
 		s.mu.Unlock()
-		if !dup {
-			w := newAclMirrorWatcher(s, spaceId)
-			s.mu.Lock()
-			if _, raced := s.aclMirrorWatchers[spaceId]; raced {
-				s.mu.Unlock()
-				w.stop()
-			} else {
-				s.aclMirrorWatchers[spaceId] = w
-				s.watchers.register(w)
-				s.mu.Unlock()
-				var mux *aclKickMux
-				if acl := handle.Inner().Acl(); acl != nil {
-					mux = s.aclKickFanout(spaceId, acl)
-					mux.add(w)
-					// Close the wiring gap: the primed mirror pass may
-					// already have read ACL state BEFORE the mux
-					// subscription above — an ACL record applied in that
-					// window produced no kick, and on a quiet space
-					// nothing else ever would. One post-subscribe kick
-					// re-mirrors from current state; coalescing makes it
-					// free when the primed pass hasn't run yet.
-					w.kick()
-				}
-				// Re-check against a concurrent offload: closeSpaceRuntime
-				// stops watchers and clears the maps under s.mu, but this
-				// wiring ran outside it — if the space was torn down
-				// meanwhile (spaceIndexIds entry gone), unwind so no live
-				// watcher survives against a closed space.
-				s.mu.Lock()
-				if _, live := s.spaceIndexIds[spaceId]; !live {
-					delete(s.aclMirrorWatchers, spaceId)
-					s.mu.Unlock()
-					if mux != nil {
-						mux.remove(w)
-					}
-					s.watchers.unregister(w)
-					w.stop()
-				} else {
-					s.mu.Unlock()
-				}
+		return
+	}
+	if _, dup := s.aclMirrorWatchers[spaceId]; dup {
+		s.mu.Unlock()
+		return
+	}
+	w := newAclMirrorWatcher(s, spaceId)
+	s.aclMirrorWatchers[spaceId] = w
+	s.watchers.register(w)
+	s.mu.Unlock()
+	w.start()
+	var mux *aclKickMux
+	if acl != nil {
+		mux = s.aclKickFanout(spaceId, acl)
+		mux.add(w)
+		// Close the wiring gap: the primed mirror pass may already have
+		// read ACL state BEFORE the mux subscription above — an ACL
+		// record applied in that window produced no kick, and on a
+		// quiet space nothing else ever would. One post-subscribe kick
+		// re-mirrors from current state; coalescing makes it free when
+		// the primed pass hasn't run yet.
+		w.kick()
+	}
+	s.mu.Lock()
+	if !s.closing && s.offloading[spaceId] == nil && live() {
+		s.mu.Unlock()
+		return
+	}
+	if s.aclMirrorWatchers[spaceId] == w {
+		delete(s.aclMirrorWatchers, spaceId)
+	}
+	s.mu.Unlock()
+	if mux != nil {
+		mux.remove(w)
+	}
+	s.watchers.unregister(w)
+	w.stop()
+}
+
+// StartAclMirror starts the ACL mirror watcher of a loaded space
+// without the rest of the wiring a Get does. The boot pass calls it for
+// every space it loads after building its store so OwnRole, push keys,
+// and pending child key rotations (rotation.go) stay current without
+// waiting for a Get.
+func (s *Service) StartAclMirror(ctx context.Context, spaceId string) {
+	handle, ok := s.app.PickSpace(ctx, spaceId)
+	if !ok {
+		return
+	}
+	s.ensureAclMirror(spaceId, handle.Inner().Acl(), func() bool {
+		_, live := s.stores[spaceId]
+		return live
+	})
+}
+
+// effectiveOwnRole returns this account's live ACL permission when
+// rec.Id is loaded in memory (for non-guest-key rows), falling back to
+// rec.OwnRole when the space is unloaded.
+func (s *Service) effectiveOwnRole(rec techspace.SpaceIndexRecord) space.Permission {
+	if rec.GuestKey != "" {
+		if rec.OwnRole != space.PermissionNone {
+			return rec.OwnRole
+		}
+		return space.PermissionGuest
+	}
+	if s.app != nil {
+		if h, ok := s.app.PeekSpace(rec.Id); ok {
+			if acl := h.Inner().Acl(); acl != nil {
+				acl.RLock()
+				state := acl.AclState()
+				role := fromAclPermissions(state.Permissions(state.Identity()))
+				acl.RUnlock()
+				return role
 			}
 		}
 	}
-	return objectId, nil
+	return rec.OwnRole
 }
 
 // spaceIndexTreeId is the id of spaceId's derived spaceIndex tree, a
@@ -1021,9 +1105,19 @@ func (s *Service) spaceIndexObjectIdFor(ctx context.Context, spaceId string) (st
 	return s.ensureSpaceIndexWiring(ctx, spaceId)
 }
 
-// Create creates a new regular space owned by the authenticated
-// account, and writes its space-index entry into the tech space.
+// Create creates a new space owned by the authenticated account, of
+// the type req.SpaceType names, and writes its space-index entry into
+// the tech space.
 func (s *Service) Create(ctx context.Context, req space.CreateRequest) (space.Space, error) {
+	return s.create(ctx, req, "")
+}
+
+// create builds a space owned by the authenticated account and its
+// space-index entry. With parentSpaceId the space is a child of that
+// organization, whatever req.SpaceType says: the header carries the
+// child type and names the parent, and the space takes the parent's
+// replication key.
+func (s *Service) create(ctx context.Context, req space.CreateRequest, parentSpaceId string) (space.Space, error) {
 	keys := s.app.AccountKeys()
 	if keys == nil {
 		return nil, errors.New("spaceimpl: anysyncx app has no account keys")
@@ -1038,16 +1132,22 @@ func (s *Service) Create(ctx context.Context, req space.CreateRequest) (space.Sp
 		return nil, fmt.Errorf("spaceimpl: metadata key: %w", err)
 	}
 
-	spaceType, err := normalizeSpaceType(req.SpaceType)
-	if err != nil {
-		return nil, err
+	spaceType := space.SpaceTypeOrganizationSpace
+	if parentSpaceId == "" {
+		if spaceType, err = normalizeSpaceType(req.SpaceType); err != nil {
+			return nil, err
+		}
 	}
 
 	// Reuse the tech-space's replication key so all spaces for this
 	// account land on the same coordinator shard. The tech space is
 	// derived deterministically from the account key, so its repKey
 	// is the canonical per-account value (per docs/space.md
-	// § "Replication key").
+	// § "Replication key"). A child lives on its parent's nodes instead.
+	replicationKeySource := s.tsp.SpaceId()
+	if parentSpaceId != "" {
+		replicationKeySource = parentSpaceId
+	}
 	// Owner metadata in the ACL root is the owner's metadata symkey only,
 	// so joiners learn the key and resolve the owner's profile from
 	// identityRepo (no inline name/icon on the ACL).
@@ -1064,7 +1164,8 @@ func (s *Service) Create(ctx context.Context, req space.CreateRequest) (space.Sp
 		SpaceType:   spaceType,
 		// any.* headers are files-v2 only (coordinator-enforced).
 		FileProtoVersion: spacesyncproto.SpaceFileProtoVersion_SpaceFileProtoVersionV2,
-		ReplicationKey:   replicationKeyFromSpaceId(s.tsp.SpaceId()),
+		ReplicationKey:   replicationKeyFromSpaceId(replicationKeySource),
+		ParentSpaceId:    parentSpaceId,
 	}
 	spaceId, err := s.app.SpaceService().CreateSpace(ctx, payload)
 	if err != nil {
@@ -1072,14 +1173,15 @@ func (s *Service) Create(ctx context.Context, req space.CreateRequest) (space.Sp
 	}
 
 	if _, err := s.tsp.Add(ctx, techspace.SpaceIndexRecord{
-		Id:           spaceId,
-		Type:         spaceType,
-		SpaceType:    spaceType,
-		AnySpaceType: req.AnySpaceType,
-		Name:         req.Name,
-		Description:  req.Description,
-		IconCID:      req.IconCID,
-		RemoteStatus: techspace.StatusActive,
+		Id:            spaceId,
+		Type:          spaceType,
+		SpaceType:     spaceType,
+		AnySpaceType:  req.AnySpaceType,
+		Name:          req.Name,
+		Description:   req.Description,
+		IconCID:       req.IconCID,
+		RemoteStatus:  techspace.StatusActive,
+		ParentSpaceId: parentSpaceId,
 	}); err != nil {
 		return nil, fmt.Errorf("spaceimpl: write index entry: %w", err)
 	}
@@ -1250,26 +1352,42 @@ func (s *Service) load(ctx context.Context, spaceId string) (space.Space, error)
 	// owner can write the initial spaceIndex properties, and non-
 	// owners skip silently (the owner's eventual write propagates).
 	s.goSeed(sp)
-	s.backfillHeaderType(ctx, spaceId)
+	s.backfillHeader(ctx, spaceId)
 	return sp, nil
 }
 
-// backfillHeaderType fills the set-once tech-space row `type` from the
-// now-loaded space's on-wire header. Rows registered on join/track are
-// created before the header is readable and carry an empty type until
-// the first successful load lands here. Best-effort: a miss retries on
-// the next load, and the handler's set-once rule absorbs races.
-func (s *Service) backfillHeaderType(ctx context.Context, spaceId string) {
+// backfillHeader fills the set-once tech-space row fields that come
+// from the now-loaded space's header: `type` and, for a child space,
+// `parentSpaceId`. Rows registered on join/track are created before the
+// header is readable and carry neither until the first successful load
+// lands here. A row with the child type and no parent id, as a device
+// that reads no parent from a header leaves it, takes the parent id.
+// Best-effort: a miss retries on the next load, and the handler's
+// set-once rule absorbs races.
+func (s *Service) backfillHeader(ctx context.Context, spaceId string) {
 	rec, ok := s.tsp.Get(ctx, spaceId)
-	if !ok || rec.Type != "" {
+	if !ok {
 		return
 	}
-	ht := s.headerTypeFromHeader(ctx, spaceId)
-	if ht == "" {
+	lacksParent := rec.Type == space.SpaceTypeOrganizationSpace && rec.ParentSpaceId == ""
+	if rec.Type != "" && !lacksParent {
 		return
 	}
-	// Failure just leaves the row unknown; the next load retries.
-	_, _ = s.tsp.SetType(ctx, spaceId, ht)
+	hdr := s.residentHeader(ctx, spaceId)
+	if hdr == nil || hdr.SpaceType == "" {
+		return
+	}
+	// The parent id goes first: a pass cut short after it leaves a row
+	// the next load completes.
+	if hdr.ParentSpaceId != "" && rec.ParentSpaceId == "" {
+		if _, err := s.tsp.SetParentSpaceId(ctx, spaceId, hdr.ParentSpaceId); err != nil {
+			return
+		}
+	}
+	if rec.Type == "" {
+		// Failure just leaves the row unknown; the next load retries.
+		_, _ = s.tsp.SetType(ctx, spaceId, hdr.SpaceType)
+	}
 }
 
 // SyncSpaceList forces an immediate head-sync round on the tech space
@@ -1294,10 +1412,11 @@ func (s *Service) SyncSpaceList(ctx context.Context) error {
 func (s *Service) WaitListSynced(ctx context.Context) error {
 	backoff := time.Second
 	for {
+		roundStart := time.Now()
 		if s.tsp.SpaceId() != "" &&
 			s.tsp.SyncHeads(ctx) == nil &&
 			s.app.ParkedTreeCount(s.tsp.SpaceId()) == 0 &&
-			s.app.SyncStatus().Status(s.tsp.SpaceId()).State == space.SyncStateSynced {
+			s.app.ReadConvergedSince(s.tsp.SpaceId(), roundStart) {
 			return nil
 		}
 		select {
@@ -1348,10 +1467,13 @@ func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord
 	}
 	// An empty row type (joined/tracked space not yet loaded on any
 	// device) falls back to the header when the space happens to be
-	// resident; the durable backfill happens in load.
-	typ := r.Type
+	// resident, and so does the parent id; the durable backfill happens
+	// in load.
+	typ, parentSpaceId := r.Type, r.ParentSpaceId
 	if typ == "" {
-		typ = s.headerTypeFromHeader(peekCtx, r.Id)
+		if hdr := s.residentHeader(peekCtx, r.Id); hdr != nil {
+			typ, parentSpaceId = hdr.SpaceType, hdr.ParentSpaceId
+		}
 	}
 	upgradeReq := r.UpgradeRequired
 	if st := s.peekStore(r.Id); st != nil && st.UpgradeRequired() {
@@ -1373,6 +1495,8 @@ func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord
 		Derived:         r.Derived,
 		P2PAdvertise:    r.P2PAdvertise,
 		UpgradeRequired: upgradeReq,
+		ParentSpaceId:   parentSpaceId,
+		Refusal:         r.Refusal,
 	}
 	// A 1-1 has no space-set name; show the friend's resolved profile from
 	// the identities directory (the row's name/icon stays as an out-of-band
@@ -1395,7 +1519,7 @@ func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord
 // The row must exist: the techspace write is a strict (non-upsert)
 // modify — on an absent id it would silently no-op — so the unknown-id
 // case is turned into an error here. Deleted rows pass: the handler's
-// terminal-delete rule guards only status fields, and a tombstone's
+// deleted rule guards only status fields, and a tombstone's
 // settings staying editable is deliberate (the row remains the
 // account's record of the space).
 func (s *Service) SetSettings(ctx context.Context, spaceId string, set map[string]any, unset []string) error {
@@ -1474,7 +1598,8 @@ func (s *Service) ListDevices(ctx context.Context) ([]space.Device, error) {
 //     non-owned space this offloads locally and the reconciler no-ops.
 //
 // The tech-space row is never physically removed — it stays in List with
-// Status = StatusDeleted as a sticky tombstone.
+// Status = StatusDeleted. Join revives the row of a space the account
+// does not own.
 //
 // 1-1 spaces take a separate path: they are derived (re-creatable) and not
 // owned on the network, so deleting one must NOT remove it from the nodes.
@@ -1485,7 +1610,12 @@ func (s *Service) ListDevices(ctx context.Context) ([]space.Device, error) {
 //
 // The tech space (system-owned, never in the list) and seed-derived
 // spaces (rows flagged FieldDerived — see space.ErrIsDerivedSpace) are
-// refused outright.
+// refused outright, and so is an organization with children
+// (space.ErrSpaceHasChildren). The delete of an organization the account
+// owns, or whose owner this device does not know, needs the network:
+// the signed delete goes to the coordinator on the call path, and
+// nothing is written without an answer that settles it
+// (space.ErrOffline).
 func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if spaceId == s.tsp.SpaceId() {
 		return fmt.Errorf("spaceimpl: Delete: %w", space.ErrIsTechSpace)
@@ -1493,12 +1623,10 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	rec, ok := s.tsp.Get(ctx, spaceId)
 	if ok && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusJoining {
 		// Removing a pending join is a withdrawal, not a tombstone: the
-		// request would otherwise stay on the ACL chain while the
-		// terminal deleted status made the space unjoinable for this
-		// account forever. CancelJoin leaves the same StatusDeleted the
-		// caller asked for, re-enterable. ErrJoinNotPending means the
-		// owner accepted meanwhile — a member's space now, deleted below
-		// like any other.
+		// request would otherwise stay on the ACL chain. CancelJoin leaves
+		// the same StatusDeleted the caller asked for. ErrJoinNotPending
+		// means the owner accepted meanwhile — a member's space now,
+		// deleted below like any other.
 		err := s.CancelJoin(ctx, spaceId)
 		if err == nil {
 			return nil
@@ -1512,7 +1640,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.OneToOneDeletedStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark 1-1 deleted: %w", err)
 		}
-		_ = s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadDeleted(ctx, spaceId)
 		// No coordinator kick: a 1-1 is never node-deleted. Other devices
 		// offload via their own reconciler when the synced marker arrives.
 		return nil
@@ -1525,7 +1653,7 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.GuestDeletedRemoteStatus); err != nil {
 			return fmt.Errorf("spaceimpl: mark guest space deleted: %w", err)
 		}
-		_ = s.OffloadSpace(ctx, spaceId)
+		_ = s.OffloadDeleted(ctx, spaceId)
 		return nil
 	case ok && rec.Derived:
 		return space.ErrIsDerivedSpace
@@ -1534,12 +1662,86 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 		// silently succeed while writing nothing (strict-skip modify).
 		return fmt.Errorf("spaceimpl: Delete: %w", space.ErrSpaceUnknown)
 	}
+	// The coordinator refuses to delete an organization that has
+	// children, and only its owner's delete reaches the coordinator. The
+	// tombstone is not taken back, so an organization the account owns,
+	// or may own, is settled before it is written: with the index for
+	// the children it holds, and with the coordinator. Without an
+	// answer that settles the delete nothing is written.
+	if s.settlesDelete(rec) {
+		child, err := s.heldChildOf(ctx, spaceId)
+		if err != nil {
+			return fmt.Errorf("spaceimpl: Delete: space %q: read its children from the index: %w", spaceId, err)
+		}
+		if child != "" {
+			return fmt.Errorf("spaceimpl: Delete: space %q has the child space %q: %w", spaceId, child, space.ErrSpaceHasChildren)
+		}
+		switch err := s.askDelete(ctx, spaceId); {
+		case errors.Is(err, coordinatorproto.ErrSpaceHasChildren):
+			return fmt.Errorf("spaceimpl: Delete: space %q: %w", spaceId, space.ErrSpaceHasChildren)
+		case err == nil:
+			// The network delete is under way: the local half follows
+			// whatever becomes of the caller's context.
+			ctx = context.WithoutCancel(ctx)
+		case !nothingToDelete(err):
+			return fmt.Errorf("spaceimpl: Delete: space %q: %w: %w", spaceId, space.ErrOffline, err)
+		}
+	}
 	if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusDeleted); err != nil {
 		return fmt.Errorf("spaceimpl: mark deleted: %w", err)
 	}
-	_ = s.OffloadSpace(ctx, spaceId)
+	_ = s.OffloadDeleted(ctx, spaceId)
 	s.kickDeletionReconciler()
 	return nil
+}
+
+// deleteSettleTimeout bounds how long Delete waits for the coordinator's
+// answer.
+const deleteSettleTimeout = 5 * time.Second
+
+// askDelete sends the signed delete of spaceId to the coordinator on
+// the call path.
+func (s *Service) askDelete(ctx context.Context, spaceId string) error {
+	ctx, cancel := context.WithTimeout(ctx, deleteSettleTimeout)
+	defer cancel()
+	return s.app.SpaceDelete(ctx, spaceId)
+}
+
+// heldChildOf returns a child of parentSpaceId the index holds as a
+// live row, "" when it holds none. An index that cannot be read is an
+// error, not an index without children.
+func (s *Service) heldChildOf(ctx context.Context, parentSpaceId string) (string, error) {
+	rows, err := s.tsp.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	i := slices.IndexFunc(rows, func(r techspace.SpaceIndexRecord) bool {
+		return r.ParentSpaceId == parentSpaceId && !r.IsDeleted()
+	})
+	if i < 0 {
+		return "", nil
+	}
+	return rows[i].Id, nil
+}
+
+// settlesDelete reports a row whose delete is settled with the
+// coordinator before it is written: an organization that the account
+// owns, or may own: its row shows no role, right after Create and on a
+// device that never loaded the space. A
+// row whose header was never read (no type) says neither that the
+// space is an organization nor, without a mirrored role, whose it is.
+// It could be a child of an organization the account owns, which a
+// signed delete would delete for all its members, so such a row is
+// only removed from the account.
+func (s *Service) settlesDelete(rec techspace.SpaceIndexRecord) bool {
+	if notAParent(rec) != "" {
+		return false
+	}
+	role := s.effectiveOwnRole(rec)
+	if role == space.PermissionOwner {
+		return true
+	}
+	return rec.Type != "" && role == space.PermissionNone
 }
 
 // Subscribe delivers live space-list deltas. It registers a sub on the
@@ -2136,15 +2338,12 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 	if err != nil {
 		return nil, fmt.Errorf("spaceimpl: Join: derive metadata key: %w", err)
 	}
-	// An existing row decides whether a request may be posted at all. A
-	// synced tombstone (Delete, the 1-1 / guest offload markers) is
-	// sticky: a request against it would land on the ACL with nothing
-	// local able to complete it. An ended join is the one deleted shape
-	// a re-request revives — checked before the RPC so a refused Join
-	// leaves no dangling request on the chain.
+	// An existing row decides whether a request may be posted at all —
+	// checked before the RPC so a refused Join leaves no dangling request
+	// on the chain.
 	rec, exists := s.tsp.Get(ctx, inv.SpaceId)
-	if exists && rec.IsDeleted() && !rec.JoinEnded() {
-		return nil, fmt.Errorf("spaceimpl: Join: space %q was deleted on this account (tombstones are sticky): %w",
+	if exists && rec.IsDeleted() && !rec.Rejoinable() {
+		return nil, fmt.Errorf("spaceimpl: Join: space %q was deleted on this account: %w",
 			inv.SpaceId, space.ErrSpaceDeleted)
 	}
 	if exists && rec.GuestKey != "" {
@@ -2176,11 +2375,20 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 			member = res.granted
 		}
 		if !member || !exists {
+			err = translateACLError(err)
+			// The mirrored role only names the refusal here: the network
+			// gave no answer about the membership.
+			if rec.RemoteStatus == techspace.StatusDeleted && rec.OwnRole == space.PermissionOwner {
+				return nil, fmt.Errorf("spaceimpl: RequestJoin: %w: %w", space.ErrSpaceDeleted, err)
+			}
 			return nil, unreachable(ctx, fmt.Errorf("spaceimpl: RequestJoin: %w", err))
 		}
 		// An active row is a member asking again.
 		if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusActive {
 			return nil, fmt.Errorf("spaceimpl: Join: space %q: %w", inv.SpaceId, space.ErrAlreadyMember)
+		}
+		if rec.RemoteStatus == techspace.StatusDeleted {
+			return nil, s.rejoinDeleted(ctx, rec)
 		}
 		// Any other row: the account became a member by another route —
 		// accepted after a join from another device, or added directly —
@@ -2258,6 +2466,32 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 	return nil, ErrJoinPending
 }
 
+// rejoinDeleted revives the deleted row of a space whose ACL still grants
+// the account: no request, the space loads. The synced joining comes
+// first: the load flips only a row that left deleted, and any device
+// resumes from it. An owner's delete is the network's to finish, so that
+// row stays deleted.
+func (s *Service) rejoinDeleted(ctx context.Context, rec techspace.SpaceIndexRecord) error {
+	res := s.resolveJoin(ctx, rec.Id)
+	switch {
+	case res.err != nil:
+		return fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+	case res.owner:
+		return fmt.Errorf("spaceimpl: Join: space %q was deleted by this account, its owner: %w",
+			rec.Id, space.ErrSpaceDeleted)
+	case !res.granted:
+		// Removed since the refused request: the next Join posts one.
+		return fmt.Errorf("spaceimpl: Join: space %q: the account was just removed from the ACL", rec.Id)
+	}
+	if _, err := s.tsp.SetRemoteStatus(ctx, rec.Id, techspace.JoiningRemoteStatus); err != nil {
+		return fmt.Errorf("spaceimpl: mark joining: %w", err)
+	}
+	s.clearLegacyJoinMarker(ctx, rec)
+	s.stopJoinWaiter(rec.Id)
+	s.startJoinLoad(rec.Id)
+	return ErrJoinPending
+}
+
 // CancelJoin withdraws this account's pending join request — see
 // space.Service.CancelJoin. Rides the joining client, never the space:
 // a pending join holds no local storage and must not materialize one
@@ -2281,9 +2515,9 @@ func (s *Service) CancelJoin(ctx context.Context, spaceId string) error {
 	// node reject the record instead, with an opaque transport error —
 	// one re-snapshot tells the two apart, so a benign race never
 	// surfaces as a hard failure.
-	err := jc.CancelJoin(ctx, spaceId)
-	if err != nil && !errors.Is(err, list.ErrNoSuchRecord) && ctx.Err() == nil {
-		err = jc.CancelJoin(ctx, spaceId)
+	err := translateACLError(jc.CancelJoin(ctx, spaceId))
+	if err != nil && !errors.Is(err, list.ErrNoSuchRecord) && !errors.Is(err, space.ErrPlanRequired) && ctx.Err() == nil {
+		err = translateACLError(jc.CancelJoin(ctx, spaceId))
 	}
 	if err != nil {
 		if errors.Is(err, list.ErrNoSuchRecord) {
@@ -3099,4 +3333,16 @@ func mapStatus(typ, local, remote string) space.Status {
 	default:
 		return space.StatusActive
 	}
+}
+
+// nothingToDelete reports an answer of the coordinator to a signed
+// delete that leaves this account nothing to delete on the network: the
+// coordinator does not know the space, holds it as another account's,
+// or holds it as in deletion or deleted. Any other error settles
+// nothing: the coordinator was not reached, or failed.
+func nothingToDelete(err error) bool {
+	return errors.Is(err, coordinatorproto.ErrSpaceNotExists) ||
+		errors.Is(err, coordinatorproto.ErrSpaceIsCreated) ||
+		errors.Is(err, coordinatorproto.ErrSpaceDeletionPending) ||
+		errors.Is(err, coordinatorproto.ErrSpaceIsDeleted)
 }

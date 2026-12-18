@@ -15,6 +15,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotov2"
 	"github.com/ipfs/go-cid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/files/carfile"
@@ -617,4 +618,35 @@ func TestAddBindNotWrittenKeepsDonor(t *testing.T) {
 	info, err := st.Info(ctx, spaceId, root)
 	require.NoError(t, err)
 	require.Equal(t, []string{first.FileId}, info.Refs, "the donor's CAR and ref stay")
+}
+
+func TestDriveDurable_AdoptsSiblingReceiptWhilePlanGated(t *testing.T) {
+	ctx := context.Background()
+	br := &fakeBroker{}
+	s, _ := newService(t, br)
+	reg := newFakeRegistrar()
+
+	shared := testContent(80_000)
+	donor, err := s.Add(ctx, reg, spaceId, "owner1", bytes.NewReader(shared), AddOpts{})
+	require.NoError(t, err)
+	bound, err := s.Add(ctx, reg, spaceId, "owner2", bytes.NewReader(shared), AddOpts{})
+	require.NoError(t, err)
+	require.True(t, bound.Bound)
+
+	// Donor completes backup while writable.
+	require.NoError(t, s.DriveDurable(ctx, reg, spaceId, "owner1", donor.FileId))
+	require.Equal(t, 1, br.uploads)
+
+	// FileWrite grant lapses before bound row's durable job runs.
+	s.SetCanWriteFn(func(string) bool { return false })
+	require.NoError(t, s.DriveDurable(ctx, reg, spaceId, "owner2", bound.FileId))
+	assert.Equal(t, 1, br.uploads, "adopting sibling receipt must not upload")
+	assert.Equal(t, reg.rows["owner1/"+donor.FileId].NetworkSign, reg.rows["owner2/"+bound.FileId].NetworkSign)
+
+	// Unique content without a durable sibling returns ErrPlanRequired without touching the broker.
+	unique := append([]byte("unique-prefix"), testContent(80_000)...)
+	fresh, err := s.Add(ctx, reg, spaceId, "owner3", bytes.NewReader(unique), AddOpts{})
+	require.NoError(t, err)
+	require.ErrorIs(t, s.DriveDurable(ctx, reg, spaceId, "owner3", fresh.FileId), ErrPlanRequired)
+	assert.Equal(t, 1, br.uploads)
 }

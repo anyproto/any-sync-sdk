@@ -91,7 +91,7 @@ shape (tombstone, offload markers, ended join) surfaces as `Removed`.
 | Field | Scope | Meaning |
 | --- | --- | --- |
 | `id` | synced | Space id |
-| `type` | synced | On-wire header type. Set once; empty until the header is readable (join/track rows), then filled from the loaded header |
+| `type` | synced | On-wire header type: `any.space`, `any.organization`, `any.organization.space`, `any.onetoone`, or an `anytype.*` type on a joined or tracked row. Set once; empty until the header is readable (join/track rows), then filled from the loaded header |
 | `name`, `description`, `icon` | synced | Display metadata, mirrored from the space's `spaceIndex` object |
 | `spaceType` | synced | App-level tag mirrored from `spaceIndex.spaceType`; not pinned |
 | `localStatus` | local | Per-device lifecycle, below |
@@ -103,6 +103,8 @@ shape (tombstone, offload markers, ended join) surfaces as `Removed`.
 | `guestKey` | synced | Guest identity private key on a guest-mode row; presence marks guest mode |
 | `issuedInviteKeys` | synced | Invite private keys this account issued, below |
 | `derived` | synced | Row written by this account's `Derive`, below |
+| `parentSpaceId` | synced | Parent of a child space, from the space header. Set once: written with the row by the creating device, filled with `type` on a joined row's first load. A row whose `type` is `any.organization.space` and that names no parent, as a device whose SDK reads no parent from a header leaves it, takes the parent at the first `Get` of the space; until then `List` and `Subscribe` show the child with no parent (docs/child-spaces.md) |
+| `refusal` | synced | What the coordinator last refused for the space: the check a child space failed when it was not signed, or `has_children` on a deleted space whose deletion waits for its children; `none` or absent otherwise (docs/child-spaces.md) |
 | `oneToOnePeer` | synced | The other identity on a 1-1 row (needed to materialize storage; a spaceId doesn't encode it invertibly) |
 | `oneToOneInviteState` | local | `toSend` while this device owes the peer a 1-1 inbox notification |
 | `inviteNotifyPending` | local | Identities this device still owes a direct-add inbox notification after `AddAccounts` |
@@ -114,10 +116,10 @@ a space offloaded on one device must stay loaded on another. Legacy join
 markers (`joining`, and `deleted` over a synced `active`) are still read
 as a pending / ended join, never written.
 
-**`remoteStatus`** — `active`; the terminal tombstone `deleted`; the
-non-terminal offload markers `oneToOneDeleted` / `guestDeleted`; the
-direct-add pair `invitePending` / `inviteDeclined` (docs/direct-add-invites.md); the
-request-to-join pair `joining` / `joinEnded`
+**`remoteStatus`** — `active`; the tombstone `deleted`, which yields only
+to a re-join; the non-terminal offload markers `oneToOneDeleted` /
+`guestDeleted`; the direct-add pair `invitePending` / `inviteDeclined`
+(docs/direct-add-invites.md); the request-to-join pair `joining` / `joinEnded`
 (`space.md § Join lifecycle`). Pending states are synced so every
 device classifies a row the same way: none materializes a space the
 account is not a member of, and a verdict observed on one device
@@ -132,7 +134,8 @@ keeps the keys of `settings`, so a device whose SDK does not know this
 one stores it, lists it among the settings, and reads it as
 `AnySpaceType` once it updates. A value that is not a string reads as
 none.
-`Create` writes it with the row (`CreateRequest.AnySpaceType`);
+`Create` and `CreateChild` write it with the row
+(`CreateRequest.AnySpaceType`, `CreateChildRequest.AnySpaceType`);
 `Spaces().SetAnySpaceType` writes it on a row that has none and refuses
 another value (`ErrAnySpaceTypeSet`) and a deleted row. The refusal
 reads this device's row and the handler pins nothing, so a writer that
@@ -141,6 +144,16 @@ stands. `SetSettings` refuses the key (`ErrSettingsBadKey`) and
 `SpaceInfo.Settings` leaves it out; a raw query of the `spaces` dataset
 shows it under `settings`. An SDK that does not know the key accepts a
 settings patch that names it.
+
+**`parentSpaceId`, `refusal`** — the fields of child spaces
+(docs/child-spaces.md). A schema that declares neither drops them on
+apply and keeps the rest of the row: a device that applied the change
+under an SDK without the fields holds a row without them, also after it
+upgrades, until its tech index is next rebuilt from its changes
+(`versioning.md`). So every device of an account runs an SDK that
+declares them before the account uses organizations.
+docs/child-spaces.md § The two types says how these rows reach a
+device on such an SDK.
 
 **`aclHeadId`** — an ACL head at or after the account's current join
 request. The any-sync ACL waiter reports a decline only when the request
@@ -307,6 +320,28 @@ and merged into the other devices' read-state engines. The owner-only ACL
 keeps read positions invisible to other members. See
 `read-tracking-proposal.md`.
 
+### Grant hint (key-value store)
+
+Each device publishes its sync receipt to the tech space's key-value store
+under `grants/receipt`, one row per device: the digest of the receipt's
+rights and the coordinator time it was signed at, rewritten with every new
+receipt. Grant ends stay out of the digest: the coordinator caps them at
+the receipt's own end, so they change with every renewal.
+
+A device whose rights differ from a sibling's row, and whose receipt is not
+signed a minute after that row's, asks the coordinator for a receipt, at
+most every 10 s while that holds. The pause doubles, up to 15 min, while the
+asks bring no new receipt, as when the coordinator is out of reach. So a
+grant one device gets reaches the account's other devices in about one row
+delivery plus one fetch, not at their next scheduled fetch (6 h for an empty
+receipt). A device whose rights change asks once more a minute later: a
+coordinator replica whose clock runs ahead can answer from a cache older
+than a grant change and sign it after the fresh receipt.
+
+A row goes to the sync nodes only from a device that may write to them;
+the others share theirs with local and p2p peers. Headless SDKs keep the
+tech space local-only and take no part. Model: `tla/GrantHint.tla`.
+
 ### Account-values carriers
 
 For every space the account participates in, the tech space hosts one
@@ -337,7 +372,8 @@ other space members.
 - **Write access.** The space index is written only through SDK methods.
   Clients store their own per-space data through `SetSettings`.
 - **Deletion.** Deleted spaces stay in the index as tombstones
-  (`remoteStatus=deleted`), never physically removed.
+  (`remoteStatus=deleted`), never physically removed. `Join` revives the
+  row of a space the account does not own (`space.md § Join lifecycle`).
 - **Validation on open.** `Spaces().Get` refuses rows the account is not
   a member of (`ErrSpaceNotAccepted`) and deleted rows
   (`ErrSpaceDeleted`). A row that passes but whose space fails to load

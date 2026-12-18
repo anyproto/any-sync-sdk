@@ -1,6 +1,7 @@
 // Per-space ACL mirror: ACL-derived state → tech-space row. Mirrors
 // the pattern of anytype-heart's SetAclInfo → space-view details
-// write. Two row fields today:
+// write. Each pass also ends a pending read key rotation when this
+// device can (rotation.go). Two row fields today:
 //
 //   - push keys — clients that must decrypt
 //     push payloads while the SDK process is down (mobile
@@ -18,13 +19,15 @@
 // scheduleRetry) because on a quiet space no further ACL record will
 // re-kick it. No periodic poll beyond that: keys only change when an
 // ACL record applies, and applying requires the loaded space this
-// watcher is wired to.
+// watcher is wired to. A rotation this device could not publish is the
+// exception: it is retried for as long as it is pending.
 
 package spaceimpl
 
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -32,6 +35,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/pushclient"
+	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -53,6 +57,11 @@ const (
 	// case — resets the budget.
 	aclMirrorRetryDelay = 30 * time.Second
 	aclMirrorRetryMax   = 5
+	// aclRotationRetryDelay spaces the retries of a rotation that
+	// could not be published once the budget above is spent: the
+	// network may stay away for long, and the removed members read
+	// until the key changes.
+	aclRotationRetryDelay = 5 * time.Minute
 )
 
 type aclMirrorWatcher struct {
@@ -78,22 +87,18 @@ type aclMirrorWatcher struct {
 	retryMu    sync.Mutex
 	retryTimer *time.Timer
 	attempts   int
+
+	// awaitsNetwork is set while a rotation was not published because
+	// the network did not answer (rotation.go).
+	awaitsNetwork atomic.Bool
+	// awaitsPlan is set while a rotation was deferred for lack of a
+	// sync-write grant (rotation.go).
+	awaitsPlan  atomic.Bool
+	planWakeSeq atomic.Uint64
 }
 
-func newAclMirrorWatcher(s *Service, spaceId string) *aclMirrorWatcher {
-	w := &aclMirrorWatcher{
-		s:      s,
-		id:     spaceId,
-		kickCh: make(chan struct{}, 1),
-		stopCh: make(chan struct{}),
-	}
-	w.ctx, w.cancel = context.WithCancel(context.Background())
-	// Prime one pass so the row is mirrored at wiring time without
-	// waiting for an ACL record.
-	w.kickCh <- struct{}{}
-	w.wg.Add(1)
+func (w *aclMirrorWatcher) start() {
 	go w.loop()
-	return w
 }
 
 // UpdateAcl satisfies headupdater.AclUpdater (via the aclKickMux).
@@ -106,6 +111,10 @@ func (w *aclMirrorWatcher) UpdateAcl(list.AclList) {
 func (w *aclMirrorWatcher) resetAndKick() {
 	w.retryMu.Lock()
 	w.attempts = 0
+	if w.retryTimer != nil {
+		w.retryTimer.Stop()
+		w.retryTimer = nil
+	}
 	w.retryMu.Unlock()
 	w.kick()
 }
@@ -140,8 +149,10 @@ func (w *aclMirrorWatcher) loop() {
 		case <-w.stopCh:
 			return
 		case <-w.kickCh:
-			if !w.mirror() {
-				w.scheduleRetry()
+			mirrored := w.mirror()
+			rotated := w.completeRotation()
+			if !mirrored || !rotated {
+				w.scheduleRetry(!rotated)
 			}
 		}
 	}
@@ -152,15 +163,25 @@ func (w *aclMirrorWatcher) loop() {
 // "the next ACL kick retries" alone would leave a transient failure
 // (store busy at boot, row not written yet) sticking until restart.
 // Bounded by aclMirrorRetryMax so an expected-persistent failure
-// (pending joiner) doesn't spin; UpdateAcl resets the budget.
-func (w *aclMirrorWatcher) scheduleRetry() {
+// (pending joiner) doesn't spin; UpdateAcl resets the budget. With
+// rotationOwed the retries go on past the budget, aclRotationRetryDelay
+// apart.
+func (w *aclMirrorWatcher) scheduleRetry(rotationOwed bool) {
 	w.retryMu.Lock()
 	defer w.retryMu.Unlock()
-	if w.retryTimer != nil || w.attempts >= aclMirrorRetryMax {
+	if w.retryTimer != nil {
 		return
 	}
-	w.attempts++
-	w.retryTimer = time.AfterFunc(aclMirrorRetryDelay, func() {
+	delay := aclMirrorRetryDelay
+	switch {
+	case w.attempts < aclMirrorRetryMax:
+		w.attempts++
+	case rotationOwed:
+		delay = aclRotationRetryDelay
+	default:
+		return
+	}
+	w.retryTimer = time.AfterFunc(delay, func() {
 		w.retryMu.Lock()
 		w.retryTimer = nil
 		w.retryMu.Unlock()
@@ -220,8 +241,8 @@ func (w *aclMirrorWatcher) mirror() bool {
 // PermissionNone is "unknown / not a member" — the gate is left as-is
 // and any-sync's AddContent check stays the authority.
 func (w *aclMirrorWatcher) mirrorWriteGate(cur techspace.SpaceIndexRecord, role space.Permission) {
-	st := w.s.peekStore(w.id)
-	if st == nil {
+	st := w.activeStore()
+	if st == nil || w.ctx.Err() != nil {
 		return
 	}
 	switch {
@@ -230,6 +251,19 @@ func (w *aclMirrorWatcher) mirrorWriteGate(cur techspace.SpaceIndexRecord, role 
 	case role != space.PermissionNone:
 		st.SetWriteGateErr(nil)
 	}
+}
+
+func (w *aclMirrorWatcher) activeStore() *spaceobjects.Store {
+	if w.ctx.Err() != nil || w.s == nil {
+		return nil
+	}
+	w.s.mu.Lock()
+	var st *spaceobjects.Store
+	if !w.s.closing && w.s.offloading[w.id] == nil && w.s.aclMirrorWatchers[w.id] == w {
+		st = w.s.stores[w.id]
+	}
+	w.s.mu.Unlock()
+	return st
 }
 
 // mirrorGuestRevoked maintains the guestRevoked localStatus on a
@@ -275,6 +309,10 @@ func (w *aclMirrorWatcher) mirrorOwnRole(ctx context.Context, cur techspace.Spac
 	if _, err := w.s.tsp.SetOwnRole(ctx, w.id, role); err != nil {
 		aclMirrorLog.Warn("mirror own role write failed", zap.String("spaceId", w.id), zap.Error(err))
 		return false
+	}
+	if w.s.app != nil && w.s.app.SyncStatus() != nil {
+		w.s.app.SyncStatus().Refresh(w.id)
+		w.s.app.SyncStatus().PresenceChanged()
 	}
 	return true
 }
@@ -324,4 +362,19 @@ func (w *aclMirrorWatcher) mirrorPushKeys(ctx context.Context, cur techspace.Spa
 		return false
 	}
 	return true
+}
+
+func newAclMirrorWatcher(s *Service, spaceId string) *aclMirrorWatcher {
+	w := &aclMirrorWatcher{
+		s:      s,
+		id:     spaceId,
+		kickCh: make(chan struct{}, 1),
+		stopCh: make(chan struct{}),
+	}
+	w.ctx, w.cancel = context.WithCancel(context.Background())
+	// Prime one pass so the row is mirrored at wiring time without
+	// waiting for an ACL record.
+	w.kickCh <- struct{}{}
+	w.wg.Add(1)
+	return w
 }

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/ipfs/go-cid"
 
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
@@ -67,6 +69,9 @@ func (s *Service) RunFileJob(ctx context.Context, job status.Job) error {
 			return fmt.Errorf("files: row %s has no objectId; cannot resolve its payloads object", job.FileId)
 		}
 		err = s.files.DriveDurable(ctx, payloadsRegistrar{p: pa}, job.SpaceId, row.ObjectId, job.FileId)
+		if errors.Is(err, upload.ErrPlanRequired) || anyauth.IsGrantDenied(err) {
+			return fmt.Errorf("%w: %s", status.ErrPlanRequired, job.FileId)
+		}
 		if errors.Is(err, upload.ErrLimited) {
 			return fmt.Errorf("%w: %s", status.ErrLimited, job.FileId)
 		}
@@ -201,8 +206,8 @@ func (s *Service) ResolveIntent(ctx context.Context, spaceId, ownerId string, ro
 }
 
 // fileStatus derives one file's FileStatus on read: the row decides
-// durable; a pending queue job refines in-flight vs limited and
-// carries attempt diagnostics.
+// durable; a pending queue job refines in-flight vs limited or
+// plan_required and carries attempt diagnostics.
 func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileStatus, error) {
 	row, err := s.PayloadsInternal().FindRow(ctx, fileId)
 	if err != nil {
@@ -225,12 +230,20 @@ func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileSt
 		return st, nil
 	}
 	st.State = space.FileStateInFlight
+	canWriteSpace := s.canWrite(ctx)
 	if q := s.parent.fqueue; q != nil {
 		if job, ok, err := q.Get(ctx, status.KindDurable, s.id, fileId); err == nil && ok {
-			st.Attempts = job.Attempts
-			st.LastErr = job.LastErr
-			if job.Limited {
+			switch {
+			case job.Limited:
+				st.Attempts = job.Attempts
+				st.LastErr = job.LastErr
 				st.State = space.FileStateLimited
+			case canWriteSpace:
+				st.Attempts = job.Attempts
+				st.LastErr = job.LastErr
+				if job.PlanRequired || !s.app.CanWrite(authproto.Permission_FileWrite, s.id) {
+					st.State = space.FileStatePlanRequired
+				}
 			}
 		}
 	}

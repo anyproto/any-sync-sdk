@@ -20,12 +20,15 @@ var ErrSpaceNotAccepted = errors.New("space: not accepted; not materialized")
 
 // ErrSpaceDeleted is returned by Service.Get for a space whose index
 // row carries a deletion marker (local or synced, including the 1-1
-// offload marker), and by Join when the row is a synced tombstone (a
-// device-local ended join is not — Join revives it). The storage is
-// offloaded — loading would SpacePull a space the account removed,
-// which the nodes reject anyway. A deleted 1-1 is re-creatable via
-// Service.OneToOne, an ended join via Join; the synced tombstone Delete
-// writes is terminal.
+// offload marker), and by Join when the account cannot join the deleted
+// space again: it owns the space, or the row is a 1-1, guest or derived
+// one. The storage is offloaded: loading would pull a space the account
+// removed. A deleted 1-1 is re-creatable via Service.OneToOne, a space of
+// another account via Join. Children and the child-space calls made from
+// the parent side return it for a space the coordinator holds as deleted
+// or in deletion; DeleteChild of such a child is done and returns nil. It
+// is no proof that the space is gone for good: the coordinator lets the
+// space's own owner take back a deletion that owner started.
 var ErrSpaceDeleted = errors.New("space: deleted")
 
 // ErrSpaceNotAvailable is returned by Service.Get for a space the
@@ -107,7 +110,15 @@ var ErrGuestJoinPending = errors.New("space: guest join recorded; space load pen
 
 // ErrSpaceUnknown is returned by id-addressed Service methods (Get,
 // Delete, SetSettings, the accept/decline families) when the spaceId
-// has no row in the account's space index.
+// has no row in the account's space index, and by the calls that ask
+// the network about a space the index need not hold (Children and the
+// child-space calls made from the parent side) when the coordinator
+// does not know the space. That includes a space this account created
+// and has not pushed yet: the error passes once the space is pushed.
+// ACL.CreateInvite, AddAccounts and CreateGuestKey return it for such a
+// space when the push has not landed after their wait. The calls that
+// read the ACL or the header of a child return it also while no node
+// holds the space.
 var ErrSpaceUnknown = errors.New("unknown space")
 
 // ErrJoinPending is returned by Join while the account's join request
@@ -120,8 +131,10 @@ var ErrSpaceUnknown = errors.New("unknown space")
 var ErrJoinPending = errors.New("join pending owner approval")
 
 // ErrAlreadyMember is returned by Join when the account's row is active
-// and the ACL already grants it permissions, and by JoinGuest when the
-// account tracks the space outside guest mode.
+// and the ACL already grants it permissions, by JoinGuest when the
+// account tracks the space outside guest mode, and by ACL.AddAccounts
+// when an added account holds a permission in this device's copy of
+// the ACL.
 var ErrAlreadyMember = errors.New("already a member")
 
 // ErrJoinNotPending is returned by CancelJoin when there is no pending
@@ -155,8 +168,10 @@ var ErrIsOneToOne = errors.New("is a 1-1 space")
 // given identity is the caller's own account.
 var ErrSelfPair = errors.New("cannot pair with self")
 
-// ErrBadSpaceId is returned by Track when the given id does not have
-// the any-sync spaceId shape (`<cid>.<replication key base36>`). A
+// ErrBadSpaceId is returned by Track and by every child-space call
+// (CreateChild for its parent id, RetryPush, Children and the calls
+// made from the parent side) when the given id does not have the
+// any-sync spaceId shape (`<cid>.<replication key base36>`). A
 // malformed id would otherwise sit in the index and fail every Get
 // with an opaque remote error — Track rejects it up front instead.
 var ErrBadSpaceId = errors.New("invalid space id")
@@ -178,10 +193,11 @@ var ErrIsTechSpace = errors.New("cannot track the tech space")
 var ErrIsDerivedSpace = errors.New("derived spaces cannot be deleted")
 
 // ErrBadSpaceType is returned by Create when CreateRequest.SpaceType
-// is outside the allow-list (SpaceTypeAny or empty). The type is
-// content-addressed into the immutable space header and coordinator-
-// gated, so a bad value is rejected up front — classify with
-// errors.Is to turn it into a caller-facing 4xx.
+// is outside the allow-list (SpaceTypeAny, SpaceTypeOrganization or
+// empty). SpaceTypeOrganizationSpace is outside it: CreateChild makes
+// such a space. The type is content-addressed into the immutable space
+// header and coordinator-gated, so a bad value is rejected up front —
+// classify with errors.Is to turn it into a caller-facing 4xx.
 var ErrBadSpaceType = errors.New("unsupported space type")
 
 // ErrAnySpaceTypeSet is returned by SetAnySpaceType when this device's
@@ -201,8 +217,143 @@ var (
 // It owns lifecycle (Create / Join / Derive / Delete) and the space
 // list; individual space operations live on Space.
 type Service interface {
-	// Create a new regular space owned by the authenticated account.
+	// Create a new space owned by the authenticated account:
+	// SpaceTypeAny, or an organization when req.SpaceType is
+	// SpaceTypeOrganization. An organization is a space like any other
+	// that can have child spaces (CreateChild) and has no guest role
+	// (ErrNoGuestRole).
 	Create(ctx context.Context, req CreateRequest) (Space, error)
+
+	// CreateChild creates a child space of the organization
+	// req.ParentSpaceId, owned by the caller. Like Create it is local
+	// and needs no network. The coordinator accepts the child at its
+	// first push; a child it refuses stays a usable local space with
+	// SpaceInfo.Refusal naming the failed check (RetryPush). See
+	// docs/child-spaces.md.
+	//
+	// It returns ErrBadSpaceId for a parent id that is not a space id;
+	// ErrSpaceUnknown, ErrSpaceDeleted or ErrSpaceNotAccepted for a
+	// parent the account does not hold as an accepted space;
+	// ErrParentSpaceInvalid for a parent the index shows is not an
+	// organization; ErrParentPermissionDenied when the parent's row
+	// shows the account's role below Writer (SpaceInfo.OwnRole). Nothing
+	// is created then.
+	CreateChild(ctx context.Context, req CreateChildRequest) (Space, error)
+
+	// RetryPush asks the coordinator to sign the child space spaceId now
+	// and returns its answer. Call it for a space whose
+	// SpaceInfo.Refusal is set, once the cause is gone; the SDK also
+	// asks again by itself (docs/child-spaces.md § A refused child).
+	//
+	// On nil the coordinator signed: the refusal is cleared and the
+	// space is pushed to the nodes in the background. It returns
+	// ErrParentSpaceNotAvailable, ErrParentSpaceDeleted,
+	// ErrParentSpaceInvalid, ErrParentPermissionDenied,
+	// ErrChildSpacesLimitReached or ErrCoordinatorLimitReached when the
+	// coordinator refused again, and SpaceInfo.Refusal names that check;
+	// ErrParentSpaceNotAvailable with no refusal recorded while no node
+	// holds a parent the child waits for; ErrAccountDeleted for an
+	// account that is deleted or in deletion; ErrOffline when the
+	// coordinator or a node gave no answer; ErrBadSpaceId for an id that
+	// is not a space id; ErrSpaceUnknown, ErrSpaceDeleted or
+	// ErrSpaceNotAccepted for a space the account does not hold as an
+	// accepted space; ErrNotChildSpace for a top-level space;
+	// ErrSpaceNotStored on a device that has no copy of the space.
+	RetryPush(ctx context.Context, spaceId string) error
+
+	// Children lists the child spaces of parentSpaceId as the
+	// coordinator holds them, the ones this account is not a member of
+	// included. A member finds the children it belongs to in List, by
+	// SpaceInfo.ParentSpaceId. The list is read on every call and stored
+	// nowhere. The type of the parent is not checked: a space that is
+	// not an organization has an empty list.
+	//
+	// It returns ErrParentPermissionDenied for a caller who is not an
+	// Admin or the Owner of the parent; ErrOffline when the coordinator
+	// cannot be reached; ErrSpaceUnknown, then
+	// ErrParentSpaceNotAvailable, for a parent that is not on the
+	// network yet; ErrSpaceDeleted for a parent that is deleted or in
+	// deletion; ErrBadSpaceId for an id that is not a space id.
+	Children(ctx context.Context, parentSpaceId string) ([]ChildSpace, error)
+
+	// ChildMembers lists the accounts of the child space childSpaceId
+	// with their role and status, read from the ACL the nodes serve. It
+	// is the read of the parent's Admins and Owner, who are no members
+	// of the child. rotationPending is what ChildRotationPending
+	// reports, from the same read. The call checks no role and stores
+	// nothing.
+	//
+	// It returns ErrOffline when the nodes cannot be reached;
+	// ErrSpaceUnknown for a space whose ACL is not on the network;
+	// ErrSpaceDeleted for one that is deleted or in deletion;
+	// ErrNotChildSpace for a space the index shows is not a child;
+	// ErrBadSpaceId for a malformed id.
+	ChildMembers(ctx context.Context, childSpaceId string) (members []ChildMember, rotationPending bool, err error)
+
+	// ChildRotationPending reports whether members removed from the
+	// child space childSpaceId still hold its current read key: true
+	// from a RemoveChildMembers until an Admin or the Owner of the child
+	// has changed the key. It is ACL.RotationPending for the parent's
+	// Admins and Owner, read from the ACL the nodes serve. Its errors
+	// are those of ChildMembers, which returns the same flag.
+	ChildRotationPending(ctx context.Context, childSpaceId string) (bool, error)
+
+	// RemoveChildMembers removes members of the child space childSpaceId
+	// without changing its read key: the removed members keep the key
+	// until an Admin or the Owner of the child changes it
+	// (ACL.RotationPending). The network accepts the call only from an
+	// Admin or the Owner of the parent, who need not be a member of the
+	// child. A member of the child removes with
+	// Space.ACL().RemoveAccounts.
+	//
+	// It returns ErrParentPermissionDenied for any other caller, and for
+	// an Admin of the parent who removes an Admin or the Owner of the
+	// parent; ErrAccountNotFound for an identity that is no account of
+	// the child; ErrInsufficientPermissions for the child's Owner or the
+	// caller among the identities; ErrOffline when the network cannot be
+	// reached; ErrSpaceUnknown and ErrSpaceDeleted as ChildMembers does;
+	// ErrNotChildSpace for a space the index shows is not a child;
+	// ErrBadSpaceId or ErrBadIdentity for malformed input. A record
+	// built on an ACL head that moved is refused with an error that has
+	// no sentinel, and nothing is written: call again. Every error is in
+	// docs/child-spaces.md § Governing a child from the parent.
+	RemoveChildMembers(ctx context.Context, childSpaceId string, identities []string) error
+
+	// ChangeChildOwner hands the child space childSpaceId to newOwner,
+	// an active member of it who is a member of the parent too. The
+	// previous owner stays a member with oldOwnerPerm. The network
+	// accepts the call from the Owner of the parent, who need not be a
+	// member of the child, and from the child's own Owner, for whom it
+	// does what Space.ACL().OwnershipChange does.
+	//
+	// Its errors are those of RemoveChildMembers, with
+	// ErrParentPermissionDenied for a caller who is neither of the two,
+	// and: ErrNotParentMember for a new owner who is no member of the
+	// parent; ErrAccountNotFound for one who is no member of the child;
+	// ErrInsufficientPermissions for one who is the Owner already, and
+	// for an oldOwnerPerm of none, guest or owner; ErrNotChildSpace for
+	// a space the account owns whose header names no parent.
+	ChangeChildOwner(ctx context.Context, childSpaceId, newOwner string, oldOwnerPerm Permission) error
+
+	// DeleteChild deletes the child space childSpaceId on the network,
+	// for every member of it. The network accepts the call from the
+	// Owner of the parent, who need not be a member of the child, and
+	// from the child's own owner. The coordinator answers before the
+	// call returns. A row the account holds of the child becomes a
+	// deleted one and the local copy is removed, as after Delete. Delete
+	// itself removes a child the account does not own from the account
+	// alone.
+	//
+	// It returns nil for a child the coordinator holds as deleted or in
+	// deletion; ErrParentPermissionDenied for any other caller;
+	// ErrNotChildSpace for a space the index or its header shows is not
+	// a child, and for an active top-level space of another account;
+	// ErrSpaceUnknown for a space the coordinator does not know, or
+	// whose header no node holds; ErrOffline when the coordinator or a
+	// node cannot be reached, with nothing changed; ErrBadSpaceId for a
+	// malformed id. Every error is in docs/child-spaces.md § Governing a
+	// child from the parent.
+	DeleteChild(ctx context.Context, childSpaceId string) error
 
 	// Join a space via an invite. Depending on the invite key mode the
 	// space is either immediately active or pending approval. The
@@ -212,14 +363,20 @@ type Service interface {
 	// active for the rest. A row left by an earlier join that ended
 	// without membership (owner declined, or withdrawn via CancelJoin —
 	// surfaced as StatusDeleted) is revived: the request is posted again
-	// and the row returns to StatusJoining. A row the ACL already grants
-	// (accepted elsewhere, added directly) loads without a request; with
-	// a gone invite only a joining row does. A synced tombstone (Delete)
-	// is sticky and refused with ErrSpaceDeleted before anything reaches
-	// the network. An active member joining again gets ErrAlreadyMember;
-	// an active row the network ACL no longer grants, with the account's
-	// request pending, returns to StatusJoining. No reachable node is
-	// ErrNetworkUnavailable.
+	// and the row returns to StatusJoining. So is the row of a space the
+	// account deleted: a member it still is loads the space without a
+	// request, a removed one asks again. ErrSpaceDeleted, with the row
+	// left deleted, for a space the account owns and for a deleted 1-1 or
+	// guest space. A row the ACL already grants (accepted elsewhere, added
+	// directly) loads without a request; with a gone invite only a joining
+	// row does. An active member joining again gets ErrAlreadyMember; an
+	// active row the network ACL no longer grants, with the account's
+	// request pending, returns to StatusJoining. A child space admits
+	// only members of its parent: ErrNotParentMember when the network
+	// refuses the join request of an account that is not one,
+	// ErrParentSpaceNotAvailable when the coordinator cannot read the
+	// parent's ACL, ErrParentSpaceDeleted when that parent is deleted,
+	// with no row written. No reachable node is ErrNetworkUnavailable.
 	Join(ctx context.Context, req JoinRequest) (Space, error)
 
 	// CancelJoin withdraws this account's pending join request for
@@ -379,15 +536,27 @@ type Service interface {
 	// Delete tears down a space locally. For regular spaces this also
 	// flags the space as deleted on the network; for 1-1 spaces it is
 	// local-only (the space is always re-derivable). The record stays
-	// in List with Status = StatusDeleted. Seed-derived spaces are
+	// in List with Status = StatusDeleted, and Join brings back a space
+	// the account does not own. Seed-derived spaces are
 	// refused with ErrIsDerivedSpace (permanent), the tech space with
 	// ErrIsTechSpace, and an id with no index row with ErrSpaceUnknown.
 	// A row in StatusJoining is withdrawn (CancelJoin) rather than
 	// tombstoned: the request leaves the chain and the row reads
-	// StatusDeleted but stays re-joinable — a tombstone would leave the
-	// request pending and the space unjoinable for this account forever.
+	// StatusDeleted — a tombstone would leave the request pending.
 	// If the owner accepted meanwhile, the delete proceeds as for any
 	// member's space.
+	//
+	// An organization is deleted after its child spaces. Delete of an
+	// organization the account owns, or whose owner this device does not
+	// know (its row shows no role), needs the coordinator and writes
+	// nothing on this device until an answer settles the delete. It
+	// returns ErrSpaceHasChildren while the index or the coordinator
+	// holds a child of the organization, and ErrOffline when the
+	// coordinator gives no answer that settles it: the delete can then
+	// be pending on the network, and a repeated Delete completes it. A
+	// deleted organization whose delete on the network waits for its
+	// children reads RefusalHasChildren. See docs/child-spaces.md §
+	// Deleting a parent.
 	Delete(ctx context.Context, spaceId string) error
 
 	// SetSettings patches the account-private per-space client settings
@@ -515,10 +684,10 @@ type CreateRequest struct {
 	Description string
 	IconCID     string
 	// SpaceType is stamped into the space header at create time and
-	// gated by the any-sync-coordinator. Must be SpaceTypeAny or empty
-	// (same meaning). Anything else is rejected by Create with a clear
-	// error; passing an invalid type would otherwise produce a space
-	// the coordinator refuses to sync.
+	// gated by the any-sync-coordinator: SpaceTypeAny, empty (same
+	// meaning) or SpaceTypeOrganization. Anything else is rejected by
+	// Create with ErrBadSpaceType; an invalid type would otherwise
+	// produce a space the coordinator refuses to sync.
 	SpaceType string
 	// AnySpaceType says what the account uses the space for, e.g. the
 	// space of one app. Written on the account's own row of the space
@@ -569,10 +738,12 @@ type SpaceListEvent struct {
 // AccountLimits is what the network grants the account. Returned by
 // Account().Limits. A part is nil while the network has never answered
 // for it on this device; Storage also on a network that has no file
-// nodes or keeps no account pool.
+// nodes or keeps no account pool. SharedSpaces and ChildSpaces are one
+// answer of the coordinator.
 type AccountLimits struct {
 	Storage      *StorageLimits
 	SharedSpaces *SharedSpacesLimits
+	ChildSpaces  *ChildSpacesLimits
 }
 
 // StorageLimits is the account's file-storage pool. On shared, personal,
@@ -597,6 +768,14 @@ type StorageLimits struct {
 
 // SharedSpacesLimits bounds the shared spaces the account owns.
 type SharedSpacesLimits struct {
+	Limit uint32
+	// FetchedAt is when the network gave this answer.
+	FetchedAt time.Time
+}
+
+// ChildSpacesLimits bounds the child spaces of all the spaces the
+// account owns, whoever created them.
+type ChildSpacesLimits struct {
 	Limit uint32
 	// FetchedAt is when the network gave this answer.
 	FetchedAt time.Time
@@ -649,7 +828,9 @@ var (
 	// Account().RevertDeletion when no deletion is pending.
 	ErrAccountDeletionNotPending = errors.New("space: account deletion is not pending")
 	// ErrAccountDeleted is returned by Account().RequestDeletion and
-	// RevertDeletion once the network has deleted the account.
+	// RevertDeletion once the network has deleted the account, and by
+	// Service.RetryPush when the coordinator signs nothing for the
+	// account: it is deleted, or its deletion is pending.
 	ErrAccountDeleted = errors.New("space: account is deleted")
 	// ErrAccountNotOnNetwork is returned by Account().RequestDeletion
 	// and RevertDeletion for an account the network has never
@@ -663,6 +844,44 @@ var (
 	// state before retrying.
 	ErrNetworkUnavailable = errors.New("space: network unavailable")
 )
+
+// GrantPerm names a network write permission covered by sync grants.
+type GrantPerm uint8
+
+const (
+	// GrantPermSyncWrite covers space, tree, key-value, ACL, and pubsub writes to sync nodes and the coordinator.
+	GrantPermSyncWrite GrantPerm = iota + 1
+	// GrantPermFileWrite covers file uploads and custody signing on file nodes.
+	GrantPermFileWrite
+)
+
+// String returns the permission's lowercase token.
+func (p GrantPerm) String() string {
+	switch p {
+	case GrantPermSyncWrite:
+		return "sync_write"
+	case GrantPermFileWrite:
+		return "file_write"
+	default:
+		return "unknown"
+	}
+}
+
+// GrantState summarizes the account's sync grant state on the network.
+type GrantState struct {
+	// ValidUntil is when the current sync receipt expires, zero when none is held.
+	ValidUntil time.Time
+	// Enforced reports whether the network requires sync grants for writes.
+	Enforced bool
+	// PlanRequired reports whether account-wide sync writes are currently blocked for lack of a grant.
+	PlanRequired bool
+	// SyncWrite reports whether account-wide sync writes are currently allowed.
+	SyncWrite bool
+	// FileWrite reports whether account-wide file uploads are currently allowed.
+	FileWrite bool
+	// Fetched reports whether the coordinator has answered a receipt fetch in this session.
+	Fetched bool
+}
 
 // AccountMetadata is the owner/member metadata attached to ACL join
 // records (identityRepo-backed on the wire).

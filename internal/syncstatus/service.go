@@ -53,6 +53,10 @@ type PeerCountsFn func(spaceId string) (networkPeers, localPeers, globalPeers in
 // Wired from anysyncx. nil ⇒ compatible.
 type NetworkIncompatibleFn func() bool
 
+// CanWriteFn reports whether sync writes to spaceId are currently
+// permitted by the account's sync grants. nil ⇒ writable.
+type CanWriteFn func(spaceId string) bool
+
 // P2PStateFn resolves the per-space local-network state. Wired from
 // anysyncx over discovery possibility + the p2p peer store. nil ⇒
 // P2PStateUnknown.
@@ -97,6 +101,9 @@ type Service struct {
 	// networkIncompatible supplies the rollup's Error state. nil ⇒
 	// compatible.
 	networkIncompatible NetworkIncompatibleFn
+
+	// canWrite supplies the rollup's PlanRequired state. nil ⇒ writable.
+	canWrite CanWriteFn
 
 	// spaceSubs is the account-wide subscriber registry for
 	// SpaceSyncStatus events. Fired by the rollup loop.
@@ -332,6 +339,21 @@ func (s *Service) SetNetworkIncompatibleFn(fn NetworkIncompatibleFn) {
 	s.networkIncompatible = fn
 }
 
+// SetCanWriteFn wires the per-space sync-grant writability check.
+func (s *Service) SetCanWriteFn(fn CanWriteFn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.canWrite = fn
+}
+
+// canWriteFor reads the configured CanWriteFn. Writable when unwired.
+func (s *Service) canWriteFor(spaceId string) bool {
+	s.mu.Lock()
+	fn := s.canWrite
+	s.mu.Unlock()
+	return fn == nil || fn(spaceId)
+}
+
 // incompatible reads the configured NetworkIncompatibleFn. Compatible
 // when unwired.
 func (s *Service) incompatible() bool {
@@ -341,16 +363,8 @@ func (s *Service) incompatible() bool {
 	return fn != nil && fn()
 }
 
-// presenceEqual reports whether a and b carry the same presence slice:
-// peer counts, P2P state and the network's compatibility verdict.
-func presenceEqual(a, b space.SpaceSyncStatus) bool {
-	return a.NetworkPeers == b.NetworkPeers && a.LocalPeers == b.LocalPeers &&
-		a.GlobalPeers == b.GlobalPeers && a.P2P == b.P2P &&
-		(a.State == space.SyncStateError) == (b.State == space.SyncStateError)
-}
-
 // presenceMoved reports whether spaceId's presence slice — peer
-// counts, P2P state, the network's compatibility verdict — differs
+// counts, P2P state, compatibility verdict, or grant state — differs
 // from the rollup last emitted for it.
 func (s *Service) presenceMoved(spaceId string, prev space.SpaceSyncStatus) bool {
 	n, l, g := s.peerCountsFor(spaceId)
@@ -360,7 +374,12 @@ func (s *Service) presenceMoved(spaceId string, prev space.SpaceSyncStatus) bool
 	if s.p2pStateFor(spaceId) != prev.P2P {
 		return true
 	}
-	return s.incompatible() != (prev.State == space.SyncStateError)
+	inc := s.incompatible()
+	if inc != (prev.State == space.SyncStateError) {
+		return true
+	}
+	planReq := !inc && n+l+g > 0 && !s.canWriteFor(spaceId)
+	return planReq != (prev.State == space.SyncStatePlanRequired)
 }
 
 // SetExcludedTreesFn wires the per-space non-user-visible tree
@@ -439,8 +458,21 @@ func (s *Service) Status(spaceId string) space.SpaceSyncStatus {
 	} else {
 		out.Synced = out.Total - pending
 	}
-	out.State = computeRollup(out, pending, s.incompatible())
+	out.State = computeRollup(out, pending, s.incompatible(), !s.canWriteFor(spaceId))
 	return out
+}
+
+// Converged reports whether spaceId has confirmed convergence with at
+// least one connected peer in this run (no pending heads, LastSyncedAt
+// set, and compatible network), even when outbound sync-node writes are
+// gated by SyncStatePlanRequired.
+func (s *Service) Converged(spaceId string) bool {
+	t := s.trackerNoCreate(spaceId)
+	if t == nil || t.PendingCount() > 0 || t.LastSyncedAt().IsZero() || s.incompatible() {
+		return false
+	}
+	n, l, g := s.peerCountsFor(spaceId)
+	return n+l+g > 0
 }
 
 // peerCountsFor reads the configured PeerCountsFn. Zeros when unwired.
@@ -571,21 +603,6 @@ func (s *Service) Forget(spaceId string) {
 	}
 }
 
-// rollupsEqual reports whether two SpaceSyncStatus values would
-// project to the same wire event. Excludes LastSyncedAt — that's a
-// continuously-moving timestamp that would force a dispatch on every
-// HeadsApply even when nothing else changed.
-func rollupsEqual(a, b space.SpaceSyncStatus) bool {
-	return a.SpaceId == b.SpaceId &&
-		a.State == b.State &&
-		a.Synced == b.Synced &&
-		a.Total == b.Total &&
-		a.NetworkPeers == b.NetworkPeers &&
-		a.LocalPeers == b.LocalPeers &&
-		a.GlobalPeers == b.GlobalPeers &&
-		a.P2P == b.P2P
-}
-
 // isResponsibleSender reports whether senderId is in spaceId's
 // nodeconf-resolved responsible-node set. No NodeIdsFn wired ⇒ true
 // (test-friendly default).
@@ -642,15 +659,18 @@ func (s *Service) totalFor(spaceId string) int {
 // Priority:
 //   - network refuses this client     → Error
 //   - no node and no direct peer live → Offline
+//   - sync grant required             → PlanRequired
 //   - pending > 0                     → Syncing
 //   - LastSyncedAt set                → Synced
 //   - default                         → Unknown (nothing confirmed yet)
-func computeRollup(s space.SpaceSyncStatus, pending int, incompatible bool) space.SyncState {
+func computeRollup(s space.SpaceSyncStatus, pending int, incompatible, planRequired bool) space.SyncState {
 	switch {
 	case incompatible:
 		return space.SyncStateError
 	case s.NetworkPeers+s.LocalPeers+s.GlobalPeers == 0:
 		return space.SyncStateOffline
+	case planRequired:
+		return space.SyncStatePlanRequired
 	case pending > 0:
 		return space.SyncStateSyncing
 	case !s.LastSyncedAt.IsZero():
@@ -658,4 +678,28 @@ func computeRollup(s space.SpaceSyncStatus, pending int, incompatible bool) spac
 	default:
 		return space.SyncStateUnknown
 	}
+}
+
+// presenceEqual reports whether a and b carry the same presence slice:
+// peer counts, P2P state, compatibility verdict, and grant state.
+func presenceEqual(a, b space.SpaceSyncStatus) bool {
+	return a.NetworkPeers == b.NetworkPeers && a.LocalPeers == b.LocalPeers &&
+		a.GlobalPeers == b.GlobalPeers && a.P2P == b.P2P &&
+		(a.State == space.SyncStateError) == (b.State == space.SyncStateError) &&
+		(a.State == space.SyncStatePlanRequired) == (b.State == space.SyncStatePlanRequired)
+}
+
+// rollupsEqual reports whether two SpaceSyncStatus values would
+// project to the same wire event. Excludes LastSyncedAt — that's a
+// continuously-moving timestamp that would force a dispatch on every
+// HeadsApply even when nothing else changed.
+func rollupsEqual(a, b space.SpaceSyncStatus) bool {
+	return a.SpaceId == b.SpaceId &&
+		a.State == b.State &&
+		a.Synced == b.Synced &&
+		a.Total == b.Total &&
+		a.NetworkPeers == b.NetworkPeers &&
+		a.LocalPeers == b.LocalPeers &&
+		a.GlobalPeers == b.GlobalPeers &&
+		a.P2P == b.P2P
 }

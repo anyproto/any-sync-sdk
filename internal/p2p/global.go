@@ -706,6 +706,7 @@ func (g *Global) recompute(peerIds ...string) {
 		if len(spaceIds) == 0 && !isSibling {
 			g.store.RemoveGlobalPeer(peerId)
 			g.store.RemoveAccountPeer(peerId)
+			g.store.SetOwnPeer(peerId, false)
 			g.book.ClearTicket(peerId)
 			g.conn.forget(peerId)
 			if len(g.store.Sources(peerId)) == 0 && g.status.Tier(peerId) == TierDisabled {
@@ -729,6 +730,7 @@ func (g *Global) recompute(peerIds ...string) {
 		} else {
 			g.store.RemoveAccountPeer(peerId)
 		}
+		g.store.SetOwnPeer(peerId, isSibling || (g.selfIdentity != "" && latest.identity == g.selfIdentity))
 	}
 	g.conn.wakeUp()
 }

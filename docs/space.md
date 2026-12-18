@@ -105,7 +105,40 @@ type AclSpaceClient interface {
   `DeclineRequest`, `CancelJoinRequest`), membership (`AddAccounts`,
   `RemoveAccounts`, `ChangePermissions`, `OwnershipChange`,
   `RequestSelfRemove`, `StopSharing`) and guest access
-  (`CreateGuestKey`, `RevokeGuestKey`).
+  (`CreateGuestKey`, `RevokeGuestKey`). An organization and its spaces
+  have no guest role: there the calls that name it return
+  `ErrNoGuestRole` (docs/child-spaces.md § Members of a child).
+  `RotationPending` reads the state a removal without a read key change
+  leaves (docs/child-spaces.md).
+- **The caller's deadline on a sharing call.** `CreateInvite`,
+  `AddAccounts` and `CreateGuestKey` wait for the first push of a space
+  the coordinator does not know yet, and return `ErrSpaceUnknown` when
+  it does not land in time or the caller's context ends first; nothing
+  is published then. A context that ended before the call returns its
+  error, whatever the caller's role, and nothing is published. The
+  context bounds that wait and nothing after it:
+  the caller's deadline does not cut the call once the wait is over.
+  The requests that follow have one minute in all and end when the SDK
+  closes; each request that publishes has 30 seconds of it at most. A
+  record whose publish was answered gets its key stored and its
+  accounts queued for notification whatever is left of that time. A
+  call that runs out of either limit, or that the close ends, fails
+  with the context's error, and a record that landed with its answer
+  lost then stands without its key or its notifications: an invite with
+  a token nobody holds, for which the next `CreateInvite` returns
+  `ErrDuplicateInvite` until it is revoked, or an added account that is
+  a member and was not notified.
+- **A repeated direct add.** `AddAccounts` that names an account with a
+  permission in the space returns `ErrAlreadyMember`: no ACL record is
+  sent, the space is not made shareable, nobody of the batch is added,
+  and no member is notified again. Only this device's copy of the ACL
+  is checked: an account another device added, whose record has not
+  arrived here, is refused by the network as an add built on a stale
+  head, not as `ErrAlreadyMember`. A batch that names one account twice
+  is refused before anything is sent too, with `ErrDuplicateAccounts`:
+  the error is `ErrAlreadyMember` only when one of the accounts is a
+  member. An `ErrAlreadyMember` of `AddAccounts` carries
+  `ErrDuplicateAccounts` too: match it first.
 - **Invite format.** SDK-defined: one base58 token carrying the space
   id, the invite private key minted by any-sync's `BuildInvite`, and the
   kind (member request-to-join, or guest). Not compatible with
@@ -139,7 +172,7 @@ client (no storage, no pull).
 | `joining`             | `StatusJoining` | `Join`: request posted, or already on the chain (the joining client dedupes a repeat request from the same identity) |
 | `active`              | `StatusActive`  | the device whose waiter observes the acceptance, after its own load succeeds; other devices converge and load lazily |
 | `joinEnded`           | `StatusDeleted` | a waiter observing the owner's decline (any device holding a head), or `CancelJoin` (any device). Non-terminal and classified as deleted: `Get` refuses it, `Subscribe` emits `Removed`, `Join` revives it, a direct add (`AddAccounts`) registers over it as `invitePending` (docs/direct-add-invites.md) |
-| `deleted`             | `StatusDeleted` | `Delete`; terminal |
+| `deleted`             | `StatusDeleted` | `Delete`, or the reconciler for a space the network deleted. Only `Join` leaves it, to `joining` (§ Re-join below) |
 
 **Waiters.** The join controller runs one any-sync ACL waiter per joining
 row on every device. A waiter reports acceptance whenever the ACL grants
@@ -182,9 +215,24 @@ it first, or another device withdrew), one snapshot decides:
 - chain unreadable → the transport error; row untouched.
 
 **`Delete` on a joining row is a withdrawal**, routed through
-`CancelJoin`. A tombstone would leave the request on the chain, and the
-terminal `deleted` would make the space unjoinable for the account. If
-the owner accepted meanwhile, the delete proceeds as for a member.
+`CancelJoin`. A tombstone would leave the request on the chain. If the
+owner accepted meanwhile, the delete proceeds as for a member.
+
+**Re-join after `Delete`.** `Join` with a valid invite revives the
+deleted row of a regular space, on every device of the account:
+
+- still a member (`Delete` writes nothing to the ACL) → the row turns
+  `joining` and the space loads; no request, nothing to approve;
+- removed by the owner → an ordinary join request;
+- the account owns the space → `ErrSpaceDeleted`: the owner's delete is
+  the network's to finish;
+- the invite is gone or the network has deleted the space → the error of
+  the network; the row stays deleted.
+
+1-1 and guest rows come back through `OneToOne` and `JoinGuest`, derived
+spaces are never shared. A device on an SDK without this rule drops the
+revive and keeps the row deleted, also after it updates; a `Join` there
+writes a new one, which every device takes.
 
 **Heals.**
 
@@ -201,16 +249,19 @@ the owner accepted meanwhile, the delete proceeds as for a member.
   joining rows only: a direct add or a 1-1 moves to active through its
   own accept.
 
-**No handler transition rules for join values.** The space-index handler
-sees the local pre-op state at arrival and the CRDT is per-path LWW, so a
-"refuse X after Y" rule would diverge across devices. Only the monotone
-terminal `deleted` is enforced, and it covers `joining` / `joinEnded`.
+**One handler transition rule.** The space-index handler sees the local
+pre-op state at arrival and the CRDT is per-path LWW, so a "refuse X
+after Y" rule can diverge across devices. The one rule is that `deleted`
+yields only to `joining`. A repeated `deleted` lands too: its version has
+to outrank an older concurrent re-join on every device.
 
-**Known limit.** The terminal `deleted` rule is checked against local
-pre-op state at arrival, while the value is per-path LWW. A `Delete`
-racing a synced `active` flip (join acceptance, `AcceptInvite`,
-`JoinGuest`, a 1-1 accept) can converge to `active` on one device and
-`deleted` on another. Carrying the tombstone on its own set-once field
+**Known limit.** The `deleted` rule is checked against local pre-op
+state at arrival, while the value is per-path LWW. A `Delete`
+racing a synced `active` flip (join acceptance, the load of a re-joined
+space, `AcceptInvite`, `JoinGuest`, a 1-1 accept) or the end of a join
+can converge to that status on one device and `deleted` on another. A
+re-join is open to this from the moment its `joining` reaches the
+deleting device until the load ends. Carrying the tombstone on its own set-once field
 would make it order-independent.
 
 **Legacy rows.** Device-local join markers in `localStatus` (`joining`;
@@ -248,7 +299,8 @@ local half and a deferred network half.
 2. Offloads all local state immediately: closes the per-space watchers
    and Store, evicts the any-sync space, drops every SDK CRDT collection
    for the space, removes the any-sync per-space DB file, and GCs the
-   account-values carrier. Disk is reclaimed even offline.
+   account-values carrier (kept for a space the account can join again).
+   Disk is reclaimed even offline.
 3. Kicks the background deletion reconciler, which sends the signed
    `coordinator.SpaceDelete` when online. Owner-only: the coordinator
    rejects non-owners, so deleting a space you don't own only offloads
@@ -257,7 +309,8 @@ local half and a deferred network half.
 The reconciler also polls the coordinator (`StatusCheckMany`); a space it
 reports gone (deleted on another device, or the owner deleted a space you
 joined) is marked `deleted` and offloaded. The row is never physically
-removed: it stays in `List` with `StatusDeleted`. A space the
+removed: it stays in `List` with `StatusDeleted` until a re-join
+(§ Join lifecycle). A space the
 coordinator holds in pending deletion is not "gone": that deletion can
 be reverted, so the local copy stays until the coordinator reports the
 space deleted. A coordinator `NotExists` is not "gone" either: the
@@ -265,6 +318,24 @@ coordinator registers a space on its first push and never purges a
 registered record, so `NotExists` means the space was never registered
 (its first push has not landed, it was deleted before it could push, or
 the push was refused) and the row is left alone.
+
+**Organizations and child spaces.** An organization (`Create` with
+`space.SpaceTypeOrganization`) is a space under which child spaces are
+created (`CreateChild`). The two types, creation, a child the
+coordinator refuses, the calls of the parent's Admins and Owner and the
+deletion of a parent are in docs/child-spaces.md. `Delete` of an
+organization the account owns, or whose owner this device does not know
+(its row shows no role, on a device that never loaded it), is not
+offline-first: the row is deleted only after an answer of the
+coordinator that settles the delete. So is `Delete` of a space the
+account owns whose row has no type yet: it can be an organization.
+`ErrSpaceHasChildren` while a child is left, `ErrOffline` when the
+coordinator gives no such answer. The call writes nothing on this
+device in either case. After `ErrOffline` what the network holds is not
+known: a delete the coordinator took whose answer was lost is pending
+there, and is completed by a repeated `Delete`, or by the reconciler
+once the coordinator reports the space deleted (docs/child-spaces.md
+§ Deleting a parent).
 
 **1-1 and guest spaces** delete locally only. `Delete` writes a synced,
 non-terminal marker (`oneToOneDeleted` / `guestDeleted`) and offloads;
@@ -484,25 +555,38 @@ cross-space transactions).
 
 - The on-wire `header.SpaceType` is gated by the any-sync coordinator
   (`spacestatus/changeverifier.go`). Accepted: the `any` product's
-  `any.space`, `any.techspace`, `any.onetoone` (all require
-  `fileprotoVersion=2` in the header) and anytype's `anytype.space`,
+  `any.space`, `any.organization`, `any.organization.space`,
+  `any.techspace`, `any.onetoone` (all require `fileprotoVersion=2` in
+  the header) and anytype's `anytype.space`,
   `anytype.techspace`, `anytype.chatspace`, `anytype.onetoone`. Anything
   else fails periodic headsync with `unknown space type: <value>`, and
   because the type is content-addressed into the immutable header, a
   rejected value breaks the space permanently.
-- The SDK mints only `any.*`, all with fileproto v2: created and derived
-  spaces use `any.space` (`space.SpaceTypeAny`, the only non-empty value
-  `CreateRequest.SpaceType` accepts), the tech space `any.techspace`, 1-1s
-  `any.onetoone` (`space.SpaceTypeOneToOne`). `anytype.*` spaces belong
-  to anytype-heart clients; the SDK can join or track them but never
-  creates them.
+- The SDK mints only `any.*`, all with fileproto v2:
+  - `any.space` (`space.SpaceTypeAny`): `Create`, also for an empty
+    `CreateRequest.SpaceType`, and `Derive`;
+  - `any.organization` (`space.SpaceTypeOrganization`): `Create` with
+    that `CreateRequest.SpaceType`. An organization has child spaces;
+  - `any.organization.space` (`space.SpaceTypeOrganizationSpace`):
+    `CreateChild` only. `Create` refuses it with `ErrBadSpaceType`;
+  - `any.techspace`: the tech space;
+  - `any.onetoone` (`space.SpaceTypeOneToOne`): 1-1 spaces.
+
+  `anytype.*` spaces belong to anytype-heart clients; the SDK can join
+  or track them but never creates them.
+- A header's type and its parent agree: a space of type
+  `any.organization.space` names its organization, and no other type
+  names a parent (docs/child-spaces.md).
+- Read `SpaceInfo.Type` to tell an organization or one of its spaces:
+  `SpaceInfo.SpaceType` is the header type only on a created space, and
+  on a derived space a free-text tag the application chooses.
 - The 1-1 type feeds the symmetric derived 1-1 id, so an any↔anytype 1-1
   is structurally impossible.
 - What an account uses a space for is not a space type. It is
   `AnySpaceType`, a value on the account's own tech-space row
-  (`tech-space.md` § Space Index): given at `Create` or once by
-  `Spaces().SetAnySpaceType`, synced across the account's devices,
-  absent from the header and from the space.
+  (`tech-space.md` § Space Index): given at `Create` or `CreateChild`,
+  or once by `Spaces().SetAnySpaceType`, synced across the account's
+  devices, absent from the header and from the space.
 - Rows registered before the header is readable (join, track, invite
   pending) carry an empty `type`, filled once from the header on first
   load.

@@ -7,12 +7,13 @@ import "time"
 //
 // Rollup priority (highest match wins, see Service.Status):
 //
-//  1. Error   — the network refuses this client's protocol version
-//  2. Offline — no responsible node and no direct peer connected
-//  3. Syncing — at least one tracked tree has pending heads
-//  4. Synced  — a responsible node or direct peer confirmed heads of
+//  1. Error        — the network refuses this client's protocol version
+//  2. Offline      — no responsible node and no direct peer connected
+//  3. PlanRequired — network writes require a sync grant the account lacks
+//  4. Syncing      — at least one tracked tree has pending heads
+//  5. Synced       — a responsible node or direct peer confirmed heads of
 //     this space in this run and nothing is pending
-//  5. Unknown — a peer is connected but none has confirmed yet
+//  6. Unknown      — a peer is connected but none has confirmed yet
 //
 // A space this device does not track reads Unknown whatever the
 // presence.
@@ -24,6 +25,7 @@ const (
 	SyncStateSyncing
 	SyncStateSynced
 	SyncStateError
+	SyncStatePlanRequired
 )
 
 // String returns a stable lowercase token for logging / wire mapping.
@@ -37,6 +39,8 @@ func (s SyncState) String() string {
 		return "synced"
 	case SyncStateError:
 		return "error"
+	case SyncStatePlanRequired:
+		return "plan_required"
 	default:
 		return "unknown"
 	}

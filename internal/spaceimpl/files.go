@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/ipfs/go-cid"
 	"go.uber.org/zap"
 
@@ -450,15 +451,24 @@ func (f *filesAPI) SubscribeStatus(cb func(space.FileStatus)) (unsubscribe func(
 // Stats aggregates this space's durability counts. See space.Files.
 func (f *filesAPI) Stats(ctx context.Context) (space.FileStats, error) {
 	var stats space.FileStats
+	canWriteSpace := f.s.canWrite(ctx)
+	canWriteFile := f.s.app.CanWrite(authproto.Permission_FileWrite, f.s.id)
 	limited := map[string]bool{}
+	planReq := map[string]bool{}
 	if q := f.s.parent.fqueue; q != nil {
 		jobs, err := q.ListSpace(ctx, f.s.id)
 		if err != nil {
 			return space.FileStats{}, err
 		}
 		for _, j := range jobs {
-			if j.Kind == status.KindDurable && j.Limited {
+			if j.Kind != status.KindDurable {
+				continue
+			}
+			switch {
+			case j.Limited:
 				limited[j.FileId] = true
+			case canWriteSpace && (j.PlanRequired || !canWriteFile):
+				planReq[j.FileId] = true
 			}
 		}
 	}
@@ -477,6 +487,8 @@ func (f *filesAPI) Stats(ctx context.Context) (space.FileStats, error) {
 			switch {
 			case row.RootCid == "" || row.NetworkSign != "":
 				stats.Durable++
+			case planReq[row.FileId]:
+				stats.PlanRequired++
 			case limited[row.FileId]:
 				stats.Limited++
 			default:
@@ -515,14 +527,19 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	if err != nil {
 		return err
 	}
-	kickedDurable, err := q.KickJob(ctx, status.KindDurable, f.s.id, fileId)
-	if err != nil {
-		return err
+	canWrite := f.s.canWrite(ctx)
+	var kickedDurable bool
+	if canWrite {
+		f.s.parent.app.RefreshAuthOnManualAction(authproto.Permission_FileWrite, f.s.id)
+		kickedDurable, err = q.KickJob(ctx, status.KindDurable, f.s.id, fileId)
+		if err != nil {
+			return err
+		}
 	}
 	if _, err = q.KickJob(ctx, status.KindPin, f.s.id, fileId); err != nil {
 		return err
 	}
-	if kickedDurable || row.Inline() || row.NetworkSign != "" {
+	if kickedDurable || row.Inline() || row.NetworkSign != "" || !canWrite {
 		return nil
 	}
 	// Unsigned with no pending job (e.g. the row predates the queue or
@@ -533,7 +550,7 @@ func (f *filesAPI) Retry(ctx context.Context, fileId string) error {
 	}
 	info, err := f.s.parent.filesStore().Info(ctx, f.s.id, root)
 	if err != nil || info.State != filestore.StateComplete {
-		return nil // nothing local to upload; SYN-24 P2P may change this
+		return nil // nothing local to upload
 	}
 	return q.Enqueue(ctx, status.KindDurable, f.s.id, fileId)
 }

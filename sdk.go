@@ -15,6 +15,9 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/app/logger"
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
 	"github.com/anyproto/any-sync/identityrepo/identityrepoproto"
 	"github.com/anyproto/any-sync/net/pool"
@@ -32,6 +35,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/files/upload"
+	"github.com/anyproto/any-sync-sdk/internal/grantsync"
 	"github.com/anyproto/any-sync-sdk/internal/pushclient"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
 	"github.com/anyproto/any-sync-sdk/internal/readsync"
@@ -58,6 +62,7 @@ type SDK struct {
 	filesQueue *status.Queue
 	filesGC    *gc.Service
 	readSync   *readsync.Service
+	grantSync  *grantsync.Service
 	// stopIndexWatch stops the tech-space index watcher that kicks the
 	// join controller on every index change and, with p2p on, LAN
 	// re-handshakes and the index follower when the known-space set
@@ -98,6 +103,14 @@ func (s *SDK) markCaughtUp(spaceId string) {
 		s.caughtUp = map[string]struct{}{}
 	}
 	s.caughtUp[spaceId] = struct{}{}
+	s.caughtUpMu.Unlock()
+}
+
+// unmarkCaughtUp takes an offloaded spaceId off the allowlist: joined
+// again in this session, it is pulled, not caught up.
+func (s *SDK) unmarkCaughtUp(spaceId string) {
+	s.caughtUpMu.Lock()
+	delete(s.caughtUp, spaceId)
 	s.caughtUpMu.Unlock()
 }
 
@@ -279,6 +292,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		return nil, fmt.Errorf("anysyncsdk: open files store: %w", err)
 	}
 	filesBroker := broker.New(app.Pool(), app.FileV2Peers, app.NetworkId(), app.FileNetworkId)
+	filesBroker.SetOnWriteDenied(func(peerId, spaceId string) {
+		app.WriteDenied(peerId, authproto.Permission_FileWrite, spaceId)
+	})
 	baseURL := fetch.NewBaseURL(filesStore, app.NetworkId(), cfg.Files.PublicReadBaseUrl,
 		func(ctx context.Context) (string, error) {
 			info, err := filesBroker.Info(ctx)
@@ -298,6 +314,11 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		_ = db.Close()
 		return nil, fmt.Errorf("anysyncsdk: open files queue: %w", err)
 	}
+	canWriteFile := func(spaceId string) bool {
+		return app.CanWrite(authproto.Permission_FileWrite, spaceId)
+	}
+	filesQueue.SetCanWriteFn(canWriteFile)
+	filesUpload.SetCanWriteFn(canWriteFile)
 	filesUpload.SetQueue(filesQueue)
 	filesFetch := fetch.New(filesStore, baseURL)
 	// P2P files: serve our stored CAR objects to LAN peers and
@@ -385,11 +406,40 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		}
 		return key
 	})
+	app.SyncStatus().SetCanWriteFn(func(spaceId string) bool {
+		if app.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+			return true
+		}
+		if spaceId == tsp.SpaceId() {
+			return false
+		}
+		rec, hasRec := tsp.Get(context.Background(), spaceId)
+		if hasRec && rec.GuestKey != "" {
+			return true
+		}
+		if h, ok := app.PeekSpace(spaceId); ok {
+			if acl := h.Inner().Acl(); acl != nil {
+				acl.RLock()
+				state := acl.AclState()
+				perms := state.Permissions(state.Identity())
+				acl.RUnlock()
+				return perms == list.AclPermissionsReader || perms == list.AclPermissionsGuest
+			}
+		}
+		return hasRec && (rec.OwnRole == space.PermissionReader || rec.OwnRole == space.PermissionGuest)
+	})
 	// Start the background workers only after the last fallible Open
 	// step — a failed Open must not leak goroutines polling a closed DB.
+	account := newAccountImpl(app, tsp, spaces, filesBroker, filesStore)
+	app.SetOnAuthWake(func() {
+		spaces.WakePlanRequiredRotations()
+		filesQueue.WakePlanRequired(func(spaceId string) bool {
+			return app.CanWrite(authproto.Permission_FileWrite, spaceId)
+		})
+		account.noteGrantChange()
+	})
 	filesQueue.Run()
 	filesGC.Run(cfg.Files.GCInterval)
-	account := newAccountImpl(app, tsp, spaces, filesBroker, filesStore)
 
 	// Headless: skip the account-facing boot work below — profile
 	// republish, the 1-1 inbox, identity resolution, pending-join
@@ -442,6 +492,21 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	)
 	app.OnKeyValues(tsp.SpaceId(), readSync.OnKeyValues)
 	spaces.SetReadSync(readSync)
+
+	// Grant hint: tell the account's other devices about a new sync
+	// receipt through the tech-space key-value store, and ask for one
+	// when theirs gives other rights. A headless tech space is local-only,
+	// so the hint is wired here only.
+	grantSync := grantsync.New(grantsync.Deps{
+		Auth: app,
+		KVStore: func(ctx context.Context) (keyvaluestorage.Storage, error) {
+			return app.KeyValueStore(ctx, tsp.SpaceId())
+		},
+		OnKeyValues: func(h grantsync.KeyValueHandler) func() {
+			return app.OnKeyValues(tsp.SpaceId(), h)
+		},
+		SelfPeerId: app.AccountKeys().PeerKey.GetPublic().PeerId(),
+	}, grantsync.Config{})
 	// The deletion reconciler's first pass reads the space index and
 	// prunes removed spaces' read frontiers, so it starts once the tech
 	// space is open, the orphan sweep has run and read sync is wired.
@@ -475,12 +540,14 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		filesQueue: filesQueue,
 		filesGC:    filesGC,
 		readSync:   readSync,
+		grantSync:  grantSync,
 		indexGrew:  make(chan struct{}, 1),
 	}
 	sdk.registerIndexWatch()
 	// Born-clean: a space created or derived this session enters the
 	// watermark allowlist directly — see SDK.caughtUp.
 	spaces.SetOnSpaceBorn(sdk.markCaughtUp)
+	spaces.SetOnSpaceOffloaded(sdk.unmarkCaughtUp)
 
 	// Open is done — local reads are safe from here. The account-facing
 	// boot work (profile republish, eager space loading + offline
@@ -653,7 +720,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// the node rejects with "space is deleted". If local storage
 		// still lingers (e.g. an offload that was interrupted, or one
 		// re-created by a previous build that eager-loaded tombstones),
-		// reclaim it now — OffloadSpace is idempotent and best-effort.
+		// reclaim it now — OffloadDeleted is idempotent and best-effort.
 		// Includes the 1-1 synced offload marker (oneToOneDeleted) — a
 		// deleted 1-1 must be offloaded, not eager-loaded, on every device.
 		// An ended join is skipped but its storage is kept: storage under
@@ -663,7 +730,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// offloading here would discard a member's local copy.
 		if rec.IsDeleted() {
 			if s.app.SpaceExists(rec.Id) && !rec.JoinEnded() {
-				_ = s.spaces.OffloadSpace(ctx, rec.Id)
+				_ = s.spaces.OffloadDeleted(ctx, rec.Id)
 			}
 			continue
 		}
@@ -703,6 +770,10 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// anything the forward catch-up or a lazy Get re-materialized.
 		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)),
 			zap.String("spaceId", rec.Id))
+		// Start the ACL mirror watcher for every eager-loaded space so
+		// OwnRole, push keys, write gate, and any pending child key
+		// rotation stay current before the application's first Get.
+		s.spaces.StartAclMirror(ctx, rec.Id)
 	}
 
 	// Replay published read frontiers through the idempotent merge —
@@ -857,8 +928,14 @@ func (s *SDK) Close() error {
 	if s.account != nil {
 		s.account.close()
 	}
+	if s.app != nil {
+		s.app.StopAuthObserver()
+	}
 	if s.readSync != nil {
 		s.readSync.Close()
+	}
+	if s.grantSync != nil {
+		s.grantSync.Close()
 	}
 	if s.filesGC != nil {
 		s.filesGC.Close()
@@ -1104,7 +1181,8 @@ type AccountAPI interface {
 	OpenIcon(ctx context.Context) (space.FileReader, error)
 
 	// Limits returns what the network grants the account: the
-	// file-storage pool with its usage, and the shared-spaces limit.
+	// file-storage pool with its usage, the shared-spaces limit and the
+	// child-spaces limit.
 	// Each part is asked from the network, no more often than every
 	// ten seconds, and kept on the device. A call waits for the
 	// network no longer than five seconds, and not at all while the
@@ -1160,6 +1238,12 @@ type AccountAPI interface {
 	// SubscribeDeletion report what the network holds. Requests and
 	// reverts run one at a time; one that waits for its turn longer
 	// than thirty seconds fails the same way.
+	//
+	// space.ErrSpaceHasChildren: the coordinator refuses the request
+	// while a space the account owns holds a child space of another
+	// account, and changes nothing. Delete those children
+	// (Spaces().DeleteChild) or hand their organizations to another
+	// owner first, then ask again.
 	RequestDeletion(ctx context.Context) (space.AccountDeletion, error)
 
 	// RevertDeletion cancels a pending deletion: the account's spaces
@@ -1179,6 +1263,28 @@ type AccountAPI interface {
 	// back later deliveries. Close does not wait for a cb that is
 	// running, so a cb may itself close the SDK.
 	SubscribeDeletion(cb func(space.AccountDeletion)) (cancel func())
+
+	// Grants returns the account's current sync grant state. Never waits
+	// on the network: reflects what the device-local receipt client holds.
+	Grants() space.GrantState
+
+	// CanWrite reports whether writes with perm to spaceId are currently
+	// permitted by the account's sync grants. An empty spaceId checks
+	// account-wide grants.
+	CanWrite(perm space.GrantPerm, spaceId string) bool
+
+	// SubscribeGrants delivers the latest sync grant state on changes;
+	// rapid changes may coalesce. Ordered and delivered from a single
+	// goroutine; Close does not join a running callback, so cb may close
+	// the SDK.
+	SubscribeGrants(cb func(space.GrantState)) (cancel func())
+
+	// RefreshGrants asks the coordinator for a fresh sync receipt now.
+	RefreshGrants()
+
+	// ExpectGrants fetches a sync receipt now and polls for newly issued
+	// grants after a purchase.
+	ExpectGrants()
 }
 
 // accountImpl exposes the account-level surface. Id() returns the
@@ -1192,12 +1298,14 @@ type accountImpl struct {
 	tsp    *techspace.Service
 	spaces *spaceimpl.Service
 	// limits is the network side of Limits; limitsKV keeps its answers.
-	limits             limitsSource
-	limitsKV           limitsKV
-	storageLimits      limitsPart[space.StorageLimits]
-	sharedSpacesLimits limitsPart[space.SharedSpacesLimits]
+	limits        limitsSource
+	limitsKV      limitsKV
+	storageLimits limitsPart[space.StorageLimits]
+	spacesLimits  limitsPart[spacesLimits]
 	// deletion keeps the account's deletion state on the network.
 	deletion deletionState
+	// grants dispatches sync grant state changes to subscribers.
+	grants grantsState
 	// pushMu serializes each local-profile-read/write → IdentityRepoPut
 	// sequence. The boot republish runs on the bootstrap goroutine,
 	// concurrent with user calls; without the lock its in-flight put of
@@ -1243,6 +1351,7 @@ func newAccountImpl(app *anysyncx.App, tsp *techspace.Service, spaces *spaceimpl
 	a.limits = networkLimits{app: app, files: files, spaceId: tsp.SpaceId, account: a.Id}
 	a.initLimits()
 	a.initDeletion(networkDeletion{app: app, spaceId: tsp.SpaceId, account: a.Id}, kv)
+	a.initGrants()
 	return a
 }
 
@@ -1254,8 +1363,9 @@ func (a *accountImpl) close() {
 	a.closeOnce.Do(a.closeCancel)
 	a.stopIconWatch()
 	a.storageLimits.stop()
-	a.sharedSpacesLimits.stop()
+	a.spacesLimits.stop()
 	a.deletion.stop()
+	a.grants.stop()
 	a.wg.Wait()
 }
 
@@ -1552,6 +1662,10 @@ func (a *accountImpl) pushPrepared(ctx context.Context, rec techspace.ProfileRec
 		Data:      payload,
 		Signature: signature,
 	}}); err != nil {
+		if anyauth.IsGrantDenied(err) {
+			a.app.NoteCoordinatorGrantDenied("")
+			return fmt.Errorf("anysyncsdk: publish profile: %w", space.ErrPlanRequired)
+		}
 		return err
 	}
 	if !pending {

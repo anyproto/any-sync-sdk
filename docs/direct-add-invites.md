@@ -37,7 +37,9 @@ Two independent layers, as in the 1-1 design:
 ## Sender-side delivery
 
 `AddAccounts` appends each identity to `FieldInviteNotifyPending`, a
-device-local array on the space row. The invite send-retry loop
+device-local array on the space row, also when the caller's context
+ends after the ACL record is on its way (docs/space.md § ACL). The
+invite send-retry loop
 (`reconcileInviteOutbox`, shared with the 1-1 `toSend` marker) sends and
 clears each entry. A transient failure (offline, coordinator down) keeps
 the entry for the next pass; a permanent failure (undecodable identity)
@@ -57,7 +59,7 @@ devices processes the message, and the row must carry pending to the rest.
 | `inviteDeclined`        | `StatusInviteDeclined` | `DeclineInvite`; sticky, non-terminal: `AcceptInvite` overrides it |
 
 - **No clobbering.** The inbox handler leaves an existing row alone: active
-  membership, a pending join, a sticky decline, a terminal delete, or a
+  membership, a pending join, a sticky decline, a deleted row, or a
   duplicate delivery. The one exception is an ended join. That row records
   "not a member" account-wide, the add just made the account one, and
   nothing else watches the ACL of a space the account never loaded, so the
@@ -86,9 +88,11 @@ devices processes the message, and the row must carry pending to the rest.
 
 ## Caveats
 
-- Re-adding a declined member has no sender-side trigger: the ACL already
-  lists them, so `AddAccounts` fails for them (`ErrDuplicateAccounts` from
-  any-sync). The declined user self-serves with `AcceptInvite`.
+- Re-adding a member has no sender-side trigger: the ACL already lists
+  them, so `AddAccounts` fails for them with `ErrAlreadyMember`, and
+  queues no notification. That holds for a member who declined, and for
+  one whose notification was never queued (docs/space.md § ACL). The
+  declined user self-serves with `AcceptInvite`.
 - The accepting device reports `StatusActive` while content still pulls
   (`inviteLoading` is a device-local detail). The account's other devices
   load the space lazily on `Get`, as for any synced space.

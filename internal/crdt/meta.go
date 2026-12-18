@@ -438,8 +438,7 @@ func QueryChangedObjects(ctx context.Context, coll anystore.Collection, q Change
 
 // MaxObjectApplySeq returns the highest persisted per-object applySeq in spaceId; run BackfillApplySeq first.
 func MaxObjectApplySeq(ctx context.Context, coll anystore.Collection, spaceId string) (uint64, error) {
-	filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
-	iter, err := coll.Find(filter).Sort("-" + metaApplySeqKey).Limit(1).Iter(ctx)
+	iter, err := maxApplySeqQuery(coll, spaceId).Iter(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("crdt: max-applyseq iter: %w", err)
 	}
@@ -455,6 +454,16 @@ func MaxObjectApplySeq(ctx context.Context, coll anystore.Collection, spaceId st
 		return 0, fmt.Errorf("crdt: max-applyseq iter: %w", err)
 	}
 	return 0, nil
+}
+
+// maxApplySeqQuery reads the top of idx__meta_sp_as. The index is sparse, so the
+// planner seeks it only when the filter guarantees both of its fields.
+func maxApplySeqQuery(coll anystore.Collection, spaceId string) anystore.Query {
+	filter := query.And{
+		query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)},
+		query.Key{Path: []string{metaApplySeqKey}, Filter: query.Exists{}},
+	}
+	return coll.Find(filter).Sort("-" + metaApplySeqKey).Limit(1)
 }
 
 var missingApplySeqFilter = query.Key{

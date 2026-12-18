@@ -5,8 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/anyproto/any-sync/commonspace/credentialprovider"
-	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 )
 
@@ -47,11 +46,11 @@ func (a *App) SpaceStatus(ctx context.Context, spaceId string) (*coordinatorprot
 	return st, nil
 }
 
-// SpaceRegister registers a stored space on the coordinator with the
-// push path's SpaceSign, without pushing it to the nodes. A space the
-// coordinator holds as created is a no-op there. Returns
-// ErrSpaceLocalOnly for a local-only space. The header is read from
-// storage: no space load runs.
+// SpaceRegister registers a stored space on the coordinator with
+// SpaceSign directly, without pushing it to the nodes or consulting the
+// sync-write push gate. A space the coordinator holds as created is a
+// no-op there. Returns ErrSpaceLocalOnly for a local-only space. The
+// header is read from storage: no space load runs.
 func (a *App) SpaceRegister(ctx context.Context, spaceId string) error {
 	if a.IsLocalOnly(spaceId) {
 		return fmt.Errorf("%w: %s", ErrSpaceLocalOnly, spaceId)
@@ -67,9 +66,10 @@ func (a *App) SpaceRegister(ctx context.Context, spaceId string) error {
 	if err != nil {
 		return fmt.Errorf("anysyncx: space %s header: %w", spaceId, err)
 	}
-	cred := a.a.MustComponent(credentialprovider.CName).(credentialprovider.CredentialProvider)
-	header := &spacesyncproto.RawSpaceHeaderWithId{RawHeader: state.SpaceHeader, Id: spaceId}
-	if _, err := cred.GetCredential(ctx, header); err != nil {
+	if _, err := a.coord.SpaceSign(ctx, coordinatorclient.SpaceSignPayload{
+		SpaceId:     spaceId,
+		SpaceHeader: state.SpaceHeader,
+	}); err != nil {
 		return fmt.Errorf("anysyncx: SpaceSign %s: %w", spaceId, err)
 	}
 	return nil

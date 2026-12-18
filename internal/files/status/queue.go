@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,7 +24,7 @@ import (
 var log = logger.NewNamed("sdk.files.status")
 
 // QueueCollection persists the pending jobs:
-// {id: "<kind>/<spaceId>/<fileId>", kind, sp, fid, att, next, lastErr, lim}.
+// {id: "<kind>/<spaceId>/<fileId>", kind, sp, fid, att, next, lastErr, lim, plan}.
 const QueueCollection = "files_queue"
 
 // Job kinds.
@@ -45,6 +46,9 @@ type Job struct {
 	// on the slow cadence (headroom appears by quota raise / deletes),
 	// or immediately via Kick.
 	Limited bool
+	// PlanRequired: the last attempt was parked for lack of a file-write
+	// sync grant. Woken immediately when a grant arrives.
+	PlanRequired bool
 }
 
 func (j Job) id() string { return j.Kind + "/" + j.SpaceId + "/" + j.FileId }
@@ -52,6 +56,10 @@ func (j Job) id() string { return j.Kind + "/" + j.SpaceId + "/" + j.FileId }
 // ErrLimited is returned by a Runner to mark a limit refusal (mapped
 // from the broker's per-item outcome).
 var ErrLimited = errors.New("filestatus: storage limit exceeded")
+
+// ErrPlanRequired is returned by a Runner when a file backup cannot
+// proceed for lack of a file-write sync grant.
+var ErrPlanRequired = errors.New("filestatus: sync plan required")
 
 // ErrNoFileNodes is returned by a Runner when the network lists no file
 // nodes (a local-only network): nothing was attempted, so the job waits
@@ -81,6 +89,7 @@ const (
 	baseBackoff    = 30 * time.Second
 	maxBackoff     = 10 * time.Minute
 	limitedBackoff = 10 * time.Minute
+	planReqBackoff = time.Minute
 	noNodesBackoff = time.Minute
 	// pinTimeout bounds one pin attempt; fetched blocks persist, so the
 	// next attempt resumes.
@@ -100,9 +109,23 @@ const (
 var triedJobs = query.Key{Path: []string{fieldLastErr}, Filter: query.NewComp(query.CompOpGt, "")}
 
 type claimedJob struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	job    Job
+	ctx     context.Context
+	cancel  context.CancelFunc
+	job     Job
+	wakeSeq uint64
+}
+
+type jobTrack struct {
+	gen             uint64
+	hasEmitted      bool
+	emittedWritable bool
+	needsWake       bool
+	forceNotify     bool
+}
+
+type notifiedJob struct {
+	job Job
+	gen uint64
 }
 
 // Queue is the persistent work queue. One per SDK.
@@ -117,31 +140,39 @@ type Queue struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu       sync.Mutex
-	running  map[string]context.CancelFunc // job id → cancel of its attempt
-	blocked  map[string]int
-	lastKind string
+	wakeMu          sync.Mutex
+	mu              sync.Mutex
+	running         map[string]context.CancelFunc // job id → cancel of its attempt
+	blocked         map[string]int
+	canWrite        func(spaceId string) bool
+	spaceWritable   map[string]bool
+	spaceGen        map[string]uint64
+	spaceWakeSeq    map[string]uint64
+	spaceClaims     map[string]int
+	jobTracks       map[string]jobTrack
+	nextJobGen      uint64
+	nextSpaceGen    uint64
+	lastKind        string
+	hasDefault      bool
+	defaultWritable bool
 }
 
-// NewQueue opens the queue over the shared files DB. Call Run to start
-// the worker; runner and onChange must be set before Run.
-func NewQueue(ctx context.Context, db anystore.DB, runner Runner, onChange OnChange) (*Queue, error) {
-	coll, err := db.Collection(ctx, QueueCollection)
-	if err != nil {
-		return nil, fmt.Errorf("filestatus: open %s: %w", QueueCollection, err)
+// SetCanWriteFn wires the per-space file-write grant check used to track
+// effective PlanRequired visibility transitions across pending durable jobs.
+func (q *Queue) SetCanWriteFn(fn func(spaceId string) bool) {
+	if q == nil {
+		return
 	}
-	qctx, cancel := context.WithCancel(context.Background())
-	return &Queue{
-		coll:     coll,
-		runner:   runner,
-		onChange: onChange,
-		kick:     make(chan struct{}, 1),
-		slots:    make(chan struct{}, workers),
-		running:  map[string]context.CancelFunc{},
-		blocked:  map[string]int{},
-		ctx:      qctx,
-		cancel:   cancel,
-	}, nil
+	q.mu.Lock()
+	q.canWrite = fn
+	if fn != nil {
+		q.hasDefault = true
+		q.defaultWritable = fn("")
+	} else {
+		q.hasDefault = false
+		q.defaultWritable = true
+	}
+	q.mu.Unlock()
 }
 
 // Run starts the worker loop. Persisted jobs from a previous session
@@ -153,14 +184,45 @@ func (q *Queue) Run() {
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(fieldNext, a.NewNumberFloat64(0))
 		v.Del(fieldAtt)
+		v.Del(fieldPlanReq)
 		return v, true, nil
 	})
+	q.mu.Lock()
 	if _, err := q.coll.Find(triedJobs).Update(q.ctx, mod); err != nil {
 		log.Warn("reset backoff failed", zap.Error(err))
 	}
+	q.seedPersistedDurableTracksLocked()
+	q.mu.Unlock()
 	q.wg.Add(1)
 	go q.loop()
 	q.Kick()
+}
+
+func (q *Queue) seedPersistedDurableTracksLocked() {
+	filter := query.Key{Path: []string{fieldKind}, Filter: query.NewComp(query.CompOpEq, KindDurable)}
+	iter, err := q.coll.Find(filter).Iter(q.ctx)
+	if err != nil {
+		return
+	}
+	defer iter.Close()
+	for iter.Next() {
+		doc, err := iter.Doc()
+		if err != nil {
+			break
+		}
+		job := jobFromValue(doc.Value())
+		if job.Kind != KindDurable {
+			continue
+		}
+		id := job.id()
+		if q.jobTracks[id].hasEmitted {
+			continue
+		}
+		w := q.canWrite == nil || q.canWrite(job.SpaceId)
+		q.setSpaceWritableLocked(job.SpaceId, w)
+		isDue := job.NextAt.Unix() <= 0
+		q.setJobTrackLocked(id, !job.PlanRequired && w, !isDue && !job.Limited && (!w || job.PlanRequired))
+	}
 }
 
 // Close stops the workers and waits for the in-flight jobs.
@@ -216,10 +278,12 @@ func (q *Queue) Enqueue(ctx context.Context, kind, spaceId, fileId string) error
 		v.Set(fieldFile, a.NewString(fileId))
 		v.Set(fieldNext, a.NewNumberFloat64(0)) // due now
 		v.Del(fieldLimited)
+		v.Del(fieldPlanReq)
 		v.Del(fieldLastErr)
+		job = jobFromValue(v)
 		return v, true, nil
 	})
-	if err := q.upsert(ctx, job, mod); err != nil {
+	if err := q.upsert(ctx, &job, mod); err != nil {
 		return err
 	}
 	q.Kick()
@@ -237,27 +301,30 @@ func (q *Queue) EnqueueDelayed(ctx context.Context, kind, spaceId, fileId string
 	if delay < 0 {
 		delay = 0
 	}
-	next := float64(time.Now().Add(delay).Unix())
-	job := Job{Kind: kind, SpaceId: spaceId, FileId: fileId, NextAt: time.Now().Add(delay)}
+	nextAt := time.Now().Add(delay)
+	next := float64(nextAt.Unix())
+	job := Job{Kind: kind, SpaceId: spaceId, FileId: fileId, NextAt: nextAt}
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		// Don't pull an already-due job forward or push it later: only
 		// set NextAt when creating the job. An existing durable job
 		// (e.g. the creator's) keeps its own schedule.
 		if v.Get(fieldKind) != nil {
+			job = jobFromValue(v)
 			return v, false, nil
 		}
 		v.Set(fieldKind, a.NewString(kind))
 		v.Set(fieldSpace, a.NewString(spaceId))
 		v.Set(fieldFile, a.NewString(fileId))
 		v.Set(fieldNext, a.NewNumberFloat64(next))
+		job = jobFromValue(v)
 		return v, true, nil
 	})
-	return q.upsert(ctx, job, mod)
+	return q.upsert(ctx, &job, mod)
 }
 
 // upsert validates the job identity, applies mod, and notifies. Shared
 // by Enqueue / EnqueueDelayed.
-func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error {
+func (q *Queue) upsert(ctx context.Context, job *Job, mod query.ModifyFunc) error {
 	if err := rejectWriteTx(ctx); err != nil {
 		return err
 	}
@@ -267,17 +334,26 @@ func (q *Queue) upsert(ctx context.Context, job Job, mod query.ModifyFunc) error
 	if job.SpaceId == "" || job.FileId == "" {
 		return errors.New("filestatus: spaceId and fileId required")
 	}
+	id := job.id()
 	q.mu.Lock()
 	if q.blocked[job.SpaceId] > 0 {
 		q.mu.Unlock()
 		return ErrSpaceBlocked
 	}
-	_, err := q.coll.UpsertId(ctx, job.id(), mod)
+	_, err := q.coll.UpsertId(ctx, id, mod)
+	if err == nil && job.Kind == KindDurable {
+		writable := q.canWrite == nil || q.canWrite(job.SpaceId)
+		q.setSpaceWritableLocked(job.SpaceId, writable)
+		prevNeed := q.jobTracks[id].needsWake
+		isDue := job.NextAt.Unix() <= 0
+		q.setJobTrackLocked(id, !job.PlanRequired && writable, !isDue && !job.Limited && (!writable || prevNeed))
+	}
+	notifyJob := *job
 	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	q.notify(job, false)
+	q.notify(notifyJob, false)
 	return nil
 }
 
@@ -288,9 +364,12 @@ func (q *Queue) Remove(ctx context.Context, kind, spaceId, fileId string) error 
 		return err
 	}
 	job := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}
+	id := job.id()
 	q.mu.Lock()
-	err := q.coll.DeleteId(ctx, job.id())
-	if cancel := q.running[job.id()]; cancel != nil {
+	err := q.coll.DeleteId(ctx, id)
+	delete(q.jobTracks, id)
+	q.nextJobGen++
+	if cancel := q.running[id]; cancel != nil {
 		cancel()
 	}
 	q.mu.Unlock()
@@ -322,9 +401,12 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 		return false, err
 	}
 	id := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}.id()
+	var updated Job
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(fieldNext, a.NewNumberFloat64(0))
 		v.Del(fieldLimited)
+		v.Del(fieldPlanReq)
+		updated = jobFromValue(v)
 		return v, true, nil
 	})
 	q.mu.Lock()
@@ -333,6 +415,11 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 		return false, ErrSpaceBlocked
 	}
 	_, err := q.coll.UpdateId(ctx, id, mod)
+	if err == nil && kind == KindDurable {
+		writable := q.canWrite == nil || q.canWrite(spaceId)
+		q.setSpaceWritableLocked(spaceId, writable)
+		q.setJobTrackLocked(id, writable, false)
+	}
 	q.mu.Unlock()
 	if err != nil {
 		if errors.Is(err, anystore.ErrDocNotFound) {
@@ -340,8 +427,212 @@ func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool
 		}
 		return false, err
 	}
+	q.notify(updated, false)
 	q.Kick()
 	return true, nil
+}
+
+// WakePlanRequired reconciles pending KindDurable jobs after a grant state
+// change: waking jobs whose space gained writability and notifying status
+// listeners whenever a queued or backed-off job enters or leaves PlanRequired.
+func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
+	if q == nil || q.ctx.Err() != nil {
+		return
+	}
+	q.wakeMu.Lock()
+	defer q.wakeMu.Unlock()
+
+	q.mu.Lock()
+	for sp := range q.spaceWakeSeq {
+		if canWrite == nil || canWrite(sp) {
+			q.spaceWakeSeq[sp]++
+		}
+	}
+	prevGen := maps.Clone(q.spaceGen)
+	defaultWasWritable := !q.hasDefault || q.defaultWritable
+	q.mu.Unlock()
+
+	filter := query.Key{Path: []string{fieldKind}, Filter: query.NewComp(query.CompOpEq, KindDurable)}
+	iter, err := q.coll.Find(filter).Iter(q.ctx)
+	if err != nil {
+		return
+	}
+	var durable []Job
+	for iter.Next() {
+		doc, err := iter.Doc()
+		if err != nil {
+			break
+		}
+		job := jobFromValue(doc.Value())
+		if job.Kind == KindDurable {
+			durable = append(durable, job)
+		}
+	}
+	_ = iter.Close()
+
+	nowDefault := canWrite == nil || canWrite("")
+	if len(durable) == 0 {
+		q.mu.Lock()
+		q.hasDefault = true
+		q.defaultWritable = nowDefault
+		for sp := range q.spaceWritable {
+			if q.spaceGen[sp] == prevGen[sp] {
+				delete(q.spaceWritable, sp)
+			} else {
+				q.spaceWritable[sp] = canWrite == nil || canWrite(sp)
+			}
+		}
+		q.pruneSpaceWakeLocked()
+		q.mu.Unlock()
+		return
+	}
+
+	settleCtx := context.WithoutCancel(q.ctx)
+	nextWritable := make(map[string]bool, len(durable))
+	var notified []notifiedJob
+	kicked := false
+	for _, job := range durable {
+		id := job.id()
+		for {
+			q.mu.Lock()
+			tr := q.jobTracks[id]
+			rowGen := tr.gen
+			wasWritable := defaultWasWritable
+			if tr.hasEmitted {
+				wasWritable = tr.emittedWritable
+			}
+			needsWake := tr.needsWake
+			forceNotify := tr.forceNotify
+			q.mu.Unlock()
+
+			writable := canWrite == nil || canWrite(job.SpaceId)
+
+			q.mu.Lock()
+			if q.jobTracks[id].gen != rowGen {
+				q.mu.Unlock()
+				continue
+			}
+			nextWritable[job.SpaceId] = writable
+			if q.blocked[job.SpaceId] > 0 {
+				q.mu.Unlock()
+				break
+			}
+			curDoc, ferr := q.coll.FindId(settleCtx, id)
+			if ferr != nil {
+				if errors.Is(ferr, anystore.ErrDocNotFound) {
+					delete(q.jobTracks, id)
+				}
+				q.mu.Unlock()
+				break
+			}
+			cur := jobFromValue(curDoc.Value())
+			switch {
+			case writable && !cur.Limited && (cur.PlanRequired || needsWake || !wasWritable || forceNotify):
+				var updated Job
+				mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+					changed := v.GetFloat64(fieldNext) != 0
+					if changed {
+						v.Set(fieldNext, a.NewNumberFloat64(0))
+					}
+					if v.GetBool(fieldPlanReq) {
+						v.Del(fieldPlanReq)
+						changed = true
+					}
+					updated = jobFromValue(v)
+					return v, changed, nil
+				})
+				if _, uerr := q.coll.UpdateId(settleCtx, id, mod); uerr == nil {
+					if q.jobTracks == nil {
+						q.jobTracks = make(map[string]jobTrack)
+					}
+					q.nextJobGen++
+					tr.gen = q.nextJobGen
+					tr.needsWake = false
+					tr.forceNotify = false
+					q.jobTracks[id] = tr
+					notified = append(notified, notifiedJob{job: updated, gen: tr.gen})
+					kicked = true
+				}
+			case !writable:
+				if q.jobTracks == nil {
+					q.jobTracks = make(map[string]jobTrack)
+				}
+				tr.needsWake = !cur.Limited && cur.NextAt.Unix() > 0
+				if !cur.Limited && ((!cur.PlanRequired && wasWritable) || forceNotify) {
+					q.nextJobGen++
+					tr.gen = q.nextJobGen
+					tr.forceNotify = false
+					q.jobTracks[id] = tr
+					notified = append(notified, notifiedJob{job: cur, gen: tr.gen})
+				} else {
+					if !tr.hasEmitted {
+						tr.hasEmitted = true
+						tr.emittedWritable = false
+					}
+					q.jobTracks[id] = tr
+				}
+			default:
+				if !tr.hasEmitted {
+					if q.jobTracks == nil {
+						q.jobTracks = make(map[string]jobTrack)
+					}
+					tr.hasEmitted = true
+					tr.emittedWritable = true
+					q.jobTracks[id] = tr
+				}
+			}
+			q.mu.Unlock()
+			break
+		}
+	}
+
+	q.mu.Lock()
+	q.hasDefault = true
+	q.defaultWritable = nowDefault
+	if q.spaceWritable == nil {
+		q.spaceWritable = make(map[string]bool, len(nextWritable))
+	}
+	maps.Copy(q.spaceWritable, nextWritable)
+	for sp := range q.spaceWritable {
+		if _, seen := nextWritable[sp]; seen {
+			continue
+		}
+		if q.spaceGen[sp] == prevGen[sp] {
+			delete(q.spaceWritable, sp)
+		} else {
+			q.spaceWritable[sp] = canWrite == nil || canWrite(sp)
+		}
+	}
+	q.pruneSpaceWakeLocked()
+	q.mu.Unlock()
+
+	for _, item := range notified {
+		wBefore := canWrite == nil || canWrite(item.job.SpaceId)
+		q.notify(item.job, false)
+		wAfter := canWrite == nil || canWrite(item.job.SpaceId)
+		id := item.job.id()
+		q.mu.Lock()
+		if tr := q.jobTracks[id]; tr.gen == item.gen {
+			if curDoc, ferr := q.coll.FindId(settleCtx, id); ferr == nil {
+				if wBefore != wAfter {
+					tr.hasEmitted = false
+					tr.forceNotify = true
+				} else {
+					cur := jobFromValue(curDoc.Value())
+					tr.hasEmitted = true
+					tr.emittedWritable = !cur.PlanRequired && wBefore
+					tr.forceNotify = false
+				}
+				q.jobTracks[id] = tr
+			} else if errors.Is(ferr, anystore.ErrDocNotFound) {
+				delete(q.jobTracks, id)
+			}
+		}
+		q.mu.Unlock()
+	}
+	if kicked {
+		q.Kick()
+	}
 }
 
 // RemoveSpace drops every pending job of a space (space deletion —
@@ -359,6 +650,13 @@ func (q *Queue) RemoveSpace(ctx context.Context, spaceId string) error {
 			return err
 		}
 	}
+	q.mu.Lock()
+	delete(q.spaceWritable, spaceId)
+	if q.spaceClaims[spaceId] == 0 {
+		delete(q.spaceWakeSeq, spaceId)
+		delete(q.spaceGen, spaceId)
+	}
+	q.mu.Unlock()
 	return nil
 }
 
@@ -421,10 +719,22 @@ func (q *Queue) dispatchDue() {
 		q.wg.Add(1)
 		go func() {
 			defer q.wg.Done()
-			q.runOne(claimed.ctx, claimed.job)
+			q.runOne(claimed)
 			claimed.cancel()
 			q.mu.Lock()
 			delete(q.running, claimed.job.id())
+			if claimed.job.Kind == KindDurable {
+				sp := claimed.job.SpaceId
+				if q.spaceClaims[sp] <= 1 {
+					delete(q.spaceClaims, sp)
+				} else {
+					q.spaceClaims[sp]--
+				}
+				if _, ok := q.spaceWritable[sp]; !ok && q.spaceClaims[sp] == 0 {
+					delete(q.spaceWakeSeq, sp)
+					delete(q.spaceGen, sp)
+				}
+			}
 			q.mu.Unlock()
 			<-q.slots
 			q.Kick()
@@ -452,7 +762,19 @@ func (q *Queue) claimNextDue() (claimedJob, bool) {
 	ctx, cancel := context.WithTimeout(q.ctx, jobTimeout(job.Kind))
 	q.running[job.id()] = cancel
 	q.lastKind = job.Kind
-	return claimedJob{ctx: ctx, cancel: cancel, job: job}, true
+	var wakeSeq uint64
+	if job.Kind == KindDurable {
+		if q.spaceClaims == nil {
+			q.spaceClaims = make(map[string]int)
+		}
+		q.spaceClaims[job.SpaceId]++
+		if q.spaceWakeSeq == nil {
+			q.spaceWakeSeq = make(map[string]uint64)
+		}
+		wakeSeq = q.spaceWakeSeq[job.SpaceId]
+		q.spaceWakeSeq[job.SpaceId] = wakeSeq
+	}
+	return claimedJob{ctx: ctx, cancel: cancel, job: job, wakeSeq: wakeSeq}, true
 }
 
 func (q *Queue) pickDueLocked() (Job, bool) {
@@ -494,7 +816,8 @@ func (q *Queue) pickDueLocked() (Job, bool) {
 	return *pick, true
 }
 
-func (q *Queue) runOne(ctx context.Context, job Job) {
+func (q *Queue) runOne(claimed claimedJob) {
+	ctx, job := claimed.ctx, claimed.job
 	err := q.runner(ctx, job)
 	if err == nil && ctx.Err() != nil {
 		// A nil from a runner whose context ended is not a verdict: a
@@ -511,19 +834,36 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 	// again.
 	settleCtx := context.WithoutCancel(q.ctx)
 	if err == nil {
-		if derr := q.coll.DeleteId(settleCtx, job.id()); derr != nil && !errors.Is(derr, anystore.ErrDocNotFound) {
-			log.Warn("dequeue failed", zap.String("job", job.id()), zap.Error(derr))
+		job.Limited = false
+		job.PlanRequired = false
+		q.mu.Lock()
+		derr := q.coll.DeleteId(settleCtx, job.id())
+		if derr == nil || errors.Is(derr, anystore.ErrDocNotFound) {
+			delete(q.jobTracks, job.id())
+			q.nextJobGen++
+		}
+		q.mu.Unlock()
+		if derr != nil {
+			if !errors.Is(derr, anystore.ErrDocNotFound) {
+				log.Warn("dequeue failed", zap.String("job", job.id()), zap.Error(derr))
+			}
+			return
 		}
 		q.notify(job, true)
 		return
 	}
 	job.LastErr = err.Error()
-	job.Limited = errors.Is(err, ErrLimited)
+	job.PlanRequired = errors.Is(err, ErrPlanRequired)
+	job.Limited = !job.PlanRequired && errors.Is(err, ErrLimited)
 	var delay time.Duration
-	if errors.Is(err, ErrNoFileNodes) {
+	switch {
+	case job.PlanRequired:
+		delay = planReqBackoff
+		log.Debug("job parked: sync plan required", zap.String("job", job.id()))
+	case errors.Is(err, ErrNoFileNodes):
 		delay = noNodesBackoff
 		log.Debug("job parked: no file nodes", zap.String("job", job.id()))
-	} else {
+	default:
 		job.Attempts++
 		delay = baseBackoff << min(job.Attempts-1, 5)
 		if delay > maxBackoff {
@@ -536,6 +876,17 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 			zap.Int("attempts", job.Attempts), zap.Bool("limited", job.Limited), zap.Error(err))
 	}
 	job.NextAt = time.Now().Add(delay)
+	q.mu.Lock()
+	writable := q.canWrite == nil || q.canWrite(job.SpaceId)
+	wokeRace := false
+	if job.PlanRequired &&
+		job.Kind == KindDurable &&
+		q.spaceWakeSeq[job.SpaceId] != claimed.wakeSeq &&
+		writable {
+		wokeRace = true
+		job.PlanRequired = false
+		job.NextAt = time.Unix(0, 0)
+	}
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		v.Set(fieldAtt, a.NewNumberInt(job.Attempts))
 		v.Set(fieldNext, a.NewNumberFloat64(float64(job.NextAt.Unix())))
@@ -545,18 +896,98 @@ func (q *Queue) runOne(ctx context.Context, job Job) {
 		} else {
 			v.Del(fieldLimited)
 		}
+		if job.PlanRequired {
+			v.Set(fieldPlanReq, a.NewTrue())
+		} else {
+			v.Del(fieldPlanReq)
+		}
 		return v, true, nil
 	})
-	if _, uerr := q.coll.UpdateId(settleCtx, job.id(), mod); uerr != nil && !errors.Is(uerr, anystore.ErrDocNotFound) {
-		log.Warn("job update failed", zap.String("job", job.id()), zap.Error(uerr))
+	_, uerr := q.coll.UpdateId(settleCtx, job.id(), mod)
+	if uerr == nil && job.Kind == KindDurable {
+		q.setSpaceWritableLocked(job.SpaceId, writable)
+		needsWake := !wokeRace && (job.PlanRequired || (!job.Limited && !writable))
+		q.setJobTrackLocked(job.id(), !job.PlanRequired && writable, needsWake)
+	}
+	q.mu.Unlock()
+	if uerr != nil {
+		if !errors.Is(uerr, anystore.ErrDocNotFound) {
+			log.Warn("job update failed", zap.String("job", job.id()), zap.Error(uerr))
+		}
+		return
 	}
 	q.notify(job, false)
+}
+
+func (q *Queue) setJobTrackLocked(id string, emittedWritable, needsWake bool) {
+	if q.jobTracks == nil {
+		q.jobTracks = make(map[string]jobTrack)
+	}
+	q.nextJobGen++
+	q.jobTracks[id] = jobTrack{
+		gen:             q.nextJobGen,
+		hasEmitted:      true,
+		emittedWritable: emittedWritable,
+		needsWake:       needsWake,
+	}
+}
+
+func (q *Queue) setSpaceWritableLocked(spaceId string, writable bool) {
+	if q.spaceWritable == nil {
+		q.spaceWritable = make(map[string]bool)
+	}
+	if q.spaceGen == nil {
+		q.spaceGen = make(map[string]uint64)
+	}
+	q.nextSpaceGen++
+	q.spaceGen[spaceId] = q.nextSpaceGen
+	q.spaceWritable[spaceId] = writable
+}
+
+func (q *Queue) pruneSpaceWakeLocked() {
+	for sp := range q.spaceWakeSeq {
+		if _, ok := q.spaceWritable[sp]; !ok && q.spaceClaims[sp] == 0 {
+			delete(q.spaceWakeSeq, sp)
+			delete(q.spaceGen, sp)
+		}
+	}
+	for sp := range q.spaceGen {
+		if _, ok := q.spaceWritable[sp]; !ok && q.spaceClaims[sp] == 0 {
+			delete(q.spaceGen, sp)
+		}
+	}
 }
 
 func (q *Queue) notify(job Job, done bool) {
 	if q.onChange != nil {
 		q.onChange(job, done)
 	}
+}
+
+// NewQueue opens the queue over the shared files DB. Call Run to start
+// the worker; runner and onChange must be set before Run.
+func NewQueue(ctx context.Context, db anystore.DB, runner Runner, onChange OnChange) (*Queue, error) {
+	coll, err := db.Collection(ctx, QueueCollection)
+	if err != nil {
+		return nil, fmt.Errorf("filestatus: open %s: %w", QueueCollection, err)
+	}
+	qctx, cancel := context.WithCancel(context.Background())
+	return &Queue{
+		coll:          coll,
+		runner:        runner,
+		onChange:      onChange,
+		kick:          make(chan struct{}, 1),
+		slots:         make(chan struct{}, workers),
+		running:       map[string]context.CancelFunc{},
+		blocked:       map[string]int{},
+		spaceWritable: map[string]bool{},
+		spaceGen:      map[string]uint64{},
+		spaceWakeSeq:  map[string]uint64{},
+		spaceClaims:   map[string]int{},
+		jobTracks:     map[string]jobTrack{},
+		ctx:           qctx,
+		cancel:        cancel,
+	}, nil
 }
 
 // Row field keys.
@@ -568,17 +999,19 @@ const (
 	fieldNext    = "next"
 	fieldLastErr = "lastErr"
 	fieldLimited = "lim"
+	fieldPlanReq = "plan"
 )
 
 func jobFromValue(v *anyenc.Value) Job {
 	return Job{
-		Kind:     string(v.GetStringBytes(fieldKind)),
-		SpaceId:  string(v.GetStringBytes(fieldSpace)),
-		FileId:   string(v.GetStringBytes(fieldFile)),
-		Attempts: v.GetInt(fieldAtt),
-		NextAt:   time.Unix(int64(v.GetFloat64(fieldNext)), 0),
-		LastErr:  string(v.GetStringBytes(fieldLastErr)),
-		Limited:  v.GetBool(fieldLimited),
+		Kind:         string(v.GetStringBytes(fieldKind)),
+		SpaceId:      string(v.GetStringBytes(fieldSpace)),
+		FileId:       string(v.GetStringBytes(fieldFile)),
+		Attempts:     v.GetInt(fieldAtt),
+		NextAt:       time.Unix(int64(v.GetFloat64(fieldNext)), 0),
+		LastErr:      string(v.GetStringBytes(fieldLastErr)),
+		Limited:      v.GetBool(fieldLimited),
+		PlanRequired: v.GetBool(fieldPlanReq),
 	}
 }
 

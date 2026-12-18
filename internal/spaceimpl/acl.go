@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
+	anyauth "github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/acl/aclclient"
 	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
@@ -39,8 +42,10 @@ func (a *aclAPI) client(ctx context.Context) (aclclient.AclSpaceClient, error) {
 	return handle.Inner().AclClient(), nil
 }
 
-// CreateInvite mints a fresh RequestToJoin invite, replacing any
-// prior invite. Output is a share-friendly base58 token.
+// CreateInvite mints a RequestToJoin invite. ReplaceInvite refuses it
+// with ErrDuplicateInvites while one is active, and revokes the active
+// invites of other types in the same record. Output is a
+// share-friendly base58 token.
 //
 // The space must be registered with the coordinator before any ACL
 // record can be published — otherwise the node returns
@@ -53,16 +58,25 @@ func (a *aclAPI) client(ctx context.Context) (aclclient.AclSpaceClient, error) {
 // custody (synced tech-space row), so every device of the minting
 // account can re-encode the same token — Members.Invites returns it
 // on the matching row. Persist failure fails the call: the ACL invite
-// stands, but an unrecoverable token defeats the contract; re-mint.
+// stands with a token nobody holds, and the next mint is refused as a
+// duplicate until that invite is revoked.
+//
+// The caller's context bounds the wait for the first push only: see
+// afterFirstPush. One that ended before the call returns its error.
 func (a *aclAPI) CreateInvite(ctx context.Context) (_ space.Invite, err error) {
 	defer func() { err = aclFailed(ctx, err) }()
-	if err := ensureShareable(ctx, a.s); err != nil {
-		return space.Invite{}, err
+	if err := ctx.Err(); err != nil {
+		return space.Invite{}, fmt.Errorf("acl: %w", err)
 	}
 	cl, err := a.client(ctx)
 	if err != nil {
 		return space.Invite{}, err
 	}
+	if err := ensureShareable(ctx, a.s); err != nil {
+		return space.Invite{}, err
+	}
+	ctx, done := a.afterFirstPush(ctx)
+	defer done()
 	res, err := cl.ReplaceInvite(ctx, aclclient.InvitePayload{
 		InviteType: aclrecordproto.AclInviteType_RequestToJoin,
 	})
@@ -70,7 +84,7 @@ func (a *aclAPI) CreateInvite(ctx context.Context) (_ space.Invite, err error) {
 		return space.Invite{}, fmt.Errorf("acl: replace invite: %w", err)
 	}
 	if err := addRecordWaitingForLog(ctx, cl, res.InviteRec); err != nil {
-		return space.Invite{}, fmt.Errorf("acl: publish invite: %w", err)
+		return space.Invite{}, fmt.Errorf("acl: publish invite: %w", translateACLError(err))
 	}
 	if err := a.s.persistIssuedKey(ctx, techspace.IssuedKeyMember, res.InviteKey); err != nil {
 		return space.Invite{}, err
@@ -87,22 +101,38 @@ func (a *aclAPI) CreateInvite(ctx context.Context) (_ space.Invite, err error) {
 // found". This is a transient startup race on a freshly-created space,
 // so we retry with a short backoff instead of surfacing it to callers.
 func addRecordWaitingForLog(ctx context.Context, cl aclclient.AclSpaceClient, rec *consensusproto.RawRecord) error {
-	return callWaitingForLog(ctx, func() error { return cl.AddRecord(ctx, rec) })
+	return callWaitingForLog(ctx, func(ctx context.Context) error { return cl.AddRecord(ctx, rec) })
+}
+
+// afterFirstPush returns the context the steps of a sharing call run
+// under once its wait for the first push is over. The caller's context
+// ends that wait and nothing after it. The requests that follow end
+// with the service, and after sharingTimeout; the local write that
+// follows a published record, its key or its notifications, is cut by
+// neither.
+func (a *aclAPI) afterFirstPush(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(sharingTimeout.Load()))
+	stop := context.AfterFunc(a.s.parent.seedCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 // callWaitingForLog runs an ACL publish call with the log-not-ready
 // retry described on addRecordWaitingForLog. call is re-invoked whole on
 // each attempt — for client methods without a build/publish split (e.g.
 // AddAccounts) the record is rebuilt per attempt, which is fine: prior
-// attempts were rejected, so no duplicate can land.
-func callWaitingForLog(ctx context.Context, call func() error) error {
+// attempts were rejected, so no duplicate can land. Each attempt has
+// publishTimeout.
+func callWaitingForLog(ctx context.Context, call func(ctx context.Context) error) error {
 	const (
 		maxAttempts = 35
 		backoff     = time.Second
 	)
 	var lastErr error
 	for i := 0; i < maxAttempts; i++ {
-		if err := call(); err != nil {
+		if err := withPublishTimeout(ctx, call); err != nil {
 			lastErr = err
 			if !isLogNotReady(err) {
 				return err
@@ -135,33 +165,59 @@ func isLogNotReady(err error) bool {
 // the first tick fires immediately, but peer connections may not be
 // established yet, so the first attempt is best-effort).
 //
+// Only the space's Owner makes the call: the coordinator refuses it
+// from any other account, and an account that is not the Owner acts in
+// a space that is shared already, or it would not be a member of it.
+//
 // Idempotent on the coordinator — calling it many times is cheap.
 //
 // Total retry window ≈ 35s — long enough to clear the worst case of
 // peer-connect-then-syncperiod-tick.
+//
+// A child the coordinator refused to sign is on no node: once the
+// coordinator answers that it does not know the space, a refusal its
+// row holds is returned with no further wait. A wait that runs out,
+// or that the caller's context ends, returns space.ErrSpaceUnknown.
 func ensureShareable(ctx context.Context, s *spaceImpl) error {
-	const (
-		maxAttempts = 35
-		backoff     = time.Second
-	)
+	const maxAttempts = 35
+	if !s.localIdentityIsOwner(ctx) {
+		return nil
+	}
+	if !s.app.CanWrite(authproto.Permission_SyncWrite, s.id) {
+		return fmt.Errorf("acl: make shareable: %w", space.ErrPlanRequired)
+	}
 	coord := s.app.Coordinator()
+	// lastErr is the coordinator's last "space not exists".
 	var lastErr error
 	for i := 0; i < maxAttempts; i++ {
 		if err := coord.SpaceMakeShareable(ctx, s.id); err != nil {
-			lastErr = err
+			if anyauth.IsGrantDenied(err) {
+				s.app.NoteCoordinatorGrantDenied(s.id)
+				return fmt.Errorf("acl: make shareable: %w", space.ErrPlanRequired)
+			}
 			if !isSpaceNotPushedYet(err) {
+				if lastErr != nil && ctx.Err() != nil {
+					// The context ended in a request of the wait.
+					return notPushedInTime(ctx.Err())
+				}
 				return fmt.Errorf("acl: make shareable: %w", err)
+			}
+			lastErr = err
+			// Read after the coordinator's answer: the row can still hold
+			// a refusal for a child another device got signed.
+			if refused := s.signRefusal(ctx); refused != nil {
+				return refused
 			}
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(backoff):
+				return notPushedInTime(ctx.Err())
+			case <-time.After(time.Duration(makeShareableBackoff.Load())):
 			}
 			continue
 		}
 		return nil
 	}
-	return fmt.Errorf("acl: make shareable (after %d attempts): %w", maxAttempts, lastErr)
+	return fmt.Errorf("acl: make shareable (after %d attempts): %w: %w", maxAttempts, space.ErrSpaceUnknown, lastErr)
 }
 
 // isSpaceNotPushedYet matches the coordinator's "space not exists"
@@ -185,7 +241,7 @@ func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) (err e
 		return err
 	}
 	if err := cl.RevokeInvite(ctx, inviteRecordId); err != nil {
-		return err
+		return translateACLError(err)
 	}
 	a.clearStaleMemberCustody(ctx)
 	return nil
@@ -198,7 +254,7 @@ func (a *aclAPI) RevokeAllInvites(ctx context.Context) (err error) {
 		return err
 	}
 	if err := cl.RevokeAllInvites(ctx); err != nil {
-		return err
+		return translateACLError(err)
 	}
 	a.clearStaleMemberCustody(ctx)
 	return nil
@@ -236,14 +292,19 @@ func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm
 	if requestRecordId == "" {
 		return errors.New("acl: AcceptRequest: requestRecordId required")
 	}
+	if perm == space.PermissionGuest {
+		if err := a.s.guestRoleRefusal(ctx, "AcceptRequest"); err != nil {
+			return err
+		}
+	}
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
 	}
-	return mapNoSuchRequest(cl.AcceptRequest(ctx, list.RequestAcceptPayload{
+	return translateACLError(mapNoSuchRequest(cl.AcceptRequest(ctx, list.RequestAcceptPayload{
 		RequestRecordId: requestRecordId,
 		Permissions:     toAclPermissions(perm),
-	}))
+	})))
 }
 
 func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) (err error) {
@@ -256,13 +317,18 @@ func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) (err error
 	if err != nil {
 		return err
 	}
-	return mapNoSuchRequest(cl.DeclineRequest(ctx, pk))
+	return translateACLError(mapNoSuchRequest(cl.DeclineRequest(ctx, pk)))
 }
 
 func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) (err error) {
 	defer func() { err = aclFailed(ctx, err) }()
 	if len(changes) == 0 {
 		return errors.New("acl: ChangePermissions: empty changes")
+	}
+	if slices.ContainsFunc(changes, func(ch space.PermissionChange) bool { return ch.Permission == space.PermissionGuest }) {
+		if err := a.s.guestRoleRefusal(ctx, "ChangePermissions"); err != nil {
+			return err
+		}
 	}
 	cl, err := a.client(ctx)
 	if err != nil {
@@ -279,7 +345,7 @@ func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.Permissi
 			Permissions: toAclPermissions(ch.Permission),
 		})
 	}
-	return cl.ChangePermissions(ctx, list.PermissionChangesPayload{Changes: out})
+	return translateACLError(cl.ChangePermissions(ctx, list.PermissionChangesPayload{Changes: out}))
 }
 
 func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) (err error) {
@@ -303,23 +369,33 @@ func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) (err e
 	if err != nil {
 		return err
 	}
-	return cl.RemoveAccounts(ctx, list.AccountRemovePayload{
+	return translateACLError(cl.RemoveAccounts(ctx, list.AccountRemovePayload{
 		Identities: pks,
 		Change:     change,
-	})
+	}))
 }
 
 func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) (err error) {
 	defer func() { err = aclFailed(ctx, err) }()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("acl: %w", err)
+	}
 	if len(accounts) == 0 {
 		return errors.New("acl: AddAccounts: empty accounts")
 	}
+	if slices.ContainsFunc(accounts, func(m space.MemberAdd) bool { return m.Permission == space.PermissionGuest }) {
+		if err := a.s.guestRoleRefusal(ctx, "AddAccounts"); err != nil {
+			return err
+		}
+	}
 	out := make([]list.AccountAdd, 0, len(accounts))
+	named := make(map[string]struct{}, len(accounts))
 	for i, m := range accounts {
 		pk, err := decodeIdentity(m.Identity)
 		if err != nil {
 			return fmt.Errorf("acl: account %d: %w", i, err)
 		}
+		named[pk.Account()] = struct{}{}
 		// Symkey-only metadata: the ACL carries a member's own metadata
 		// symkey (m.Metadata name/icon is no longer written). An owner
 		// adding accounts directly can't produce another account's key,
@@ -337,22 +413,39 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) (e
 		}
 		out = append(out, add)
 	}
-	// Same precondition as CreateInvite: the ACL record is rejected until
-	// the coordinator knows the space ("space not exists" / log not
-	// found), so register it shareable first. Idempotent + retried. It
-	// runs after the identities decode, so a malformed identity leaves
-	// the space unshared.
-	if err := ensureShareable(ctx, a.s); err != nil {
+	member, err := a.holdsMember(ctx, out)
+	if err != nil {
 		return err
+	}
+	if member {
+		return fmt.Errorf("acl: AddAccounts: %w: %w", space.ErrAlreadyMember, space.ErrDuplicateAccounts)
+	}
+	if len(named) != len(out) {
+		return fmt.Errorf("acl: AddAccounts: an account is named twice: %w", space.ErrDuplicateAccounts)
 	}
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
 	}
-	if err := callWaitingForLog(ctx, func() error {
+	// Same precondition as CreateInvite: the ACL record is rejected until
+	// the coordinator knows the space ("space not exists" / log not
+	// found), so register it shareable first. Idempotent + retried. It
+	// runs after the identities decode and the member check, so a
+	// malformed identity, a repeated add and an account named twice
+	// leave the space unshared.
+	if err := ensureShareable(ctx, a.s); err != nil {
+		return err
+	}
+	ctx, done := a.afterFirstPush(ctx)
+	defer done()
+	if err := callWaitingForLog(ctx, func(ctx context.Context) error {
 		return cl.AddAccounts(ctx, list.AccountsAddPayload{Additions: out})
 	}); err != nil {
-		return err
+		// A record that made one of them a member arrived meanwhile.
+		if errors.Is(err, list.ErrDuplicateAccounts) {
+			return fmt.Errorf("acl: AddAccounts: %w: %w", space.ErrAlreadyMember, err)
+		}
+		return translateACLError(err)
 	}
 	// Membership is effective; notify the added accounts via the
 	// coordinator inbox (durable, retried) so the space surfaces on their
@@ -366,6 +459,25 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) (e
 	return nil
 }
 
+// holdsMember reports whether one of accounts holds a permission in
+// this device's copy of the ACL.
+func (a *aclAPI) holdsMember(ctx context.Context, accounts []list.AccountAdd) (bool, error) {
+	handle, err := a.s.app.GetSpace(ctx, a.s.id)
+	if err != nil {
+		return false, fmt.Errorf("acl: load space: %w", err)
+	}
+	acl := handle.Inner().Acl()
+	if acl == nil {
+		return false, errors.New("acl: space has no acl")
+	}
+	acl.RLock()
+	defer acl.RUnlock()
+	state := acl.AclState()
+	return slices.ContainsFunc(accounts, func(acc list.AccountAdd) bool {
+		return !state.Permissions(acc.Identity).NoPermissions()
+	}), nil
+}
+
 func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerPerm space.Permission) (err error) {
 	defer func() { err = aclFailed(ctx, err) }()
 	pk, err := decodeIdentity(newOwner)
@@ -376,7 +488,7 @@ func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerP
 	if err != nil {
 		return err
 	}
-	return cl.OwnershipChange(ctx, pk, toAclPermissions(oldOwnerPerm))
+	return translateACLError(cl.OwnershipChange(ctx, pk, toAclPermissions(oldOwnerPerm)))
 }
 
 func (a *aclAPI) RequestSelfRemove(ctx context.Context) (err error) {
@@ -385,7 +497,7 @@ func (a *aclAPI) RequestSelfRemove(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	return cl.RequestSelfRemove(ctx)
+	return translateACLError(cl.RequestSelfRemove(ctx))
 }
 
 func (a *aclAPI) CancelJoinRequest(ctx context.Context) (err error) {
@@ -394,7 +506,7 @@ func (a *aclAPI) CancelJoinRequest(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	return cl.CancelRequest(ctx)
+	return translateACLError(cl.CancelRequest(ctx))
 }
 
 // requireOwner refuses a caller that is not the space's owner with
@@ -425,8 +537,14 @@ func (a *aclAPI) requireOwner(ctx context.Context, op string) error {
 // an orphaned guest identity would survive every future revocation:
 // RemoveAccounts re-encrypts the rotated key for remaining members,
 // guests included.
+//
+// guestRoleRefusal runs first: a context that ended before the call
+// returns its error, and a space with no guest role is refused.
 func (a *aclAPI) CreateGuestKey(ctx context.Context) (_ space.Invite, err error) {
 	defer func() { err = aclFailed(ctx, err) }()
+	if err := a.s.guestRoleRefusal(ctx, "CreateGuestKey"); err != nil {
+		return space.Invite{}, err
+	}
 	if err := a.requireOwner(ctx, "CreateGuestKey"); err != nil {
 		return space.Invite{}, err
 	}
@@ -440,6 +558,10 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (_ space.Invite, err error)
 			return space.Invite{SpaceId: a.s.id, InviteKey: guestKey, Kind: space.InviteKindGuest}, nil
 		}
 	}
+	cl, err := a.client(ctx)
+	if err != nil {
+		return space.Invite{}, err
+	}
 	// Same publish preconditions as AddAccounts: coordinator must know
 	// the space, consensus log must exist. No metadata and no inbox
 	// notification — the guest identity is synthetic, nobody's device
@@ -447,24 +569,22 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (_ space.Invite, err error)
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return space.Invite{}, err
 	}
-	if err := a.removeAllGuestIdentities(ctx); err != nil {
+	ctx, done := a.afterFirstPush(ctx)
+	defer done()
+	if err := withPublishTimeout(ctx, a.removeAllGuestIdentities); err != nil {
 		return space.Invite{}, err
 	}
 	guestKey, _, err := crypto.GenerateRandomEd25519KeyPair()
 	if err != nil {
 		return space.Invite{}, fmt.Errorf("acl: guest key: %w", err)
 	}
-	cl, err := a.client(ctx)
-	if err != nil {
-		return space.Invite{}, err
-	}
-	if err := callWaitingForLog(ctx, func() error {
+	if err := callWaitingForLog(ctx, func(ctx context.Context) error {
 		return cl.AddAccounts(ctx, list.AccountsAddPayload{Additions: []list.AccountAdd{{
 			Identity:    guestKey.GetPublic(),
 			Permissions: list.AclPermissionsGuest,
 		}}})
 	}); err != nil {
-		return space.Invite{}, fmt.Errorf("acl: add guest account: %w", err)
+		return space.Invite{}, fmt.Errorf("acl: add guest account: %w", translateACLError(err))
 	}
 	if err := a.s.persistIssuedKey(ctx, techspace.IssuedKeyGuest, guestKey); err != nil {
 		return space.Invite{}, err
@@ -475,9 +595,13 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (_ space.Invite, err error)
 // RevokeGuestKey removes EVERY guest identity from the ACL (custodied
 // or orphaned — public access must end regardless of which device
 // minted what), rotating the read key, and clears the owner-side
-// custody — see space.ACL.RevokeGuestKey.
+// custody — see space.ACL.RevokeGuestKey. A space with no guest role is
+// refused before anything else.
 func (a *aclAPI) RevokeGuestKey(ctx context.Context) (err error) {
 	defer func() { err = aclFailed(ctx, err) }()
+	if err := a.s.guestRoleRefusal(ctx, "RevokeGuestKey"); err != nil {
+		return err
+	}
 	if err := a.requireOwner(ctx, "RevokeGuestKey"); err != nil {
 		return err
 	}
@@ -540,9 +664,25 @@ func (a *aclAPI) removeAllGuestIdentities(ctx context.Context) error {
 		Identities: guests,
 		Change:     change,
 	}); err != nil {
-		return fmt.Errorf("acl: remove guest accounts: %w", err)
+		return fmt.Errorf("acl: remove guest accounts: %w", translateACLError(err))
 	}
 	return nil
+}
+
+// RotationPending reads the ACL's pending rotation — see
+// space.ACL.RotationPending.
+func (a *aclAPI) RotationPending(ctx context.Context) (bool, error) {
+	handle, err := a.s.app.GetSpace(ctx, a.s.id)
+	if err != nil {
+		return false, fmt.Errorf("acl: load space: %w", err)
+	}
+	acl := handle.Inner().Acl()
+	if acl == nil {
+		return false, errors.New("acl: space has no acl")
+	}
+	acl.RLock()
+	defer acl.RUnlock()
+	return acl.AclState().RotationPending(), nil
 }
 
 func (a *aclAPI) StopSharing(ctx context.Context) (err error) {
@@ -556,11 +696,100 @@ func (a *aclAPI) StopSharing(ctx context.Context) (err error) {
 		return err
 	}
 	if err := cl.StopSharing(ctx, change); err != nil {
-		return err
+		return translateACLError(err)
 	}
 	// StopSharing revokes every invite as a side effect.
 	a.clearStaleMemberCustody(ctx)
 	return nil
+}
+
+// signRefusal returns the error of the check this space failed when
+// the coordinator refused to sign it, nil when its row holds no such
+// refusal.
+func (s *spaceImpl) signRefusal(ctx context.Context) error {
+	rec, ok := s.tsp.Get(ctx, s.id)
+	if !ok {
+		return nil
+	}
+	cause := refusalErr(rec.Refusal)
+	if cause == nil {
+		return nil
+	}
+	return fmt.Errorf("acl: space %q is on no node, the coordinator refused it (%s): %w", s.id, rec.Refusal, cause)
+}
+
+// guestRoleRefusal returns space.ErrNoGuestRole for a space of a type
+// with no guest role: an organization and its spaces. The row's type
+// decides, a set-once copy of the header's. A row with no type yet
+// takes the header's: the space is loaded for it, and one that does not
+// load returns that error. A context that ended returns its error.
+func (s *spaceImpl) guestRoleRefusal(ctx context.Context, op string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("acl: %w", err)
+	}
+	rec, _ := s.tsp.Get(ctx, s.id)
+	spaceType := rec.Type
+	if spaceType == "" {
+		handle, err := s.app.GetSpace(ctx, s.id)
+		if err != nil {
+			return fmt.Errorf("acl: load space: %w", err)
+		}
+		hdr := spaceHeader(ctx, handle)
+		if hdr == nil {
+			return fmt.Errorf("acl: %s: space %q: header not readable", op, s.id)
+		}
+		spaceType = hdr.SpaceType
+	}
+	if hasGuestRole(spaceType) {
+		return nil
+	}
+	return fmt.Errorf("acl: %s: space %q of type %s: %w", op, s.id, spaceType, space.ErrNoGuestRole)
+}
+
+// sharingTimeout bounds the requests a sharing call makes after the
+// first push.
+var sharingTimeout = newAtomicInterval(time.Minute)
+
+// SetSharingTimeoutForTest overrides sharingTimeout and returns a func
+// that restores it. Test seam.
+func SetSharingTimeoutForTest(d time.Duration) (restore func()) {
+	prev := sharingTimeout.Swap(int64(d))
+	return func() { sharingTimeout.Store(prev) }
+}
+
+// publishTimeout bounds one request that publishes an ACL record after
+// the first push: a node that stays connected and does not answer fails
+// the call before sharingTimeout.
+const publishTimeout = 30 * time.Second
+
+// withPublishTimeout runs call under publishTimeout.
+func withPublishTimeout(ctx context.Context, call func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+	return call(ctx)
+}
+
+// notPushedInTime is the error of a wait for the first push of a space
+// that the caller's context ended.
+func notPushedInTime(ctxErr error) error {
+	return fmt.Errorf("acl: make shareable: %w: %w", space.ErrSpaceUnknown, ctxErr)
+}
+
+// makeShareableBackoff is the pause between two make-shareable requests
+// for a space the coordinator does not know yet.
+var makeShareableBackoff = newAtomicInterval(time.Second)
+
+// SetMakeShareableBackoffForTest overrides that pause and returns a
+// func that restores it. Test seam.
+func SetMakeShareableBackoffForTest(d time.Duration) (restore func()) {
+	prev := makeShareableBackoff.Swap(int64(d))
+	return func() { makeShareableBackoff.Store(prev) }
+}
+
+// hasGuestRole reports whether a space of the header type lets an
+// account hold the guest role.
+func hasGuestRole(spaceType string) bool {
+	return spaceType != space.SpaceTypeOrganization && spaceType != space.SpaceTypeOrganizationSpace
 }
 
 // newReadKeyChange mints a fresh metadata privkey + read key. The
@@ -583,6 +812,19 @@ func newReadKeyChange() (list.ReadKeyChangePayload, error) {
 func mapNoSuchRequest(err error) error {
 	if errors.Is(err, list.ErrNoSuchRequest) {
 		return fmt.Errorf("%w: %w", space.ErrAclRecordNotFound, err)
+	}
+	return err
+}
+
+func translateACLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, space.ErrPlanRequired) {
+		return err
+	}
+	if anyauth.IsGrantDenied(err) {
+		return fmt.Errorf("%w: %w", space.ErrPlanRequired, err)
 	}
 	return err
 }

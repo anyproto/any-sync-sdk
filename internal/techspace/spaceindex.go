@@ -48,6 +48,8 @@ func SpaceIndexSchema() schema.Dataset {
 			Description: "The other participant's account identity on a 1-1 row."},
 		{Id: FieldDerived, Name: "Derived", Schema: schema.Leaf(schema.KindBoolean), Scope: schema.ScopeSynced,
 			Description: "Well-known derived space; undeletable.", XFormat: map[string]any{"type": "checkbox"}},
+		{Id: FieldParentSpaceId, Name: "Parent space id", Schema: str(), Scope: schema.ScopeSynced,
+			Description: "Parent space named by the space header; pinned. Absent on a top-level space."},
 		{Id: FieldP2PAdvertise, Name: "P2P advertise", Schema: schema.Leaf(schema.KindBoolean), Scope: schema.ScopeSynced,
 			Description: "Publish this account's devices' p2p addresses into the space; absent means on.", XFormat: map[string]any{"type": "checkbox"}},
 		{Id: FieldCreatedAt, Name: "Created at", Schema: schema.Leaf(schema.KindDatetime), Scope: schema.ScopeDerived,
@@ -63,6 +65,8 @@ func SpaceIndexSchema() schema.Dataset {
 			Description: "Push-notification key material mirrored from the ACL."},
 		{Id: FieldOwnRole, Name: "Own role", Schema: str(), Scope: schema.ScopeLocal,
 			Description: "This account's ACL permission in the space; absent means not mirrored yet."},
+		{Id: FieldRefusal, Name: "Refusal", Schema: str(), Scope: schema.ScopeSynced,
+			Description: "What the coordinator last refused for the space; absent or none when nothing."},
 		{Id: FieldUpgradeRequired, Name: "Upgrade required", Schema: schema.Leaf(schema.KindBoolean), Scope: schema.ScopeLocal,
 			Description: "Whether this device observed newer-version CRDT changes in the space and refuses writes until upgraded.", XFormat: map[string]any{"type": "checkbox"}},
 		{Id: FieldGuestKey, Name: "Guest key", Schema: str(), Scope: schema.ScopeSynced,
@@ -119,8 +123,8 @@ const (
 	FieldLocalStatus = "localStatus"
 	// FieldRemoteStatus is synced (account-wide). It carries the
 	// account-wide delete signal (StatusDeleted) so every device drops
-	// the space — the handler keeps that value terminal — and the
-	// account-wide pending states: the direct-add invite pair
+	// the space — the handler lets only a re-join leave that value — and
+	// the account-wide pending states: the direct-add invite pair
 	// (InvitePendingRemoteStatus / InviteDeclinedRemoteStatus) and the
 	// request-to-join pair (JoiningRemoteStatus / JoinEndedRemoteStatus).
 	// Pending states are synced so every device of the account classifies
@@ -232,6 +236,15 @@ const (
 	// Object.LocalSet; absent until the mirror first runs, which
 	// readers must treat as "unknown yet", not as no-access.
 	FieldOwnRole = "ownRole"
+	// FieldRefusal (SYNCED) is what the coordinator last refused for the
+	// space, in the space.Refusal wire vocabulary: the check a child
+	// space failed when the coordinator refused to sign it, or the
+	// deletion of a space that still has children. Synced so
+	// every device of the account reads why no node holds the space,
+	// also one that has no copy of it. Written by the device the
+	// coordinator answered, via Service.SetRefusal; absent or "none" on
+	// a space that was not refused or has been signed since.
+	FieldRefusal = "refusal"
 	// FieldGuestKey marks a guest-mode (public-access) space: the shared
 	// read-only guest identity's private key, string-encoded, written
 	// once by Service (JoinGuest path) when the account adds the space
@@ -260,6 +273,11 @@ const (
 	// space.ErrIsDerivedSpace. Absent on created / joined / tracked /
 	// 1-1 rows.
 	FieldDerived = "derived"
+	// FieldParentSpaceId is the parent of a child space (SYNCED, set-once
+	// like `type`): the parentSpaceId of the space header. The creating
+	// device writes it with the row, a joiner fills it from the loaded
+	// header together with `type`. Absent on a top-level space.
+	FieldParentSpaceId = "parentSpaceId"
 	// FieldP2PAdvertise (synced, account-wide) is the per-space p2p
 	// advertising switch: false stops this account's devices from
 	// publishing their global p2p row into the space, so other members
@@ -295,8 +313,8 @@ const (
 	PushKeyEncKeyId = "encKeyId"
 )
 
-// Status lattice values. `Deleted` is terminal — once a record's
-// localStatus or remoteStatus reaches it, no further status edits land.
+// Status lattice values. A synced `Deleted` yields only to
+// JoiningRemoteStatus: a Join the network accepted.
 // Per docs/tech-space.md § "Key Decisions (continued)":
 // "deleted spaces stay in the index with status=deleted, never
 // physically removed."
@@ -306,7 +324,7 @@ const (
 	StatusDeleted  = "deleted"
 
 	// OneToOneDeletedStatus is the SYNCED remoteStatus written when a 1-1
-	// space is deleted. Unlike StatusDeleted it is NOT terminal and never
+	// space is deleted. Unlike StatusDeleted it yields to active and never
 	// drives a coordinator SpaceDelete: a derived 1-1 is not removed from
 	// the nodes, only offloaded on every device. It propagates the delete
 	// account-wide (each device offloads its local copy) yet stays
@@ -316,7 +334,7 @@ const (
 
 	// GuestDeletedRemoteStatus is the SYNCED remoteStatus written when a
 	// guest-mode (public-access) space is deleted. Like the 1-1 marker
-	// it is NOT terminal and never drives a coordinator SpaceDelete: a
+	// it yields to active and never drives a coordinator SpaceDelete: a
 	// guest space is not owned on the network, only offloaded on every
 	// device, and it stays re-addable — a later JoinGuest with a valid
 	// token flips the row back to active. Surfaced as
@@ -371,6 +389,18 @@ func (r SpaceIndexRecord) IsDeleted() bool {
 	return r.LocalDeleteStands()
 }
 
+// Rejoinable reports a deleted row Join may revive: an ended join, or the
+// synced tombstone of a regular space. Join still asks the network, which
+// refuses a space that is gone. 1-1 and guest rows come back through
+// OneToOne and JoinGuest; a derived space is never shared.
+func (r SpaceIndexRecord) Rejoinable() bool {
+	if r.JoinEnded() {
+		return true
+	}
+	return r.RemoteStatus == StatusDeleted &&
+		r.Type != space.SpaceTypeOneToOne && r.GuestKey == "" && !r.Derived
+}
+
 // LocalDeleteStands reports whether the DEVICE-LOCAL deleted marker
 // decides the row: only while the synced status carries no lifecycle of
 // its own (active, or absent). Nothing writes the marker any more — it is
@@ -402,16 +432,17 @@ func (r SpaceIndexRecord) JoinEnded() bool {
 // Sentinels — wrap crdt.ErrValidation in handler returns.
 var (
 	ErrTypeImmutable      = errors.New("techspace: `type` is pinned after first non-empty write")
-	ErrStatusTerminal     = errors.New("techspace: status=deleted is terminal")
+	ErrStatusTerminal     = errors.New("techspace: status=deleted yields only to a re-join")
 	ErrDeleteOpNotAllowed = errors.New("techspace: deletion is via remoteStatus=deleted, not a delete op")
 	ErrDerivedImmutable   = errors.New("techspace: `derived` is pinned after first true write")
+	ErrParentImmutable    = errors.New("techspace: `parentSpaceId` is pinned after first non-empty write")
 	ErrDerivedUndeletable = errors.New("techspace: derived rows refuse status=deleted")
 )
 
-// statusFields are the SYNCED fields whose terminal-Deleted rule is
-// enforced. localStatus is device-local (handler-exclusive, never
+// statusFields are the SYNCED fields whose Deleted rule (leavesDeleted)
+// is enforced. localStatus is device-local (handler-exclusive, never
 // synced) so it's absent here — only remoteStatus carries the
-// account-wide terminal delete.
+// account-wide delete.
 var statusFields = map[string]struct{}{
 	FieldRemoteStatus: {},
 }
@@ -424,10 +455,12 @@ var statusFields = map[string]struct{}{
 //     on join/track before the space's header is readable) and may be
 //     filled exactly once — from the loaded space's on-wire header —
 //     after which it is immutable;
-//   - `localStatus` / `remoteStatus` cannot move OUT of "deleted"
-//     (terminal — deleted spaces stay in the index);
+//   - `remoteStatus` moves out of "deleted" only to "joining" (a
+//     re-join); deleted spaces stay in the index;
 //   - `derived` is set-once like `type`, and derived rows refuse
 //     remoteStatus=deleted from any writer (see FieldDerived);
+//   - `parentSpaceId` is set-once like `type`: both come from the
+//     immutable space header;
 //   - delete ops are rejected wholesale; deletion is a status edit,
 //     not a CRDT delete.
 //
@@ -480,8 +513,9 @@ func (SpaceIndexHandler) BeforeModify(ctx *crdt.ChangeCtx, _ *crdt.RecordChange,
 // headRuleErr is the per-field write rule shared by BeforeModify's
 // single-path branch and rejectMultiField's walk — one rule table, so
 // a pin added to one path can't be bypassed through the other:
-//   - `type` / `derived` are set-once (see the Field docs);
-//   - status fields never move out of "deleted" (terminal);
+//   - `type` / `derived` / `parentSpaceId` are set-once (see the Field
+//     docs);
+//   - status fields leave "deleted" only for "joining" (leavesDeleted);
 //   - a derived row refuses remoteStatus=deleted from any writer —
 //     derived spaces are permanent (space.ErrIsDerivedSpace), and the
 //     synced flag is only as strong as this apply-side gate.
@@ -492,8 +526,11 @@ func headRuleErr(head string, payload, before *anyenc.Value) error {
 	if head == FieldDerived && currentDerived(before) {
 		return fmt.Errorf("%w: %w", crdt.ErrValidation, ErrDerivedImmutable)
 	}
+	if head == FieldParentSpaceId && currentString(before, FieldParentSpaceId) != "" {
+		return fmt.Errorf("%w: %w", crdt.ErrValidation, ErrParentImmutable)
+	}
 	if _, isStatus := statusFields[head]; isStatus {
-		if currentStatus(before, head) == StatusDeleted {
+		if currentStatus(before, head) == StatusDeleted && !leavesDeleted(payloadString(payload)) {
 			return fmt.Errorf("%w: %w (field %q)", crdt.ErrValidation, ErrStatusTerminal, head)
 		}
 		if payloadString(payload) == StatusDeleted && currentDerived(before) {
@@ -501,6 +538,13 @@ func headRuleErr(head string, payload, before *anyenc.Value) error {
 		}
 	}
 	return nil
+}
+
+// leavesDeleted reports a status a deleted row accepts. A repeated delete
+// lands so that its version counts: dropped, an older concurrent re-join
+// would win on this device only.
+func leavesDeleted(status string) bool {
+	return status == JoiningRemoteStatus || status == StatusDeleted
 }
 
 // payloadString reads a string payload; "" for nil / non-string
@@ -558,14 +602,7 @@ func currentDerived(before *anyenc.Value) bool {
 // absent record, missing field, and an explicit "" — all of which mean
 // "unknown, still fillable" for the set-once rule.
 func currentType(before *anyenc.Value) string {
-	if before == nil {
-		return ""
-	}
-	v := before.Get(FieldType)
-	if v == nil || v.Type() != anyenc.TypeString {
-		return ""
-	}
-	return string(v.GetStringBytes())
+	return currentString(before, FieldType)
 }
 
 // currentStatus reads the named status field off the pre-op record.
@@ -573,6 +610,12 @@ func currentType(before *anyenc.Value) string {
 // missing/non-string — both of which mean "not yet deleted" for the
 // terminal-status check.
 func currentStatus(before *anyenc.Value, field string) string {
+	return currentString(before, field)
+}
+
+// currentString reads a string field off the pre-op record; "" for an
+// absent record and a missing or non-string field.
+func currentString(before *anyenc.Value, field string) string {
 	if before == nil {
 		return ""
 	}

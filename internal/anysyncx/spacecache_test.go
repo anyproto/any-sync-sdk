@@ -427,7 +427,7 @@ func TestEvictSpace_DrainsOnRoundCallbackReenteringGetSpace(t *testing.T) {
 	}
 	var sw *spaceWrapper
 	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
-		ts := newTreeSyncer(id, a.tree.registry, func(_ string, _, _ int, _ error) {
+		ts := newTreeSyncer(id, a.tree.registry, func(PeerRoundOutcome) {
 			close(inRecord)
 			<-releaseRecord
 			_, reenterErr = a.GetSpace(context.Background(), id)

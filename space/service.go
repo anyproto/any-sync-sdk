@@ -543,6 +543,7 @@ type Service interface {
 	// A row in StatusJoining is withdrawn (CancelJoin) rather than
 	// tombstoned: the request leaves the chain and the row reads
 	// StatusDeleted — a tombstone would leave the request pending.
+	// Offline the withdrawal is ErrOffline and the row stays joining.
 	// If the owner accepted meanwhile, the delete proceeds as for any
 	// member's space.
 	//

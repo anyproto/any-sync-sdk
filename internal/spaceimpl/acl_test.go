@@ -2,6 +2,7 @@ package spaceimpl
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	syncnet "github.com/anyproto/any-sync/net"
@@ -31,4 +32,11 @@ func TestTypeACLError_KeepsCallerContext(t *testing.T) {
 		return syncnet.ErrUnableToConnect
 	}
 	require.ErrorIs(t, call(context.Background()), space.ErrOffline)
+}
+
+// A publish or sharing limit that runs out under a live caller is the
+// network's failure: context.DeadlineExceeded is a net.Error.
+func TestUnreachable_LimitIsOffline(t *testing.T) {
+	err := unreachable(context.Background(), fmt.Errorf("acl: publish: %w", context.DeadlineExceeded))
+	require.ErrorIs(t, err, space.ErrOffline)
 }

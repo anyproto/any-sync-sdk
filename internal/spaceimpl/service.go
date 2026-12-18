@@ -2475,7 +2475,7 @@ func (s *Service) rejoinDeleted(ctx context.Context, rec techspace.SpaceIndexRec
 	res := s.resolveJoin(ctx, rec.Id)
 	switch {
 	case res.err != nil:
-		return fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err)
+		return unreachable(ctx, fmt.Errorf("spaceimpl: Join: read ACL: %w", res.err))
 	case res.owner:
 		return fmt.Errorf("spaceimpl: Join: space %q was deleted by this account, its owner: %w",
 			rec.Id, space.ErrSpaceDeleted)

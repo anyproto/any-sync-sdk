@@ -27,18 +27,25 @@ import (
 )
 
 // fakeJoiner refuses every join request with refusal and reads acl as the
-// ACL of any space.
+// ACL of any space, or fails that read with readErr.
 type fakeJoiner struct {
 	aclclient.AclJoiningClient
 	mu      sync.Mutex
 	refusal error
 	acl     list.AclList
+	readErr error
 }
 
 func (f *fakeJoiner) set(refusal error, acl list.AclList) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.refusal, f.acl = refusal, acl
+}
+
+func (f *fakeJoiner) failReads(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readErr = err
 }
 
 func (f *fakeJoiner) RequestJoin(context.Context, string, list.RequestJoinPayload) (string, error) {
@@ -50,6 +57,9 @@ func (f *fakeJoiner) RequestJoin(context.Context, string, list.RequestJoinPayloa
 func (f *fakeJoiner) AclGetRecords(ctx context.Context, _, _ string) ([]*consensusproto.RawRecordWithId, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
 	return f.acl.RecordsAfter(ctx, "")
 }
 
@@ -179,6 +189,7 @@ func TestSDK_RejoinDeleted_Refused(t *testing.T) {
 		role    space.Permission
 		refusal error
 		acl     list.AclList
+		readErr error
 		deleted bool
 		offline bool
 	}{
@@ -189,11 +200,13 @@ func TestSDK_RejoinDeleted_Refused(t *testing.T) {
 		{name: "invite gone, owner", role: space.PermissionOwner, refusal: list.ErrNoSuchInvite, acl: own, deleted: true},
 		{name: "unreachable, role unknown", refusal: syncnet.ErrUnableToConnect, acl: foreign, offline: true},
 		{name: "unreachable, owner", role: space.PermissionOwner, refusal: syncnet.ErrUnableToConnect, acl: own, deleted: true},
+		{name: "member, ACL unreadable", refusal: list.ErrInsufficientPermissions, readErr: syncnet.ErrUnableToConnect, offline: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := sdk.tsp.SetOwnRole(ctx, spaceId, tc.role)
 			require.NoError(t, err)
 			joiner.set(tc.refusal, tc.acl)
+			joiner.failReads(tc.readErr)
 
 			_, err = sdk.Spaces().Join(ctx, space.JoinRequest{Invite: token})
 			require.Error(t, err)

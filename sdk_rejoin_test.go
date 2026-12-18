@@ -15,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
+	syncnet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -179,12 +180,15 @@ func TestSDK_RejoinDeleted_Refused(t *testing.T) {
 		refusal error
 		acl     list.AclList
 		deleted bool
+		offline bool
 	}{
 		{name: "removed since the request", refusal: list.ErrInsufficientPermissions, acl: foreign},
 		{name: "owner by the ACL", refusal: list.ErrInsufficientPermissions, acl: own, deleted: true},
 		{name: "no answer, role unknown", refusal: errNetwork, acl: foreign},
 		{name: "no answer, owner", role: space.PermissionOwner, refusal: errNetwork, acl: own, deleted: true},
 		{name: "invite gone, owner", role: space.PermissionOwner, refusal: list.ErrNoSuchInvite, acl: own, deleted: true},
+		{name: "unreachable, role unknown", refusal: syncnet.ErrUnableToConnect, acl: foreign, offline: true},
+		{name: "unreachable, owner", role: space.PermissionOwner, refusal: syncnet.ErrUnableToConnect, acl: own, deleted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := sdk.tsp.SetOwnRole(ctx, spaceId, tc.role)
@@ -195,6 +199,7 @@ func TestSDK_RejoinDeleted_Refused(t *testing.T) {
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, space.ErrJoinPending)
 			assert.Equal(t, tc.deleted, errors.Is(err, space.ErrSpaceDeleted), "%v", err)
+			assert.Equal(t, tc.offline, errors.Is(err, space.ErrNetworkUnavailable), "%v", err)
 			rec, ok := sdk.tsp.Get(ctx, spaceId)
 			require.True(t, ok)
 			assert.Equal(t, techspace.StatusDeleted, rec.RemoteStatus)

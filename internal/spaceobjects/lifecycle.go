@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/app/ocache"
@@ -28,6 +29,9 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
+// slowLoadThreshold bounds loadObject duration before logging a phase breakdown.
+var slowLoadThreshold = 150 * time.Millisecond
+
 // loadObject is the body of the cache's LoadFunc (load). Builds
 // Controller + Object + any-sync tree + ColdRestore in one atomic step
 // under ocache's per-id load lock. payload is the caller's creation
@@ -35,11 +39,41 @@ import (
 // present takes the PutTree path with BuildTree fallback on
 // ErrTreeExists; absent takes BuildTree directly.
 func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (loaded ocache.Object, err error) {
+	loadStart := time.Now()
+	var (
+		getSpaceDur, ctrlDur, openTreeDur, coldRestoreDur time.Duration
+		firstRestore, rebuilding                          bool
+	)
+	defer func() {
+		totalDur := time.Since(loadStart)
+		if totalDur < slowLoadThreshold {
+			return
+		}
+		fields := []zap.Field{
+			zap.String("spaceId", s.spaceId),
+			zap.String("objectId", objectId),
+			zap.Bool("firstRestore", firstRestore),
+			zap.Bool("rebuilding", rebuilding),
+			zap.Duration("getSpace", getSpaceDur),
+			zap.Duration("ctrl", ctrlDur),
+			zap.Duration("openTree", openTreeDur),
+			zap.Duration("coldRestore", coldRestoreDur),
+			zap.Duration("total", totalDur),
+		}
+		if err != nil {
+			fields = append(fields, zap.Error(err))
+		}
+		storeLog.Info("loadObject slow", fields...)
+	}()
+	getSpaceStart := time.Now()
 	handle, err := s.app.GetSpace(ctx, s.spaceId)
+	getSpaceDur = time.Since(getSpaceStart)
 	if err != nil {
 		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
 	}
+	ctrlStart := time.Now()
 	ctrl, err := s.newController(ctx, objectId)
+	ctrlDur = time.Since(ctrlStart)
 	if err != nil {
 		return nil, err
 	}
@@ -47,14 +81,14 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	pending := ctrl.ReindexPending()
 	needWipe := len(stale) > 0 || (pending && !ctrl.ReindexWiped())
 	resume := !needWipe && pending
-	rebuilding := needWipe || resume
+	rebuilding = needWipe || resume
 	wasGapped := s.gaps != nil && s.gaps.Has(objectId)
 	if rebuilding && s.gaps != nil {
 		s.gaps.Set(objectId, true)
 	}
 	// Rebuilds skip read tracking (readState survives the wipe and re-projects after);
 	// in-flight rebuilds also mark rebuilding up front before any seed probe.
-	firstRestore := ctrl.MaxAddSeq() == 0 || rebuilding
+	firstRestore = ctrl.MaxAddSeq() == 0 || rebuilding
 	var initFlags uint32
 	if pending {
 		initFlags |= loadFlagRebuilding | loadFlagSkipReadTrack
@@ -111,12 +145,15 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			s.gaps.Set(objectId, gap)
 		},
 	}, func(listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
-		return s.openTree(ctx, openTreeParams{
+		openStart := time.Now()
+		tree, openErr := s.openTree(ctx, openTreeParams{
 			handle:   handle,
 			objectId: objectId,
 			payload:  payload,
 			listener: listener,
 		})
+		openTreeDur = time.Since(openStart)
+		return tree, openErr
 	})
 	if err != nil {
 		if s.gaps != nil && ((!wasGapped && !ctrl.ReindexPending()) || treeDeleted(err) || errors.Is(err, space.ErrObjectNotFound)) {
@@ -152,8 +189,11 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if firstRestore && !s.disableHistory {
 		_, _ = s.HistoryIndex(ctx)
 	}
-	if err := obj.ColdRestore(ctx); err != nil {
-		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, err)
+	coldStart := time.Now()
+	cErr := obj.ColdRestore(ctx)
+	coldRestoreDur = time.Since(coldStart)
+	if cErr != nil {
+		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, cErr)
 	}
 	if rebuilding {
 		if err := s.reindexFinish(ctx, obj, ctrl, reindexLeaves); err != nil {

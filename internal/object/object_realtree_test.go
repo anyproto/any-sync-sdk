@@ -77,10 +77,17 @@ func newRealFixture(t *testing.T) *realFixture {
 	f.author = f.newAuthor()
 
 	f.treeDB = openStore1(t, filepath.Join(dir, "tree.db"))
+	changesColl, err := f.treeDB.Collection(ctx, objecttree.CollName)
+	require.NoError(t, err)
+	require.NoError(t, changesColl.EnsureIndex(ctx, anystore1.IndexInfo{
+		Fields: []string{objecttree.TreeKey, objecttree.OrderKey},
+		Unique: true,
+	}))
 	f.heads, err = headstorage.New(ctx, f.treeDB)
 	require.NoError(t, err)
 	_, err = objecttree.CreateStorage(ctx, root, f.heads, f.treeDB)
 	require.NoError(t, err)
+	require.NoError(t, spacestorage.EnsureAddSeqIndex(ctx, f.treeDB))
 
 	f.sdkDB, err = anystore.Open(ctx, filepath.Join(dir, "sdk.db"), nil)
 	require.NoError(t, err)
@@ -117,7 +124,7 @@ func (f *realFixture) newAuthor() objecttree.ObjectTree {
 	st, err := objecttree.CreateStorage(f.ctx, f.root, heads, db)
 	require.NoError(f.t, err)
 	st.(addSeqSetter).SetAddSeq(&atomic.Uint64{})
-	tree, err := objecttree.BuildObjectTree(st, f.acl)
+	tree, err := objecttree.BuildEmptyDataObjectTree(st, f.acl)
 	require.NoError(f.t, err)
 	return tree
 }
@@ -170,7 +177,7 @@ func recId(n int) string { return fmt.Sprintf("rec-%d", n) }
 // nothing until it replays.
 func (f *realFixture) store(ids ...string) {
 	f.t.Helper()
-	tree, err := objecttree.BuildObjectTree(f.storage(), f.acl)
+	tree, err := objecttree.BuildEmptyDataObjectTree(f.storage(), f.acl)
 	require.NoError(f.t, err)
 	tree.Lock()
 	defer tree.Unlock()
@@ -246,7 +253,7 @@ func (f *realFixture) open(cfg Config) *Object {
 			SpaceStorage:    fixtureSpaceStorage{f: f},
 			OnClose:         func(string) {},
 			SyncStatus:      syncstatus.NewNoOpSyncStatus(),
-			BuildObjectTree: objecttree.BuildObjectTree,
+			BuildObjectTree: objecttree.BuildEmptyDataObjectTree,
 		})
 		if err != nil {
 			return nil, err
@@ -525,4 +532,82 @@ func TestReplay_StorageIteratorErrInsideSharedAddSeqBatchResumesWindow(t *testin
 	assert.Nil(t, ctrl.ReplayWindow())
 	assert.Equal(t, batchSeq, ctrl.MaxAddSeq())
 	requireBlocks(t, o, 1, 2, 3)
+}
+
+// Empty-data trees must decode plaintext (ReadKeyId == "") changes across local
+// writes, ColdRestore reload, and inbound AddRawChanges replay.
+func TestRealTree_EmptyDataPlaintextLocalAndInbound(t *testing.T) {
+	f := newRealFixture(t)
+	ptSpecs := map[string]PlaintextSpec{
+		"test.object": {Datasets: map[string]struct{}{"blocks": {}}},
+	}
+
+	h1 := newHooks()
+	cfg1 := h1.config(f.controller())
+	cfg1.PlaintextSpecs = ptSpecs
+	o1 := f.load(cfg1)
+
+	_, err := o1.LocalWrite(f.ctx, setChange(t, "blocks", "b-local", "text", "local-plain"))
+	require.NoError(t, err)
+	doc := o1.Controller().Get(f.ctx, "blocks", "b-local")
+	require.NotNil(t, doc)
+	assert.Equal(t, "local-plain", doc.GetString("text"))
+
+	// Cold reload onto a fresh controller must decode the stored plaintext change via IterateAfterAddSeq.
+	freshDB, err := anystore.Open(f.ctx, filepath.Join(t.TempDir(), "fresh.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = freshDB.Close() })
+	f.sdkDB = freshDB
+
+	h2 := newHooks()
+	cfg2 := h2.config(f.controller())
+	cfg2.PlaintextSpecs = ptSpecs
+	o2 := f.load(cfg2)
+
+	reloaded := o2.Controller().Get(f.ctx, "blocks", "b-local")
+	require.NotNil(t, reloaded)
+	assert.Equal(t, "local-plain", reloaded.GetString("text"))
+
+	// Inbound unencrypted change delivered through AddRawChanges + deferred updater.
+	inboundCh := setChange(t, "blocks", "b-remote", "text", "remote-plain")
+	payload, err := NewCodec().Encode(&inboundCh)
+	require.NoError(t, err)
+
+	author := f.newAuthor()
+	author.Lock()
+	o2.Tree().Lock()
+	existing, err := o2.Tree().GetChange(o2.Tree().Heads()[0])
+	require.NoError(t, err)
+	assert.Empty(t, existing.ReadKeyId, "local plaintext write must omit ReadKeyId")
+	sc, err := o2.Tree().Storage().Get(f.ctx, existing.Id)
+	require.NoError(t, err)
+	o2.Tree().Unlock()
+	_, err = author.AddRawChanges(f.ctx, objecttree.RawChangesPayload{
+		NewHeads:   []string{sc.Id},
+		RawChanges: []*treechangeproto.RawTreeChangeWithId{sc.RawTreeChangeWithId()},
+	})
+	require.NoError(t, err)
+	res, err := author.AddContent(f.ctx, objecttree.SignableChangeContent{
+		Data:              payload,
+		Key:               f.keys.SignKey,
+		ShouldBeEncrypted: false,
+		Timestamp:         1700000002,
+	})
+	author.Unlock()
+	require.NoError(t, err)
+
+	o2.Tree().Lock()
+	_, err = o2.Tree().AddRawChanges(f.ctx, objecttree.RawChangesPayload{
+		NewHeads:   res.Heads,
+		RawChanges: res.RawChanges(),
+	})
+	require.NoError(t, err)
+	inboundMeta, err := o2.Tree().GetChange(res.Heads[0])
+	require.NoError(t, err)
+	assert.Empty(t, inboundMeta.ReadKeyId, "inbound plaintext write must omit ReadKeyId")
+	o2.Tree().Unlock()
+
+	remoteDoc := o2.Controller().Get(f.ctx, "blocks", "b-remote")
+	require.NotNil(t, remoteDoc)
+	assert.Equal(t, "remote-plain", remoteDoc.GetString("text"))
 }

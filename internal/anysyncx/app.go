@@ -614,6 +614,9 @@ var ErrSpaceClosing = errors.New("anysyncx: space is closing")
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	if a.storage != nil {
+		a.storage.cancelOpens()
+	}
 	a.StopAuthObserver()
 	a.CloseSyncJobs()
 	if a.spaceCache != nil {

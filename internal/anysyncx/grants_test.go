@@ -50,11 +50,13 @@ type fakeAuthClient struct {
 	authclient.Client
 	mu           sync.Mutex
 	writable     bool
+	refused      bool
 	denied       []deniedCall
 	refreshes    int
 	expectCalls  int
 	state        authclient.State
 	spaceAllowed map[string]bool
+	spaceRefused map[string]bool
 	observers    map[int]func(authclient.State)
 	nextObsID    int
 }
@@ -68,6 +70,17 @@ func (f *fakeAuthClient) CanWrite(_ authproto.Permission, spaceId string) bool {
 		}
 	}
 	return f.writable
+}
+
+func (f *fakeAuthClient) Refused(_ authproto.Permission, spaceId string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.spaceRefused != nil {
+		if refused, exists := f.spaceRefused[spaceId]; exists {
+			return refused
+		}
+	}
+	return f.refused
 }
 
 func (f *fakeAuthClient) WriteDenied(peerId string, perm authproto.Permission, spaceId string) {

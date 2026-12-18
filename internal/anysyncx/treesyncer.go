@@ -247,14 +247,15 @@ func (t *treeSyncerAdapter) Init(a *app.App) error {
 	// Cross-check against spacestate in case any-sync constructs the
 	// per-space app for a different id — a wiring bug we want to fail
 	// loudly on rather than silently mis-record stats.
-	got := a.MustComponent(spacestate.CName).(*spacestate.SpaceState).SpaceId
+	state := a.MustComponent(spacestate.CName).(*spacestate.SpaceState)
 	if t.spaceId == "" {
-		t.spaceId = got
+		t.spaceId = state.SpaceId
 	}
 	t.fetcher = &storageFetcher{
-		syncClient: synctree.NewSyncClient(t.spaceId, a.MustComponent(commonsync.CName).(commonsync.SyncService)),
-		storage:    a.MustComponent(spacestorage.CName).(spacestorage.SpaceStorage),
-		acl:        a.MustComponent(syncacl.CName).(syncacl.SyncAcl),
+		syncClient:  synctree.NewSyncClient(t.spaceId, a.MustComponent(commonsync.CName).(commonsync.SyncService)),
+		storage:     a.MustComponent(spacestorage.CName).(spacestorage.SpaceStorage),
+		acl:         a.MustComponent(syncacl.CName).(syncacl.SyncAcl),
+		remoteLoads: state.RemoteLoads,
 	}
 	return nil
 }

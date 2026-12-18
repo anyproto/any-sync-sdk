@@ -36,7 +36,8 @@ var (
 
 	// ErrAccountNotFound is returned by ACL ops, and by
 	// Service.RemoveChildMembers and Service.ChangeChildOwner, for an
-	// identity the space's ACL holds no account of.
+	// identity the space's ACL holds no account of, or on a remove no
+	// permission of.
 	ErrAccountNotFound = list.ErrNoSuchAccount
 
 	// ErrDuplicateAccounts is returned by AddAccounts for a batch that
@@ -97,7 +98,10 @@ var (
 //
 // Permissions: callers must hold the appropriate permission for each
 // op (most ops are admin/owner-only). Failures surface as the
-// underlying any-sync error.
+// underlying any-sync error, except a network that could not be reached
+// (ErrOffline). ErrAccountNotFound covers a remove of an identity with
+// no permissions (removed already, a pending joiner) and a permission
+// change for one the ACL never held.
 //
 // Scope: only RequestToJoin invites are supported. AnyoneCanJoin is
 // deferred until any-sync ships v2 of that invite type.
@@ -218,7 +222,9 @@ type ACL interface {
 	// in the owner's tech space, so admins can neither fetch nor
 	// reissue it.
 	//
-	// ErrNoGuestRole in an organization or its spaces.
+	// ErrNoGuestRole in an organization or its spaces. ErrOffline can
+	// come after the earlier guest identities were removed: they stay
+	// removed.
 	CreateGuestKey(ctx context.Context) (Invite, error)
 
 	// RotationPending reports that members were removed from this

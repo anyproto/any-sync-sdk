@@ -376,7 +376,7 @@ type Service interface {
 	// refuses the join request of an account that is not one,
 	// ErrParentSpaceNotAvailable when the coordinator cannot read the
 	// parent's ACL, ErrParentSpaceDeleted when that parent is deleted,
-	// with no row written.
+	// with no row written. No reachable node is ErrOffline.
 	Join(ctx context.Context, req JoinRequest) (Space, error)
 
 	// CancelJoin withdraws this account's pending join request for
@@ -393,8 +393,8 @@ type Service interface {
 	// the row then). A request already gone from the chain with no
 	// membership behind it — withdrawn or declined elsewhere before the
 	// marker synced — is settled here: the row is marked ended, nil. A
-	// chain that cannot be read (offline) is reported as the transport
-	// error and the row is left as it is.
+	// chain that cannot be read (offline) is ErrOffline and the row is
+	// left as it is.
 	CancelJoin(ctx context.Context, spaceId string) error
 
 	// JoinGuest adds a space via a guest invite (InviteKindGuest): the
@@ -543,6 +543,7 @@ type Service interface {
 	// A row in StatusJoining is withdrawn (CancelJoin) rather than
 	// tombstoned: the request leaves the chain and the row reads
 	// StatusDeleted — a tombstone would leave the request pending.
+	// Offline the withdrawal is ErrOffline and the row stays joining.
 	// If the owner accepted meanwhile, the delete proceeds as for any
 	// member's space.
 	//

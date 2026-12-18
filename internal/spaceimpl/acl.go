@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
+	syncnet "github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/util/crypto"
 
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
@@ -61,7 +63,8 @@ func (a *aclAPI) client(ctx context.Context) (aclclient.AclSpaceClient, error) {
 //
 // The caller's context bounds the wait for the first push only: see
 // afterFirstPush. One that ended before the call returns its error.
-func (a *aclAPI) CreateInvite(ctx context.Context) (space.Invite, error) {
+func (a *aclAPI) CreateInvite(ctx context.Context) (_ space.Invite, err error) {
+	defer typeACLError(ctx, &err)
 	if err := ctx.Err(); err != nil {
 		return space.Invite{}, fmt.Errorf("acl: %w", err)
 	}
@@ -228,7 +231,8 @@ func isSpaceNotPushedYet(err error) bool {
 	return strings.Contains(msg, "space not exists") || strings.Contains(msg, "space does not exist")
 }
 
-func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) error {
+func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) (err error) {
+	defer typeACLError(ctx, &err)
 	if inviteRecordId == "" {
 		return errors.New("acl: RevokeInvite: inviteRecordId required")
 	}
@@ -243,7 +247,8 @@ func (a *aclAPI) RevokeInvite(ctx context.Context, inviteRecordId string) error 
 	return nil
 }
 
-func (a *aclAPI) RevokeAllInvites(ctx context.Context) error {
+func (a *aclAPI) RevokeAllInvites(ctx context.Context) (err error) {
+	defer typeACLError(ctx, &err)
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -282,7 +287,8 @@ func (a *aclAPI) clearStaleMemberCustody(ctx context.Context) {
 	_ = a.s.clearIssuedKey(ctx, techspace.IssuedKeyMember)
 }
 
-func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm space.Permission) error {
+func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm space.Permission) (err error) {
+	defer typeACLError(ctx, &err)
 	if requestRecordId == "" {
 		return errors.New("acl: AcceptRequest: requestRecordId required")
 	}
@@ -301,7 +307,8 @@ func (a *aclAPI) AcceptRequest(ctx context.Context, requestRecordId string, perm
 	})))
 }
 
-func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
+func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) (err error) {
+	defer typeACLError(ctx, &err)
 	pk, err := decodeIdentity(identity)
 	if err != nil {
 		return err
@@ -313,7 +320,8 @@ func (a *aclAPI) DeclineRequest(ctx context.Context, identity string) error {
 	return translateACLError(mapNoSuchRequest(cl.DeclineRequest(ctx, pk)))
 }
 
-func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) error {
+func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.PermissionChange) (err error) {
+	defer typeACLError(ctx, &err)
 	if len(changes) == 0 {
 		return errors.New("acl: ChangePermissions: empty changes")
 	}
@@ -340,7 +348,8 @@ func (a *aclAPI) ChangePermissions(ctx context.Context, changes []space.Permissi
 	return translateACLError(cl.ChangePermissions(ctx, list.PermissionChangesPayload{Changes: out}))
 }
 
-func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) error {
+func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) (err error) {
+	defer typeACLError(ctx, &err)
 	if len(identities) == 0 {
 		return errors.New("acl: RemoveAccounts: empty identities")
 	}
@@ -366,7 +375,8 @@ func (a *aclAPI) RemoveAccounts(ctx context.Context, identities []string) error 
 	}))
 }
 
-func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) error {
+func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) (err error) {
+	defer typeACLError(ctx, &err)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("acl: %w", err)
 	}
@@ -468,7 +478,8 @@ func (a *aclAPI) holdsMember(ctx context.Context, accounts []list.AccountAdd) (b
 	}), nil
 }
 
-func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerPerm space.Permission) error {
+func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerPerm space.Permission) (err error) {
+	defer typeACLError(ctx, &err)
 	pk, err := decodeIdentity(newOwner)
 	if err != nil {
 		return err
@@ -480,7 +491,8 @@ func (a *aclAPI) OwnershipChange(ctx context.Context, newOwner string, oldOwnerP
 	return translateACLError(cl.OwnershipChange(ctx, pk, toAclPermissions(oldOwnerPerm)))
 }
 
-func (a *aclAPI) RequestSelfRemove(ctx context.Context) error {
+func (a *aclAPI) RequestSelfRemove(ctx context.Context) (err error) {
+	defer typeACLError(ctx, &err)
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -488,7 +500,8 @@ func (a *aclAPI) RequestSelfRemove(ctx context.Context) error {
 	return translateACLError(cl.RequestSelfRemove(ctx))
 }
 
-func (a *aclAPI) CancelJoinRequest(ctx context.Context) error {
+func (a *aclAPI) CancelJoinRequest(ctx context.Context) (err error) {
+	defer typeACLError(ctx, &err)
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -527,7 +540,8 @@ func (a *aclAPI) requireOwner(ctx context.Context, op string) error {
 //
 // guestRoleRefusal runs first: a context that ended before the call
 // returns its error, and a space with no guest role is refused.
-func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
+func (a *aclAPI) CreateGuestKey(ctx context.Context) (_ space.Invite, err error) {
+	defer typeACLError(ctx, &err)
 	if err := a.s.guestRoleRefusal(ctx, "CreateGuestKey"); err != nil {
 		return space.Invite{}, err
 	}
@@ -583,7 +597,8 @@ func (a *aclAPI) CreateGuestKey(ctx context.Context) (space.Invite, error) {
 // minted what), rotating the read key, and clears the owner-side
 // custody — see space.ACL.RevokeGuestKey. A space with no guest role is
 // refused before anything else.
-func (a *aclAPI) RevokeGuestKey(ctx context.Context) error {
+func (a *aclAPI) RevokeGuestKey(ctx context.Context) (err error) {
+	defer typeACLError(ctx, &err)
 	if err := a.s.guestRoleRefusal(ctx, "RevokeGuestKey"); err != nil {
 		return err
 	}
@@ -670,7 +685,8 @@ func (a *aclAPI) RotationPending(ctx context.Context) (bool, error) {
 	return acl.AclState().RotationPending(), nil
 }
 
-func (a *aclAPI) StopSharing(ctx context.Context) error {
+func (a *aclAPI) StopSharing(ctx context.Context) (err error) {
+	defer typeACLError(ctx, &err)
 	change, err := newReadKeyChange()
 	if err != nil {
 		return err
@@ -811,6 +827,29 @@ func translateACLError(err error) error {
 		return fmt.Errorf("%w: %w", space.ErrPlanRequired, err)
 	}
 	return err
+}
+
+// typeACLError sets *err to unreachable(ctx, *err). Deferred, it keeps
+// the caller's context: afterFirstPush rebinds ctx and cancels it.
+func typeACLError(ctx context.Context, err *error) {
+	*err = unreachable(ctx, *err)
+}
+
+// unreachable marks a failure to reach the nodes or the coordinator as
+// space.ErrOffline. A cancelled caller and any other failure, a node's
+// refusal included, keep their own error.
+func unreachable(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() != nil || !networkFailure(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", space.ErrOffline, err)
+}
+
+// networkFailure reports no node answering a dial, or a transport error
+// such as a timeout or a connection cut mid-call (net.ErrClosed).
+func networkFailure(err error) bool {
+	var ne net.Error
+	return errors.Is(err, syncnet.ErrUnableToConnect) || errors.As(err, &ne)
 }
 
 // decodeIdentity parses the SDK-facing identity string (StrKey account

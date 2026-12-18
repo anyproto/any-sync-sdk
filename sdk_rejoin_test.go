@@ -199,7 +199,7 @@ func TestSDK_RejoinDeleted_Refused(t *testing.T) {
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, space.ErrJoinPending)
 			assert.Equal(t, tc.deleted, errors.Is(err, space.ErrSpaceDeleted), "%v", err)
-			assert.Equal(t, tc.offline, errors.Is(err, space.ErrNetworkUnavailable), "%v", err)
+			assert.Equal(t, tc.offline, errors.Is(err, space.ErrOffline), "%v", err)
 			rec, ok := sdk.tsp.Get(ctx, spaceId)
 			require.True(t, ok)
 			assert.Equal(t, techspace.StatusDeleted, rec.RemoteStatus)

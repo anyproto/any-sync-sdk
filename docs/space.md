@@ -122,12 +122,12 @@ type AclSpaceClient interface {
   closes; each request that publishes has 30 seconds of it at most. A
   record whose publish was answered gets its key stored and its
   accounts queued for notification whatever is left of that time. A
-  call that runs out of either limit, or that the close ends, fails
-  with the context's error, and a record that landed with its answer
-  lost then stands without its key or its notifications: an invite with
-  a token nobody holds, for which the next `CreateInvite` returns
-  `ErrDuplicateInvite` until it is revoked, or an added account that is
-  a member and was not notified.
+  call that runs out of either limit fails with `ErrOffline`, one that
+  the close ends with the context's error, and a record that landed
+  with its answer lost then stands without its key or its
+  notifications: an invite with a token nobody holds, for which the
+  next `CreateInvite` returns `ErrDuplicateInvite` until it is revoked,
+  or an added account that is a member and was not notified.
 - **A repeated direct add.** `AddAccounts` that names an account with a
   permission in the space returns `ErrAlreadyMember`: no ACL record is
   sent, the space is not made shareable, nobody of the batch is added,
@@ -212,7 +212,7 @@ it first, or another device withdrew), one snapshot decides:
 - membership granted → the space loads; `ErrJoinNotPending`;
 - request still there → the waiter settles it; `ErrJoinNotPending`;
 - neither → the row is marked ended; nil;
-- chain unreadable → the transport error; row untouched.
+- chain unreadable → `ErrOffline` over the transport error; row untouched.
 
 **`Delete` on a joining row is a withdrawal**, routed through
 `CancelJoin`. A tombstone would leave the request on the chain. If the

@@ -829,30 +829,20 @@ func translateACLError(err error) error {
 	return err
 }
 
-// typeACLError sets *err to its typed meaning (aclFailed). Deferred, it
-// keeps the caller's context: afterFirstPush rebinds ctx and cancels it.
+// typeACLError sets *err to unreachable(ctx, *err). Deferred, it keeps
+// the caller's context: afterFirstPush rebinds ctx and cancels it.
 func typeACLError(ctx context.Context, err *error) {
-	*err = aclFailed(ctx, *err)
-}
-
-// aclFailed gives an ACL operation's failure its typed meaning: any-sync's
-// no-such-account refusal is space.ErrNotFound, and a failure to reach
-// the nodes or the coordinator is space.ErrNetworkUnavailable.
-func aclFailed(ctx context.Context, err error) error {
-	if errors.Is(err, list.ErrNoSuchAccount) {
-		return fmt.Errorf("%w: %w", space.ErrNotFound, err)
-	}
-	return unreachable(ctx, err)
+	*err = unreachable(ctx, *err)
 }
 
 // unreachable marks a failure to reach the nodes or the coordinator as
-// space.ErrNetworkUnavailable. A cancelled caller and any other failure,
-// a node's refusal included, keep their own error.
+// space.ErrOffline. A cancelled caller and any other failure, a node's
+// refusal included, keep their own error.
 func unreachable(ctx context.Context, err error) error {
 	if err == nil || ctx.Err() != nil || !networkFailure(err) {
 		return err
 	}
-	return fmt.Errorf("%w: %w", space.ErrNetworkUnavailable, err)
+	return fmt.Errorf("%w: %w", space.ErrOffline, err)
 }
 
 // networkFailure reports no node answering a dial, or a transport error

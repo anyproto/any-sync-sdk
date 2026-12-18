@@ -30,5 +30,5 @@ func TestTypeACLError_KeepsCallerContext(t *testing.T) {
 		require.NoError(t, ctx.Err())
 		return syncnet.ErrUnableToConnect
 	}
-	require.ErrorIs(t, call(context.Background()), space.ErrNetworkUnavailable)
+	require.ErrorIs(t, call(context.Background()), space.ErrOffline)
 }

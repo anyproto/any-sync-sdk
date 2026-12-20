@@ -17,14 +17,24 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
+	"github.com/anyproto/any-sync-sdk/internal/inbox"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// newAdmissionService builds a Service over a real tech space, offline.
-// No deletion reconciler or inbox runs. closeService closes the Service
-// once; the cleanup closes it and then the rest of the stack.
-func newAdmissionService(t *testing.T, label string) (s *Service, ctx context.Context, closeService func() error) {
+// admissionEnv is a Service over a real tech space, offline. No
+// deletion reconciler or inbox runs.
+type admissionEnv struct {
+	ctx context.Context
+	s   *Service
+	tsp *techspace.Service
+	// closeService closes the Service once; the test's cleanup closes
+	// it, then the rest of the stack.
+	closeService func() error
+}
+
+// newAdmissionEnv builds the stack with the tech space not open yet.
+func newAdmissionEnv(t *testing.T, label string) admissionEnv {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
@@ -39,8 +49,8 @@ func newAdmissionService(t *testing.T, label string) (s *Service, ctx context.Co
 	db, err := anystore.Open(ctx, filepath.Join(dir, "sdk.db"), nil)
 	require.NoError(t, err)
 	tsp := techspace.New(app, db)
-	s = New(app, tsp, tsp, db, nil, nil, nil)
-	closeService = sync.OnceValue(func() error { return s.Close(context.Background()) })
+	s := New(app, tsp, tsp, db, nil, nil, nil)
+	closeService := sync.OnceValue(func() error { return s.Close(context.Background()) })
 	t.Cleanup(func() {
 		bg := context.Background()
 		_ = closeService()
@@ -48,8 +58,15 @@ func newAdmissionService(t *testing.T, label string) (s *Service, ctx context.Co
 		_ = app.Close(bg)
 		_ = db.Close()
 	})
-	require.NoError(t, tsp.Open(ctx))
-	return s, ctx, closeService
+	return admissionEnv{ctx: ctx, s: s, tsp: tsp, closeService: closeService}
+}
+
+// newAdmissionService builds the stack and opens the tech space.
+func newAdmissionService(t *testing.T, label string) (s *Service, ctx context.Context, closeService func() error) {
+	t.Helper()
+	env := newAdmissionEnv(t, label)
+	require.NoError(t, env.tsp.Open(env.ctx))
+	return env.s, env.ctx, env.closeService
 }
 
 // storedSpace builds the storage of a new space the account owns, as a
@@ -191,6 +208,45 @@ func TestAdmit_LookupError(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		assert.NotErrorIs(t, err, space.ErrSpaceUnknown)
 	}
+}
+
+// Admit runs while the tech space opens, as an inbound push during boot
+// does: run with -race, the tech-space id it reads races nothing.
+func TestAdmit_DuringTechSpaceOpen(t *testing.T) {
+	env := newAdmissionEnv(t, "admit-open")
+	const id = "bafyreiadmitduringopen.1"
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = env.s.Admit(env.ctx, id)
+			}
+		}
+	}()
+	require.NoError(t, env.tsp.Open(env.ctx))
+	close(stop)
+	<-done
+
+	require.NoError(t, env.s.Admit(env.ctx, env.tsp.SpaceId()), "the tech space loads")
+	require.ErrorIs(t, env.s.Admit(env.ctx, id), space.ErrSpaceUnknown)
+}
+
+// A direct-add invite whose row read fails is retried with that failure
+// instead of registering the space.
+func TestAdmit_RegularInviteRowReadFails(t *testing.T) {
+	env := newAdmissionEnv(t, "admit-invite")
+	require.NoError(t, env.tsp.Open(env.ctx))
+	body, err := encodeRegularInviteBody(regularInviteBody{SpaceId: "bafyreiregularinvite.1", Name: "Invited"})
+	require.NoError(t, err)
+	require.NoError(t, env.tsp.Close(env.ctx))
+
+	err = env.s.handleRegularInvite(env.ctx, inbox.Message{SenderIdentity: "sender", Body: body})
+	require.ErrorIs(t, err, inbox.ErrRetry)
+	require.ErrorContains(t, err, "read row: techspace: service not open")
 }
 
 // A closed service refuses every load, vouched or not, and the refused

@@ -5,10 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -115,12 +119,17 @@ func killSelf(t *testing.T) {
 }
 
 // killedCreate creates space id under p's root in a child process that
-// dies as mode says, and returns the child's output.
+// dies as mode says, and returns the child's output. It skips the test
+// where the test binary cannot be started again.
 func killedCreate(t *testing.T, p *storageProvider, id, mode string) string {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestKilledCreateHelperProcess$", "-test.count=1")
 	cmd.Env = append(os.Environ(), killModeEnv+"="+mode, killRootEnv+"="+p.root, killSpaceEnv+"="+id)
 	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		t.Skipf("the test binary cannot be started again: %v", err)
+	}
 	require.Error(t, err, "the child must die, output:\n%s", out)
 	require.Contains(t, string(out), killedMarker, "the child must die at the kill point, output:\n%s", out)
 	return string(out)
@@ -177,6 +186,25 @@ func countSetChanges(p *storageProvider) *atomic.Int32 {
 	return &n
 }
 
+// lockDir makes dir refuse new and removed entries until unlock or the
+// test's end. It skips the test where dir stays writable, as it does for
+// root.
+func lockDir(t *testing.T, dir string) (unlock func()) {
+	t.Helper()
+	fi, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.NoError(t, os.Chmod(dir, 0o500))
+	unlock = sync.OnceFunc(func() { require.NoError(t, os.Chmod(dir, fi.Mode().Perm())) })
+	t.Cleanup(unlock)
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, nil, 0o600); err == nil {
+		_ = os.Remove(probe)
+		unlock()
+		t.Skip("a read-only directory stays writable for this user")
+	}
+	return unlock
+}
+
 // armed is ctx carrying the space description a load builds storage from.
 func armed(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload) context.Context {
 	return context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
@@ -188,21 +216,29 @@ func armed(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload) 
 	})
 }
 
-// requireSpace checks st holds the space created with these ACL and
-// settings ids, with the AddSeq index installed.
-func requireSpace(t *testing.T, st spacestorage.SpaceStorage, id, aclId, settingsId string) {
+// spaceIds names a space and the ACL and settings it was created with.
+type spaceIds struct{ space, acl, settings string }
+
+// idsOf names the space payload creates.
+func idsOf(payload spacestorage.SpaceStorageCreatePayload) spaceIds {
+	return spaceIds{space: payload.SpaceHeaderWithId.Id, acl: payload.AclWithId.Id, settings: payload.SpaceSettingsWithId.Id}
+}
+
+// requireSpace checks st holds the space want names, with the AddSeq
+// index installed.
+func requireSpace(t *testing.T, st spacestorage.SpaceStorage, want spaceIds) {
 	t.Helper()
 	ctx := context.Background()
 	state, err := st.StateStorage().GetState(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, id, state.SpaceId)
-	assert.Equal(t, aclId, state.AclId)
-	assert.Equal(t, settingsId, state.SettingsId)
+	assert.Equal(t, want.space, state.SpaceId)
+	assert.Equal(t, want.acl, state.AclId)
+	assert.Equal(t, want.settings, state.SettingsId)
 	acl, err := st.AclStorage()
 	require.NoError(t, err)
 	head, err := acl.Head(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, aclId, head)
+	assert.Equal(t, want.acl, head)
 	assert.True(t, hasAddSeqIndex(t, refDB(st)))
 }
 
@@ -263,7 +299,7 @@ func TestStorageHusk_WaitRemovesHusk(t *testing.T) {
 	payload := makeTestSpaceCreatePayload(t, id)
 	st, err := p.CreateSpaceStorage(ctx, payload)
 	require.NoError(t, err)
-	requireSpace(t, st, id, payload.AclWithId.Id, payload.SpaceSettingsWithId.Id)
+	requireSpace(t, st, idsOf(payload))
 	require.NoError(t, st.Close(ctx))
 }
 
@@ -294,10 +330,57 @@ func TestStorageHusk_ArmedWaitRebuilds(t *testing.T) {
 
 			st, err = p.WaitSpaceStorage(ctx, id)
 			require.NoError(t, err)
-			requireSpace(t, st, id, payload.AclWithId.Id, payload.SpaceSettingsWithId.Id)
+			requireSpace(t, st, idsOf(payload))
 			require.NoError(t, st.Close(ctx))
 		})
 	}
+}
+
+// An open whose ctx describes another space removes the husk and fails
+// as a husk: only the space's own description rebuilds it.
+func TestStorageHusk_ForeignDescriptionFails(t *testing.T) {
+	ctx := context.Background()
+	p := newTestProvider(t)
+	const id = "space.husk.foreign"
+	makeOpenedHusk(t, p.dbPath(id), p.anyStoreConfig())
+
+	_, err := p.WaitSpaceStorage(armed(ctx, makeTestSpaceCreatePayload(t, "space.other")), id)
+	require.ErrorIs(t, err, errStorageHusk)
+	require.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+	requireNoStoreFiles(t, p.dbPath(id))
+	requireNoEntries(t, p)
+}
+
+// A husk whose file cannot be removed fails the open with the removal's
+// error, neither missing nor a husk, and stays with its WAL; once it can
+// be removed, the next open removes it.
+func TestStorageHusk_UnremovableHusk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a read-only directory does not refuse removal on Windows")
+	}
+	ctx := context.Background()
+	p := newTestProvider(t)
+	changes := countSetChanges(p)
+	const id = "space.husk.kept"
+	path := p.dbPath(id)
+	killedCreate(t, p, id, killAtCommit)
+	require.FileExists(t, path+"-wal")
+	unlock := lockDir(t, p.root)
+
+	_, err := p.WaitSpaceStorage(ctx, id)
+	require.ErrorIs(t, err, fs.ErrPermission)
+	require.NotErrorIs(t, err, errStorageHusk)
+	require.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+	require.FileExists(t, path)
+	require.FileExists(t, path+"-wal")
+	assert.Zero(t, changes.Load())
+	requireNoEntries(t, p)
+
+	unlock()
+	_, err = p.WaitSpaceStorage(ctx, id)
+	require.ErrorIs(t, err, errStorageHusk)
+	requireNoStoreFiles(t, path)
+	assert.EqualValues(t, 1, changes.Load())
 }
 
 // Opens racing on a husk share its removal: one reports the husk, the
@@ -369,7 +452,7 @@ func TestStorageHusk_RealStoreIsKept(t *testing.T) {
 	for range 3 {
 		st, err := p.WaitSpaceStorage(ctx, cleanId)
 		require.NoError(t, err)
-		requireSpace(t, st, cleanId, payload.AclWithId.Id, payload.SpaceSettingsWithId.Id)
+		requireSpace(t, st, idsOf(payload))
 		require.NoError(t, st.Close(ctx))
 	}
 	before, err := os.ReadFile(p.dbPath(cleanId))
@@ -389,7 +472,7 @@ func TestStorageHusk_RealStoreIsKept(t *testing.T) {
 	require.ErrorIs(t, err, spacestorage.ErrSpaceStorageExists)
 	st, err = p.WaitSpaceStorage(ctx, walId)
 	require.NoError(t, err)
-	requireSpace(t, st, walId, m[1], m[2])
+	requireSpace(t, st, spaceIds{space: walId, acl: m[1], settings: m[2]})
 	require.NoError(t, st.Close(ctx))
 	require.FileExists(t, p.dbPath(walId))
 
@@ -458,6 +541,6 @@ func TestStorageHusk_ZeroByteFile(t *testing.T) {
 	require.NoError(t, st.Close(ctx))
 	st, err = p.WaitSpaceStorage(ctx, id)
 	require.NoError(t, err)
-	requireSpace(t, st, id, payload.AclWithId.Id, payload.SpaceSettingsWithId.Id)
+	requireSpace(t, st, idsOf(payload))
 	require.NoError(t, st.Close(ctx))
 }

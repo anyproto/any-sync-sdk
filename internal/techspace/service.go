@@ -44,8 +44,9 @@ type Service struct {
 	// open is read lock-free from many methods (incl. background
 	// goroutines like the spaceIndex lazy-seed) and flipped to false by
 	// Close — atomic to keep those concurrent accesses race-free.
-	open    atomic.Bool
-	spaceId string
+	open atomic.Bool
+	// spaceId is read by space loads while Open runs.
+	spaceId atomic.Pointer[string]
 	indexId string
 
 	// avIds caches targetSpaceId → derived account-values carrier
@@ -123,10 +124,11 @@ func (s *Service) SetSweeper(w *spaceobjects.ReindexSweeper) {
 // remotely-added or -removed spaces land in the local index without
 // waiting for the periodic headsync timer. No-op before Open.
 func (s *Service) SyncHeads(ctx context.Context) error {
-	if !s.open.Load() || s.spaceId == "" {
+	spaceId := s.SpaceId()
+	if !s.open.Load() || spaceId == "" {
 		return nil
 	}
-	return s.app.SyncHeads(ctx, s.spaceId)
+	return s.app.SyncHeads(ctx, spaceId)
 }
 
 // Open derives the tech-space id, ensures storage exists, and
@@ -149,7 +151,7 @@ func (s *Service) Open(ctx context.Context) error {
 		return fmt.Errorf("techspace: derive id: %w", err)
 	}
 	spaceId := storageCreate.SpaceHeaderWithId.Id
-	s.spaceId = spaceId
+	s.spaceId.Store(&spaceId)
 
 	// Headless: the tech space is a private registry of tracked foreign
 	// spaces, strictly local to this device — never announced to sync
@@ -174,7 +176,7 @@ func (s *Service) Open(ctx context.Context) error {
 	var bundleIndexId string
 	if idxRoot, derr := objecttree.DeriveObjectTreeRoot(objecttree.ObjectTreeDerivePayload{
 		ChangePayload: []byte(SpaceIndexDeriveSeed),
-		SpaceId:       s.spaceId,
+		SpaceId:       spaceId,
 		IsEncrypted:   true,
 	}, nil); derr == nil {
 		bundleIndexId = idxRoot.Id
@@ -186,7 +188,7 @@ func (s *Service) Open(ctx context.Context) error {
 		App:                  s.app,
 		DB:                   s.db,
 		SignKey:              keys.SignKey,
-		SpaceId:              s.spaceId,
+		SpaceId:              spaceId,
 		Alloc:                object.NewVersionAllocator(""),
 		SystemDatasets:       s.systemDatasets(),
 		DisableHistory:       true,
@@ -278,7 +280,12 @@ func (s *Service) indexObj(ctx context.Context) (*object.Object, error) {
 }
 
 // SpaceId returns the tech-space id once Open has run.
-func (s *Service) SpaceId() string { return s.spaceId }
+func (s *Service) SpaceId() string {
+	if id := s.spaceId.Load(); id != nil {
+		return *id
+	}
+	return ""
+}
 
 // IndexObjectId returns the space-index object id once Open has run.
 func (s *Service) IndexObjectId() string { return s.indexId }
@@ -1117,7 +1124,7 @@ var ErrSpaceRegistryUnknown = errors.New("techspace: unknown (spaceId, treeId)")
 // An id any-sync can't resolve fails inside Store.Get and
 // the syncer skips it.
 func (s *Service) GetTree(ctx context.Context, spaceId, treeId string) (objecttree.ObjectTree, error) {
-	if spaceId != s.spaceId {
+	if spaceId != s.SpaceId() {
 		return nil, ErrSpaceRegistryUnknown
 	}
 	obj, err := s.store.Get(ctx, treeId)
@@ -1138,14 +1145,14 @@ func (s *Service) GetTree(ctx context.Context, spaceId, treeId string) (objecttr
 // PutTree converge on the same deterministic tree.)
 // HasTree reports whether the tech space already stores treeId.
 func (s *Service) HasTree(ctx context.Context, spaceId, treeId string) (bool, error) {
-	if spaceId != s.spaceId {
+	if spaceId != s.SpaceId() {
 		return false, ErrSpaceRegistryUnknown
 	}
 	return s.store.HasTree(ctx, treeId)
 }
 
 func (s *Service) PutTree(ctx context.Context, spaceId string, payload treestorage.TreeStorageCreatePayload) error {
-	if spaceId != s.spaceId {
+	if spaceId != s.SpaceId() {
 		return ErrSpaceRegistryUnknown
 	}
 	_, err := s.store.PutTreeFromPayload(ctx, payload)
@@ -1160,7 +1167,7 @@ func (s *Service) PutTree(ctx context.Context, spaceId string, payload treestora
 // Unconditional like the regular path — dropping the index object
 // would merely force a reload on next use.
 func (s *Service) MarkTreeDeleted(_ context.Context, spaceId, treeId string) error {
-	if spaceId == s.spaceId && s.store != nil {
+	if spaceId == s.SpaceId() && s.store != nil {
 		s.store.Drop(treeId)
 	}
 	return nil
@@ -1174,7 +1181,7 @@ func (s *Service) MarkTreeDeleted(_ context.Context, spaceId, treeId string) err
 // deleted-storage mark) and no SDK path ever legitimately requests it,
 // so a request can only be a bug we'd rather surface than obey.
 func (s *Service) DeleteTree(ctx context.Context, spaceId, treeId string) error {
-	if spaceId != s.spaceId {
+	if spaceId != s.SpaceId() {
 		return ErrSpaceRegistryUnknown
 	}
 	if treeId == s.indexId {

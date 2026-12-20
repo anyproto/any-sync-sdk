@@ -109,15 +109,11 @@ type SpaceHooks interface {
 	Admit(ctx context.Context, spaceId string) error
 }
 
-// admit asks the wired hooks whether spaceId may load. Nothing wired
-// admits.
-func (a *App) admit(ctx context.Context, spaceId string) error {
-	h := a.spaceHooks.Load()
-	if h == nil {
-		return nil
-	}
-	return (*h).Admit(ctx, spaceId)
-}
+// bareCtx is a ctx with its values hidden.
+type bareCtx struct{ context.Context }
+
+// Value reports no value for any key.
+func (bareCtx) Value(any) any { return nil }
 
 // spaceCache is the ocache plus its non-blocking Peek.
 type spaceCache interface {
@@ -134,6 +130,17 @@ func (a *App) newSpaceCache() spaceCache {
 		ocache.WithTTL(spaceLoaderTTL),
 		ocache.WithGCPeriod(spaceLoaderGC),
 	).(spaceCache)
+}
+
+// admit asks the wired hooks whether spaceId may load. Nothing wired
+// admits. The hooks get the ctx's cancellation without its values: what
+// one caller attached to its load is not theirs to read.
+func (a *App) admit(ctx context.Context, spaceId string) error {
+	h := a.spaceHooks.Load()
+	if h == nil {
+		return nil
+	}
+	return (*h).Admit(bareCtx{ctx}, spaceId)
 }
 
 // loadSpaceForCache is the ocache LoadFunc. Independent of "is this a

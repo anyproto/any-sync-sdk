@@ -2,10 +2,14 @@ package anysyncsdk
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +25,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	"github.com/anyproto/any-sync-sdk/internal/spaceimpl"
+	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -35,15 +40,15 @@ func admissionSDK(t *testing.T, dir string) (*SDK, context.Context) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-	sdk := openOffline(t, ctx, dir)
-	t.Cleanup(func() { _ = sdk.Close() })
+	sdk, _ := openOffline(t, ctx, dir)
 	waitBoot(t, ctx, sdk)
 	return sdk, ctx
 }
 
 // openOffline opens an offline SDK on dir and fails the test when Open
-// does not return in time.
-func openOffline(t *testing.T, ctx context.Context, dir string) *SDK {
+// does not return in time. The test's cleanup closes the SDK; closeSDK
+// closes it earlier, once.
+func openOffline(t *testing.T, ctx context.Context, dir string) (sdk *SDK, closeSDK func() error) {
 	t.Helper()
 	type opened struct {
 		sdk *SDK
@@ -58,11 +63,13 @@ func openOffline(t *testing.T, ctx context.Context, dir string) *SDK {
 	select {
 	case o := <-done:
 		require.NoError(t, o.err)
-		return o.sdk
+		sdk = o.sdk
 	case <-time.After(time.Minute):
-		t.Fatal("Open does not return")
-		return nil
+		require.FailNow(t, "Open does not return")
 	}
+	closeSDK = sync.OnceValue(sdk.Close)
+	t.Cleanup(func() { _ = closeSDK() })
+	return sdk, closeSDK
 }
 
 func waitBoot(t *testing.T, ctx context.Context, sdk *SDK) {
@@ -70,7 +77,7 @@ func waitBoot(t *testing.T, ctx context.Context, sdk *SDK) {
 	select {
 	case <-sdk.BootstrapDone():
 	case <-ctx.Done():
-		t.Fatal("boot pass did not finish")
+		require.FailNow(t, "boot pass did not finish")
 	}
 }
 
@@ -121,12 +128,11 @@ func spaceDBPath(dataDir, spaceId string) string {
 }
 
 // writeHusk replaces path with what a create killed before its commit
-// leaves: an any-store file with content and no collection.
+// leaves: an any-store file with content and no collection. The store
+// at path must be closed.
 func writeHusk(t *testing.T, ctx context.Context, path string) {
 	t.Helper()
-	for _, suffix := range []string{"", "-wal", "-shm", ".lock"} {
-		_ = os.Remove(path + suffix)
-	}
+	removeFiles(t, path, "", "-wal", "-shm", ".lock")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	db, err := anystorev1.Open(ctx, path, nil)
 	require.NoError(t, err)
@@ -134,12 +140,21 @@ func writeHusk(t *testing.T, ctx context.Context, path string) {
 	require.NoError(t, err)
 	require.Empty(t, names)
 	require.NoError(t, db.Close())
-	for _, suffix := range []string{"-wal", "-shm"} {
-		_ = os.Remove(path + suffix)
-	}
+	removeFiles(t, path, "-wal", "-shm")
 	fi, err := os.Stat(path)
 	require.NoError(t, err)
 	require.NotZero(t, fi.Size(), "a husk has content")
+}
+
+// removeFiles removes path with each suffix; a file that is already gone
+// is fine.
+func removeFiles(t *testing.T, path string, suffixes ...string) {
+	t.Helper()
+	for _, suffix := range suffixes {
+		if err := os.Remove(path + suffix); !errors.Is(err, fs.ErrNotExist) {
+			require.NoError(t, err)
+		}
+	}
 }
 
 func encodedGuestKey(t *testing.T) string {
@@ -155,6 +170,54 @@ func encodedGuestKey(t *testing.T) string {
 func resident(sdk *SDK, spaceId string) bool {
 	_, ok := sdk.app.PeekSpace(spaceId)
 	return ok
+}
+
+// admissionGate holds every load of one space in its admission until
+// release, then leaves the verdict to the SDK's own admission.
+type admissionGate struct {
+	sdk      *SDK
+	id       string
+	held     chan struct{}
+	released chan struct{}
+	markHeld func()
+	release  func()
+}
+
+func (g *admissionGate) Admit(ctx context.Context, spaceId string) error {
+	if spaceId == g.id {
+		g.markHeld()
+		select {
+		case <-g.released:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return g.sdk.spaces.Admit(ctx, spaceId)
+}
+
+// waitHeld returns once a load of the space is held.
+func (g *admissionGate) waitHeld(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.held:
+	case <-time.After(admissionCallTimeout):
+		require.FailNow(t, "no load reached admission")
+	}
+}
+
+// holdAdmission puts a gate for spaceId in front of sdk's admission
+// until the test ends.
+func holdAdmission(t *testing.T, sdk *SDK, spaceId string) *admissionGate {
+	t.Helper()
+	g := &admissionGate{sdk: sdk, id: spaceId, held: make(chan struct{}), released: make(chan struct{})}
+	g.markHeld = sync.OnceFunc(func() { close(g.held) })
+	g.release = sync.OnceFunc(func() { close(g.released) })
+	sdk.app.SetSpaceHooks(g)
+	t.Cleanup(func() {
+		g.release()
+		sdk.app.SetSpaceHooks(sdk.spaces)
+	})
+	return g
 }
 
 // Each row state against every loader of a stored, unloaded space: the
@@ -310,8 +373,9 @@ func TestSDK_Admission_ResidentSpaceServesUntilEvicted(t *testing.T) {
 }
 
 // Derive and 1-1 vouch for the space they create offline before its
-// row says so: a new seed, a reload after evict, a 1-1 with no row, a
-// re-add over a 1-1 delete and the accept of an incoming 1-1.
+// row says so: a new seed, a 1-1 with no row, a re-add over a 1-1 delete
+// and the accept of an incoming 1-1. A derive repeated after an evict
+// loads on the active row the first one wrote.
 func TestSDK_Admission_VouchedCreatesOffline(t *testing.T) {
 	sdk, ctx := admissionSDK(t, t.TempDir())
 	rowOf := func(id string) techspace.SpaceIndexRecord {
@@ -445,13 +509,12 @@ func TestSDK_Admission_JoinLoadersVouch(t *testing.T) {
 	}
 }
 
-// From the moment Close begins, a load is refused as closing, and Close
-// ends within its bound.
-func TestSDK_Admission_CloseRefusesLoads(t *testing.T) {
-	dir := t.TempDir()
+// While Close runs, the first refusal Admit gives is the closing one;
+// after Close nothing loads, and Close ends within its bound.
+func TestSDK_Admission_CloseRefusesAsClosing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	sdk := openOffline(t, ctx, dir)
+	sdk, closeSDK := openOffline(t, ctx, t.TempDir())
 	waitBoot(t, ctx, sdk)
 	held := storedSpace(t, ctx, sdk)
 	addRow(t, ctx, sdk, techspace.SpaceIndexRecord{Id: held, RemoteStatus: techspace.StatusActive, LocalStatus: techspace.StatusActive})
@@ -460,10 +523,12 @@ func TestSDK_Admission_CloseRefusesLoads(t *testing.T) {
 	wmWrite(t, ctx, loaded, 1)
 	require.NoError(t, sdk.spaces.Admit(ctx, held))
 
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	defer stopPoll()
 	refused := make(chan error, 1)
 	go func() {
-		for {
-			if err := sdk.spaces.Admit(ctx, held); err != nil {
+		for pollCtx.Err() == nil {
+			if err := sdk.spaces.Admit(pollCtx, held); err != nil {
 				refused <- err
 				return
 			}
@@ -471,7 +536,7 @@ func TestSDK_Admission_CloseRefusesLoads(t *testing.T) {
 		}
 	}()
 	start := time.Now()
-	require.NoError(t, sdk.Close())
+	require.NoError(t, closeSDK())
 	elapsed := time.Since(start)
 	t.Logf("Close took %v", elapsed)
 	assert.Less(t, elapsed, 30*time.Second)
@@ -480,29 +545,40 @@ func TestSDK_Admission_CloseRefusesLoads(t *testing.T) {
 	case err := <-refused:
 		require.ErrorIs(t, err, anysyncx.ErrSpaceClosing, "the first refusal is the closing one")
 	case <-time.After(5 * time.Second):
-		t.Fatal("Admit never refused")
+		require.FailNow(t, "Admit never refused")
 	}
 	_, err = sdk.app.GetSpace(ctx, held)
 	require.Error(t, err)
 	require.False(t, resident(sdk, held), "nothing loads after Close")
 }
 
-// A row read that fails is the error of every lifecycle call, never an
-// unknown space, and nothing is written.
-func TestSDK_Admission_CancelledRowRead(t *testing.T) {
-	sdk, ctx := admissionSDK(t, t.TempDir())
+// A row read that fails is the error of every call that reads the row:
+// wrapped where that call reads it, never an unknown space, and nothing
+// is written. The tech-space service closes after setup; the spaces
+// Derive and OneToOne load are resident, so every call reaches its read.
+func TestSDK_Admission_FailedRowRead(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	sdk, closeSDK := openOffline(t, ctx, dir)
+	waitBoot(t, ctx, sdk)
+
 	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Existing"})
 	require.NoError(t, err)
 	existing := sp.Id()
-
-	cid, _, _ := strings.Cut(sdk.tsp.SpaceId(), ".")
-	unknown, joinId, guestId := cid+".11", cid+".12", cid+".13"
-	req := space.DeriveRequest{Seed: []byte("test/admission/cancelled")}
-	derivedId, err := sdk.Spaces().DeriveId(ctx, req)
+	req := space.DeriveRequest{Seed: []byte("test/admission/failed-read")}
+	derived, err := sdk.Spaces().Derive(ctx, req)
 	require.NoError(t, err)
 	peer, err := accountdata.NewRandom()
 	require.NoError(t, err)
 	peerId := peer.SignKey.GetPublic().Account()
+	one, err := sdk.Spaces().OneToOne(ctx, peerId)
+	require.NoError(t, err)
+	require.True(t, resident(sdk, derived.Id()), "Derive finds its space loaded")
+	require.True(t, resident(sdk, one.Id()), "OneToOne finds its space loaded")
+
+	cid, _, _ := strings.Cut(sdk.tsp.SpaceId(), ".")
+	unknown, joinId, guestId := cid+".11", cid+".12", cid+".13"
 	incoming, err := accountdata.NewRandom()
 	require.NoError(t, err)
 	inviteKey, _, err := crypto.GenerateRandomEd25519KeyPair()
@@ -512,79 +588,167 @@ func TestSDK_Admission_CancelledRowRead(t *testing.T) {
 	guestToken, err := space.EncodeInvite(space.Invite{SpaceId: guestId, InviteKey: inviteKey, Kind: space.InviteKindGuest})
 	require.NoError(t, err)
 
-	ended, cancel := context.WithCancel(ctx)
-	cancel()
+	require.NoError(t, sdk.tsp.Close(ctx))
 	spaces := sdk.Spaces()
 	for _, call := range []struct {
-		name string
-		fn   func() error
+		name, site string
+		fn         func() error
 	}{
-		{"Get", func() error { _, err := spaces.Get(ended, existing); return err }},
-		{"Get unknown", func() error { _, err := spaces.Get(ended, unknown); return err }},
-		{"Delete", func() error { return spaces.Delete(ended, existing) }},
-		{"Track", func() error { return spaces.Track(ended, unknown) }},
-		{"Derive", func() error { _, err := spaces.Derive(ended, req); return err }},
-		{"OneToOne", func() error { _, err := spaces.OneToOne(ended, peerId); return err }},
-		{"AcceptOneToOne", func() error { _, err := spaces.AcceptOneToOne(ended, unknown); return err }},
-		{"DeclineOneToOne", func() error { return spaces.DeclineOneToOne(ended, unknown) }},
-		{"RegisterIncoming", func() error {
-			return spaces.RegisterIncoming(ended, incoming.SignKey.GetPublic().Account(), space.AccountMetadata{})
+		{"Get", fmt.Sprintf("space %q: read row", existing), func() error { _, err := spaces.Get(ctx, existing); return err }},
+		{"SetSettings", "SetSettings: read row", func() error { return spaces.SetSettings(ctx, existing, map[string]any{"k": "v"}, nil) }},
+		{"SetAnySpaceType", "SetAnySpaceType: read row", func() error { return spaces.SetAnySpaceType(ctx, existing, "test.kind") }},
+		{"Delete", "Delete: read row", func() error { return spaces.Delete(ctx, existing) }},
+		{"Derive", "Derive: read row", func() error { _, err := spaces.Derive(ctx, req); return err }},
+		{"OneToOne", "activate 1-1: read row", func() error { _, err := spaces.OneToOne(ctx, peerId); return err }},
+		{"AcceptOneToOne", "AcceptOneToOne: read row", func() error { _, err := spaces.AcceptOneToOne(ctx, unknown); return err }},
+		{"DeclineOneToOne", "DeclineOneToOne: read row", func() error { return spaces.DeclineOneToOne(ctx, unknown) }},
+		{"RegisterIncoming", "RegisterIncoming: read row", func() error {
+			return spaces.RegisterIncoming(ctx, incoming.SignKey.GetPublic().Account(), space.AccountMetadata{})
 		}},
-		{"Join", func() error { _, err := spaces.Join(ended, space.JoinRequest{Invite: joinToken}); return err }},
-		{"CancelJoin", func() error { return spaces.CancelJoin(ended, unknown) }},
-		{"JoinGuest", func() error { _, err := spaces.JoinGuest(ended, guestToken); return err }},
-		{"AcceptInvite", func() error { _, err := spaces.AcceptInvite(ended, unknown); return err }},
-		{"DeclineInvite", func() error { return spaces.DeclineInvite(ended, unknown) }},
-		{"SetSettings", func() error { return spaces.SetSettings(ended, unknown, map[string]any{"k": "v"}, nil) }},
-		{"SetAnySpaceType", func() error { return spaces.SetAnySpaceType(ended, unknown, "test.kind") }},
-		{"RunFileJob", func() error {
-			return sdk.spaces.RunFileJob(ended, status.Job{Kind: status.KindDurable, SpaceId: existing, FileId: "file"})
+		{"Join", "Join: read row", func() error { _, err := spaces.Join(ctx, space.JoinRequest{Invite: joinToken}); return err }},
+		{"CancelJoin", "CancelJoin: read row", func() error { return spaces.CancelJoin(ctx, unknown) }},
+		{"JoinGuest", "JoinGuest: read row", func() error { _, err := spaces.JoinGuest(ctx, guestToken); return err }},
+		{"AcceptInvite", "AcceptInvite: read row", func() error { _, err := spaces.AcceptInvite(ctx, unknown); return err }},
+		{"DeclineInvite", "DeclineInvite: read row", func() error { return spaces.DeclineInvite(ctx, unknown) }},
+		{"Track", "Track: read row", func() error { return spaces.Track(ctx, unknown) }},
+		{"RunFileJob", "file job: read row", func() error {
+			return sdk.spaces.RunFileJob(ctx, status.Job{Kind: status.KindDurable, SpaceId: existing, FileId: "file"})
 		}},
+		{"CreateChild", "CreateChild: read row", func() error {
+			_, err := spaces.CreateChild(ctx, space.CreateChildRequest{ParentSpaceId: existing, Name: "Child"})
+			return err
+		}},
+		{"RetryPush", "RetryPush: read row", func() error { return spaces.RetryPush(ctx, existing) }},
 	} {
 		err := call.fn()
-		require.ErrorIs(t, err, context.Canceled, call.name)
+		require.ErrorContains(t, err, call.site+": techspace: service not open", call.name)
 		assert.NotErrorIs(t, err, space.ErrSpaceUnknown, call.name)
 	}
 
-	rec, ok := sdk.tsp.Get(ctx, existing)
+	require.NoError(t, closeSDK())
+	sdk, ctx = admissionSDK(t, dir)
+	rec, ok, err := sdk.tsp.Lookup(ctx, existing)
+	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, techspace.StatusActive, rec.RemoteStatus, "Delete wrote nothing")
-	for _, id := range []string{unknown, joinId, guestId, derivedId, oneToOneId(t, sdk, peer), oneToOneId(t, sdk, incoming)} {
-		_, ok := sdk.tsp.Get(ctx, id)
+	assert.Empty(t, rec.Settings, "SetSettings wrote nothing")
+	assert.Empty(t, rec.AnySpaceType, "SetAnySpaceType wrote nothing")
+	for _, id := range []string{unknown, joinId, guestId, oneToOneId(t, sdk, incoming)} {
+		_, ok, err := sdk.tsp.Lookup(ctx, id)
+		require.NoError(t, err)
 		assert.False(t, ok, "no row for %s", id)
-	}
-	for _, id := range []string{derivedId, oneToOneId(t, sdk, peer)} {
 		assert.False(t, sdk.app.SpaceExists(id), "no storage for %s", id)
-		require.False(t, resident(sdk, id), "nothing loaded")
 	}
 }
 
-// Info of a joining or ended row whose space is not loaded reads the row
-// only: it neither loads nor pulls the space.
-func TestSDK_Admission_InfoLoadsNothing(t *testing.T) {
+// Info of a joining or ended row answers while a load of the space is
+// held in admission, and loads and pulls nothing.
+func TestSDK_Admission_InfoAnswersDuringLoad(t *testing.T) {
 	sdk, ctx := admissionSDK(t, t.TempDir())
 	cid, _, _ := strings.Cut(sdk.tsp.SpaceId(), ".")
 	for _, tc := range []struct {
 		name, id, remote string
 		want             space.Status
+		refusal          error
 	}{
-		{"joining", cid + ".21", techspace.JoiningRemoteStatus, space.StatusJoining},
-		{"join ended", cid + ".22", techspace.JoinEndedRemoteStatus, space.StatusDeleted},
+		{"joining", cid + ".21", techspace.JoiningRemoteStatus, space.StatusJoining, space.ErrSpaceNotAccepted},
+		{"join ended", cid + ".22", techspace.JoinEndedRemoteStatus, space.StatusDeleted, space.ErrSpaceDeleted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addRow(t, ctx, sdk, techspace.SpaceIndexRecord{Id: tc.id, RemoteStatus: tc.remote})
+			gate := holdAdmission(t, sdk, tc.id)
+			loaded := make(chan error, 1)
+			go func() {
+				_, err := sdk.app.GetSpace(ctx, tc.id)
+				loaded <- err
+			}()
+			gate.waitHeld(t)
+
 			infos := make(chan space.SpaceInfo, 1)
 			go func() { infos <- sdk.spaces.HandleForTest(tc.id).Info() }()
 			select {
 			case info := <-infos:
 				assert.Equal(t, tc.want, info.Status)
 			case <-time.After(admissionCallTimeout):
-				t.Fatal("Info waits on a load")
+				require.FailNow(t, "Info waits on the load in flight")
+			}
+
+			gate.release()
+			select {
+			case err := <-loaded:
+				require.ErrorIs(t, err, tc.refusal)
+			case <-time.After(admissionCallTimeout):
+				require.FailNow(t, "the load does not end")
 			}
 			require.False(t, resident(sdk, tc.id), "Info loads nothing")
 			assert.False(t, sdk.app.SpaceExists(tc.id), "Info pulls nothing")
 		})
 	}
+}
+
+// An object derive in an evicted space loads the space while the tech
+// index object is out of its cache. The row read of that load carries
+// none of the derive's ctx: the index object holds its own tree, the
+// derived tree stays out of the tech space, and rows stay writable.
+func TestSDK_Admission_RowReadCarriesNoLoadValues(t *testing.T) {
+	sdk, ctx := admissionSDK(t, t.TempDir())
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Evicted"})
+	require.NoError(t, err)
+	id := sp.Id()
+	st := sdk.spaces.StoreFor(id)
+	indexId := sdk.tsp.IndexObjectId()
+	require.NoError(t, sdk.app.EvictSpace(ctx, id))
+	// Stands in for the index object's idle eviction.
+	sdk.tsp.Store().Drop(indexId)
+
+	obj, err := st.Derive(ctx, spaceobjects.DeriveOpts{ChangePayload: []byte("test/admission/object")})
+	require.NoError(t, err)
+	require.True(t, resident(sdk, id), "the derive loads the space")
+	idx := sdk.tsp.Store().PeekLoaded(indexId)
+	require.NotNil(t, idx, "the row read loads the index object")
+	assert.Equal(t, indexId, idx.Tree().Id(), "the index object holds its own tree")
+
+	tech, err := sdk.app.GetSpace(ctx, sdk.tsp.SpaceId())
+	require.NoError(t, err)
+	_, err = tech.Inner().Storage().HeadStorage().GetEntry(ctx, obj.Id())
+	require.ErrorIs(t, err, anystorev1.ErrDocNotFound, "the derived tree is not in the tech space")
+
+	_, err = sdk.tsp.SetSettings(ctx, id, map[string]any{"k": "v"}, nil)
+	require.NoError(t, err, "a row write")
+	rec, ok, err := sdk.tsp.Lookup(ctx, id)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, "v", rec.Settings["k"])
+}
+
+// A guest row whose key does not decode fails the load with the decode
+// error: the space is neither loaded as the account nor pulled.
+func TestSDK_Admission_UndecodableGuestKey(t *testing.T) {
+	sdk, ctx := admissionSDK(t, t.TempDir())
+	stored := storedSpace(t, ctx, sdk)
+	cid, _, _ := strings.Cut(sdk.tsp.SpaceId(), ".")
+	missing := cid + ".31"
+	for _, id := range []string{stored, missing} {
+		addRow(t, ctx, sdk, techspace.SpaceIndexRecord{
+			Id: id, GuestKey: "not a key", RemoteStatus: techspace.StatusActive, LocalStatus: techspace.StatusActive,
+		})
+		for _, call := range []struct {
+			name string
+			fn   func(ctx context.Context) error
+		}{
+			{"cache load", func(ctx context.Context) error { _, err := sdk.app.GetSpace(ctx, id); return err }},
+			{"Spaces().Get", func(ctx context.Context) error { _, err := sdk.Spaces().Get(ctx, id); return err }},
+		} {
+			callCtx, cancel := context.WithTimeout(ctx, admissionCallTimeout)
+			err := call.fn(callCtx)
+			cancel()
+			var corrupt base64.CorruptInputError
+			require.ErrorAs(t, err, &corrupt, call.name)
+			require.False(t, resident(sdk, id), call.name)
+		}
+	}
+	assert.True(t, sdk.app.SpaceExists(stored), "the storage is kept")
+	assert.False(t, sdk.app.SpaceExists(missing), "nothing is pulled")
 }
 
 // A tech-space storage file left without content by a killed first boot
@@ -594,11 +758,11 @@ func TestSDK_Admission_TechSpaceHusk(t *testing.T) {
 		dir := t.TempDir()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		sdk := openOffline(t, ctx, dir)
+		sdk, closeSDK := openOffline(t, ctx, dir)
 		_, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Before"})
 		require.NoError(t, err)
 		techId := sdk.TechSpaceId()
-		require.NoError(t, sdk.Close())
+		require.NoError(t, closeSDK())
 		require.FileExists(t, spaceDBPath(dir, techId))
 		writeHusk(t, ctx, spaceDBPath(dir, techId))
 
@@ -615,9 +779,9 @@ func TestSDK_Admission_TechSpaceHusk(t *testing.T) {
 		minted := t.TempDir()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		sdk := openOffline(t, ctx, minted)
+		sdk, closeSDK := openOffline(t, ctx, minted)
 		techId := sdk.TechSpaceId()
-		require.NoError(t, sdk.Close())
+		require.NoError(t, closeSDK())
 
 		dir := t.TempDir()
 		wallet, err := os.ReadFile(filepath.Join(minted, "wallet.key"))
@@ -687,7 +851,6 @@ func TestSDK_Admission_SpaceHusk(t *testing.T) {
 			err = tc.load(quick(), id)
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, context.DeadlineExceeded, "no pull")
-			assert.Contains(t, err.Error(), "unfinished space storage removed")
 			assert.False(t, sdk.app.SpaceExists(id), "the husk is removed")
 			require.False(t, resident(sdk, id), "nothing loads")
 		})
@@ -700,20 +863,17 @@ func TestSDK_Admission_BootOverHusk(t *testing.T) {
 	dir := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	sdk := openOffline(t, ctx, dir)
+	sdk, closeSDK := openOffline(t, ctx, dir)
 	husk, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Husk"})
 	require.NoError(t, err)
 	other, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Other"})
 	require.NoError(t, err)
 	wmWrite(t, ctx, other, 1)
 	huskId, otherId := husk.Id(), other.Id()
-	require.NoError(t, sdk.Close())
+	require.NoError(t, closeSDK())
 	writeHusk(t, ctx, spaceDBPath(dir, huskId))
 
-	bootCtx, cancelBoot := context.WithTimeout(ctx, 30*time.Second)
-	defer cancelBoot()
-	sdk, _ = admissionSDK(t, dir)
-	waitBoot(t, bootCtx, sdk)
+	sdk, ctx = admissionSDK(t, dir)
 	require.True(t, resident(sdk, otherId), "the boot pass loads the other space")
 	assert.False(t, sdk.app.SpaceExists(huskId), "the boot pass removes the husk")
 	reopened, err := sdk.Spaces().Get(ctx, otherId)

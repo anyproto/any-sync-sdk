@@ -26,8 +26,10 @@ barrier, the pre-build check, the closed-store retry, the second
 `EvictSpace`, the polling `EvictSpace` loop, the sync-job drain with its
 resume function, the create-load retry token, the load scope.
 
-Defects that remain. A model config reproduces each of 1–7, 9 and 10; 8
-follows from the close order; 11–16 are read from the code.
+Defects. A model config reproduces each of 1–7, 9 and 10; 8 follows from
+the close order; 11–16 are read from the code. Phase 1 closes 7 for loads
+(a space already loaded is not checked again), 12, and 13 on the paths
+that create, load or delete a space.
 
 1. A `Get` that read the row and passed `GetSpace` before a delete builds
    a Store after the offload finished and reopens the swept collections.
@@ -204,7 +206,8 @@ the load. It refuses when:
 
 - the SDK is closing;
 - the row cannot be read (the error is returned, not turned into "unknown");
-- the row is absent (the tech space is exempt);
+- the row is absent and no operation vouches for the space (the tech
+  space is exempt);
 - the row carries the account-wide tombstone;
 - the row is deleted in a way the account can undo (1-1, guest, ended
   join), or `MaterializeBlock` blocks it, and no operation vouches for
@@ -267,9 +270,9 @@ transaction, so a killed create leaves a file with content and no
 collection. The open that finds such a file removes it: the space is no
 longer counted as stored. A load that carries the space's description
 builds the storage at once; any other fails without a pull, and later
-loads treat the space as not stored. Today only a zero-byte file is
-recognised. The tech space's first load carries its own description, so a
-file left by a killed first boot is built again locally.
+loads treat the space as not stored. The tech space's first load carries
+its own description, so a file left by a killed first boot is built again
+locally.
 
 `spaceImpl` handles resolve the runtime per call, so a call after an evict
 reloads and a call after a delete returns `ErrSpaceDeleted`.

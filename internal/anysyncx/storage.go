@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -259,8 +260,7 @@ func (s *storageProvider) WaitSpaceStorage(ctx context.Context, id string) (spac
 		// open-with-create mints one when a reader races an offload that
 		// removes the file between its stat and its open. Report missing
 		// so the pull bootstrap recreates the space; CreateSpaceStorage
-		// sweeps the husk. No removal here — a legit creator's file is
-		// also briefly zero-byte and must not be unlinked under it.
+		// sweeps the husk.
 		if statErr == nil && fi.Size() == 0 {
 			return nil, nil, spacestorage.ErrSpaceStorageMissing
 		}
@@ -278,11 +278,13 @@ func (s *storageProvider) WaitSpaceStorage(ctx context.Context, id string) (spac
 			// A create killed before its commit left this file: it holds
 			// no space, and while it stays the space counts as stored.
 			// acquire runs one open per space, so no creator is behind it.
-			removeStoreFiles(path)
+			if err := removeStoreFiles(path); err != nil {
+				return nil, nil, fmt.Errorf("anysyncx: remove unfinished space storage %s: %w", id, err)
+			}
 			s.notifySetChange()
 			// A load that can build the storage does so now. Any other
 			// fails without a pull; the next one finds no file.
-			if _, ok := ctx.Value(commonspace.AddSpaceCtxKey).(commonspace.SpaceDescription); ok {
+			if d, ok := ctx.Value(commonspace.AddSpaceCtxKey).(commonspace.SpaceDescription); ok && d.SpaceHeader != nil && d.SpaceHeader.Id == id {
 				return nil, nil, spacestorage.ErrSpaceStorageMissing
 			}
 			return nil, nil, fmt.Errorf("%w: %s", errStorageHusk, id)
@@ -306,7 +308,7 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 			// Zero-byte husk (see WaitSpaceStorage) — sweep it, with its
 			// companions, and create fresh. Safe here: acquire runs one
 			// open per space, so no creator can be behind the empty file.
-			removeStoreFiles(path)
+			_ = removeStoreFiles(path)
 		}
 		db, err := anystorev1.Open(ctx, path, s.anyStoreConfig())
 		if err != nil {
@@ -315,7 +317,7 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 		st, err := spacestorage.Create(ctx, db, payload)
 		if err != nil {
 			_ = db.Close()
-			removeStoreFiles(path)
+			_ = removeStoreFiles(path)
 			return nil, nil, err
 		}
 		if err := s.ensureAddSeqIndex(id, db); err != nil {
@@ -329,23 +331,6 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 	}
 	s.notifySetChange()
 	return st, nil
-}
-
-// isHusk reports a db that holds no collection. A space create commits
-// every collection in one transaction, so a db that has none is what a
-// create killed before its commit left behind. An unreadable db is not a
-// husk.
-func isHusk(ctx context.Context, db anystorev1.DB) bool {
-	names, err := db.GetCollectionNames(ctx)
-	return err == nil && len(names) == 0
-}
-
-// removeStoreFiles removes a store's db file and its companions: sqlite's
-// -wal and -shm and the durability sentinel.
-func removeStoreFiles(path string) {
-	for _, suffix := range []string{"", "-wal", "-shm", ".lock"} {
-		_ = os.Remove(path + suffix)
-	}
 }
 
 // acquire returns a new reference to the space's store, opening it with
@@ -677,4 +662,26 @@ func (s *storageProvider) closeAll() {
 			storageLog.Warn("close: space store", zap.String("spaceId", e.id), zap.Error(err))
 		}
 	}
+}
+
+// isHusk reports a db that holds no collection. A space create commits
+// every collection in one transaction, so a db that has none is what a
+// create killed before its commit left behind. An unreadable db is not a
+// husk.
+func isHusk(ctx context.Context, db anystorev1.DB) bool {
+	names, err := db.GetCollectionNames(ctx)
+	return err == nil && len(names) == 0
+}
+
+// removeStoreFiles removes a store's db file, then its companions:
+// sqlite's -wal and -shm and the durability sentinel. A db file that
+// stays keeps its companions and is reported.
+func removeStoreFiles(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm", ".lock"} {
+		_ = os.Remove(path + suffix)
+	}
+	return nil
 }

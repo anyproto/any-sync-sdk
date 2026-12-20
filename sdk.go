@@ -406,11 +406,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		if !ok || rec.GuestKey == "" {
 			return nil, nil
 		}
-		key, err := crypto.DecodeKeyFromString(rec.GuestKey, crypto.UnmarshalEd25519PrivateKey, nil)
-		if err != nil {
-			return nil, nil
-		}
-		return key, nil
+		return crypto.DecodeKeyFromString(rec.GuestKey, crypto.UnmarshalEd25519PrivateKey, nil)
 	})
 	app.SyncStatus().SetCanWriteFn(func(spaceId string) bool {
 		if app.CanWrite(authproto.Permission_SyncWrite, spaceId) {

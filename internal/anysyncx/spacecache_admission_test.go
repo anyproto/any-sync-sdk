@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -217,6 +218,53 @@ func TestLoadSpace_AdmitOncePerLoad(t *testing.T) {
 	_, err = a.GetSpace(ctx, sp.id)
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, hooks.calls.Load())
+}
+
+// Admission gets the load ctx's deadline and cancellation but none of
+// its values: what a caller attached to its load does not reach the
+// hooks.
+func TestLoadSpace_AdmitSeesNoCtxValues(t *testing.T) {
+	type callerKey struct{}
+	a := newOfflineApp(t)
+	sp := deriveTestSpace(t, a, "test.bare", true)
+	asked := make(chan context.Context, 1)
+	a.SetSpaceHooks(admitFunc(func(ctx context.Context, _ string) error {
+		asked <- ctx
+		<-ctx.Done()
+		return ctx.Err()
+	}))
+
+	deadline := time.Now().Add(time.Hour)
+	loadCtx, cancel := context.WithDeadline(context.WithValue(sp.armed(context.Background()), callerKey{}, "caller"), deadline)
+	defer cancel()
+	loaded := make(chan error, 1)
+	go func() {
+		_, err := a.GetSpace(loadCtx, sp.id)
+		loaded <- err
+	}()
+	var hookCtx context.Context
+	select {
+	case hookCtx = <-asked:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the load never asked admission")
+	}
+	_, described := hookCtx.Value(commonspace.AddSpaceCtxKey).(commonspace.SpaceDescription)
+	assert.False(t, described, "the space description reaches the hooks")
+	assert.Nil(t, hookCtx.Value(callerKey{}), "the caller's value reaches the hooks")
+	got, ok := hookCtx.Deadline()
+	require.True(t, ok, "the deadline reaches the hooks")
+	assert.True(t, got.Equal(deadline))
+	require.NoError(t, hookCtx.Err())
+
+	cancel()
+	select {
+	case err := <-loaded:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the cancellation never reached the hooks")
+	}
+	require.ErrorIs(t, hookCtx.Err(), context.Canceled)
+	requireNotLoaded(t, a, sp.id)
 }
 
 // Callers that join one load share its single verdict, a refusal or a

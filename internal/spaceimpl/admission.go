@@ -12,6 +12,34 @@ import (
 
 var _ anysyncx.SpaceHooks = (*Service)(nil)
 
+// vouchSet counts, per space id, the operations that vouch for its load.
+type vouchSet struct {
+	mu  sync.Mutex
+	ids map[string]int
+}
+
+func (v *vouchSet) add(id string) (release func()) {
+	v.mu.Lock()
+	if v.ids == nil {
+		v.ids = make(map[string]int)
+	}
+	v.ids[id]++
+	v.mu.Unlock()
+	return sync.OnceFunc(func() {
+		v.mu.Lock()
+		if v.ids[id]--; v.ids[id] <= 0 {
+			delete(v.ids, id)
+		}
+		v.mu.Unlock()
+	})
+}
+
+func (v *vouchSet) has(id string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.ids[id] > 0
+}
+
 // Admit is the guard on every space load. It refuses while the service
 // closes, when the tech-space row cannot be read, and when the row is
 // absent, deleted or not accepted. A vouched load (see vouch) passes
@@ -56,32 +84,4 @@ func (s *Service) vouch(spaceId string) (release func()) {
 func (s *Service) loadVouched(ctx context.Context, spaceId string) (space.Space, error) {
 	defer s.vouch(spaceId)()
 	return s.load(ctx, spaceId)
-}
-
-// vouchSet counts, per space id, the operations that vouch for its load.
-type vouchSet struct {
-	mu  sync.Mutex
-	ids map[string]int
-}
-
-func (v *vouchSet) add(id string) (release func()) {
-	v.mu.Lock()
-	if v.ids == nil {
-		v.ids = make(map[string]int)
-	}
-	v.ids[id]++
-	v.mu.Unlock()
-	return sync.OnceFunc(func() {
-		v.mu.Lock()
-		if v.ids[id]--; v.ids[id] <= 0 {
-			delete(v.ids, id)
-		}
-		v.mu.Unlock()
-	})
-}
-
-func (v *vouchSet) has(id string) bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.ids[id] > 0
 }

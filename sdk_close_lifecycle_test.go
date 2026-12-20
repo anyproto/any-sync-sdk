@@ -12,6 +12,7 @@ import (
 	anystorev1 "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -165,6 +166,7 @@ func TestClose_SeveralSpacesAndConcurrentLoads(t *testing.T) {
 				loaders sync.WaitGroup
 				gate    *admissionGate
 			)
+			heldDone := make(chan struct{})
 			if tc.hold != holdNone {
 				for _, id := range ids[3:] {
 					require.NoError(t, sdk.Spaces().Evict(ctx, id))
@@ -175,9 +177,13 @@ func TestClose_SeveralSpacesAndConcurrentLoads(t *testing.T) {
 					gate = holdInAttach(t, sdk, ids[3])
 				}
 				loaders.Go(func() {
+					defer close(heldDone)
 					_, err := sdk.spaces.StoreFor(ctx, ids[3])
-					if tc.hold == holdAdmit {
+					switch tc.hold {
+					case holdAdmit:
 						assert.Error(t, err, "a load held in admission across Close does not publish")
+					case holdAttach:
+						assert.ErrorIs(t, err, anysyncx.ErrSpaceClosing, "a load let go after the sync jobs closed does not publish")
 					}
 				})
 				gate.waitHeld(t)
@@ -193,12 +199,12 @@ func TestClose_SeveralSpacesAndConcurrentLoads(t *testing.T) {
 				}
 			}
 
+			if tc.hold == holdAttach {
+				gate.releaseInClose(t, ids[0], heldDone)
+			}
 			require.NotEmpty(t, goroutinesSince(before, "github.com/anyproto/any-sync"), "the open SDK runs goroutines")
 			closed := make(chan error, 1)
 			go func() { closed <- closeSDK() }()
-			if tc.hold == holdAttach {
-				time.AfterFunc(20*time.Millisecond, gate.release)
-			}
 			select {
 			case err := <-closed:
 				require.NoError(t, err)
@@ -245,6 +251,27 @@ func (g attachGate) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.
 		<-g.released
 	}
 	return g.sdk.spaces.Attach(ctx, sp)
+}
+
+// releaseInClose lets the held load go when the SDK's Close closes
+// spaceId, past the sync jobs' close, and holds that close until the
+// load has returned.
+func (g *admissionGate) releaseInClose(t *testing.T, spaceId string, loaded <-chan struct{}) {
+	t.Helper()
+	var once sync.Once
+	g.sdk.spaces.SetOnWatermark(func(id string, st spacestorage.SpaceStorage) {
+		if id == spaceId {
+			once.Do(func() {
+				g.release()
+				select {
+				case <-loaded:
+				case <-time.After(closeBound):
+					assert.Fail(t, "the held load does not return during Close")
+				}
+			})
+		}
+		g.sdk.saveWatermark(id, st)
+	})
 }
 
 // holdInAttach puts an attachGate for spaceId in front of sdk's hooks

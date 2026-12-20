@@ -127,9 +127,11 @@ func TestOpen_AttachFailureFailsCleanly(t *testing.T) {
 		name  string
 		hooks failingHooks
 		want  error
+		// built: the failed load built a store before it failed.
+		built bool
 	}{
 		{name: "attach", hooks: failingHooks{attach: 1}, want: errAttachRefused},
-		{name: "start", hooks: failingHooks{start: 1}, want: errStartFailed},
+		{name: "start", hooks: failingHooks{start: 1}, want: errStartFailed, built: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newOpenEnv(t)
@@ -142,9 +144,12 @@ func TestOpen_AttachFailureFailsCleanly(t *testing.T) {
 			assert.False(t, e.loaded(tsp), "a failed Open leaves the tech space unloaded")
 			_, err := tsp.List(e.ctx)
 			require.Error(t, err, "a failed Open serves no reads")
-			if failed := tsp.Store(); failed != nil {
-				_, err = failed.Get(e.ctx, tsp.IndexObjectId())
+			if tc.built {
+				require.NotNil(t, tsp.Store())
+				_, err = tsp.Store().Get(e.ctx, tsp.IndexObjectId())
 				require.ErrorIs(t, err, ocache.ErrClosed, "the failed load closes its store")
+			} else {
+				assert.Nil(t, tsp.Store(), "a refused attach builds no store")
 			}
 
 			require.NoError(t, tsp.Open(e.ctx))

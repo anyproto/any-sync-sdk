@@ -18,6 +18,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -360,7 +361,7 @@ func TestSDK_Admission_EntryPointsRefuseDeletedAndUnknown(t *testing.T) {
 			writeCtx, cancel := context.WithTimeout(ctx, admissionCallTimeout)
 			defer cancel()
 			_, err := handle.Objects().Create(writeCtx, space.CreateObjectOpts{Type: "wm-blocks-type"})
-			require.Error(t, err, "object write")
+			require.ErrorIs(t, err, objecttreebuilder.ErrSpaceClosed, "object write")
 			require.False(t, resident(sdk, id), "object write")
 			require.False(t, sdk.app.SpaceExists(id), "the object write creates no storage")
 		})

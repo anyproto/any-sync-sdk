@@ -3,9 +3,7 @@ package spaceimpl
 import (
 	"context"
 	"errors"
-	"maps"
 	"net"
-	"slices"
 
 	anyauth "github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/auth/authproto"
@@ -28,24 +26,19 @@ import (
 
 // completeRotation ends a pending rotation of the space when this
 // device can. It returns false when the record could not be published
-// and the pass is to be retried. It never loads the space: the mirror
-// half of the pass does, and retries a space that does not load.
+// and the pass is to be retried.
 func (w *aclMirrorWatcher) completeRotation() bool {
 	if w.s.app == nil {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(w.ctx, aclMirrorTimeout)
 	defer cancel()
-	handle, ok := w.s.app.PickSpace(ctx, w.id)
-	if !ok {
-		return true
-	}
-	acl := handle.Inner().Acl()
+	acl := w.a.cs.Acl()
 	if acl == nil {
 		return true
 	}
 	wakeSeq := w.planWakeSeq.Load()
-	if err := rotateIfPending(ctx, acl, handle.Inner().AclClient().AddRecord); err != nil {
+	if err := rotateIfPending(ctx, acl, w.a.cs.AclClient().AddRecord); err != nil {
 		// Offline, or another device rotated first: the next pass finds
 		// the rotation still pending, or done. A stopped watcher has no
 		// next pass.
@@ -72,9 +65,13 @@ func (w *aclMirrorWatcher) completeRotation() bool {
 // spaceId: the network is in reach. A rotation the space's watcher
 // could not publish for lack of it is tried again now.
 func (s *Service) nodeRound(spaceId string) {
-	s.mu.Lock()
-	w := s.aclMirrorWatchers[spaceId]
-	s.mu.Unlock()
+	a := s.attached(spaceId)
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	w := a.aclMirror
+	a.mu.Unlock()
 	if w != nil && w.awaitsNetwork.CompareAndSwap(true, false) {
 		w.kick()
 	}
@@ -83,10 +80,13 @@ func (s *Service) nodeRound(spaceId string) {
 // WakePlanRequiredRotations retries every pending read-key rotation
 // deferred for lack of a sync-write grant once its space is writable.
 func (s *Service) WakePlanRequiredRotations() {
-	s.mu.Lock()
-	watchers := slices.Collect(maps.Values(s.aclMirrorWatchers))
-	s.mu.Unlock()
-	for _, w := range watchers {
+	for _, a := range s.attachments() {
+		a.mu.Lock()
+		w := a.aclMirror
+		a.mu.Unlock()
+		if w == nil {
+			continue
+		}
 		if s.app == nil || s.app.CanWrite(authproto.Permission_SyncWrite, w.id) {
 			w.planWakeSeq.Add(1)
 			if w.awaitsPlan.CompareAndSwap(true, false) {

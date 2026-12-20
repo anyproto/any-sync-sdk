@@ -58,13 +58,14 @@ func (s *spaceImpl) publishOneToOneKey(ctx context.Context) {
 	if s.techIndexId != "" || !s.parent.isOneToOne(ctx, s.id) {
 		return
 	}
-	// One publish per space at a time: concurrent loads of the same
-	// space each run a seed goroutine, and two of them seeing the row
-	// absent would write two identical changes.
-	if !s.parent.beginOneToOnePublish(s.id) {
+	// One publish per space at a time: each Get of the space runs a
+	// seed goroutine, and two of them seeing the row absent would write
+	// two identical changes.
+	a := s.parent.attached(s.id)
+	if a == nil || !a.beginPublish() {
 		return
 	}
-	defer s.parent.endOneToOnePublish(s.id)
+	defer a.endPublish()
 	keys := s.app.AccountKeys()
 	if keys == nil {
 		return
@@ -107,28 +108,10 @@ func (s *spaceImpl) publishOneToOneKey(ctx context.Context) {
 	}
 }
 
-// beginOneToOnePublish claims the per-space publish slot; false when
-// another goroutine holds it.
-func (s *Service) beginOneToOnePublish(spaceId string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, busy := s.oneToOnePublishing[spaceId]; busy {
-		return false
-	}
-	s.oneToOnePublishing[spaceId] = struct{}{}
-	return true
-}
-
-func (s *Service) endOneToOnePublish(spaceId string) {
-	s.mu.Lock()
-	delete(s.oneToOnePublishing, spaceId)
-	s.mu.Unlock()
-}
-
 // oneToOneKeysWatcher folds the peer's identityKeys row of one
 // one-to-one space into the identities directory. Same shape as
 // spaceIndexWatcher: a sub on (spaceIndexObjectId, identityKeys) with
-// no window, a one-shot reconcile on start for state that landed before
+// no window, a first reconcile in the loop for state that landed before
 // the sub, then a reconcile per event batch. Best-effort: a sub closed
 // by mailbox overflow ends the loop, logged, and the watcher is wired
 // again when the space is next loaded after an offload or a restart.
@@ -141,12 +124,18 @@ type oneToOneKeysWatcher struct {
 	self     string
 	peer     string
 	sub      *subscribe.Sub
+	// ctx bounds the loop's reconciles; stop cancels it.
+	ctx      context.Context
+	cancel   context.CancelFunc
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	wg       sync.WaitGroup
 }
 
-func newOneToOneKeysWatcher(ctx context.Context, parent *Service, store *spaceobjects.Store, spaceId, spaceIndexObjectId string) *oneToOneKeysWatcher {
+// newOneToOneKeysWatcher subscribes and starts the loop, which lives
+// under life. The first reconcile runs in the loop: it opens the
+// spaceIndex object, which a device that lacks the tree asks a peer for.
+func newOneToOneKeysWatcher(life context.Context, parent *Service, store *spaceobjects.Store, spaceId, spaceIndexObjectId string) *oneToOneKeysWatcher {
 	sub, err := store.SubEngine().Subscribe(subscribe.SubConfig{
 		Scope:  subscribe.Scope{ObjectId: spaceIndexObjectId, Dataset: spaceindex.IdentityKeysDataset},
 		Refill: ObjectRefill(store, spaceIndexObjectId, spaceindex.IdentityKeysDataset),
@@ -159,23 +148,22 @@ func newOneToOneKeysWatcher(ctx context.Context, parent *Service, store *spaceob
 		store:    store,
 		spaceId:  spaceId,
 		objectId: spaceIndexObjectId,
-		peer:     parent.oneToOnePeerOf(ctx, spaceId),
+		peer:     parent.oneToOnePeerOf(life, spaceId),
 		sub:      sub,
 		stopCh:   make(chan struct{}),
 	}
+	w.ctx, w.cancel = context.WithCancel(life)
 	if keys := parent.app.AccountKeys(); keys != nil {
 		w.self = keys.SignKey.GetPublic().Account()
 	}
-	w.reconcileOnce(ctx)
 	w.wg.Add(1)
 	go w.loop()
 	return w
 }
 
-func (w *oneToOneKeysWatcher) spaceID() string { return w.spaceId }
-
 func (w *oneToOneKeysWatcher) stop() {
 	w.stopOnce.Do(func() {
+		w.cancel()
 		if w.sub != nil {
 			_ = w.sub.Close()
 		}
@@ -186,6 +174,7 @@ func (w *oneToOneKeysWatcher) stop() {
 
 func (w *oneToOneKeysWatcher) loop() {
 	defer w.wg.Done()
+	w.reconcileOnce(w.ctx)
 	if w.sub == nil {
 		return
 	}
@@ -206,7 +195,7 @@ func (w *oneToOneKeysWatcher) loop() {
 		}
 		// Coalesce: the directory state is whatever the rows say now,
 		// so one pass covers every event since the last Wait.
-		w.reconcileOnce(context.Background())
+		w.reconcileOnce(w.ctx)
 	}
 }
 
@@ -261,4 +250,4 @@ func peerKeyAction(rowKey string, dir techspace.IdentityRecord) (cache, resolve 
 	return cache, cache || unresolved
 }
 
-var _ spaceScoped = (*oneToOneKeysWatcher)(nil)
+var _ stopper = (*oneToOneKeysWatcher)(nil)

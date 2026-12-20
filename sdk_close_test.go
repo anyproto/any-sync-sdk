@@ -57,7 +57,7 @@ func TestClose_ReleasesDataDirFiles(t *testing.T) {
 // TestClose_ClosesLoadedSpaceStores pins that Close stops the per-space
 // Store of every space still loaded: its drainer, read-state
 // materializer and reindex sweep write the SDK db, so they must be
-// joined before the db closes. A late storeFor gets the closed store.
+// joined before the db closes. A StoreFor after Close loads nothing.
 func TestClose_ClosesLoadedSpaceStores(t *testing.T) {
 	yaml, err := os.ReadFile("e2e/local.yml")
 	if err != nil {
@@ -78,7 +78,8 @@ func TestClose_ClosesLoadedSpaceStores(t *testing.T) {
 	require.NoError(t, err)
 	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "close"})
 	require.NoError(t, err)
-	store := sdk.spaces.StoreFor(sp.Id())
+	store, err := sdk.spaces.StoreFor(ctx, sp.Id())
+	require.NoError(t, err)
 	_, err = store.Get(ctx, sp.SpaceIndexObjectId())
 	require.NoError(t, err, "the store serves objects while the SDK is open")
 
@@ -86,12 +87,10 @@ func TestClose_ClosesLoadedSpaceStores(t *testing.T) {
 
 	_, err = store.Get(ctx, sp.SpaceIndexObjectId())
 	require.ErrorIs(t, err, ocache.ErrClosed, "Close must close a loaded space's store")
-	require.Same(t, store, sdk.spaces.StoreFor(sp.Id()), "a late storeFor must not build a fresh store")
-
-	// A space first touched after Close gets a store born closed.
-	late := sdk.spaces.StoreFor("space-first-seen-after-close")
-	_, err = late.Get(ctx, "any-object")
-	require.ErrorIs(t, err, ocache.ErrClosed, "a store built after Close must be closed")
+	_, err = sdk.spaces.StoreFor(ctx, sp.Id())
+	require.ErrorIs(t, err, ocache.ErrClosed, "a late StoreFor must not load the space again")
+	_, err = sdk.spaces.StoreFor(ctx, "space-first-seen-after-close")
+	require.ErrorIs(t, err, ocache.ErrClosed, "a space first touched after Close does not load")
 }
 
 // openFilesUnder lists this process's open files below dir. Only Linux

@@ -7,7 +7,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -90,11 +89,10 @@ func (s *Service) offload(ctx context.Context, spaceId string, onlyDeleted bool)
 		}
 	}
 
-	// 1–6. Evict the any-sync space and stop watchers before taking the
-	// Store, then hold the per-space offload barrier across Store.Close,
-	// the CRDT collection sweep, the file store/job cleanup, and the
-	// per-space DB removal so no concurrent storeOnce load or SDK shutdown
-	// can race them.
+	// 1–6. Close the space's runtime, then sweep its CRDT collections,
+	// clean its file store and jobs and remove its storage. The claim
+	// keeps every load out until the end: a Store is built only by a
+	// load that opened the storage.
 	cleanupCtx, evicted, offloadErr := s.offloadSpaceStorage(ctx, spaceId, claim)
 	if !evicted {
 		return offloadErr
@@ -128,8 +126,8 @@ func (s *Service) offload(ctx context.Context, spaceId string, onlyDeleted bool)
 	return offloadErr
 }
 
-// Evict closes a space without deleting anything: watchers stop, the
-// Store and the any-sync commonspace handle are released. Disk state —
+// Evict closes a space's runtime without deleting anything: the
+// commonspace, the watchers and the Store. Disk state —
 // the any-sync per-space DB and every SDK CRDT collection — stays, so a
 // later Get reopens the space from local storage (and any-sync resumes
 // syncing it). Idempotent: evicting a space that isn't open is a no-op.
@@ -142,37 +140,34 @@ func (s *Service) Evict(ctx context.Context, spaceId string) error {
 	if s.tsp != nil && spaceId == s.tsp.SpaceId() {
 		return errors.New("spaceimpl: Evict: cannot evict the tech space")
 	}
-	return s.closeSpaceRuntime(ctx, spaceId)
+	if s.app == nil {
+		return nil
+	}
+	return s.app.EvictSpace(ctx, spaceId)
 }
 
-// offloadSpaceStorage evicts the live space runtime, then holds the
-// per-space offload barrier while closing its Store, sweeping its CRDT
-// collections, deleting (or releasing) its claimed any-sync DB, and
-// pruning its local file store and file jobs.
+// offloadSpaceStorage closes the space's runtime, then sweeps its CRDT
+// collections, prunes its local file store and file jobs, and deletes
+// (or releases) its claimed any-sync DB.
 func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim anysyncx.SpaceStorageClaim) (cleanupCtx context.Context, evicted bool, offloadErr error) {
-	if err := s.evictSpaceActors(ctx, spaceId); err != nil {
-		offloadLog.Warn("evict space; aborting offload", zap.String("spaceId", spaceId), zap.Error(err))
-		if claim != nil {
-			claim.Release()
+	if s.app != nil {
+		if err := s.app.EvictSpace(ctx, spaceId); err != nil {
+			offloadLog.Warn("evict space; aborting offload", zap.String("spaceId", spaceId), zap.Error(err))
+			if claim != nil {
+				claim.Release()
+			}
+			return ctx, false, fmt.Errorf("spaceimpl: OffloadSpace %s: evict space: %w", spaceId, err)
 		}
-		return ctx, false, fmt.Errorf("spaceimpl: OffloadSpace %s: evict space: %w", spaceId, err)
 	}
-	store, endOffload := s.beginOffloadRuntime(spaceId)
-	defer endOffload()
 	s.spaceOffloaded(spaceId)
 	if s.fqueue != nil {
 		unblockQueue := s.fqueue.BlockSpace(spaceId)
 		defer unblockQueue()
 	}
-
-	if store != nil {
-		if err := store.Close(); err != nil {
-			offloadLog.Warn("close store", zap.String("spaceId", spaceId), zap.Error(err))
-		}
-	}
 	s.dropGapSet(spaceId)
-	// The space's sync status stops being polled and emitted.
 	if s.app != nil {
+		s.app.ForgetParked(spaceId)
+		// The space's sync status stops being polled and emitted.
 		if ss := s.app.SyncStatus(); ss != nil {
 			ss.Forget(spaceId)
 		}
@@ -226,113 +221,6 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 		}
 	}
 	return cleanupCtx, true, offloadErr
-}
-
-// closeSpaceRuntime tears down the in-memory side of one space — used
-// by Evict (which stops here, preserving disk state):
-//
-//  1. evict the any-sync commonspace handle and stop this space's
-//     watchers and pubsub;
-//  2. forget and close the per-space Store and its allocator/wiring;
-//  3. evict any commonspace handle a dying watcher or Store worker
-//     reopened before step 2 completed.
-//
-// If EvictSpace fails (e.g. ctx expires while a load is still in flight),
-// the live/loading space and its sync job and Store are left untouched.
-func (s *Service) closeSpaceRuntime(ctx context.Context, spaceId string) error {
-	if err := s.evictSpaceActors(ctx, spaceId); err != nil {
-		return err
-	}
-	store := s.takeSpaceRuntime(spaceId)
-	if store != nil {
-		if err := store.Close(); err != nil {
-			offloadLog.Warn("close store", zap.String("spaceId", spaceId), zap.Error(err))
-		}
-	}
-	if s.app != nil {
-		if err := s.app.EvictSpace(ctx, spaceId); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// evictSpaceActors evicts spaceId's cached commonspace handle (whose
-// Close stops its own TreeSyncer job/inline rounds) first, then stops
-// its watchers and pubsub subscriptions; it must not be called from
-// inside a sync round's goroutine. Evicting the cache entry first
-// guarantees a timed-out eviction never kills the sync job or
-// subscriptions of a space that remains live in cache.
-func (s *Service) evictSpaceActors(ctx context.Context, spaceId string) error {
-	if s.app != nil {
-		if err := s.app.EvictSpace(ctx, spaceId); err != nil {
-			return err
-		}
-	}
-	s.watchers.stopForSpace(spaceId)
-	if s.app != nil {
-		s.app.PubSubCloseSpace(spaceId)
-	}
-	return nil
-}
-
-// beginOffloadRuntime arms spaceId's offload barrier (blocking
-// storeOnce until the returned release func runs), forgets spaceId's
-// Store and per-space wiring, and returns the Store to close.
-func (s *Service) beginOffloadRuntime(spaceId string) (*spaceobjects.Store, func()) {
-	s.mu.Lock()
-	for s.offloading[spaceId] != nil || s.building[spaceId] != nil {
-		s.awaitOffloadLocked(spaceId)
-		s.awaitBuildLocked(spaceId)
-	}
-	done := make(chan struct{})
-	if s.offloading == nil {
-		s.offloading = make(map[string]chan struct{})
-	}
-	s.offloading[spaceId] = done
-	store := s.deleteSpaceRuntimeLocked(spaceId)
-	s.mu.Unlock()
-	var once sync.Once
-	return store, func() {
-		once.Do(func() {
-			s.mu.Lock()
-			if s.offloading[spaceId] == done {
-				delete(s.offloading, spaceId)
-			}
-			close(done)
-			s.mu.Unlock()
-		})
-	}
-}
-
-// takeSpaceRuntime forgets spaceId's Store and per-space wiring and
-// returns the store for the caller to close. One critical section, so
-// a concurrent load sees either everything or nothing. Any offload or
-// store build in flight is waited out first.
-func (s *Service) takeSpaceRuntime(spaceId string) *spaceobjects.Store {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for s.offloading[spaceId] != nil || s.building[spaceId] != nil {
-		s.awaitOffloadLocked(spaceId)
-		s.awaitBuildLocked(spaceId)
-	}
-	return s.deleteSpaceRuntimeLocked(spaceId)
-}
-
-func (s *Service) deleteSpaceRuntimeLocked(spaceId string) *spaceobjects.Store {
-	store := s.stores[spaceId]
-	delete(s.stores, spaceId)
-	delete(s.allocs, spaceId)
-	delete(s.spaceIndexIds, spaceId)
-	delete(s.spaceIndexWatchers, spaceId)
-	delete(s.oneToOneKeyWatchers, spaceId)
-	delete(s.accountMirrors, spaceId)
-	delete(s.memberWatchers, spaceId)
-	delete(s.aclMirrorWatchers, spaceId)
-	// The mux only holds the stopped watchers above; drop it so a
-	// reload starts from an empty subscriber list (rewiring re-adds).
-	delete(s.aclMuxes, spaceId)
-	return store
 }
 
 // dropSpaceCollections deletes every any-store collection belonging to

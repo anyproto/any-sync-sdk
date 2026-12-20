@@ -143,6 +143,19 @@ func (s *storageProvider) newRef(ctx context.Context, e *storeEntry) *storeRef {
 	return r
 }
 
+// hold takes another reference to the store st refers to, for a holder
+// that outlives st's own. nil when st is not one of the provider's.
+func (s *storageProvider) hold(st spacestorage.SpaceStorage) *storeRef {
+	r, ok := st.(*storeRef)
+	if !ok {
+		return nil
+	}
+	s.mu.Lock()
+	r.e.refs++
+	s.mu.Unlock()
+	return &storeRef{SpaceStorage: r.e.st, p: s, e: r.e}
+}
+
 // SetOnSetChange installs the space-set change callback. Call during
 // app assembly, before any create/delete can happen.
 func (s *storageProvider) SetOnSetChange(fn func()) { s.onSetChange = fn }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/stretchr/testify/assert"
@@ -134,7 +135,7 @@ func newOfflineSpaceHooked(t *testing.T) (s *spaceImpl, objectId string, hdb *ho
 		}},
 	}}
 	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:      app,
+		Space:    loadedSpace(t, app, spaceId),
 		DB:       hdb,
 		SignKey:  signKey,
 		SpaceId:  spaceId,
@@ -148,6 +149,14 @@ func newOfflineSpaceHooked(t *testing.T) (s *spaceImpl, objectId string, hdb *ho
 	objectId, err = impl.Objects().Create(ctx, space.CreateObjectOpts{Type: "wt-type"})
 	require.NoError(t, err)
 	return impl, objectId, hdb
+}
+
+// loadedSpace loads spaceId on app and returns its commonspace.
+func loadedSpace(t *testing.T, app *anysyncx.App, spaceId string) commonspace.Space {
+	t.Helper()
+	h, err := app.GetSpace(context.Background(), spaceId)
+	require.NoError(t, err)
+	return h.Inner()
 }
 
 func waitOneSubEvent(t *testing.T, sub space.QuerySubscription) space.SubscriptionEvent {

@@ -8,12 +8,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	anystorev1 "github.com/anyproto/any-store"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
@@ -22,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	"github.com/anyproto/any-sync-sdk/internal/spaceimpl"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
@@ -194,6 +197,10 @@ func (g *admissionGate) Admit(ctx context.Context, spaceId string) error {
 	return g.sdk.spaces.Admit(ctx, spaceId)
 }
 
+func (g *admissionGate) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.SpaceAttachment, error) {
+	return g.sdk.spaces.Attach(ctx, sp)
+}
+
 // waitHeld returns once a load of the space is held.
 func (g *admissionGate) waitHeld(t *testing.T) {
 	t.Helper()
@@ -221,7 +228,9 @@ func holdAdmission(t *testing.T, sdk *SDK, spaceId string) *admissionGate {
 
 // Each row state against every loader of a stored, unloaded space: the
 // refusal carries the row's sentinel, never ErrSpaceNotAvailable, and
-// leaves the space unloaded.
+// leaves the space unloaded. A handle exists only for a space that
+// loaded, so the handle's entry points are covered by
+// TestSDK_Admission_EntryPointsRefuseDeletedAndUnknown.
 func TestSDK_Admission_RowStates(t *testing.T) {
 	sdk, ctx := admissionSDK(t, t.TempDir())
 	guestKey := encodedGuestKey(t)
@@ -267,7 +276,7 @@ func TestSDK_Admission_RowStates(t *testing.T) {
 				rec.Id = id
 				addRow(t, ctx, sdk, rec)
 			}
-			handle := sdk.spaces.HandleForTest(id)
+			require.Nil(t, sdk.spaces.HandleForTest(id), "no handle for a space that does not load")
 			for _, call := range []struct {
 				name string
 				fn   func(ctx context.Context) error
@@ -275,8 +284,6 @@ func TestSDK_Admission_RowStates(t *testing.T) {
 				{"cache load", func(ctx context.Context) error { _, err := sdk.app.GetSpace(ctx, id); return err }},
 				{"Spaces().Get", func(ctx context.Context) error { _, err := sdk.Spaces().Get(ctx, id); return err }},
 				{"PushKeys", func(ctx context.Context) error { _, _, err := sdk.spaces.PushKeys(ctx, id); return err }},
-				{"SyncHeads", handle.SyncHeads},
-				{"Members().List", func(ctx context.Context) error { _, err := handle.Members().List(ctx); return err }},
 			} {
 				callCtx, cancel := context.WithTimeout(ctx, admissionCallTimeout)
 				err := call.fn(callCtx)
@@ -293,8 +300,9 @@ func TestSDK_Admission_RowStates(t *testing.T) {
 }
 
 // After a delete and for an unknown id, every loader refuses: nothing
-// loads and no storage is created. The handle was minted before the
-// delete; the space was evicted first.
+// loads and no storage is created. The deleted space's handle was minted
+// before the delete, and the space evicted first; an unknown id has no
+// handle.
 func TestSDK_Admission_EntryPointsRefuseDeletedAndUnknown(t *testing.T) {
 	sdk, ctx := admissionSDK(t, t.TempDir())
 	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Deleted"})
@@ -313,21 +321,29 @@ func TestSDK_Admission_EntryPointsRefuseDeletedAndUnknown(t *testing.T) {
 		want     error
 	}{
 		{"deleted", deleted, sp, space.ErrSpaceDeleted},
-		{"unknown", unknown, sdk.spaces.HandleForTest(unknown), space.ErrSpaceUnknown},
+		{"unknown", unknown, nil, space.ErrSpaceUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id, handle := tc.id, tc.handle
-			for _, call := range []struct {
+			calls := []struct {
 				name string
 				fn   func(ctx context.Context) error
 			}{
 				{"Spaces().Get", func(ctx context.Context) error { _, err := sdk.Spaces().Get(ctx, id); return err }},
 				{"cache load", func(ctx context.Context) error { _, err := sdk.app.GetSpace(ctx, id); return err }},
 				{"PushKeys", func(ctx context.Context) error { _, _, err := sdk.spaces.PushKeys(ctx, id); return err }},
-				{"SyncHeads", handle.SyncHeads},
-				{"TreeHeads", func(ctx context.Context) error { _, err := handle.TreeHeads(ctx); return err }},
-				{"Members().Me", func(ctx context.Context) error { _, err := handle.Members().Me(ctx); return err }},
-			} {
+			}
+			if handle != nil {
+				calls = append(calls, []struct {
+					name string
+					fn   func(ctx context.Context) error
+				}{
+					{"SyncHeads", handle.SyncHeads},
+					{"TreeHeads", func(ctx context.Context) error { _, err := handle.TreeHeads(ctx); return err }},
+					{"Members().Me", func(ctx context.Context) error { _, err := handle.Members().Me(ctx); return err }},
+				}...)
+			}
+			for _, call := range calls {
 				callCtx, cancel := context.WithTimeout(ctx, admissionCallTimeout)
 				err := call.fn(callCtx)
 				cancel()
@@ -335,11 +351,16 @@ func TestSDK_Admission_EntryPointsRefuseDeletedAndUnknown(t *testing.T) {
 				require.False(t, resident(sdk, id), call.name)
 				require.False(t, sdk.app.SpaceExists(id), "%s creates no storage", call.name)
 			}
+			if handle == nil {
+				require.Nil(t, sdk.spaces.HandleForTest(id), "no handle for a space that does not load")
+				return
+			}
 
+			// the handle keeps the Store of the runtime it came from, which is closed
 			writeCtx, cancel := context.WithTimeout(ctx, admissionCallTimeout)
 			defer cancel()
 			_, err := handle.Objects().Create(writeCtx, space.CreateObjectOpts{Type: "wm-blocks-type"})
-			require.ErrorIs(t, err, tc.want, "object write")
+			require.Error(t, err, "object write")
 			require.False(t, resident(sdk, id), "object write")
 			require.False(t, sdk.app.SpaceExists(id), "the object write creates no storage")
 		})
@@ -578,8 +599,10 @@ func TestSDK_Admission_FailedRowRead(t *testing.T) {
 	}
 }
 
-// Info of a joining or ended row answers while a load of the space is
-// held in admission, and loads and pulls nothing.
+// The info of a joining or ended row answers while a load of the space
+// is held in admission, and loads and pulls nothing. A handle exists only
+// for a space that loaded, so the info is read from Spaces().List, which
+// maps the row as Info does.
 func TestSDK_Admission_InfoAnswersDuringLoad(t *testing.T) {
 	sdk, ctx := admissionSDK(t, t.TempDir())
 	cid, _, _ := strings.Cut(sdk.tsp.SpaceId(), ".")
@@ -602,7 +625,16 @@ func TestSDK_Admission_InfoAnswersDuringLoad(t *testing.T) {
 			gate.waitHeld(t)
 
 			infos := make(chan space.SpaceInfo, 1)
-			go func() { infos <- sdk.spaces.HandleForTest(tc.id).Info() }()
+			go func() {
+				list, err := sdk.Spaces().List(ctx)
+				assert.NoError(t, err)
+				idx := slices.IndexFunc(list, func(info space.SpaceInfo) bool { return info.Id == tc.id })
+				if !assert.GreaterOrEqual(t, idx, 0, "the row is listed") {
+					infos <- space.SpaceInfo{}
+					return
+				}
+				infos <- list[idx]
+			}()
 			select {
 			case info := <-infos:
 				assert.Equal(t, tc.want, info.Status)
@@ -623,27 +655,30 @@ func TestSDK_Admission_InfoAnswersDuringLoad(t *testing.T) {
 	}
 }
 
-// An object derive in an evicted space loads the space while the tech
-// index object is out of its cache. The row read of that load carries
-// none of the derive's ctx: the index object holds its own tree, the
-// derived tree stays out of the tech space, and rows stay writable.
+// A load of an evicted space reads its row while the tech index object
+// is out of its cache, and an object derive follows on the loaded
+// Store. Neither carries its ctx values into the index object: it
+// holds its own tree, the derived tree stays out of the tech space, and
+// rows stay writable.
 func TestSDK_Admission_RowReadCarriesNoLoadValues(t *testing.T) {
 	sdk, ctx := admissionSDK(t, t.TempDir())
 	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Evicted"})
 	require.NoError(t, err)
 	id := sp.Id()
-	st := sdk.spaces.StoreFor(id)
 	indexId := sdk.tsp.IndexObjectId()
 	require.NoError(t, sdk.app.EvictSpace(ctx, id))
 	// Stands in for the index object's idle eviction.
 	sdk.tsp.Store().Drop(indexId)
 
-	obj, err := st.Derive(ctx, spaceobjects.DeriveOpts{ChangePayload: []byte("test/admission/object")})
+	st, err := sdk.spaces.StoreFor(ctx, id)
 	require.NoError(t, err)
-	require.True(t, resident(sdk, id), "the derive loads the space")
+	require.True(t, resident(sdk, id), "StoreFor loads the space")
 	idx := sdk.tsp.Store().PeekLoaded(indexId)
 	require.NotNil(t, idx, "the row read loads the index object")
 	assert.Equal(t, indexId, idx.Tree().Id(), "the index object holds its own tree")
+
+	obj, err := st.Derive(ctx, spaceobjects.DeriveOpts{ChangePayload: []byte("test/admission/object")})
+	require.NoError(t, err)
 
 	tech, err := sdk.app.GetSpace(ctx, sdk.tsp.SpaceId())
 	require.NoError(t, err)

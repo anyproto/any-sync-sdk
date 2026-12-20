@@ -41,12 +41,15 @@ var (
 	errResolver = errors.New("test: guest key unknown")
 )
 
-// admitFunc is SpaceHooks from a function.
+// admitFunc is SpaceHooks from a function; it attaches nothing.
 type admitFunc func(ctx context.Context, spaceId string) error
 
 func (f admitFunc) Admit(ctx context.Context, spaceId string) error { return f(ctx, spaceId) }
 
-// switchHooks counts Admit calls and answers with the stored verdict.
+func (admitFunc) Attach(context.Context, commonspace.Space) (SpaceAttachment, error) { return nil, nil }
+
+// switchHooks counts Admit calls and answers with the stored verdict; it
+// attaches nothing.
 type switchHooks struct {
 	calls   atomic.Int32
 	verdict atomic.Pointer[error]
@@ -58,6 +61,10 @@ func (h *switchHooks) Admit(context.Context, string) error {
 		return *err
 	}
 	return nil
+}
+
+func (*switchHooks) Attach(context.Context, commonspace.Space) (SpaceAttachment, error) {
+	return nil, nil
 }
 
 func (h *switchHooks) refuse(err error) { h.verdict.Store(&err) }

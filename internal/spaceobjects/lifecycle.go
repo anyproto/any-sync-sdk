@@ -8,6 +8,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
@@ -15,7 +16,6 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"go.uber.org/zap"
 
-	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/history"
 	"github.com/anyproto/any-sync-sdk/internal/object"
@@ -41,8 +41,8 @@ var slowLoadThreshold = 150 * time.Millisecond
 func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (loaded ocache.Object, err error) {
 	loadStart := time.Now()
 	var (
-		getSpaceDur, ctrlDur, openTreeDur, coldRestoreDur time.Duration
-		firstRestore, rebuilding                          bool
+		ctrlDur, openTreeDur, coldRestoreDur time.Duration
+		firstRestore, rebuilding             bool
 	)
 	defer func() {
 		totalDur := time.Since(loadStart)
@@ -54,7 +54,6 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			zap.String("objectId", objectId),
 			zap.Bool("firstRestore", firstRestore),
 			zap.Bool("rebuilding", rebuilding),
-			zap.Duration("getSpace", getSpaceDur),
 			zap.Duration("ctrl", ctrlDur),
 			zap.Duration("openTree", openTreeDur),
 			zap.Duration("coldRestore", coldRestoreDur),
@@ -65,11 +64,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		}
 		storeLog.Info("loadObject slow", fields...)
 	}()
-	getSpaceStart := time.Now()
-	handle, err := s.app.GetSpace(ctx, s.spaceId)
-	getSpaceDur = time.Since(getSpaceStart)
-	if err != nil {
-		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
+	if s.cs == nil {
+		return nil, errNoSpace
 	}
 	ctrlStart := time.Now()
 	ctrl, err := s.newController(ctx, objectId)
@@ -147,7 +143,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	}, func(listener updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
 		openStart := time.Now()
 		tree, openErr := s.openTree(ctx, openTreeParams{
-			handle:   handle,
+			cs:       s.cs,
 			objectId: objectId,
 			payload:  payload,
 			listener: listener,
@@ -260,7 +256,7 @@ func (s *Store) releaseHistoryHandle(objectId string) {
 }
 
 type openTreeParams struct {
-	handle   anysyncx.SpaceHandle
+	cs       commonspace.Space
 	objectId string
 	payload  *treestorage.TreeStorageCreatePayload
 	listener updatelistener.UpdateListener
@@ -269,8 +265,8 @@ type openTreeParams struct {
 // openTree opens or creates the any-sync tree with selective-sync probing and SetDeferredUpdater(true)
 // (so storage.AddAll persists inbound changes before the listener scans via IterateAfterAddSeq).
 func (s *Store) openTree(ctx context.Context, p openTreeParams) (tree objecttree.ObjectTree, err error) {
-	handle, objectId, payload, listener := p.handle, p.objectId, p.payload, p.listener
-	tb := handle.Inner().TreeBuilder()
+	objectId, payload, listener := p.objectId, p.payload, p.listener
+	tb := p.cs.TreeBuilder()
 	if payload != nil {
 		tree, err := tb.PutTree(ctx, *payload, listener)
 		if err == nil {

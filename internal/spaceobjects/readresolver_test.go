@@ -8,16 +8,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/handler"
-	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
 )
 
 // A store with a tracked dataset wires its engine to the resolver and
-// the loader. The resolver refuses a cold space instead of loading it
-// from inside the write tx, and the engine then loads through the
-// loader: with no space cache behind the app, the merge ends with the
-// loader's error, not the refusal, and commits nothing.
-func TestReadResolver_ColdSpaceRefusesThenLoads(t *testing.T) {
+// the loader. Built without a space, the resolver refuses and the
+// engine's loader fails with the store's "no space" error: the merge
+// ends with that error, not the refusal, and commits nothing.
+func TestReadResolver_StoreWithoutSpaceRefusesThenFailsLoad(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, t.TempDir()+"/test.db", nil)
 	require.NoError(t, err)
@@ -30,7 +28,7 @@ func TestReadResolver_ColdSpaceRefusesThenLoads(t *testing.T) {
 			},
 		},
 	}}}}
-	s := NewStore(StoreConfig{App: &anysyncx.App{}, DB: db, SpaceId: "spaceA", ExtTypes: tracked})
+	s := NewStore(StoreConfig{DB: db, SpaceId: "spaceA", ExtTypes: tracked})
 	eng := s.ReadState()
 	require.NotNil(t, eng)
 
@@ -41,8 +39,7 @@ func TestReadResolver_ColdSpaceRefusesThenLoads(t *testing.T) {
 		_, err := eng.MergeHeads(txCtx, "obj", []string{"c1"})
 		return err
 	})
-	require.Error(t, err)
-	require.NotErrorIs(t, err, readstate.ErrSpaceNotResident, "the loader ran and its error surfaced")
+	require.ErrorIs(t, err, errNoSpace, "the loader ran and its error surfaced")
 	heads, _, err := eng.Frontier(ctx, "obj")
 	require.NoError(t, err)
 	require.Empty(t, heads, "nothing committed")

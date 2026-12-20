@@ -267,9 +267,21 @@ func (j *syncJob) count() int {
 	return len(j.items)
 }
 
+// unfinishedMissing lists the queued trees the diff named as missing
+// that were not handled.
+func (j *syncJob) unfinishedMissing() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var out []string
+	for id, it := range j.items {
+		if it.kind == syncMissing && !it.finished {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // abort marks the job closed and cancels its context without blocking.
-// Used inside spaceWrapper.Close / TryClose under ocache's closing state
-// after EvictSpace or CloseSyncJobs has already drained active workers.
 func (j *syncJob) abort() {
 	j.mu.Lock()
 	j.closed = true

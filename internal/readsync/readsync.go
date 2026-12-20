@@ -414,9 +414,9 @@ func (s *Service) reconcile(ctx context.Context, onlySpaceId string) error {
 	skipped := map[string]struct{}{}
 	// Engine lookups and merges run AFTER Iterate returns: Iterate holds
 	// the tech-space KV store mutex across its callback, and engineFor
-	// reaches StoreFor -> storeOnce (which waits on active offloads,
-	// whose Store.Close drains reindex workers that call GetAll on that
-	// same KV store mutex), while merge takes the object lock that a
+	// loads the space (which waits on a close in flight, whose
+	// Store.Close drains reindex workers that call GetAll on that same
+	// KV store mutex), while merge takes the object lock that a
 	// concurrent mark holds while publishing under that mutex.
 	var jobs []mergeJob
 	err = store.Iterate(ctx, func(decryptor keyvaluestorage.Decryptor, key string, values []innerstorage.KeyValue) (bool, error) {

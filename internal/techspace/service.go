@@ -12,6 +12,7 @@ import (
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -32,11 +33,8 @@ import (
 // account key, owner-only ACL — and exposes typed access to the
 // space-index dataset.
 //
-// Loads the underlying any-sync space lazily through anysyncx's
-// space cache. The CRDT controller stays loaded for the life of the
-// SDK (cheap, DB-backed); the any-sync side evicts on TTL like any
-// other space. Each write rebinds an *object.Object to the freshly
-// loaded tree before issuing tree.AddContent.
+// Open loads the space through anysyncx's space cache, whose load
+// attaches the tech store (Attach); the space stays loaded until Close.
 type Service struct {
 	app *anysyncx.App
 	db  anystore.DB
@@ -173,6 +171,50 @@ func (s *Service) Open(ctx context.Context) error {
 		}
 	}
 
+	// The space loads through the cache: the load attaches the store
+	// (Attach) and derives the index object (Start). The ctx carries the
+	// space's description: a storage file the check above took for the
+	// space, left without content by a killed first boot, is built by
+	// this load instead of pulled.
+	loadCtx := context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
+		SpaceHeader:          storageCreate.SpaceHeaderWithId,
+		AclId:                storageCreate.AclWithId.Id,
+		AclPayload:           storageCreate.AclWithId.Payload,
+		SpaceSettingsId:      storageCreate.SpaceSettingsWithId.Id,
+		SpaceSettingsPayload: storageCreate.SpaceSettingsWithId.RawChange,
+	})
+	h, err := s.app.GetSpace(loadCtx, spaceId)
+	if err != nil {
+		return fmt.Errorf("techspace: load: %w", err)
+	}
+	if att, ok := h.Attachment().(*attachment); !ok || att.s != s {
+		// the runtime carries another attachment: unload it so a later Open loads its own
+		return errors.Join(errors.New("techspace: space hooks do not attach the tech space"), s.app.EvictSpace(ctx, spaceId))
+	}
+	s.open.Store(true)
+	return nil
+}
+
+// Admit lets the tech space load and refuses every other space: the
+// hooks of an App that runs the tech space alone.
+func (s *Service) Admit(_ context.Context, spaceId string) error {
+	if spaceId != s.SpaceId() {
+		return fmt.Errorf("techspace: %w", ErrSpaceRegistryUnknown)
+	}
+	return nil
+}
+
+// Attach builds the tech store over the opened tech space. The space
+// layer's hooks route the tech space id here.
+func (s *Service) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.SpaceAttachment, error) {
+	spaceId := s.SpaceId()
+	if sp.Id() != spaceId {
+		return nil, ErrSpaceRegistryUnknown
+	}
+	keys := s.app.AccountKeys()
+	if keys == nil {
+		return nil, errors.New("techspace: anysyncx app has no account keys")
+	}
 	var bundleIndexId string
 	if idxRoot, derr := objecttree.DeriveObjectTreeRoot(objecttree.ObjectTreeDerivePayload{
 		ChangePayload: []byte(SpaceIndexDeriveSeed),
@@ -185,7 +227,7 @@ func (s *Service) Open(ctx context.Context) error {
 	s.crdtVersionCtx, s.crdtVersionCancel = context.WithCancel(context.Background())
 	s.crdtVersionDone = make(chan struct{})
 	s.store = spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:                  s.app,
+		Space:                sp,
 		DB:                   s.db,
 		SignKey:              keys.SignKey,
 		SpaceId:              spaceId,
@@ -197,45 +239,21 @@ func (s *Service) Open(ctx context.Context) error {
 		BundleIndexId:        bundleIndexId,
 		Sweeper:              s.sweeper,
 	})
+	att := &attachment{s: s}
 	s.store.StartReindexSweep()
 	// The CRDT version mark gates every user-authored synced write on
 	// this store too — the same account-wide gate spaceimpl installs
 	// on the regular spaces (WriteGate).
 	s.store.SetGlobalGate(s.WriteGate)
 	if err := s.store.InitUpgradeGate(ctx); err != nil {
-		return fmt.Errorf("techspace: init upgrade gate: %w", err)
+		_ = att.Close()
+		return nil, fmt.Errorf("techspace: init upgrade gate: %w", err)
 	}
 	// Gate is on: rows parked for a dataset that registers later (a
 	// bundle root's declarations) drain on first touch after restart.
 	s.store.NotifyDrainer(types.DataVersionPair{})
 	s.store.StartIndexSync()
-
-	// Derive the single index object through the Store. Store.Derive
-	// computes the deterministic id, then runs PutTree (first boot) /
-	// BuildTree (subsequent) + SetDeferredUpdater + ColdRestore
-	// atomically, and keeps the object resident in ocache so inbound
-	// head-sync changes project live via its listener. The id is the
-	// same SpaceIndexDeriveSeed-derived id the bespoke path used.
-	//
-	// The ctx carries the space's description: a storage file the check
-	// above took for the space, left without content by a killed first
-	// boot, is built by this load instead of pulled.
-	loadCtx := context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
-		SpaceHeader:          storageCreate.SpaceHeaderWithId,
-		AclId:                storageCreate.AclWithId.Id,
-		AclPayload:           storageCreate.AclWithId.Payload,
-		SpaceSettingsId:      storageCreate.SpaceSettingsWithId.Id,
-		SpaceSettingsPayload: storageCreate.SpaceSettingsWithId.RawChange,
-	})
-	obj, err := s.store.Derive(loadCtx, spaceobjects.DeriveOpts{ChangePayload: []byte(SpaceIndexDeriveSeed)})
-	if err != nil {
-		return fmt.Errorf("techspace: derive index object: %w", err)
-	}
-	s.indexId = obj.Id()
-
-	s.open.Store(true)
-	go s.runCRDTVersionReassert()
-	return nil
+	return att, nil
 }
 
 // SystemDatasets lists the tech-space datasets registered on every
@@ -1080,54 +1098,75 @@ func (s *Service) OnSpaceMetadataUpdated(ctx context.Context, spaceId string, me
 // Compile-time check that the Service satisfies space.Indexer.
 var _ space.Indexer = (*Service)(nil)
 
-// Close marks the service inactive and tears down the index Store
-// (which closes the resident object + the subscribe engine). Underlying
-// space cleanup happens via the App's space cache on its own schedule.
-func (s *Service) Close(_ context.Context) error {
+// Close marks the service inactive and closes the tech space's runtime:
+// the commonspace first, then the store (attachment.Close).
+func (s *Service) Close(ctx context.Context) error {
 	s.open.Store(false)
-	if s.crdtVersionCancel != nil {
-		s.crdtVersionCancel()
-	}
-	if s.crdtVersionMB != nil {
-		_ = s.crdtVersionMB.Close()
-	}
-	if s.crdtVersionDone != nil {
-		<-s.crdtVersionDone
-	}
-	if s.store != nil {
-		_ = s.store.Close()
+	if spaceId := s.SpaceId(); spaceId != "" {
+		return s.app.EvictSpace(ctx, spaceId)
 	}
 	return nil
 }
 
-// SpaceRegistry adapter — the tech-space hosts the index object plus
-// one account-values carrier object per target space, plus bundle
-// roots, all served by the same Store. Every tech-space tree routes through it so the
-// listener-bound, deferred-updater, cold-restored object is what the
-// tree syncer touches.
-
 var ErrSpaceRegistryUnknown = errors.New("techspace: unknown (spaceId, treeId)")
+
+// attachment is the tech space's part of its runtime: the tech store,
+// the resident index object and the CRDT-version loop. It hosts the
+// index object, one account-values carrier object per target space and
+// the bundle roots; every tech-space tree routes through the store so
+// the listener-bound, deferred-updater, cold-restored object is what
+// the tree syncer touches.
+type attachment struct {
+	s *Service
+	// reasserting is set once the CRDT-version loop runs.
+	reasserting bool
+}
+
+// Start derives the single index object through the store and starts
+// the CRDT-version loop. Store.Derive computes the deterministic id,
+// then runs PutTree (first boot) / BuildTree (subsequent) +
+// SetDeferredUpdater + ColdRestore atomically, and keeps the object
+// resident so inbound head-sync changes project live via its listener.
+func (a *attachment) Start(ctx, _ context.Context) error {
+	s := a.s
+	obj, err := s.store.Derive(ctx, spaceobjects.DeriveOpts{ChangePayload: []byte(SpaceIndexDeriveSeed)})
+	if err != nil {
+		return fmt.Errorf("techspace: derive index object: %w", err)
+	}
+	s.indexId = obj.Id()
+	a.reasserting = true
+	go s.runCRDTVersionReassert()
+	return nil
+}
+
+// Close stops the CRDT-version loop and closes the store (the resident
+// object and the subscribe engine with it).
+func (a *attachment) Close() error {
+	s := a.s
+	s.open.Store(false)
+	s.crdtVersionCancel()
+	_ = s.crdtVersionMB.Close()
+	if a.reasserting {
+		<-s.crdtVersionDone
+	}
+	return s.store.Close()
+}
 
 // GetTree resolves any tech-space tree via the Store. The Store
 // returns the listener-bound, deferred-updater, cold-restored object
 // (reloading it if ocache evicted), so the synctree's
 // AddRawChangesFromPeer path fires Update → replayLocked and inbound
-// changes project live — for the index object (the cold-sync path
-// TestE2E_ColdSyncSameKey covers) AND the account-values carriers
-// (TestE2E_AccountScopeSync): restricting this to the index id used to
-// silently skip carrier trees in every headsync round, so account
-// values never crossed devices.
+// changes project live — for the index object AND the account-values
+// carriers: restricting this to the index id would silently skip
+// carrier trees in every headsync round.
 //
 // Accepting arbitrary tree ids is safe: the tech space is owner-only —
 // every tree in it is this account's, and the Store registers the
 // full handler set (built-ins + system datasets) on every controller.
 // An id any-sync can't resolve fails inside Store.Get and
 // the syncer skips it.
-func (s *Service) GetTree(ctx context.Context, spaceId, treeId string) (objecttree.ObjectTree, error) {
-	if spaceId != s.SpaceId() {
-		return nil, ErrSpaceRegistryUnknown
-	}
-	obj, err := s.store.Get(ctx, treeId)
+func (a *attachment) GetTree(ctx context.Context, treeId string) (objecttree.ObjectTree, error) {
+	obj, err := a.s.store.Get(ctx, treeId)
 	if err != nil {
 		return nil, err
 	}
@@ -1138,54 +1177,55 @@ func (s *Service) GetTree(ctx context.Context, spaceId, treeId string) (objecttr
 	return tree, nil
 }
 
-// PutTree binds a remote-delivered tech-space tree payload — a carrier
-// created by another of the account's devices that this device hasn't
-// derived yet. (The index object is always derived locally at Open, so
-// it never arrives this way, but accepting it is harmless: Derive and
-// PutTree converge on the same deterministic tree.)
 // HasTree reports whether the tech space already stores treeId.
-func (s *Service) HasTree(ctx context.Context, spaceId, treeId string) (bool, error) {
-	if spaceId != s.SpaceId() {
-		return false, ErrSpaceRegistryUnknown
-	}
-	return s.store.HasTree(ctx, treeId)
+func (a *attachment) HasTree(ctx context.Context, treeId string) (bool, error) {
+	return a.s.store.HasTree(ctx, treeId)
 }
 
-func (s *Service) PutTree(ctx context.Context, spaceId string, payload treestorage.TreeStorageCreatePayload) error {
-	if spaceId != s.SpaceId() {
-		return ErrSpaceRegistryUnknown
-	}
-	_, err := s.store.PutTreeFromPayload(ctx, payload)
+// PutTree binds a remote-delivered tech-space tree payload — a carrier
+// created by another of the account's devices that this device hasn't
+// derived yet. (The index object is always derived locally at Start, so
+// it never arrives this way, but accepting it is harmless: Derive and
+// PutTree converge on the same deterministic tree.)
+func (a *attachment) PutTree(ctx context.Context, payload treestorage.TreeStorageCreatePayload) error {
+	_, err := a.s.store.PutTreeFromPayload(ctx, payload)
 	return err
 }
 
 // MarkTreeDeleted is the soft-delete hook fired when the settings tree
 // announces a deletion — for the tech space that means a carrier
-// object dropped by another of the account's devices. Same contract as
-// the regular-space registry: drop the cached object so reads/mirrors
-// stop touching it; the storage delete follows via DeleteTree.
-// Unconditional like the regular path — dropping the index object
-// would merely force a reload on next use.
-func (s *Service) MarkTreeDeleted(_ context.Context, spaceId, treeId string) error {
-	if spaceId == s.SpaceId() && s.store != nil {
-		s.store.Drop(treeId)
-	}
+// object dropped by another of the account's devices: drop the cached
+// object so reads/mirrors stop touching it; the storage delete follows
+// via DeleteTree. Dropping the index object would merely force a
+// reload on next use.
+func (a *attachment) MarkTreeDeleted(_ context.Context, treeId string) error {
+	a.s.store.Drop(treeId)
 	return nil
 }
 
 // DeleteTree handles the deletion-manager's per-tree cleanup — fired
-// for carrier objects dropped on space leave/delete. Same contract as
-// the regular-space registry, with ONE deliberate exception: the index
-// tree is refused. It is the account's space list — storage-deleting
-// it is unrecoverable locally (the deterministic re-derive hits the
-// deleted-storage mark) and no SDK path ever legitimately requests it,
-// so a request can only be a bug we'd rather surface than obey.
-func (s *Service) DeleteTree(ctx context.Context, spaceId, treeId string) error {
-	if spaceId != s.SpaceId() {
-		return ErrSpaceRegistryUnknown
-	}
-	if treeId == s.indexId {
+// for carrier objects dropped on space leave/delete. The index tree is
+// refused: it is the account's space list — storage-deleting it is
+// unrecoverable locally (the deterministic re-derive hits the
+// deleted-storage mark) and no SDK path ever legitimately requests it.
+func (a *attachment) DeleteTree(ctx context.Context, treeId string) error {
+	if treeId == a.s.indexId {
 		return fmt.Errorf("techspace: refusing to delete the index tree")
 	}
-	return s.store.DeleteTree(ctx, treeId)
+	return a.s.store.DeleteTree(ctx, treeId)
 }
+
+// ShouldPullTree pulls every tech-space tree: selective sync does not
+// apply to it.
+func (a *attachment) ShouldPullTree(context.Context, string, *treechangeproto.RawTreeChangeWithId, []string) bool {
+	return true
+}
+
+// PullFirst names no tree: the tech space syncs in diff order.
+func (a *attachment) PullFirst(context.Context) []string { return nil }
+
+// PullFirstTypes is nil: the tech space syncs one tree at a time.
+func (a *attachment) PullFirstTypes() []string { return nil }
+
+// ReleaseTree keeps tech trees cached until their TTL.
+func (a *attachment) ReleaseTree(string) {}

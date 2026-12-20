@@ -34,6 +34,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -148,12 +149,12 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 // parked set (App.ParkedTreeCount) — parked trees are
 // storage-committed but never materialized, and the boot replay is
 // their only cross-restart recovery.
-func SnapshotWatermark(ctx context.Context, db anystore.DB, handle anysyncx.SpaceHandle, spaceId string) error {
+func SnapshotWatermark(ctx context.Context, db anystore.DB, st spacestorage.SpaceStorage, spaceId string) error {
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {
 		return fmt.Errorf("spacesync: open _meta: %w", err)
 	}
-	snapshot, err := handle.Inner().Storage().HeadStorage().MaxLastAddSeq(ctx)
+	snapshot, err := st.HeadStorage().MaxLastAddSeq(ctx)
 	if err != nil {
 		return fmt.Errorf("spacesync: MaxLastAddSeq: %w", err)
 	}

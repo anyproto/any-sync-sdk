@@ -179,8 +179,8 @@ type stubPushGate struct {
 	allow func(peerId, spaceId string) bool
 }
 
-func (g stubPushGate) Init(*app.App) error           { return nil }
-func (g stubPushGate) Name() string                  { return syncdeps.CNamePushGate }
+func (g stubPushGate) Init(*app.App) error              { return nil }
+func (g stubPushGate) Name() string                     { return syncdeps.CNamePushGate }
 func (g stubPushGate) PushFailed(string, string, error) {}
 func (g stubPushGate) AllowPush(peerId, spaceId string) bool {
 	return g.allow == nil || g.allow(peerId, spaceId)
@@ -869,8 +869,8 @@ func TestAuthObserver_ResumesOnlySpacesThatGainedWritabilityAndNeverBlocksObserv
 		release: make(chan struct{}),
 	}
 	spB := &fakeResumeSpace{id: "space-b"}
-	syncHandler.RegisterSpace(spA.id, spA)
-	syncHandler.RegisterSpace(spB.id, spB)
+	publishSpace(syncHandler, spA)
+	publishSpace(syncHandler, spB)
 
 	app := &App{
 		auth:       ac,
@@ -947,6 +947,7 @@ func TestReadConverged_RejectsStaleUnreadAndNonResponsiblePeerRows(t *testing.T)
 		nodes:      stubSpacePullNode{calls: &headerCalls, err: spacesyncproto.ErrSpaceMissing},
 		syncStatus: svc,
 		syncers:    map[string]*treeSyncerAdapter{"space-1": ts},
+		parked:     map[string]*parkedSet{"space-1": ts.parked},
 		localOnly:  newLocalOnlySpaces(),
 	}
 	require.Equal(t, space.SyncStatePlanRequired, svc.Status("space-1").State)
@@ -1132,6 +1133,7 @@ func TestReadConvergedSince_WritableConvergedIgnoresParkedTrees(t *testing.T) {
 		auth:       ac,
 		syncStatus: svc,
 		syncers:    map[string]*treeSyncerAdapter{"space-1": ts},
+		parked:     map[string]*parkedSet{"space-1": ts.parked},
 		localOnly:  newLocalOnlySpaces(),
 	}
 	require.Positive(t, a.ParkedTreeCount("space-1"))
@@ -1315,13 +1317,13 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 
 	// Closed space unregistered before grant wake must never run SyncHeads, while surviving space must resume.
 	closedSp := &fakeResumeSpace{id: "space-closed"}
-	syncHandler.RegisterSpace(closedSp.id, closedSp)
+	closedRt := publishSpace(syncHandler, closedSp)
 	a.noteAuthSpaceLoaded(closedSp.id, authLoadSnap{authSeq: a.authChangeSeq.Load()}, closedSp)
-	syncHandler.UnregisterSpace(closedSp.id)
+	syncHandler.remove(closedRt)
 	a.noteAuthSpaceClosed(closedSp.id, closedSp)
 
 	survivingSp := &fakeResumeSpace{id: "space-surviving"}
-	syncHandler.RegisterSpace(survivingSp.id, survivingSp)
+	publishSpace(syncHandler, survivingSp)
 	a.noteAuthSpaceLoaded(survivingSp.id, authLoadSnap{authSeq: a.authChangeSeq.Load()}, survivingSp)
 
 	// Concurrent loads and unloads while grants toggle under -race.
@@ -1333,10 +1335,10 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 			id := "dyn-" + time.Duration(i).String()
 			sp := &fakeResumeSpace{id: id}
 			snap := a.sampleAuthLoad(id)
-			syncHandler.RegisterSpace(id, sp)
+			rt := publishSpace(syncHandler, sp)
 			a.noteAuthSpaceLoaded(id, snap, sp)
 			if i%2 == 0 {
-				syncHandler.UnregisterSpace(id)
+				syncHandler.remove(rt)
 				a.noteAuthSpaceClosed(id, sp)
 			}
 		}
@@ -1359,7 +1361,7 @@ func TestAuthObserver_ConcurrentSpaceRegisterAndCloseDuringEnqueue(t *testing.T)
 		id:      "space-loaded-mid-grant",
 		entered: make(chan struct{}, 1),
 	}
-	syncHandler.RegisterSpace(midGrantSp.id, midGrantSp)
+	publishSpace(syncHandler, midGrantSp)
 	a.noteAuthSpaceLoaded(midGrantSp.id, authLoadSnap{authSeq: a.authChangeSeq.Load()}, midGrantSp)
 	select {
 	case <-midGrantSp.entered:
@@ -1381,7 +1383,7 @@ func TestAuthObserver_LoadDipAndResumeFlapRequeueWritableRound(t *testing.T) {
 	t.Cleanup(a.StopAuthObserver)
 
 	// Space starts loading while writable (wasWritable == true), grant dips true -> false -> true
-	// while cs.Init runs (before RegisterSpace), so wasWritable == true and cur == true at noteAuthSpaceLoaded,
+	// while cs.Init runs (before the publish), so wasWritable == true and cur == true at noteAuthSpaceLoaded,
 	// yet authChangeSeq != loadAuthSeq proves cs.Init may have withheld changes and must queue resume.
 	loadSnap := a.sampleAuthLoad("space-dip")
 	require.True(t, loadSnap.wasWritable)
@@ -1392,7 +1394,7 @@ func TestAuthObserver_LoadDipAndResumeFlapRequeueWritableRound(t *testing.T) {
 		id:      "space-dip",
 		entered: make(chan struct{}, 2),
 	}
-	syncHandler.RegisterSpace(dipSp.id, dipSp)
+	publishSpace(syncHandler, dipSp)
 	a.noteAuthSpaceLoaded(dipSp.id, loadSnap, dipSp)
 	select {
 	case <-dipSp.entered:
@@ -1430,7 +1432,7 @@ func TestAuthObserver_LoadDipAndResumeFlapRequeueWritableRound(t *testing.T) {
 		id:      "space-withheld-only",
 		entered: make(chan struct{}, 2),
 	}
-	syncHandler.RegisterSpace(withheldSp.id, withheldSp)
+	publishSpace(syncHandler, withheldSp)
 	a.noteAuthSpaceLoaded(withheldSp.id, withheldSnap, withheldSp)
 	select {
 	case <-withheldSp.entered:
@@ -1453,7 +1455,7 @@ func TestAuthObserver_LoadDipAndResumeFlapRequeueWritableRound(t *testing.T) {
 		entered: make(chan struct{}, 4),
 		release: make(chan struct{}, 4),
 	}
-	syncHandler.RegisterSpace(flapSp.id, flapSp)
+	publishSpace(syncHandler, flapSp)
 	a.noteAuthSpaceLoaded(flapSp.id, a.sampleAuthLoad(flapSp.id), flapSp)
 
 	ac.setStateAndNotify(true, nil, authclient.State{Enforced: true, Fetched: true})
@@ -1491,7 +1493,7 @@ func TestAuthObserver_LoadDipAndResumeFlapRequeueWritableRound(t *testing.T) {
 		id:      "space-filter-drop",
 		entered: make(chan struct{}, 2),
 	}
-	syncHandler.RegisterSpace(filterSp.id, filterSp)
+	publishSpace(syncHandler, filterSp)
 	ac.mu.Lock()
 	ac.writable = false
 	ac.mu.Unlock()
@@ -1516,7 +1518,7 @@ func TestAuthObserver_LoadDipAndResumeFlapRequeueWritableRound(t *testing.T) {
 	// nor clobber sp2's authPrevSpaces / authResumePending state.
 	sp1 := &fakeResumeSpace{id: "space-reloaded"}
 	sp2 := &fakeResumeSpace{id: "space-reloaded"}
-	syncHandler.RegisterSpace(sp2.id, sp2)
+	publishSpace(syncHandler, sp2)
 	a.authMu.Lock()
 	a.authPrevSpaces[sp2.id] = true
 	a.authResumePending[sp2.id] = sp1
@@ -1699,6 +1701,7 @@ func TestTreeSyncer_OutOfOrderGatedRoundsAndAllowPushRegimeFilter(t *testing.T) 
 		nodeConf:   &fakeNodeConf{nodeIds: []string{"node-1"}},
 		syncStatus: svc,
 		syncers:    map[string]*treeSyncerAdapter{"space-1": ts},
+		parked:     map[string]*parkedSet{"space-1": ts.parked},
 		localOnly:  newLocalOnlySpaces(),
 	}
 	assert.True(t, appForConv.ReadConvergedSince("space-1", tStart))

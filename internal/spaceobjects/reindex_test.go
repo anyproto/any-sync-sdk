@@ -898,7 +898,7 @@ func TestReindex_FailedPrepareDoesNotStickApplyGap(t *testing.T) {
 	closedSweeper := NewReindexSweeperWithWorkers(1)
 	_ = closedSweeper.Close()
 	st := NewStore(StoreConfig{
-		App: env.app, DB: fdb, SignKey: env.signKey, SpaceId: env.spaceId,
+		Space: env.space(t), DB: fdb, SignKey: env.signKey, SpaceId: env.spaceId,
 		Alloc: object.NewVersionAllocator(""), ExtTypes: ltTypes(2, env.probe),
 		Sweeper: closedSweeper,
 	})

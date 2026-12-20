@@ -944,7 +944,7 @@ func (s *Store) isDefinitionDeletedMode(ctx context.Context, typeId string, allo
 			return true
 		}
 	}
-	if allowSpaceRead && s.app != nil {
+	if allowSpaceRead && s.cs != nil {
 		if deleted, err := s.TreeDeleted(ctx, typeId); err == nil && deleted {
 			s.deletedDefs.Store(typeId, true)
 			return true

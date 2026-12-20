@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/app/ocache"
@@ -47,58 +47,9 @@ type SpaceHandle interface {
 	// space, rather than waiting for the periodic timer. Blocks until
 	// the round completes and returns its error verbatim.
 	SyncHeads(ctx context.Context) error
-}
-
-// spaceWrapper implements ocache.Object and SpaceHandle. Holds the
-// commonspace.Space and tags itself for sync-handler register /
-// unregister on load / close.
-type spaceWrapper struct {
-	id  string
-	cs  commonspace.Space
-	ts  *treeSyncerAdapter
-	app *App
-}
-
-func (s *spaceWrapper) Id() string               { return s.id }
-func (s *spaceWrapper) Inner() commonspace.Space { return s.cs }
-
-func (s *spaceWrapper) SyncHeads(ctx context.Context) error { return s.cs.SyncHeads(ctx) }
-
-// Close aborts this space's sync job without blocking under ocache's
-// closing state and unregisters it from the inbound sync handler before
-// closing the commonspace. EvictSpace and App.Close drain active sync
-// jobs beforehand while the cache entry is still reachable.
-func (s *spaceWrapper) Close() error {
-	if s.ts != nil {
-		s.ts.job.abort()
-		s.app.unregisterTreeSyncer(s.id, s.ts)
-	}
-	s.app.sync.UnregisterSpace(s.id)
-	s.app.noteAuthSpaceClosed(s.id, s.cs)
-	if s.app.global != nil {
-		s.app.global.SpaceUnloaded(s.id)
-	}
-	return s.cs.Close()
-}
-
-// TryClose forwards to commonspace.Space — it knows whether the space
-// has unfinished sync work and refuses to close while busy. Unused while
-// spaceLoaderTTL == 0; enabling background TTL eviction requires draining
-// s.ts.job outside ocache's closing state before TryClose can abort it.
-func (s *spaceWrapper) TryClose(ttl time.Duration) (bool, error) {
-	closed, err := s.cs.TryClose(ttl)
-	if closed {
-		if s.ts != nil {
-			s.ts.job.abort()
-			s.app.unregisterTreeSyncer(s.id, s.ts)
-		}
-		s.app.sync.UnregisterSpace(s.id)
-		s.app.noteAuthSpaceClosed(s.id, s.cs)
-		if s.app.global != nil {
-			s.app.global.SpaceUnloaded(s.id)
-		}
-	}
-	return closed, err
+	// Attachment is the upper layer's part of the space, nil when no
+	// hooks were wired at load.
+	Attachment() SpaceAttachment
 }
 
 // SpaceHooks is the upper layer's part of a space load.
@@ -107,6 +58,10 @@ type SpaceHooks interface {
 	// pulled, on this device now. A load is shared by its callers, so the
 	// answer depends on shared state only, never on who asks.
 	Admit(ctx context.Context, spaceId string) error
+	// Attach builds the upper layer's part of the space over its
+	// initialised commonspace. The space is not in the cache yet: Attach
+	// and the attachment's Start must not get the space from the App.
+	Attach(ctx context.Context, sp commonspace.Space) (SpaceAttachment, error)
 }
 
 // bareCtx is a ctx with its values hidden.
@@ -146,7 +101,9 @@ func (a *App) admit(ctx context.Context, spaceId string) error {
 // loadSpaceForCache is the ocache LoadFunc. Independent of "is this a
 // regular space or the tech space" — both flow through here. Admission
 // comes first: a refused load opens, creates and pulls nothing. Missing
-// storage is created from the ctx's space description, or pulled.
+// storage is created from the ctx's space description, or pulled. The
+// runtime is built part by part and published last; a load that fails
+// once the commonspace exists closes what it built.
 func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, error) {
 	if tok, ok := ctx.Value(loadTokenKey{}).(*loadToken); ok {
 		tok.ran.Store(true)
@@ -164,10 +121,11 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 	// straight into it.
 	tracker := a.syncStatus.For(id)
 
-	ts := a.buildTreeSyncerForSpace(id)
+	rt := newSpaceRuntime(a, id)
+	rt.ts = a.buildTreeSyncerForSpace(id)
 	deps := commonspace.Deps{
 		SyncStatus: tracker,
-		TreeSyncer: ts,
+		TreeSyncer: rt.ts,
 		Indexer:    a.newKVDispatcher(id),
 	}
 	// Guest-mode space: override the space app's account service so the
@@ -182,55 +140,46 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 	ctx, storeRefs := withLoadScope(ctx)
 	cs, err := a.spaceService.NewSpace(ctx, id, deps)
 	if err != nil {
+		rt.cancel()
 		storeRefs.releaseExcept(ctx, nil)
 		if errors.Is(err, spacestorage.ErrSpaceStorageMissing) {
 			return nil, fmt.Errorf("anysyncx: space %s not found locally: %w", id, err)
 		}
 		return nil, fmt.Errorf("anysyncx: NewSpace %s: %w", id, err)
 	}
-	// The space owns its storage reference; nothing else the load took
-	// has an owner. Wire the StateStorage observer BEFORE cs.Init starts
-	// headsync's headUpdater goroutine, which reads the observer in SetHash.
+	// The space owns its storage reference and the runtime takes one of
+	// its own; nothing else the load took has an owner. Wire the
+	// StateStorage observer BEFORE cs.Init starts headsync's headUpdater
+	// goroutine, which reads the observer in SetHash.
+	rt.cs = cs
+	rt.storage = a.storage.hold(cs.Storage())
 	storeRefs.releaseExcept(ctx, cs.Storage())
 	if state, stErr := cs.Storage().StateStorage().GetState(ctx); stErr == nil && state.NewHash != "" {
 		a.headCache.Set(id, state.NewHash)
 	}
 	cs.Storage().StateStorage().SetObserver(a.headCache.observerFor(id))
 	loadSnap := a.sampleAuthLoad(id)
+	// Init starts loops that call back before it returns: they find the
+	// runtime in the table and wait for its publish.
+	a.sync.put(rt)
 	if err := cs.Init(ctx); err != nil {
-		// Bounded cleanup: the space app's Close can wedge under
-		// unreachable nodes — its deletion loop joins an in-flight
-		// delete call that ignores ctx (any-sync bug; pre-existing at
-		// shutdown, but Close now routinely cancels in-flight loads,
-		// which lands exactly here). A synchronous Close would then
-		// wedge the loader's caller — the bootstrap goroutine, and
-		// through it SDK.Close — until any-sync's close watchdog
-		// panics the process. Wait a bound, then log and LEAK the
-		// close goroutine instead (the process is usually shutting
-		// down anyway) — the watchdog's philosophy, minus the panic.
-		closeErrored := make(chan struct{})
-		go func() {
-			defer close(closeErrored)
-			_ = cs.Close()
-		}()
-		select {
-		case <-closeErrored:
-		case <-time.After(10 * time.Second):
-			cacheLog.Warn("init-error cleanup: space close timed out; leaking close goroutine",
-				zap.String("spaceId", id))
-		}
+		_ = rt.close(true)
 		return nil, fmt.Errorf("anysyncx: Init %s: %w", id, err)
 	}
-	a.registerTreeSyncer(id, ts)
-	a.sync.RegisterSpace(id, cs)
-	a.noteAuthSpaceLoaded(id, loadSnap, cs)
+	if err := a.attach(ctx, rt); err != nil {
+		_ = rt.close(false)
+		return nil, err
+	}
+	if !a.registerTreeSyncer(id, rt.ts) {
+		_ = rt.close(false)
+		return nil, fmt.Errorf("anysyncx: load %s: %w", id, ErrSpaceClosing)
+	}
 
 	// Register system trees the rollup must ignore. ACL fires only
 	// HeadsReceive (which the tracker no-ops anyway), but the settings
 	// tree is a regular synctree that fires HeadsChange / HeadsApply —
 	// excluding it keeps the Pending count tied to user-visible trees.
-	// The spaceIndex object id is registered separately by the space
-	// layer when ensureSpaceIndexWiring derives it.
+	// The spaceIndex object id is registered by the attachment.
 	if acl := cs.Acl(); acl != nil {
 		tracker.AddExcluded(acl.Id())
 	}
@@ -240,6 +189,9 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 		}
 	}
 
+	close(rt.ready)
+	a.noteAuthSpaceLoaded(id, loadSnap, cs)
+
 	// Global p2p follows the space's key-value records and publishes
 	// this device's own. Local-only spaces never reach the network and
 	// guest-mode spaces sign as a shared identity, so neither takes part.
@@ -247,15 +199,52 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 		a.global.SpaceLoaded(id, globalSpaceKV{cs: cs})
 	}
 
-	return &spaceWrapper{id: id, cs: cs, ts: ts, app: a}, nil
+	return rt, nil
+}
+
+// attach builds and starts the upper layer's part of the runtime. The
+// hooks get the ctx's cancellation without its values, bounded by the
+// runtime's lifetime.
+func (a *App) attach(ctx context.Context, rt *spaceRuntime) error {
+	h := a.spaceHooks.Load()
+	if h == nil {
+		return nil
+	}
+	ctx = bareCtx{ctx}
+	att, err := (*h).Attach(ctx, rt.cs)
+	if err != nil {
+		return fmt.Errorf("anysyncx: attach %s: %w", rt.id, err)
+	}
+	rt.att = att
+	if att == nil {
+		return nil
+	}
+	if err := att.Start(ctx, rt.ctx); err != nil {
+		return fmt.Errorf("anysyncx: start %s: %w", rt.id, err)
+	}
+	return nil
+}
+
+// spaceClosing reports whether a closer is taking id's runtime out of
+// the cache.
+func (a *App) spaceClosing(id string) bool {
+	if a.sync == nil {
+		return false
+	}
+	r := a.sync.runtime(id)
+	return r != nil && r.closing.Load()
 }
 
 // GetSpace returns a handle for the given space id, loading it through
-// the cache if necessary. The handle is valid for the duration of the
-// operation; the cache TTL evicts idle spaces in the background.
+// the cache if necessary. A space whose runtime is closing fails with
+// ErrSpaceClosing instead of waiting: the close may be waiting for the
+// caller.
 func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 	if a.spaceCache == nil {
 		return nil, errors.New("anysyncx: space cache not initialised")
+	}
+	if a.spaceClosing(id) {
+		return nil, ErrSpaceClosing
 	}
 	v, err := a.spaceCache.Get(ctx, id)
 	if err != nil {
@@ -303,7 +292,7 @@ func (a *App) GetSpaceCreating(ctx context.Context, id string) (SpaceHandle, err
 // sync-node is unreachable, and a per-row List load would hang the
 // whole call.
 func (a *App) PickSpace(ctx context.Context, id string) (SpaceHandle, bool) {
-	if a.spaceCache == nil {
+	if a.spaceCache == nil || a.spaceClosing(id) {
 		return nil, false
 	}
 	v, err := a.spaceCache.Pick(ctx, id)
@@ -339,6 +328,52 @@ func (a *App) SyncHeads(ctx context.Context, id string) error {
 	return h.SyncHeads(ctx)
 }
 
+// LoadedSpaces snapshots the loaded spaces.
+func (a *App) LoadedSpaces() []SpaceHandle {
+	if a.spaceCache == nil {
+		return nil
+	}
+	var out []SpaceHandle
+	a.spaceCache.ForEach(func(obj ocache.Object) bool {
+		if h, ok := obj.(SpaceHandle); ok {
+			out = append(out, h)
+		}
+		return true
+	})
+	return out
+}
+
+// closeSpacesWorkers bounds the runtimes CloseSpaces closes at once.
+const closeSpacesWorkers = 8
+
+// CloseSpaces closes every loaded space but keep, several at a time,
+// and returns the first error.
+func (a *App) CloseSpaces(ctx context.Context, keep string) error {
+	if a.spaceCache == nil {
+		return nil
+	}
+	var ids []string
+	for _, h := range a.LoadedSpaces() {
+		if h.Id() != keep {
+			ids = append(ids, h.Id())
+		}
+	}
+	var (
+		mu    sync.Mutex
+		first error
+	)
+	eachOf(ids, closeSpacesWorkers, func(id string) {
+		if err := a.EvictSpace(ctx, id); err != nil {
+			mu.Lock()
+			if first == nil {
+				first = fmt.Errorf("anysyncx: close space %s: %w", id, err)
+			}
+			mu.Unlock()
+		}
+	})
+	return first
+}
+
 // EvictSpace forces immediate close + remove from cache, returning nil
 // once no entry for id remains resident, loading, or closing in the
 // cache. Drains the space's sync job BEFORE entering ocache removal so
@@ -366,14 +401,21 @@ func (a *App) EvictSpace(ctx context.Context, id string) error {
 				return err
 			}
 			var releaseDrain func()
-			if sw, ok := val.(*spaceWrapper); ok && sw.ts != nil {
+			rt, _ := val.(*spaceRuntime)
+			if rt != nil && rt.ts != nil {
 				var err error
-				releaseDrain, err = sw.ts.job.drainForEvict(ctx)
+				releaseDrain, err = rt.ts.job.drainForEvict(ctx)
 				if err != nil {
 					return err
 				}
 			}
+			if rt != nil {
+				rt.closing.Store(true)
+			}
 			ok, err := a.spaceCache.RemoveSame(ctx, id, val)
+			if !ok && rt != nil {
+				rt.closing.Store(false)
+			}
 			if releaseDrain != nil {
 				releaseDrain()
 			}

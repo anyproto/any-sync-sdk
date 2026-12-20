@@ -101,7 +101,7 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 		return
 	}
 
-	objectId, err := s.parent.spaceIndexObjectIdFor(ctx, s.id)
+	objectId, err := spaceIndexTreeId(s.id)
 	if err != nil || objectId == "" {
 		return
 	}

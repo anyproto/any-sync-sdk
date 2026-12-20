@@ -71,13 +71,12 @@ func (s *spaceImpl) Id() string { return s.id }
 
 // indexObjectId resolves this space's spaceIndex object: the tech
 // index on the tech handle's inner impl, otherwise the per-space
-// derived object (which also wires the index watcher and mirrors —
-// never for the tech id).
-func (s *spaceImpl) indexObjectId(ctx context.Context) (string, error) {
+// derived object.
+func (s *spaceImpl) indexObjectId(_ context.Context) (string, error) {
 	if s.techIndexId != "" {
 		return s.techIndexId, nil
 	}
-	return s.parent.spaceIndexObjectIdFor(ctx, s.id)
+	return spaceIndexTreeId(s.id)
 }
 
 // Info reads the space-index snapshot.

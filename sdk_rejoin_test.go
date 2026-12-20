@@ -137,7 +137,7 @@ func TestSDK_RejoinDeleted_OffloadLate(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, sdk.spaces.OffloadDeleted(ctx, sp.Id()))
 	assert.True(t, sdk.app.SpaceExists(sp.Id()), "joined again")
-	assert.Contains(t, sdk.caughtUpIds(), sp.Id())
+	assert.True(t, sdk.isCaughtUp(sp.Id()))
 
 	_, err = sdk.tsp.SetRemoteStatus(ctx, sp.Id(), techspace.StatusDeleted)
 	require.NoError(t, err)
@@ -148,7 +148,7 @@ func TestSDK_RejoinDeleted_OffloadLate(t *testing.T) {
 
 	require.NoError(t, sdk.spaces.OffloadDeleted(ctx, sp.Id()))
 	assert.False(t, sdk.app.SpaceExists(sp.Id()), "deleted")
-	assert.NotContains(t, sdk.caughtUpIds(), sp.Id())
+	assert.False(t, sdk.isCaughtUp(sp.Id()))
 
 	active, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Active"})
 	require.NoError(t, err)

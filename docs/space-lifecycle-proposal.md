@@ -125,11 +125,14 @@ type SpaceHooks interface {
 }
 
 type SpaceAttachment interface {
-    TreeRegistry                      // SpaceRegistry without the spaceId argument
-    Start(ctx context.Context) error  // watchers, seeding; under the runtime context
+    TreeRegistry                           // SpaceRegistry without the spaceId argument
+    Start(ctx, life context.Context) error // watchers; ctx is the load's, life the runtime's
     Close() error
 }
 ```
+
+`Start` runs under the load's context; what it leaves running (watchers,
+seeding) lives under the runtime context.
 
 Rules:
 
@@ -164,9 +167,11 @@ Rules:
 
 `NewSpace` returns a commonspace whose components are unset until `Init`
 returns, and `Init` starts loops that call back before it returns. So
-nothing reaches the runtime before step 7: a callback or RPC that arrives
-earlier waits for ready, bounded by its own and the runtime's context, as
-it waits behind the cache load today.
+nothing reaches the runtime before step 7. A callback of the space's own
+loops (tree manager, tree syncer) that arrives earlier waits for ready,
+bounded by its own and the runtime's context, as it waits behind the cache
+load today. An inbound RPC does not wait: a space that is not ready is not
+served, as a space that is not registered is not served today.
 
 A load that fails or is cancelled before step 3 releases its storage
 references. After step 3 it runs the close sequence.
@@ -179,11 +184,15 @@ references. After step 3 it runs the close sequence.
 3. Close the sync job, the space's pubsub subscriptions and global-p2p
    registration, then the commonspace. This releases the commonspace's own
    storage reference; the runtime's second one keeps the file open.
-4. On SDK close, save the catch-up watermark when the parked set and the
-   gap set are empty.
-5. Close the attachment: watchers and the seeding goroutine (joined), then
-   the Store.
-6. Release the runtime's storage reference.
+4. Close the attachment: watchers and the seeding goroutine (joined), then
+   the Store. On SDK close it then saves the catch-up watermark when the
+   space is caught up and its parked set and gap set are empty.
+5. Release the runtime's storage reference.
+
+A closer marks the runtime before it takes it out of the cache. `GetSpace`
+and `PickSpace` refuse a marked id with `ErrSpaceClosing` instead of
+waiting: the close may be waiting for the caller (a pass inside the Store
+that resolves its own space).
 
 ### Callbacks
 
@@ -275,8 +284,9 @@ loads treat the space as not stored. The tech space's first load carries
 its own description, so a file left by a killed first boot is built again
 locally.
 
-`spaceImpl` handles resolve the runtime per call, so a call after an evict
-reloads and a call after a delete returns `ErrSpaceDeleted`.
+A `spaceImpl` handle keeps the Store of the runtime it came from: a call
+after that runtime closed fails, and a new `Get` returns a live handle or
+`ErrSpaceDeleted`.
 
 ### Shutdown
 
@@ -299,7 +309,7 @@ Additive and opt-in; existing users keep today's behaviour.
 
 ```go
 // WithCacheOwnedLoad runs each load on its own goroutine under the cache's
-// context. It ends when the last waiter leaves and is cancelled by Remove,
+// context. It ends when the last waiter leaves and is cancelled by
 // Exclusive and Close. No value of a caller's context reaches the load.
 func WithCacheOwnedLoad() Option
 
@@ -309,14 +319,17 @@ Exclusive(ctx context.Context, id string, fn func(ctx context.Context) error) er
 
 // ExclusiveIfAbsent is Exclusive that returns ErrExists for a loaded value.
 ExclusiveIfAbsent(ctx context.Context, id string, fn func(ctx context.Context) error) error
+
+// ExclusiveIfIdle takes id only when it has no value and no load in
+// flight, and returns ErrExists otherwise. It cancels nothing.
+ExclusiveIfIdle(ctx context.Context, id string, fn func(ctx context.Context) error) error
 ```
 
-Both sections reuse the entry's `closing` state: `Get` already waits on a
+The sections reuse the entry's `closing` state: `Get` already waits on a
 closing entry and loads afterwards.
 
-A reader needs a third way to hold an absent id: one that does not cancel
-a load in flight. Its shape (a method or an option of `ExclusiveIfAbsent`)
-is settled in the any-sync review.
+`ExclusiveIfIdle` is the reader's hold of an absent id: it does not cancel
+a load in flight. `Remove` waits a load out, as it does today.
 
 A caller's context can carry a transaction (any-store keeps it there), so
 a detached load must not inherit caller values. The space load needs none
@@ -374,8 +387,8 @@ Each phase ships alone and leaves the tree green.
    published runtime; handlers hold the gate for the whole call; pubsub
    and seeding close with the runtime; the watermark is saved inside the
    close; gap set and parked set keyed by space
-   outside the runtime; sync-job registration refuses after closing;
-   handles resolve per call. The storage claim and `EvictSpace` stay. Done
+   outside the runtime; sync-job registration refuses after closing.
+   The storage claim and `EvictSpace` stay. Done
    when `Service` holds no per-space runtime map and defects 1–3 and 9
    have regression tests.
 3. **any-sync.** `WithCacheOwnedLoad`, `Exclusive`, `ExclusiveIfAbsent`,

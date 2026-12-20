@@ -45,8 +45,6 @@ func TestLoadObject_SlowLogEmitsPhaseDurations(t *testing.T) {
 		assert.Equal(t, true, ctxMap["firstRestore"])
 		assert.Equal(t, false, ctxMap["rebuilding"])
 
-		dGet, ok := ctxMap["getSpace"].(time.Duration)
-		require.True(t, ok)
 		dCtrl, ok := ctxMap["ctrl"].(time.Duration)
 		require.True(t, ok)
 		dOpen, ok := ctxMap["openTree"].(time.Duration)
@@ -56,12 +54,11 @@ func TestLoadObject_SlowLogEmitsPhaseDurations(t *testing.T) {
 		dTotal, ok := ctxMap["total"].(time.Duration)
 		require.True(t, ok)
 
-		assert.GreaterOrEqual(t, dGet, time.Duration(0))
 		assert.GreaterOrEqual(t, dCtrl, time.Duration(0))
 		assert.Greater(t, dOpen, time.Duration(0))
 		assert.Greater(t, dCold, time.Duration(0))
 		assert.Greater(t, dTotal, time.Duration(0))
-		assert.LessOrEqual(t, dGet+dCtrl+dOpen+dCold, dTotal)
+		assert.LessOrEqual(t, dCtrl+dOpen+dCold, dTotal)
 		assert.NotContains(t, ctxMap, "error")
 	}
 	assert.True(t, found, "expected loadObject slow log entry for %s", objectId)

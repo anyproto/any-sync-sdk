@@ -101,12 +101,8 @@ func (s *Store) UnreadSince(ctx context.Context, cur space.ReadCursor, limit int
 }
 
 // readResolver backs the engine's gap traversal with any-sync's
-// persisted change storage — a point lookup, never a tree load. It
-// answers only from a resident space: the lookup runs inside the
-// caller's write tx, and a space load can wait on an unreachable sync
-// node with the whole account's writes queued behind the lock. A cold
-// space refuses with ErrSpaceNotResident; the engine loads it through
-// readLoader between transactions.
+// persisted change storage — a point lookup, never a tree load. A store
+// built without a space refuses with ErrSpaceNotResident.
 func (s *Store) readResolver() readstate.Resolver {
 	return func(ctx context.Context, objectId, changeId string) ([]string, string, bool, error) {
 		st, resident := s.peekStorage()
@@ -124,8 +120,7 @@ func (s *Store) readResolver() readstate.Resolver {
 		// Unknown tree or change — not arrived on this device yet, so
 		// the engine parks it as a pending head. Not for a deleted
 		// tree (its changes are gone and none will arrive): parking
-		// would re-create the state row the purge removed. Read from
-		// the peeked handle: TreeEntry goes through GetSpace again.
+		// would re-create the state row the purge removed.
 		e, err := treeEntryOf(ctx, st.HeadStorage(), objectId)
 		if err != nil {
 			return nil, "", false, err
@@ -137,12 +132,14 @@ func (s *Store) readResolver() readstate.Resolver {
 	}
 }
 
-// readLoader loads the space for readResolver. The engine calls it
-// with no tx open.
+// readLoader answers the engine's request to load the space after
+// readResolver refused: the store's space is fixed at construction.
 func (s *Store) readLoader() readstate.Loader {
-	return func(ctx context.Context) error {
-		_, err := s.app.GetSpace(ctx, s.spaceId)
-		return err
+	return func(context.Context) error {
+		if s.cs == nil {
+			return errNoSpace
+		}
+		return nil
 	}
 }
 

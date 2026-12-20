@@ -465,9 +465,9 @@ func TestTreeSyncerClosedStoreShortCircuitsAndBacksOffImmediately(t *testing.T) 
 	now = now.Add(2 * time.Second)
 	require.NoError(t, ts.SyncAll(context.Background(), p, nil, append([]string{"m09"}, ids...)))
 	require.Equal(t, []string{"m09"}, reg.got())
-	ts.pendingMu.Lock()
-	require.Equal(t, 1, ts.pending["m01"].failures, "backed-off sibling must not advance failures on short-circuit")
-	ts.pendingMu.Unlock()
+	ts.parked.mu.Lock()
+	require.Equal(t, 1, ts.parked.trees["m01"].failures, "backed-off sibling must not advance failures on short-circuit")
+	ts.parked.mu.Unlock()
 
 	// Both re-offered diffs and empty-diff rounds during backoff do zero
 	// registry probes and zero warnings.

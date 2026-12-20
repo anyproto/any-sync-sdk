@@ -938,11 +938,16 @@ func (s *Service) ownRole(ctx context.Context, spaceId string) (space.Permission
 	if acl == nil {
 		return space.PermissionNone, fmt.Errorf("ownRole: space %q has no acl", spaceId)
 	}
+	return ownRoleIn(acl), nil
+}
+
+// ownRoleIn returns this account's permission in acl.
+func ownRoleIn(acl list.AclList) space.Permission {
 	acl.RLock()
 	state := acl.AclState()
 	perms := state.Permissions(state.Identity())
 	acl.RUnlock()
-	return fromAclPermissions(perms), nil
+	return fromAclPermissions(perms)
 }
 
 // encodeSelfSymKeyMetadata derives this account's metadata symkey and

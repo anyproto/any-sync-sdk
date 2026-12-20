@@ -151,11 +151,10 @@ func (s *Store) ShouldPullTree(ctx context.Context, treeId string, raw *treechan
 // a tree we refuse to pull. Idempotent; refreshes the stub heads on
 // every call. Never resurrects a deleted tree.
 func (s *Store) recordSkippedTree(ctx context.Context, treeId string, root *treechangeproto.RootChange, heads []string) error {
-	handle, err := s.app.GetSpace(ctx, s.spaceId)
-	if err != nil {
-		return fmt.Errorf("spaceobjects: selective get space: %w", err)
+	if s.cs == nil {
+		return errNoSpace
 	}
-	st := handle.Inner().Storage()
+	st := s.cs.Storage()
 	if st == nil {
 		return errors.New("spaceobjects: selective: space storage unavailable")
 	}

@@ -303,7 +303,7 @@ func TestSpacesyncCatchup_SkipsSettingsTreeWithoutUpgradeMark(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App: s.app, DB: db, SignKey: s.app.AccountKeys().SignKey, SpaceId: s.id,
+		Space: handle.Inner(), DB: db, SignKey: s.app.AccountKeys().SignKey, SpaceId: s.id,
 		Alloc: object.NewVersionAllocator(""),
 		ExtTypes: []handler.Type{{
 			Id: "wt-type", Name: "WT",

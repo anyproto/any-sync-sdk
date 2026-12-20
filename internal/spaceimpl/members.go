@@ -37,17 +37,15 @@ const identityRepoPollInterval = 60 * time.Second
 // out MemberEvents to subscribers AND reconciles the materialised
 // members collection used by Query.
 //
-// Watcher lifecycle is sticky: started on the first Subscribe or
-// Query call, runs until SDK shutdown (which drains all watchers via
-// Service.watchers). This keeps Query reads cheap on subsequent
-// access without paying a re-seed cost.
+// The watcher is started on the first Subscribe or Query call and
+// runs until its space closes: the loaded space's attachment owns it,
+// one per space whatever handle asks.
 type membersAPI struct {
 	s *spaceImpl
 
-	// watcherMu guards watcher start. The collection has its own
-	// init via sync.Once so we don't deadlock collection() against
-	// ensureWatcher() (the watcher needs the collection during
-	// construction).
+	// watcher is the handle-local watcher of a test harness with no
+	// Service, guarded by watcherMu. The collection has its own init
+	// (collOnce): the watcher opens it during construction.
 	watcherMu sync.Mutex
 	watcher   *memberWatcher
 
@@ -324,9 +322,7 @@ func (m *membersAPI) applyProfile(member *space.Member) {
 	if member == nil {
 		return
 	}
-	m.watcherMu.Lock()
-	w := m.watcher
-	m.watcherMu.Unlock()
+	w := m.runningWatcher()
 	if w == nil {
 		return
 	}
@@ -363,9 +359,7 @@ func (m *membersAPI) applyProfiles(members []space.Member) {
 	if len(members) == 0 {
 		return
 	}
-	m.watcherMu.Lock()
-	w := m.watcher
-	m.watcherMu.Unlock()
+	w := m.runningWatcher()
 	if w == nil {
 		return
 	}
@@ -378,75 +372,47 @@ func (m *membersAPI) applyProfiles(members []space.Member) {
 	}
 }
 
-// ensureWatcher starts the per-space members watcher if not already
-// running. Returns the watcher (or nil if construction failed —
-// caller should treat as no-op).
+// ensureWatcher returns the space's members watcher, loading the space
+// and starting the watcher when needed. nil when either fails; the
+// caller treats that as a no-op.
 func (m *membersAPI) ensureWatcher() *memberWatcher {
-	// Fast path: this handle already resolved its watcher.
-	m.watcherMu.Lock()
-	if w := m.watcher; w != nil {
-		m.watcherMu.Unlock()
-		return w
-	}
-	m.watcherMu.Unlock()
-
 	s := m.s.parent
 	if s == nil {
-		// No parent Service (test harnesses): fall back to a
-		// handle-local watcher with no shared dedup.
-		w, err := newMemberWatcher(context.Background(), m)
-		if err != nil {
-			return nil
+		// No parent Service (test harnesses): a handle-local watcher.
+		m.watcherMu.Lock()
+		defer m.watcherMu.Unlock()
+		if m.watcher == nil {
+			w, err := newMemberWatcher(context.Background(), m, nil)
+			if err != nil {
+				return nil
+			}
+			m.watcher = w
 		}
-		m.setWatcher(w)
-		return w
+		return m.watcher
 	}
-
-	// Service-level singleton: reuse the per-space watcher if a prior
-	// Get/Create/Derive handle already started it.
-	s.mu.Lock()
-	if w := s.memberWatchers[m.s.id]; w != nil {
-		s.mu.Unlock()
-		m.setWatcher(w)
-		return w
-	}
-	s.mu.Unlock()
-
-	// Construct outside the lock — newMemberWatcher opens the collection
-	// and does the initial ACL seed/reconcile (any-store latency).
-	w, err := newMemberWatcher(context.Background(), m)
+	a, err := s.attachment(context.Background(), m.s.id)
 	if err != nil {
-		// If construction fails (e.g. db unavailable), surface lazily
-		// — readers see an empty collection, subscribers see no events
-		// until the next ensureWatcher call after the issue clears.
 		return nil
 	}
-	s.mu.Lock()
-	if existing := s.memberWatchers[m.s.id]; existing != nil {
-		// Race: another handle wired concurrently. Drop the loser so we
-		// don't leak its goroutines; its seed already ran and is harmless.
-		// It also subscribed itself to the ACL kick mux inside
-		// newMemberWatcher — detach it, or the stopped watcher (and its
-		// snapshot/collection state) is retained by the mux for the
-		// space's whole loaded lifetime.
-		s.mu.Unlock()
-		w.stop()
-		s.aclKickRemove(m.s.id, w)
-		w = existing
-	} else {
-		s.memberWatchers[m.s.id] = w
-		s.watchers.register(w)
-		s.mu.Unlock()
-	}
-	m.setWatcher(w)
-	return w
+	return a.memberWatcher(m)
 }
 
-// setWatcher caches the resolved shared watcher on this handle.
-func (m *membersAPI) setWatcher(w *memberWatcher) {
-	m.watcherMu.Lock()
-	m.watcher = w
-	m.watcherMu.Unlock()
+// runningWatcher returns the members watcher when one runs; it starts
+// nothing.
+func (m *membersAPI) runningWatcher() *memberWatcher {
+	s := m.s.parent
+	if s == nil {
+		m.watcherMu.Lock()
+		defer m.watcherMu.Unlock()
+		return m.watcher
+	}
+	a := s.attached(m.s.id)
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.members
 }
 
 // memberFromAccountState lifts one any-sync AccountState into the public
@@ -591,7 +557,9 @@ func fromAclStatus(s list.AclStatus) space.MemberStatus {
 // Started on the first Subscribe or Query (via membersAPI.ensureWatcher).
 // Runs until Service.Close.
 type memberWatcher struct {
-	api  *membersAPI
+	api *membersAPI
+	// a is the attachment of the loaded space; nil in test harnesses.
+	a    *spaceAttachment
 	coll anystore.Collection
 
 	subs fanout.Registry[space.MemberEvent]
@@ -631,13 +599,16 @@ type memberWatcher struct {
 	wg     sync.WaitGroup
 }
 
-func newMemberWatcher(ctx context.Context, api *membersAPI) (*memberWatcher, error) {
+// newMemberWatcher starts the members watcher of a's loaded space; a
+// nil a (test harnesses) makes it load the space through api.
+func newMemberWatcher(ctx context.Context, api *membersAPI, a *spaceAttachment) (*memberWatcher, error) {
 	coll, err := api.collection(ctx)
 	if err != nil {
 		return nil, err
 	}
 	w := &memberWatcher{
 		api:      api,
+		a:        a,
 		coll:     coll,
 		snapshot: make(map[string]space.Member),
 		profiles: make(map[string]space.Profile),
@@ -646,12 +617,12 @@ func newMemberWatcher(ctx context.Context, api *membersAPI) (*memberWatcher, err
 		fetchCh:  make(chan struct{}, 1),
 		stopCh:   make(chan struct{}),
 	}
-	w.ctx, w.cancel = context.WithCancel(context.Background())
+	w.ctx, w.cancel = context.WithCancel(ctx)
 	// Seed the snapshot AND reconcile the disk collection synchronously
 	// so the first tick after start doesn't fire spurious "added"
 	// events for the existing set, and Query reads land fresh data
 	// even before the first periodic tick.
-	if acl, err := api.aclList(ctx); err == nil {
+	if acl, err := w.aclList(ctx); err == nil {
 		acl.RLock()
 		w.headId = acl.Head().Id
 		members, symKeys := collectMembers(acl)
@@ -671,15 +642,12 @@ func newMemberWatcher(ctx context.Context, api *membersAPI) (*memberWatcher, err
 		for id := range w.snapshot {
 			_ = w.api.s.tsp.AddIdentitySpace(ctx, id, w.api.s.id)
 		}
-		// Register for ACL kicks so we tick immediately on every record
-		// add. syncacl has a SINGLE AclUpdater slot (last SetAclUpdater
-		// wins), shared with the ACL mirror watcher — go through the
-		// Service's per-space fan-out when there is one; fall back to
-		// claiming the slot directly for parentless test harnesses. The
-		// cast inside aclKickFanout is safe — commonspace.Space.Acl()
-		// returns syncacl.SyncAcl, and our aclList() forwards that.
-		if svc := api.s.parent; svc != nil {
-			svc.aclKickFanout(api.s.id, acl).add(w)
+		// Register for ACL kicks so the watcher ticks on every record
+		// add. syncacl has a single AclUpdater slot, which the
+		// attachment's mux fans out; a test harness without one claims
+		// the slot.
+		if a != nil {
+			a.mux.add(w)
 		} else if su, ok := acl.(syncacl.SyncAcl); ok {
 			su.SetAclUpdater(w)
 		}
@@ -691,6 +659,14 @@ func newMemberWatcher(ctx context.Context, api *membersAPI) (*memberWatcher, err
 }
 
 func (w *memberWatcher) spaceID() string { return w.api.s.id }
+
+// aclList returns the ACL of the watcher's space.
+func (w *memberWatcher) aclList(ctx context.Context) (list.AclList, error) {
+	if w.a != nil {
+		return w.a.cs.Acl(), nil
+	}
+	return w.api.aclList(ctx)
+}
 
 func (w *memberWatcher) stop() {
 	select {
@@ -737,7 +713,7 @@ func (w *memberWatcher) UpdateAcl(_ list.AclList) {
 
 func (w *memberWatcher) tick() {
 	ctx := w.ctx
-	acl, err := w.api.aclList(ctx)
+	acl, err := w.aclList(ctx)
 	if err != nil {
 		return
 	}

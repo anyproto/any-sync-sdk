@@ -19,7 +19,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/handler"
-	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
@@ -652,7 +651,7 @@ func TestReadTracking_ZeroLandedSelfFrontierAdvancesStateSeq(t *testing.T) {
 			},
 		},
 	}}}}
-	s := NewStore(StoreConfig{App: &anysyncx.App{}, DB: db, SpaceId: "spaceA", ExtTypes: tracked})
+	s := NewStore(StoreConfig{DB: db, SpaceId: "spaceA", ExtTypes: tracked})
 	t.Cleanup(func() { _ = s.Close() })
 	s.selfIdentity = "self"
 	require.NoError(t, s.EnsureApplySeq(ctx))

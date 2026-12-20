@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
-	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
@@ -119,17 +118,18 @@ func TestGetWithPayload_CancelledCtx(t *testing.T) {
 }
 
 // The cache's LoadFunc marks the payload as run before its first step
-// can fail: an own load that fails at GetSpace is not taken for another
-// caller's.
+// can fail: an own load that fails at once (a store without a space) is
+// not taken for another caller's.
 func TestLoad_MarksPayloadFirst(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, t.TempDir()+"/test.db", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	store := NewStore(StoreConfig{App: &anysyncx.App{}, DB: db, SpaceId: "spaceA"})
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	t.Cleanup(func() { _ = store.Close() })
 	lp := &loadPayload{payload: &treestorage.TreeStorageCreatePayload{}}
 	_, err = store.load(context.WithValue(ctx, loadPayloadKey{}, lp), "obj")
-	require.ErrorContains(t, err, "get space")
+	require.ErrorIs(t, err, errNoSpace)
 	require.True(t, lp.ran.Load())
 }
 

@@ -21,16 +21,28 @@ type stubCommonSpace struct {
 	commonspace.Space
 }
 
-func (stubCommonSpace) Close() error                       { return nil }
-func (stubCommonSpace) TryClose(time.Duration) (bool, error) { return true, nil }
+func (stubCommonSpace) Close() error { return nil }
 
 type fakeSpace struct{ id string }
 
 func (f *fakeSpace) Id() string                           { return f.id }
 func (f *fakeSpace) Inner() commonspace.Space             { return nil }
 func (f *fakeSpace) SyncHeads(context.Context) error      { return nil }
+func (f *fakeSpace) Attachment() SpaceAttachment          { return nil }
 func (f *fakeSpace) Close() error                         { return nil }
 func (f *fakeSpace) TryClose(time.Duration) (bool, error) { return true, nil }
+
+// stubRuntime is a published runtime over a stub commonspace with ts as
+// its tree syncer, in a's tables the way a finished load leaves it.
+func stubRuntime(a *App, id string, ts *treeSyncerAdapter) *spaceRuntime {
+	rt := newSpaceRuntime(a, id)
+	rt.cs = stubCommonSpace{}
+	rt.ts = ts
+	a.sync.put(rt)
+	a.registerTreeSyncer(id, ts)
+	close(rt.ready)
+	return rt
+}
 
 // PeekSpace answers at once in every cache state: absent, loading,
 // loaded and removed. A load in flight is a miss, not a wait.
@@ -166,6 +178,7 @@ func TestEvictSpace_TimeoutDuringLoadPreservesSpaceAndSyncer(t *testing.T) {
 		syncStatus: syncstatus.NewService(),
 		treeLimits: newPeerLimits(),
 		syncers:    map[string]*treeSyncerAdapter{},
+		parked:     map[string]*parkedSet{},
 	}
 
 	loading := make(chan struct{})
@@ -255,23 +268,23 @@ func TestEvictSpace_DrainsInlineRoundReenteringGetSpaceWithoutDeadlock(t *testin
 		syncStatus: syncstatus.NewService(),
 		treeLimits: newPeerLimits(),
 		syncers:    map[string]*treeSyncerAdapter{},
+		parked:     map[string]*parkedSet{},
 	}
-	var sw *spaceWrapper
+	var rt *spaceRuntime
 	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
 		ts := a.buildTreeSyncerForSpace(id)
-		a.registerTreeSyncer(id, ts)
-		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
-		return sw, nil
+		rt = stubRuntime(a, id, ts)
+		return rt, nil
 	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
 	t.Cleanup(func() { _ = a.spaceCache.Close() })
 
 	_, err := a.GetSpace(ctx, "sp")
 	require.NoError(t, err)
-	require.NotNil(t, sw)
+	require.NotNil(t, rt)
 
 	roundDone := make(chan error, 1)
 	go func() {
-		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"non-payload-tree"})
+		roundDone <- rt.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"non-payload-tree"})
 	}()
 	<-inRound
 
@@ -283,9 +296,9 @@ func TestEvictSpace_DrainsInlineRoundReenteringGetSpaceWithoutDeadlock(t *testin
 	// Wait until EvictSpace enters drainForEvict before ocache.RemoveSame so
 	// the cached space stays PeekHit while the round re-enters GetSpace.
 	require.Eventually(t, func() bool {
-		sw.ts.job.mu.Lock()
-		paused := sw.ts.job.paused
-		sw.ts.job.mu.Unlock()
+		rt.ts.job.mu.Lock()
+		paused := rt.ts.job.paused
+		rt.ts.job.mu.Unlock()
 		return paused
 	}, 2*time.Second, 5*time.Millisecond)
 
@@ -330,14 +343,14 @@ func TestEvictSpace_TimeoutDuringSyncPassResumesJob(t *testing.T) {
 		syncStatus: syncstatus.NewService(),
 		treeLimits: newPeerLimits(),
 		syncers:    map[string]*treeSyncerAdapter{},
+		parked:     map[string]*parkedSet{},
 	}
-	var sw *spaceWrapper
+	var rt *spaceRuntime
 	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
 		ts := a.buildTreeSyncerForSpace(id)
 		ts.fetcher = fetcher
-		a.registerTreeSyncer(id, ts)
-		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
-		return sw, nil
+		rt = stubRuntime(a, id, ts)
+		return rt, nil
 	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
 	t.Cleanup(func() { _ = a.spaceCache.Close() })
 
@@ -346,7 +359,7 @@ func TestEvictSpace_TimeoutDuringSyncPassResumesJob(t *testing.T) {
 
 	roundDone := make(chan error, 1)
 	go func() {
-		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01", "m02"})
+		roundDone <- rt.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01", "m02"})
 	}()
 	<-inFetch
 
@@ -382,13 +395,13 @@ func TestEvictSpace_TimeoutDuringInlineSyncParksAndClearsSyncingCount(t *testing
 		syncStatus: syncstatus.NewService(),
 		treeLimits: newPeerLimits(),
 		syncers:    map[string]*treeSyncerAdapter{},
+		parked:     map[string]*parkedSet{},
 	}
-	var sw *spaceWrapper
+	var rt *spaceRuntime
 	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
 		ts := a.buildTreeSyncerForSpace(id)
-		a.registerTreeSyncer(id, ts)
-		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
-		return sw, nil
+		rt = stubRuntime(a, id, ts)
+		return rt, nil
 	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
 	t.Cleanup(func() { _ = a.spaceCache.Close() })
 
@@ -397,7 +410,7 @@ func TestEvictSpace_TimeoutDuringInlineSyncParksAndClearsSyncingCount(t *testing
 
 	roundDone := make(chan error, 1)
 	go func() {
-		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01", "m02"})
+		roundDone <- rt.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01", "m02"})
 	}()
 	<-inGet
 
@@ -408,7 +421,7 @@ func TestEvictSpace_TimeoutDuringInlineSyncParksAndClearsSyncingCount(t *testing
 	close(releaseGet)
 	require.NoError(t, <-roundDone)
 	assert.Equal(t, 0, a.SyncingTreeCount("sp"), "timed-out eviction on inline sync must not leak syncing tree count")
-	assert.ElementsMatch(t, []string{"m01", "m02"}, sw.ts.pendingIds(), "interrupted and remaining inline trees must be parked for retry")
+	assert.ElementsMatch(t, []string{"m01", "m02"}, rt.ts.pendingIds(), "interrupted and remaining inline trees must be parked for retry")
 }
 
 func TestEvictSpace_DrainsOnRoundCallbackReenteringGetSpace(t *testing.T) {
@@ -424,17 +437,17 @@ func TestEvictSpace_DrainsOnRoundCallbackReenteringGetSpace(t *testing.T) {
 		syncStatus: syncstatus.NewService(),
 		treeLimits: newPeerLimits(),
 		syncers:    map[string]*treeSyncerAdapter{},
+		parked:     map[string]*parkedSet{},
 	}
-	var sw *spaceWrapper
+	var rt *spaceRuntime
 	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
 		ts := newTreeSyncer(id, a.tree.registry, func(PeerRoundOutcome) {
 			close(inRecord)
 			<-releaseRecord
 			_, reenterErr = a.GetSpace(context.Background(), id)
 		})
-		a.registerTreeSyncer(id, ts)
-		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
-		return sw, nil
+		rt = stubRuntime(a, id, ts)
+		return rt, nil
 	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
 	t.Cleanup(func() { _ = a.spaceCache.Close() })
 
@@ -443,7 +456,7 @@ func TestEvictSpace_DrainsOnRoundCallbackReenteringGetSpace(t *testing.T) {
 
 	roundDone := make(chan error, 1)
 	go func() {
-		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, nil)
+		roundDone <- rt.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, nil)
 	}()
 	<-inRecord
 
@@ -452,9 +465,9 @@ func TestEvictSpace_DrainsOnRoundCallbackReenteringGetSpace(t *testing.T) {
 		evictDone <- a.EvictSpace(ctx, "sp")
 	}()
 	require.Eventually(t, func() bool {
-		sw.ts.job.mu.Lock()
-		paused := sw.ts.job.paused
-		sw.ts.job.mu.Unlock()
+		rt.ts.job.mu.Lock()
+		paused := rt.ts.job.paused
+		rt.ts.job.mu.Unlock()
 		return paused
 	}, 2*time.Second, 5*time.Millisecond)
 
@@ -487,14 +500,14 @@ func TestEvictSpace_ConcurrentCallerHonoursContextDeadline(t *testing.T) {
 		syncStatus: syncstatus.NewService(),
 		treeLimits: newPeerLimits(),
 		syncers:    map[string]*treeSyncerAdapter{},
+		parked:     map[string]*parkedSet{},
 	}
-	var sw *spaceWrapper
+	var rt *spaceRuntime
 	a.spaceCache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
 		ts := a.buildTreeSyncerForSpace(id)
 		ts.fetcher = fetcher
-		a.registerTreeSyncer(id, ts)
-		sw = &spaceWrapper{id: id, cs: stubCommonSpace{}, ts: ts, app: a}
-		return sw, nil
+		rt = stubRuntime(a, id, ts)
+		return rt, nil
 	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
 	t.Cleanup(func() { _ = a.spaceCache.Close() })
 
@@ -503,7 +516,7 @@ func TestEvictSpace_ConcurrentCallerHonoursContextDeadline(t *testing.T) {
 
 	roundDone := make(chan error, 1)
 	go func() {
-		roundDone <- sw.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01"})
+		roundDone <- rt.ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"m01"})
 	}()
 	<-inFetch
 
@@ -512,7 +525,7 @@ func TestEvictSpace_ConcurrentCallerHonoursContextDeadline(t *testing.T) {
 		firstEvict <- a.EvictSpace(ctx, "sp")
 	}()
 	require.Eventually(t, func() bool {
-		return len(sw.ts.job.drainSem) == 1
+		return len(rt.ts.job.drainSem) == 1
 	}, 2*time.Second, 5*time.Millisecond)
 
 	// A second concurrent EvictSpace with a short deadline must time out promptly

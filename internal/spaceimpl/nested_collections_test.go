@@ -582,7 +582,7 @@ func TestNestedCollections_BuiltInParentRefusedAndGenericRoutesValidated(t *test
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:     app,
+		Space:   loadedSpace(t, app, spaceId),
 		DB:      db,
 		SignKey: signKey,
 		SpaceId: spaceId,
@@ -892,7 +892,7 @@ func TestNestedCollections_ParentRepeatRowKindsAndReadWindow(t *testing.T) {
 	t.Cleanup(func() { _ = rawDB.Close() })
 	wdb := &ncReadWindowDB{DB: rawDB}
 	store := spaceobjects.NewStore(spaceobjects.StoreConfig{
-		App:            app,
+		Space:          loadedSpace(t, app, spaceId),
 		DB:             wdb,
 		SignKey:        signKey,
 		SpaceId:        spaceId,

@@ -21,13 +21,12 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 )
 
-// TestLoad_FailedOpenGapsStoredTree checks that a load cut off while the
-// storage holds the tree's changes above the object's watermark, as a
-// pull cut off after its first batch leaves it, puts the object in the
-// gap set, whether the open fails with context.Canceled or the load's
-// ctx is done by then. A load that fails for another reason with a live
-// ctx, a cut-off load with nothing stored above the watermark, and one
-// of a missing or deleted tree leave no gap.
+// TestLoad_FailedOpenGapsStoredTree checks that a load that fails while
+// the storage holds the tree's changes above the object's watermark, as
+// a pull cut off after its first batch leaves it, puts the object in the
+// gap set, whatever the open fails with. A failed load with nothing
+// stored above the watermark, and one of a missing or deleted tree,
+// leave no gap.
 func TestLoad_FailedOpenGapsStoredTree(t *testing.T) {
 	env := newLoadEnv(t, "a")
 	w := env.open(t, "writer", 1)
@@ -49,7 +48,7 @@ func TestLoad_FailedOpenGapsStoredTree(t *testing.T) {
 	}{
 		{name: "canceled above the watermark", db: "canceled", err: canceled, gap: true},
 		{name: "ctx done above the watermark", db: "done", err: failed, cancel: true, gap: true},
-		{name: "failed with a live ctx", db: "failed", err: failed},
+		{name: "failed with a live ctx", db: "failed", err: failed, gap: true},
 		{name: "nothing above the watermark", db: "writer", err: canceled},
 		{name: "missing tree", db: "missing", err: treestorage.ErrUnknownTreeId, cancel: true},
 		{name: "deleted tree", db: "deleted", err: spacestorage.ErrTreeStorageAlreadyDeleted, cancel: true},
@@ -65,6 +64,40 @@ func TestLoad_FailedOpenGapsStoredTree(t *testing.T) {
 			})
 			_, err := st.Get(ctx, objectId)
 			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, tc.gap, gaps.Has(objectId))
+		})
+	}
+}
+
+// TestLoad_FailedRebuildKeepsGapOfStoredTree checks that a rebuild that
+// fails after the tree opened keeps the object in the gap set while the
+// storage holds the tree's changes above the object's watermark, and
+// takes it out when nothing is stored above.
+func TestLoad_FailedRebuildKeepsGapOfStoredTree(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	b := env.open(t, "behind", 1)
+	objectId, _ := b.createWithHistory(2)
+	b.close()
+	c := env.open(t, "current", 1)
+	c.appendHistory(c.get(objectId), 2, 2)
+	c.close()
+
+	for _, tc := range []struct {
+		db  string
+		gap bool
+	}{
+		{db: "behind", gap: true},
+		{db: "current"},
+	} {
+		t.Run(tc.db, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(env.ctx)
+			defer cancel()
+			// The new handler version rebuilds the object; the load's ctx
+			// ends as its tree opens, so the rebuild fails after the open.
+			st, gaps := storeOver{db: tc.db, space: openedTreeSpace{Space: env.space(t), opened: cancel}, version: 2}.open(t, env)
+			_, err := st.Get(ctx, objectId)
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorContains(t, err, "reindex")
 			assert.Equal(t, tc.gap, gaps.Has(objectId))
 		})
 	}
@@ -117,11 +150,25 @@ func requireRecv[T any](t *testing.T, ch <-chan T, what string) (v T) {
 // set.
 func openFailingStore(t *testing.T, e *loadEnv, name string, fail func() error) (*Store, *GapSet) {
 	t.Helper()
-	db, err := anystore.Open(e.ctx, filepath.Join(e.dir, name+".db"), nil)
+	return storeOver{db: name, space: failingTreeSpace{Space: e.space(t), fail: fail}, version: 1}.open(t, e)
+}
+
+// storeOver is a store of the env's space, reached through space, over
+// the named database at the given handler version.
+type storeOver struct {
+	db      string
+	space   commonspace.Space
+	version int
+}
+
+// open starts the store and returns it with its gap set.
+func (o storeOver) open(t *testing.T, e *loadEnv) (*Store, *GapSet) {
+	t.Helper()
+	db, err := anystore.Open(e.ctx, filepath.Join(e.dir, o.db+".db"), nil)
 	require.NoError(t, err)
 	st := NewStore(StoreConfig{
-		Space: failingTreeSpace{Space: e.space(t), fail: fail}, DB: db, SignKey: e.signKey, SpaceId: e.spaceId,
-		Alloc: object.NewVersionAllocator(""), ExtTypes: ltTypes(1, e.probe),
+		Space: o.space, DB: db, SignKey: e.signKey, SpaceId: e.spaceId,
+		Alloc: object.NewVersionAllocator(""), ExtTypes: ltTypes(o.version, e.probe),
 	})
 	t.Cleanup(func() {
 		_ = st.Close()
@@ -152,4 +199,26 @@ type failingTreeBuilder struct {
 
 func (b failingTreeBuilder) BuildTree(context.Context, string, objecttreebuilder.BuildTreeOpts) (objecttree.ObjectTree, error) {
 	return nil, b.fail()
+}
+
+// openedTreeSpace is a space that runs opened after every tree build.
+type openedTreeSpace struct {
+	commonspace.Space
+	opened func()
+}
+
+func (s openedTreeSpace) TreeBuilder() objecttreebuilder.TreeBuilder {
+	return openedTreeBuilder{TreeBuilder: s.Space.TreeBuilder(), opened: s.opened}
+}
+
+// openedTreeBuilder runs opened after every BuildTree.
+type openedTreeBuilder struct {
+	objecttreebuilder.TreeBuilder
+	opened func()
+}
+
+func (b openedTreeBuilder) BuildTree(ctx context.Context, id string, opts objecttreebuilder.BuildTreeOpts) (objecttree.ObjectTree, error) {
+	tree, err := b.TreeBuilder.BuildTree(ctx, id, opts)
+	b.opened()
+	return tree, err
 }

@@ -532,6 +532,39 @@ func TestGeneration_ClosedStoreRefuses(t *testing.T) {
 	assert.Empty(t, gen)
 }
 
+// TestStore_ClosedStoreOpensNoCollection checks that a closed Store
+// refuses a collection it holds no handle of with ErrStoreClosed and
+// creates none in the SDK database.
+func TestStore_ClosedStoreOpensNoCollection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(ctx context.Context, s *Store) (anystore.Collection, error)
+	}{
+		{"shared dataset", func(ctx context.Context, s *Store) (anystore.Collection, error) {
+			return s.keyedCollection(ctx, "late")
+		}},
+		{"shared objects", func(ctx context.Context, s *Store) (anystore.Collection, error) {
+			return s.SharedObjects(ctx)
+		}},
+		{"detached", func(ctx context.Context, s *Store) (anystore.Collection, error) {
+			return s.Detached(ctx)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, store, _, _ := sharedDatasetStore(t)
+			require.NoError(t, store.Close())
+			before, err := store.db.GetCollectionNames(ctx)
+			require.NoError(t, err)
+
+			_, err = tc.open(ctx, store)
+			require.ErrorIs(t, err, ErrStoreClosed)
+			after, err := store.db.GetCollectionNames(ctx)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, before, after)
+		})
+	}
+}
+
 func TestSharedDataset_PurgeAndReconcileKeyedRemovalAboveSnapshotWatermark(t *testing.T) {
 	snapshotObj1 := func(t *testing.T, ctx context.Context, store *Store, dataset string) (uint64, int) {
 		t.Helper()

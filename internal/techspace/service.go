@@ -178,7 +178,7 @@ func (s *Service) Open(ctx context.Context) error {
 // Admit lets the tech space load and refuses every other space: the
 // hooks of an App that runs the tech space alone.
 func (s *Service) Admit(_ context.Context, spaceId string) error {
-	if spaceId != s.SpaceId() {
+	if id := s.SpaceId(); id == "" || spaceId != id {
 		return fmt.Errorf("techspace: %w", ErrSpaceRegistryUnknown)
 	}
 	return nil

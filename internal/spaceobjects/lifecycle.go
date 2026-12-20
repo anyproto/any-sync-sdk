@@ -171,12 +171,11 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	})
 	if err != nil {
 		gone := treeDeleted(err) || errors.Is(err, space.ErrObjectNotFound)
-		cutOff := ctx.Err() != nil || errors.Is(err, context.Canceled)
 		switch {
 		case s.gaps == nil:
-		case !gone && cutOff && s.storedAbove(ctx, objectId, ctrl.MaxAddSeq()):
-			// A pull cut off after its first batch: the tree is in
-			// storage and out of the projection.
+		case !gone && s.storedAbove(ctx, objectId, ctrl.MaxAddSeq()):
+			// The tree is in storage and out of the projection, as a
+			// pull cut off after its first batch leaves it.
 			s.gaps.Set(objectId, true)
 		case gone || (!wasGapped && !ctrl.ReindexPending()):
 			s.gaps.Set(objectId, false)
@@ -188,7 +187,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		if closeOnErr {
 			hasGap := obj.HasApplyGap()
 			_ = obj.Close()
-			if rebuilding && !wasGapped && !ctrl.ReindexPending() && !hasGap && s.gaps != nil {
+			if rebuilding && !wasGapped && !ctrl.ReindexPending() && !hasGap && s.gaps != nil &&
+				!s.storedAbove(ctx, objectId, ctrl.MaxAddSeq()) {
 				s.gaps.Set(objectId, false)
 			}
 			if ctrl.ReindexPending() && ctx.Err() != nil {

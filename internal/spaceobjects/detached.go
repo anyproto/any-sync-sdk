@@ -65,6 +65,9 @@ func (s *Store) Detached(ctx context.Context) (anystore.Collection, error) {
 		return coll, nil
 	}
 	s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, ErrStoreClosed
+	}
 	collName := s.spaceId + "_" + DetachedCollection
 	coll, err := s.db.Collection(ctx, collName)
 	if err != nil {

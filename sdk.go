@@ -759,8 +759,14 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		} else {
 			// Caught up: from here every head-store advance for this
 			// space is applied live, so Close may snapshot its
-			// watermark.
-			s.markCaughtUp(rec.Id)
+			// watermark. Marked with the runtime held open: an offload
+			// of the space unmarks after.
+			_, _ = s.app.WithSpaceOpen(ctx, rec.Id, func() error {
+				if !st.Closed() {
+					s.markCaughtUp(rec.Id)
+				}
+				return nil
+			})
 		}
 		// The space was evicted or offloaded under the catch-up.
 		if st.Closed() {

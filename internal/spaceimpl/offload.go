@@ -91,7 +91,7 @@ func (s *Service) offload(ctx context.Context, spaceId string, onlyDeleted bool)
 		}
 		swept = true
 		offloadErr = s.offloadSpaceStorage(sectionCtx, spaceId)
-		s.dropTechSpaceState(s.cleanupCtx(ctx), spaceId, keepValues)
+		s.dropTechSpaceState(s.cleanupCtx(sectionCtx), spaceId, keepValues)
 		return nil
 	}
 	if err := s.withSpaceClosed(ctx, spaceId, section); err != nil {

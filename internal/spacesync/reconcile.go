@@ -40,9 +40,10 @@ func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, 
 		return fmt.Errorf("spacesync: load deleted gate: %w", err)
 	}
 
-	handle, err := app.GetSpace(ctx, spaceId)
-	if err != nil {
-		return fmt.Errorf("spacesync: reconcile get space: %w", err)
+	// The pass reads the loaded space and loads none.
+	handle, ok := app.PickSpace(ctx, spaceId)
+	if !ok {
+		return fmt.Errorf("spacesync: reconcile %s: %w", spaceId, spaceobjects.ErrStoreClosed)
 	}
 	storage := handle.Inner().Storage()
 	hs := storage.HeadStorage()

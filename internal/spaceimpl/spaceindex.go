@@ -320,6 +320,9 @@ func (s *spaceImpl) WaitIndexSynced(ctx context.Context) error {
 			}
 			lastErr = gerr
 		}
+		if s.store.Closed() {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			if lastErr != nil {

@@ -245,6 +245,15 @@ func TestOpen_AttachmentServesTheRegistry(t *testing.T) {
 	require.NoError(t, err, "the index object reloads after the drop")
 }
 
+// TestAdmit_RefusesEveryIdBeforeOpen checks that a Service whose tech
+// space has no id yet admits no space, the empty id included.
+func TestAdmit_RefusesEveryIdBeforeOpen(t *testing.T) {
+	tsp := New(nil, nil)
+	require.Empty(t, tsp.SpaceId())
+	assert.ErrorIs(t, tsp.Admit(context.Background(), ""), ErrSpaceRegistryUnknown)
+	assert.ErrorIs(t, tsp.Admit(context.Background(), "space-a"), ErrSpaceRegistryUnknown)
+}
+
 // routelessHooks admits every space and attaches nothing.
 type routelessHooks struct{}
 

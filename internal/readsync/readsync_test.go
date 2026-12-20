@@ -651,3 +651,15 @@ func TestMark_LookupCutOffByCtxReturnsCtxError(t *testing.T) {
 	_, err = untracked.MarkReadUpTo(ctx, testSpace, testObj, "")
 	assert.ErrorIs(t, err, ErrUntracked, "MarkReadUpTo")
 }
+
+// TestReconcile_LookupCutOffByCtxReturnsCtxError checks that Reconcile
+// whose engine lookup finds nothing returns the error of a done ctx;
+// with a live ctx the untracked space has nothing to reconcile.
+func TestReconcile_LookupCutOffByCtxReturnsCtxError(t *testing.T) {
+	svc := New(func(context.Context, string) *readstate.Engine { return nil }, nil, selfPeer)
+	t.Cleanup(svc.Close)
+	require.NoError(t, svc.Reconcile(ctx, testSpace))
+	cut, cancel := context.WithCancel(ctx)
+	cancel()
+	assert.ErrorIs(t, svc.Reconcile(cut, testSpace), context.Canceled)
+}

@@ -1325,6 +1325,9 @@ func (s *Store) keyedCollection(ctx context.Context, dataset string) (anystore.C
 		return coll, nil
 	}
 	s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, ErrStoreClosed
+	}
 	collName := s.spaceId + "_" + dataset
 	coll, err := s.db.Collection(ctx, collName)
 	if err != nil {
@@ -1354,6 +1357,9 @@ func (s *Store) SharedObjects(ctx context.Context) (anystore.Collection, error) 
 		return coll, nil
 	}
 	s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, ErrStoreClosed
+	}
 	collName := s.spaceId + "_" + SpaceObjectsCollection
 	coll, err := s.db.Collection(ctx, collName)
 	if err != nil {

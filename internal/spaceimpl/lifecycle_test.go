@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -930,4 +931,52 @@ func TestLifecycle_KeptHandleWaitIndexSyncedAfterEvict(t *testing.T) {
 	defer cancel()
 	assert.ErrorIs(t, sp.WaitIndexSynced(ctx), spaceobjects.ErrStoreClosed)
 	assert.NoError(t, ctx.Err(), "the kept handle waited for its ctx")
+}
+
+// TestLifecycle_WaitIndexSyncedStoreClosesInARound checks that
+// WaitIndexSynced whose Store closes during a round of the wait returns
+// ErrStoreClosed without sleeping its backoff. The handle's Store holds
+// no space, so the index never arrives, and the round's load of the
+// space waits until the Store closed.
+func TestLifecycle_WaitIndexSyncedStoreClosesInARound(t *testing.T) {
+	e := newLifecycleEnv(t, "wait-index-closing")
+	id := e.addSpace(t, techspace.SpaceIndexRecord{})
+	st := spaceobjects.NewStore(spaceobjects.StoreConfig{DB: e.s.db, SpaceId: id})
+	t.Cleanup(func() { _ = st.Close() })
+	sp := newSpace(id, e.s.app, e.s.tsp, st, e.s)
+	entered, admit := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(admit) })
+	t.Cleanup(release)
+	e.hooks.set(func(h *testHooks) { h.beforeAdmit = holdOnce(id, entered, admit) })
+	ctx, cancel := context.WithTimeout(e.ctx, lifecycleTimeout)
+	defer cancel()
+
+	waited := goErr(func() error { return sp.WaitIndexSynced(ctx) })
+	recv(t, entered, "the round's load of the space")
+	require.NoError(t, st.Close())
+	release()
+	var (
+		err   error
+		slept bool
+	)
+	require.Eventually(t, func() bool {
+		slept = slept || inWaitBackoff()
+		select {
+		case err = <-waited:
+			return true
+		default:
+			return false
+		}
+	}, lifecycleTimeout, time.Millisecond, "the wait did not return")
+	assert.ErrorIs(t, err, spaceobjects.ErrStoreClosed)
+	assert.False(t, slept, "the wait slept its backoff")
+}
+
+// waitBackoff matches a goroutine parked in WaitIndexSynced's own select,
+// the backoff between rounds; runtime frames, when shown, precede it.
+var waitBackoff = regexp.MustCompile(`^goroutine \d+ \[select[^\]]*\]:\n(?:runtime\.[^\n]*\n[^\n]*\n)*[^\n]*\(\*spaceImpl\)\.WaitIndexSynced\(`)
+
+// inWaitBackoff reports whether a WaitIndexSynced sleeps its backoff.
+func inWaitBackoff() bool {
+	return slices.ContainsFunc(goroutineStacks(), waitBackoff.MatchString)
 }

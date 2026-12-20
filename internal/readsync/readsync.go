@@ -383,7 +383,7 @@ func (s *Service) merge(ctx context.Context, job mergeJob) {
 // both directions of divergence.
 func (s *Service) Reconcile(ctx context.Context, spaceId string) error {
 	if s.engineFor(ctx, spaceId) == nil {
-		return nil
+		return ctx.Err()
 	}
 	return s.reconcile(ctx, spaceId)
 }

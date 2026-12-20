@@ -168,9 +168,12 @@ type Engine struct {
 	// collection-backed method gates on it through ready() and none
 	// opens the collections itself: the DDL takes any-store's write
 	// lock, and most callers already hold a write tx.
-	openMu      sync.Mutex
-	opened      atomic.Pointer[openResult]
-	closed      atomic.Bool
+	openMu sync.Mutex
+	opened atomic.Pointer[openResult]
+	// closeMu is read-held by a write tx; Close takes it to wait for
+	// the ones in flight and to set closed.
+	closeMu     sync.RWMutex
+	closed      bool
 	unread      anystore.Collection
 	state       anystore.Collection
 	cacheMu     sync.Mutex
@@ -194,9 +197,20 @@ func New(db anystore.DB, spaceId string, seq SeqFunc, resolve Resolver, load Loa
 	return &Engine{db: db, spaceId: spaceId, seq: seq, resolve: resolve, load: load}
 }
 
-// Close makes WriteTx refuse with ErrSpaceNotResident: the engine's
-// store is closed and its space may be offloaded.
-func (e *Engine) Close() { e.closed.Store(true) }
+// Close waits for the write txs in flight and makes WriteTx refuse with
+// ErrSpaceNotResident: the engine's store is closed and its space may be
+// offloaded.
+func (e *Engine) Close() {
+	e.closeMu.Lock()
+	e.closed = true
+	e.closeMu.Unlock()
+}
+
+func (e *Engine) isClosed() bool {
+	e.closeMu.RLock()
+	defer e.closeMu.RUnlock()
+	return e.closed
+}
 
 // Open creates the collections and their indexes. The DDL takes
 // any-store's write lock, so ctx must not carry a write tx and the
@@ -1332,10 +1346,11 @@ func (e *Engine) SeedFrontier(ctx context.Context, objectId string, heads []stri
 // A gap walk may need the space, and loading one can wait on an
 // unreachable sync node. When fn fails with ErrSpaceNotResident the
 // tx is rolled back, the Loader runs with the write lock released,
-// and fn reruns once in a fresh tx.
+// and fn reruns once in a fresh tx. ctx must not carry a write tx:
+// Close waits for the txs in flight.
 func (e *Engine) WriteTx(ctx context.Context, fn func(txCtx context.Context) error) error {
 	err := e.writeTx(ctx, fn)
-	if e.load == nil || !errors.Is(err, ErrSpaceNotResident) {
+	if e.load == nil || !errors.Is(err, ErrSpaceNotResident) || e.isClosed() {
 		return err
 	}
 	if err = e.load(ctx); err != nil {
@@ -1345,7 +1360,9 @@ func (e *Engine) WriteTx(ctx context.Context, fn func(txCtx context.Context) err
 }
 
 func (e *Engine) writeTx(ctx context.Context, fn func(txCtx context.Context) error) error {
-	if e.closed.Load() {
+	e.closeMu.RLock()
+	defer e.closeMu.RUnlock()
+	if e.closed {
 		return ErrSpaceNotResident
 	}
 	tx, err := e.db.WriteTx(ctx)

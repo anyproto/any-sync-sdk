@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,21 +174,96 @@ func TestWriteTx_NoLoader(t *testing.T) {
 }
 
 // TestWriteTx_ClosedEngineRefuses checks that a closed engine refuses a
-// write tx with ErrSpaceNotResident without running it, even with its
-// space resident.
+// write tx with ErrSpaceNotResident without running it or its loader,
+// even with its space resident.
 func TestWriteTx_ClosedEngineRefuses(t *testing.T) {
 	f := newColdFixture(t)
 	f.resident.Store(true)
-	close(f.release)
+	t.Cleanup(func() { close(f.release) })
 	f.Close()
 
 	ran := false
-	err := f.WriteTx(ctx, func(context.Context) error {
-		ran = true
-		return nil
-	})
-	require.ErrorIs(t, err, ErrSpaceNotResident)
+	done := make(chan error, 1)
+	go func() {
+		done <- f.WriteTx(ctx, func(context.Context) error {
+			ran = true
+			return nil
+		})
+	}()
+	require.ErrorIs(t, awaitErr(t, done, "the write tx"), ErrSpaceNotResident)
 	assert.False(t, ran, "the tx body ran")
+	assert.Zero(t, f.loads.Load(), "the loader ran")
+}
+
+// TestWriteTx_CloseWaitsForATxInFlight checks that Close waits for a
+// write tx in flight: it returns once the tx committed, and a write tx
+// after it is refused without running.
+func TestWriteTx_CloseWaitsForATxInFlight(t *testing.T) {
+	f := newColdFixture(t)
+	f.resident.Store(true)
+	inTx, release := make(chan struct{}), make(chan struct{})
+	releaseTx := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseTx)
+	merged := make(chan error, 1)
+	go func() {
+		merged <- f.WriteTx(ctx, func(txCtx context.Context) error {
+			close(inTx)
+			<-release
+			_, err := f.MergeHeads(txCtx, "obj", []string{"c1"})
+			return err
+		})
+	}()
+	awaitClosed(t, inTx, "the tx body")
+	closed := make(chan struct{})
+	go func() {
+		f.Close()
+		close(closed)
+	}()
+	require.Eventually(t, func() bool {
+		return waitingIn("sync.(*RWMutex).Lock(", "readstate.(*Engine).Close(")
+	}, 5*time.Second, time.Millisecond, "Close waits for the tx in flight")
+
+	releaseTx()
+	require.NoError(t, awaitErr(t, merged, "the tx"))
+	awaitClosed(t, closed, "Close")
+	assert.Equal(t, []string{"c1"}, f.frontier(t), "what the tx wrote")
+	t.Cleanup(func() { close(f.release) })
+	ran := false
+	done := make(chan error, 1)
+	go func() {
+		done <- f.WriteTx(ctx, func(context.Context) error {
+			ran = true
+			return nil
+		})
+	}()
+	require.ErrorIs(t, awaitErr(t, done, "the write tx after Close"), ErrSpaceNotResident)
+	assert.False(t, ran, "a tx body ran after Close")
+}
+
+// awaitClosed waits for ch to close.
+func awaitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, what+" did not happen")
+	}
+}
+
+// waitingIn reports whether a goroutine runs every one of frames.
+func waitingIn(frames ...string) bool {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	return slices.ContainsFunc(strings.Split(string(buf), "\n\n"), func(g string) bool {
+		return !slices.ContainsFunc(frames, func(f string) bool { return !strings.Contains(g, f) })
+	})
 }
 
 // Frontier compaction resolves members too. Over the cap with the space

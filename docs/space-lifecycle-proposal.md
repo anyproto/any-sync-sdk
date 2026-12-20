@@ -128,7 +128,7 @@ type SpaceHooks interface {
 type SpaceAttachment interface {
     TreeRegistry                           // SpaceRegistry without the spaceId argument
     Start(ctx, life context.Context) error // watchers; ctx is the load's, life the runtime's
-    Close() error
+    Close(drained bool) error              // drained: every gated call has left
 }
 ```
 

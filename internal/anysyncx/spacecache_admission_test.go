@@ -77,8 +77,22 @@ type testSpace struct {
 	create spacestorage.SpaceStorageCreatePayload
 }
 
-// armed is ctx carrying the description a load builds the storage from.
-func (s testSpace) armed(ctx context.Context) context.Context { return armed(ctx, s.create) }
+// seed is the SpaceSeed that builds the space's storage.
+func (s testSpace) seed() SpaceSeed { return SpaceSeed{Payload: s.create} }
+
+// load builds the space's storage when it has none and loads it.
+func (s testSpace) load(ctx context.Context, a *App) (SpaceHandle, error) {
+	h, _, err := a.LoadSeeded(ctx, s.seed())
+	return h, err
+}
+
+// store builds the space's storage without loading it.
+func (s testSpace) store(t *testing.T, a *App) {
+	t.Helper()
+	created, err := a.storage.seed(context.Background(), s.create)
+	require.NoError(t, err)
+	require.True(t, created)
+}
 
 func (s testSpace) pushRequest() *spacesyncproto.SpacePushRequest {
 	return &spacesyncproto.SpacePushRequest{Payload: &spacesyncproto.SpacePayload{
@@ -167,8 +181,9 @@ func requireLoaded(t *testing.T, a *App, id string) {
 	assert.NoError(t, err)
 }
 
-// A refused load opens, creates and registers nothing, even with the
-// description to build storage from; the refusal is not cached.
+// A refused load opens and registers nothing, and a seeded load whose
+// Prepare asks admission first creates nothing; the refusal is not
+// cached.
 func TestLoadSpace_RefusedLoadOpensNothing(t *testing.T) {
 	ctx := context.Background()
 	a := newOfflineApp(t)
@@ -177,16 +192,23 @@ func TestLoadSpace_RefusedLoadOpensNothing(t *testing.T) {
 	a.SetSpaceHooks(hooks)
 	sp := deriveTestSpace(t, a, "test.refused", true)
 
-	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	_, err := a.GetSpace(ctx, sp.id)
 	require.ErrorIs(t, err, errRefused)
 	requireNotLoaded(t, a, sp.id)
-	_, err = a.GetSpaceCreating(sp.armed(ctx), sp.id)
+	_, prepared, err := a.LoadSeeded(ctx, SpaceSeed{Payload: sp.create, Prepare: func(ctx context.Context, build func() (bool, error)) error {
+		if err := a.admit(ctx, sp.id); err != nil {
+			return err
+		}
+		_, err := build()
+		return err
+	}})
 	require.ErrorIs(t, err, errRefused)
+	assert.True(t, prepared)
 	requireNotLoaded(t, a, sp.id)
 	assert.EqualValues(t, 2, hooks.calls.Load())
 
 	hooks.admit()
-	h, err := a.GetSpace(sp.armed(ctx), sp.id)
+	h, err := sp.load(ctx, a)
 	require.NoError(t, err)
 	assert.Equal(t, sp.id, h.Id())
 	requireLoaded(t, a, sp.id)
@@ -198,7 +220,7 @@ func TestLoadSpace_NoHooksAdmits(t *testing.T) {
 	ctx := context.Background()
 	a := newOfflineApp(t)
 	sp := deriveTestSpace(t, a, "test.nohooks", true)
-	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	_, err := sp.load(ctx, a)
 	require.NoError(t, err)
 	requireLoaded(t, a, sp.id)
 }
@@ -212,7 +234,7 @@ func TestLoadSpace_AdmitOncePerLoad(t *testing.T) {
 	a.SetSpaceHooks(hooks)
 	sp := deriveTestSpace(t, a, "test.once", true)
 
-	first, err := a.GetSpace(sp.armed(ctx), sp.id)
+	first, err := sp.load(ctx, a)
 	require.NoError(t, err)
 	again, err := a.GetSpace(ctx, sp.id)
 	require.NoError(t, err)
@@ -227,9 +249,9 @@ func TestLoadSpace_AdmitOncePerLoad(t *testing.T) {
 	assert.EqualValues(t, 2, hooks.calls.Load())
 }
 
-// Admission gets the load ctx's deadline and cancellation but none of
-// its values: what a caller attached to its load does not reach the
-// hooks.
+// Admission gets the load's ctx, which is the cache's: no value and no
+// deadline of a caller reaches the hooks, and the ctx ends when the last
+// caller waiting for the load leaves.
 func TestLoadSpace_AdmitSeesNoCtxValues(t *testing.T) {
 	type callerKey struct{}
 	a := newOfflineApp(t)
@@ -241,36 +263,22 @@ func TestLoadSpace_AdmitSeesNoCtxValues(t *testing.T) {
 		return ctx.Err()
 	}))
 
-	deadline := time.Now().Add(time.Hour)
-	loadCtx, cancel := context.WithDeadline(context.WithValue(sp.armed(context.Background()), callerKey{}, "caller"), deadline)
+	loadCtx, cancel := context.WithDeadline(context.WithValue(context.Background(), callerKey{}, "caller"), time.Now().Add(time.Hour))
 	defer cancel()
 	loaded := make(chan error, 1)
 	go func() {
 		_, err := a.GetSpace(loadCtx, sp.id)
 		loaded <- err
 	}()
-	var hookCtx context.Context
-	select {
-	case hookCtx = <-asked:
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "the load never asked admission")
-	}
-	_, described := hookCtx.Value(commonspace.AddSpaceCtxKey).(commonspace.SpaceDescription)
-	assert.False(t, described, "the space description reaches the hooks")
+	hookCtx := recv(t, asked, "the load asking admission")
 	assert.Nil(t, hookCtx.Value(callerKey{}), "the caller's value reaches the hooks")
-	got, ok := hookCtx.Deadline()
-	require.True(t, ok, "the deadline reaches the hooks")
-	assert.True(t, got.Equal(deadline))
+	_, ok := hookCtx.Deadline()
+	assert.False(t, ok, "the caller's deadline reaches the hooks")
 	require.NoError(t, hookCtx.Err())
 
 	cancel()
-	select {
-	case err := <-loaded:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "the cancellation never reached the hooks")
-	}
-	require.ErrorIs(t, hookCtx.Err(), context.Canceled)
+	require.ErrorIs(t, recv(t, loaded, "the caller"), context.Canceled)
+	require.ErrorIs(t, hookCtx.Err(), context.Canceled, "the load outlives its last caller")
 	requireNotLoaded(t, a, sp.id)
 }
 
@@ -285,6 +293,9 @@ func TestLoadSpace_ConcurrentCallersShareVerdict(t *testing.T) {
 			ctx := context.Background()
 			a := newOfflineApp(t)
 			sp := deriveTestSpace(t, a, "test.shared."+tc.name, true)
+			if tc.verdict == nil {
+				sp.store(t, a)
+			}
 			release := make(chan struct{})
 			var calls atomic.Int32
 			a.SetSpaceHooks(admitFunc(func(ctx context.Context, _ string) error {
@@ -305,7 +316,7 @@ func TestLoadSpace_ConcurrentCallersShareVerdict(t *testing.T) {
 			results := make(chan result, callers)
 			ctxs := make([]*joinCtx, callers)
 			for i := range ctxs {
-				ctxs[i] = newJoinCtx(sp.armed(ctx))
+				ctxs[i] = newJoinCtx(ctx)
 				go func(c *joinCtx) {
 					h, err := a.GetSpace(c, sp.id)
 					results <- result{h, err}
@@ -366,12 +377,12 @@ func TestLoadSpace_GuestKeyErrorFailsLoad(t *testing.T) {
 	hooks.refuse(errRefused)
 	a.SetSpaceHooks(hooks)
 
-	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	_, err := a.GetSpace(ctx, sp.id)
 	require.ErrorIs(t, err, errRefused)
 	assert.Zero(t, resolved.Load(), "a refused load resolves nothing")
 
 	hooks.admit()
-	_, err = a.GetSpace(sp.armed(ctx), sp.id)
+	_, err = a.GetSpace(ctx, sp.id)
 	require.ErrorIs(t, err, errResolver)
 	requireNotLoaded(t, a, sp.id)
 
@@ -380,16 +391,15 @@ func TestLoadSpace_GuestKeyErrorFailsLoad(t *testing.T) {
 	require.ErrorIs(t, err, errResolver)
 }
 
-// A load meeting a husk with the description in its ctx builds the
-// space; without one it removes the husk and fails at once instead of
-// pulling.
+// A seeded load over a husk builds the space; a plain load removes the
+// husk and fails at once instead of pulling.
 func TestLoadSpace_Husk(t *testing.T) {
 	ctx := context.Background()
 	a := newOfflineApp(t)
 
 	built := deriveTestSpace(t, a, "test.husk.built", true)
 	makeOpenedHusk(t, a.storage.dbPath(built.id), a.storage.anyStoreConfig())
-	_, err := a.GetSpace(built.armed(ctx), built.id)
+	_, err := built.load(ctx, a)
 	require.NoError(t, err)
 	requireLoaded(t, a, built.id)
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,28 +40,42 @@ type openEnv struct {
 	ctx context.Context
 	app *anysyncx.App
 	db  anystore.DB
+	// close closes the App, then the database, once; the test's cleanup
+	// calls it.
+	close func()
 }
 
 func newOpenEnv(t *testing.T) *openEnv {
 	t.Helper()
+	return newOpenEnvIn(t, t.TempDir())
+}
+
+// newOpenEnvIn builds the env over the data directory dir.
+func newOpenEnvIn(t *testing.T, dir string) *openEnv {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), openTimeout)
 	t.Cleanup(cancel)
-	dir := t.TempDir()
 	db, err := anystore.Open(ctx, filepath.Join(dir, "sdk.db"), nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	e := &openEnv{ctx: ctx, db: db}
+	e.close = sync.OnceFunc(func() {
+		if e.app != nil {
+			_ = e.app.Close(context.Background())
+		}
+		_ = db.Close()
+	})
+	t.Cleanup(e.close)
 	yaml, err := os.ReadFile(filepath.Join("testdata", "offline-nodeconf.yml"))
 	require.NoError(t, err)
 	off := false
-	app, err := anysyncx.New(ctx, config.Config{
+	e.app, err = anysyncx.New(ctx, config.Config{
 		Headless: true,
 		Storage:  config.Storage{DataDir: dir, Topology: config.StorageShared},
 		Network:  config.Network{NodeConfYAML: yaml},
 		P2P:      config.P2P{Enabled: &off},
 	}, openKeys{account: openKey("account"), device: openKey("device")})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = app.Close(context.Background()) })
-	return &openEnv{ctx: ctx, app: app, db: db}
+	return e
 }
 
 // service returns a tech space service wired as the App's hooks; the

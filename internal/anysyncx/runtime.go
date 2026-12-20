@@ -61,6 +61,11 @@ type SpaceAttachment interface {
 // initCloseTimeout bounds the commonspace close of a load that failed.
 const initCloseTimeout = 10 * time.Second
 
+// sealTimeout bounds a closing runtime's wait for the calls inside it: an
+// inbound stream paced by its peer does not end with the runtime's ctx.
+// Var: test seam.
+var sealTimeout = 5 * time.Second
+
 // spaceRuntime is the space-cache value: everything loaded for one
 // space. The load builds it and Close tears it down; nothing else
 // creates or closes a part of it.
@@ -191,8 +196,15 @@ func (r *spaceRuntime) seal() {
 		r.idle = idle
 	}
 	r.mu.Unlock()
-	if idle != nil {
-		<-idle
+	if idle == nil {
+		return
+	}
+	timer := time.NewTimer(sealTimeout)
+	defer timer.Stop()
+	select {
+	case <-idle:
+	case <-timer.C:
+		cacheLog.Warn("close: calls still inside the space", zap.String("spaceId", r.id))
 	}
 }
 

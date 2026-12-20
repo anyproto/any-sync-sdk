@@ -14,8 +14,11 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/server"
 	"github.com/anyproto/any-sync/net/streampool"
@@ -357,22 +360,28 @@ func (h *spaceSyncHandler) SpacePush(ctx context.Context, req *spacesyncproto.Sp
 	if err != nil {
 		return nil, err
 	}
-	// Only accept a NEW space from a peer that advertised sharing it.
-	// A space we already store needs no push.
-	if !app.SpaceExists(spaceId) && !app.LocalPeerHasSpace(peerId, spaceId) {
+	// A stored space needs no push: the peer's payload is not used.
+	if app.SpaceExists(spaceId) {
+		if _, err := app.GetSpace(ctx, spaceId); err != nil {
+			streamLog.Warn("space push: load", zap.String("spaceId", spaceId), zap.Error(err))
+			return nil, spacesyncproto.ErrUnexpected
+		}
+		return &spacesyncproto.SpacePushResponse{}, nil
+	}
+	// A new space is accepted only from a peer that advertised it.
+	if !app.LocalPeerHasSpace(peerId, spaceId) {
 		streamLog.Warn("space push refused: peer did not advertise this space",
 			zap.String("peerId", peerId), zap.String("spaceId", spaceId))
 		return nil, spacesyncproto.ErrUnexpected
 	}
-	description := commonspace.SpaceDescription{
-		SpaceHeader:          req.Payload.SpaceHeader,
-		AclId:                req.Payload.AclPayloadId,
-		AclPayload:           req.Payload.AclPayload,
-		SpaceSettingsPayload: req.Payload.SpaceSettingsPayload,
-		SpaceSettingsId:      req.Payload.SpaceSettingsPayloadId,
-	}
-	ctx = context.WithValue(ctx, commonspace.AddSpaceCtxKey, description)
-	if _, err := app.GetSpace(ctx, spaceId); err != nil {
+	// The storage is built from the push before the load: a pull of the
+	// space in flight is cancelled, a loaded space is left alone.
+	seed := SpaceSeed{Payload: spacestorage.SpaceStorageCreatePayload{
+		AclWithId:           &consensusproto.RawRecordWithId{Payload: req.Payload.AclPayload, Id: req.Payload.AclPayloadId},
+		SpaceHeaderWithId:   req.Payload.SpaceHeader,
+		SpaceSettingsWithId: &treechangeproto.RawTreeChangeWithId{RawChange: req.Payload.SpaceSettingsPayload, Id: req.Payload.SpaceSettingsPayloadId},
+	}}
+	if _, _, err := app.LoadSeeded(ctx, seed); err != nil {
 		streamLog.Warn("space push: load", zap.String("spaceId", spaceId), zap.Error(err))
 		return nil, spacesyncproto.ErrUnexpected
 	}

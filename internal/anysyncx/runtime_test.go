@@ -429,7 +429,7 @@ func TestLoadSpace_AttachesAfterInitAndStartsBeforePublish(t *testing.T) {
 		return nil
 	})
 
-	h, err := a.GetSpace(sp.armed(ctx), sp.id)
+	h, err := sp.load(ctx, a)
 	require.NoError(t, err)
 	atts := hooks.attachments(sp.id)
 	require.Len(t, atts, 1)
@@ -457,8 +457,9 @@ func TestLoadSpace_AttachesAfterInitAndStartsBeforePublish(t *testing.T) {
 
 // A load whose Attach or Start fails returns the error and closes what it
 // built: the attachment once when it was built, the commonspace, the
-// storage reference; no runtime is left. The space then loads again, and
-// its storage can be claimed and deleted.
+// storage reference; no runtime is left. The storage holds no reference
+// a delete would refuse, the space then loads again, and its storage is
+// deleted once it is closed.
 func TestLoadSpace_FailedAttachmentClosesTheLoad(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -480,7 +481,7 @@ func TestLoadSpace_FailedAttachmentClosesTheLoad(t *testing.T) {
 				return nil
 			}))
 
-			_, err := a.GetSpace(sp.armed(ctx), sp.id)
+			_, err := sp.load(ctx, a)
 			require.ErrorIs(t, err, tc.err)
 			requireGone(t, a, sp.id)
 			atts := hooks.attachments(sp.id)
@@ -489,22 +490,26 @@ func TestLoadSpace_FailedAttachmentClosesTheLoad(t *testing.T) {
 				assert.Equal(t, 1, att.closeCount())
 				assert.ErrorIs(t, att.lifeCtx().Err(), context.Canceled)
 			}
-			claim, err := a.ClaimSpaceStorage(ctx, sp.id)
-			require.NoError(t, err)
-			claim.Release()
+			require.NoError(t, deleteStorage(ctx, a, sp.id))
+			assert.False(t, a.SpaceExists(sp.id))
 
-			h, err := a.GetSpace(sp.armed(ctx), sp.id)
+			h, err := sp.load(ctx, a)
 			require.NoError(t, err)
 			require.NotNil(t, h.Attachment())
 			require.NoError(t, a.EvictSpace(ctx, sp.id))
 			requireGone(t, a, sp.id)
 
-			claim, err = a.ClaimSpaceStorage(ctx, sp.id)
-			require.NoError(t, err)
-			require.NoError(t, claim.Delete(ctx))
+			require.NoError(t, deleteStorage(ctx, a, sp.id))
 			assert.False(t, a.SpaceExists(sp.id))
 		})
 	}
+}
+
+// deleteStorage deletes id's storage in a section that closes the space.
+func deleteStorage(ctx context.Context, a *App, id string) error {
+	return a.WithSpaceClosed(ctx, id, func(ctx context.Context) error {
+		return a.DeleteSpaceStorage(ctx, id)
+	})
 }
 
 // A registry call for a space whose attachment is still starting waits
@@ -535,7 +540,7 @@ func TestRuntimeRegistry_CallDuringStartWaitsForPublish(t *testing.T) {
 
 			loaded := make(chan error, 1)
 			go func() {
-				_, err := a.GetSpace(sp.armed(ctx), sp.id)
+				_, err := sp.load(ctx, a)
 				loaded <- err
 			}()
 			recv(t, starting, "Start")
@@ -597,7 +602,7 @@ func TestSpaceRuntime_CloseOrder(t *testing.T) {
 		}
 		return nil
 	}))
-	first, err := a.GetSpace(sp.armed(ctx), sp.id)
+	first, err := sp.load(ctx, a)
 	require.NoError(t, err)
 	refs, open := storeRefs(a, sp.id)
 	require.True(t, open)
@@ -669,7 +674,7 @@ func TestRuntimeRegistry_InFlightCallEndsWithTheRuntime(t *testing.T) {
 		}
 		return nil
 	}))
-	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	_, err := sp.load(ctx, a)
 	require.NoError(t, err)
 
 	called := make(chan error, 1)
@@ -709,7 +714,7 @@ func TestGetSpace_RefusesWhileClosing(t *testing.T) {
 		}
 		return nil
 	}))
-	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	_, err := sp.load(ctx, a)
 	require.NoError(t, err)
 
 	evicted := make(chan error, 1)
@@ -744,7 +749,7 @@ func TestEvictSpace_RacesGetSpace(t *testing.T) {
 	a := newOfflineApp(t)
 	sp := deriveTestSpace(t, a, "test.runtime.race", true)
 	hooks := newTestHooks(a, nil)
-	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	_, err := sp.load(ctx, a)
 	require.NoError(t, err)
 
 	const getters, callers, evictors, evictions = 4, 2, 2, 50
@@ -828,7 +833,7 @@ func TestCloseSpaces_ClosesAllButKeep(t *testing.T) {
 	var ids []string
 	for _, name := range []string{"a", "b", "c"} {
 		sp := deriveTestSpace(t, a, "test.runtime.closeall."+name, true)
-		_, err := a.GetSpace(sp.armed(ctx), sp.id)
+		_, err := sp.load(ctx, a)
 		require.NoError(t, err)
 		ids = append(ids, sp.id)
 	}
@@ -868,7 +873,7 @@ func TestParkedTrees_SurviveEvictAndReload(t *testing.T) {
 			att.getTree = func(context.Context, string) error { return errTestGet }
 			return nil
 		}))
-		_, err := a.GetSpace(sp.armed(ctx), sp.id)
+		_, err := sp.load(ctx, a)
 		require.NoError(t, err)
 		ts := syncerOf(a, sp.id)
 		require.NotNil(t, ts)
@@ -895,7 +900,7 @@ func TestParkedTrees_SurviveEvictAndReload(t *testing.T) {
 			}
 			return nil
 		}))
-		_, err := a.GetSpace(sp.armed(ctx), sp.id)
+		_, err := sp.load(ctx, a)
 		require.NoError(t, err)
 		ts := syncerOf(a, sp.id)
 		require.NotNil(t, ts)
@@ -956,7 +961,7 @@ func TestLoadSpace_RefusedAfterCloseSyncJobs(t *testing.T) {
 	a.CloseSyncJobs()
 	assert.False(t, a.registerTreeSyncer("other", newTreeSyncer("other", nil, nil)))
 
-	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	_, err := sp.load(ctx, a)
 	require.ErrorIs(t, err, ErrSpaceClosing)
 	atts := hooks.attachments(sp.id)
 	require.Len(t, atts, 1)
@@ -983,7 +988,7 @@ func TestSpaceSyncHandler_ServeHoldsTheRuntime(t *testing.T) {
 	}))
 	loaded := make(chan error, 1)
 	go func() {
-		_, err := a.GetSpace(sp.armed(ctx), sp.id)
+		_, err := sp.load(ctx, a)
 		loaded <- err
 	}()
 	recv(t, starting, "Start")
@@ -1086,7 +1091,7 @@ func TestParkedTrees_InlineRoundInterruptedByClose(t *testing.T) {
 		}
 		return nil
 	}))
-	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	_, err := sp.load(ctx, a)
 	require.NoError(t, err)
 	ts := syncerOf(a, sp.id)
 	require.NotNil(t, ts)

@@ -19,7 +19,6 @@ import (
 
 	anystorev1 "github.com/anyproto/any-store"
 	"github.com/anyproto/any-store/anyenc"
-	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -205,17 +204,6 @@ func lockDir(t *testing.T, dir string) (unlock func()) {
 	return unlock
 }
 
-// armed is ctx carrying the space description a load builds storage from.
-func armed(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload) context.Context {
-	return context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
-		SpaceHeader:          payload.SpaceHeaderWithId,
-		AclId:                payload.AclWithId.Id,
-		AclPayload:           payload.AclWithId.Payload,
-		SpaceSettingsId:      payload.SpaceSettingsWithId.Id,
-		SpaceSettingsPayload: payload.SpaceSettingsWithId.RawChange,
-	})
-}
-
 // spaceIds names a space and the ACL and settings it was created with.
 type spaceIds struct{ space, acl, settings string }
 
@@ -301,54 +289,6 @@ func TestStorageHusk_WaitRemovesHusk(t *testing.T) {
 	require.NoError(t, err)
 	requireSpace(t, st, idsOf(payload))
 	require.NoError(t, st.Close(ctx))
-}
-
-// An open whose ctx carries the space description removes the husk and
-// reports the storage missing, so the load builds the space at once.
-func TestStorageHusk_ArmedWaitRebuilds(t *testing.T) {
-	for _, mode := range []string{killAtCommit, killAtSpilledCommit} {
-		t.Run(mode, func(t *testing.T) {
-			ctx := context.Background()
-			p := newTestProvider(t)
-			t.Cleanup(p.closeAll)
-			changes := countSetChanges(p)
-			const id = "space.husk.armed"
-			path := p.dbPath(id)
-			killedCreate(t, p, id, mode)
-			payload := makeTestSpaceCreatePayload(t, id)
-
-			_, err := p.WaitSpaceStorage(armed(ctx, payload), id)
-			require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
-			requireNoStoreFiles(t, path)
-			assert.EqualValues(t, 1, changes.Load())
-			requireNoEntries(t, p)
-
-			st, err := p.CreateSpaceStorage(ctx, payload)
-			require.NoError(t, err)
-			require.NoError(t, st.Close(ctx))
-			assert.EqualValues(t, 2, changes.Load())
-
-			st, err = p.WaitSpaceStorage(ctx, id)
-			require.NoError(t, err)
-			requireSpace(t, st, idsOf(payload))
-			require.NoError(t, st.Close(ctx))
-		})
-	}
-}
-
-// An open whose ctx describes another space removes the husk and fails
-// as a husk: only the space's own description rebuilds it.
-func TestStorageHusk_ForeignDescriptionFails(t *testing.T) {
-	ctx := context.Background()
-	p := newTestProvider(t)
-	const id = "space.husk.foreign"
-	makeOpenedHusk(t, p.dbPath(id), p.anyStoreConfig())
-
-	_, err := p.WaitSpaceStorage(armed(ctx, makeTestSpaceCreatePayload(t, "space.other")), id)
-	require.ErrorIs(t, err, errStorageHusk)
-	require.NotErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
-	requireNoStoreFiles(t, p.dbPath(id))
-	requireNoEntries(t, p)
 }
 
 // A husk whose file cannot be removed fails the open with the removal's
@@ -527,12 +467,10 @@ func TestStorageHusk_ZeroByteFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
 	require.NoError(t, os.WriteFile(path+".lock", nil, 0o600))
 
-	for _, openCtx := range []context.Context{ctx, armed(ctx, makeTestSpaceCreatePayload(t, id))} {
-		_, err := p.WaitSpaceStorage(openCtx, id)
-		require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
-		require.FileExists(t, path)
-		assert.Zero(t, fileSize(t, path))
-	}
+	_, err := p.WaitSpaceStorage(ctx, id)
+	require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
+	require.FileExists(t, path)
+	assert.Zero(t, fileSize(t, path))
 
 	payload := makeTestSpaceCreatePayload(t, id)
 	st, err := p.CreateSpaceStorage(ctx, payload)

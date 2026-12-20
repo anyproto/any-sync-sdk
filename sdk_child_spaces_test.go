@@ -1143,14 +1143,7 @@ func (c *networkSpace) heldBy(t *testing.T, ctx context.Context, sdk *SDK, rowPa
 	})
 	require.NoError(t, err)
 
-	create := context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
-		SpaceHeader:          c.storage.SpaceHeaderWithId,
-		AclId:                c.storage.AclWithId.Id,
-		AclPayload:           c.storage.AclWithId.Payload,
-		SpaceSettingsId:      c.storage.SpaceSettingsWithId.Id,
-		SpaceSettingsPayload: c.storage.SpaceSettingsWithId.RawChange,
-	})
-	handle, err := sdk.app.GetSpaceCreating(create, c.id)
+	handle, _, err := sdk.app.LoadSeeded(ctx, anysyncx.SpaceSeed{Payload: c.storage})
 	require.NoError(t, err)
 	acl := handle.Inner().Acl()
 	acl.Lock()

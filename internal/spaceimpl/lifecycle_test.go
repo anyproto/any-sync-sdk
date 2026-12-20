@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -301,17 +300,8 @@ var watcherLoops = []string{
 
 // watcherGoroutines counts the running goroutines of each watcher loop.
 func watcherGoroutines() map[string]int {
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			buf = buf[:n]
-			break
-		}
-		buf = make([]byte, 2*len(buf))
-	}
 	out := make(map[string]int)
-	for g := range strings.SplitSeq(string(buf), "\n\n") {
+	for _, g := range goroutineStacks() {
 		for _, fn := range watcherLoops {
 			if strings.Contains(g, fn+"(") {
 				out[fn]++
@@ -427,15 +417,18 @@ func TestLifecycle_GetRacingOffloadLeavesNoStore(t *testing.T) {
 		offloaded := make(chan error, 1)
 		go func() { offloaded <- e.s.OffloadDeleted(e.ctx, f.id) }()
 		close(release)
-		// The load either finds the storage claimed, or builds a Store
-		// the offload closes before its sweep.
+		// The offload's section cancels the load: the Get loads again
+		// after the section and is refused as deleted, or the load ended
+		// first and its Store is closed before the sweep.
 		r := recv(t, res, "Get")
 		require.NoError(t, recv(t, offloaded, "the offload"))
 
 		e.requireSwept(t, f)
-		if r.err == nil {
-			e.requireDeadHandle(t, r.sp, f)
+		if r.err != nil {
+			require.ErrorIs(t, r.err, space.ErrSpaceDeleted)
+			return
 		}
+		e.requireDeadHandle(t, r.sp, f)
 	})
 
 	t.Run("free race", func(t *testing.T) {

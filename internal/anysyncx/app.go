@@ -97,7 +97,9 @@ type App struct {
 	globalEnabled bool
 
 	spaceCache spaceCache
-	headCache  *HeadCache
+	// loads holds the ids whose load is in flight.
+	loads     *loadSet
+	headCache *HeadCache
 
 	syncStatus *syncstatus.Service
 
@@ -518,7 +520,9 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		out.syncStatus.PresenceChanged()
 	})
 	out.spaceService = a.MustComponent(commonspace.CName).(commonspace.SpaceService)
+	out.loads = newLoadSet()
 	out.spaceCache = out.newSpaceCache()
+	discoveryKeys.read = out.tryReadStorage
 
 	if err := a.Start(ctx); err != nil {
 		return nil, fmt.Errorf("anysyncx: app start: %w", err)
@@ -1495,24 +1499,11 @@ func (a *App) MarkSpaceLocalOnly(spaceId string) { a.localOnly.mark(spaceId) }
 // Used by the space layer to decide between Open and Create paths.
 func (a *App) SpaceExists(spaceId string) bool { return a.storage.SpaceExists(spaceId) }
 
-// SpaceStorageClaim holds a space's any-sync store for deletion: nothing
-// can open it until Delete removes it or Release gives it back.
-type SpaceStorageClaim interface {
-	// Delete closes the store and removes `<DataDir>/anysync/<spaceId>.db`.
-	Delete(ctx context.Context) error
-	// Release gives the store back without deleting it.
-	Release()
-}
-
-// ClaimSpaceStorage claims a space's any-sync store for deletion. The
-// offload path claims before EvictSpace, so no load can reopen the
-// space while it is torn down.
-func (a *App) ClaimSpaceStorage(ctx context.Context, spaceId string) (SpaceStorageClaim, error) {
-	c, err := a.storage.ClaimSpaceStorage(ctx, spaceId)
-	if err != nil {
-		return nil, err
-	}
-	return c, nil
+// DeleteSpaceStorage removes spaceId's any-sync store,
+// `<DataDir>/anysync/<spaceId>.db`. Call it inside WithSpaceClosed: a
+// store something still holds is refused.
+func (a *App) DeleteSpaceStorage(ctx context.Context, spaceId string) error {
+	return a.storage.deleteStore(ctx, spaceId)
 }
 
 // HeadCache exposes the per-space hash cache. Useful for tests and

@@ -348,8 +348,7 @@ func (t *treeSyncerAdapter) SyncUnchanged(ctx context.Context, p peer.Peer, roun
 
 func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec roundSpec) (err error) {
 	startedAt := t.nowTime()
-	gate, ok := t.job.enterRound()
-	if !ok {
+	if !t.job.enterRound() {
 		return nil
 	}
 	defer t.job.leaveRound()
@@ -375,22 +374,21 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 		}
 		defer t.job.leaveInline()
 		t.syncInline(ctx, inlineRound{
-			activeCtx: gate.inlineCtx,
+			activeCtx: t.job.ctx,
 			peer:      p,
 			existing:  spec.existing,
 			missing:   spec.missing,
 		})
 		return nil
 	}
-	return t.job.wait(ctx, gate.waitCtx, t.job.add(p, spec.existing, spec.missing, t.pendingIds()))
+	return t.job.wait(ctx, t.job.add(p, spec.existing, spec.missing, t.pendingIds()))
 }
 
 // syncInline syncs a round's trees within the round, one at a time, in
 // groups: the trees the registry names first, the missing ones, the
-// changed ones, the retries. Once the round's context ends (including
-// an eviction pause), unreached trees are parked for the next round;
-// once the syncer itself closes, the round parks the tree it is on and
-// exits.
+// changed ones, the retries. Once the round's context ends, unreached
+// trees are parked for the next round; once the syncer itself closes,
+// the round parks the tree it is on and exits.
 func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 	roundCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(r.activeCtx, cancel)
@@ -945,7 +943,6 @@ func isClosedStoreErr(err error) bool {
 		errors.Is(err, anystore.ErrDBIsClosed) ||
 		errors.Is(err, anystorev1.ErrDBIsClosed) ||
 		errors.Is(err, ocache.ErrClosed) ||
-		errors.Is(err, errStorageDeleting) ||
 		errors.Is(err, errStorageClosed)
 }
 

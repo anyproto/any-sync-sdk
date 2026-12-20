@@ -127,9 +127,9 @@ func TestStreamHandler_PushedHeadUpdateApplies(t *testing.T) {
 	spB := deriveTestSpace(t, b, "stream.push", true)
 	require.Equal(t, spA.id, spB.id)
 
-	hA, err := a.GetSpace(spA.armed(ctx), spA.id)
+	hA, err := spA.load(ctx, a)
 	require.NoError(t, err)
-	hB, err := b.GetSpace(spB.armed(ctx), spB.id)
+	hB, err := spB.load(ctx, b)
 	require.NoError(t, err)
 
 	seed := make([]byte, 32)

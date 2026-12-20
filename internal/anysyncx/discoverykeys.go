@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/hkdf"
 )
@@ -28,6 +30,9 @@ var dkLog = logger.NewNamed("anysyncx.discoverykeys")
 // (the first read key never rotates).
 const negativeRetryAfter = time.Minute
 
+// storageRead runs fn on a space's storage without loading the space.
+type storageRead func(ctx context.Context, spaceId string, fn func(spacestorage.SpaceStorage) error) error
+
 // discoveryKeySource derives and caches the per-space LAN discovery
 // keys the SpaceExchangeV2 tokens are built from. The key is
 // HKDF(firstAclReadKey, spaceId) — see clientspaceproto.DeriveDiscoveryKey —
@@ -37,10 +42,14 @@ const negativeRetryAfter = time.Minute
 type discoveryKeySource struct {
 	storage *storageProvider
 	keys    *accountdata.AccountKeys
+	// read fails with errSpaceBusy for a space it sees loading, closing
+	// or held. Unset, the storage is opened directly.
+	read storageRead
 
 	mu       sync.Mutex
 	derived  map[string][]byte    // spaceId → discovery key, stable for the space's lifetime
 	failedAt map[string]time.Time // spaceId → last failed attempt
+	skipped  map[string]struct{}  // spaces asked for while busy
 }
 
 func newDiscoveryKeySource(storage *storageProvider, keys *accountdata.AccountKeys) *discoveryKeySource {
@@ -49,6 +58,7 @@ func newDiscoveryKeySource(storage *storageProvider, keys *accountdata.AccountKe
 		keys:     keys,
 		derived:  map[string][]byte{},
 		failedAt: map[string]time.Time{},
+		skipped:  map[string]struct{}{},
 	}
 }
 
@@ -64,6 +74,9 @@ func (d *discoveryKeySource) DiscoveryKeys(ctx context.Context, spaceIds []strin
 	return out
 }
 
+// get returns spaceId's key, deriving it on a cache miss. A failure is
+// remembered for negativeRetryAfter, unless the caller ran out of time.
+// A space seen busy is not waited for: it stays marked as skipped.
 func (d *discoveryKeySource) get(ctx context.Context, spaceId string) []byte {
 	d.mu.Lock()
 	if key, ok := d.derived[spaceId]; ok {
@@ -74,20 +87,38 @@ func (d *discoveryKeySource) get(ctx context.Context, spaceId string) []byte {
 		d.mu.Unlock()
 		return nil
 	}
+	// Marked before the read: a load that ends during it is not missed.
+	d.skipped[spaceId] = struct{}{}
 	d.mu.Unlock()
 
 	key, err := d.derive(ctx, spaceId)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if err != nil {
-		dkLog.Debug("discovery key unavailable", zap.String("spaceId", spaceId), zap.Error(err))
-		d.failedAt[spaceId] = time.Now()
-		return nil
+	if err == nil {
+		delete(d.failedAt, spaceId)
+		delete(d.skipped, spaceId)
+		d.derived[spaceId] = key
+		return key
 	}
-	delete(d.failedAt, spaceId)
-	d.derived[spaceId] = key
-	return key
+	if !errors.Is(err, errSpaceBusy) {
+		delete(d.skipped, spaceId)
+		if ctx.Err() == nil {
+			d.failedAt[spaceId] = time.Now()
+		}
+	}
+	dkLog.Debug("discovery key unavailable", zap.String("spaceId", spaceId), zap.Error(err))
+	return nil
+}
+
+// takeSkipped reports whether spaceId's key was asked for while the
+// space was busy, and forgets it.
+func (d *discoveryKeySource) takeSkipped(spaceId string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.skipped[spaceId]
+	delete(d.skipped, spaceId)
+	return ok
 }
 
 // ResetNegative drops every negative-cache entry so the next
@@ -135,23 +166,26 @@ func (d *discoveryKeySource) AccountDiscoveryKeys(_ context.Context, spaceIds []
 // derive reads the space's ACL from storage and extracts the first read
 // key (the one created at space creation — st.keys[aclRootId] in
 // any-sync's AclState, available to every member and never rotated).
-func (d *discoveryKeySource) derive(ctx context.Context, spaceId string) ([]byte, error) {
-	st, err := d.storage.WaitSpaceStorage(ctx, spaceId)
-	if err != nil {
-		return nil, err
+func (d *discoveryKeySource) derive(ctx context.Context, spaceId string) (key []byte, err error) {
+	read := d.read
+	if read == nil {
+		read = d.storage.read
 	}
-	defer func() { _ = st.Close(ctx) }()
-	aclStorage, err := st.AclStorage()
-	if err != nil {
-		return nil, err
-	}
-	aclList, err := list.BuildAclListWithIdentity(d.keys, aclStorage, recordverifier.NewValidateFull())
-	if err != nil {
-		return nil, err
-	}
-	firstKeys, ok := aclList.AclState().Keys()[aclList.Id()]
-	if !ok || firstKeys.ReadKey == nil {
-		return nil, list.ErrNoReadKey
-	}
-	return clientspaceproto.DeriveDiscoveryKey(firstKeys.ReadKey, spaceId)
+	err = read(ctx, spaceId, func(st spacestorage.SpaceStorage) error {
+		aclStorage, err := st.AclStorage()
+		if err != nil {
+			return err
+		}
+		aclList, err := list.BuildAclListWithIdentity(d.keys, aclStorage, recordverifier.NewValidateFull())
+		if err != nil {
+			return err
+		}
+		firstKeys, ok := aclList.AclState().Keys()[aclList.Id()]
+		if !ok || firstKeys.ReadKey == nil {
+			return list.ErrNoReadKey
+		}
+		key, err = clientspaceproto.DeriveDiscoveryKey(firstKeys.ReadKey, spaceId)
+		return err
+	})
+	return key, err
 }

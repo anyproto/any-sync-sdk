@@ -899,6 +899,10 @@ func watchSpaceIndex(tsp *techspace.Service, onChange func()) (stop func()) {
 // tech space, the any-sync app, and finally the SDK DB.
 func (s *SDK) Close() error {
 	ctx := context.Background()
+	// No space loads from here on.
+	if s.spaces != nil {
+		s.spaces.StopLoads()
+	}
 	// Cancel and JOIN the bootstrap pass before any teardown: it
 	// touches readSync, spaces, tsp, db and app, all of which are
 	// closed below — including the case of a cold GetSpace hanging on

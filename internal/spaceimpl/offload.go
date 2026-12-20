@@ -13,7 +13,6 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"go.uber.org/zap"
 
-	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
@@ -60,43 +59,46 @@ func (s *Service) offload(ctx context.Context, spaceId string, onlyDeleted bool)
 	if s.tsp != nil && spaceId == s.tsp.SpaceId() {
 		return errors.New("spaceimpl: OffloadSpace: cannot offload the tech space")
 	}
-	// 0. Claim the any-sync store before the space closes: a load racing
-	// the teardown (inbound sync, a follower pass) would otherwise reopen
-	// it between the eviction and the removal. A failed claim means
-	// another offload already owns the deletion, ctx expired, or the SDK
-	// is closing — abort rather than dropping collections under a live or
-	// reopening space without a storage claim.
-	var claim anysyncx.SpaceStorageClaim
-	if s.app != nil {
-		var claimErr error
-		claim, claimErr = s.app.ClaimSpaceStorage(ctx, spaceId)
-		if claimErr != nil {
-			offloadLog.Warn("claim storage; aborting offload", zap.String("spaceId", spaceId), zap.Error(claimErr))
-			return fmt.Errorf("spaceimpl: OffloadSpace %s: claim storage: %w", spaceId, claimErr)
-		}
-	}
 	if onlyDeleted {
-		// Under the claim, so no load opens the storage after this read.
+		// A space that is back keeps its runtime.
 		rec, ok, err := s.tsp.Lookup(ctx, spaceId)
-		if err != nil || ok && !rec.IsDeleted() {
-			if claim != nil {
-				claim.Release()
-			}
-			if err != nil {
-				return fmt.Errorf("spaceimpl: OffloadDeleted %s: read row: %w", spaceId, err)
-			}
+		if err != nil {
+			return fmt.Errorf("spaceimpl: OffloadDeleted %s: read row: %w", spaceId, err)
+		}
+		if ok && !rec.IsDeleted() {
 			return nil
 		}
 	}
-
-	// 1–6. Close the space's runtime, then sweep its CRDT collections,
-	// clean its file store and jobs and remove its storage. The claim
-	// keeps every load out until the end: a Store is built only by a
-	// load that opened the storage.
-	cleanupCtx, evicted, offloadErr := s.offloadSpaceStorage(ctx, spaceId, claim)
-	if !evicted {
-		return offloadErr
+	// 1–6. In an exclusive section of the space: its runtime closes and
+	// no load starts until the sweep, the file cleanup and the storage
+	// removal are over. A Store is built only by a load.
+	var (
+		swept      bool
+		offloadErr error
+	)
+	section := func(ctx context.Context) error {
+		if onlyDeleted {
+			// No load or re-add runs between this read and the sweep.
+			rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+			if err != nil {
+				return fmt.Errorf("read row: %w", err)
+			}
+			if ok && !rec.IsDeleted() {
+				return nil
+			}
+		}
+		swept = true
+		offloadErr = s.offloadSpaceStorage(ctx, spaceId)
+		return nil
 	}
+	if err := s.withSpaceClosed(ctx, spaceId, section); err != nil {
+		offloadLog.Warn("aborting offload", zap.String("spaceId", spaceId), zap.Error(err))
+		return fmt.Errorf("spaceimpl: OffloadSpace %s: %w", spaceId, err)
+	}
+	if !swept {
+		return nil
+	}
+	cleanupCtx := s.cleanupCtx(ctx)
 
 	if s.tsp != nil {
 		keepValues := false
@@ -130,7 +132,8 @@ func (s *Service) offload(ctx context.Context, spaceId string, onlyDeleted bool)
 // commonspace, the watchers and the Store. Disk state —
 // the any-sync per-space DB and every SDK CRDT collection — stays, so a
 // later Get reopens the space from local storage (and any-sync resumes
-// syncing it). Idempotent: evicting a space that isn't open is a no-op.
+// syncing it). Idempotent: evicting a space that isn't open closes
+// nothing. ctx bounds the wait for the space, not its close.
 //
 // The tech space is refused — it is the registry Get itself depends on.
 func (s *Service) Evict(ctx context.Context, spaceId string) error {
@@ -146,19 +149,28 @@ func (s *Service) Evict(ctx context.Context, spaceId string) error {
 	return s.app.EvictSpace(ctx, spaceId)
 }
 
-// offloadSpaceStorage closes the space's runtime, then sweeps its CRDT
-// collections, prunes its local file store and file jobs, and deletes
-// (or releases) its claimed any-sync DB.
-func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim anysyncx.SpaceStorageClaim) (cleanupCtx context.Context, evicted bool, offloadErr error) {
-	if s.app != nil {
-		if err := s.app.EvictSpace(ctx, spaceId); err != nil {
-			offloadLog.Warn("evict space; aborting offload", zap.String("spaceId", spaceId), zap.Error(err))
-			if claim != nil {
-				claim.Release()
-			}
-			return ctx, false, fmt.Errorf("spaceimpl: OffloadSpace %s: evict space: %w", spaceId, err)
-		}
+// withSpaceClosed runs fn while spaceId has no runtime and cannot load.
+func (s *Service) withSpaceClosed(ctx context.Context, spaceId string, fn func(ctx context.Context) error) error {
+	if s.app == nil {
+		return fn(ctx)
 	}
+	return s.app.WithSpaceClosed(ctx, spaceId, fn)
+}
+
+// cleanupCtx is ctx for the steps an offload finishes after its caller
+// left: detached from ctx's cancellation unless the service closes.
+func (s *Service) cleanupCtx(ctx context.Context) context.Context {
+	if s.isClosing() {
+		return ctx
+	}
+	return context.WithoutCancel(ctx)
+}
+
+// offloadSpaceStorage sweeps the CRDT collections of a space whose
+// runtime is closed, prunes its local file store and file jobs, and
+// deletes its any-sync DB. The caller holds the space in an exclusive
+// section.
+func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string) (offloadErr error) {
 	s.spaceOffloaded(spaceId)
 	if s.fqueue != nil {
 		unblockQueue := s.fqueue.BlockSpace(spaceId)
@@ -181,10 +193,7 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 		offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: drop collections: %w", spaceId, sweepErr)
 	}
 
-	cleanupCtx = ctx
-	if !s.isClosing() {
-		cleanupCtx = context.WithoutCancel(ctx)
-	}
+	cleanupCtx := s.cleanupCtx(ctx)
 
 	// Remove pending/running file jobs BEFORE DeleteSpace while BlockSpace
 	// prevents new dispatches, and preserve the storage DB file as the
@@ -207,20 +216,14 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string, claim
 	}
 
 	// Remove the any-sync per-space DB file LAST, only when both the CRDT
-	// sweep and file cleanup succeeded: the file is the retry gate, and
-	// keeping the claim held until the end prevents any concurrent
-	// GetSpace from reopening the DB mid-cleanup.
-	if claim != nil {
-		if sweepErr == nil && fileCleanupErr == nil {
-			if err := claim.Delete(cleanupCtx); err != nil {
-				offloadLog.Warn("delete storage", zap.String("spaceId", spaceId), zap.Error(err))
-				offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: delete storage: %w", spaceId, err)
-			}
-		} else {
-			claim.Release()
+	// sweep and file cleanup succeeded: the file is the retry gate.
+	if s.app != nil && sweepErr == nil && fileCleanupErr == nil {
+		if err := s.app.DeleteSpaceStorage(cleanupCtx, spaceId); err != nil {
+			offloadLog.Warn("delete storage", zap.String("spaceId", spaceId), zap.Error(err))
+			offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: delete storage: %w", spaceId, err)
 		}
 	}
-	return cleanupCtx, true, offloadErr
+	return offloadErr
 }
 
 // dropSpaceCollections deletes every any-store collection belonging to

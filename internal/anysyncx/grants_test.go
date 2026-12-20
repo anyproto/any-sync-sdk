@@ -628,10 +628,11 @@ func TestAppSpaceRegister_BypassesPushGateForAccountDeletion(t *testing.T) {
 
 	coord := &signCoordinator{}
 	app := &App{
-		auth:      &fakeAuthClient{writable: false},
-		coord:     coord,
-		storage:   sp,
-		localOnly: newLocalOnlySpaces(),
+		auth:          &fakeAuthClient{writable: false},
+		coord:         coord,
+		storage:       sp,
+		discoveryKeys: newDiscoveryKeySource(sp, owner),
+		localOnly:     newLocalOnlySpaces(),
 	}
 	spaceId := payload.SpaceHeaderWithId.Id
 	require.False(t, app.CanWrite(authproto.Permission_SyncWrite, spaceId))

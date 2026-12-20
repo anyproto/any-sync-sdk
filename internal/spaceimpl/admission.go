@@ -72,12 +72,19 @@ func (s *Service) Admit(ctx context.Context, spaceId string) error {
 	return MaterializeBlock(rec)
 }
 
-// vouch lets spaceId load until release while its row is absent, pending
+// vouch admits spaceId until release while its row is absent, pending
 // or holds a delete the account can undo. The caller has established the
-// account's right to the space and writes the row after its load: a
-// derive, a 1-1 activation, a join loader.
+// account's right to the space and writes the row itself: a derive, a
+// 1-1 activation, a join loader.
 func (s *Service) vouch(spaceId string) (release func()) {
 	return s.vouches.add(spaceId)
+}
+
+// admitVouched is Admit under a vouch, for a caller about to write the
+// row: of the row states only the account tombstone refuses it.
+func (s *Service) admitVouched(ctx context.Context, spaceId string) error {
+	defer s.vouch(spaceId)()
+	return s.Admit(ctx, spaceId)
 }
 
 // loadVouched is load under a vouch.

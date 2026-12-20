@@ -573,7 +573,7 @@ func TestSDK_Admission_FailedRowRead(t *testing.T) {
 		{"SetAnySpaceType", "SetAnySpaceType: read row", func() error { return spaces.SetAnySpaceType(ctx, existing, "test.kind") }},
 		{"Delete", "Delete: read row", func() error { return spaces.Delete(ctx, existing) }},
 		{"Derive", "Derive: read row", func() error { _, err := spaces.Derive(ctx, req); return err }},
-		{"OneToOne", "activate 1-1: read row", func() error { _, err := spaces.OneToOne(ctx, peerId); return err }},
+		{"OneToOne", "read row", func() error { _, err := spaces.OneToOne(ctx, peerId); return err }},
 		{"AcceptOneToOne", "AcceptOneToOne: read row", func() error { _, err := spaces.AcceptOneToOne(ctx, unknown); return err }},
 		{"DeclineOneToOne", "DeclineOneToOne: read row", func() error { return spaces.DeclineOneToOne(ctx, unknown) }},
 		{"RegisterIncoming", "RegisterIncoming: read row", func() error {

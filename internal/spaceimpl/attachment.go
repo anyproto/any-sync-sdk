@@ -204,8 +204,8 @@ func (a *spaceAttachment) watch(w stopper) bool {
 }
 
 // wireOneToOne starts the identity-key watcher of a one-to-one space,
-// once. A create writes the row after its load, so it calls this again
-// once the row says what the space is.
+// once. An activation calls it again: the space may have loaded before
+// its row said what it is.
 func (a *spaceAttachment) wireOneToOne(ctx context.Context) {
 	a.mu.Lock()
 	wired := a.oneToOneKeys != nil || a.closed

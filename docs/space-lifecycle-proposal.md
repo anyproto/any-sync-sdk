@@ -181,7 +181,8 @@ references. After step 3 it runs the close sequence.
 
 1. Unpublish and cancel the runtime context. New callbacks fail with
    `ErrSpaceClosing`; sync passes and in-flight callbacks abort.
-2. Wait for in-flight callbacks.
+2. Wait for in-flight callbacks, for a bounded time: one that ignores
+   its context finds a closed Store and fails.
 3. Close the sync job, the space's pubsub subscriptions and global-p2p
    registration, then the commonspace. This releases the commonspace's own
    storage reference; the runtime's second one keeps the file open.
@@ -190,10 +191,12 @@ references. After step 3 it runs the close sequence.
    space is caught up and its parked set and gap set are empty.
 5. Release the runtime's storage reference.
 
-A closer marks the runtime before it takes it out of the cache. For a
-marked id `GetSpace` fails with `ErrSpaceClosing` and `PickSpace` reports
-no space, instead of waiting: the close may be waiting for the caller (a
-pass inside the Store that resolves its own space).
+`GetSpace` and `PickSpace` return a published runtime from the callback
+table without the cache. For a runtime that is closing `GetSpace` fails
+with `ErrSpaceClosing` and `PickSpace` reports no space, instead of
+waiting: the close may be waiting for the caller (a pass inside the Store
+that resolves its own space). Only an id with no runtime goes to the
+cache, where it waits for a load or a section.
 
 ### Callbacks
 
@@ -248,44 +251,54 @@ load. Callers of `Get` wait and load afterwards.
 
 - **Offload**: write the tombstone, then `Exclusive(id, sweep collections,
   clean file state, delete the storage file)`. The section reads the row
-  first and returns when the space is no longer deleted. A shutdown ends
-  the section between sweep chunks and leaves the storage file as the
-  retry marker, as a failed sweep does today.
+  first and returns when the space is no longer deleted. The delete-driven
+  path also reads the row before the section, so a space that is back
+  keeps its runtime; one re-added between that read and the section is
+  closed once and loads again. A shutdown ends the section between sweep
+  chunks and leaves the storage file as the retry marker, as a failed
+  sweep does. The storage delete refuses a store something still holds.
 - **Evict**: `Exclusive(id, nil)`.
-- **Create** (create, derive, 1-1): `ExclusiveIfAbsent(id,
-  build storage from the seed, then write the row)`, then `Get`. The row
-  is read before the choice between create and re-add. When the id is
-  already loaded the body does not run; derive and 1-1 then still apply
-  their row fixes that are not an un-delete (the derived flag, activating
-  a declined 1-1). Storage
-  first, row second, both inside the section: a crash leaves no active row
-  without storage, and `Admit` sees the row. A pull in flight is
-  cancelled; a loaded space is left alone. The section reads the row and
-  fails on a deleted one.
-- **Inbound push**: `Admit` first, then `ExclusiveIfAbsent(id, build
-  storage from the pushed payload)`, then `Get`. It never writes a row: a
-  peer cannot make a space known or accepted.
-- **Re-add** of a deleted space (1-1, guest): `Exclusive(id, build storage
-  when absent, then write the row back)`. Every un-delete happens inside a
-  section, so the offload's row read is atomic against it.
+- **Create** (derive, 1-1, the tech space): `LoadSeeded`, which is
+  `ExclusiveIfAbsent(id, prepare)` then `Get`. The section asks `Admit`
+  (a tombstoned space gets no storage) and builds the storage from the
+  seed when the space has none. The section cancels a pull in flight; a
+  loaded space is returned as it is and the body does not run; one that
+  closed in between takes the section again. Derive and 1-1 also
+  write their row in the section, storage first: a crash leaves no active
+  row without storage, and the watchers the load starts find the row. A
+  loaded 1-1 keeps its runtime: its row is written while the runtime is
+  held open, which a close of the space, and so an offload's section,
+  waits for within the close's bound for in-flight callbacks. The derived
+  flag of a loaded derived space is set outside.
+  `Create` mints a random id and builds its storage before anything can
+  name it.
+- **Inbound push**: `Admit` first. A stored space takes a plain load
+  and the payload is ignored; otherwise `LoadSeeded` with the checked
+  payload. It never writes a row: a peer cannot make a space known or
+  accepted.
+- **Re-add** of a deleted space: a 1-1 as a create above; a guest in
+  `Exclusive(id, write the row back)`. These un-deletes happen inside a
+  section or under the runtime's gate, so the offload's row read is
+  atomic against them, within the close's bound for the gate. The join loaders flip their row after a vouched
+  load.
 - **Guest key rotation**: `Exclusive(id, store the new key)`. The runtime
   is closed before the key changes; a failed attempt leaves the old key.
 - **Readers** of storage outside the runtime (discovery keys,
   `SpaceRegister`): a loaded space is read through the runtime under its
-  in-flight gate; a load in flight is waited for or skipped, never
-  cancelled; an absent id is held without preempting while the file is
-  read.
+  in-flight gate; an absent id is held without preempting while the file
+  is read. A load in flight is never cancelled: `SpaceRegister` waits for
+  it, a discovery-key lookup skips the space and a load that succeeds
+  triggers the next lookup.
 - The row read in the offload belongs to the delete-driven path. A host
   may offload a live space; `OffloadSpace` itself sweeps unconditionally.
 
 Storage create is crash-safe: a create commits every collection in one
 transaction, so a killed create leaves a file with content and no
 collection. The open that finds such a file removes it: the space is no
-longer counted as stored. A load that carries the space's description
-builds the storage at once; any other fails without a pull, and later
-loads treat the space as not stored. The tech space's first load carries
-its own description, so a file left by a killed first boot is built again
-locally.
+longer counted as stored. That load fails without a pull; a seeded load
+runs its section once more and builds the storage, and later plain
+loads treat the space as not stored. The tech space's first load is
+seeded, so a file left by a killed first boot is built again locally.
 
 A `spaceImpl` handle keeps the Store of the runtime it came from: after
 that runtime closed a call on the Store fails, a members watcher stays
@@ -295,15 +308,13 @@ handle or `ErrSpaceDeleted`.
 
 ### Shutdown
 
-The order phase 5 reaches:
-
-1. Set closing: `Admit`, the cache and sync-job registration refuse.
+1. Set closing: `Admit` and sync-job registration refuse.
 2. Cancel and join the SDK loops that start loads (bootstrap, follower,
    join, deletion, inbox, read sync, files).
-3. Close user-space runtimes in parallel, each in the order above. The
-   watermark is saved inside the close, after the commonspace stops:
-   before that an inbound push can still store a tree that is neither
-   applied nor parked yet.
+3. Close user-space runtimes in parallel, each in the order above, and
+   cancel the loads in flight. The watermark is saved inside the close,
+   after the commonspace stops: before that an inbound push can still
+   store a tree that is neither applied nor parked yet.
 4. Close the tech-space runtime.
 5. Close the any-sync app, the storage provider, the DB.
 
@@ -348,9 +359,8 @@ own model.
 `syncService.Close` only closes the receive queue, so handlers outlive
 `Space.Close`. Closing must cancel and await them. This bounds runtime
 close; safety does not depend on it, because `Store.Close` waits for a
-running handler on the tree lock. Until it lands, a handler that outlives
-`Space.Close` can still store a change after the watermark is saved; the
-window is smaller than today's and closes with this change.
+running handler on the tree lock. A handler that outlives `Space.Close`
+could store a change after the watermark is saved.
 
 What these do not fix: a Store built outside the cache entry, callbacks
 that load, admission, shutdown order. Those are SDK composition; the
@@ -359,7 +369,7 @@ as-is model reaches defects 1–3 without touching the cache.
 Per-id exclusivity cannot live above the cache. A lock taken around
 `Remove` either deadlocks with a load that waits for the lock, or leaves a
 window between `Remove` and the lock in which a new load starts; closing
-that window is the current polling `EvictSpace`.
+that window needs a polling `EvictSpace`.
 
 ## What goes away
 
@@ -369,9 +379,9 @@ that window is the current polling `EvictSpace`.
 | `checkSpaceStoreBuild`, `canRetryClosedStore`, `isClosingOrOffloading`, row checks in bootstrap, read sync and file jobs | `Admit` |
 | `beginOffloadRuntime`, `takeSpaceRuntime`, `deleteSpaceRuntimeLocked`, `evictSpaceActors`, the second `EvictSpace` in `closeSpaceRuntime` | runtime close |
 | duplicate-watcher and offload re-checks in `ensureSpaceIndexWiring` | `Start` runs once per runtime |
-| polling `EvictSpace`, `drainForEvict` and its resume function, `syncJob.abort` | `Exclusive` |
+| polling `EvictSpace`, `drainForEvict` and its resume function | `Exclusive` |
 | `ClaimSpaceStorage`, `storeClaim`, the deleting entry state, the drain timeout | `Exclusive` and the runtime's own storage reference |
-| `GetSpaceCreating` with its load token and retries | `ExclusiveIfAbsent` |
+| `GetSpaceCreating` with its load token and retries, the create description on the load's context | `LoadSeeded` |
 | the six `App.GetSpace` calls in `spaceobjects` | the commonspace reference |
 
 The load scope stays: any-sync's `NewSpace` and pull return an error
@@ -386,7 +396,8 @@ Each phase ships alone and leaves the tree green.
    delete; inbound push goes through the same gate and is refused while
    no gate is wired; crash-safe storage create. Derive and 1-1 still
    write the row after the load in this phase, so they vouch for the id
-   for the duration of their create; phase 4 removes that. Done when a
+   for the duration of their create; from phase 4 the vouch covers only
+   the section's own admission. Done when a
    deleted, unknown or unaccepted space fails to load from every entry
    point, and a killed create leaves a space that loads.
 2. **Single owner.** `Attach`/`Start`/`Close`; the Store takes the
@@ -403,18 +414,19 @@ Each phase ships alone and leaves the tree green.
    of phases 1–2.
 4. **Exclusive sections.** Offload, evict, create, re-add, guest key
    rotation and storage readers move onto phase 3; the delete-driven
-   offload reads the row in its section; the files queue waits for a
-   cancelled attempt before file data is deleted. The claim, the polling
+   offload reads the row in its section. The claim, the polling
    loop, the drain and the create token are deleted. Done when an offline
    derive ends while a pull of the same space is in flight, Evict ends
    with no reachable node, and a 1-1 created right after its delete
    succeeds.
 5. **Shutdown.** The order above, parallel runtime close, `sync` close
-   that cancels and awaits its handlers (any-sync). Done when `Close` ends
+   that cancels and awaits its handlers (any-sync), a bound on the wait
+   for calls inside a closing runtime. Done when `Close` ends
    within a fixed bound with every node unreachable and a sync round in
    flight.
 
-Not part of this plan, listed as separate tasks: `Space.TryClose` against
+Not part of this plan, listed as separate tasks: the files queue waiting
+for a cancelled attempt before an offload deletes file data, `Space.TryClose` against
 `BuildTree` (dormant while spaces have no TTL), concurrent `Track`, the
 join controller's boot pass, discovery and pool close latency, the
 any-sync close deadline across an OS suspend.

@@ -85,10 +85,15 @@ func newConfig(cfg config.Config, nc nodeconf.Configuration) *configAdapter {
 func (c *configAdapter) Init(_ *app.App) error { return nil }
 func (c *configAdapter) Name() string          { return "config" }
 
+// handlersCloseTimeout is how long, in seconds, a closing space waits
+// for its sync handler calls to return once it has cancelled them.
+const handlersCloseTimeout = 5
+
 func (c *configAdapter) GetSpace() commonconfig.Config {
 	return commonconfig.Config{
 		SyncPeriod:           30,
 		KeepTreeDataInMemory: false,
+		HandlersCloseTimeout: handlersCloseTimeout,
 	}
 }
 

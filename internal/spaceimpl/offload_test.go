@@ -536,9 +536,7 @@ func TestOffloadSpaceStorage_FileJobRemovalDoesNotSelfDeadlockAndRunsOnCancelled
 
 	done := make(chan struct{})
 	go func() {
-		_, evicted, err := s.offloadSpaceStorage(cancelledCtx, spaceId, nil)
-		assert.True(t, evicted)
-		assert.ErrorIs(t, err, context.Canceled)
+		assert.ErrorIs(t, s.offloadSpaceStorage(cancelledCtx, spaceId), context.Canceled)
 		close(done)
 	}()
 	select {

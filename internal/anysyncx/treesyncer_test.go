@@ -492,7 +492,6 @@ func TestTreeSyncerClosedStoreShortCircuitsAndBacksOffImmediately(t *testing.T) 
 	require.Zero(t, ts.pendingCount())
 
 	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", anystorev1.ErrDBIsClosed)))
-	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", errStorageDeleting)))
 	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", errStorageClosed)))
 }
 

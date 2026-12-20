@@ -130,10 +130,12 @@ Rules:
 `OneToOne` builds the storage payload and passes it to `activateOneToOne`,
 which both entry points share:
 
-1. `app.GetSpace` loads the space, creating storage from the payload when
-   absent.
-2. The index row is upserted: `RemoteStatus = active`, `LocalStatus =
-   active` (or a new row with `Type = SpaceTypeOneToOne` and the peer).
+1. In an exclusive section of the space, storage is created from the
+   payload when absent, then the index row is written: `RemoteStatus =
+   active`, `LocalStatus = active` (or a new row with `Type =
+   SpaceTypeOneToOne` and the peer). A loaded 1-1 keeps its runtime and
+   has its row written while the runtime is held open.
+2. `app.GetSpace` loads the space.
 3. The space's attachment wires the 1-1 keys watcher (`wireOneToOne`) and
    seeds in the background (`goSeed`).
 4. The peer's name resolves onto the row in the background.

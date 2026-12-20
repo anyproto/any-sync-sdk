@@ -159,31 +159,11 @@ func (s *Service) Open(ctx context.Context) error {
 		s.app.MarkSpaceLocalOnly(spaceId)
 	}
 
-	// Boot-serial only (sdk.Open, before any API is exposed), so this
-	// exists-check + out-of-band create cannot race itself. Do NOT copy
-	// this shape into a concurrent context: CreateSpaceStorage is
-	// concurrency-safe only under the space cache's per-id load — a
-	// concurrent deterministic-id create must ride the cache load
-	// instead (see spaceimpl's ctxWithCreatePayload).
-	if !s.app.SpaceExists(spaceId) {
-		if _, err := s.app.SpaceService().DeriveSpace(ctx, spaceCfg); err != nil {
-			return fmt.Errorf("techspace: derive: %w", err)
-		}
-	}
-
 	// The space loads through the cache: the load attaches the store
-	// (Attach) and derives the index object (Start). The ctx carries the
-	// space's description: a storage file the check above took for the
-	// space, left without content by a killed first boot, is built by
-	// this load instead of pulled.
-	loadCtx := context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
-		SpaceHeader:          storageCreate.SpaceHeaderWithId,
-		AclId:                storageCreate.AclWithId.Id,
-		AclPayload:           storageCreate.AclWithId.Payload,
-		SpaceSettingsId:      storageCreate.SpaceSettingsWithId.Id,
-		SpaceSettingsPayload: storageCreate.SpaceSettingsWithId.RawChange,
-	})
-	h, err := s.app.GetSpace(loadCtx, spaceId)
+	// (Attach) and derives the index object (Start). Its storage is
+	// built first when the space has none, also in place of a file a
+	// killed first boot left without content.
+	h, _, err := s.app.LoadSeeded(ctx, anysyncx.SpaceSeed{Payload: storageCreate})
 	if err != nil {
 		return fmt.Errorf("techspace: load: %w", err)
 	}

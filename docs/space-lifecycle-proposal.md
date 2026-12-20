@@ -224,8 +224,9 @@ The guest-key resolver of the load reads the row with `Lookup` too: a
 failed read fails the load instead of opening a guest space as the
 account.
 
-`techspace.Service.Get` drops the `Lookup` error; lifecycle paths call
-`Lookup`.
+`techspace.Service.Get` drops the `Lookup` error. `Admit` and the public
+calls that create, load or delete a space call `Lookup`; the join
+controller and the boot pass call `Get` and run again on their next pass.
 
 ### Exclusive sections
 

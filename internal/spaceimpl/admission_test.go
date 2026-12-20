@@ -208,6 +208,9 @@ func TestAdmit_LookupError(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		assert.NotErrorIs(t, err, space.ErrSpaceUnknown)
 	}
+	const vouched = "bafyreilookuperror.vouched"
+	defer s.vouch(vouched)()
+	require.ErrorIs(t, s.Admit(ended, vouched), context.Canceled, "a vouch does not cover a failed read")
 }
 
 // Admit runs while the tech space opens, as an inbound push during boot

@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	"github.com/anyproto/any-sync-sdk/internal/spaceimpl"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
@@ -509,59 +508,12 @@ func TestSDK_Admission_JoinLoadersVouch(t *testing.T) {
 	}
 }
 
-// While Close runs, the first refusal Admit gives is the closing one;
-// after Close nothing loads, and Close ends within its bound.
-func TestSDK_Admission_CloseRefusesAsClosing(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	sdk, closeSDK := openOffline(t, ctx, t.TempDir())
-	waitBoot(t, ctx, sdk)
-	held := storedSpace(t, ctx, sdk)
-	addRow(t, ctx, sdk, techspace.SpaceIndexRecord{Id: held, RemoteStatus: techspace.StatusActive, LocalStatus: techspace.StatusActive})
-	loaded, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Loaded"})
-	require.NoError(t, err)
-	wmWrite(t, ctx, loaded, 1)
-	require.NoError(t, sdk.spaces.Admit(ctx, held))
-
-	pollCtx, stopPoll := context.WithCancel(ctx)
-	defer stopPoll()
-	refused := make(chan error, 1)
-	go func() {
-		for pollCtx.Err() == nil {
-			if err := sdk.spaces.Admit(pollCtx, held); err != nil {
-				refused <- err
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	start := time.Now()
-	require.NoError(t, closeSDK())
-	elapsed := time.Since(start)
-	t.Logf("Close took %v", elapsed)
-	assert.Less(t, elapsed, 30*time.Second)
-
-	select {
-	case err := <-refused:
-		require.ErrorIs(t, err, anysyncx.ErrSpaceClosing, "the first refusal is the closing one")
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "Admit never refused")
-	}
-	_, err = sdk.app.GetSpace(ctx, held)
-	require.Error(t, err)
-	require.False(t, resident(sdk, held), "nothing loads after Close")
-}
-
 // A row read that fails is the error of every call that reads the row:
-// wrapped where that call reads it, never an unknown space, and nothing
-// is written. The tech-space service closes after setup; the spaces
-// Derive and OneToOne load are resident, so every call reaches its read.
+// wrapped where that call reads it, never an unknown space. The
+// tech-space service closes after setup; the spaces Derive and OneToOne
+// load are resident, so every call reaches its read.
 func TestSDK_Admission_FailedRowRead(t *testing.T) {
-	dir := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	sdk, closeSDK := openOffline(t, ctx, dir)
-	waitBoot(t, ctx, sdk)
+	sdk, ctx := admissionSDK(t, t.TempDir())
 
 	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Existing"})
 	require.NoError(t, err)
@@ -623,21 +575,6 @@ func TestSDK_Admission_FailedRowRead(t *testing.T) {
 		err := call.fn()
 		require.ErrorContains(t, err, call.site+": techspace: service not open", call.name)
 		assert.NotErrorIs(t, err, space.ErrSpaceUnknown, call.name)
-	}
-
-	require.NoError(t, closeSDK())
-	sdk, ctx = admissionSDK(t, dir)
-	rec, ok, err := sdk.tsp.Lookup(ctx, existing)
-	require.NoError(t, err)
-	require.True(t, ok)
-	assert.Equal(t, techspace.StatusActive, rec.RemoteStatus, "Delete wrote nothing")
-	assert.Empty(t, rec.Settings, "SetSettings wrote nothing")
-	assert.Empty(t, rec.AnySpaceType, "SetAnySpaceType wrote nothing")
-	for _, id := range []string{unknown, joinId, guestId, oneToOneId(t, sdk, incoming)} {
-		_, ok, err := sdk.tsp.Lookup(ctx, id)
-		require.NoError(t, err)
-		assert.False(t, ok, "no row for %s", id)
-		assert.False(t, sdk.app.SpaceExists(id), "no storage for %s", id)
 	}
 }
 

@@ -84,17 +84,13 @@ func replicationKeyFromSpaceId(spaceId string) uint64 {
 	return v
 }
 
+var errSpaceOffloading = anysyncx.ErrSpaceClosing
+
 // Service implements space.Service backed by the any-sync app and the
 // tech-space's space-index. Held by the SDK for its lifetime.
 //
-// Per-space state — the spaceobjects.Store with its CRDT controllers
-// and shared VersionAllocator — is created lazily on first access
-// and held for the life of the SDK. The any-sync side of each space
-// goes through the App's space cache and may TTL-evict; our store
-// stays loaded so live writes don't pay the controller-build cost
-// twice.
-var errSpaceOffloading = anysyncx.ErrSpaceClosing
-
+// Per-space state, the spaceobjects.Store and the watchers, lives in the
+// attachment of the space's runtime in the App's space cache.
 type Service struct {
 	app     *anysyncx.App
 	tsp     *techspace.Service
@@ -157,7 +153,7 @@ type Service struct {
 	// the coordinator reports gone. delKick wakes it immediately after a
 	// local Delete; otherwise it ticks on deletionReconcileInterval.
 	// Started by StartDeletionReconciler once the tech space is open;
-	// delCancel/delWG are drained in Close before watchers.stopAll.
+	// delCancel/delWG are drained in Close before the spaces close.
 	delCancel context.CancelFunc
 	delWG     sync.WaitGroup
 	delKick   chan struct{}
@@ -170,7 +166,7 @@ type Service struct {
 	// CancelJoin and on every tech-space index change (a joining row
 	// synced in from another device); otherwise it ticks on
 	// joinReconcileInterval. joinWaiters holds the live waiter per
-	// spaceId (guarded by mu), like memberWatchers; joinProbes is the
+	// spaceId (guarded by mu); joinProbes is the
 	// per-row throttle on chain probes a kick-driven pass may run.
 	// joinCtx is the loop's context, shared by the background loads it
 	// spawns from other goroutines; joinCancel/joinWG are drained in
@@ -621,16 +617,8 @@ func (s *Service) create(ctx context.Context, req space.CreateRequest, parentSpa
 	return newSpace(spaceId, s.app, s.tsp, a.store, s), nil
 }
 
-// Get returns a handle to a known space. Eagerly loads the any-sync
-// side via the cache so periodic headsync / syncacl start running
-// from this point — without this, Get only consults the tech-space
-// index and the per-space components stay dormant until the first
-// Modify or per-object Query (the cold paths that go through
-// store.Get(objectId) → app.GetSpace). QueryObjects and members reads
-// satisfied from local storage would otherwise leave a peer unable
-// to receive pushed changes for an arbitrarily long stretch.
-//
-// Mirrors the eager-load that Create / Derive / OneToOne already do.
+// Get returns a handle to a known space, loading it: periodic headsync
+// and syncacl run from this point, so the peer receives pushed changes.
 //
 // The tech space id returns the restricted tech handle (no registry
 // row, no load, no index wiring) — see space.ErrUnsupported.
@@ -1617,7 +1605,7 @@ func (s *Service) RegisterIncoming(ctx context.Context, peerIdentity string, dis
 }
 
 // goResolveOneToOnePeerName runs resolveOneToOnePeerName in the
-// background, tracked by seedWG and bound to seedCtx like goSeed: Close
+// background, tracked by seedWG and bound to seedCtx: Close
 // cancels the coordinator round-trip and drains the goroutine before
 // the tech space is torn down. No-op once closing.
 func (s *Service) goResolveOneToOnePeerName(peerIdentity string) {
@@ -2338,6 +2326,8 @@ func (s *Service) Close(ctx context.Context) error {
 	}
 	s.joinWG.Wait()
 	s.stopJoinWaiters()
+	// A load or an offload in flight is not waited for: the App's close
+	// ends the load and waits for the offload's storage claim.
 	var err error
 	if s.app != nil {
 		keep := ""

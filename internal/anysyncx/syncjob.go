@@ -394,7 +394,7 @@ func (j *syncJob) drainForEvict(ctx context.Context) (func(), error) {
 // close ends the job and waits for its workers and any active SyncAll rounds.
 // Items left in the queue stay counted: a tree fetched and not
 // materialized is in storage without being in the projection, and the
-// close-time watermark gate reads the count (App.SyncingTreeCount).
+// closing runtime parks it (parkUnfinished).
 func (j *syncJob) close() {
 	j.mu.Lock()
 	j.closed = true

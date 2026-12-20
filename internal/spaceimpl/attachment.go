@@ -61,28 +61,6 @@ type spaceAttachment struct {
 	seeds sync.WaitGroup
 }
 
-var _ anysyncx.SpaceHooks = (*Service)(nil)
-
-// Attach builds the SDK's part of a space over its initialised
-// commonspace: the tech store for the tech space, a Store with its
-// gates and hooks for any other.
-func (s *Service) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.SpaceAttachment, error) {
-	spaceId := sp.Id()
-	if s.tsp != nil && spaceId == s.tsp.SpaceId() {
-		return s.tsp.Attach(ctx, sp)
-	}
-	indexId, err := spaceIndexTreeId(spaceId)
-	if err != nil {
-		return nil, err
-	}
-	a := &spaceAttachment{s: s, id: spaceId, cs: sp, indexId: indexId, mux: &aclKickMux{}}
-	if err := a.buildStore(ctx); err != nil {
-		return nil, err
-	}
-	a.sp = newSpace(spaceId, s.app, s.tsp, a.store, s)
-	return a, nil
-}
-
 // buildStore constructs the Store and installs its gates and hooks.
 func (a *spaceAttachment) buildStore(ctx context.Context) error {
 	s := a.s
@@ -442,6 +420,26 @@ func bundleRowRoots(row *anyenc.Value) []string {
 	return out
 }
 
+// Attach builds the SDK's part of a space over its initialised
+// commonspace: the tech store for the tech space, a Store with its
+// gates and hooks for any other.
+func (s *Service) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.SpaceAttachment, error) {
+	spaceId := sp.Id()
+	if s.tsp != nil && spaceId == s.tsp.SpaceId() {
+		return s.tsp.Attach(ctx, sp)
+	}
+	indexId, err := spaceIndexTreeId(spaceId)
+	if err != nil {
+		return nil, err
+	}
+	a := &spaceAttachment{s: s, id: spaceId, cs: sp, indexId: indexId, mux: &aclKickMux{}}
+	if err := a.buildStore(ctx); err != nil {
+		return nil, err
+	}
+	a.sp = newSpace(spaceId, s.app, s.tsp, a.store, s)
+	return a, nil
+}
+
 // attached returns the attachment of spaceId's loaded space. nil while
 // the space is absent, loading or closing: it never loads or waits.
 func (s *Service) attached(spaceId string) *spaceAttachment {
@@ -454,15 +452,6 @@ func (s *Service) attached(spaceId string) *spaceAttachment {
 	}
 	a, _ := h.Attachment().(*spaceAttachment)
 	return a
-}
-
-// attachmentOf returns the attachment of a space handle.
-func attachmentOf(h anysyncx.SpaceHandle) (*spaceAttachment, error) {
-	a, ok := h.Attachment().(*spaceAttachment)
-	if !ok {
-		return nil, fmt.Errorf("spaceimpl: space %q has no store", h.Id())
-	}
-	return a, nil
 }
 
 // attachment loads spaceId when it is not loaded and returns its
@@ -535,4 +524,13 @@ func (s *Service) saveWatermark(a *spaceAttachment) {
 		return
 	}
 	fn(a.id, a.cs.Storage())
+}
+
+// attachmentOf returns the attachment of a space handle.
+func attachmentOf(h anysyncx.SpaceHandle) (*spaceAttachment, error) {
+	a, ok := h.Attachment().(*spaceAttachment)
+	if !ok {
+		return nil, fmt.Errorf("spaceimpl: space %q has no store", h.Id())
+	}
+	return a, nil
 }

@@ -58,6 +58,9 @@ type SpaceAttachment interface {
 	Close() error
 }
 
+// initCloseTimeout bounds the commonspace close of a load that failed.
+const initCloseTimeout = 10 * time.Second
+
 // spaceRuntime is the space-cache value: everything loaded for one
 // space. The load builds it and Close tears it down; nothing else
 // creates or closes a part of it.
@@ -236,9 +239,6 @@ func (r *spaceRuntime) close(bounded bool) error {
 	return err
 }
 
-// initCloseTimeout bounds the commonspace close of a load that failed.
-const initCloseTimeout = 10 * time.Second
-
 // closeSpace closes the commonspace. The close of a space whose Init
 // failed can wait on a network call that ignores its context; bounded
 // leaves that close running after initCloseTimeout.
@@ -257,20 +257,20 @@ func (r *spaceRuntime) closeSpace(bounded bool) error {
 	}
 }
 
-// runtimeRegistry is the SpaceRegistry of the tree manager and the tree
-// syncers: each call resolves the space's runtime and runs in its
-// attachment, holding the runtime's close back for the call. A space
-// with no runtime is a closing space, never an absent tree.
-type runtimeRegistry struct {
-	h *spaceSyncHandler
-}
-
 // attachmentCall is one call admitted into a runtime's attachment. ctx
 // ends with the caller's ctx and when the runtime starts to close.
 type attachmentCall struct {
 	SpaceAttachment
 	ctx     context.Context
 	release func()
+}
+
+// runtimeRegistry is the SpaceRegistry of the tree manager and the tree
+// syncers: each call resolves the space's runtime and runs in its
+// attachment, holding the runtime's close back for the call. A space
+// with no runtime is a closing space, never an absent tree.
+type runtimeRegistry struct {
+	h *spaceSyncHandler
 }
 
 func (g runtimeRegistry) call(ctx context.Context, spaceId string) (c attachmentCall, err error) {

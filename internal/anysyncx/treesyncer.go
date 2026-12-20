@@ -183,8 +183,7 @@ type roundSpec struct {
 type treeSyncerAdapter struct {
 	spaceId string
 	// registry is shared across all per-space treeSyncerAdapters; it
-	// dispatches between tech-space and regular spaces and binds the
-	// right listener for each.
+	// routes each call to the attachment of the space's runtime.
 	registry SpaceRegistry
 
 	// statsMu guards stats and withheld. Both maps key by peer.Id() and
@@ -236,16 +235,16 @@ var (
 
 func newTreeSyncer(spaceId string, registry SpaceRegistry, onRound PeerRoundCallback) *treeSyncerAdapter {
 	t := &treeSyncerAdapter{
-		spaceId:  spaceId,
-		registry: registry,
+		spaceId:       spaceId,
+		registry:      registry,
 		stats:         map[string]PeerSyncSnapshot{},
 		withheld:      map[string]int{},
 		gatedMaxRound: map[string]uint64{},
 		peerSeq:       map[string]uint64{},
-		onRound:  onRound,
-		parked:   newParkedSet(),
-		limits:   newPeerLimits(),
-		log:      tsLog,
+		onRound:       onRound,
+		parked:        newParkedSet(),
+		limits:        newPeerLimits(),
+		log:           tsLog,
 	}
 	t.job = newSyncJob(t)
 	return t
@@ -274,9 +273,8 @@ func (t *treeSyncerAdapter) Name() string { return treesyncer.CName }
 func (t *treeSyncerAdapter) Run(_ context.Context) error { return nil }
 
 // Close ends the space's sync job and waits for its workers: nothing
-// fetches or replays once the space's components close. The SDK closes
-// the job earlier, before it closes the space's store (App.CloseSyncJob,
-// CloseSyncJobs); a second close is a no-op.
+// fetches or replays once the space's components close. The runtime and
+// App.CloseSyncJobs close the job earlier; a second close is a no-op.
 func (t *treeSyncerAdapter) Close(_ context.Context) error {
 	t.job.close()
 	return nil
@@ -289,8 +287,8 @@ func (t *treeSyncerAdapter) ShouldSync(_ string) bool { return true }
 // ShouldPull implements any-sync's optional treesyncer.PullFilter: it is
 // consulted by objectsync when a head update arrives for a tree that
 // does not exist locally, and delegates the decision to the registry
-// (selective sync by tree type). A nil registry — boot-order edge —
-// pulls as usual; the fetch path re-checks via its tree validator.
+// (selective sync by tree type). A nil registry pulls as usual; the
+// fetch path re-checks via its tree validator.
 func (t *treeSyncerAdapter) ShouldPull(ctx context.Context, objectId string, root *treechangeproto.RawTreeChangeWithId, heads []string) bool {
 	if t.registry == nil {
 		return true
@@ -391,7 +389,8 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 // groups: the trees the registry names first, the missing ones, the
 // changed ones, the retries. Once the round's context ends (including
 // an eviction pause), unreached trees are parked for the next round;
-// once the syncer itself closes, the round exits immediately without parking.
+// once the syncer itself closes, the round parks the tree it is on and
+// exits.
 func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 	roundCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(r.activeCtx, cancel)
@@ -444,13 +443,14 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 				first:    first,
 			})
 			if !res.handled {
+				// A tree the closing syncer was on is parked too: it can be
+				// in storage without being in the projection.
+				t.markPending(id, wasMissing)
 				if t.job.ctx.Err() != nil {
-					// Keep the interrupted tree counted in syncing for the
-					// close-time watermark gate without parking it.
+					t.syncing.Add(-1)
 					stopped = true
 					return
 				}
-				t.markPending(id, wasMissing)
 			} else if res.storeClosed != nil {
 				storeClosedErr = res.storeClosed
 			} else if res.tree != nil {
@@ -732,15 +732,11 @@ func (t *treeSyncerAdapter) pendingIds() []string {
 	return out
 }
 
-// pendingCount reports the parked-set size. Exposed via
-// App.ParkedTreeCount for the gates that need every tree a finished
-// round discovered to be applied: a nonzero count means storage holds
-// trees the projection never materialized.
+// pendingCount reports the parked-set size.
 func (t *treeSyncerAdapter) pendingCount() int { return t.parked.count() }
 
 // syncingCount reports the trees queued on the sync job or syncing
-// inline right now. Exposed via App.SyncingTreeCount for the close-time
-// watermark gate: a fetched tree is in storage before its replay ends,
+// inline right now: a fetched tree is in storage before its replay ends,
 // so until then it is as unmaterialized as a parked one.
 func (t *treeSyncerAdapter) syncingCount() int {
 	return t.job.count() + int(t.syncing.Load())

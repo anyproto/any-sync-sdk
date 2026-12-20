@@ -904,8 +904,8 @@ func (s *SDK) Close() error {
 	// closed below — including the case of a cold GetSpace hanging on
 	// an unreachable sync-node, which the cancel unblocks.
 	if s.app != nil {
-		// The sync jobs stop before anything they write to closes; what
-		// they still hold stays counted for the watermark gate.
+		// The sync jobs stop before anything they write to closes; a
+		// closing space parks what its job still holds.
 		s.app.CloseSyncJobs()
 	}
 	if s.bootstrapDone != nil {
@@ -1003,13 +1003,13 @@ func (s *SDK) applyGapCount(spaceId string) int {
 }
 
 // parkedTreeCount is the number of trees of spaceId that may be in
-// storage without being in the projection: parked in its treesyncer,
-// or still held by its sync job.
+// storage without being in the projection. A closing space parks the
+// trees its sync job still holds.
 func (s *SDK) parkedTreeCount(spaceId string) int {
 	if h := parkedCountHook; h != nil {
 		return h(spaceId)
 	}
-	return s.app.ParkedTreeCount(spaceId) + s.app.SyncingTreeCount(spaceId)
+	return s.app.ParkedTreeCount(spaceId)
 }
 
 // Spaces returns the space-level entrypoint.

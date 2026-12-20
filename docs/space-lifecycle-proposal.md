@@ -29,7 +29,8 @@ resume function, the create-load retry token, the load scope.
 Defects. A model config reproduces each of 1–7, 9 and 10; 8 follows from
 the close order; 11–16 are read from the code. Phase 1 closes 7 for loads
 (a space already loaded is not checked again), 12, and 13 on the paths
-that create, load or delete a space.
+that create, load or delete a space. Phase 2 closes 1–3 and 9, and removes
+the `Service` registry and the Store's own loads described above.
 
 1. A `Get` that read the row and passed `GetSpace` before a delete builds
    a Store after the offload finished and reopens the swept collections.
@@ -113,7 +114,7 @@ type spaceRuntime struct {
 ```
 
 `anysyncx` stays below `spaceimpl`; the upper layer supplies its part
-through hooks, the way it supplies `SpaceRegistry` today:
+through hooks:
 
 ```go
 type SpaceHooks interface {
@@ -189,19 +190,21 @@ references. After step 3 it runs the close sequence.
    space is caught up and its parked set and gap set are empty.
 5. Release the runtime's storage reference.
 
-A closer marks the runtime before it takes it out of the cache. `GetSpace`
-and `PickSpace` refuse a marked id with `ErrSpaceClosing` instead of
-waiting: the close may be waiting for the caller (a pass inside the Store
-that resolves its own space).
+A closer marks the runtime before it takes it out of the cache. For a
+marked id `GetSpace` fails with `ErrSpaceClosing` and `PickSpace` reports
+no space, instead of waiting: the close may be waiting for the caller (a
+pass inside the Store that resolves its own space).
 
 ### Callbacks
 
 The registered-spaces map of `spaceSyncHandler` becomes the callback table:
-space id → published runtime. `treeManagerAdapter`, the tree syncer and the
-stream handler resolve through it. A miss is `ErrSpaceClosing`, reported as
-a closed space, never as "tree absent". An entry point takes the runtime's
-in-flight gate for the duration of the call and runs under the runtime
-context. For every handler that resolves a space (`ObjectSyncRequestStream`,
+space id → runtime, entered before the commonspace initialises and served
+once published. `treeManagerAdapter`, the tree syncer and the stream
+handler resolve through it. A callback's miss is `ErrSpaceClosing`,
+reported as a closed space, never as "tree absent". An entry point takes
+the runtime's in-flight gate for the duration of the call and runs under
+the runtime context; the stream `HandleMessage` only queues its update,
+which the commonspace applies under the stream's context. For every handler that resolves a space (`ObjectSyncRequestStream`,
 `HeadSync`, `SpacePull`, `StoreDiff`, `StoreElements`, the stream
 `HandleMessage`, `SyncSpaces`, the resync kick) the call is the whole
 handler: a gate held only inside `GetTree` is released before the handler
@@ -284,11 +287,15 @@ loads treat the space as not stored. The tech space's first load carries
 its own description, so a file left by a killed first boot is built again
 locally.
 
-A `spaceImpl` handle keeps the Store of the runtime it came from: a call
-after that runtime closed fails, and a new `Get` returns a live handle or
-`ErrSpaceDeleted`.
+A `spaceImpl` handle keeps the Store of the runtime it came from: after
+that runtime closed a call on the Store fails, a members watcher stays
+stopped, and the calls that resolve the commonspace (`Members().List`,
+`SyncHeads`, `TreeHeads`) load the space again. A new `Get` returns a live
+handle or `ErrSpaceDeleted`.
 
 ### Shutdown
+
+The order phase 5 reaches:
 
 1. Set closing: `Admit`, the cache and sync-job registration refuse.
 2. Cancel and join the SDK loops that start loads (bootstrap, follower,
@@ -428,13 +435,11 @@ any-sync close deadline across an OS suspend.
   unaccepted rows, the vouch set and crash-safe storage create are not
   modeled.
 
-Defects 1 and 2 also reproduce at unit level against the current code:
-after `beginOffloadRuntime`, `dropSpaceCollections` and the barrier
-release, `storeOnce` publishes a new Store that writes to the swept
-collections; after `takeSpaceRuntime`, `storeOnce` returns a second Store
-while the first is still open.
-`TestBeginOffloadRuntime_BlocksStoreOnceAcrossCollectionSweep` asserts the
-first of these as expected behaviour.
+Defects 1–3 and 9 have regression tests:
+`TestLifecycle_GetRacingOffloadLeavesNoStore`,
+`TestLifecycle_EvictRacingLoadsKeepsOneStore`,
+`TestLifecycle_StorePassCallingBackDoesNotDeadlock`,
+`TestParkedTrees_SurviveEvictAndReload`.
 
 Each model trace becomes a deterministic test in its phase.
 

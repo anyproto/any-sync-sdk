@@ -550,8 +550,8 @@ func TestTreeSyncerCloseStopsInlineRound(t *testing.T) {
 	require.NoError(t, ts.Close(context.Background()))
 	require.NoError(t, <-done)
 	require.Equal(t, []string{"m01"}, reg.got())
-	require.Zero(t, ts.pendingCount(), "a closing syncer parks nothing")
-	require.Equal(t, 1, ts.syncingCount(), "interrupted inline tree stays counted for the watermark gate")
+	require.Equal(t, 1, ts.pendingCount(), "the interrupted tree is parked; the unreached one is not")
+	require.Zero(t, ts.syncingCount())
 }
 
 // busyRegistry refuses the first busy[id] fetches of a tree the way a

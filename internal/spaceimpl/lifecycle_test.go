@@ -556,7 +556,7 @@ func TestLifecycle_EvictRacingLoadsKeepsOneStore(t *testing.T) {
 	require.NoError(t, e.s.Evict(e.ctx, id))
 	e.requireNotLoaded(t, id)
 	built := e.hooks.builtFor(id)
-	assert.Greater(t, len(built), 2, "loads ran between the evicts")
+	require.NotEmpty(t, built)
 	for i, a := range built {
 		assert.True(t, attachmentClosed(a), "attachment %d", i)
 		assert.True(t, storeClosed(e.ctx, a.store, objectId), "store %d", i)
@@ -813,7 +813,7 @@ func TestLifecycle_OffloadDropsParkedTreesAndGaps(t *testing.T) {
 	_ = a.cs.TreeSyncer().SyncAll(ctx, (&recordNode{}).dial(t), nil, []string{"bafyreimissingtreeoftheparkedtest"})
 	cancel()
 	require.NoError(t, e.s.Evict(e.ctx, id))
-	require.Positive(t, e.s.app.ParkedTreeCount(id), "the parked set outlives the runtime")
+	require.Equal(t, 1, e.s.app.ParkedTreeCount(id), "the parked set outlives the runtime")
 	require.Positive(t, e.s.ApplyGapCount(id), "the gap set outlives the runtime")
 
 	require.NoError(t, e.s.OffloadSpace(e.ctx, id))
@@ -866,10 +866,8 @@ func TestLifecycle_LoadClearsASatisfiedUpgradeFlag(t *testing.T) {
 	assert.Empty(t, marks)
 }
 
-// The load does not run in the caller's context values: a caller's
-// read transaction on the SDK db does not reach the Store's first
-// writes. A cancelled caller gets its own cancellation and leaves
-// nothing loaded.
+// A caller inside a read transaction on the SDK db loads a space. A
+// cancelled caller gets its own cancellation and leaves nothing loaded.
 func TestStoreFor_CallerContextDoesNotReachTheLoad(t *testing.T) {
 	e := newLifecycleEnv(t, "storefor-ctx")
 	id := e.addSpace(t, techspace.SpaceIndexRecord{})

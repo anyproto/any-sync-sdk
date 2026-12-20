@@ -289,8 +289,8 @@ func (m *membersAPI) Invites(ctx context.Context) ([]space.InviteInfo, error) {
 }
 
 // Subscribe attaches a firehose listener. The watcher is started on
-// the first Subscribe or Query call and runs until SDK shutdown
-// (Service.Close drains all watchers). Detaching the last subscriber
+// the first Subscribe or Query call and runs until the space's runtime
+// closes. Detaching the last subscriber
 // does NOT stop the watcher — Query callers expect fresh data on
 // later reads, so once started the watcher is sticky.
 //
@@ -372,9 +372,9 @@ func (m *membersAPI) applyProfiles(members []space.Member) {
 	}
 }
 
-// ensureWatcher returns the space's members watcher, loading the space
-// and starting the watcher when needed. nil when either fails; the
-// caller treats that as a no-op.
+// ensureWatcher returns the members watcher of the handle's runtime,
+// starting it when needed. nil when that runtime is closed or the watcher
+// does not start; the caller treats that as a no-op.
 func (m *membersAPI) ensureWatcher() *memberWatcher {
 	s := m.s.parent
 	if s == nil {
@@ -390,8 +390,8 @@ func (m *membersAPI) ensureWatcher() *memberWatcher {
 		}
 		return m.watcher
 	}
-	a, err := s.attachment(context.Background(), m.s.id)
-	if err != nil {
+	a := s.attached(m.s.id)
+	if a == nil || a.store != m.s.store {
 		return nil
 	}
 	return a.memberWatcher(m)
@@ -555,7 +555,7 @@ func fromAclStatus(s list.AclStatus) space.MemberStatus {
 //  3. The on-disk materialised members collection (drives Query).
 //
 // Started on the first Subscribe or Query (via membersAPI.ensureWatcher).
-// Runs until Service.Close.
+// Runs until the space's runtime closes.
 type memberWatcher struct {
 	api *membersAPI
 	// a is the attachment of the loaded space; nil in test harnesses.

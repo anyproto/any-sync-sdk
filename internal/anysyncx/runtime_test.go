@@ -987,21 +987,21 @@ func TestSpaceSyncHandler_ServeHoldsTheRuntime(t *testing.T) {
 		loaded <- err
 	}()
 	recv(t, starting, "Start")
-	_, _, _, err := a.sync.serve(ctx, sp.id)
+	_, err := a.sync.serve(ctx, sp.id)
 	require.ErrorIs(t, err, ErrSpaceClosing, "a loading space is served")
 	close(release)
 	require.NoError(t, recv(t, loaded, "the load"))
 
-	cs, callCtx, done, err := a.sync.serve(ctx, sp.id)
+	call, err := a.sync.serve(ctx, sp.id)
 	require.NoError(t, err)
-	assert.Equal(t, sp.id, cs.Id())
+	assert.Equal(t, sp.id, call.sp.Id())
 	evicted := make(chan error, 1)
 	go func() { evicted <- a.EvictSpace(ctx, sp.id) }()
-	recv(t, callCtx.Done(), "the call's ctx")
+	recv(t, call.ctx.Done(), "the call's ctx")
 	requireBlocked(t, evicted, "the close with a call in flight")
-	done()
+	call.release()
 	require.NoError(t, recv(t, evicted, "the close"))
-	_, _, _, err = a.sync.serve(ctx, sp.id)
+	_, err = a.sync.serve(ctx, sp.id)
 	assert.Error(t, err)
 }
 
@@ -1060,4 +1060,47 @@ func TestAuthResume_SyncHeadsRunsInTheRuntime(t *testing.T) {
 	}()
 	recv(t, sealed, "the runtime's seal")
 	assert.True(t, sp.returned.Load(), "the runtime sealed with the resume head-sync still running in it")
+}
+
+// An inline round interrupted by the sync job's close parks the tree it
+// was on: the watermark gate of the attachment's Close still counts it,
+// and it outlives the runtime.
+func TestParkedTrees_InlineRoundInterruptedByClose(t *testing.T) {
+	ctx := context.Background()
+	a := newOfflineApp(t)
+	sp := deriveTestSpace(t, a, "inline.close", true)
+	inGet := make(chan struct{})
+	gateAtClose := -1
+	beforeClose := -1
+	newTestHooks(a, firstAttachment(func(att *testAttachment) error {
+		att.getTree = func(ctx context.Context, treeId string) error {
+			if treeId != "tree-1" {
+				return nil
+			}
+			close(inGet)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		att.onClose = func() {
+			gateAtClose = a.ParkedTreeCount(sp.id) + a.SyncingTreeCount(sp.id)
+		}
+		return nil
+	}))
+	_, err := a.GetSpace(sp.armed(ctx), sp.id)
+	require.NoError(t, err)
+	ts := syncerOf(a, sp.id)
+	require.NotNil(t, ts)
+
+	round := make(chan error, 1)
+	go func() { round <- ts.SyncAll(ctx, fakePeer{id: "peer1"}, nil, []string{"tree-1"}) }()
+	recv(t, inGet, "the inline fetch")
+
+	// SDK.Close order: the sync jobs close first, then the runtimes.
+	a.CloseSyncJobs()
+	require.NoError(t, recv(t, round, "the round"))
+	beforeClose = a.ParkedTreeCount(sp.id) + a.SyncingTreeCount(sp.id)
+	require.NoError(t, a.EvictSpace(ctx, sp.id))
+	assert.Equal(t, 1, beforeClose, "gate before the runtime closes")
+	assert.Equal(t, 1, gateAtClose, "gate the attachment's Close sees")
+	assert.Equal(t, 1, a.ParkedTreeCount(sp.id), "the tree stays parked after the runtime")
 }

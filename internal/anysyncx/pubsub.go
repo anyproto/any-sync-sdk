@@ -338,14 +338,6 @@ func (a *App) PubSubSubscribe(spaceId, pattern string, h pubsub.Handler) (cancel
 	return a.pubsub.Subscribe(spaceId, pattern, h)
 }
 
-// PubSubCloseSpace drops every local subscription and remote interest
-// for spaceId. Called from the space layer's deliberate teardown
-// funnel (evict/offload) — deliberately NOT from cache eviction, which
-// must not kill live subscriptions.
-func (a *App) PubSubCloseSpace(spaceId string) {
-	a.pubsub.CloseSpace(spaceId)
-}
-
 // PubSubRevalidate re-checks the engine's per-space membership state
 // against the current ACL, dropping serving-side interest of removed
 // members. Called on ACL record apply; a no-op for non-resident

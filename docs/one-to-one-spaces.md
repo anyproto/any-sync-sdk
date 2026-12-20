@@ -134,7 +134,8 @@ which both entry points share:
    absent.
 2. The index row is upserted: `RemoteStatus = active`, `LocalStatus =
    active` (or a new row with `Type = SpaceTypeOneToOne` and the peer).
-3. `ensureSpaceIndexWiring`, `newSpace`, `goSeed`.
+3. The space's attachment wires the 1-1 keys watcher (`wireOneToOne`) and
+   seeds in the background (`goSeed`).
 4. The peer's name resolves onto the row in the background.
 
 `deriveOneToOneId` computes the id without creating storage;
@@ -271,7 +272,7 @@ channel: its read key is held by exactly the two participants.
   account writes the same bytes and an equal row is left alone; a differing
   row can only mean the derivation changed. Existing 1-1s heal on the first
   `Get`.
-- **Watch** (`oneToOneKeysWatcher`, wired by `ensureSpaceIndexWiring` for
+- **Watch** (`oneToOneKeysWatcher`, wired by the space's attachment for
   1-1 spaces only): a subscription on `(spaceIndexObjectId, identityKeys)`
   with a one-shot reconcile on start. Only the row keyed by the row's
   `OneToOnePeer` goes to the identities directory (`SetIdentityMetaKey`,

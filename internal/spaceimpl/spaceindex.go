@@ -27,8 +27,7 @@ const spaceIndexTypeKey = anytype.TypeId + "." + anytype.FieldType
 
 // seedSpaceIndexOnCreate is the owner-side initial write of the
 // in-space spaceIndex object. Runs once during Service.Create after
-// the space header lands and ensureSpaceIndexWiring has cached the
-// objectId. Materialises the spaceIndex tree (deterministic derive)
+// the space loads. Materialises the spaceIndex tree (deterministic derive)
 // and stamps the four properties from CreateRequest in one multi-
 // field $set. The watcher's apply-time mirror then idempotently
 // overwrites the tech-space row this device just seeded via
@@ -39,7 +38,7 @@ func (s *Service) seedSpaceIndexOnCreate(ctx context.Context, store *spaceobject
 	// (a second Create with the same seed returns the existing tree).
 	// ChangeType intentionally left empty: the derived root hashes the
 	// full payload (including ChangeType) into the tree id, so it must
-	// match what ensureSpaceIndexWiring derives with.
+	// match what spaceIndexTreeId derives with.
 	obj, err := store.Derive(ctx, spaceobjects.DeriveOpts{
 		ChangePayload: []byte(spaceindex.WellKnownDeriveSeed),
 	})

@@ -1741,24 +1741,9 @@ func (a *App) ParkedTreeCount(spaceId string) int {
 	return p.count()
 }
 
-// CloseSyncJob ends spaceId's sync job and waits for its workers and
-// any inline sync rounds; it must not be called from inside a sync
-// round's goroutine. The SDK calls it before it closes the space's
-// store: a job that outlives the store would park every tree it still
-// holds, and a load through the registry would rebuild the store the
-// teardown just closed. The trees the job still holds stay counted
-// (SyncingTreeCount).
-func (a *App) CloseSyncJob(spaceId string) {
-	a.syncersMu.Lock()
-	ts := a.syncers[spaceId]
-	a.syncersMu.Unlock()
-	if ts != nil {
-		ts.job.close()
-	}
-}
-
-// CloseSyncJobs ends every space's sync job and refuses the ones of
-// spaces loaded later; see CloseSyncJob.
+// CloseSyncJobs ends every space's sync job, waiting for its workers and
+// inline rounds, and refuses the jobs of spaces loaded later. It must not
+// be called from inside a sync round's goroutine.
 func (a *App) CloseSyncJobs() {
 	a.syncersMu.Lock()
 	a.syncJobsClosed = true
@@ -1774,11 +1759,7 @@ func (a *App) CloseSyncJobs() {
 
 // SyncingTreeCount returns the number of trees spaceId's sync job holds
 // — queued, being fetched or being replayed — plus the ones a round
-// syncs inline right now. 0 when the space was never loaded this
-// session. Consumed, with ParkedTreeCount, by the SDK's close-time
-// watermark gate: a tree fetched and not yet replayed when Close comes
-// is in storage but not in the projection, and only the boot replay
-// brings it back.
+// syncs inline right now. 0 when the space is not loaded.
 func (a *App) SyncingTreeCount(spaceId string) int {
 	a.syncersMu.Lock()
 	ts := a.syncers[spaceId]

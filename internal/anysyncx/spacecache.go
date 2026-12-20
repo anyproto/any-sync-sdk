@@ -38,8 +38,8 @@ const (
 
 // SpaceHandle is the handle returned by App.GetSpace. Callers operate
 // on it for the duration of a logical operation; the underlying
-// commonspace.Space is reachable via Inner. The cache TTL releases
-// idle spaces in the background — callers don't refcount manually.
+// commonspace.Space is reachable via Inner. A loaded space stays loaded
+// until it is evicted, offloaded or the App closes.
 type SpaceHandle interface {
 	Id() string
 	Inner() commonspace.Space

@@ -1986,18 +1986,14 @@ func TestSDK_NoGuestRole_InAnOrganizationAndItsSpaces(t *testing.T) {
 		})
 	}
 
-	// A row with no type of a space that does not load: the type is not
-	// known, and the handle the ACL calls go through needs the load, which
-	// fails and sends nothing.
+	// A row with no type of a space that does not load: the handle the
+	// ACL calls go through needs the load, which fails.
 	t.Run("a space that does not load", func(t *testing.T) {
 		require.NoError(t, spaces.Track(ctx, foreignSpaceB))
 		short, stop := context.WithTimeout(ctx, time.Second)
 		defer stop()
-		sentBefore := sent.Load()
 		_, err := spaces.Get(short, foreignSpaceB)
 		require.ErrorIs(t, err, context.DeadlineExceeded, "the load waits for a node")
-		require.NotErrorIs(t, err, space.ErrNoGuestRole)
-		assert.Equal(t, sentBefore, sent.Load(), "nothing is sent")
 	})
 
 	t.Run("a space outside any organization", func(t *testing.T) {

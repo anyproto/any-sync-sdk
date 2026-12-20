@@ -1296,6 +1296,9 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	if err != nil {
 		return nil, err
 	}
+	if created {
+		s.spaceBorn(spaceId)
+	}
 	// A space that was already loaded skipped the section.
 	if err := s.ensureDerivedRow(ctx, spaceId, req); err != nil {
 		return nil, err
@@ -1305,9 +1308,6 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 		return nil, err
 	}
 	a.goSeed()
-	if created {
-		s.spaceBorn(spaceId)
-	}
 	return newSpace(spaceId, s.app, s.tsp, a.store, s), nil
 }
 

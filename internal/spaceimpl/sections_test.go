@@ -66,6 +66,35 @@ func TestSections_OneToOneReAddWaitsForAHeldOffload(t *testing.T) {
 	e.requireLiveSpace(t, r.v)
 }
 
+// TestSections_OffloadDropsTheTechSpaceStateBeforeAReAdd checks that the
+// offload of a deleted 1-1 prunes its identity sighting inside its
+// section: OneToOne of the same peer waits for it, and the 1-1 it builds
+// again keeps the sighting it records.
+func TestSections_OffloadDropsTheTechSpaceStateBeforeAReAdd(t *testing.T) {
+	e := newLifecycleEnv(t, "1-1-offload-tech-state")
+	peerId, sp, _ := e.loadedOneToOne(t)
+	id := sp.Id()
+	sighted := func() bool {
+		rec, ok := e.s.tsp.GetIdentity(e.ctx, peerId)
+		return ok && slices.Contains(rec.SpaceIds, id)
+	}
+	require.Eventually(t, sighted, lifecycleTimeout, 5*time.Millisecond, "the 1-1 records its sighting")
+
+	ctx := newStallCtx(e.ctx, "techspace.(*Service).RemoveSpaceFromIdentities")
+	defer ctx.release()
+	deleted := goErr(func() error { return e.s.Delete(ctx, id) })
+	recv(t, ctx.stalled, "the offload's identities prune")
+	readded := goCall(func() (space.Space, error) { return e.s.OneToOne(e.ctx, peerId) })
+	requireWaiting(t, "OneToOne waits for the offload's section", frameOneToOne, frameWaitHeld)
+	ctx.release()
+
+	require.NoError(t, recv(t, deleted, "Delete"))
+	r := recv(t, readded, "OneToOne")
+	require.NoError(t, r.err)
+	e.requireLiveSpace(t, r.v)
+	assert.Eventually(t, sighted, lifecycleTimeout, 5*time.Millisecond, "the 1-1 built again keeps its sighting")
+}
+
 // A 1-1 deleted and added again at once, while the deletion reconciler
 // runs its passes back to back, ends Active, loaded and stored each time,
 // and a later pass that listed the row as deleted leaves it so.

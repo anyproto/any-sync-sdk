@@ -56,9 +56,12 @@ type switchHooks struct {
 }
 
 func (h *switchHooks) Admit(context.Context, string) error {
+	// The verdict is read first: a caller that waits for the count sees
+	// the verdict of that call already taken.
+	verdict := h.verdict.Load()
 	h.calls.Add(1)
-	if err := h.verdict.Load(); err != nil {
-		return *err
+	if verdict != nil {
+		return *verdict
 	}
 	return nil
 }
@@ -464,5 +467,5 @@ func TestSpacePush_Admission(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Equal(t, []string{sp.id, unadvertised.id, sp.id, sp.id}, asked, "the push and its load each ask")
+	assert.Equal(t, []string{sp.id, unadvertised.id, sp.id, sp.id, sp.id}, asked, "the push, its section and its load each ask")
 }

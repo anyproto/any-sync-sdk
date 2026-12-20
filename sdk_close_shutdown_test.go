@@ -2,6 +2,7 @@ package anysyncsdk
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage/innerstorage"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -164,6 +166,58 @@ func TestClose_StopLoads(t *testing.T) {
 		require.NoError(t, recvBefore(t, first, closeBound, "the held round"))
 		c.requireLoadedClosed(t, ctx)
 	})
+}
+
+// TestClose_EndsReadSyncLoad checks that Close cancels a space load a
+// read-frontier merge started, so a held load does not keep Close waiting
+// for the merge's load timeout.
+func TestClose_EndsReadSyncLoad(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	sdk, closeSDK := openOffline(t, ctx, t.TempDir())
+	waitBoot(t, ctx, sdk)
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "cold"})
+	require.NoError(t, err)
+	require.NoError(t, sdk.Spaces().Evict(ctx, sp.Id()))
+	require.False(t, resident(sdk, sp.Id()))
+	g := holdAdmission(t, sdk, sp.Id())
+
+	sdk.readSync.OnKeyValues(
+		func(innerstorage.KeyValue) ([]byte, error) { return []byte(`{"h":["c1"]}`), nil },
+		[]innerstorage.KeyValue{{Key: "read/" + sp.Id() + "/obj", PeerId: "other-peer"}},
+	)
+	g.waitHeld(t)
+	require.NoError(t, recvBefore(t, goErr(closeSDK), inFlightCloseBound, "Close"))
+}
+
+// TestWatchSpaceIndex_StopWaitsForOnChange checks that stop returns only
+// after a running onChange returned, so no onChange runs past the stop.
+func TestWatchSpaceIndex_StopWaitsForOnChange(t *testing.T) {
+	sdk, ctx := admissionSDK(t, t.TempDir())
+	entered, release := make(chan struct{}), make(chan struct{})
+	markEntered, releaseOnChange := sync.OnceFunc(func() { close(entered) }), sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnChange)
+	var running atomic.Bool
+	stop := watchSpaceIndex(sdk.tsp, func() {
+		running.Store(true)
+		markEntered()
+		<-release
+		running.Store(false)
+	})
+	_, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "watched"})
+	require.NoError(t, err)
+	recvBefore(t, entered, admissionCallTimeout, "onChange")
+
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	assert.Never(t, func() bool { return isClosed(stopped) }, 200*time.Millisecond, 5*time.Millisecond,
+		"stop returns while onChange runs")
+	releaseOnChange()
+	recvBefore(t, stopped, inFlightCloseBound, "stop")
+	assert.False(t, running.Load(), "onChange returned before stop")
 }
 
 // stopCase is a loaded space and a space that is not loaded.
@@ -338,7 +392,7 @@ func (n *holdingNode) endedCalls(t *testing.T) []error {
 	recvBefore(t, done, inFlightCloseBound, "the held requests")
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return append([]error(nil), n.ended...)
+	return slices.Clone(n.ended)
 }
 
 // join connects the node to sdk's peer pool and returns it as a peer.
@@ -426,5 +480,15 @@ func requireStillRunning(t *testing.T, ch <-chan error, what string) {
 	case err := <-ch:
 		require.FailNow(t, what+" returned", "%v", err)
 	default:
+	}
+}
+
+// isClosed reports whether ch is closed.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }

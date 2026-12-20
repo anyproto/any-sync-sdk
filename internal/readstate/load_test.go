@@ -10,6 +10,7 @@ import (
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -166,6 +167,24 @@ func TestWriteTx_NoLoader(t *testing.T) {
 		return err
 	})
 	require.ErrorIs(t, err, ErrSpaceNotResident)
+}
+
+// TestWriteTx_ClosedEngineRefuses checks that a closed engine refuses a
+// write tx with ErrSpaceNotResident without running it, even with its
+// space resident.
+func TestWriteTx_ClosedEngineRefuses(t *testing.T) {
+	f := newColdFixture(t)
+	f.resident.Store(true)
+	close(f.release)
+	f.Close()
+
+	ran := false
+	err := f.WriteTx(ctx, func(context.Context) error {
+		ran = true
+		return nil
+	})
+	require.ErrorIs(t, err, ErrSpaceNotResident)
+	assert.False(t, ran, "the tx body ran")
 }
 
 // Frontier compaction resolves members too. Over the cap with the space

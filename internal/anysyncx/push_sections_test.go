@@ -2,8 +2,10 @@ package anysyncx
 
 import (
 	"context"
+	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
@@ -146,6 +148,59 @@ func TestSpacePush_LeftoverOfAKilledCreateBuildsNothing(t *testing.T) {
 			requireNotLoaded(t, a, sp.id)
 		})
 	}
+}
+
+// TestSpacePush_RefusedInItsSectionBuildsNothing checks that a push
+// admitted before it waits behind a section of its space builds nothing
+// when admission refuses by the time its own section runs: no storage
+// file, nothing loaded.
+func TestSpacePush_RefusedInItsSectionBuildsNothing(t *testing.T) {
+	const peerId = "peer.pusher"
+	a := newOfflineApp(t)
+	hooks := &switchHooks{}
+	a.SetSpaceHooks(hooks)
+	sp := deriveTestSpace(t, a, "test.sections.push.refused", false)
+	a.PeerStore().UpdateLocalPeer(peerId, []string{sp.id})
+	ctx, cancel := context.WithTimeout(peer.CtxWithPeerId(context.Background(), peerId), waitTimeout)
+	defer cancel()
+
+	var pushed <-chan error
+	require.NoError(t, a.WithSpaceClosed(context.Background(), sp.id, func(context.Context) error {
+		pushed = goErr(func() error {
+			_, err := a.sync.SpacePush(ctx, sp.pushRequest())
+			return err
+		})
+		require.Eventually(t, func() bool { return hooks.calls.Load() == 1 }, waitTimeout, time.Millisecond, "the push's admission")
+		// The space is deleted while the push waits for the section.
+		hooks.refuse(errRefused)
+		return nil
+	}))
+	require.ErrorIs(t, recv(t, pushed, "the push"), spacesyncproto.ErrUnexpected)
+	requireNotLoaded(t, a, sp.id)
+	assert.EqualValues(t, 2, hooks.calls.Load(), "the push, then its section")
+}
+
+// TestSpacePush_ZeroByteFileTakesThePayload checks that a push over a
+// 0-byte store file, which holds no space, builds the storage from its
+// payload and loads it.
+func TestSpacePush_ZeroByteFileTakesThePayload(t *testing.T) {
+	const peerId = "peer.pusher"
+	a := newOfflineApp(t)
+	newTestHooks(a, nil)
+	sp := deriveTestSpace(t, a, "test.sections.push.zerobyte", false)
+	require.NoError(t, os.MkdirAll(a.storage.root, 0o755))
+	require.NoError(t, os.WriteFile(a.storage.dbPath(sp.id), nil, 0o600))
+	require.True(t, a.SpaceExists(sp.id))
+	a.PeerStore().UpdateLocalPeer(peerId, []string{sp.id})
+	ctx, cancel := context.WithTimeout(peer.CtxWithPeerId(context.Background(), peerId), waitTimeout)
+	defer cancel()
+
+	_, err := a.sync.SpacePush(ctx, sp.pushRequest())
+	require.NoError(t, err)
+	requireLoaded(t, a, sp.id)
+	h, ok := a.PeekSpace(sp.id)
+	require.True(t, ok)
+	requireSpace(t, h.Inner().Storage(), idsOf(sp.create))
 }
 
 // firstLoadGate admits every load and holds the first one in admission

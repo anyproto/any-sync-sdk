@@ -181,6 +181,8 @@ type testAttachment struct {
 	life   context.Context
 	gets   []string
 	closes int
+	// drains lists the drained flag of each Close.
+	drains []bool
 	// late counts the calls that reached the attachment after its Close.
 	late int
 }
@@ -228,12 +230,13 @@ func (att *testAttachment) Start(ctx, life context.Context) error {
 	return nil
 }
 
-func (att *testAttachment) Close() error {
+func (att *testAttachment) Close(drained bool) error {
 	if att.onClose != nil {
 		att.onClose()
 	}
 	att.mu.Lock()
 	att.closes++
+	att.drains = append(att.drains, drained)
 	att.mu.Unlock()
 	att.h.closed(att)
 	return nil
@@ -243,6 +246,13 @@ func (att *testAttachment) closeCount() int {
 	att.mu.Lock()
 	defer att.mu.Unlock()
 	return att.closes
+}
+
+// closeDrains lists the drained flag of each Close, in order.
+func (att *testAttachment) closeDrains() []bool {
+	att.mu.Lock()
+	defer att.mu.Unlock()
+	return slices.Clone(att.drains)
 }
 
 func (att *testAttachment) lateCalls() int {

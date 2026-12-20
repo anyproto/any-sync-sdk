@@ -1,6 +1,8 @@
 package spaceimpl
 
 import (
+	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -70,6 +72,75 @@ func TestSections_DeriveBornOnce(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, []string{id}, born)
+}
+
+// TestSections_DeriveBornBeforeTheAttachmentLookup checks that the
+// Derive that built the storage reports the space born before it looks
+// the space up again, so a lookup that fails after an evict does not
+// lose the report.
+func TestSections_DeriveBornBeforeTheAttachmentLookup(t *testing.T) {
+	e := newLifecycleEnv(t, "derive-born-evicted")
+	var (
+		mu   sync.Mutex
+		born []string
+	)
+	e.s.SetOnSpaceBorn(func(spaceId string) {
+		mu.Lock()
+		born = append(born, spaceId)
+		mu.Unlock()
+	})
+	bornIds := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(born)
+	}
+	req := space.DeriveRequest{Seed: []byte("test/sections/derive-born-evicted")}
+	id, err := e.s.DeriveId(e.ctx, req)
+	require.NoError(t, err)
+
+	// Derive stalls in its row check after the load, outside the section.
+	base, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	ctx := &outsideStallCtx{stallCtx: newStallCtx(base, "spaceimpl.(*Service).ensureDerivedRow"), outside: "anysyncx.(*App).LoadSeeded"}
+	defer ctx.release()
+	derived := goCall(func() (space.Space, error) { return e.s.Derive(ctx, req) })
+	recv(t, ctx.stalled, "Derive after its load")
+	assert.Equal(t, []string{id}, bornIds(), "born when the load built the storage")
+
+	require.NoError(t, e.s.Evict(e.ctx, id))
+	cancel()
+	ctx.release()
+	r := recv(t, derived, "Derive")
+	require.Error(t, r.err, "the lookup after the evict")
+	assert.Equal(t, []string{id}, bornIds())
+}
+
+// outsideStallCtx is a stallCtx that does not stall while the call runs
+// inside the function outside.
+type outsideStallCtx struct {
+	*stallCtx
+	outside string
+}
+
+func (c *outsideStallCtx) Done() <-chan struct{} {
+	c.stall()
+	return c.Context.Done()
+}
+
+func (c *outsideStallCtx) Err() error {
+	c.stall()
+	return c.Context.Err()
+}
+
+func (c *outsideStallCtx) Value(key any) any {
+	c.stall()
+	return c.Context.Value(key)
+}
+
+func (c *outsideStallCtx) stall() {
+	if !callerIn(c.outside) {
+		c.stallCtx.stall()
+	}
 }
 
 // Derive vouches only inside its section: the load after the section,

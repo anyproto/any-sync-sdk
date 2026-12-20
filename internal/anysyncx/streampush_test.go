@@ -100,7 +100,7 @@ func (*buildAttachment) PullFirst(context.Context) []string           { return n
 func (*buildAttachment) PullFirstTypes() []string                     { return nil }
 func (*buildAttachment) ReleaseTree(string)                           {}
 func (*buildAttachment) Start(context.Context, context.Context) error { return nil }
-func (*buildAttachment) Close() error                                 { return nil }
+func (*buildAttachment) Close(bool) error                             { return nil }
 
 func newOfflineAppWith(t *testing.T, p *testSeedProvider) *App {
 	t.Helper()

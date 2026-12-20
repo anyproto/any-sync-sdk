@@ -136,7 +136,7 @@ func newFixtureWith(t *testing.T, resolve readstate.Resolver, load readstate.Loa
 	require.NoError(t, eng.Open(ctx))
 	kv := newFakeKV()
 	svc := New(
-		func(spaceId string) *readstate.Engine {
+		func(_ context.Context, spaceId string) *readstate.Engine {
 			if spaceId == testSpace {
 				return eng
 			}
@@ -549,11 +549,11 @@ func TestPublishGate_DropsWhenUntracked(t *testing.T) {
 	var live atomic.Bool
 	live.Store(true)
 	orig := f.Service.engineFor
-	f.Service.engineFor = func(spaceId string) *readstate.Engine {
+	f.Service.engineFor = func(ctx context.Context, spaceId string) *readstate.Engine {
 		if !live.Load() {
 			return nil
 		}
-		return orig(spaceId)
+		return orig(ctx, spaceId)
 	}
 
 	live.Store(false)
@@ -571,10 +571,10 @@ func TestReconcile_DoesNotHoldKVMutexDuringEngineFor(t *testing.T) {
 		frontierKV(kvKey(testSpace, testObj), "peer-other", []string{"c1"}),
 	}
 	orig := f.Service.engineFor
-	f.Service.engineFor = func(spaceId string) *readstate.Engine {
+	f.Service.engineFor = func(ctx context.Context, spaceId string) *readstate.Engine {
 		// Acquires f.kv.mu: would deadlock if Iterate still held f.kv.mu.
 		require.NoError(t, f.kv.Set(ctx, kvKey("probe", "o1"), []byte(`{"heads":[]}`)))
-		return orig(spaceId)
+		return orig(ctx, spaceId)
 	}
 
 	done := make(chan error, 1)
@@ -585,4 +585,69 @@ func TestReconcile_DoesNotHoldKVMutexDuringEngineFor(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "ReconcileAll deadlocked holding KV store mutex across engineFor")
 	}
+}
+
+// TestClose_EndsEngineLookupOfAMerge checks that a merge looks its engine
+// up under the worker's ctx, so Close ends a lookup that waits on a space
+// load.
+func TestClose_EndsEngineLookupOfAMerge(t *testing.T) {
+	entered := make(chan struct{})
+	lookupErr := make(chan error, 1)
+	giveUp := make(chan struct{})
+	t.Cleanup(func() { close(giveUp) })
+	svc := New(func(ctx context.Context, spaceId string) *readstate.Engine {
+		close(entered)
+		select {
+		case <-ctx.Done():
+		case <-giveUp:
+		}
+		lookupErr <- ctx.Err()
+		return nil
+	}, nil, selfPeer)
+	svc.OnKeyValues(plainDecryptor, []innerstorage.KeyValue{
+		frontierKV(kvKey(testSpace, testObj), "peer-other", []string{"c1"}),
+	})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the merge did not look its engine up")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		svc.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Close waits for the engine lookup")
+	}
+	assert.ErrorIs(t, <-lookupErr, context.Canceled)
+}
+
+// TestMark_LookupCutOffByCtxReturnsCtxError checks that a mark whose
+// engine lookup found nothing because its ctx ended returns the ctx
+// error, not ErrUntracked; with a live ctx the space is untracked.
+func TestMark_LookupCutOffByCtxReturnsCtxError(t *testing.T) {
+	// The lookup waits on a space load that never ends before the ctx.
+	svc := New(func(ctx context.Context, _ string) *readstate.Engine {
+		<-ctx.Done()
+		return nil
+	}, nil, selfPeer)
+	t.Cleanup(svc.Close)
+	cut, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err := svc.MarkRead(cut, testSpace, testObj, []string{"c1"})
+	assert.ErrorIs(t, err, context.Canceled, "MarkRead")
+	_, err = svc.MarkReadUpTo(cut, testSpace, testObj, "")
+	assert.ErrorIs(t, err, context.Canceled, "MarkReadUpTo")
+
+	untracked := New(func(context.Context, string) *readstate.Engine { return nil }, nil, selfPeer)
+	t.Cleanup(untracked.Close)
+	_, err = untracked.MarkRead(ctx, testSpace, testObj, []string{"c1"})
+	assert.ErrorIs(t, err, ErrUntracked, "MarkRead")
+	_, err = untracked.MarkReadUpTo(ctx, testSpace, testObj, "")
+	assert.ErrorIs(t, err, ErrUntracked, "MarkReadUpTo")
 }

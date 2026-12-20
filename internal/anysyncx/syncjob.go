@@ -1,6 +1,7 @@
 package anysyncx
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync"
@@ -206,7 +207,7 @@ func (j *syncJob) add(p peer.Peer, existing, missing, parked []string) []*syncIt
 	for _, it := range j.items {
 		out = append(out, it)
 	}
-	slices.SortFunc(out, func(a, b *syncItem) int { return int(a.seq - b.seq) })
+	slices.SortFunc(out, func(a, b *syncItem) int { return cmp.Compare(a.seq, b.seq) })
 	if len(out) == 0 || j.closed {
 		return out
 	}
@@ -430,7 +431,7 @@ func (j *syncJob) take(pick func(*syncItem) bool) []*syncItem {
 			out = append(out, it)
 		}
 	}
-	slices.SortFunc(out, func(a, b *syncItem) int { return int(a.seq - b.seq) })
+	slices.SortFunc(out, func(a, b *syncItem) int { return cmp.Compare(a.seq, b.seq) })
 	return out
 }
 

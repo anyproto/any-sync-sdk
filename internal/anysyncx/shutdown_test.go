@@ -141,6 +141,48 @@ func requireCloseDelayedBySeal(t *testing.T, a *App, id string) {
 	requireGone(t, a, id)
 }
 
+// TestSpaceRuntime_CloseReportsDrain checks that a runtime close tells
+// its attachment whether the calls inside drained: true with no call
+// inside, false when the seal gave up waiting for one.
+func TestSpaceRuntime_CloseReportsDrain(t *testing.T) {
+	setVar(t, &sealTimeout, shutdownWait)
+	ctx := context.Background()
+	a := newOfflineApp(t)
+	hooks := newTestHooks(a, nil)
+
+	idle := deriveTestSpace(t, a, "test.shutdown.drain.idle", true)
+	_, err := idle.load(ctx, a)
+	require.NoError(t, err)
+	require.NoError(t, a.EvictSpace(ctx, idle.id))
+
+	busy := deriveTestSpace(t, a, "test.shutdown.drain.busy", true)
+	_, err = busy.load(ctx, a)
+	require.NoError(t, err)
+	inCall := make(chan struct{})
+	release := make(chan struct{})
+	releaseCall := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseCall)
+	held := make(chan bool, 1)
+	go func() {
+		ok, _ := a.WithSpaceOpen(ctx, busy.id, func() error {
+			close(inCall)
+			<-release
+			return nil
+		})
+		held <- ok
+	}()
+	recv(t, inCall, "the call inside the space")
+	requireCloseDelayedBySeal(t, a, busy.id)
+	releaseCall()
+	assert.True(t, recv(t, held, "the call"))
+
+	for id, want := range map[string][]bool{idle.id: {true}, busy.id: {false}} {
+		atts := hooks.attachments(id)
+		require.Len(t, atts, 1)
+		assert.Equal(t, want, atts[0].closeDrains(), id)
+	}
+}
+
 // CloseSpaces gives a load that ignores its ctx loadCancelWait and
 // returns with no error for it, the loaded spaces closed. The load,
 // once it ends during the shutdown (sync jobs closed, loads refused),

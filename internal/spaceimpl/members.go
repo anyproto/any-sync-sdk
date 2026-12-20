@@ -15,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
+	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -60,6 +61,10 @@ func newMembersAPI(s *spaceImpl) *membersAPI { return &membersAPI{s: s} }
 // on first call. Per-space; named "<spaceId>_members" via the SDK
 // shared db. Never blocks the watcher lock.
 func (m *membersAPI) collection(ctx context.Context) (anystore.Collection, error) {
+	// A handle kept across an offload does not create the collection again.
+	if m.s.store.Closed() {
+		return nil, spaceobjects.ErrStoreClosed
+	}
 	m.collOnce.Do(func() {
 		collName := m.s.id + "_" + MembersCollection
 		coll, err := m.s.parent.db.Collection(ctx, collName)

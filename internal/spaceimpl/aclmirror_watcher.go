@@ -132,14 +132,15 @@ func (w *aclMirrorWatcher) stop() {
 	w.stopOnce.Do(func() {
 		w.cancel()
 		close(w.stopCh)
-		w.retryMu.Lock()
-		if w.retryTimer != nil {
-			w.retryTimer.Stop()
-			w.retryTimer = nil
-		}
-		w.retryMu.Unlock()
 	})
 	w.wg.Wait()
+	// After the loop: its last pass may have armed a retry.
+	w.retryMu.Lock()
+	if w.retryTimer != nil {
+		w.retryTimer.Stop()
+		w.retryTimer = nil
+	}
+	w.retryMu.Unlock()
 }
 
 func (w *aclMirrorWatcher) loop() {

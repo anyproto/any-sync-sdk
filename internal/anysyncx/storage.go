@@ -368,7 +368,21 @@ func (s *storageProvider) acquire(ctx context.Context, id string, create bool, o
 }
 
 func (s *storageProvider) openEntry(ctx context.Context, e *storeEntry, open func() (anystorev1.DB, spacestorage.SpaceStorage, error)) (spacestorage.SpaceStorage, error) {
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		// open panicked: the id is free for the next open and for closeAll
+		s.mu.Lock()
+		pending := e.pending
+		e.pending = nil
+		delete(s.stores, e.id)
+		s.mu.Unlock()
+		close(pending)
+	}()
 	db, st, err := open()
+	finished = true
 	s.mu.Lock()
 	pending := e.pending
 	e.pending = nil
@@ -434,6 +448,13 @@ func (s *storageProvider) SpaceExists(id string) bool {
 	return err == nil
 }
 
+// hasStore reports a store file with content: an empty one holds no
+// space and an open treats it as missing.
+func (s *storageProvider) hasStore(id string) bool {
+	fi, err := os.Stat(s.dbPath(id))
+	return err == nil && fi.Size() != 0
+}
+
 // read runs fn on the space's store, opened for the call.
 func (s *storageProvider) read(ctx context.Context, id string, fn func(spacestorage.SpaceStorage) error) error {
 	st, err := s.WaitSpaceStorage(ctx, id)
@@ -448,7 +469,7 @@ func (s *storageProvider) read(ctx context.Context, id string, fn func(spacestor
 // The caller holds the space's cache entry in an exclusive section, so no
 // load opens the store meanwhile.
 func (s *storageProvider) seed(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload) (created bool, err error) {
-	if fi, statErr := os.Stat(s.dbPath(payload.SpaceHeaderWithId.Id)); statErr == nil && fi.Size() != 0 {
+	if s.hasStore(payload.SpaceHeaderWithId.Id) {
 		return false, nil
 	}
 	st, err := s.CreateSpaceStorage(ctx, payload)
@@ -521,13 +542,14 @@ func (s *storageProvider) closeAll() {
 	s.closeCancel()
 
 	for _, e := range entries {
+		// An open or a last release of the entry in flight ends first.
 		s.mu.Lock()
-		pending := e.pending
-		s.mu.Unlock()
-		if pending != nil {
+		for e.pending != nil {
+			pending := e.pending
+			s.mu.Unlock()
 			<-pending
+			s.mu.Lock()
 		}
-		s.mu.Lock()
 		if e.dbClosed || e.db == nil {
 			s.mu.Unlock()
 			continue

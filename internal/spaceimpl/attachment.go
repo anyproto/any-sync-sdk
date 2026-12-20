@@ -300,8 +300,10 @@ func (a *spaceAttachment) endPublish() {
 
 // Close joins the watchers and the background writes, closes the Store
 // and, on SDK close, saves the catch-up watermark. The commonspace is
-// closed and no callback is inside the Store.
-func (a *spaceAttachment) Close() error {
+// closed. A close that is not drained can have a gated call inside the
+// Store and saves no watermark: the boot replay covers what that call
+// stored.
+func (a *spaceAttachment) Close(drained bool) error {
 	a.mu.Lock()
 	a.closed = true
 	watchers := a.watchers
@@ -312,7 +314,9 @@ func (a *spaceAttachment) Close() error {
 	}
 	a.seeds.Wait()
 	err := a.store.Close()
-	a.s.saveWatermark(a)
+	if drained {
+		a.s.saveWatermark(a)
+	}
 	return err
 }
 

@@ -296,6 +296,10 @@ func (s *spaceImpl) WaitIndexSynced(ctx context.Context) error {
 	}
 	backoff := time.Second
 	for {
+		// A handle kept across an evict never sees the tree arrive.
+		if s.store.Closed() {
+			return fmt.Errorf("spaceimpl: WaitIndexSynced %s: %w", s.id, spaceobjects.ErrStoreClosed)
+		}
 		roundStart := time.Now()
 		serr := s.app.SyncHeads(ctx, s.id)
 		if serr != nil {

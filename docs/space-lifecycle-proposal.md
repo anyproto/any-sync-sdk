@@ -187,8 +187,9 @@ references. After step 3 it runs the close sequence.
    registration, then the commonspace. This releases the commonspace's own
    storage reference; the runtime's second one keeps the file open.
 4. Close the attachment: watchers and the seeding goroutine (joined), then
-   the Store. On SDK close it then saves the catch-up watermark when the
-   space is caught up and its parked set and gap set are empty.
+   the Store. On SDK close it then saves the catch-up watermark when
+   step 2 saw every callback leave, the space is caught up and its
+   parked set and gap set are empty.
 5. Release the runtime's storage reference.
 
 `GetSpace` and `PickSpace` return a published runtime from the callback
@@ -302,9 +303,10 @@ seeded, so a file left by a killed first boot is built again locally.
 
 A `spaceImpl` handle keeps the Store of the runtime it came from: after
 that runtime closed a call on the Store fails, a members watcher stays
-stopped, and the calls that resolve the commonspace (`Members().List`,
-`SyncHeads`, `TreeHeads`) load the space again. A new `Get` returns a live
-handle or `ErrSpaceDeleted`.
+stopped, a members query and `WaitIndexSynced` fail, and every other call
+that resolves the commonspace loads the space again: the ACL calls, the
+write and ownership checks, `Objects().Delete`, payload keys, `SyncHeads`,
+`TreeHeads`. A new `Get` returns a live handle or `ErrSpaceDeleted`.
 
 ### Shutdown
 
@@ -360,7 +362,7 @@ own model.
 `Space.Close`. Closing must cancel and await them. This bounds runtime
 close; safety does not depend on it, because `Store.Close` waits for a
 running handler on the tree lock. A handler that outlives `Space.Close`
-could store a change after the watermark is saved.
+could store a change before the watermark is read, without applying it.
 
 What these do not fix: a Store built outside the cache entry, callbacks
 that load, admission, shutdown order. Those are SDK composition; the

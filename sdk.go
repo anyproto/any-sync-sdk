@@ -471,8 +471,8 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 				return tsp.Get(context.Background(), spaceId)
 			},
 			app.SpaceExists,
-			func(spaceId string) *readstate.Engine {
-				ctx, cancel := context.WithTimeout(context.Background(), readSyncLoadTimeout)
+			func(ctx context.Context, spaceId string) *readstate.Engine {
+				ctx, cancel := context.WithTimeout(ctx, readSyncLoadTimeout)
 				defer cancel()
 				st, err := spaces.StoreFor(ctx, spaceId)
 				if err != nil {
@@ -762,6 +762,10 @@ func (s *SDK) bootstrap(ctx context.Context) {
 			// watermark.
 			s.markCaughtUp(rec.Id)
 		}
+		// The space was evicted or offloaded under the catch-up.
+		if st.Closed() {
+			continue
+		}
 		// Backstop the sdk.db-rebuild deletion gap: purge any local row for
 		// an object any-sync has flipped to Deleted (and stamp the consumer
 		// deletion feed). Best-effort; runs after Run so it also cleans
@@ -844,12 +848,12 @@ func readSyncEngineFor(
 	storageExists func(spaceId string) bool,
 	engineOf readsync.EngineFor,
 ) readsync.EngineFor {
-	return func(spaceId string) *readstate.Engine {
+	return func(ctx context.Context, spaceId string) *readstate.Engine {
 		rec, ok := rowFor(spaceId)
 		if !ok || rec.IsDeleted() || spaceimpl.MaterializeBlock(rec) != nil || !storageExists(spaceId) {
 			return nil
 		}
-		return engineOf(spaceId)
+		return engineOf(ctx, spaceId)
 	}
 }
 
@@ -870,8 +874,9 @@ func watchSpaceIndex(tsp *techspace.Service, onChange func()) (stop func()) {
 	if err != nil || sub == nil {
 		return func() {}
 	}
-	stopCh := make(chan struct{})
+	stopCh, done := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(done)
 		mb := sub.Events()
 		for {
 			select {
@@ -891,6 +896,8 @@ func watchSpaceIndex(tsp *techspace.Service, onChange func()) (stop func()) {
 			_ = sub.Close()
 			close(stopCh)
 		})
+		// No onChange runs past the stop.
+		<-done
 	}
 }
 

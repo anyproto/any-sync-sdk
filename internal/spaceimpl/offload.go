@@ -69,26 +69,29 @@ func (s *Service) offload(ctx context.Context, spaceId string, onlyDeleted bool)
 			return nil
 		}
 	}
-	// 1–6. In an exclusive section of the space: its runtime closes and
-	// no load starts until the sweep, the file cleanup and the storage
-	// removal are over. A Store is built only by a load.
+	// In an exclusive section of the space: its runtime closes and no
+	// load or re-add starts until the sweep, the file cleanup, the
+	// storage removal and the tech-space cleanup are over. A Store is
+	// built only by a load.
 	var (
 		swept      bool
 		offloadErr error
 	)
-	section := func(ctx context.Context) error {
+	section := func(sectionCtx context.Context) error {
+		keepValues := false
 		if onlyDeleted {
-			// No load or re-add runs between this read and the sweep.
-			rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+			rec, ok, err := s.tsp.Lookup(sectionCtx, spaceId)
 			if err != nil {
 				return fmt.Errorf("read row: %w", err)
 			}
 			if ok && !rec.IsDeleted() {
 				return nil
 			}
+			keepValues = ok && rec.Rejoinable() && rec.OwnRole != space.PermissionOwner
 		}
 		swept = true
-		offloadErr = s.offloadSpaceStorage(ctx, spaceId)
+		offloadErr = s.offloadSpaceStorage(sectionCtx, spaceId)
+		s.dropTechSpaceState(s.cleanupCtx(ctx), spaceId, keepValues)
 		return nil
 	}
 	if err := s.withSpaceClosed(ctx, spaceId, section); err != nil {
@@ -98,34 +101,28 @@ func (s *Service) offload(ctx context.Context, spaceId string, onlyDeleted bool)
 	if !swept {
 		return nil
 	}
-	cleanupCtx := s.cleanupCtx(ctx)
+	return offloadErr
+}
 
-	if s.tsp != nil {
-		keepValues := false
-		if onlyDeleted {
-			rec, ok, err := s.tsp.Lookup(cleanupCtx, spaceId)
-			if err != nil || ok && !rec.IsDeleted() {
-				// Joined again while this ran: the tech-space state is live.
-				return offloadErr
-			}
-			keepValues = ok && rec.Rejoinable() && rec.OwnRole != space.PermissionOwner
-		}
-		// 7. Drop the account-values carrier tree in tech space. A space the
-		// account can join again keeps it: dropped, the values come back
-		// only after a restart.
-		if !keepValues {
-			if err := s.tsp.DropAccountValues(cleanupCtx, spaceId); err != nil {
-				offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
-			}
-		}
-
-		// 8. Prune this space from the identities directory so spaceIds keeps
-		// reflecting live memberships.
-		if err := s.tsp.RemoveSpaceFromIdentities(cleanupCtx, spaceId); err != nil {
-			offloadLog.Debug("prune identities", zap.String("spaceId", spaceId), zap.Error(err))
+// dropTechSpaceState removes what the tech space keeps for an offloaded
+// space.
+func (s *Service) dropTechSpaceState(ctx context.Context, spaceId string, keepValues bool) {
+	if s.tsp == nil {
+		return
+	}
+	// Drop the account-values carrier tree in tech space. A space the
+	// account can join again keeps it: dropped, the values come back
+	// only after a restart.
+	if !keepValues {
+		if err := s.tsp.DropAccountValues(ctx, spaceId); err != nil {
+			offloadLog.Debug("drop account values", zap.String("spaceId", spaceId), zap.Error(err))
 		}
 	}
-	return offloadErr
+	// Prune this space from the identities directory so spaceIds keeps
+	// reflecting live memberships.
+	if err := s.tsp.RemoveSpaceFromIdentities(ctx, spaceId); err != nil {
+		offloadLog.Debug("prune identities", zap.String("spaceId", spaceId), zap.Error(err))
+	}
 }
 
 // Evict closes a space's runtime without deleting anything: the

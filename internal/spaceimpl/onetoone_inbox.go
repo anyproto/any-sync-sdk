@@ -128,13 +128,15 @@ func (s *Service) inboxReplayGuard(ctx context.Context) error {
 // before the tech space / db are torn down.
 func (s *Service) stopOneToOneInbox() {
 	s.app.OnInboxMessage(nil)
+	// The notifier's worker starts invite handlers: it stops before they
+	// are joined.
+	if s.inboxNotifier != nil {
+		s.inboxNotifier.Close()
+	}
 	if s.inviteCancel != nil {
 		s.inviteCancel()
 	}
 	s.inviteWG.Wait()
-	if s.inboxNotifier != nil {
-		s.inboxNotifier.Close()
-	}
 }
 
 // handleInboxMessage is the notifier's dispatch callback, fanning out by

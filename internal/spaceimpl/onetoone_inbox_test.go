@@ -4,10 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/inbox"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -232,4 +240,92 @@ func TestMapStatus_InvitePendingDeclined(t *testing.T) {
 	// Synced pending beats an unrelated device-local value.
 	assert.Equal(t, space.StatusInvitePending,
 		mapStatus(reg, joiningLocalStatus, techspace.InvitePendingRemoteStatus), "pending wins over stale local joining")
+}
+
+// TestStopOneToOneInbox_JoinsTheInviteWorkOfADispatch checks that the
+// inbox stop returns only after the invite work started by a message
+// the notifier was dispatching has ended.
+func TestStopOneToOneInbox_JoinsTheInviteWorkOfADispatch(t *testing.T) {
+	s, ctx, _ := newAdmissionService(t, "inbox-stop")
+	me := s.app.AccountKeys().SignKey
+	sender, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	body, err := encodeRegularInviteBody(regularInviteBody{SpaceId: "bafyreiinboxstop.1", Name: "Invited"})
+	require.NoError(t, err)
+	msg := regularInviteMessage(t, sender, me.GetPublic(), body)
+
+	// The dispatch is past its cancellation checks: it stalls in its row
+	// write and sees no end of the notifier's ctx. The invite work it
+	// starts stalls on its first tech-space call.
+	dispatch := newStallCtx(ctx, "techspace.(*Service).Add")
+	defer dispatch.release()
+	inviteBase, inviteCancel := context.WithCancel(ctx)
+	invite := newStallCtx(inviteBase, "spaceimpl.(*Service).resolveInviteSenderProfile")
+	defer invite.release()
+	s.inviteCtx, s.inviteCancel = invite, inviteCancel
+	var fetched atomic.Bool
+	s.inboxNotifier = inbox.New(inbox.Deps{
+		Fetch: func(context.Context, string) ([]*coordinatorproto.InboxMessage, bool, error) {
+			if fetched.Swap(true) {
+				return nil, false, nil
+			}
+			return []*coordinatorproto.InboxMessage{msg}, false, nil
+		},
+		MyKey:      me,
+		Handle:     func(_ context.Context, m inbox.Message) error { return s.handleInboxMessage(dispatch, m) },
+		LoadCursor: func(context.Context) (string, error) { return "", nil },
+		SaveCursor: func(context.Context, string) error { return nil },
+	})
+	s.inboxNotifier.Run(ctx)
+	recv(t, dispatch.stalled, "the dispatch")
+
+	stopped := goErr(func() error {
+		s.stopOneToOneInbox()
+		return nil
+	})
+	requireWaiting(t, "the stop waits for the notifier", "spaceimpl.(*Service).stopOneToOneInbox(", "inbox.(*Notifier).Close(")
+	dispatch.release()
+	recv(t, invite.stalled, "the invite work")
+
+	// The stop either returned or waits for the invite work.
+	var returned atomic.Bool
+	require.Eventually(t, func() bool {
+		select {
+		case <-stopped:
+			returned.Store(true)
+			return true
+		default:
+		}
+		return slices.ContainsFunc(goroutineStacks(), func(g string) bool {
+			return strings.Contains(g, "spaceimpl.(*Service).stopOneToOneInbox(") &&
+				strings.Contains(g, "sync.(*WaitGroup).Wait(") &&
+				!strings.Contains(g, "inbox.(*Notifier).Close(")
+		})
+	}, lifecycleTimeout, time.Millisecond)
+	assert.False(t, returned.Load(), "the stop returned with the invite work running")
+	invite.release()
+	if !returned.Load() {
+		require.NoError(t, recv(t, stopped, "the stop"))
+	}
+}
+
+// regularInviteMessage is a direct-add invite from sender to receiver,
+// encrypted and signed as the coordinator inbox carries it.
+func regularInviteMessage(t *testing.T, sender crypto.PrivKey, receiver crypto.PubKey, body []byte) *coordinatorproto.InboxMessage {
+	t.Helper()
+	ciphertext, err := receiver.Encrypt(body)
+	require.NoError(t, err)
+	sig, err := sender.Sign(ciphertext)
+	require.NoError(t, err)
+	return &coordinatorproto.InboxMessage{
+		Id: "inbox-msg-1",
+		Packet: &coordinatorproto.InboxPacket{
+			SenderIdentity: sender.GetPublic().Account(),
+			Payload: &coordinatorproto.InboxPayload{
+				PayloadType: coordinatorproto.InboxPayloadType_InboxPayloadRegularInvite,
+				Body:        ciphertext,
+			},
+			SenderSignature: sig,
+		},
+	}
 }

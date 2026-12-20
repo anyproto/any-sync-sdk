@@ -44,8 +44,8 @@ import (
 // Run executes one catch-up pass for store's space. Best-effort by design:
 // per-tree load failures are tolerated (caller logs), and the space
 // watermark is advanced as long as the head-store snapshot read and
-// iteration succeed. Steady-state restart with no missed changes costs two
-// point reads and returns.
+// iteration succeed and the store stays open. Steady-state restart with no
+// missed changes costs two point reads and returns.
 func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
 	if store == nil {
 		return errors.New("spacesync: nil store")
@@ -100,6 +100,9 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if store.Closed() {
+			break
+		}
 		// Selective mode: skip-marked trees exist only as heads-only
 		// stubs — there is nothing to restore, and Get would fire a
 		// pointless remote probe.
@@ -125,6 +128,11 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 			store.Release(id)
 			store.Drop(id)
 		}
+	}
+	// A store that closed under the pass restored nothing more: the
+	// watermark stays and the next boot replays.
+	if store.Closed() {
+		return fmt.Errorf("spacesync: %s: %w", spaceId, spaceobjects.ErrStoreClosed)
 	}
 
 	if err := crdt.PersistSpaceMaxAddSeq(ctx, metaColl, spaceId, snapshot); err != nil {

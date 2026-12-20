@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -112,6 +113,13 @@ func (h *spaceSyncHandler) runtime(spaceId string) *spaceRuntime {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.runtimes[spaceId]
+}
+
+// runtimeIds snapshots the ids of the runtimes in any state.
+func (h *spaceSyncHandler) runtimeIds() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return slices.Collect(maps.Keys(h.runtimes))
 }
 
 // publishedRuntimes snapshots the runtimes that serve calls.
@@ -361,7 +369,7 @@ func (h *spaceSyncHandler) SpacePush(ctx context.Context, req *spacesyncproto.Sp
 		return nil, err
 	}
 	// A stored space needs no push: the peer's payload is not used.
-	if app.SpaceExists(spaceId) {
+	if app.storage.hasStore(spaceId) {
 		if _, err := app.GetSpace(ctx, spaceId); err != nil {
 			streamLog.Warn("space push: load", zap.String("spaceId", spaceId), zap.Error(err))
 			return nil, spacesyncproto.ErrUnexpected
@@ -375,12 +383,22 @@ func (h *spaceSyncHandler) SpacePush(ctx context.Context, req *spacesyncproto.Sp
 		return nil, spacesyncproto.ErrUnexpected
 	}
 	// The storage is built from the push before the load: a pull of the
-	// space in flight is cancelled, a loaded space is left alone.
-	seed := SpaceSeed{Payload: spacestorage.SpaceStorageCreatePayload{
-		AclWithId:           &consensusproto.RawRecordWithId{Payload: req.Payload.AclPayload, Id: req.Payload.AclPayloadId},
-		SpaceHeaderWithId:   req.Payload.SpaceHeader,
-		SpaceSettingsWithId: &treechangeproto.RawTreeChangeWithId{RawChange: req.Payload.SpaceSettingsPayload, Id: req.Payload.SpaceSettingsPayloadId},
-	}}
+	// space in flight is cancelled, a loaded space is left alone. A space
+	// refused since the check above gets no storage.
+	seed := SpaceSeed{
+		Payload: spacestorage.SpaceStorageCreatePayload{
+			AclWithId:           &consensusproto.RawRecordWithId{Payload: req.Payload.AclPayload, Id: req.Payload.AclPayloadId},
+			SpaceHeaderWithId:   req.Payload.SpaceHeader,
+			SpaceSettingsWithId: &treechangeproto.RawTreeChangeWithId{RawChange: req.Payload.SpaceSettingsPayload, Id: req.Payload.SpaceSettingsPayloadId},
+		},
+		Prepare: func(ctx context.Context, build func() (bool, error)) error {
+			if err := app.admit(ctx, spaceId); err != nil {
+				return err
+			}
+			_, err := build()
+			return err
+		},
+	}
 	if _, _, err := app.LoadSeeded(ctx, seed); err != nil {
 		streamLog.Warn("space push: load", zap.String("spaceId", spaceId), zap.Error(err))
 		return nil, spacesyncproto.ErrUnexpected

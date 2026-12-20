@@ -177,6 +177,60 @@ func TestTryClose_ReleasesCollectionHandles(t *testing.T) {
 	assert.Equal(t, 1, onCloseCalls)
 }
 
+// TestClose_ChangeStoredBeforeTreeCloseMarksGap checks that a change the
+// sync tree stores after the Object closed and before the tree closes,
+// applied by no one, makes the Object report an apply gap on every close
+// path; a deleted Object reports none.
+func TestClose_ChangeStoredBeforeTreeCloseMarksGap(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		deleted bool
+		close   func(t *testing.T, o *Object)
+	}{
+		{name: "Close", close: func(t *testing.T, o *Object) { require.NoError(t, o.Close()) }},
+		{name: "TryClose", close: func(t *testing.T, o *Object) {
+			ok, err := o.TryClose(0)
+			require.NoError(t, err)
+			require.True(t, ok)
+		}},
+		{name: "RetireForRebuild", close: func(t *testing.T, o *Object) {
+			require.NoError(t, o.RetireForRebuild(func() error { return nil }))
+		}},
+		{name: "deleted", deleted: true, close: func(t *testing.T, o *Object) { require.NoError(t, o.Close()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRealFixture(t)
+			ids := f.authorN(2)
+			f.store(ids[0])
+			h := newHooks()
+			cfg := h.config(f.controller())
+			var (
+				o          *Object
+				res        objecttree.AddResult
+				deliverErr error
+			)
+			// OnClose runs after the Object closed and before the tree
+			// closes: an inbound batch waiting on the tree lock lands there.
+			cfg.OnClose = func() { res, deliverErr = f.deliver(o, ids[1]) }
+			o = f.load(cfg)
+			if tc.deleted {
+				o.MarkDeleted()
+			}
+			m := h.mark()
+
+			tc.close(t, o)
+			require.NoError(t, deliverErr)
+			require.Len(t, res.Added, 1, "the tree stores the change")
+			assert.Equal(t, m.applied, len(h.applies), "no apply runs")
+			if tc.deleted {
+				assert.Empty(t, h.gaps[m.gaps:])
+			} else {
+				assert.Equal(t, []bool{true}, h.gaps[m.gaps:])
+			}
+		})
+	}
+}
+
 // TestApplyDecoded_RejectsClosedObject: a drain landing on a
 // just-closed object must be rejected — post-close, an apply's
 // open-by-name would CREATE (resurrect) the released

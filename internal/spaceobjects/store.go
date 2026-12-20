@@ -151,6 +151,7 @@ type DeriveOpts struct {
 // listener via TryClose, so stale tree references can't fire
 // callbacks on a freshly-loaded peer Object.
 type Store struct {
+	closed  atomic.Bool
 	cs      commonspace.Space
 	db      anystore.DB
 	signKey crypto.PrivKey
@@ -844,11 +845,15 @@ func NewStore(cfg StoreConfig) *Store {
 // dispatcher) and tears down the object cache (which closes every
 // resident Object). Safe to call multiple times.
 func (s *Store) Close() error {
+	s.closed.Store(true)
 	s.stopRelease()
 	s.stopSweep()
 	s.stopIndexSync()
 	if s.readMat != nil {
 		s.readMat.close()
+	}
+	if s.readState != nil {
+		s.readState.Close()
 	}
 	derr := s.drainer.Close()
 	if s.cache != nil {
@@ -860,6 +865,9 @@ func (s *Store) Close() error {
 	}
 	return derr
 }
+
+// Closed reports that Close has started.
+func (s *Store) Closed() bool { return s.closed.Load() }
 
 // SubEngine returns the per-space live-query engine. Used by the
 // space layer to back Query.Subscribe.
@@ -1646,9 +1654,9 @@ func (s *Store) HoldsTree(ctx context.Context, treeId string) bool {
 }
 
 // peekStorage returns the storage of the store's space. resident is
-// false for a store built without one.
+// false for a store built without one and for a closed store.
 func (s *Store) peekStorage() (st spacestorage.SpaceStorage, resident bool) {
-	if s.cs == nil {
+	if s.cs == nil || s.closed.Load() {
 		return nil, false
 	}
 	return s.cs.Storage(), true
@@ -1676,6 +1684,9 @@ var ErrSpaceStorageUnavailable = errors.New("spaceobjects: space storage unavail
 
 // errNoSpace is returned by a store built without a space.
 var errNoSpace = errors.New("spaceobjects: store has no space")
+
+// ErrStoreClosed refuses a call on a closed Store.
+var ErrStoreClosed = errors.New("spaceobjects: store is closed")
 
 // TreeEntries reads the head entries of several trees over one storage
 // handle, in the order given; an absent tree is the zero value. Unlike

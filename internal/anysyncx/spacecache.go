@@ -319,6 +319,10 @@ func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 	return v.(SpaceHandle), nil
 }
 
+// seededLoadRounds bounds the sections LoadSeeded tries on a space that
+// keeps closing under it.
+const seededLoadRounds = 3
+
 // LoadSeeded prepares seed's space in an exclusive section and loads
 // it. The section cancels a pull of the space in flight, and the load
 // finds the storage the section built. A loaded space is returned as it
@@ -346,12 +350,18 @@ func (a *App) LoadSeeded(ctx context.Context, seed SpaceSeed) (h SpaceHandle, pr
 		if err != nil && (ran || !errors.Is(err, ocache.ErrExists)) {
 			return nil, prepared, err
 		}
-		if !ran && skipped < 2 {
+		if !ran {
 			// A space that closed since the section saw it loaded is
-			// tried through the section again, not through a plain load.
-			skipped++
+			// tried through the section again, never through a plain
+			// load.
 			if h, ok := a.PickSpace(ctx, id); ok {
 				return h, prepared, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, prepared, err
+			}
+			if skipped++; skipped == seededLoadRounds {
+				return nil, prepared, fmt.Errorf("anysyncx: seeded load %s: %w", id, ErrSpaceClosing)
 			}
 			continue
 		}
@@ -395,8 +405,8 @@ func (a *App) WithSpaceClosed(ctx context.Context, spaceId string, fn func(ctx c
 
 // section runs fn in an exclusive section of id's cache entry; take
 // closes a loaded space first, and without it a loaded space fails with
-// ocache.ErrExists. ran reports that the section took the id. The close
-// error of the runtime it closed is logged.
+// ocache.ErrExists. ran reports that fn ran. The close error of the
+// runtime it closed is logged.
 func (a *App) section(ctx context.Context, id string, take bool, fn func(ctx context.Context) error) (ran bool, err error) {
 	run := a.spaceCache.ExclusiveIfAbsent
 	if take {
@@ -551,7 +561,9 @@ func (a *App) CloseSpaces(ctx context.Context, keep string) error {
 		return nil
 	}
 	loading := a.loads.list()
-	ids := slices.Clone(loading)
+	// A load between its end and the cache's publish is in neither list:
+	// the runtime table has it.
+	ids := slices.Concat(loading, a.sync.runtimeIds())
 	for _, h := range a.LoadedSpaces() {
 		ids = append(ids, h.Id())
 	}

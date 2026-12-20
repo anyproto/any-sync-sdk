@@ -198,6 +198,33 @@ func TestAdmit_VouchCounts(t *testing.T) {
 	assert.False(t, s.vouches.has(id))
 }
 
+// TestAdmitVouched_LeavesTheVouchSetUnchanged checks that a vouched
+// admission in flight vouches for nothing else: a plain admission of the
+// same space without a row is refused meanwhile.
+func TestAdmitVouched_LeavesTheVouchSetUnchanged(t *testing.T) {
+	s, ctx, _ := newAdmissionService(t, "admit-vouched-set")
+	const id = "bafyreiadmitvouchedset.1"
+	stall := newStallCtx(ctx, "techspace.(*Service).Lookup")
+	defer stall.release()
+
+	admitted := goErr(func() error { return s.admitVouched(stall, id) })
+	recv(t, stall.stalled, "the vouched admission's row read")
+	assert.False(t, s.vouches.has(id), "the vouched admission is in the vouch set")
+	assert.ErrorIs(t, s.Admit(ctx, id), space.ErrSpaceUnknown, "a plain admission meanwhile")
+	stall.release()
+	require.NoError(t, recv(t, admitted, "the vouched admission"))
+}
+
+// TestAdmit_EmptyIdBeforeTechSpaceOpen checks that an empty space id is
+// not taken for the tech space before it opens.
+func TestAdmit_EmptyIdBeforeTechSpaceOpen(t *testing.T) {
+	env := newAdmissionEnv(t, "admit-empty-id")
+	require.Empty(t, env.tsp.SpaceId())
+	require.Error(t, env.s.Admit(env.ctx, ""))
+	require.NoError(t, env.tsp.Open(env.ctx))
+	require.NoError(t, env.s.Admit(env.ctx, env.tsp.SpaceId()), "the open tech space loads")
+}
+
 // A row read that fails is returned as it is, never as an unknown space.
 func TestAdmit_LookupError(t *testing.T) {
 	s, ctx, _ := newAdmissionService(t, "admit-lookup")

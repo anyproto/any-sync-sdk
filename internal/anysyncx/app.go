@@ -1500,10 +1500,15 @@ func (a *App) MarkSpaceLocalOnly(spaceId string) { a.localOnly.mark(spaceId) }
 func (a *App) SpaceExists(spaceId string) bool { return a.storage.SpaceExists(spaceId) }
 
 // DeleteSpaceStorage removes spaceId's any-sync store,
-// `<DataDir>/anysync/<spaceId>.db`. Call it inside WithSpaceClosed: a
-// store something still holds is refused.
+// `<DataDir>/anysync/<spaceId>.db`, and its cached head hash: a head
+// probe for the space is not answered from the cache again. Call it
+// inside WithSpaceClosed: a store something still holds is refused.
 func (a *App) DeleteSpaceStorage(ctx context.Context, spaceId string) error {
-	return a.storage.deleteStore(ctx, spaceId)
+	if err := a.storage.deleteStore(ctx, spaceId); err != nil {
+		return err
+	}
+	a.headCache.Delete(spaceId)
+	return nil
 }
 
 // HeadCache exposes the per-space hash cache. Useful for tests and

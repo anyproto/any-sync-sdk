@@ -143,7 +143,7 @@ func (h closeErrHooks) Attach(ctx context.Context, sp commonspace.Space) (SpaceA
 // closeErrAttachment closes its testAttachment and fails.
 type closeErrAttachment struct{ *testAttachment }
 
-func (a closeErrAttachment) Close() error {
-	_ = a.testAttachment.Close()
+func (a closeErrAttachment) Close(drained bool) error {
+	_ = a.testAttachment.Close(drained)
 	return errTestClose
 }

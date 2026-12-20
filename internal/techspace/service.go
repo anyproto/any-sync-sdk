@@ -226,7 +226,7 @@ func (s *Service) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.Sp
 	// on the regular spaces (WriteGate).
 	s.store.SetGlobalGate(s.WriteGate)
 	if err := s.store.InitUpgradeGate(ctx); err != nil {
-		_ = att.Close()
+		_ = att.Close(true)
 		return nil, fmt.Errorf("techspace: init upgrade gate: %w", err)
 	}
 	// Gate is on: rows parked for a dataset that registers later (a
@@ -1121,7 +1121,7 @@ func (a *attachment) Start(ctx, _ context.Context) error {
 
 // Close stops the CRDT-version loop and closes the store (the resident
 // object and the subscribe engine with it).
-func (a *attachment) Close() error {
+func (a *attachment) Close(bool) error {
 	s := a.s
 	s.open.Store(false)
 	s.crdtVersionCancel()

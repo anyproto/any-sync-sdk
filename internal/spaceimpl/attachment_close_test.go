@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,48 @@ func TestAttachmentClose_StopsEveryWatcherWhileTheStoreIsOpen(t *testing.T) {
 		"*spaceimpl.oneToOneKeysWatcher": true,
 		"*spaceimpl.memberWatcher":       true,
 	}, stops.storeOpen(), "each watcher's stop, and whether the Store was open when it began")
+}
+
+// TestAttachmentClose_UndrainedSpaceSavesNoWatermark checks that at
+// Service close a space whose runtime gave up waiting for a call inside
+// saves no catch-up watermark, and a drained space saves one.
+func TestAttachmentClose_UndrainedSpaceSavesNoWatermark(t *testing.T) {
+	e := newLifecycleEnv(t, "close-undrained")
+	held := e.addSpace(t, techspace.SpaceIndexRecord{})
+	drained := e.addSpace(t, techspace.SpaceIndexRecord{})
+	e.load(t, held)
+	e.load(t, drained)
+	var (
+		mu    sync.Mutex
+		saved []string
+	)
+	e.s.SetOnWatermark(func(spaceId string, _ spacestorage.SpaceStorage) {
+		mu.Lock()
+		saved = append(saved, spaceId)
+		mu.Unlock()
+	})
+
+	// A call inside the space that does not see the close.
+	inside, released := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(released) })
+	defer release()
+	call := goCall(func() (bool, error) {
+		return e.s.app.WithSpaceOpen(context.Background(), held, func() error {
+			close(inside)
+			<-released
+			return nil
+		})
+	})
+	recv(t, inside, "the call inside the space")
+	require.NoError(t, e.closeService())
+	release()
+	r := recv(t, call, "the call")
+	require.NoError(t, r.err)
+	require.True(t, r.v, "the call ran inside the space")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{drained}, saved)
 }
 
 // stopLog records, per watcher type, whether the Store was open when the

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/stretchr/testify/assert"
@@ -510,7 +511,7 @@ func TestSpacePush_SeededLoad(t *testing.T) {
 		h, ok := a.PeekSpace(sp.id)
 		require.True(t, ok)
 		requireSpace(t, h.Inner().Storage(), idsOf(sp.create))
-		assert.Equal(t, []string{sp.id, sp.id}, hooks.askedIds(), "the push, then its load")
+		assert.Equal(t, []string{sp.id, sp.id, sp.id}, hooks.askedIds(), "the push, its section, its load")
 	})
 
 	t.Run("pull in flight", func(t *testing.T) {
@@ -532,7 +533,7 @@ func TestSpacePush_SeededLoad(t *testing.T) {
 		h, ok := a.PeekSpace(sp.id)
 		require.True(t, ok)
 		assert.Same(t, h, r.h)
-		assert.Equal(t, []string{sp.id, sp.id, sp.id}, hooks.askedIds(), "the pull, the push, the push's load")
+		assert.Equal(t, []string{sp.id, sp.id, sp.id, sp.id}, hooks.askedIds(), "the pull, the push, its section, its load")
 	})
 
 	t.Run("loaded", func(t *testing.T) {
@@ -567,4 +568,71 @@ func goGet(ctx context.Context, a *App, id string) <-chan handleResult {
 		ch <- handleResult{h, err}
 	}()
 	return ch
+}
+
+// TestLoadSeeded_SpaceClosingAtEveryPick checks that a seeded load never
+// loads its space without the seed: a space found loaded by every
+// section and closed before every pick ends the load with
+// ErrSpaceClosing after the bounded rounds, Prepare unrun and no load of
+// its own.
+func TestLoadSeeded_SpaceClosingAtEveryPick(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	a := newOfflineApp(t)
+	hooks := newTestHooks(a, nil)
+	sections, reloads := 0, 0
+	a.spaceCache = hookedCache{
+		spaceCache: a.spaceCache,
+		// The space closes after the section saw it loaded...
+		afterLoaded: func(id string) {
+			sections++
+			require.NoError(t, a.EvictSpace(ctx, id))
+		},
+		// ...and loads again before the next section.
+		afterMiss: func(id string) {
+			_, err := a.GetSpace(ctx, id)
+			require.NoError(t, err)
+			reloads++
+		},
+	}
+	sp := deriveTestSpace(t, a, "test.sections.seeded.closing", true)
+	_, err := sp.load(ctx, a)
+	require.NoError(t, err)
+
+	prepares := 0
+	h, prepared, err := a.LoadSeeded(ctx, SpaceSeed{Payload: sp.create, Prepare: func(_ context.Context, build func() (bool, error)) error {
+		prepares++
+		_, err := build()
+		return err
+	}})
+	require.ErrorIs(t, err, ErrSpaceClosing)
+	assert.Nil(t, h)
+	assert.False(t, prepared)
+	assert.Zero(t, prepares)
+	assert.Equal(t, seededLoadRounds, sections)
+	assert.Len(t, hooks.attachments(sp.id), 1+reloads, "a load other than the test's")
+}
+
+// hookedCache is a space cache that calls the test after a section that
+// found the space loaded and after a pick that found nothing.
+type hookedCache struct {
+	spaceCache
+	afterLoaded func(id string)
+	afterMiss   func(id string)
+}
+
+func (c hookedCache) ExclusiveIfAbsent(ctx context.Context, id string, fn func(ctx context.Context) error) error {
+	err := c.spaceCache.ExclusiveIfAbsent(ctx, id, fn)
+	if errors.Is(err, ocache.ErrExists) {
+		c.afterLoaded(id)
+	}
+	return err
+}
+
+func (c hookedCache) Pick(ctx context.Context, id string) (ocache.Object, error) {
+	v, err := c.spaceCache.Pick(ctx, id)
+	if err != nil {
+		c.afterMiss(id)
+	}
+	return v, err
 }

@@ -516,6 +516,22 @@ func TestGeneration_RefreshesAfterPurgeSpaceMeta(t *testing.T) {
 	assert.Equal(t, gen2, store.CachedStoreEpoch())
 }
 
+// TestGeneration_ClosedStoreRefuses checks that a closed Store refuses
+// Generation with ErrStoreClosed and mints no epoch in the SDK database.
+func TestGeneration_ClosedStoreRefuses(t *testing.T) {
+	ctx, store, _, _ := sharedDatasetStore(t)
+	metaColl, err := store.db.Collection(ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	require.NoError(t, crdt.PurgeSpaceMeta(ctx, metaColl, store.spaceId, nil))
+	require.NoError(t, store.Close())
+
+	_, err = store.Generation(ctx)
+	require.ErrorIs(t, err, ErrStoreClosed)
+	gen, err := crdt.ReadGeneration(ctx, metaColl, store.spaceId)
+	require.NoError(t, err)
+	assert.Empty(t, gen)
+}
+
 func TestSharedDataset_PurgeAndReconcileKeyedRemovalAboveSnapshotWatermark(t *testing.T) {
 	snapshotObj1 := func(t *testing.T, ctx context.Context, store *Store, dataset string) (uint64, int) {
 		t.Helper()

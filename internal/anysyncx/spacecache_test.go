@@ -385,6 +385,41 @@ func TestEvictSpace_ConcurrentCallerHonoursContextDeadline(t *testing.T) {
 	require.NoError(t, recv(t, roundDone, "the round"))
 }
 
+// TestCloseSpaces_ClosesALoadAwaitingItsPublish checks that CloseSpaces
+// closes a space whose load has left the load set and is not yet
+// published by the cache: the runtime table names it, and the close
+// waits for the publish.
+func TestCloseSpaces_ClosesALoadAwaitingItsPublish(t *testing.T) {
+	ctx := context.Background()
+	a := stubApp(&scriptedRegistry{})
+	a.loads = newLoadSet()
+	built := make(chan *spaceRuntime, 1)
+	release := make(chan struct{})
+	a.spaceCache = newStubCache(t, func(loadCtx context.Context, id string) (ocache.Object, error) {
+		rt := stubRuntime(a, id, a.buildTreeSyncerForSpace(id))
+		built <- rt
+		// The load is over; the cache publishes the runtime on return.
+		select {
+		case <-loadCtx.Done():
+		case <-release:
+		}
+		return rt, nil
+	})
+	t.Cleanup(sync.OnceFunc(func() { close(release) }))
+
+	got := goGet(ctx, a, "sp")
+	rt := recv(t, built, "the load")
+	require.Empty(t, a.loads.list())
+	require.Empty(t, a.LoadedSpaces())
+
+	require.NoError(t, recv(t, goErr(func() error { return a.CloseSpaces(ctx, "") }), "CloseSpaces"))
+	assert.True(t, rt.closing.Load(), "the runtime is not closed")
+	assert.Empty(t, a.sync.runtimeIds(), "a runtime is left in the table")
+	_, ok := a.PeekSpace("sp")
+	assert.False(t, ok, "the space is loaded")
+	recv(t, got, "the Get")
+}
+
 // goErr runs fn on its own goroutine and delivers its error.
 func goErr(fn func() error) <-chan error {
 	ch := make(chan error, 1)

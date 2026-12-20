@@ -9,6 +9,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
@@ -28,6 +29,23 @@ import (
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 	"github.com/anyproto/any-sync-sdk/space"
 )
+
+// storedAbove reports that objectId's head entry is past addSeq; a
+// heads-only stub holds no change. The load's ctx may be done: the read
+// runs without it.
+func (s *Store) storedAbove(ctx context.Context, objectId string, addSeq uint64) bool {
+	st := s.cs.Storage()
+	if st == nil {
+		return false
+	}
+	ctx = context.WithoutCancel(ctx)
+	entry, err := st.HeadStorage().GetEntry(ctx, objectId)
+	if err != nil || entry.DeletedStatus != headstorage.DeletedStatusNotDeleted || entry.LastAddSeq <= addSeq {
+		return false
+	}
+	skipped, err := s.IsTreeSkipped(ctx, objectId)
+	return err == nil && !skipped
+}
 
 // slowLoadThreshold bounds loadObject duration before logging a phase breakdown.
 var slowLoadThreshold = 150 * time.Millisecond
@@ -152,7 +170,15 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		return tree, openErr
 	})
 	if err != nil {
-		if s.gaps != nil && ((!wasGapped && !ctrl.ReindexPending()) || treeDeleted(err) || errors.Is(err, space.ErrObjectNotFound)) {
+		gone := treeDeleted(err) || errors.Is(err, space.ErrObjectNotFound)
+		cutOff := ctx.Err() != nil || errors.Is(err, context.Canceled)
+		switch {
+		case s.gaps == nil:
+		case !gone && cutOff && s.storedAbove(ctx, objectId, ctrl.MaxAddSeq()):
+			// A pull cut off after its first batch: the tree is in
+			// storage and out of the projection.
+			s.gaps.Set(objectId, true)
+		case gone || (!wasGapped && !ctrl.ReindexPending()):
 			s.gaps.Set(objectId, false)
 		}
 		return nil, err

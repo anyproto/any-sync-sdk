@@ -188,6 +188,103 @@ func TestStorageProviderCloseAll(t *testing.T) {
 	require.EqualValues(t, 1, opens.Load())
 }
 
+// TestStorageProviderOpenPanicFreesTheId checks that an open that
+// panics frees its id: the panic reaches the opener, a caller that waited
+// on that open runs an open of its own, and closeAll returns.
+func TestStorageProviderOpenPanicFreesTheId(t *testing.T) {
+	p := newTestProvider(t)
+	const id = "space.open.panic"
+	errOpen := errors.New("test: open failed")
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	waiter := newJoinCtx(ctx)
+	opening := make(chan struct{})
+	panicked := make(chan any, 1)
+	go func() {
+		defer func() { panicked <- recover() }()
+		_, _ = p.acquire(context.Background(), id, false, func() (anystorev1.DB, spacestorage.SpaceStorage, error) {
+			close(opening)
+			// The open fails once another caller waits for it.
+			<-waiter.joined
+			panic("test: open panicked")
+		})
+	}()
+	recv(t, opening, "the open")
+	waited := goErr(func() error {
+		_, err := p.acquire(waiter, id, false, func() (anystorev1.DB, spacestorage.SpaceStorage, error) {
+			return nil, nil, errOpen
+		})
+		return err
+	})
+
+	assert.Equal(t, "test: open panicked", recv(t, panicked, "the opener"))
+	require.ErrorIs(t, recv(t, waited, "the waiting open"), errOpen, "the waiter did not run its own open")
+	recv(t, goErr(func() error {
+		p.closeAll()
+		return nil
+	}), "closeAll")
+	requireNoEntries(t, p)
+}
+
+// TestStorageProviderCloseAllWaitsForALastRelease checks that closeAll,
+// waiting for an open whose holder releases the store at once, returns
+// only after the store's close has ended, and the store closes once.
+func TestStorageProviderCloseAllWaitsForALastRelease(t *testing.T) {
+	ctx := context.Background()
+	p := newTestProvider(t)
+	const id = "space.close.release"
+	db := &gatedCloseDB{entered: make(chan struct{}, 2), release: make(chan struct{})}
+	releaseClose := sync.OnceFunc(func() { close(db.release) })
+	t.Cleanup(releaseClose)
+	opening := make(chan struct{})
+	released := make(chan error, 1)
+	go func() {
+		st, err := p.acquire(ctx, id, false, func() (anystorev1.DB, spacestorage.SpaceStorage, error) {
+			close(opening)
+			// The open ends once closeAll has taken the entries.
+			<-p.closeCtx.Done()
+			raw, err := anystorev1.Open(ctx, p.dbPath(id), p.anyStoreConfig())
+			if err != nil {
+				return nil, nil, err
+			}
+			db.DB = raw
+			return db, stubSpaceStorage{id: id}, nil
+		})
+		if err == nil {
+			err = st.Close(ctx)
+		}
+		released <- err
+	}()
+	recv(t, opening, "the open")
+	closed := goErr(func() error {
+		p.closeAll()
+		return nil
+	})
+
+	recv(t, db.entered, "the store's close")
+	requireBlocked(t, closed, "closeAll with the store's close running")
+	releaseClose()
+	recv(t, closed, "closeAll")
+	require.NoError(t, recv(t, released, "the release"))
+	assert.EqualValues(t, 1, db.closes.Load())
+}
+
+// gatedCloseDB is a DB whose Close reports its start on entered, waits
+// for release and counts the calls.
+type gatedCloseDB struct {
+	anystorev1.DB
+	entered chan struct{}
+	release chan struct{}
+	closes  atomic.Int32
+}
+
+func (d *gatedCloseDB) Close() error {
+	d.closes.Add(1)
+	d.entered <- struct{}{}
+	<-d.release
+	return d.DB.Close()
+}
+
 // A failed space load releases the references it took; a loaded space
 // keeps only its own.
 func TestStorageProviderLoadScope(t *testing.T) {

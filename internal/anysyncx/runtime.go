@@ -53,9 +53,10 @@ type SpaceAttachment interface {
 	// What it leaves running lives under life, which ends when the
 	// runtime starts to close.
 	Start(ctx, life context.Context) error
-	// Close runs once: the commonspace is closed and no callback is
-	// inside the attachment.
-	Close() error
+	// Close runs once, after the commonspace closed. drained reports
+	// that every call through the runtime's gate has left: false when
+	// the close gave up waiting for one.
+	Close(drained bool) error
 }
 
 // initCloseTimeout bounds the commonspace close of a load that failed.
@@ -186,8 +187,9 @@ func (r *spaceRuntime) leave() {
 	r.mu.Unlock()
 }
 
-// seal refuses new calls and waits for the ones inside.
-func (r *spaceRuntime) seal() {
+// seal refuses new calls and waits for the ones inside, up to
+// sealTimeout. drained reports that none is left.
+func (r *spaceRuntime) seal() (drained bool) {
 	r.mu.Lock()
 	r.sealed = true
 	var idle chan struct{}
@@ -197,14 +199,16 @@ func (r *spaceRuntime) seal() {
 	}
 	r.mu.Unlock()
 	if idle == nil {
-		return
+		return true
 	}
 	timer := time.NewTimer(sealTimeout)
 	defer timer.Stop()
 	select {
 	case <-idle:
+		return true
 	case <-timer.C:
 		cacheLog.Warn("close: calls still inside the space", zap.String("spaceId", r.id))
+		return false
 	}
 }
 
@@ -223,11 +227,12 @@ func (r *spaceRuntime) TryClose(time.Duration) (bool, error) { return false, nil
 func (r *spaceRuntime) close(bounded bool) error {
 	a := r.app
 	r.closing.Store(true)
-	r.cancel()
+	// The pass ends before the ctx: its trees are not failed as cancelled.
 	if r.ts != nil {
 		r.ts.job.abort()
 	}
-	r.seal()
+	r.cancel()
+	drained := r.seal()
 	if r.ts != nil {
 		r.ts.job.close()
 		r.ts.parkUnfinished()
@@ -242,7 +247,7 @@ func (r *spaceRuntime) close(bounded bool) error {
 	}
 	err := r.closeSpace(bounded)
 	if r.att != nil {
-		err = errors.Join(err, r.att.Close())
+		err = errors.Join(err, r.att.Close(drained))
 	}
 	if r.storage != nil {
 		_ = r.storage.Close(context.Background())
@@ -375,7 +380,7 @@ func (g runtimeRegistry) PullFirstTypes(spaceId string) []string {
 
 func (g runtimeRegistry) ReleaseTree(spaceId, treeId string) {
 	r := g.h.runtime(spaceId)
-	if r == nil || r.att == nil {
+	if r == nil {
 		return
 	}
 	release, err := r.hold(context.Background(), false)
@@ -383,5 +388,8 @@ func (g runtimeRegistry) ReleaseTree(spaceId, treeId string) {
 		return
 	}
 	defer release()
+	if r.att == nil {
+		return
+	}
 	r.att.ReleaseTree(treeId)
 }

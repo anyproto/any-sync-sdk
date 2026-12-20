@@ -46,17 +46,23 @@ func (v *vouchSet) has(id string) bool {
 // every row rule but the account-wide tombstone. The tech space has no
 // row and always loads.
 func (s *Service) Admit(ctx context.Context, spaceId string) error {
+	return s.admit(ctx, spaceId, s.vouches.has(spaceId))
+}
+
+func (s *Service) admit(ctx context.Context, spaceId string, vouched bool) error {
 	if s.isClosing() {
 		return fmt.Errorf("spaceimpl: load space %q: %w", spaceId, errSpaceOffloading)
 	}
-	if s.tsp == nil || spaceId == s.tsp.SpaceId() {
+	if s.tsp == nil {
+		return nil
+	}
+	if id := s.tsp.SpaceId(); id != "" && spaceId == id {
 		return nil
 	}
 	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
 	if err != nil {
 		return fmt.Errorf("spaceimpl: load space %q: read row: %w", spaceId, err)
 	}
-	vouched := s.vouches.has(spaceId)
 	switch {
 	case !ok && vouched:
 		return nil
@@ -80,11 +86,11 @@ func (s *Service) vouch(spaceId string) (release func()) {
 	return s.vouches.add(spaceId)
 }
 
-// admitVouched is Admit under a vouch, for a caller about to write the
-// row: of the row states only the account tombstone refuses it.
+// admitVouched is Admit as a vouched load gets it, for a caller about to
+// write the row: of the row states only the account tombstone refuses
+// it. No load sees the vouch.
 func (s *Service) admitVouched(ctx context.Context, spaceId string) error {
-	defer s.vouch(spaceId)()
-	return s.Admit(ctx, spaceId)
+	return s.admit(ctx, spaceId, true)
 }
 
 // loadVouched is load under a vouch.

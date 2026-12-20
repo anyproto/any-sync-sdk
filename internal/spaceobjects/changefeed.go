@@ -159,6 +159,9 @@ func (s *Store) EnsureApplySeq(ctx context.Context) error {
 // cursor to 0 and full-reindex — an sdk.db rebuild renumbered the applySeq
 // axis, so deletions are re-established by absence from a live snapshot.
 func (s *Store) Generation(ctx context.Context) (string, error) {
+	if s.closed.Load() {
+		return "", ErrStoreClosed
+	}
 	coll, err := s.metaCollection(ctx)
 	if err != nil {
 		return "", err

@@ -170,6 +170,7 @@ type Engine struct {
 	// lock, and most callers already hold a write tx.
 	openMu      sync.Mutex
 	opened      atomic.Pointer[openResult]
+	closed      atomic.Bool
 	unread      anystore.Collection
 	state       anystore.Collection
 	cacheMu     sync.Mutex
@@ -192,6 +193,10 @@ var ErrNotOpen = errors.New("readstate: engine not opened")
 func New(db anystore.DB, spaceId string, seq SeqFunc, resolve Resolver, load Loader) *Engine {
 	return &Engine{db: db, spaceId: spaceId, seq: seq, resolve: resolve, load: load}
 }
+
+// Close makes WriteTx refuse with ErrSpaceNotResident: the engine's
+// store is closed and its space may be offloaded.
+func (e *Engine) Close() { e.closed.Store(true) }
 
 // Open creates the collections and their indexes. The DDL takes
 // any-store's write lock, so ctx must not carry a write tx and the
@@ -1340,6 +1345,9 @@ func (e *Engine) WriteTx(ctx context.Context, fn func(txCtx context.Context) err
 }
 
 func (e *Engine) writeTx(ctx context.Context, fn func(txCtx context.Context) error) error {
+	if e.closed.Load() {
+		return ErrSpaceNotResident
+	}
 	tx, err := e.db.WriteTx(ctx)
 	if err != nil {
 		return err

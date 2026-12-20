@@ -152,16 +152,6 @@ func (e *lifecycleEnv) row(t *testing.T, spaceId string) techspace.SpaceIndexRec
 	return rec
 }
 
-// spaceFixture is a stored space holding a type and an object of it.
-type spaceFixture struct {
-	id, typeId, objectId, indexId string
-}
-
-// prefixes lists the name prefixes of the fixture's SDK collections.
-func (f spaceFixture) prefixes() []string {
-	return []string{f.id + "_", f.typeId + "_", f.objectId + "_", f.indexId + "_"}
-}
-
 // evictedFixture stores a space with a type and an object, then evicts
 // it, so the next Get loads it.
 func (e *lifecycleEnv) evictedFixture(t *testing.T) spaceFixture {
@@ -185,6 +175,14 @@ func (e *lifecycleEnv) collections(t *testing.T, f spaceFixture) []string {
 	return slices.DeleteFunc(names, func(n string) bool {
 		return !slices.ContainsFunc(prefixes, func(p string) bool { return strings.HasPrefix(n, p) })
 	})
+}
+
+// collectionNames lists the collections of the SDK db.
+func (e *lifecycleEnv) collectionNames(t *testing.T) []string {
+	t.Helper()
+	names, err := e.s.db.GetCollectionNames(e.ctx)
+	require.NoError(t, err)
+	return names
 }
 
 // deleteAndOffload marks spaceId deleted and offloads it, as Delete
@@ -233,6 +231,16 @@ func (e *lifecycleEnv) requireDeadHandle(t *testing.T, sp space.Space, f spaceFi
 	_, _ = sp.Health(e.ctx)
 	_, _ = sp.Changes().ChangedSince(e.ctx, 0, 10)
 	assert.Empty(t, e.collections(t, f), "a handle taken before the offload recreates collections")
+}
+
+// spaceFixture is a stored space holding a type and an object of it.
+type spaceFixture struct {
+	id, typeId, objectId, indexId string
+}
+
+// prefixes lists the name prefixes of the fixture's SDK collections.
+func (f spaceFixture) prefixes() []string {
+	return []string{f.id + "_", f.typeId + "_", f.objectId + "_", f.indexId + "_"}
 }
 
 // seedObject creates a type and an object of it.
@@ -879,4 +887,47 @@ func TestStoreFor_CallerContextDoesNotReachTheLoad(t *testing.T) {
 	gen, err := st.Generation(e.ctx)
 	require.NoError(t, err)
 	assert.NotEmpty(t, gen)
+}
+
+// TestLifecycle_KeptHandleMembersRefused checks that the members of a
+// handle kept across an evict or an offload fail with ErrStoreClosed and
+// create no members collection.
+func TestLifecycle_KeptHandleMembersRefused(t *testing.T) {
+	e := newLifecycleEnv(t, "kept-members")
+	for _, tc := range []struct {
+		name  string
+		close func(spaceId string) error
+	}{
+		{name: "evict", close: func(spaceId string) error { return e.s.Evict(e.ctx, spaceId) }},
+		{name: "offload", close: e.deleteAndOffload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := e.addSpace(t, techspace.SpaceIndexRecord{})
+			sp, _ := e.load(t, id)
+			members := id + "_" + MembersCollection
+			require.NotContains(t, e.collectionNames(t), members)
+			require.NoError(t, tc.close(id))
+
+			_, err := sp.Members().Query().All(e.ctx)
+			assert.ErrorIs(t, err, spaceobjects.ErrStoreClosed)
+			assert.NotContains(t, e.collectionNames(t), members)
+		})
+	}
+}
+
+// TestLifecycle_KeptHandleWaitIndexSyncedAfterEvict checks that
+// WaitIndexSynced on a handle kept across an evict returns
+// ErrStoreClosed instead of waiting for its ctx.
+func TestLifecycle_KeptHandleWaitIndexSyncedAfterEvict(t *testing.T) {
+	e := newLifecycleEnv(t, "kept-wait-index")
+	id := e.addSpace(t, techspace.SpaceIndexRecord{})
+	sp, a := e.load(t, id)
+	require.NoError(t, e.s.seedSpaceIndexOnCreate(e.ctx, a.store, id, space.CreateRequest{Name: "Kept"}, space.SpaceTypeAny))
+	require.NoError(t, sp.WaitIndexSynced(e.ctx), "the live handle")
+	require.NoError(t, e.s.Evict(e.ctx, id))
+
+	ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+	defer cancel()
+	assert.ErrorIs(t, sp.WaitIndexSynced(ctx), spaceobjects.ErrStoreClosed)
+	assert.NoError(t, ctx.Err(), "the kept handle waited for its ctx")
 }

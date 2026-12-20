@@ -30,6 +30,12 @@ var (
 // of a store to release it before closing it under them. Var: test seam.
 var storeDrainTimeout = 10 * time.Second
 
+// slowIndexBuildThreshold logs a one-time AddSeq index build taking at least this long. Var: test seam.
+var slowIndexBuildThreshold = 50 * time.Millisecond
+
+// ensureAddSeqIndexFn installs the client AddSeq index on space open. Var: test seam.
+var ensureAddSeqIndexFn = spacestorage.EnsureAddSeqIndex
+
 // storageProvider opens any-sync's per-space SpaceStorage. any-sync uses
 // any-store v1 internally; the SDK's own CRDT data lives in a separate
 // any-store v2 DB (wired by other packages). Keeping the two cleanly
@@ -43,6 +49,9 @@ var storeDrainTimeout = 10 * time.Second
 // Windows, and a clean shutdown leaves the durability sentinel dirty.
 type storageProvider struct {
 	root string
+
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 
 	mu     sync.Mutex
 	stores map[string]*storeEntry
@@ -139,9 +148,12 @@ func (s *storageProvider) notifySetChange() {
 }
 
 func newStorageProvider(root string) *storageProvider {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &storageProvider{
-		root:   root,
-		stores: make(map[string]*storeEntry),
+		root:        root,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+		stores:      make(map[string]*storeEntry),
 	}
 }
 
@@ -209,6 +221,28 @@ func (s *storageProvider) dbPath(spaceId string) string {
 	return filepath.Join(s.root, spaceId+".db")
 }
 
+func (s *storageProvider) cancelOpens() { s.closeCancel() }
+
+func (s *storageProvider) ensureAddSeqIndex(id string, db anystorev1.DB) error {
+	start := time.Now()
+	err := ensureAddSeqIndexFn(s.closeCtx, db)
+	dur := time.Since(start)
+	if err != nil {
+		if s.closeCtx.Err() != nil {
+			if dur >= slowIndexBuildThreshold {
+				storageLog.Info("ensure addSeq index canceled", zap.String("spaceId", id), zap.Duration("dur", dur))
+			}
+			return errStorageClosed
+		}
+		storageLog.Warn("ensure addSeq index", zap.String("spaceId", id), zap.Duration("dur", dur), zap.Error(err))
+		return nil
+	}
+	if dur >= slowIndexBuildThreshold {
+		storageLog.Info("ensure addSeq index", zap.String("spaceId", id), zap.Duration("dur", dur))
+	}
+	return nil
+}
+
 func (s *storageProvider) WaitSpaceStorage(ctx context.Context, id string) (spacestorage.SpaceStorage, error) {
 	return s.acquire(ctx, id, false, func() (anystorev1.DB, spacestorage.SpaceStorage, error) {
 		path := s.dbPath(id)
@@ -231,6 +265,10 @@ func (s *storageProvider) WaitSpaceStorage(ctx context.Context, id string) (spac
 		}
 		st, err := spacestorage.New(ctx, id, db)
 		if err != nil {
+			_ = db.Close()
+			return nil, nil, err
+		}
+		if err := s.ensureAddSeqIndex(id, db); err != nil {
 			_ = db.Close()
 			return nil, nil, err
 		}
@@ -262,6 +300,10 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 		if err != nil {
 			_ = db.Close()
 			_ = os.Remove(path)
+			return nil, nil, err
+		}
+		if err := s.ensureAddSeqIndex(id, db); err != nil {
+			_ = db.Close()
 			return nil, nil, err
 		}
 		return db, st, nil
@@ -574,6 +616,7 @@ func (s *storageProvider) closeAll() {
 		entries = append(entries, e)
 	}
 	s.mu.Unlock()
+	s.closeCancel()
 
 	for _, e := range entries {
 		s.mu.Lock()

@@ -2,18 +2,30 @@ package anysyncx
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	anystorev1 "github.com/anyproto/any-store"
+	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/go-sqlite"
 	"github.com/anyproto/go-sqlite/sqlitex"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // Opening a space store must point sqlite's temp directory at a dir
@@ -384,4 +396,344 @@ func TestStorageProviderDeleteIgnoresCancelledCtx(t *testing.T) {
 	requireDBClosed(t, db)
 	require.NoFileExists(t, p.dbPath(id))
 	require.NoError(t, held.Close(context.Background()))
+}
+
+func makeTestSpaceCreatePayload(t *testing.T, spaceId string) spacestorage.SpaceStorageCreatePayload {
+	t.Helper()
+	exec := list.NewAclExecutor(spaceId)
+	require.NoError(t, exec.Execute("a.init::a"))
+	acc := exec.ActualAccounts()["a"]
+	settingsRoot, err := objecttree.CreateObjectTreeRoot(objecttree.ObjectTreeCreatePayload{
+		PrivKey:     acc.Keys.SignKey,
+		ChangeType:  "settings",
+		SpaceId:     spaceId,
+		IsEncrypted: true,
+	}, acc.Acl)
+	require.NoError(t, err)
+	aclRoot := acc.Acl.Root()
+	return spacestorage.SpaceStorageCreatePayload{
+		AclWithId: &consensusproto.RawRecordWithId{
+			Id:      aclRoot.Id,
+			Payload: aclRoot.Payload,
+		},
+		SpaceHeaderWithId: &spacesyncproto.RawSpaceHeaderWithId{
+			Id:        spaceId,
+			RawHeader: []byte("header"),
+		},
+		SpaceSettingsWithId: settingsRoot,
+	}
+}
+
+func hasAddSeqIndex(t *testing.T, db anystorev1.DB) bool {
+	t.Helper()
+	coll, err := db.OpenCollection(context.Background(), objecttree.CollName)
+	require.NoError(t, err)
+	want := []string{objecttree.TreeKey, objecttree.AddSeqKey, objecttree.OrderKey}
+	return slices.ContainsFunc(coll.GetIndexes(), func(idx anystorev1.Index) bool {
+		info := idx.Info()
+		return info.Unique && !info.Sparse && slices.Equal(info.Fields, want)
+	})
+}
+
+func TestStorageProviderEnsureAddSeqIndex(t *testing.T) {
+	ctx := context.Background()
+	p := newTestProvider(t)
+	t.Cleanup(p.closeAll)
+
+	// CreateSpaceStorage ensures (t, q, o) on a freshly created space store.
+	const createdId = "space.created"
+	stCreated, err := p.CreateSpaceStorage(ctx, makeTestSpaceCreatePayload(t, createdId))
+	require.NoError(t, err)
+	assert.True(t, hasAddSeqIndex(t, refDB(stCreated)))
+	require.NoError(t, stCreated.Close(ctx))
+
+	// WaitSpaceStorage upgrades an existing store created without (t, q, o) and logs slow builds.
+	core, recorded := observer.New(zapcore.InfoLevel)
+	prevLog := storageLog
+	prevThreshold := slowIndexBuildThreshold
+	storageLog = logger.CtxLogger{Logger: zap.New(core)}
+	slowIndexBuildThreshold = 0
+	t.Cleanup(func() {
+		storageLog = prevLog
+		slowIndexBuildThreshold = prevThreshold
+	})
+
+	const existingId = "space.existing"
+	rawDB, err := anystorev1.Open(ctx, p.dbPath(existingId), p.anyStoreConfig())
+	require.NoError(t, err)
+	_, err = spacestorage.Create(ctx, rawDB, makeTestSpaceCreatePayload(t, existingId))
+	require.NoError(t, err)
+	assert.False(t, hasAddSeqIndex(t, rawDB), "spacestorage.Create leaves AddSeq index opt-in")
+	require.NoError(t, rawDB.Close())
+
+	stOpened, err := p.WaitSpaceStorage(ctx, existingId)
+	require.NoError(t, err)
+	assert.True(t, hasAddSeqIndex(t, refDB(stOpened)))
+	require.NoError(t, stOpened.Close(ctx))
+
+	entries := recorded.FilterMessage("ensure addSeq index").All()
+	require.NotEmpty(t, entries)
+	var loggedExisting bool
+	for _, entry := range entries {
+		ctxMap := entry.ContextMap()
+		if ctxMap["spaceId"] != existingId {
+			continue
+		}
+		loggedExisting = true
+		dur, ok := ctxMap["dur"].(time.Duration)
+		require.True(t, ok)
+		assert.GreaterOrEqual(t, dur, time.Duration(0))
+	}
+	assert.True(t, loggedExisting, "expected ensure addSeq index log entry for %s", existingId)
+
+	// After cancelOpens (before closeAll), already-indexed stores still open via the in-memory index check,
+	// while unindexed stores abort with errStorageClosed; after closeAll, all opens fail.
+	p2 := newTestProvider(t)
+	const indexedId = "space.shutdown.indexed"
+	stIdx, err := p2.CreateSpaceStorage(ctx, makeTestSpaceCreatePayload(t, indexedId))
+	require.NoError(t, err)
+	require.NoError(t, stIdx.Close(ctx))
+
+	const unindexedId = "space.shutdown.unindexed"
+	rawUnindexed, err := anystorev1.Open(ctx, p2.dbPath(unindexedId), p2.anyStoreConfig())
+	require.NoError(t, err)
+	_, err = spacestorage.Create(ctx, rawUnindexed, makeTestSpaceCreatePayload(t, unindexedId))
+	require.NoError(t, err)
+	require.NoError(t, rawUnindexed.Close())
+
+	p2.cancelOpens()
+	stIndexedAfterCancel, err := p2.WaitSpaceStorage(ctx, indexedId)
+	require.NoError(t, err)
+	require.NoError(t, stIndexedAfterCancel.Close(ctx))
+	_, err = p2.WaitSpaceStorage(ctx, unindexedId)
+	require.ErrorIs(t, err, errStorageClosed)
+
+	p2.closeAll()
+	_, err = p2.WaitSpaceStorage(ctx, indexedId)
+	require.ErrorIs(t, err, errStorageClosed)
+}
+
+func TestStorageProviderEnsureAddSeqIndex_IgnoresCallerCtxCancel(t *testing.T) {
+	ctx := context.Background()
+	p := newTestProvider(t)
+	t.Cleanup(p.closeAll)
+
+	const id = "space.cancel.caller"
+	rawDB, err := anystorev1.Open(ctx, p.dbPath(id), p.anyStoreConfig())
+	require.NoError(t, err)
+	_, err = spacestorage.Create(ctx, rawDB, makeTestSpaceCreatePayload(t, id))
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	openCtx, cancelOpen := context.WithCancel(ctx)
+	defer cancelOpen()
+
+	prev := ensureAddSeqIndexFn
+	ensureAddSeqIndexFn = func(idxCtx context.Context, db anystorev1.DB) error {
+		// Cancel the caller's WaitSpaceStorage ctx mid-open; EnsureAddSeqIndex must keep
+		// running on the provider's closeCtx and finish building (t, q, o).
+		cancelOpen()
+		return prev(idxCtx, db)
+	}
+	t.Cleanup(func() { ensureAddSeqIndexFn = prev })
+
+	st, err := p.WaitSpaceStorage(openCtx, id)
+	require.NoError(t, err)
+	assert.True(t, hasAddSeqIndex(t, refDB(st)))
+	require.NoError(t, st.Close(ctx))
+}
+
+func TestStorageProviderEnsureAddSeqIndex_CancelOpensInterruptsBuild(t *testing.T) {
+	ctx := context.Background()
+	p := newTestProvider(t)
+
+	core, recorded := observer.New(zapcore.InfoLevel)
+	prevLog := storageLog
+	prevThreshold := slowIndexBuildThreshold
+	storageLog = logger.CtxLogger{Logger: zap.New(core)}
+	slowIndexBuildThreshold = 0
+	t.Cleanup(func() {
+		storageLog = prevLog
+		slowIndexBuildThreshold = prevThreshold
+	})
+
+	const id = "space.cancel.shutdown"
+	rawDB, err := anystorev1.Open(ctx, p.dbPath(id), p.anyStoreConfig())
+	require.NoError(t, err)
+	_, err = spacestorage.Create(ctx, rawDB, makeTestSpaceCreatePayload(t, id))
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	inBuild := make(chan struct{})
+	prev := ensureAddSeqIndexFn
+	ensureAddSeqIndexFn = func(idxCtx context.Context, _ anystorev1.DB) error {
+		close(inBuild)
+		<-idxCtx.Done()
+		return idxCtx.Err()
+	}
+	t.Cleanup(func() { ensureAddSeqIndexFn = prev })
+
+	openErrCh := make(chan error, 1)
+	go func() {
+		_, openErr := p.WaitSpaceStorage(ctx, id)
+		openErrCh <- openErr
+	}()
+
+	select {
+	case <-inBuild:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "ensureAddSeqIndexFn was not entered")
+	}
+	p.cancelOpens()
+	closeDone := make(chan struct{})
+	go func() {
+		p.closeAll()
+		close(closeDone)
+	}()
+
+	select {
+	case openErr := <-openErrCh:
+		require.ErrorIs(t, openErr, errStorageClosed)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "WaitSpaceStorage did not abort on cancelOpens")
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "closeAll blocked on cancelled index build")
+	}
+
+	entries := recorded.FilterMessage("ensure addSeq index canceled").All()
+	require.Len(t, entries, 1)
+	ctxMap := entries[0].ContextMap()
+	assert.Equal(t, id, ctxMap["spaceId"])
+	dur, ok := ctxMap["dur"].(time.Duration)
+	require.True(t, ok)
+	assert.GreaterOrEqual(t, dur, time.Duration(0))
+}
+
+type testCachedSpace struct {
+	st spacestorage.SpaceStorage
+}
+
+func (s *testCachedSpace) Close() error {
+	return s.st.Close(context.Background())
+}
+
+func (s *testCachedSpace) TryClose(time.Duration) (bool, error) {
+	return true, s.Close()
+}
+
+func TestAppClose_CancelsIndexBuildBeforeSpaceCacheClose(t *testing.T) {
+	ctx := context.Background()
+	p := newTestProvider(t)
+
+	const id = "space.appclose.cancel"
+	rawDB, err := anystorev1.Open(ctx, p.dbPath(id), p.anyStoreConfig())
+	require.NoError(t, err)
+	_, err = spacestorage.Create(ctx, rawDB, makeTestSpaceCreatePayload(t, id))
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	inBuild := make(chan struct{})
+	prev := ensureAddSeqIndexFn
+	ensureAddSeqIndexFn = func(idxCtx context.Context, _ anystorev1.DB) error {
+		close(inBuild)
+		<-idxCtx.Done()
+		return idxCtx.Err()
+	}
+	t.Cleanup(func() { ensureAddSeqIndexFn = prev })
+
+	loadErrCh := make(chan error, 1)
+	cache := ocache.New(func(loadCtx context.Context, spaceId string) (ocache.Object, error) {
+		st, openErr := p.WaitSpaceStorage(loadCtx, spaceId)
+		loadErrCh <- openErr
+		if openErr != nil {
+			return nil, openErr
+		}
+		return &testCachedSpace{st: st}, nil
+	}).(spaceCache)
+
+	getErrCh := make(chan error, 1)
+	go func() {
+		_, getErr := cache.Get(ctx, id)
+		getErrCh <- getErr
+	}()
+
+	select {
+	case <-inBuild:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "ensureAddSeqIndexFn was not entered")
+	}
+
+	a := &App{
+		a:          new(app.App),
+		storage:    p,
+		spaceCache: cache,
+	}
+	closeStart := time.Now()
+	closeErrCh := make(chan error, 1)
+	go func() {
+		closeErrCh <- a.Close(ctx)
+	}()
+
+	select {
+	case closeErr := <-closeErrCh:
+		require.NoError(t, closeErr)
+		assert.Less(t, time.Since(closeStart), time.Second)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "App.Close stalled waiting on spaceCache.Close before cancelling index build")
+	}
+
+	select {
+	case loadErr := <-loadErrCh:
+		require.ErrorIs(t, loadErr, errStorageClosed)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "WaitSpaceStorage did not return after App.Close")
+	}
+
+	select {
+	case getErr := <-getErrCh:
+		require.Error(t, getErr)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "cache.Get did not return after App.Close")
+	}
+}
+
+func TestStorageProviderEnsureAddSeqIndex_ErrorIsNonFatal(t *testing.T) {
+	ctx := context.Background()
+	p := newTestProvider(t)
+	t.Cleanup(p.closeAll)
+
+	prev := ensureAddSeqIndexFn
+	ensureAddSeqIndexFn = func(context.Context, anystorev1.DB) error {
+		return errors.New("injected index build failure")
+	}
+	t.Cleanup(func() { ensureAddSeqIndexFn = prev })
+
+	// CreateSpaceStorage must keep the newly created DB file even if index creation fails.
+	const createdId = "space.nonfatal.create"
+	stCreated, err := p.CreateSpaceStorage(ctx, makeTestSpaceCreatePayload(t, createdId))
+	require.NoError(t, err)
+	assert.FileExists(t, p.dbPath(createdId))
+	assert.False(t, hasAddSeqIndex(t, refDB(stCreated)))
+	require.NoError(t, stCreated.Close(ctx))
+
+	// WaitSpaceStorage must also succeed non-fatally when index creation fails.
+	stReopened, err := p.WaitSpaceStorage(ctx, createdId)
+	require.NoError(t, err)
+	assert.False(t, hasAddSeqIndex(t, refDB(stReopened)))
+	require.NoError(t, stReopened.Close(ctx))
+
+	// CreateSpaceStorage must also preserve the created DB file when cancelOpens aborts index creation.
+	p2 := newTestProvider(t)
+	t.Cleanup(p2.closeAll)
+	ensureAddSeqIndexFn = func(idxCtx context.Context, _ anystorev1.DB) error {
+		p2.cancelOpens()
+		return idxCtx.Err()
+	}
+	const cancelCreateId = "space.cancel.create"
+	_, err = p2.CreateSpaceStorage(ctx, makeTestSpaceCreatePayload(t, cancelCreateId))
+	require.ErrorIs(t, err, errStorageClosed)
+	assert.FileExists(t, p2.dbPath(cancelCreateId))
 }

@@ -44,7 +44,11 @@ func takeoverDelay() time.Duration {
 func (s *Service) RunFileJob(ctx context.Context, job status.Job) error {
 	if job.SpaceId != s.tsp.SpaceId() {
 		// The tech space has no registry row: it is the registry.
-		if rec, ok := s.tsp.Get(ctx, job.SpaceId); !ok || (rec.IsDeleted() && !rec.JoinEnded()) {
+		rec, ok, err := s.tsp.Lookup(ctx, job.SpaceId)
+		if err != nil {
+			return fmt.Errorf("spaceimpl: file job: read row: %w", err)
+		}
+		if !ok || (rec.IsDeleted() && !rec.JoinEnded()) {
 			return nil
 		}
 	}

@@ -10,6 +10,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
@@ -143,10 +144,11 @@ func (s *Service) Open(ctx context.Context) error {
 	}
 
 	spaceCfg := deriveCfg(keys.SignKey)
-	spaceId, err := s.app.SpaceService().DeriveId(ctx, spaceCfg)
+	storageCreate, err := spacepayloads.StoragePayloadForSpaceDeriveV1(spaceCfg)
 	if err != nil {
 		return fmt.Errorf("techspace: derive id: %w", err)
 	}
+	spaceId := storageCreate.SpaceHeaderWithId.Id
 	s.spaceId = spaceId
 
 	// Headless: the tech space is a private registry of tracked foreign
@@ -212,7 +214,18 @@ func (s *Service) Open(ctx context.Context) error {
 	// atomically, and keeps the object resident in ocache so inbound
 	// head-sync changes project live via its listener. The id is the
 	// same SpaceIndexDeriveSeed-derived id the bespoke path used.
-	obj, err := s.store.Derive(ctx, spaceobjects.DeriveOpts{ChangePayload: []byte(SpaceIndexDeriveSeed)})
+	//
+	// The ctx carries the space's description: a storage file the check
+	// above took for the space, left without content by a killed first
+	// boot, is built by this load instead of pulled.
+	loadCtx := context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
+		SpaceHeader:          storageCreate.SpaceHeaderWithId,
+		AclId:                storageCreate.AclWithId.Id,
+		AclPayload:           storageCreate.AclWithId.Payload,
+		SpaceSettingsId:      storageCreate.SpaceSettingsWithId.Id,
+		SpaceSettingsPayload: storageCreate.SpaceSettingsWithId.RawChange,
+	})
+	obj, err := s.store.Derive(loadCtx, spaceobjects.DeriveOpts{ChangePayload: []byte(SpaceIndexDeriveSeed)})
 	if err != nil {
 		return fmt.Errorf("techspace: derive index object: %w", err)
 	}

@@ -116,11 +116,12 @@ func (s *spaceImpl) Info() space.SpaceInfo {
 // localIdentityActive returns true when the live AclList places our
 // account in StatusActive. Used by Info() to override a stale joining /
 // ended row left over from before the owner's accept landed.
-// Best-effort: any failure to load the space / read the ACL returns
+// Reads a loaded space only: a join that is not accepted loads nothing.
+// Best-effort: a space that is not loaded or an unreadable ACL returns
 // false (caller falls back to the cached status).
 func (s *spaceImpl) localIdentityActive(ctx context.Context) bool {
-	handle, err := s.app.GetSpace(ctx, s.id)
-	if err != nil {
+	handle, ok := s.app.PickSpace(ctx, s.id)
+	if !ok {
 		return false
 	}
 	acl := handle.Inner().Acl()

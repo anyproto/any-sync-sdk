@@ -259,6 +259,10 @@ func (h *spaceSyncHandler) SpacePull(ctx context.Context, req *spacesyncproto.Sp
 // members can seed a space onto this device; for legacy v1 peers the
 // claim is unproven and this check merely bounds the creation surface
 // to what the peer named — that residual hole closes when v1 ages out.
+//
+// A peer cannot make a space known or accepted: the push passes the
+// load's admission before anything is created, and is refused while no
+// admission is wired.
 func (h *spaceSyncHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePushRequest) (*spacesyncproto.SpacePushResponse, error) {
 	app := h.app.Load()
 	if app == nil || req.Payload == nil || req.Payload.SpaceHeader == nil {
@@ -267,6 +271,13 @@ func (h *spaceSyncHandler) SpacePush(ctx context.Context, req *spacesyncproto.Sp
 	spaceId := req.Payload.SpaceHeader.GetId()
 	if h.isLocalOnly(spaceId) {
 		return nil, spacesyncproto.ErrSpaceIsDeleted
+	}
+	if app.spaceHooks.Load() == nil {
+		return nil, spacesyncproto.ErrUnexpected
+	}
+	if err := app.admit(ctx, spaceId); err != nil {
+		streamLog.Debug("space push refused", zap.String("spaceId", spaceId), zap.Error(err))
+		return nil, spacesyncproto.ErrUnexpected
 	}
 	peerId, err := peer.CtxPeerId(ctx)
 	if err != nil {

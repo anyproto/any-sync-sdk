@@ -1133,6 +1133,16 @@ func (c *networkSpace) heldBy(t *testing.T, ctx context.Context, sdk *SDK, rowPa
 	require.NoError(t, err)
 	added := c.accept(rec)
 
+	// The row comes first: a space the index does not name does not load.
+	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+		Id:            c.id,
+		Type:          space.SpaceTypeOrganizationSpace,
+		SpaceType:     space.SpaceTypeOrganizationSpace,
+		RemoteStatus:  techspace.StatusActive,
+		ParentSpaceId: rowParent,
+	})
+	require.NoError(t, err)
+
 	create := context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
 		SpaceHeader:          c.storage.SpaceHeaderWithId,
 		AclId:                c.storage.AclWithId.Id,
@@ -1148,14 +1158,6 @@ func (c *networkSpace) heldBy(t *testing.T, ctx context.Context, sdk *SDK, rowPa
 	acl.Unlock()
 	require.NoError(t, err)
 
-	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
-		Id:            c.id,
-		Type:          space.SpaceTypeOrganizationSpace,
-		SpaceType:     space.SpaceTypeOrganizationSpace,
-		RemoteStatus:  techspace.StatusActive,
-		ParentSpaceId: rowParent,
-	})
-	require.NoError(t, err)
 	return acl
 }
 

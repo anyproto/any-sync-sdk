@@ -126,7 +126,10 @@ type App struct {
 	// spaces signing as that identity. Atomic — space loads can race
 	// the wiring during boot, in which case they resolve nil (guest
 	// rows aren't eager-loaded before the fn is set).
-	guestKeyFn atomic.Pointer[func(spaceId string) crypto.PrivKey]
+	guestKeyFn atomic.Pointer[func(spaceId string) (crypto.PrivKey, error)]
+
+	// spaceHooks is the upper layer's part of a space load.
+	spaceHooks atomic.Pointer[SpaceHooks]
 
 	// selectiveTreeTypes is cfg.Sync.TreeTypes — the selective-sync
 	// tree-type allowlist. Empty = sync and materialize everything.
@@ -1400,19 +1403,23 @@ func (a *App) SetKnownSpaceIdsFn(fn func() []string) {
 // tech-space index). Guest spaces load with an account-service
 // override so the commonspace signs as the guest identity — see
 // loadSpaceForCache.
-func (a *App) SetGuestKeyFn(fn func(spaceId string) crypto.PrivKey) {
+func (a *App) SetGuestKeyFn(fn func(spaceId string) (crypto.PrivKey, error)) {
 	a.guestKeyFn.Store(&fn)
 }
 
 // guestKeyFor resolves spaceId's guest identity, nil when the resolver
-// isn't wired yet or the space isn't guest-mode.
-func (a *App) guestKeyFor(spaceId string) crypto.PrivKey {
+// isn't wired yet or the space isn't guest-mode. An error means the
+// resolver could not tell.
+func (a *App) guestKeyFor(spaceId string) (crypto.PrivKey, error) {
 	fn := a.guestKeyFn.Load()
 	if fn == nil {
-		return nil
+		return nil, nil
 	}
 	return (*fn)(spaceId)
 }
+
+// SetSpaceHooks wires the upper layer's part of a space load.
+func (a *App) SetSpaceHooks(h SpaceHooks) { a.spaceHooks.Store(&h) }
 
 // BroadcastP2P re-runs the LAN handshake with every known local peer —
 // called when the tech-space index changes (new row synced, a joining

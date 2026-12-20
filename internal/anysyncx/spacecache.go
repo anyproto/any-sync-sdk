@@ -101,6 +101,24 @@ func (s *spaceWrapper) TryClose(ttl time.Duration) (bool, error) {
 	return closed, err
 }
 
+// SpaceHooks is the upper layer's part of a space load.
+type SpaceHooks interface {
+	// Admit refuses the load of a space that must not be opened, or
+	// pulled, on this device now. A load is shared by its callers, so the
+	// answer depends on shared state only, never on who asks.
+	Admit(ctx context.Context, spaceId string) error
+}
+
+// admit asks the wired hooks whether spaceId may load. Nothing wired
+// admits.
+func (a *App) admit(ctx context.Context, spaceId string) error {
+	h := a.spaceHooks.Load()
+	if h == nil {
+		return nil
+	}
+	return (*h).Admit(ctx, spaceId)
+}
+
 // spaceCache is the ocache plus its non-blocking Peek.
 type spaceCache interface {
 	ocache.OCache
@@ -119,12 +137,19 @@ func (a *App) newSpaceCache() spaceCache {
 }
 
 // loadSpaceForCache is the ocache LoadFunc. Independent of "is this a
-// regular space or the tech space" — both flow through here. Storage
-// must already exist (caller is expected to Create / Derive first if
-// the space is new).
+// regular space or the tech space" — both flow through here. Admission
+// comes first: a refused load opens, creates and pulls nothing. Missing
+// storage is created from the ctx's space description, or pulled.
 func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, error) {
 	if tok, ok := ctx.Value(loadTokenKey{}).(*loadToken); ok {
 		tok.ran.Store(true)
+	}
+	if err := a.admit(ctx, id); err != nil {
+		return nil, err
+	}
+	guestKey, err := a.guestKeyFor(id)
+	if err != nil {
+		return nil, fmt.Errorf("anysyncx: guest key %s: %w", id, err)
 	}
 	// The Tracker is constructed lazily and reused across reloads of
 	// the same spaceId; we wire it as commonspace.Deps.SyncStatus so
@@ -144,7 +169,7 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 	// network auth is peer-level; space-level identity is what the ACL
 	// checks. commonspace registers Deps.AccountService into the
 	// per-space app when set.
-	if guestKey := a.guestKeyFor(id); guestKey != nil {
+	if guestKey != nil {
 		deps.AccountService = newAccount(accountdata.New(a.keys.PeerKey, guestKey))
 	}
 	ctx, storeRefs := withLoadScope(ctx)
@@ -211,7 +236,7 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 	// Global p2p follows the space's key-value records and publishes
 	// this device's own. Local-only spaces never reach the network and
 	// guest-mode spaces sign as a shared identity, so neither takes part.
-	if a.global != nil && !a.localOnly.has(id) && a.guestKeyFor(id) == nil {
+	if a.global != nil && !a.localOnly.has(id) && guestKey == nil {
 		a.global.SpaceLoaded(id, globalSpaceKV{cs: cs})
 	}
 

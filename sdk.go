@@ -395,16 +395,22 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// be wired before any space load — guest rows are only ever loaded
 	// after the tech space is open, so this spot qualifies for both the
 	// headless and regular paths.
-	app.SetGuestKeyFn(func(spaceId string) crypto.PrivKey {
-		rec, ok := tsp.Get(context.Background(), spaceId)
+	app.SetGuestKeyFn(func(spaceId string) (crypto.PrivKey, error) {
+		if spaceId == tsp.SpaceId() {
+			return nil, nil
+		}
+		rec, ok, err := tsp.Lookup(context.Background(), spaceId)
+		if err != nil {
+			return nil, err
+		}
 		if !ok || rec.GuestKey == "" {
-			return nil
+			return nil, nil
 		}
 		key, err := crypto.DecodeKeyFromString(rec.GuestKey, crypto.UnmarshalEd25519PrivateKey, nil)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
-		return key
+		return key, nil
 	})
 	app.SyncStatus().SetCanWriteFn(func(spaceId string) bool {
 		if app.CanWrite(authproto.Permission_SyncWrite, spaceId) {
@@ -690,12 +696,9 @@ func (s *SDK) bootstrap(ctx context.Context) {
 	// spaces still load.
 	//
 	// Each row is re-read fresh before acting on it: the pass runs
-	// concurrently with user calls, and GetSpace below bypasses
-	// Service.Get's tombstone guard — acting on a stale active row
-	// after a mid-session Delete would re-pull the space from the nodes
-	// and resurrect it until the next boot. The fresh read shrinks that
-	// race to one iteration's processing time; the airtight fix is a
-	// tombstone guard on the load path itself — follow-up material.
+	// concurrently with user calls. The load itself refuses a deleted or
+	// pending row; the read here decides what else the pass does with
+	// the row (offload, skip, catch up).
 	//
 	// A failed list loads nothing; the read-state reconcile below still
 	// runs.

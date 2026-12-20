@@ -211,7 +211,11 @@ func (s *Service) handleRegularInvite(ctx context.Context, m inbox.Message) erro
 	// succeeded), so this is a cheap round; failure falls through to the
 	// local view.
 	_ = s.tsp.SyncHeads(ctx)
-	if rec, ok := s.tsp.Get(ctx, body.SpaceId); ok {
+	rec, ok, err := s.tsp.Lookup(ctx, body.SpaceId)
+	if err != nil {
+		return fmt.Errorf("%w: read row: %v", inbox.ErrRetry, err)
+	}
+	if ok {
 		if !rec.JoinEnded() {
 			return nil
 		}

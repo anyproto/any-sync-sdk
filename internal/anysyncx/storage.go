@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	anystorev1 "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"go.uber.org/zap"
 )
@@ -24,6 +26,9 @@ var (
 	errStorageDeleting = errors.New("anysyncx: space storage is being deleted")
 	// errStorageClosed refuses to open a space store after shutdown.
 	errStorageClosed = errors.New("anysyncx: space storage closed")
+	// errStorageHusk reports a store file that held no space and is
+	// removed.
+	errStorageHusk = errors.New("anysyncx: unfinished space storage removed")
 )
 
 // storeDrainTimeout bounds how long a delete waits for the other holders
@@ -265,8 +270,22 @@ func (s *storageProvider) WaitSpaceStorage(ctx context.Context, id string) (spac
 		}
 		st, err := spacestorage.New(ctx, id, db)
 		if err != nil {
+			husk := errors.Is(err, anystorev1.ErrCollectionNotFound) && isHusk(ctx, db)
 			_ = db.Close()
-			return nil, nil, err
+			if !husk {
+				return nil, nil, err
+			}
+			// A create killed before its commit left this file: it holds
+			// no space, and while it stays the space counts as stored.
+			// acquire runs one open per space, so no creator is behind it.
+			removeStoreFiles(path)
+			s.notifySetChange()
+			// A load that can build the storage does so now. Any other
+			// fails without a pull; the next one finds no file.
+			if _, ok := ctx.Value(commonspace.AddSpaceCtxKey).(commonspace.SpaceDescription); ok {
+				return nil, nil, spacestorage.ErrSpaceStorageMissing
+			}
+			return nil, nil, fmt.Errorf("%w: %s", errStorageHusk, id)
 		}
 		if err := s.ensureAddSeqIndex(id, db); err != nil {
 			_ = db.Close()
@@ -287,10 +306,7 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 			// Zero-byte husk (see WaitSpaceStorage) — sweep it, with its
 			// companions, and create fresh. Safe here: acquire runs one
 			// open per space, so no creator can be behind the empty file.
-			_ = os.Remove(path)
-			for _, suffix := range []string{"-wal", "-shm", ".lock"} {
-				_ = os.Remove(path + suffix)
-			}
+			removeStoreFiles(path)
 		}
 		db, err := anystorev1.Open(ctx, path, s.anyStoreConfig())
 		if err != nil {
@@ -299,7 +315,7 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 		st, err := spacestorage.Create(ctx, db, payload)
 		if err != nil {
 			_ = db.Close()
-			_ = os.Remove(path)
+			removeStoreFiles(path)
 			return nil, nil, err
 		}
 		if err := s.ensureAddSeqIndex(id, db); err != nil {
@@ -313,6 +329,23 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 	}
 	s.notifySetChange()
 	return st, nil
+}
+
+// isHusk reports a db that holds no collection. A space create commits
+// every collection in one transaction, so a db that has none is what a
+// create killed before its commit left behind. An unreadable db is not a
+// husk.
+func isHusk(ctx context.Context, db anystorev1.DB) bool {
+	names, err := db.GetCollectionNames(ctx)
+	return err == nil && len(names) == 0
+}
+
+// removeStoreFiles removes a store's db file and its companions: sqlite's
+// -wal and -shm and the durability sentinel.
+func removeStoreFiles(path string) {
+	for _, suffix := range []string{"", "-wal", "-shm", ".lock"} {
+		_ = os.Remove(path + suffix)
+	}
 }
 
 // acquire returns a new reference to the space's store, opening it with

@@ -262,6 +262,10 @@ type Service struct {
 	// join loads.
 	pendingLoads map[string]struct{}
 
+	// vouches holds the space ids a create or an accepted join lets load
+	// before their row says so; see vouch.
+	vouches vouchSet
+
 	// pushKeys caches the per-space derived push-notification keys —
 	// see push.go (PushKeys).
 	pushKeys pushKeyCache
@@ -331,6 +335,7 @@ func New(app *anysyncx.App, tsp *techspace.Service, indexer space.Indexer, db an
 	app.OnChildSign(s.childSignAnswered, s.recordedRow)
 	app.SetOwnFn(s.ownsOrMayOwn)
 	app.OnNodeRound(s.nodeRound)
+	app.SetSpaceHooks(s)
 	s.startJoinController()
 	// Wire the Total source for the sync-status rollup. The rollup
 	// loop reads the per-space `objects` row count via the live Store
@@ -1228,7 +1233,10 @@ func (s *Service) Get(ctx context.Context, spaceId string) (space.Space, error) 
 	if id := s.tsp.SpaceId(); id != "" && spaceId == id {
 		return s.techHandle(), nil
 	}
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: space %q: read row: %w", spaceId, err)
+	}
 	if !ok {
 		return nil, fmt.Errorf("spaceimpl: %w %q", space.ErrSpaceUnknown, spaceId)
 	}
@@ -1274,9 +1282,12 @@ func (s *Service) Get(ctx context.Context, spaceId string) (space.Space, error) 
 }
 
 // loadFailed marks a failed load in Get as space.ErrSpaceNotAvailable. A
-// cancelled caller and a newer CRDT version keep their own meaning.
+// cancelled caller, a newer CRDT version and a load refused on the row
+// keep their own meaning.
 func loadFailed(ctx context.Context, err error) error {
-	if ctx.Err() != nil || errors.Is(err, space.ErrCRDTVersionNewer) {
+	if ctx.Err() != nil || errors.Is(err, space.ErrCRDTVersionNewer) ||
+		errors.Is(err, space.ErrSpaceDeleted) || errors.Is(err, space.ErrSpaceUnknown) ||
+		errors.Is(err, space.ErrSpaceNotAccepted) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", space.ErrSpaceNotAvailable, err)
@@ -1297,13 +1308,13 @@ func (s *Service) techHandle() *techSpace {
 // (any-sync's NewSpace falls back to a SpacePull bootstrap on missing
 // storage) — or nil when loading is allowed. "Nothing is downloaded
 // until accepted" is the whole materialization gate: it guards every
-// pending flavor, not just direct-add invites. Every accept path flips
-// its row (or calls the unguarded load) before materializing, so
-// legitimate loads pass:
-//   - join: the ACL waiter's loadJoinedSpace uses load directly (the
-//     row stays "joining" until the load succeeds);
-//   - incoming 1-1: activateOneToOne flips both statuses to active
-//     first;
+// pending flavor, not just direct-add invites. Admit applies it to every
+// load. An accept path flips its row before it loads, or vouches for
+// the load and flips after:
+//   - join: the ACL waiter's loadJoinedSpace vouches (the row stays
+//     "joining" until the load succeeds);
+//   - incoming 1-1: activateOneToOne vouches and flips both statuses
+//     to active after the load;
 //   - direct-add invite: AcceptInvite flips the row to active before
 //     it loads.
 //
@@ -1334,11 +1345,11 @@ func MaterializeBlock(rec techspace.SpaceIndexRecord) error {
 	return nil
 }
 
-// load materializes spaceId unconditionally — no pending guard. Used by
-// Get after MaterializeBlock, and by the join controller's
-// post-acceptance loaders (loadJoinedSpace / loadAcceptedInvite), which
-// run while the row still carries its pending localStatus: the flip to
-// active happens only after a successful load.
+// load materializes spaceId. The row is checked by Admit inside the
+// cache load, not here. Used by Get, and under a vouch by the join
+// controller's post-acceptance loaders (loadJoinedSpace /
+// loadAcceptedInvite), which run while the row still carries its pending
+// status: the flip to active happens only after a successful load.
 func (s *Service) load(ctx context.Context, spaceId string) (space.Space, error) {
 	if _, err := s.app.GetSpace(ctx, spaceId); err != nil {
 		return nil, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err)
@@ -1523,10 +1534,14 @@ func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord
 // settings staying editable is deliberate (the row remains the
 // account's record of the space).
 func (s *Service) SetSettings(ctx context.Context, spaceId string, set map[string]any, unset []string) error {
-	if _, ok := s.tsp.Get(ctx, spaceId); !ok {
+	_, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: SetSettings: read row: %w", err)
+	}
+	if !ok {
 		return fmt.Errorf("spaceimpl: %w %q", space.ErrSpaceUnknown, spaceId)
 	}
-	_, err := s.tsp.SetSettings(ctx, spaceId, set, unset)
+	_, err = s.tsp.SetSettings(ctx, spaceId, set, unset)
 	return err
 }
 
@@ -1537,7 +1552,10 @@ func (s *Service) SetAnySpaceType(ctx context.Context, spaceId, anySpaceType str
 	if anySpaceType == "" {
 		return errors.New("spaceimpl: SetAnySpaceType: empty value")
 	}
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: SetAnySpaceType: read row: %w", err)
+	}
 	if !ok {
 		return fmt.Errorf("spaceimpl: %w %q", space.ErrSpaceUnknown, spaceId)
 	}
@@ -1551,7 +1569,7 @@ func (s *Service) SetAnySpaceType(ctx context.Context, spaceId, anySpaceType str
 	default:
 		return fmt.Errorf("spaceimpl: %w: %q on %q", space.ErrAnySpaceTypeSet, rec.AnySpaceType, spaceId)
 	}
-	_, err := s.tsp.SetAnySpaceType(ctx, spaceId, anySpaceType)
+	_, err = s.tsp.SetAnySpaceType(ctx, spaceId, anySpaceType)
 	return err
 }
 
@@ -1620,7 +1638,10 @@ func (s *Service) Delete(ctx context.Context, spaceId string) error {
 	if spaceId == s.tsp.SpaceId() {
 		return fmt.Errorf("spaceimpl: Delete: %w", space.ErrIsTechSpace)
 	}
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: Delete: read row: %w", err)
+	}
 	if ok && mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) == space.StatusJoining {
 		// Removing a pending join is a withdrawal, not a tombstone: the
 		// request would otherwise stay on the ACL chain. CancelJoin leaves
@@ -1892,7 +1913,11 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	if err != nil {
 		return nil, err
 	}
-	if rec, ok := s.tsp.Get(ctx, spaceId); !ok {
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: Derive: read row: %w", err)
+	}
+	if !ok {
 		if _, err := s.tsp.Add(ctx, techspace.SpaceIndexRecord{
 			Id:           spaceId,
 			Type:         space.SpaceTypeAny,
@@ -1942,6 +1967,8 @@ func (s *Service) loadDerived(ctx context.Context, req space.DeriveRequest) (spa
 	// ctxWithCreatePayload): derived ids are deterministic, so an
 	// out-of-band exists-check + create here would let two concurrent
 	// loads of the same seed race the storage create.
+	// Derive writes the row after this load.
+	defer s.vouch(spaceId)()
 	if _, err := s.app.GetSpaceCreating(ctxWithCreatePayload(ctx, storageCreate), spaceId); err != nil {
 		return "", false, err
 	}
@@ -2087,7 +2114,10 @@ func (s *Service) AcceptOneToOne(ctx context.Context, spaceId string) (space.Spa
 	if keys == nil {
 		return nil, errors.New("spaceimpl: anysyncx app has no account keys")
 	}
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: AcceptOneToOne: read row: %w", err)
+	}
 	if !ok {
 		return nil, fmt.Errorf("spaceimpl: AcceptOneToOne: %w %q", space.ErrSpaceUnknown, spaceId)
 	}
@@ -2115,7 +2145,10 @@ func (s *Service) AcceptOneToOne(ctx context.Context, spaceId string) (space.Spa
 // explicit OneToOne(peer) later overrides it. Pending rows carry no
 // storage, so there is nothing to offload.
 func (s *Service) DeclineOneToOne(ctx context.Context, spaceId string) error {
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: DeclineOneToOne: read row: %w", err)
+	}
 	if !ok {
 		return fmt.Errorf("spaceimpl: DeclineOneToOne: %w %q", space.ErrSpaceUnknown, spaceId)
 	}
@@ -2151,7 +2184,11 @@ func (s *Service) RegisterIncoming(ctx context.Context, peerIdentity string, dis
 	if err != nil {
 		return fmt.Errorf("spaceimpl: RegisterIncoming: %w", err)
 	}
-	if rec, ok := s.tsp.Get(ctx, spaceId); ok {
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: RegisterIncoming: read row: %w", err)
+	}
+	if ok {
 		// Existing row: respect an active space or sticky decline (no-op).
 		// For a still-pending row, (re)try resolving the peer's name — an
 		// earlier attempt may have run before the peer's symkey arrived.
@@ -2251,10 +2288,16 @@ func (s *Service) resolveOneToOnePeerName(ctx context.Context, peerIdentity stri
 // peerIdentity is recorded on a freshly-created row so any of the account's
 // devices can re-derive the space.
 func (s *Service) activateOneToOne(ctx context.Context, spaceId, peerIdentity string) (space.Space, error) {
+	// The row turns active after the load.
+	defer s.vouch(spaceId)()
 	if _, err := s.app.GetSpaceCreating(ctx, spaceId); err != nil {
 		return nil, err
 	}
-	if rec, ok := s.tsp.Get(ctx, spaceId); ok {
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: activate 1-1: read row: %w", err)
+	}
+	if ok {
 		// SetRemoteStatus(active) overrides a synced decline
 		// (oneToOneDeclined is non-terminal); SetLocalStatus clears a
 		// device-local pending. Both no-op if already active.
@@ -2341,7 +2384,10 @@ func (s *Service) Join(ctx context.Context, req space.JoinRequest) (space.Space,
 	// An existing row decides whether a request may be posted at all —
 	// checked before the RPC so a refused Join leaves no dangling request
 	// on the chain.
-	rec, exists := s.tsp.Get(ctx, inv.SpaceId)
+	rec, exists, err := s.tsp.Lookup(ctx, inv.SpaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: Join: read row: %w", err)
+	}
 	if exists && rec.IsDeleted() && !rec.Rejoinable() {
 		return nil, fmt.Errorf("spaceimpl: Join: space %q was deleted on this account: %w",
 			inv.SpaceId, space.ErrSpaceDeleted)
@@ -2498,7 +2544,10 @@ func (s *Service) rejoinDeleted(ctx context.Context, rec techspace.SpaceIndexRec
 // (the guard Get enforces), while the request record lives on the ACL
 // chain the nodes serve directly.
 func (s *Service) CancelJoin(ctx context.Context, spaceId string) error {
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: CancelJoin: read row: %w", err)
+	}
 	if !ok {
 		return fmt.Errorf("spaceimpl: CancelJoin: %w %q", space.ErrSpaceUnknown, spaceId)
 	}
@@ -2515,7 +2564,7 @@ func (s *Service) CancelJoin(ctx context.Context, spaceId string) error {
 	// node reject the record instead, with an opaque transport error —
 	// one re-snapshot tells the two apart, so a benign race never
 	// surfaces as a hard failure.
-	err := translateACLError(jc.CancelJoin(ctx, spaceId))
+	err = translateACLError(jc.CancelJoin(ctx, spaceId))
 	if err != nil && !errors.Is(err, list.ErrNoSuchRecord) && !errors.Is(err, space.ErrPlanRequired) && ctx.Err() == nil {
 		err = translateACLError(jc.CancelJoin(ctx, spaceId))
 	}
@@ -2674,7 +2723,11 @@ func (s *Service) JoinGuest(ctx context.Context, invite string) (space.Space, er
 	if err != nil {
 		return nil, fmt.Errorf("spaceimpl: JoinGuest: encode guest key: %w", err)
 	}
-	if rec, ok := s.tsp.Get(ctx, inv.SpaceId); ok {
+	rec, ok, err := s.tsp.Lookup(ctx, inv.SpaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: JoinGuest: read row: %w", err)
+	}
+	if ok {
 		rejoin := rec.GuestKey != "" && rec.RemoteStatus == techspace.GuestDeletedRemoteStatus &&
 			rec.LocalStatus != techspace.StatusDeleted
 		if rec.IsDeleted() && !rejoin {
@@ -2764,7 +2817,10 @@ const inviteLoadingLocalStatus = "inviteLoading"
 // ErrInviteAcceptPending) and the join controller finishes the load
 // durably in the background.
 func (s *Service) AcceptInvite(ctx context.Context, spaceId string) (space.Space, error) {
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: AcceptInvite: read row: %w", err)
+	}
 	if !ok {
 		return nil, fmt.Errorf("spaceimpl: AcceptInvite: %w %q", space.ErrSpaceUnknown, spaceId)
 	}
@@ -2836,7 +2892,10 @@ var ErrInviteAcceptPending = fmt.Errorf("spaceimpl: %w", space.ErrInviteAcceptPe
 // the account stays a member on the space's ACL — and nothing was
 // materialized, so there is nothing to offload.
 func (s *Service) DeclineInvite(ctx context.Context, spaceId string) error {
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: DeclineInvite: read row: %w", err)
+	}
 	if !ok {
 		return fmt.Errorf("spaceimpl: DeclineInvite: %w %q", space.ErrSpaceUnknown, spaceId)
 	}

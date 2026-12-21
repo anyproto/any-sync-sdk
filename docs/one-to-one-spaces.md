@@ -130,11 +130,14 @@ Rules:
 `OneToOne` builds the storage payload and passes it to `activateOneToOne`,
 which both entry points share:
 
-1. `app.GetSpace` loads the space, creating storage from the payload when
-   absent.
-2. The index row is upserted: `RemoteStatus = active`, `LocalStatus =
-   active` (or a new row with `Type = SpaceTypeOneToOne` and the peer).
-3. `ensureSpaceIndexWiring`, `newSpace`, `goSeed`.
+1. In an exclusive section of the space, storage is created from the
+   payload when absent, then the index row is written: `RemoteStatus =
+   active`, `LocalStatus = active` (or a new row with `Type =
+   SpaceTypeOneToOne` and the peer). A loaded 1-1 keeps its runtime and
+   has its row written while the runtime is held open.
+2. `app.GetSpace` loads the space.
+3. The space's attachment wires the 1-1 keys watcher (`wireOneToOne`) and
+   seeds in the background (`goSeed`).
 4. The peer's name resolves onto the row in the background.
 
 `deriveOneToOneId` computes the id without creating storage;
@@ -271,7 +274,7 @@ channel: its read key is held by exactly the two participants.
   account writes the same bytes and an equal row is left alone; a differing
   row can only mean the derivation changed. Existing 1-1s heal on the first
   `Get`.
-- **Watch** (`oneToOneKeysWatcher`, wired by `ensureSpaceIndexWiring` for
+- **Watch** (`oneToOneKeysWatcher`, wired by the space's attachment for
   1-1 spaces only): a subscription on `(spaceIndexObjectId, identityKeys)`
   with a one-shot reconcile on start. Only the row keyed by the row's
   `OneToOnePeer` goes to the identities directory (`SetIdentityMetaKey`,

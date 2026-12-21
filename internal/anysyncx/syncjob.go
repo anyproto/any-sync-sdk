@@ -1,6 +1,7 @@
 package anysyncx
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync"
@@ -127,48 +128,30 @@ type syncItemSnap struct {
 	local bool
 }
 
-type roundGate struct {
-	inlineCtx context.Context
-	waitCtx   context.Context
-}
-
 type syncJob struct {
 	ctx          context.Context
-	inlineCtx    context.Context
-	waitCtx      context.Context
 	t            *treeSyncerAdapter
 	cancel       context.CancelFunc
-	inlineCancel context.CancelFunc
-	waitCancel   context.CancelFunc
 	passCancel   context.CancelFunc
 	wake         chan struct{}
 	drainCh      chan struct{}
-	drainSem     chan struct{}
 	items        map[string]*syncItem
 	seq          uint64
 	roundActive  int
 	inlineActive int
 	mu           sync.Mutex
 	running      bool
-	paused       bool
 	closed       bool
 }
 
 func newSyncJob(t *treeSyncerAdapter) *syncJob {
 	ctx, cancel := context.WithCancel(context.Background())
-	inlineCtx, inlineCancel := context.WithCancel(ctx)
-	waitCtx, waitCancel := context.WithCancel(ctx)
 	return &syncJob{
-		ctx:          ctx,
-		inlineCtx:    inlineCtx,
-		waitCtx:      waitCtx,
-		t:            t,
-		cancel:       cancel,
-		inlineCancel: inlineCancel,
-		waitCancel:   waitCancel,
-		wake:         make(chan struct{}, 1),
-		drainSem:     make(chan struct{}, 1),
-		items:        map[string]*syncItem{},
+		ctx:    ctx,
+		t:      t,
+		cancel: cancel,
+		wake:   make(chan struct{}, 1),
+		items:  map[string]*syncItem{},
 	}
 }
 
@@ -224,8 +207,8 @@ func (j *syncJob) add(p peer.Peer, existing, missing, parked []string) []*syncIt
 	for _, it := range j.items {
 		out = append(out, it)
 	}
-	slices.SortFunc(out, func(a, b *syncItem) int { return int(a.seq - b.seq) })
-	if len(out) == 0 || j.closed || j.paused {
+	slices.SortFunc(out, func(a, b *syncItem) int { return cmp.Compare(a.seq, b.seq) })
+	if len(out) == 0 || j.closed {
 		return out
 	}
 	if !j.running {
@@ -246,14 +229,14 @@ func (j *syncJob) startLoopLocked() {
 }
 
 // wait returns once every item is handled, or the caller's context
-// ends (its error), or the active round/job closes (nil: the space is going away).
-func (j *syncJob) wait(ctx, roundCtx context.Context, items []*syncItem) error {
+// ends (its error), or the job closes (nil: the space is going away).
+func (j *syncJob) wait(ctx context.Context, items []*syncItem) error {
 	for _, it := range items {
 		select {
 		case <-it.done:
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-roundCtx.Done():
+		case <-j.ctx.Done():
 			return nil
 		}
 	}
@@ -267,9 +250,21 @@ func (j *syncJob) count() int {
 	return len(j.items)
 }
 
+// unfinishedMissing lists the queued trees the diff named as missing
+// that were not handled.
+func (j *syncJob) unfinishedMissing() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var out []string
+	for id, it := range j.items {
+		if it.kind == syncMissing && !it.finished {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // abort marks the job closed and cancels its context without blocking.
-// Used inside spaceWrapper.Close / TryClose under ocache's closing state
-// after EvictSpace or CloseSyncJobs has already drained active workers.
 func (j *syncJob) abort() {
 	j.mu.Lock()
 	j.closed = true
@@ -305,84 +300,10 @@ func (j *syncJob) waitDrain(ctx context.Context, readyLocked func() bool) error 
 	}
 }
 
-// drainForEvict pauses new work, cancels the active pass/round, and
-// waits for running workers and SyncAll rounds to finish while the space
-// remains reachable in ocache. It returns a release func to run after
-// ocache removal: if RemoveSame closed the wrapper, abort() has sealed
-// the job; if RemoveSame did not close it (e.g. ctx expired first),
-// release unpauses and resumes the job so the cached space stays healthy.
-func (j *syncJob) drainForEvict(ctx context.Context) (func(), error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case j.drainSem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-
-	j.mu.Lock()
-	if !j.closed {
-		j.paused = true
-	}
-	passCancel := j.passCancel
-	inlineCancel := j.inlineCancel
-	j.mu.Unlock()
-
-	if passCancel != nil {
-		passCancel()
-	}
-	if inlineCancel != nil {
-		inlineCancel()
-	}
-
-	resumeIfLive := func() {
-		j.mu.Lock()
-		j.paused = false
-		if !j.closed {
-			if j.inlineCtx.Err() != nil {
-				j.inlineCtx, j.inlineCancel = context.WithCancel(j.ctx)
-			}
-			if j.waitCtx.Err() != nil {
-				j.waitCtx, j.waitCancel = context.WithCancel(j.ctx)
-			}
-			if !j.running && len(j.items) > 0 {
-				j.startLoopLocked()
-			}
-		}
-		j.mu.Unlock()
-		<-j.drainSem
-	}
-
-	if err := j.waitDrain(ctx, func() bool {
-		return !j.running && j.inlineActive == 0
-	}); err != nil {
-		resumeIfLive()
-		return nil, err
-	}
-
-	j.mu.Lock()
-	waitCancel := j.waitCancel
-	j.mu.Unlock()
-	if waitCancel != nil {
-		waitCancel()
-	}
-
-	if err := j.waitDrain(ctx, func() bool {
-		return j.roundActive == 0
-	}); err != nil {
-		resumeIfLive()
-		return nil, err
-	}
-
-	var once sync.Once
-	return func() { once.Do(resumeIfLive) }, nil
-}
-
 // close ends the job and waits for its workers and any active SyncAll rounds.
 // Items left in the queue stay counted: a tree fetched and not
 // materialized is in storage without being in the projection, and the
-// close-time watermark gate reads the count (App.SyncingTreeCount).
+// closing runtime parks it (parkUnfinished).
 func (j *syncJob) close() {
 	j.mu.Lock()
 	j.closed = true
@@ -393,17 +314,14 @@ func (j *syncJob) close() {
 	})
 }
 
-func (j *syncJob) enterRound() (roundGate, bool) {
+func (j *syncJob) enterRound() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.closed || j.paused {
-		return roundGate{}, false
+	if j.closed {
+		return false
 	}
 	j.roundActive++
-	return roundGate{
-		inlineCtx: j.inlineCtx,
-		waitCtx:   j.waitCtx,
-	}, true
+	return true
 }
 
 func (j *syncJob) leaveRound() {
@@ -418,7 +336,7 @@ func (j *syncJob) leaveRound() {
 func (j *syncJob) enterInline() bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.closed || j.paused {
+	if j.closed {
 		return false
 	}
 	j.inlineActive++
@@ -440,7 +358,7 @@ func (j *syncJob) loop(passCtx context.Context, passCancel context.CancelFunc) {
 		j.mu.Lock()
 		j.running = false
 		j.passCancel = nil
-		if !j.closed && !j.paused && len(j.items) > 0 {
+		if !j.closed && len(j.items) > 0 {
 			j.startLoopLocked()
 		}
 		if !j.running {
@@ -513,7 +431,7 @@ func (j *syncJob) take(pick func(*syncItem) bool) []*syncItem {
 			out = append(out, it)
 		}
 	}
-	slices.SortFunc(out, func(a, b *syncItem) int { return int(a.seq - b.seq) })
+	slices.SortFunc(out, func(a, b *syncItem) int { return cmp.Compare(a.seq, b.seq) })
 	return out
 }
 
@@ -547,7 +465,7 @@ func (j *syncJob) takeFirst(passCtx context.Context) []*syncItem {
 }
 
 // each runs fn over items on up to workers goroutines and returns when
-// every call has returned; a closing or paused pass runs nothing more.
+// every call has returned; a closing pass runs nothing more.
 func (j *syncJob) each(passCtx context.Context, items []*syncItem, workers int, fn func(*syncItem)) {
 	eachOf(items, workers, func(it *syncItem) {
 		if passCtx.Err() != nil {

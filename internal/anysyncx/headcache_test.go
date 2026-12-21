@@ -108,3 +108,32 @@ func TestHeadSync_FallsThroughOnElementsRequest(t *testing.T) {
 	})
 	require.Error(t, err)
 }
+
+// TestDeleteSpaceStorage_DropsTheCachedHash checks that deleting a
+// space's storage drops its cached head hash: a full-range probe of the
+// deleted space is not answered from the cache.
+func TestDeleteSpaceStorage_DropsTheCachedHash(t *testing.T) {
+	ctx := context.Background()
+	a := newOfflineApp(t)
+	newTestHooks(a, nil)
+	sp := deriveTestSpace(t, a, "test.headcache.delete", false)
+	_, err := sp.load(ctx, a)
+	require.NoError(t, err)
+	a.HeadCache().Set(sp.id, hex.EncodeToString([]byte("0123456789abcdef0123")))
+	probe := &spacesyncproto.HeadSyncRequest{
+		SpaceId:  sp.id,
+		DiffType: spacesyncproto.DiffType_V3,
+		Ranges:   []*spacesyncproto.HeadSyncRange{{From: 0, To: math.MaxUint64}},
+	}
+	resp, err := a.sync.HeadSync(ctx, probe)
+	require.NoError(t, err)
+	require.Len(t, resp.Results, 1)
+
+	require.NoError(t, a.WithSpaceClosed(ctx, sp.id, func(ctx context.Context) error {
+		return a.DeleteSpaceStorage(ctx, sp.id)
+	}))
+	_, ok := a.HeadCache().Get(sp.id)
+	assert.False(t, ok, "the hash of a deleted space is cached")
+	_, err = a.sync.HeadSync(ctx, probe)
+	assert.Error(t, err, "the cache answered the probe of a deleted space")
+}

@@ -59,7 +59,10 @@ func (s *Service) CreateChild(ctx context.Context, req space.CreateChildRequest)
 // acceptedRow returns the index row of a space the account holds as an
 // accepted space: not unknown, deleted or pending.
 func (s *Service) acceptedRow(ctx context.Context, op, spaceId string) (techspace.SpaceIndexRecord, error) {
-	rec, ok := s.tsp.Get(ctx, spaceId)
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return rec, fmt.Errorf("spaceimpl: %s: read row: %w", op, err)
+	}
 	if !ok {
 		return rec, fmt.Errorf("spaceimpl: %s: %w %q", op, space.ErrSpaceUnknown, spaceId)
 	}

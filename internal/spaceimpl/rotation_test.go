@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"storj.io/drpc"
 
+	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -280,29 +281,26 @@ func TestAclMirrorWatcher_RotationRetriesPastTheBudget(t *testing.T) {
 }
 
 // A rotation that found no network is tried again when a tree node
-// answers a head-sync round of the space, once.
+// answers a head-sync round of the space, once. A round of a space that
+// is not loaded kicks nothing and loads nothing.
 func TestService_NodeRoundKicksARotationThatAwaitsTheNetwork(t *testing.T) {
-	w := &aclMirrorWatcher{id: "space.1", kickCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
-	s := &Service{aclMirrorWatchers: map[string]*aclMirrorWatcher{w.id: w}}
-	kicked := func() bool {
-		select {
-		case <-w.kickCh:
-			return true
-		default:
-			return false
-		}
-	}
+	e := newLifecycleEnv(t, "node-round")
+	id := e.addSpace(t, techspace.SpaceIndexRecord{})
+	_, a := e.load(t, id)
+	stored := e.addSpace(t, techspace.SpaceIndexRecord{})
+	w := standInAclMirror(a)
 
-	s.nodeRound(w.id)
-	assert.False(t, kicked(), "nothing awaits the network")
+	e.s.nodeRound(id)
+	assert.False(t, kicked(w), "nothing awaits the network")
 
 	w.awaitsNetwork.Store(true)
-	s.nodeRound("space.2")
-	assert.False(t, kicked(), "a round of another space")
-	s.nodeRound(w.id)
-	assert.True(t, kicked())
-	s.nodeRound(w.id)
-	assert.False(t, kicked(), "one kick for one failure")
+	e.s.nodeRound(stored)
+	assert.False(t, kicked(w), "a round of another space")
+	e.requireNotLoaded(t, stored)
+	e.s.nodeRound(id)
+	assert.True(t, kicked(w))
+	e.s.nodeRound(id)
+	assert.False(t, kicked(w), "one kick for one failure")
 }
 
 // recordNode answers AclAddRecord with answer. With taken set it holds
@@ -404,8 +402,12 @@ func TestIsPlanRequiredRotationErr(t *testing.T) {
 }
 
 func TestService_WakePlanRequiredRotations(t *testing.T) {
-	w1 := &aclMirrorWatcher{id: "space.1", kickCh: make(chan struct{}, 1), stopCh: make(chan struct{}), attempts: aclMirrorRetryMax}
-	w2 := &aclMirrorWatcher{id: "space.2", kickCh: make(chan struct{}, 1), stopCh: make(chan struct{}), attempts: aclMirrorRetryMax}
+	e := newLifecycleEnv(t, "wake-plan")
+	_, a1 := e.load(t, e.addSpace(t, techspace.SpaceIndexRecord{}))
+	_, a2 := e.load(t, e.addSpace(t, techspace.SpaceIndexRecord{}))
+	stored := e.addSpace(t, techspace.SpaceIndexRecord{})
+	w1, w2 := standInAclMirror(a1), standInAclMirror(a2)
+	w1.attempts = aclMirrorRetryMax
 	w1.scheduleRetry(true)
 	t.Cleanup(func() {
 		w1.retryMu.Lock()
@@ -415,25 +417,12 @@ func TestService_WakePlanRequiredRotations(t *testing.T) {
 		w1.retryMu.Unlock()
 	})
 
-	s := &Service{aclMirrorWatchers: map[string]*aclMirrorWatcher{
-		w1.id: w1,
-		w2.id: w2,
-	}}
-	kicked := func(w *aclMirrorWatcher) bool {
-		select {
-		case <-w.kickCh:
-			return true
-		default:
-			return false
-		}
-	}
-
-	s.WakePlanRequiredRotations()
+	e.s.WakePlanRequiredRotations()
 	assert.False(t, kicked(w1))
 	assert.False(t, kicked(w2))
 
 	w1.awaitsPlan.Store(true)
-	s.WakePlanRequiredRotations()
+	e.s.WakePlanRequiredRotations()
 	assert.True(t, kicked(w1), "watcher awaiting plan wakes immediately")
 	assert.False(t, kicked(w2), "watcher not awaiting plan is untouched")
 
@@ -442,7 +431,28 @@ func TestService_WakePlanRequiredRotations(t *testing.T) {
 	assert.Nil(t, w1.retryTimer, "5-minute retry timer is cancelled on grant wake")
 	w1.retryMu.Unlock()
 
-	s.WakePlanRequiredRotations()
+	e.s.WakePlanRequiredRotations()
 	assert.False(t, kicked(w1), "one wake per deferred failure")
 	assert.Equal(t, uint64(3), w1.planWakeSeq.Load())
+	e.requireNotLoaded(t, stored)
+}
+
+// standInAclMirror makes an idle watcher a's ACL mirror, so a test reads
+// the kicks that reach the mirror.
+func standInAclMirror(a *spaceAttachment) *aclMirrorWatcher {
+	w := &aclMirrorWatcher{s: a.s, id: a.id, a: a, kickCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
+	a.mu.Lock()
+	a.aclMirror = w
+	a.mu.Unlock()
+	return w
+}
+
+// kicked takes a pending kick of w.
+func kicked(w *aclMirrorWatcher) bool {
+	select {
+	case <-w.kickCh:
+		return true
+	default:
+		return false
+	}
 }

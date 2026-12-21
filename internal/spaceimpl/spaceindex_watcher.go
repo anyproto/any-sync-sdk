@@ -49,8 +49,7 @@ type spaceIndexWatcher struct {
 }
 
 // newSpaceIndexWatcher constructs the watcher, subscribes, fires the
-// initial mirror, and starts the loop goroutine. Returns the watcher
-// ready for watcherRegistry.register; the caller still owns the
+// initial mirror, and starts the loop goroutine. The caller owns the
 // stop() lifecycle.
 func newSpaceIndexWatcher(ctx context.Context, store *spaceobjects.Store, indexer space.Indexer, spaceId, spaceIndexObjectId string) *spaceIndexWatcher {
 	// Register a sub scoped to this object's `properties` dataset.
@@ -80,8 +79,6 @@ func newSpaceIndexWatcher(ctx context.Context, store *spaceobjects.Store, indexe
 	go w.loop()
 	return w
 }
-
-func (w *spaceIndexWatcher) spaceID() string { return w.spaceId }
 
 func (w *spaceIndexWatcher) stop() {
 	w.stopOnce.Do(func() {
@@ -181,6 +178,4 @@ func getString(v *anyenc.Value, key string) string {
 	return v.GetString(key)
 }
 
-// Compile-time check: spaceIndexWatcher satisfies stopper so it can
-// register with watcherRegistry alongside memberWatcher.
 var _ stopper = (*spaceIndexWatcher)(nil)

@@ -387,9 +387,9 @@ func (s *Service) loadAcceptedInvite(ctx context.Context, spaceId string) {
 					zap.String("spaceId", spaceId), zap.Error(err))
 			}
 		}
-		// load, not Get: the row keeps its loading localStatus until the
-		// load succeeds, and the pending guard must not see it.
-		if _, err := s.load(ctx, spaceId); err == nil {
+		// Vouched: the row keeps its loading localStatus, or a status a
+		// failed flip above left, until the load succeeds.
+		if _, err := s.loadVouched(ctx, spaceId); err == nil {
 			if _, err := s.tsp.SetLocalStatus(ctx, spaceId, techspace.StatusActive); err == nil {
 				s.kickJoinController()
 				return
@@ -508,9 +508,9 @@ func (s *Service) loadJoinedSpace(ctx context.Context, spaceId string) {
 				}
 			}
 		}
-		// load, not Get: the row stays "joining" until the load succeeds,
-		// and the pending guard must not see it.
-		if _, err := s.load(ctx, spaceId); err == nil {
+		// Vouched: the row stays "joining", or ended, until the load
+		// succeeds.
+		if _, err := s.loadVouched(ctx, spaceId); err == nil {
 			if err := s.flipJoinActive(ctx, spaceId); err == nil {
 				s.kickJoinController()
 				return

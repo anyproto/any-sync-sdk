@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ func rowsFor(rows map[string]techspace.SpaceIndexRecord) func(string) (techspace
 // TestReadSyncEngineFor_Gate pins the liveness decision: only an
 // active tech-space row with local storage reaches the engine lookup;
 // absent / deleted / pending / storage-less rows short-circuit to nil
-// without touching StoreFor (no Store construction for dead spaces).
+// without touching StoreFor (no space load for dead spaces).
 func TestReadSyncEngineFor_Gate(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "gate.db"), nil)
@@ -63,7 +64,7 @@ func TestReadSyncEngineFor_Gate(t *testing.T) {
 	gate := readSyncEngineFor(
 		rowsFor(rows),
 		func(spaceId string) bool { return spaceId != "sp-nostorage" },
-		func(spaceId string) *readstate.Engine {
+		func(_ context.Context, spaceId string) *readstate.Engine {
 			calls[spaceId]++
 			return eng
 		},
@@ -74,13 +75,13 @@ func TestReadSyncEngineFor_Gate(t *testing.T) {
 		"sp-joining", "sp-invpending", "sp-invdeclined", "sp-1to1-pending", "sp-1to1-decl",
 		"sp-nostorage",
 	} {
-		assert.Nil(t, gate(spaceId), spaceId)
+		assert.Nil(t, gate(context.Background(), spaceId), spaceId)
 	}
 	assert.Empty(t, calls, "gated spaces must not reach the engine lookup")
 
 	// A live space that hasn't loaded yet passes: the gate consults only
-	// the row and storage existence, and the store builds lazily behind it.
-	assert.Same(t, eng, gate("sp-live"))
+	// the row and storage existence, and the space loads behind it.
+	assert.Same(t, eng, gate(context.Background(), "sp-live"))
 	assert.Equal(t, map[string]int{"sp-live": 1}, calls)
 }
 
@@ -131,7 +132,8 @@ func frontierKV(key, peerId string, heads []string) innerstorage.KeyValue {
 // TestReadSyncGate_ReconcileAllDeadSpace runs the gated EngineFor
 // through a real readsync.ReconcileAll over frontier keys of a dead
 // and a live space, with the engine lookup building REAL
-// spaceobjects.Stores (drain kick included, like spaceimpl.storeFor).
+// spaceobjects.Stores (drain kick included, like a space attachment's
+// Start).
 // The dead space's keys must not construct a Store — and therefore
 // must not re-create its `<spaceId>__detached` collection — while the
 // live space's frontier still merges.
@@ -171,12 +173,12 @@ func TestReadSyncGate_ReconcileAllDeadSpace(t *testing.T) {
 				},
 			}}},
 		})
-		// First-touch drain kick, same as spaceimpl.storeFor — the side
+		// Drain kick, same as a space attachment's Start — the side
 		// effect that open-or-creates `<spaceId>__detached`.
 		st.NotifyDrainer(types.DataVersionPair{})
 		return st
 	}
-	engineOf := func(spaceId string) *readstate.Engine {
+	engineOf := func(_ context.Context, spaceId string) *readstate.Engine {
 		storesMu.Lock()
 		defer storesMu.Unlock()
 		st, ok := stores[spaceId]
@@ -194,7 +196,7 @@ func TestReadSyncGate_ReconcileAllDeadSpace(t *testing.T) {
 	gate := readSyncEngineFor(rowsFor(rows), func(string) bool { return true }, engineOf)
 
 	// Live space: one tracked unread change another device has read.
-	eng := gate(liveSpace)
+	eng := gate(context.Background(), liveSpace)
 	require.NotNil(t, eng)
 	require.NoError(t, eng.WriteTx(ctx, func(txCtx context.Context) error {
 		return eng.TrackChange(txCtx, readstate.Track{
@@ -232,12 +234,7 @@ func TestReadSyncGate_ReconcileAllDeadSpace(t *testing.T) {
 	require.Eventually(t, func() bool {
 		names, err := db.GetCollectionNames(ctx)
 		require.NoError(t, err)
-		for _, n := range names {
-			if n == liveSpace+"__detached" {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(names, liveSpace+"__detached")
 	}, 2*time.Second, 10*time.Millisecond, "live space drain creates its _detached collection")
 	names, err := db.GetCollectionNames(ctx)
 	require.NoError(t, err)

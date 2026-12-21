@@ -168,7 +168,8 @@ func TestE2E_SelectiveSyncPayloads(t *testing.T) {
 	// Skip markers recorded for every non-payloads tree we know about.
 	svcB, ok := sdkB.Spaces().(*spaceimpl.Service)
 	require.True(t, ok, "Spaces() must be the spaceimpl service")
-	storeB := svcB.StoreFor(sp.Id())
+	storeB, err := svcB.StoreFor(ctx, sp.Id())
+	require.NoError(t, err)
 	for _, id := range []string{ownerId, otherId, typeId} {
 		id := id
 		if !waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {

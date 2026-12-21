@@ -118,7 +118,7 @@ Controller construction (crdt/reindex.go):
      dataset keys against registered `FormatVersion`)
   3. Stale names hang off the Controller as its re-index verdict
 
-Space store start (spaceimpl/service.go::storeFor):
+Space store start (spaceimpl/attachment.go::Start):
   0b. StartReindexSweep: scan _meta for this space's stale objects (`hv`, `uv`,
       or interrupted rebuild flags) and load them in the background, paced
 

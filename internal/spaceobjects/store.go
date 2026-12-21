@@ -5,7 +5,7 @@
 // Hides the detail that any-sync trees are loaded inside the
 // commonspace.Space (which is itself ocache-managed). Callers ask for
 // Get(objectId) and get back a ready *object.Object — under the hood
-// we go through anysyncx.GetSpace, BuildTree, ColdRestore.
+// we go through the store's space, BuildTree, ColdRestore.
 //
 // MVP scope: every Object registers the same handler set —
 // SystemPropertiesHandler on "properties", typetype.PropertyHandler
@@ -32,6 +32,7 @@ import (
 	"github.com/anyproto/any-store/v2/query"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
@@ -42,7 +43,6 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/anyencx"
-	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
 	"github.com/anyproto/any-sync-sdk/internal/history"
@@ -151,7 +151,8 @@ type DeriveOpts struct {
 // listener via TryClose, so stale tree references can't fire
 // callbacks on a freshly-loaded peer Object.
 type Store struct {
-	app     *anysyncx.App
+	closed  atomic.Bool
+	cs      commonspace.Space
 	db      anystore.DB
 	signKey crypto.PrivKey
 	alloc   *object.VersionAllocator
@@ -490,7 +491,9 @@ type SystemDataset struct {
 // handler set, runtime dataset catalog, schema gate. ExtTypes and
 // SystemDatasets extend the handler set.
 type StoreConfig struct {
-	App     *anysyncx.App
+	// Space is the opened space the store serves; nil in tests that
+	// touch the database only.
+	Space   commonspace.Space
 	DB      anystore.DB
 	SignKey crypto.PrivKey
 	SpaceId string
@@ -663,7 +666,7 @@ func moduleInfoOf(m handler.Module) types.ModuleInfo {
 func NewStore(cfg StoreConfig) *Store {
 	s := &Store{
 		gaps:                 NewGapSet(),
-		app:                  cfg.App,
+		cs:                   cfg.Space,
 		db:                   cfg.DB,
 		signKey:              cfg.SignKey,
 		alloc:                cfg.Alloc,
@@ -842,11 +845,15 @@ func NewStore(cfg StoreConfig) *Store {
 // dispatcher) and tears down the object cache (which closes every
 // resident Object). Safe to call multiple times.
 func (s *Store) Close() error {
+	s.closed.Store(true)
 	s.stopRelease()
 	s.stopSweep()
 	s.stopIndexSync()
 	if s.readMat != nil {
 		s.readMat.close()
+	}
+	if s.readState != nil {
+		s.readState.Close()
 	}
 	derr := s.drainer.Close()
 	if s.cache != nil {
@@ -858,6 +865,9 @@ func (s *Store) Close() error {
 	}
 	return derr
 }
+
+// Closed reports that Close has started.
+func (s *Store) Closed() bool { return s.closed.Load() }
 
 // SubEngine returns the per-space live-query engine. Used by the
 // space layer to back Query.Subscribe.
@@ -1315,6 +1325,9 @@ func (s *Store) keyedCollection(ctx context.Context, dataset string) (anystore.C
 		return coll, nil
 	}
 	s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, ErrStoreClosed
+	}
 	collName := s.spaceId + "_" + dataset
 	coll, err := s.db.Collection(ctx, collName)
 	if err != nil {
@@ -1344,6 +1357,9 @@ func (s *Store) SharedObjects(ctx context.Context) (anystore.Collection, error) 
 		return coll, nil
 	}
 	s.mu.Unlock()
+	if s.closed.Load() {
+		return nil, ErrStoreClosed
+	}
 	collName := s.spaceId + "_" + SpaceObjectsCollection
 	coll, err := s.db.Collection(ctx, collName)
 	if err != nil {
@@ -1568,11 +1584,10 @@ func (s *Store) PutTreeFromPayload(ctx context.Context, payload treestorage.Tree
 // space has no storage attached: the tree probes read that as "nothing
 // here", CheckDeriveParent as a refusal.
 func (s *Store) headStorage(ctx context.Context) (hs headstorage.HeadStorage, ok bool, err error) {
-	handle, err := s.app.GetSpace(ctx, s.spaceId)
-	if err != nil {
-		return nil, false, err
+	if s.cs == nil {
+		return nil, false, errNoSpace
 	}
-	st := handle.Inner().Storage()
+	st := s.cs.Storage()
 	if st == nil {
 		return nil, false, nil
 	}
@@ -1644,19 +1659,13 @@ func (s *Store) HoldsTree(ctx context.Context, treeId string) bool {
 	return err == nil && !skipped
 }
 
-// peekStorage returns the storage of the space if it is already
-// loaded, without loading it or waiting on a load in flight. resident
-// is false while it is not; st is nil for a resident space that holds
-// no storage (closing, or not fully opened).
+// peekStorage returns the storage of the store's space. resident is
+// false for a store built without one and for a closed store.
 func (s *Store) peekStorage() (st spacestorage.SpaceStorage, resident bool) {
-	if s.app == nil {
+	if s.cs == nil || s.closed.Load() {
 		return nil, false
 	}
-	handle, ok := s.app.PeekSpace(s.spaceId)
-	if !ok {
-		return nil, false
-	}
-	return handle.Inner().Storage(), true
+	return s.cs.Storage(), true
 }
 
 // treeEntryOf reads one head entry; an absent tree is the zero value.
@@ -1678,6 +1687,12 @@ func treeEntryOf(ctx context.Context, hs headstorage.HeadStorage, treeId string)
 // ErrSpaceStorageUnavailable: the space holds no storage to read head
 // entries from (closing, or not fully opened). Not a sync state.
 var ErrSpaceStorageUnavailable = errors.New("spaceobjects: space storage unavailable")
+
+// errNoSpace is returned by a store built without a space.
+var errNoSpace = errors.New("spaceobjects: store has no space")
+
+// ErrStoreClosed refuses a call on a closed Store.
+var ErrStoreClosed = errors.New("spaceobjects: store is closed")
 
 // TreeEntries reads the head entries of several trees over one storage
 // handle, in the order given; an absent tree is the zero value. Unlike
@@ -1757,15 +1772,14 @@ func (s *Store) Create(ctx context.Context, opts CreateOpts) (*object.Object, er
 	if err := validateEncryptionClass(opts.ChangeType, opts.Unencrypted); err != nil {
 		return nil, err
 	}
-	handle, err := s.app.GetSpace(ctx, s.spaceId)
-	if err != nil {
-		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
+	if s.cs == nil {
+		return nil, errNoSpace
 	}
 	seed := make([]byte, 32)
 	if _, err := rand.Read(seed); err != nil {
 		return nil, err
 	}
-	payload, err := handle.Inner().TreeBuilder().CreateTree(ctx, objecttree.ObjectTreeCreatePayload{
+	payload, err := s.cs.TreeBuilder().CreateTree(ctx, objecttree.ObjectTreeCreatePayload{
 		PrivKey:       s.signKey,
 		ChangeType:    opts.ChangeType,
 		ChangePayload: opts.ChangePayload,
@@ -1831,11 +1845,10 @@ func (s *Store) HasTree(ctx context.Context, treeId string) (bool, error) {
 // change rows by construction, and an unreadable root is not evidence
 // of the requested type.
 func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]string, error) {
-	handle, err := s.app.GetSpace(ctx, s.spaceId)
-	if err != nil {
-		return nil, fmt.Errorf("spaceobjects: get space: %w", err)
+	if s.cs == nil {
+		return nil, errNoSpace
 	}
-	st := handle.Inner().Storage()
+	st := s.cs.Storage()
 	if st == nil {
 		return nil, errors.New("spaceobjects: space storage unavailable")
 	}

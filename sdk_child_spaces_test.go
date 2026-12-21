@@ -1133,21 +1133,7 @@ func (c *networkSpace) heldBy(t *testing.T, ctx context.Context, sdk *SDK, rowPa
 	require.NoError(t, err)
 	added := c.accept(rec)
 
-	create := context.WithValue(ctx, commonspace.AddSpaceCtxKey, commonspace.SpaceDescription{
-		SpaceHeader:          c.storage.SpaceHeaderWithId,
-		AclId:                c.storage.AclWithId.Id,
-		AclPayload:           c.storage.AclWithId.Payload,
-		SpaceSettingsId:      c.storage.SpaceSettingsWithId.Id,
-		SpaceSettingsPayload: c.storage.SpaceSettingsWithId.RawChange,
-	})
-	handle, err := sdk.app.GetSpaceCreating(create, c.id)
-	require.NoError(t, err)
-	acl := handle.Inner().Acl()
-	acl.Lock()
-	err = acl.AddRawRecord(added)
-	acl.Unlock()
-	require.NoError(t, err)
-
+	// The row comes first: a space the index does not name does not load.
 	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
 		Id:            c.id,
 		Type:          space.SpaceTypeOrganizationSpace,
@@ -1156,6 +1142,15 @@ func (c *networkSpace) heldBy(t *testing.T, ctx context.Context, sdk *SDK, rowPa
 		ParentSpaceId: rowParent,
 	})
 	require.NoError(t, err)
+
+	handle, _, err := sdk.app.LoadSeeded(ctx, anysyncx.SpaceSeed{Payload: c.storage})
+	require.NoError(t, err)
+	acl := handle.Inner().Acl()
+	acl.Lock()
+	err = acl.AddRawRecord(added)
+	acl.Unlock()
+	require.NoError(t, err)
+
 	return acl
 }
 
@@ -1887,8 +1882,7 @@ func TestSDK_NoGuestRole_InAnOrganizationAndItsSpaces(t *testing.T) {
 		return guests
 	}
 	// held makes the device hold a space the account owns with the row
-	// rec: the storage a pull leaves, and a handle that has not loaded
-	// the space, so the row stays as given.
+	// rec: the storage a pull leaves, and a handle over its load.
 	held := func(spaceType, parentSpaceId string, rec techspace.SpaceIndexRecord) space.Space {
 		keys := sdk.app.AccountKeys()
 		readKey, err := crypto.NewRandomAES()
@@ -1908,7 +1902,9 @@ func TestSDK_NoGuestRole_InAnOrganizationAndItsSpaces(t *testing.T) {
 		rec.RemoteStatus = techspace.StatusActive
 		_, err = sdk.tsp.Add(ctx, rec)
 		require.NoError(t, err)
-		return sdk.spaces.HandleForTest(rec.Id)
+		sp := sdk.spaces.HandleForTest(rec.Id)
+		require.NotNil(t, sp)
+		return sp
 	}
 
 	org, err := spaces.Create(ctx, space.CreateRequest{Name: "Organization", SpaceType: space.SpaceTypeOrganization})
@@ -1983,18 +1979,14 @@ func TestSDK_NoGuestRole_InAnOrganizationAndItsSpaces(t *testing.T) {
 		})
 	}
 
-	// A row with no type of a space that does not load: the type is not
-	// known, the call fails on the load and nothing is sent.
+	// A row with no type of a space that does not load: the handle the
+	// ACL calls go through needs the load, which fails.
 	t.Run("a space that does not load", func(t *testing.T) {
 		require.NoError(t, spaces.Track(ctx, foreignSpaceB))
-		sp := sdk.spaces.HandleForTest(foreignSpaceB)
 		short, stop := context.WithTimeout(ctx, time.Second)
 		defer stop()
-		sentBefore := sent.Load()
-		_, err := sp.ACL().CreateGuestKey(short)
+		_, err := spaces.Get(short, foreignSpaceB)
 		require.ErrorIs(t, err, context.DeadlineExceeded, "the load waits for a node")
-		require.NotErrorIs(t, err, space.ErrNoGuestRole)
-		assert.Equal(t, sentBefore, sent.Load(), "nothing is sent")
 	})
 
 	t.Run("a space outside any organization", func(t *testing.T) {

@@ -128,13 +128,15 @@ func (s *Service) inboxReplayGuard(ctx context.Context) error {
 // before the tech space / db are torn down.
 func (s *Service) stopOneToOneInbox() {
 	s.app.OnInboxMessage(nil)
+	// The notifier's worker starts invite handlers: it stops before they
+	// are joined.
+	if s.inboxNotifier != nil {
+		s.inboxNotifier.Close()
+	}
 	if s.inviteCancel != nil {
 		s.inviteCancel()
 	}
 	s.inviteWG.Wait()
-	if s.inboxNotifier != nil {
-		s.inboxNotifier.Close()
-	}
 }
 
 // handleInboxMessage is the notifier's dispatch callback, fanning out by
@@ -211,7 +213,11 @@ func (s *Service) handleRegularInvite(ctx context.Context, m inbox.Message) erro
 	// succeeded), so this is a cheap round; failure falls through to the
 	// local view.
 	_ = s.tsp.SyncHeads(ctx)
-	if rec, ok := s.tsp.Get(ctx, body.SpaceId); ok {
+	rec, ok, err := s.tsp.Lookup(ctx, body.SpaceId)
+	if err != nil {
+		return fmt.Errorf("%w: read row: %v", inbox.ErrRetry, err)
+	}
+	if ok {
 		if !rec.JoinEnded() {
 			return nil
 		}

@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
-	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl/headupdater"
 )
 
@@ -47,44 +46,5 @@ func (m *aclKickMux) remove(u headupdater.AclUpdater) {
 	defer m.mu.Unlock()
 	if i := slices.Index(m.subs, u); i >= 0 {
 		m.subs = slices.Delete(m.subs, i, i+1)
-	}
-}
-
-// aclKickFanout returns spaceId's mux, creating it on first use, and
-// (re)installs it as acl's updater. Reinstalling on every call is the
-// point: a space offload evicts the loaded space, and the reload
-// builds a fresh syncacl whose slot starts empty — each wiring path
-// that holds a live acl handle routes through here so the slot is
-// always repointed at the surviving mux. The offload path deletes the
-// map entry (with its dead subscribers); rewiring re-registers them.
-func (s *Service) aclKickFanout(spaceId string, acl list.AclList) *aclKickMux {
-	s.mu.Lock()
-	m := s.aclMuxes[spaceId]
-	if m == nil {
-		m = &aclKickMux{}
-		// pubsub membership revalidation rides every mux: registering at
-		// creation (under s.mu) covers each path that wires ACL watchers
-		// — ensureSpaceIndexWiring on all load routes, members watcher —
-		// exactly once per loaded lifetime, and dies with the mux on
-		// offload.
-		m.add(&pubsubAclWatcher{spaceId: spaceId, app: s.app})
-		s.aclMuxes[spaceId] = m
-	}
-	s.mu.Unlock()
-	if su, ok := acl.(syncacl.SyncAcl); ok {
-		su.SetAclUpdater(m)
-	}
-	return m
-}
-
-// aclKickRemove detaches u from spaceId's mux, if one exists. Used by
-// construction-race losers whose registration already happened inside
-// their constructor.
-func (s *Service) aclKickRemove(spaceId string, u headupdater.AclUpdater) {
-	s.mu.Lock()
-	m := s.aclMuxes[spaceId]
-	s.mu.Unlock()
-	if m != nil {
-		m.remove(u)
 	}
 }

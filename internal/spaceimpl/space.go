@@ -71,13 +71,12 @@ func (s *spaceImpl) Id() string { return s.id }
 
 // indexObjectId resolves this space's spaceIndex object: the tech
 // index on the tech handle's inner impl, otherwise the per-space
-// derived object (which also wires the index watcher and mirrors —
-// never for the tech id).
-func (s *spaceImpl) indexObjectId(ctx context.Context) (string, error) {
+// derived object.
+func (s *spaceImpl) indexObjectId(_ context.Context) (string, error) {
 	if s.techIndexId != "" {
 		return s.techIndexId, nil
 	}
-	return s.parent.spaceIndexObjectIdFor(ctx, s.id)
+	return spaceIndexTreeId(s.id)
 }
 
 // Info reads the space-index snapshot.
@@ -102,7 +101,7 @@ func (s *spaceImpl) Info() space.SpaceInfo {
 		}
 	}
 	info := s.parent.recordToInfo(ctx, rec)
-	if (info.Status == space.StatusJoining || rec.JoinEnded()) && s.localIdentityActive(ctx) {
+	if (info.Status == space.StatusJoining || rec.JoinEnded()) && s.localIdentityActive() {
 		info.Status = space.StatusActive
 		// Fire-and-forget self-heal so the next List() / Get() reads
 		// the right cached status without a live AclList round-trip.
@@ -116,11 +115,13 @@ func (s *spaceImpl) Info() space.SpaceInfo {
 // localIdentityActive returns true when the live AclList places our
 // account in StatusActive. Used by Info() to override a stale joining /
 // ended row left over from before the owner's accept landed.
-// Best-effort: any failure to load the space / read the ACL returns
-// false (caller falls back to the cached status).
-func (s *spaceImpl) localIdentityActive(ctx context.Context) bool {
-	handle, err := s.app.GetSpace(ctx, s.id)
-	if err != nil {
+// Reads a loaded space only, without waiting on a load in flight: a join
+// that is not accepted loads nothing. Best-effort: a space that is not
+// loaded or an unreadable ACL returns false (caller falls back to the
+// cached status).
+func (s *spaceImpl) localIdentityActive() bool {
+	handle, ok := s.app.PeekSpace(s.id)
+	if !ok {
 		return false
 	}
 	acl := handle.Inner().Acl()

@@ -556,7 +556,7 @@ func TestSyncJobClosedStoreShortCircuitsAndHonorsBackoff(t *testing.T) {
 
 	t.Run("during_pull_first_before_fetch", func(t *testing.T) {
 		now := time.Unix(5_000, 0)
-		closedErr := fmt.Errorf("storage: %w", errStorageDeleting)
+		closedErr := fmt.Errorf("storage: %w", errStorageClosed)
 		ids := append([]string{"index"}, backlog(4)...)
 		reg := &scriptedRegistry{first: []string{"index"}, fail: map[string]error{"index": closedErr}}
 		f := &scriptedFetcher{}

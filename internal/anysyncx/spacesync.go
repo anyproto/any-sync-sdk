@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -14,8 +15,11 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/server"
 	"github.com/anyproto/any-sync/net/streampool"
@@ -33,6 +37,15 @@ var streamLog = logger.NewNamed("anysyncx.streamhandler")
 // component-name registry needs distinct keys.
 const spaceSyncHandlerCName = "client.spacesynchandler"
 
+// servedCall is one inbound peer call admitted into a runtime. The
+// runtime's close waits for release; ctx ends when that close starts and
+// when release runs, so it is for work that ends with the call.
+type servedCall struct {
+	sp      commonspace.Space
+	ctx     context.Context
+	release func()
+}
+
 // spaceSyncHandler dispatches incoming sync DRPC requests from sync
 // nodes to the right commonspace.Space. Spaces are registered/
 // unregistered as the cache loads/closes them.
@@ -43,8 +56,11 @@ const spaceSyncHandlerCName = "client.spacesynchandler"
 type spaceSyncHandler struct {
 	spacesyncproto.DRPCSpaceSyncUnimplementedServer
 
-	mu         sync.RWMutex
-	spaces     map[string]commonspace.Space
+	mu sync.RWMutex
+	// runtimes is the callback table: a space id maps to its runtime
+	// from the start of the commonspace's Init to the end of its close.
+	// Only a published runtime serves calls.
+	runtimes   map[string]*spaceRuntime
 	streamPool streampool.StreamPool
 	headCache  *HeadCache
 
@@ -56,7 +72,7 @@ type spaceSyncHandler struct {
 }
 
 func newSpaceSyncHandler() *spaceSyncHandler {
-	return &spaceSyncHandler{spaces: make(map[string]commonspace.Space)}
+	return &spaceSyncHandler{runtimes: make(map[string]*spaceRuntime)}
 }
 
 func (h *spaceSyncHandler) Init(a *app.App) error {
@@ -67,19 +83,56 @@ func (h *spaceSyncHandler) Init(a *app.App) error {
 
 func (h *spaceSyncHandler) Name() string { return spaceSyncHandlerCName }
 
-// RegisterSpace exposes a space to inbound sync RPCs. Called when a
-// space is loaded into ocache.
-func (h *spaceSyncHandler) RegisterSpace(spaceId string, sp commonspace.Space) {
+// put enters a loading runtime in the table.
+func (h *spaceSyncHandler) put(r *spaceRuntime) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.spaces[spaceId] = sp
+	h.runtimes[r.id] = r
 }
 
-// UnregisterSpace removes a space — called when its ocache entry closes.
-func (h *spaceSyncHandler) UnregisterSpace(spaceId string) {
+// remove drops a closed runtime from the table.
+func (h *spaceSyncHandler) remove(r *spaceRuntime) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.spaces, spaceId)
+	if h.runtimes[r.id] == r {
+		delete(h.runtimes, r.id)
+	}
+}
+
+// markAllClosing marks every runtime as closing; the cache close follows.
+func (h *spaceSyncHandler) markAllClosing() {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, r := range h.runtimes {
+		r.closing.Store(true)
+	}
+}
+
+// runtime returns spaceId's runtime in any state, nil when it has none.
+func (h *spaceSyncHandler) runtime(spaceId string) *spaceRuntime {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.runtimes[spaceId]
+}
+
+// runtimeIds snapshots the ids of the runtimes in any state.
+func (h *spaceSyncHandler) runtimeIds() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return slices.Collect(maps.Keys(h.runtimes))
+}
+
+// publishedRuntimes snapshots the runtimes that serve calls.
+func (h *spaceSyncHandler) publishedRuntimes() []*spaceRuntime {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]*spaceRuntime, 0, len(h.runtimes))
+	for _, r := range h.runtimes {
+		if r.published() {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // RegisteredSpaceIds returns a snapshot for the stream-handler
@@ -87,30 +140,52 @@ func (h *spaceSyncHandler) UnregisterSpace(spaceId string) {
 // goes out on every stream (node and LAN peer alike), and a local-only
 // space must never be advertised to anyone.
 func (h *spaceSyncHandler) RegisteredSpaceIds() []string {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	ids := make([]string, 0, len(h.spaces))
-	for id := range h.spaces {
-		if h.isLocalOnly(id) {
-			continue
+	rts := h.publishedRuntimes()
+	ids := make([]string, 0, len(rts))
+	for _, r := range rts {
+		if !h.isLocalOnly(r.id) {
+			ids = append(ids, r.id)
 		}
-		ids = append(ids, id)
 	}
 	return ids
 }
 
-// servable reports whether an inbound peer RPC may touch spaceId: the
-// space must be registered and NOT local-only. Local-only spaces are
-// device-pinned — refuse to serve them even if a peer names the id
-// directly (defense in depth beyond leaving them out of the exchange).
-func (h *spaceSyncHandler) servable(spaceId string) (commonspace.Space, bool) {
-	if h.isLocalOnly(spaceId) {
-		return nil, false
+// hold admits a call that only hands work to spaceId's published
+// runtime: the runtime's close waits for release.
+func (h *spaceSyncHandler) hold(ctx context.Context, spaceId string) (sp commonspace.Space, release func(), err error) {
+	r := h.runtime(spaceId)
+	if r == nil {
+		return nil, nil, fmt.Errorf("anysyncx: space %s not registered", spaceId)
 	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	sp, ok := h.spaces[spaceId]
-	return sp, ok
+	if release, err = r.hold(ctx, false); err != nil {
+		return nil, nil, err
+	}
+	return r.cs, release, nil
+}
+
+// serve admits an inbound peer call into spaceId's published runtime
+// for the whole call. A space that is loading or closing is refused,
+// not waited for: the stream read loop is shared by every space.
+func (h *spaceSyncHandler) serve(ctx context.Context, spaceId string) (c servedCall, err error) {
+	r := h.runtime(spaceId)
+	if r == nil {
+		return c, fmt.Errorf("anysyncx: space %s not registered", spaceId)
+	}
+	callCtx, release, err := r.enter(ctx, false)
+	if err != nil {
+		return c, err
+	}
+	return servedCall{sp: r.cs, ctx: callCtx, release: release}, nil
+}
+
+// servable is serve for the RPCs that refuse local-only spaces. Those
+// are device-pinned — never served even when a peer names the id
+// directly (defense in depth beyond leaving them out of the exchange).
+func (h *spaceSyncHandler) servable(ctx context.Context, spaceId string) (servedCall, error) {
+	if h.isLocalOnly(spaceId) {
+		return servedCall{}, fmt.Errorf("anysyncx: space %s not servable", spaceId)
+	}
+	return h.serve(ctx, spaceId)
 }
 
 // isLocalOnly consults the app's local-only set; false during the
@@ -123,35 +198,42 @@ func (h *spaceSyncHandler) isLocalOnly(spaceId string) bool {
 	return false
 }
 
+// getSpace returns the commonspace of spaceId's published runtime.
 func (h *spaceSyncHandler) getSpace(spaceId string) (commonspace.Space, error) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	sp, ok := h.spaces[spaceId]
-	if !ok {
+	r := h.runtime(spaceId)
+	if r == nil || !r.published() {
 		return nil, fmt.Errorf("anysyncx: space %s not registered", spaceId)
 	}
-	return sp, nil
+	return r.cs, nil
 }
 
-// snapshotSpaces returns the currently-registered spaces. Used by the
-// stream handler to run a recovery head-sync after a node stream
-// (re)opens.
+// snapshotSpaces returns the commonspaces of the published runtimes.
 func (h *spaceSyncHandler) snapshotSpaces() []commonspace.Space {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	out := make([]commonspace.Space, 0, len(h.spaces))
-	for _, sp := range h.spaces {
-		out = append(out, sp)
+	rts := h.publishedRuntimes()
+	out := make([]commonspace.Space, 0, len(rts))
+	for _, r := range rts {
+		out = append(out, r.cs)
 	}
 	return out
 }
 
+// syncHeads runs a head-sync round on sp if it is still spaceId's
+// published commonspace, inside its runtime.
+func (h *spaceSyncHandler) syncHeads(ctx context.Context, sp commonspace.Space) error {
+	r := h.runtime(sp.Id())
+	if r == nil || r.cs != sp {
+		return ErrSpaceClosing
+	}
+	return r.SyncHeads(ctx)
+}
+
 func (h *spaceSyncHandler) ObjectSyncRequestStream(msg *spacesyncproto.ObjectSyncMessage, stream spacesyncproto.DRPCSpaceSync_ObjectSyncRequestStreamStream) error {
-	sp, ok := h.servable(msg.SpaceId)
-	if !ok {
+	c, err := h.servable(stream.Context(), msg.SpaceId)
+	if err != nil {
 		return fmt.Errorf("anysyncx: space %s not servable", msg.SpaceId)
 	}
-	return sp.HandleStreamSyncRequest(stream.Context(), msg, stream)
+	defer c.release()
+	return c.sp.HandleStreamSyncRequest(c.ctx, msg, stream)
 }
 
 func (h *spaceSyncHandler) HeadSync(ctx context.Context, req *spacesyncproto.HeadSyncRequest) (*spacesyncproto.HeadSyncResponse, error) {
@@ -163,11 +245,12 @@ func (h *spaceSyncHandler) HeadSync(ctx context.Context, req *spacesyncproto.Hea
 	if resp := h.tryHeadCache(req); resp != nil {
 		return resp, nil
 	}
-	sp, err := h.getSpace(req.SpaceId)
+	c, err := h.serve(ctx, req.SpaceId)
 	if err != nil {
 		return nil, err
 	}
-	return sp.HandleRangeRequest(ctx, req)
+	defer c.release()
+	return c.sp.HandleRangeRequest(c.ctx, req)
 }
 
 // tryHeadCache answers the common full-range V3 probe ("what's your
@@ -229,10 +312,12 @@ func (h *spaceSyncHandler) ObjectSyncStream(stream spacesyncproto.DRPCSpaceSync_
 // (loaded) spaces only — an unloaded space means we can't vouch for
 // its state either.
 func (h *spaceSyncHandler) SpacePull(ctx context.Context, req *spacesyncproto.SpacePullRequest) (*spacesyncproto.SpacePullResponse, error) {
-	sp, ok := h.servable(req.Id)
-	if !ok {
+	c, err := h.servable(ctx, req.Id)
+	if err != nil {
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
+	defer c.release()
+	sp, ctx := c.sp, c.ctx
 	desc, err := sp.Description(ctx)
 	if err != nil {
 		streamLog.Warn("space pull: description", zap.String("spaceId", req.Id), zap.Error(err))
@@ -259,6 +344,10 @@ func (h *spaceSyncHandler) SpacePull(ctx context.Context, req *spacesyncproto.Sp
 // members can seed a space onto this device; for legacy v1 peers the
 // claim is unproven and this check merely bounds the creation surface
 // to what the peer named — that residual hole closes when v1 ages out.
+//
+// A peer cannot make a space known or accepted: the push passes the
+// load's admission before anything is created, and is refused while no
+// admission is wired.
 func (h *spaceSyncHandler) SpacePush(ctx context.Context, req *spacesyncproto.SpacePushRequest) (*spacesyncproto.SpacePushResponse, error) {
 	app := h.app.Load()
 	if app == nil || req.Payload == nil || req.Payload.SpaceHeader == nil {
@@ -268,26 +357,49 @@ func (h *spaceSyncHandler) SpacePush(ctx context.Context, req *spacesyncproto.Sp
 	if h.isLocalOnly(spaceId) {
 		return nil, spacesyncproto.ErrSpaceIsDeleted
 	}
+	if app.spaceHooks.Load() == nil {
+		return nil, spacesyncproto.ErrUnexpected
+	}
+	if err := app.admit(ctx, spaceId); err != nil {
+		streamLog.Debug("space push refused", zap.String("spaceId", spaceId), zap.Error(err))
+		return nil, spacesyncproto.ErrUnexpected
+	}
 	peerId, err := peer.CtxPeerId(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// Only accept a NEW space from a peer that advertised sharing it.
-	// A space we already store needs no push.
-	if !app.SpaceExists(spaceId) && !app.LocalPeerHasSpace(peerId, spaceId) {
+	// A stored space needs no push: the peer's payload is not used.
+	if app.storage.hasStore(spaceId) {
+		if _, err := app.GetSpace(ctx, spaceId); err != nil {
+			streamLog.Warn("space push: load", zap.String("spaceId", spaceId), zap.Error(err))
+			return nil, spacesyncproto.ErrUnexpected
+		}
+		return &spacesyncproto.SpacePushResponse{}, nil
+	}
+	// A new space is accepted only from a peer that advertised it.
+	if !app.LocalPeerHasSpace(peerId, spaceId) {
 		streamLog.Warn("space push refused: peer did not advertise this space",
 			zap.String("peerId", peerId), zap.String("spaceId", spaceId))
 		return nil, spacesyncproto.ErrUnexpected
 	}
-	description := commonspace.SpaceDescription{
-		SpaceHeader:          req.Payload.SpaceHeader,
-		AclId:                req.Payload.AclPayloadId,
-		AclPayload:           req.Payload.AclPayload,
-		SpaceSettingsPayload: req.Payload.SpaceSettingsPayload,
-		SpaceSettingsId:      req.Payload.SpaceSettingsPayloadId,
+	// The storage is built from the push before the load: a pull of the
+	// space in flight is cancelled, a loaded space is left alone. A space
+	// refused since the check above gets no storage.
+	seed := SpaceSeed{
+		Payload: spacestorage.SpaceStorageCreatePayload{
+			AclWithId:           &consensusproto.RawRecordWithId{Payload: req.Payload.AclPayload, Id: req.Payload.AclPayloadId},
+			SpaceHeaderWithId:   req.Payload.SpaceHeader,
+			SpaceSettingsWithId: &treechangeproto.RawTreeChangeWithId{RawChange: req.Payload.SpaceSettingsPayload, Id: req.Payload.SpaceSettingsPayloadId},
+		},
+		Prepare: func(ctx context.Context, build func() (bool, error)) error {
+			if err := app.admit(ctx, spaceId); err != nil {
+				return err
+			}
+			_, err := build()
+			return err
+		},
 	}
-	ctx = context.WithValue(ctx, commonspace.AddSpaceCtxKey, description)
-	if _, err := app.GetSpace(ctx, spaceId); err != nil {
+	if _, _, err := app.LoadSeeded(ctx, seed); err != nil {
 		streamLog.Warn("space push: load", zap.String("spaceId", spaceId), zap.Error(err))
 		return nil, spacesyncproto.ErrUnexpected
 	}
@@ -296,11 +408,12 @@ func (h *spaceSyncHandler) SpacePush(ctx context.Context, req *spacesyncproto.Sp
 
 // StoreDiff serves the key-value store diff to a syncing peer.
 func (h *spaceSyncHandler) StoreDiff(ctx context.Context, req *spacesyncproto.StoreDiffRequest) (*spacesyncproto.StoreDiffResponse, error) {
-	sp, ok := h.servable(req.SpaceId)
-	if !ok {
+	c, err := h.servable(ctx, req.SpaceId)
+	if err != nil {
 		return nil, spacesyncproto.ErrSpaceMissing
 	}
-	return sp.KeyValue().HandleStoreDiffRequest(ctx, req)
+	defer c.release()
+	return c.sp.KeyValue().HandleStoreDiffRequest(c.ctx, req)
 }
 
 // StoreElements exchanges key-value elements with a syncing peer.
@@ -309,11 +422,12 @@ func (h *spaceSyncHandler) StoreElements(stream spacesyncproto.DRPCSpaceSync_Sto
 	if err != nil {
 		return fmt.Errorf("anysyncx: store elements recv: %w", err)
 	}
-	sp, ok := h.servable(msg.SpaceId)
-	if !ok {
+	c, err := h.servable(stream.Context(), msg.SpaceId)
+	if err != nil {
 		return spacesyncproto.ErrSpaceMissing
 	}
-	return sp.KeyValue().HandleStoreElementsRequest(stream.Context(), stream)
+	defer c.release()
+	return c.sp.KeyValue().HandleStoreElementsRequest(c.ctx, stream)
 }
 
 // SyncSpaces kicks a detached head-sync for whichever of the given
@@ -321,21 +435,19 @@ func (h *spaceSyncHandler) StoreElements(stream spacesyncproto.DRPCSpaceSync_Sto
 // a local peer's space set changes, so shared spaces converge with the
 // new peer immediately instead of on the next periodic diff tick.
 func (h *spaceSyncHandler) SyncSpaces(spaceIds []string) {
-	h.mu.RLock()
 	var sps []commonspace.Space
 	for _, id := range spaceIds {
-		if sp, ok := h.spaces[id]; ok {
+		if sp, err := h.getSpace(id); err == nil {
 			sps = append(sps, sp)
 		}
 	}
-	h.mu.RUnlock()
 	if len(sps) == 0 {
 		return
 	}
 	go func() {
 		for _, sp := range sps {
 			ctx, cancel := context.WithTimeout(context.Background(), resyncTimeout)
-			if err := sp.SyncHeads(ctx); err != nil {
+			if err := h.syncHeads(ctx, sp); err != nil {
 				streamLog.Debug("p2p kick head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
 			}
 			cancel()
@@ -504,7 +616,7 @@ func (h *streamHandler) kickResync() {
 		time.Sleep(resyncDebounce)
 		for _, sp := range h.syncHandler.snapshotSpaces() {
 			ctx, cancel := context.WithTimeout(context.Background(), resyncTimeout)
-			if err := sp.SyncHeads(ctx); err != nil {
+			if err := h.syncHandler.syncHeads(ctx, sp); err != nil {
 				streamLog.Debug("resync head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
 			}
 			cancel()
@@ -603,15 +715,18 @@ func (h *streamHandler) HandleMessage(ctx context.Context, peerId string, msg dr
 		}
 		return nil
 	}
-	sp, err := h.syncHandler.getSpace(headUpdate.SpaceId())
+	sp, release, err := h.syncHandler.hold(ctx, headUpdate.SpaceId())
 	if err != nil {
-		// Space not registered (offloaded, or a stale push for a space this
-		// device never loaded). Swallow — head-sync reconciles if we later
-		// load it.
+		// Space not published (offloaded, loading, closing, or a stale
+		// push for a space this device never loaded). Swallow — head-sync
+		// reconciles if we later load it.
 		streamLog.Debug("head update for unregistered space", zap.String("spaceId", headUpdate.SpaceId()))
 		objectmessages.FreeHeadUpdate(headUpdate)
 		return nil
 	}
+	defer release()
+	// the space queues the update and handles it after this call: it
+	// gets the stream's ctx, which outlives the call
 	if err := sp.HandleMessage(ctx, headUpdate); err != nil {
 		streamLog.Debug("apply head update", zap.String("spaceId", headUpdate.SpaceId()), zap.Error(err))
 	}

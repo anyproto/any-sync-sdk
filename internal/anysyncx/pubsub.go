@@ -317,7 +317,9 @@ func pubsubSyncInterest(svc pubsub.Service, spaceId string) {
 // closure after Publish returns, and the public contract promises
 // delivery survives the caller's ctx.
 func (a *App) PubSubPublish(ctx context.Context, spaceId, topic string, payload []byte) error {
-	if a.guestKeyFor(spaceId) != nil {
+	if guestKey, err := a.guestKeyFor(spaceId); err != nil {
+		return err
+	} else if guestKey != nil {
 		return ErrPubSubGuestSpace
 	}
 	pubCtx := context.WithValue(context.WithoutCancel(ctx), pubsubPublishKey{}, true)
@@ -328,18 +330,12 @@ func (a *App) PubSubPublish(ctx context.Context, spaceId, topic string, payload 
 // and pushes the interest to the space's peers. The returned cancel is
 // idempotent.
 func (a *App) PubSubSubscribe(spaceId, pattern string, h pubsub.Handler) (cancel func(), err error) {
-	if a.guestKeyFor(spaceId) != nil {
+	if guestKey, err := a.guestKeyFor(spaceId); err != nil {
+		return nil, err
+	} else if guestKey != nil {
 		return nil, ErrPubSubGuestSpace
 	}
 	return a.pubsub.Subscribe(spaceId, pattern, h)
-}
-
-// PubSubCloseSpace drops every local subscription and remote interest
-// for spaceId. Called from the space layer's deliberate teardown
-// funnel (evict/offload) — deliberately NOT from cache eviction, which
-// must not kill live subscriptions.
-func (a *App) PubSubCloseSpace(spaceId string) {
-	a.pubsub.CloseSpace(spaceId)
 }
 
 // PubSubRevalidate re-checks the engine's per-space membership state

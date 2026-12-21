@@ -19,6 +19,7 @@ import (
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/identityrepo/identityrepoproto"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -114,15 +115,12 @@ func (s *SDK) unmarkCaughtUp(spaceId string) {
 	s.caughtUpMu.Unlock()
 }
 
-// caughtUpIds snapshots the allowlist for iteration.
-func (s *SDK) caughtUpIds() []string {
+// isCaughtUp reports whether spaceId is on the allowlist.
+func (s *SDK) isCaughtUp(spaceId string) bool {
 	s.caughtUpMu.Lock()
 	defer s.caughtUpMu.Unlock()
-	ids := make([]string, 0, len(s.caughtUp))
-	for id := range s.caughtUp {
-		ids = append(ids, id)
-	}
-	return ids
+	_, ok := s.caughtUp[spaceId]
+	return ok
 }
 
 // bootstrapClosed is the pre-closed BootstrapDone result for SDK
@@ -344,12 +342,6 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	filesGC := gc.New(filesStore, spaces, func(ctx context.Context, spaceId, fileId string) error {
 		return filesQueue.Enqueue(ctx, status.KindDurable, spaceId, fileId)
 	})
-	// Wire spaceimpl.Service as the space registry so any-sync's
-	// treemanager-driven callbacks (deletion-manager DeleteTree,
-	// space-sync PutTree, head-sync GetTree for arbitrary trees)
-	// route to the per-space Store. spaceimpl internally delegates
-	// the tech-space's own indexId back to techspace.
-	app.SetSpaceRegistry(spaces)
 	tsp.SetSweeper(spaces.Sweeper())
 
 	if _, err := crdt.UpgradeBaseline(ctx, db); err != nil {
@@ -395,16 +387,18 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// be wired before any space load — guest rows are only ever loaded
 	// after the tech space is open, so this spot qualifies for both the
 	// headless and regular paths.
-	app.SetGuestKeyFn(func(spaceId string) crypto.PrivKey {
-		rec, ok := tsp.Get(context.Background(), spaceId)
-		if !ok || rec.GuestKey == "" {
-			return nil
+	app.SetGuestKeyFn(func(spaceId string) (crypto.PrivKey, error) {
+		if spaceId == tsp.SpaceId() {
+			return nil, nil
 		}
-		key, err := crypto.DecodeKeyFromString(rec.GuestKey, crypto.UnmarshalEd25519PrivateKey, nil)
+		rec, ok, err := tsp.Lookup(context.Background(), spaceId)
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		return key
+		if !ok || rec.GuestKey == "" {
+			return nil, nil
+		}
+		return crypto.DecodeKeyFromString(rec.GuestKey, crypto.UnmarshalEd25519PrivateKey, nil)
 	})
 	app.SyncStatus().SetCanWriteFn(func(spaceId string) bool {
 		if app.CanWrite(authproto.Permission_SyncWrite, spaceId) {
@@ -477,9 +471,11 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 				return tsp.Get(context.Background(), spaceId)
 			},
 			app.SpaceExists,
-			func(spaceId string) *readstate.Engine {
-				st, err := spaces.StoreForReadSync(context.Background(), spaceId)
-				if err != nil || st == nil {
+			func(ctx context.Context, spaceId string) *readstate.Engine {
+				ctx, cancel := context.WithTimeout(ctx, readSyncLoadTimeout)
+				defer cancel()
+				st, err := spaces.StoreFor(ctx, spaceId)
+				if err != nil {
 					return nil
 				}
 				return st.ReadState()
@@ -548,6 +544,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// watermark allowlist directly — see SDK.caughtUp.
 	spaces.SetOnSpaceBorn(sdk.markCaughtUp)
 	spaces.SetOnSpaceOffloaded(sdk.unmarkCaughtUp)
+	spaces.SetOnWatermark(sdk.saveWatermark)
 
 	// Open is done — local reads are safe from here. The account-facing
 	// boot work (profile republish, eager space loading + offline
@@ -690,12 +687,9 @@ func (s *SDK) bootstrap(ctx context.Context) {
 	// spaces still load.
 	//
 	// Each row is re-read fresh before acting on it: the pass runs
-	// concurrently with user calls, and GetSpace below bypasses
-	// Service.Get's tombstone guard — acting on a stale active row
-	// after a mid-session Delete would re-pull the space from the nodes
-	// and resurrect it until the next boot. The fresh read shrinks that
-	// race to one iteration's processing time; the airtight fix is a
-	// tombstone guard on the load path itself — follow-up material.
+	// concurrently with user calls. The load itself refuses a deleted or
+	// pending row; the read here decides what else the pass does with
+	// the row (offload, skip, catch up).
 	//
 	// A failed list loads nothing; the read-state reconcile below still
 	// runs.
@@ -748,7 +742,11 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		if !s.app.SpaceExists(rec.Id) {
 			continue
 		}
-		if _, err := s.app.GetSpace(ctx, rec.Id); err != nil {
+		// The load starts the space's watchers: OwnRole, push keys, the
+		// write gate and any pending child key rotation stay current
+		// before the application's first Get.
+		st, err := s.spaces.StoreFor(ctx, rec.Id)
+		if err != nil {
 			warn("eager-load space", err, zap.String("spaceId", rec.Id))
 			continue
 		}
@@ -756,31 +754,37 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// that we have never opened). Best-effort: a failure here
 		// shouldn't block boot for the rest of the spaces — the
 		// per-object lazy ColdRestore on first user touch still works.
-		if err := spacesync.Run(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)); err != nil {
+		if err := spacesync.Run(ctx, s.app, s.db, st); err != nil {
 			warn("space catch-up", err, zap.String("spaceId", rec.Id))
 		} else {
 			// Caught up: from here every head-store advance for this
 			// space is applied live, so Close may snapshot its
-			// watermark.
-			s.markCaughtUp(rec.Id)
+			// watermark. Marked with the runtime held open: an offload
+			// of the space unmarks after.
+			_, _ = s.app.WithSpaceOpen(ctx, rec.Id, func() error {
+				if !st.Closed() {
+					s.markCaughtUp(rec.Id)
+				}
+				return nil
+			})
+		}
+		// The space was evicted or offloaded under the catch-up.
+		if st.Closed() {
+			continue
 		}
 		// Backstop the sdk.db-rebuild deletion gap: purge any local row for
 		// an object any-sync has flipped to Deleted (and stamp the consumer
 		// deletion feed). Best-effort; runs after Run so it also cleans
 		// anything the forward catch-up or a lazy Get re-materialized.
-		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, s.spaces.StoreFor(rec.Id)),
+		warn("reconcile deletions", spacesync.ReconcileDeletions(ctx, s.app, s.db, st),
 			zap.String("spaceId", rec.Id))
-		// Start the ACL mirror watcher for every eager-loaded space so
-		// OwnRole, push keys, write gate, and any pending child key
-		// rotation stay current before the application's first Get.
-		s.spaces.StartAclMirror(ctx, rec.Id)
 	}
 
 	// Replay published read frontiers through the idempotent merge —
 	// covers marks made by other devices while this one was offline and
 	// live-hook drops. Must run after the eager loop: merges route
 	// through engineFor, which only resolves spaces the loop's
-	// Run/StoreFor established tracking for. One pass over the
+	// Run established tracking for. One pass over the
 	// tech-space store for ALL spaces; cheap when nothing changed.
 	warn("reconcile read state", s.readSync.ReconcileAll(ctx))
 }
@@ -823,13 +827,15 @@ func (s *SDK) registerIndexWatch() {
 	})
 }
 
+// readSyncLoadTimeout bounds the space load behind a read-frontier
+// merge.
+const readSyncLoadTimeout = 30 * time.Second
+
 // readSyncEngineFor wraps the per-space engine lookup with the
 // tech-space liveness gate. Read-frontier keys (`read/<spaceId>/…`)
 // outlive their space in the tech-space KV store, and the underlying
-// StoreFor constructs a Store for ANY spaceId — so an ungated merge for
-// a dead space rebuilds runtime state the boot orphan GC just swept
-// (the `<spaceId>__detached` collection) and dials for storage that no
-// longer exists. Skip — return nil, readsync drops the value — when:
+// StoreFor loads the space — so an ungated merge for a dead space
+// dials for storage that no longer exists. Skip — return nil, readsync drops the value — when:
 //
 //   - the tech-space row is absent (space unknown to this account);
 //   - the row is deleted (row STATUS decides, not lingering storage:
@@ -840,7 +846,7 @@ func (s *SDK) registerIndexWatch() {
 //     remote space fetch).
 //
 // A live space that merely hasn't loaded yet passes all four checks —
-// engineOf (StoreFor) builds its Store lazily as before. Both merge
+// engineOf (StoreFor) loads it. Both merge
 // paths — boot ReconcileAll and the live OnKeyValues hook — route
 // through this one gate.
 func readSyncEngineFor(
@@ -848,12 +854,12 @@ func readSyncEngineFor(
 	storageExists func(spaceId string) bool,
 	engineOf readsync.EngineFor,
 ) readsync.EngineFor {
-	return func(spaceId string) *readstate.Engine {
+	return func(ctx context.Context, spaceId string) *readstate.Engine {
 		rec, ok := rowFor(spaceId)
 		if !ok || rec.IsDeleted() || spaceimpl.MaterializeBlock(rec) != nil || !storageExists(spaceId) {
 			return nil
 		}
-		return engineOf(spaceId)
+		return engineOf(ctx, spaceId)
 	}
 }
 
@@ -874,8 +880,9 @@ func watchSpaceIndex(tsp *techspace.Service, onChange func()) (stop func()) {
 	if err != nil || sub == nil {
 		return func() {}
 	}
-	stopCh := make(chan struct{})
+	stopCh, done := make(chan struct{}), make(chan struct{})
 	go func() {
+		defer close(done)
 		mb := sub.Events()
 		for {
 			select {
@@ -895,21 +902,27 @@ func watchSpaceIndex(tsp *techspace.Service, onChange func()) (stop func()) {
 			_ = sub.Close()
 			close(stopCh)
 		})
+		// No onChange runs past the stop.
+		<-done
 	}
 }
 
-// Close tears down the SDK: joins the bootstrap pass, snapshots
-// per-space catch-up watermarks, stops the files queue, closes loaded
-// spaces, the tech space, the any-sync app, and finally the SDK DB.
+// Close tears down the SDK: joins the bootstrap pass, stops the files
+// queue, closes loaded spaces (each saves its catch-up watermark), the
+// tech space, the any-sync app, and finally the SDK DB.
 func (s *SDK) Close() error {
 	ctx := context.Background()
+	// No space loads from here on.
+	if s.spaces != nil {
+		s.spaces.StopLoads()
+	}
 	// Cancel and JOIN the bootstrap pass before any teardown: it
 	// touches readSync, spaces, tsp, db and app, all of which are
 	// closed below — including the case of a cold GetSpace hanging on
 	// an unreachable sync-node, which the cancel unblocks.
 	if s.app != nil {
-		// The sync jobs stop before anything they write to closes; what
-		// they still hold stays counted for the watermark gate below.
+		// The sync jobs stop before anything they write to closes; a
+		// closing space parks what its job still holds.
 		s.app.CloseSyncJobs()
 	}
 	if s.bootstrapDone != nil {
@@ -918,9 +931,6 @@ func (s *SDK) Close() error {
 		if s.followerDone != nil {
 			<-s.followerDone
 		}
-		// Everything is still up — snapshot the per-space watermarks
-		// now, while head stores and sdk.db are readable.
-		s.snapshotWatermarks(ctx)
 	}
 	if s.stopIndexWatch != nil {
 		s.stopIndexWatch()
@@ -963,46 +973,31 @@ func (s *SDK) Close() error {
 	return err
 }
 
-// snapshotWatermarks persists the catch-up watermark for every space
-// on the caughtUp allowlist at clean Close, so the next boot's replay
-// no-ops instead of force-loading every tree the session touched
-// (measured: ~0.8s for a session that wrote 2×3000 objects; mobile
-// hosts restart the SDK on every foregrounding). A crash — or any
-// space absent from the allowlist — keeps the boot replay. Two guards
-// on top: a space with trees parked in its treesyncer, or still held
-// by its sync job, is skipped (such trees can be storage-committed
-// but not materialized; the in-memory retry set doesn't survive a
-// restart, so the boot replay is their only recovery), and the write
-// itself never regresses. PickSpace
-// never loads, so offloaded/deleted spaces are naturally skipped.
-// Anything the head store accepts after the per-space read lands above
-// the snapshot and replays next boot; there is deliberately no
-// periodic persist (no natural tick to ride) and no quiescence barrier
-// (any-sync has no stop-intake hook): a tree a peer pushes while Close
-// runs is stored before its replay ends and is covered by neither
-// guard.
-func (s *SDK) snapshotWatermarks(ctx context.Context) {
-	for _, id := range s.caughtUpIds() {
-		if n := s.parkedTreeCount(id); n > 0 {
-			log.Info("close: watermark snapshot skipped — parked trees keep the boot replay",
-				zap.String("spaceId", id), zap.Int("parked", n))
-			continue
-		}
-		// An object with a stored change its apply never committed is
-		// caught up by the boot replay only while the watermark stays
-		// below that change.
-		if n := s.applyGapCount(id); n > 0 {
-			log.Info("close: watermark snapshot skipped — unapplied changes keep the boot replay",
-				zap.String("spaceId", id), zap.Int("objects", n))
-			continue
-		}
-		handle, ok := s.app.PickSpace(ctx, id)
-		if !ok {
-			continue
-		}
-		if err := spacesync.SnapshotWatermark(ctx, s.db, handle, id); err != nil {
-			log.Warn("close: snapshot watermark", zap.String("spaceId", id), zap.Error(err))
-		}
+// saveWatermark persists a closing space's catch-up watermark at clean
+// Close when the space is on the caughtUp allowlist, so the next boot's
+// replay no-ops instead of force-loading every tree the session
+// touched. Called once the space's commonspace and Store have stopped:
+// nothing stores or applies a tree past the read. A crash, or a space
+// absent from the allowlist, keeps the boot replay. So does a space
+// with parked trees or unapplied changes: both can be in storage and
+// not in the projection, and the boot replay is their only recovery
+// across a restart. The write never regresses.
+func (s *SDK) saveWatermark(spaceId string, st spacestorage.SpaceStorage) {
+	if !s.isCaughtUp(spaceId) {
+		return
+	}
+	if n := s.parkedTreeCount(spaceId); n > 0 {
+		log.Info("close: watermark snapshot skipped — parked trees keep the boot replay",
+			zap.String("spaceId", spaceId), zap.Int("parked", n))
+		return
+	}
+	if n := s.applyGapCount(spaceId); n > 0 {
+		log.Info("close: watermark snapshot skipped — unapplied changes keep the boot replay",
+			zap.String("spaceId", spaceId), zap.Int("objects", n))
+		return
+	}
+	if err := spacesync.SnapshotWatermark(context.Background(), s.db, st, spaceId); err != nil {
+		log.Warn("close: snapshot watermark", zap.String("spaceId", spaceId), zap.Error(err))
 	}
 }
 
@@ -1025,13 +1020,13 @@ func (s *SDK) applyGapCount(spaceId string) int {
 }
 
 // parkedTreeCount is the number of trees of spaceId that may be in
-// storage without being in the projection: parked in its treesyncer,
-// or still held by its sync job.
+// storage without being in the projection. A closing space parks the
+// trees its sync job still holds.
 func (s *SDK) parkedTreeCount(spaceId string) int {
 	if h := parkedCountHook; h != nil {
 		return h(spaceId)
 	}
-	return s.app.ParkedTreeCount(spaceId) + s.app.SyncingTreeCount(spaceId)
+	return s.app.ParkedTreeCount(spaceId)
 }
 
 // Spaces returns the space-level entrypoint.

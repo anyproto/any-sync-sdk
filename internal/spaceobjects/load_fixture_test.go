@@ -18,6 +18,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
@@ -230,7 +231,7 @@ func (e *loadEnv) open(t *testing.T, name string, version int) *loadSession {
 	db, err := anystore.Open(e.ctx, filepath.Join(e.dir, name+".db"), nil)
 	require.NoError(t, err)
 	st := NewStore(StoreConfig{
-		App: e.app, DB: db, SignKey: e.signKey, SpaceId: e.spaceId,
+		Space: e.space(t), DB: db, SignKey: e.signKey, SpaceId: e.spaceId,
 		Alloc: object.NewVersionAllocator(""), ExtTypes: ltTypes(version, e.probe),
 	})
 	require.NoError(t, st.EnsureApplySeq(e.ctx))
@@ -441,11 +442,17 @@ func ltPinOf(t *testing.T, rows map[string]string, record string) int {
 	return v.GetInt(ltPin)
 }
 
-func (e *loadEnv) treeStorage(t *testing.T, objectId string) objecttree.Storage {
+// space is the device's loaded space.
+func (e *loadEnv) space(t *testing.T) commonspace.Space {
 	t.Helper()
 	handle, err := e.app.GetSpace(e.ctx, e.spaceId)
 	require.NoError(t, err)
-	ts, err := handle.Inner().Storage().TreeStorage(e.ctx, objectId)
+	return handle.Inner()
+}
+
+func (e *loadEnv) treeStorage(t *testing.T, objectId string) objecttree.Storage {
+	t.Helper()
+	ts, err := e.space(t).Storage().TreeStorage(e.ctx, objectId)
 	require.NoError(t, err)
 	return ts
 }

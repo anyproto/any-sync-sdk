@@ -465,9 +465,9 @@ func TestTreeSyncerClosedStoreShortCircuitsAndBacksOffImmediately(t *testing.T) 
 	now = now.Add(2 * time.Second)
 	require.NoError(t, ts.SyncAll(context.Background(), p, nil, append([]string{"m09"}, ids...)))
 	require.Equal(t, []string{"m09"}, reg.got())
-	ts.pendingMu.Lock()
-	require.Equal(t, 1, ts.pending["m01"].failures, "backed-off sibling must not advance failures on short-circuit")
-	ts.pendingMu.Unlock()
+	ts.parked.mu.Lock()
+	require.Equal(t, 1, ts.parked.trees["m01"].failures, "backed-off sibling must not advance failures on short-circuit")
+	ts.parked.mu.Unlock()
 
 	// Both re-offered diffs and empty-diff rounds during backoff do zero
 	// registry probes and zero warnings.
@@ -492,7 +492,6 @@ func TestTreeSyncerClosedStoreShortCircuitsAndBacksOffImmediately(t *testing.T) 
 	require.Zero(t, ts.pendingCount())
 
 	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", anystorev1.ErrDBIsClosed)))
-	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", errStorageDeleting)))
 	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", errStorageClosed)))
 }
 
@@ -550,8 +549,8 @@ func TestTreeSyncerCloseStopsInlineRound(t *testing.T) {
 	require.NoError(t, ts.Close(context.Background()))
 	require.NoError(t, <-done)
 	require.Equal(t, []string{"m01"}, reg.got())
-	require.Zero(t, ts.pendingCount(), "a closing syncer parks nothing")
-	require.Equal(t, 1, ts.syncingCount(), "interrupted inline tree stays counted for the watermark gate")
+	require.Equal(t, 1, ts.pendingCount(), "the interrupted tree is parked; the unreached one is not")
+	require.Zero(t, ts.syncingCount())
 }
 
 // busyRegistry refuses the first busy[id] fetches of a tree the way a

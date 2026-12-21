@@ -30,7 +30,11 @@ func (s *Service) Track(ctx context.Context, spaceId string) error {
 	if spaceId == s.tsp.SpaceId() {
 		return fmt.Errorf("spaceimpl: Track: %w", space.ErrIsTechSpace)
 	}
-	if _, ok := s.tsp.Get(ctx, spaceId); ok {
+	_, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: Track: read row: %w", err)
+	}
+	if ok {
 		return nil
 	}
 	if _, err := s.tsp.Add(ctx, techspace.SpaceIndexRecord{

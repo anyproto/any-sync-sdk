@@ -124,8 +124,6 @@ func newAccountMirror(ctx context.Context, store *spaceobjects.Store, tsp *techs
 	return m
 }
 
-func (m *accountMirror) spaceID() string { return m.spaceId }
-
 func (m *accountMirror) stop() {
 	m.stopOnce.Do(func() {
 		if m.cancelRowEvts != nil {
@@ -350,6 +348,4 @@ func (m *accountMirror) newResolver() accountvalues.ScopeResolver {
 	}
 }
 
-// Compile-time check: accountMirror satisfies stopper for the
-// watcherRegistry.
 var _ stopper = (*accountMirror)(nil)

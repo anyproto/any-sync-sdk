@@ -62,7 +62,7 @@ type frontierValue struct {
 // EngineFor routes a merge to the target space's readstate engine.
 // nil = space unknown here or tracks nothing (the value is dropped;
 // Reconcile picks it up if the space registers tracking later).
-type EngineFor func(spaceId string) *readstate.Engine
+type EngineFor func(ctx context.Context, spaceId string) *readstate.Engine
 
 // KVStore returns the tech space's default key-value store.
 type KVStore func(ctx context.Context) (keyvaluestorage.Storage, error)
@@ -164,8 +164,12 @@ const markChunkSize = 2048
 // order ("" = all) in bounded per-chunk transactions, then publishes
 // the final frontier once.
 func (s *Service) MarkReadUpTo(ctx context.Context, spaceId, objectId, upTo string) (readstate.MarkResult, error) {
-	eng := s.engineFor(spaceId)
+	eng := s.engineFor(ctx, spaceId)
 	if eng == nil {
+		// A lookup the ctx cut off says nothing about tracking.
+		if err := ctx.Err(); err != nil {
+			return readstate.MarkResult{}, err
+		}
 		return readstate.MarkResult{}, ErrUntracked
 	}
 	unlock := s.lockObject(objectId)
@@ -201,8 +205,12 @@ func (s *Service) MarkReadUpTo(ctx context.Context, spaceId, objectId, upTo stri
 }
 
 func (s *Service) mark(ctx context.Context, spaceId, objectId string, op func(*readstate.Engine, context.Context) (readstate.MarkResult, error)) (readstate.MarkResult, error) {
-	eng := s.engineFor(spaceId)
+	eng := s.engineFor(ctx, spaceId)
 	if eng == nil {
+		// A lookup the ctx cut off says nothing about tracking.
+		if err := ctx.Err(); err != nil {
+			return readstate.MarkResult{}, err
+		}
 		return readstate.MarkResult{}, ErrUntracked
 	}
 	unlock := s.lockObject(objectId)
@@ -231,7 +239,7 @@ func (s *Service) publish(ctx context.Context, spaceId, objectId string, heads [
 	// before any concurrent removal flipped the space's row, and a row
 	// published after the removal's prune watermark would resurrect the
 	// prefix on every replica until a later reconcile pass re-prunes.
-	if s.engineFor(spaceId) == nil {
+	if s.engineFor(ctx, spaceId) == nil {
 		return
 	}
 	store, err := s.kvStore(ctx)
@@ -332,7 +340,7 @@ func (s *Service) run() {
 }
 
 func (s *Service) merge(ctx context.Context, job mergeJob) {
-	eng := s.engineFor(job.spaceId)
+	eng := s.engineFor(ctx, job.spaceId)
 	if eng == nil {
 		return
 	}
@@ -374,8 +382,8 @@ func (s *Service) merge(ctx context.Context, job mergeJob) {
 // rebuild), Reconcile republishes — so boot is the healing pass for
 // both directions of divergence.
 func (s *Service) Reconcile(ctx context.Context, spaceId string) error {
-	if s.engineFor(spaceId) == nil {
-		return nil
+	if s.engineFor(ctx, spaceId) == nil {
+		return ctx.Err()
 	}
 	return s.reconcile(ctx, spaceId)
 }
@@ -414,9 +422,8 @@ func (s *Service) reconcile(ctx context.Context, onlySpaceId string) error {
 	skipped := map[string]struct{}{}
 	// Engine lookups and merges run AFTER Iterate returns: Iterate holds
 	// the tech-space KV store mutex across its callback, and engineFor
-	// reaches StoreFor -> storeOnce (which waits on active offloads,
-	// whose Store.Close drains reindex workers that call GetAll on that
-	// same KV store mutex), while merge takes the object lock that a
+	// loads the space, whose load and close take that same KV store
+	// mutex, while merge takes the object lock that a
 	// concurrent mark holds while publishing under that mutex.
 	var jobs []mergeJob
 	err = store.Iterate(ctx, func(decryptor keyvaluestorage.Decryptor, key string, values []innerstorage.KeyValue) (bool, error) {
@@ -459,7 +466,7 @@ func (s *Service) reconcile(ctx context.Context, onlySpaceId string) error {
 		if eng, cached := engines[spaceId]; cached {
 			return eng
 		}
-		eng := s.engineFor(spaceId)
+		eng := s.engineFor(ctx, spaceId)
 		engines[spaceId] = eng
 		if eng == nil {
 			if _, seen := skipped[spaceId]; !seen {

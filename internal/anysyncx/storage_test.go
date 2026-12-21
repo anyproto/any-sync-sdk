@@ -169,92 +169,6 @@ func TestStorageProviderCreateOverOpenStore(t *testing.T) {
 	requireDBOpen(t, refDB(st))
 }
 
-// A delete waits for the remaining holder, refuses new ones meanwhile,
-// then closes the DB and removes its files.
-func TestStorageProviderDeleteWaitsForHolders(t *testing.T) {
-	p := newTestProvider(t)
-	ctx := context.Background()
-	const id = "space.delete"
-	var opens atomic.Int32
-	open := countingOpen(t, p, id, &opens)
-	st, err := p.acquire(ctx, id, false, open)
-	require.NoError(t, err)
-	db := refDB(st)
-
-	deleted := make(chan error, 1)
-	go func() { deleted <- p.DeleteSpaceStorageFile(ctx, id) }()
-	require.Eventually(t, func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		e := p.stores[id]
-		return e != nil && e.deleting
-	}, 5*time.Second, time.Millisecond)
-	_, err = p.acquire(ctx, id, false, open)
-	require.ErrorIs(t, err, errStorageDeleting)
-	select {
-	case err := <-deleted:
-		t.Fatalf("delete finished under a holder: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	require.NoError(t, st.Close(ctx))
-	select {
-	case err := <-deleted:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("delete did not finish after the holder released")
-	}
-	requireDBClosed(t, db)
-	require.NoFileExists(t, p.dbPath(id))
-	require.False(t, p.SpaceExists(id))
-
-	_, err = p.acquire(ctx, id, false, func() (anystorev1.DB, spacestorage.SpaceStorage, error) {
-		return nil, nil, spacestorage.ErrSpaceStorageMissing
-	})
-	require.ErrorIs(t, err, spacestorage.ErrSpaceStorageMissing)
-}
-
-// A holder that never releases cannot block a delete past the drain
-// bound; its late Close is harmless.
-func TestStorageProviderDeleteClosesHeldStoreAfterTimeout(t *testing.T) {
-	prev := storeDrainTimeout
-	storeDrainTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { storeDrainTimeout = prev })
-
-	p := newTestProvider(t)
-	ctx := context.Background()
-	const id = "space.leaked"
-	var opens atomic.Int32
-	st, err := p.acquire(ctx, id, false, countingOpen(t, p, id, &opens))
-	require.NoError(t, err)
-	db := refDB(st)
-
-	require.NoError(t, p.DeleteSpaceStorageFile(ctx, id))
-	requireDBClosed(t, db)
-	require.NoFileExists(t, p.dbPath(id))
-	require.NoError(t, st.Close(ctx))
-}
-
-// Deleting a space nobody holds removes its files; deleting a missing
-// one is not an error.
-func TestStorageProviderDeleteUnopened(t *testing.T) {
-	p := newTestProvider(t)
-	ctx := context.Background()
-	const id = "space.cold"
-	var opens atomic.Int32
-	st, err := p.acquire(ctx, id, false, countingOpen(t, p, id, &opens))
-	require.NoError(t, err)
-	require.NoError(t, st.Close(ctx))
-	require.FileExists(t, p.dbPath(id))
-
-	require.NoError(t, p.DeleteSpaceStorageFile(ctx, id))
-	require.NoFileExists(t, p.dbPath(id))
-	require.NoError(t, p.DeleteSpaceStorageFile(ctx, id))
-	p.mu.Lock()
-	require.Empty(t, p.stores)
-	p.mu.Unlock()
-}
-
 // closeAll closes stores still held, and nothing opens after it.
 func TestStorageProviderCloseAll(t *testing.T) {
 	p := newTestProvider(t)
@@ -272,6 +186,103 @@ func TestStorageProviderCloseAll(t *testing.T) {
 	require.ErrorIs(t, err, errStorageClosed)
 	require.NoError(t, st.Close(ctx))
 	require.EqualValues(t, 1, opens.Load())
+}
+
+// TestStorageProviderOpenPanicFreesTheId checks that an open that
+// panics frees its id: the panic reaches the opener, a caller that waited
+// on that open runs an open of its own, and closeAll returns.
+func TestStorageProviderOpenPanicFreesTheId(t *testing.T) {
+	p := newTestProvider(t)
+	const id = "space.open.panic"
+	errOpen := errors.New("test: open failed")
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	waiter := newJoinCtx(ctx)
+	opening := make(chan struct{})
+	panicked := make(chan any, 1)
+	go func() {
+		defer func() { panicked <- recover() }()
+		_, _ = p.acquire(context.Background(), id, false, func() (anystorev1.DB, spacestorage.SpaceStorage, error) {
+			close(opening)
+			// The open fails once another caller waits for it.
+			<-waiter.joined
+			panic("test: open panicked")
+		})
+	}()
+	recv(t, opening, "the open")
+	waited := goErr(func() error {
+		_, err := p.acquire(waiter, id, false, func() (anystorev1.DB, spacestorage.SpaceStorage, error) {
+			return nil, nil, errOpen
+		})
+		return err
+	})
+
+	assert.Equal(t, "test: open panicked", recv(t, panicked, "the opener"))
+	require.ErrorIs(t, recv(t, waited, "the waiting open"), errOpen, "the waiter did not run its own open")
+	recv(t, goErr(func() error {
+		p.closeAll()
+		return nil
+	}), "closeAll")
+	requireNoEntries(t, p)
+}
+
+// TestStorageProviderCloseAllWaitsForALastRelease checks that closeAll,
+// waiting for an open whose holder releases the store at once, returns
+// only after the store's close has ended, and the store closes once.
+func TestStorageProviderCloseAllWaitsForALastRelease(t *testing.T) {
+	ctx := context.Background()
+	p := newTestProvider(t)
+	const id = "space.close.release"
+	db := &gatedCloseDB{entered: make(chan struct{}, 2), release: make(chan struct{})}
+	releaseClose := sync.OnceFunc(func() { close(db.release) })
+	t.Cleanup(releaseClose)
+	opening := make(chan struct{})
+	released := make(chan error, 1)
+	go func() {
+		st, err := p.acquire(ctx, id, false, func() (anystorev1.DB, spacestorage.SpaceStorage, error) {
+			close(opening)
+			// The open ends once closeAll has taken the entries.
+			<-p.closeCtx.Done()
+			raw, err := anystorev1.Open(ctx, p.dbPath(id), p.anyStoreConfig())
+			if err != nil {
+				return nil, nil, err
+			}
+			db.DB = raw
+			return db, stubSpaceStorage{id: id}, nil
+		})
+		if err == nil {
+			err = st.Close(ctx)
+		}
+		released <- err
+	}()
+	recv(t, opening, "the open")
+	closed := goErr(func() error {
+		p.closeAll()
+		return nil
+	})
+
+	recv(t, db.entered, "the store's close")
+	requireBlocked(t, closed, "closeAll with the store's close running")
+	releaseClose()
+	recv(t, closed, "closeAll")
+	require.NoError(t, recv(t, released, "the release"))
+	assert.EqualValues(t, 1, db.closes.Load())
+}
+
+// gatedCloseDB is a DB whose Close reports its start on entered, waits
+// for release and counts the calls.
+type gatedCloseDB struct {
+	anystorev1.DB
+	entered chan struct{}
+	release chan struct{}
+	closes  atomic.Int32
+}
+
+func (d *gatedCloseDB) Close() error {
+	d.closes.Add(1)
+	d.entered <- struct{}{}
+	<-d.release
+	return d.DB.Close()
 }
 
 // A failed space load releases the references it took; a loaded space
@@ -301,101 +312,6 @@ func TestStorageProviderLoadScope(t *testing.T) {
 	requireDBOpen(t, refDB(kept))
 	require.NoError(t, kept.Close(ctx))
 	requireDBClosed(t, refDB(kept))
-}
-
-// A claim refuses new holders before the space's own reference goes, so
-// no load can reopen the store between an eviction and the removal.
-func TestStorageProviderClaimBlocksOpens(t *testing.T) {
-	p := newTestProvider(t)
-	ctx := context.Background()
-	const id = "space.claimed"
-	var opens atomic.Int32
-	open := countingOpen(t, p, id, &opens)
-	loaded, err := p.acquire(ctx, id, false, open)
-	require.NoError(t, err)
-	db := refDB(loaded)
-
-	claim, err := p.ClaimSpaceStorage(ctx, id)
-	require.NoError(t, err)
-	_, err = p.acquire(ctx, id, false, open)
-	require.ErrorIs(t, err, errStorageDeleting)
-	_, err = p.ClaimSpaceStorage(ctx, id)
-	require.ErrorIs(t, err, errStorageDeleting)
-
-	require.NoError(t, loaded.Close(ctx))
-	requireDBOpen(t, db)
-	require.NoError(t, claim.Delete(ctx))
-	requireDBClosed(t, db)
-	require.NoFileExists(t, p.dbPath(id))
-	require.EqualValues(t, 1, opens.Load())
-}
-
-// Releasing a claim gives the store back: a held store stays open and
-// shared, and one whose last holder left during the claim closes.
-func TestStorageProviderClaimRelease(t *testing.T) {
-	p := newTestProvider(t)
-	ctx := context.Background()
-	const id = "space.released"
-	var opens atomic.Int32
-	open := countingOpen(t, p, id, &opens)
-	held, err := p.acquire(ctx, id, false, open)
-	require.NoError(t, err)
-	db := refDB(held)
-
-	claim, err := p.ClaimSpaceStorage(ctx, id)
-	require.NoError(t, err)
-	claim.Release()
-	again, err := p.acquire(ctx, id, false, open)
-	require.NoError(t, err)
-	require.Same(t, db, refDB(again))
-	require.NoError(t, again.Close(ctx))
-
-	claim, err = p.ClaimSpaceStorage(ctx, id)
-	require.NoError(t, err)
-	require.NoError(t, held.Close(ctx))
-	requireDBOpen(t, db)
-	claim.Release()
-	requireDBClosed(t, db)
-	require.FileExists(t, p.dbPath(id))
-
-	reopened, err := p.acquire(ctx, id, false, open)
-	require.NoError(t, err)
-	require.EqualValues(t, 2, opens.Load())
-	require.NoError(t, reopened.Close(ctx))
-
-	// A claim on a store nobody holds is a placeholder; releasing it
-	// leaves nothing behind.
-	claim, err = p.ClaimSpaceStorage(ctx, id)
-	require.NoError(t, err)
-	claim.Release()
-	p.mu.Lock()
-	require.Empty(t, p.stores)
-	p.mu.Unlock()
-}
-
-// A delete removes the files even when its ctx has ended: the offload
-// that calls it has already dropped the space's collections, and a kept
-// file would wait for a restart.
-func TestStorageProviderDeleteIgnoresCancelledCtx(t *testing.T) {
-	prev := storeDrainTimeout
-	storeDrainTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { storeDrainTimeout = prev })
-
-	p := newTestProvider(t)
-	const id = "space.cancelled"
-	var opens atomic.Int32
-	held, err := p.acquire(context.Background(), id, false, countingOpen(t, p, id, &opens))
-	require.NoError(t, err)
-	db := refDB(held)
-
-	claim, err := p.ClaimSpaceStorage(context.Background(), id)
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.NoError(t, claim.Delete(ctx))
-	requireDBClosed(t, db)
-	require.NoFileExists(t, p.dbPath(id))
-	require.NoError(t, held.Close(context.Background()))
 }
 
 func makeTestSpaceCreatePayload(t *testing.T, spaceId string) spacestorage.SpaceStorageCreatePayload {
@@ -668,6 +584,7 @@ func TestAppClose_CancelsIndexBuildBeforeSpaceCacheClose(t *testing.T) {
 
 	a := &App{
 		a:          new(app.App),
+		sync:       newSpaceSyncHandler(),
 		storage:    p,
 		spaceCache: cache,
 	}

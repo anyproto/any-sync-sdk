@@ -46,7 +46,11 @@ func (s *Service) PushKeys(ctx context.Context, spaceId string) (spaceKey crypto
 	if err != nil {
 		return nil, nil, fmt.Errorf("push: load space %q: %w", spaceId, err)
 	}
-	acl := handle.Inner().Acl()
+	return s.pushKeysIn(spaceId, handle.Inner().Acl())
+}
+
+// pushKeysIn derives spaceId's push keys from its ACL.
+func (s *Service) pushKeysIn(spaceId string, acl list.AclList) (spaceKey crypto.PrivKey, encKey crypto.SymKey, err error) {
 	if acl == nil {
 		return nil, nil, fmt.Errorf("push: space %q has no acl", spaceId)
 	}

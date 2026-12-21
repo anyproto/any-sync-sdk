@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/anyproto/any-sync/commonspace/headsync/statestorage"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 )
@@ -55,14 +57,13 @@ func (a *App) SpaceRegister(ctx context.Context, spaceId string) error {
 	if a.IsLocalOnly(spaceId) {
 		return fmt.Errorf("%w: %s", ErrSpaceLocalOnly, spaceId)
 	}
-	st, err := a.storage.WaitSpaceStorage(ctx, spaceId)
-	if err != nil {
-		return fmt.Errorf("anysyncx: open space storage %s: %w", spaceId, err)
-	}
-	state, err := st.StateStorage().GetState(ctx)
-	// Released before the coordinator call: a delete of the space does
-	// not wait for it.
-	_ = st.Close(ctx)
+	// The storage is released before the coordinator call: a close of
+	// the space does not wait for it.
+	var state statestorage.State
+	err := a.readStorage(ctx, spaceId, func(st spacestorage.SpaceStorage) (err error) {
+		state, err = st.StateStorage().GetState(ctx)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("anysyncx: space %s header: %w", spaceId, err)
 	}

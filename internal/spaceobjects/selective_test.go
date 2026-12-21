@@ -153,9 +153,7 @@ func TestTreeIdsByChangeType_SkipsStubsAndDamagedRootWhileSurfacingMidScanErrors
 	require.NoError(t, sess.st.recordSkippedTree(env.ctx, stubRaw.Id, stubRoot, []string{stubRaw.Id}))
 
 	// One damaged root (payObj2) is skipped so healthy listings keep working (S9).
-	handle, err := env.app.GetSpace(env.ctx, env.spaceId)
-	require.NoError(t, err)
-	changesColl, err := handle.Inner().Storage().AnyStore().OpenCollection(env.ctx, "changes")
+	changesColl, err := env.space(t).Storage().AnyStore().OpenCollection(env.ctx, "changes")
 	require.NoError(t, err)
 	rootDoc, err := changesColl.FindId(env.ctx, payObj2.Id())
 	require.NoError(t, err)

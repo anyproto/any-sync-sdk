@@ -34,6 +34,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -43,13 +44,16 @@ import (
 // Run executes one catch-up pass for store's space. Best-effort by design:
 // per-tree load failures are tolerated (caller logs), and the space
 // watermark is advanced as long as the head-store snapshot read and
-// iteration succeed. Steady-state restart with no missed changes costs two
-// point reads and returns.
+// iteration succeed and the store stays open. Steady-state restart with no
+// missed changes costs two point reads and returns.
 func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {
 	if store == nil {
 		return errors.New("spacesync: nil store")
 	}
 	spaceId := store.SpaceId()
+	if store.Closed() {
+		return fmt.Errorf("spacesync: %s: %w", spaceId, spaceobjects.ErrStoreClosed)
+	}
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {
 		return fmt.Errorf("spacesync: open _meta: %w", err)
@@ -59,9 +63,10 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 		return fmt.Errorf("spacesync: load watermark: %w", err)
 	}
 
-	handle, err := app.GetSpace(ctx, spaceId)
-	if err != nil {
-		return fmt.Errorf("spacesync: get space: %w", err)
+	// The pass reads the loaded space and loads none.
+	handle, ok := app.PickSpace(ctx, spaceId)
+	if !ok {
+		return fmt.Errorf("spacesync: %s: %w", spaceId, spaceobjects.ErrStoreClosed)
 	}
 	storage := handle.Inner().Storage()
 	hs := storage.HeadStorage()
@@ -99,6 +104,9 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if store.Closed() {
+			break
+		}
 		// Selective mode: skip-marked trees exist only as heads-only
 		// stubs — there is nothing to restore, and Get would fire a
 		// pointless remote probe.
@@ -125,9 +133,20 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 			store.Drop(id)
 		}
 	}
-
-	if err := crdt.PersistSpaceMaxAddSeq(ctx, metaColl, spaceId, snapshot); err != nil {
-		return fmt.Errorf("spacesync: persist watermark: %w", err)
+	// The watermark is saved with the runtime held open. A space that
+	// started to close under the pass restored nothing more: the
+	// watermark stays and the next boot replays.
+	held, err := app.WithSpaceOpen(ctx, spaceId, func() error {
+		if store.Closed() {
+			return spaceobjects.ErrStoreClosed
+		}
+		return crdt.PersistSpaceMaxAddSeq(ctx, metaColl, spaceId, snapshot)
+	})
+	if err == nil && !held {
+		err = spaceobjects.ErrStoreClosed
+	}
+	if err != nil {
+		return fmt.Errorf("spacesync: persist watermark %s: %w", spaceId, err)
 	}
 	return nil
 }
@@ -148,12 +167,12 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 // parked set (App.ParkedTreeCount) — parked trees are
 // storage-committed but never materialized, and the boot replay is
 // their only cross-restart recovery.
-func SnapshotWatermark(ctx context.Context, db anystore.DB, handle anysyncx.SpaceHandle, spaceId string) error {
+func SnapshotWatermark(ctx context.Context, db anystore.DB, st spacestorage.SpaceStorage, spaceId string) error {
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {
 		return fmt.Errorf("spacesync: open _meta: %w", err)
 	}
-	snapshot, err := handle.Inner().Storage().HeadStorage().MaxLastAddSeq(ctx)
+	snapshot, err := st.HeadStorage().MaxLastAddSeq(ctx)
 	if err != nil {
 		return fmt.Errorf("spacesync: MaxLastAddSeq: %w", err)
 	}

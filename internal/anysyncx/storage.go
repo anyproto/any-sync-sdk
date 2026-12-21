@@ -3,6 +3,8 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,16 +21,14 @@ import (
 var storageLog = logger.NewNamed("anysyncx.storage")
 
 var (
-	// errStorageDeleting refuses to open a space store while its files
-	// are being deleted.
-	errStorageDeleting = errors.New("anysyncx: space storage is being deleted")
+	// errStorageHeld refuses to delete a space store that is open.
+	errStorageHeld = errors.New("anysyncx: space storage is held")
 	// errStorageClosed refuses to open a space store after shutdown.
 	errStorageClosed = errors.New("anysyncx: space storage closed")
+	// errStorageHusk reports a store file that held no space and is
+	// removed.
+	errStorageHusk = errors.New("anysyncx: unfinished space storage removed")
 )
-
-// storeDrainTimeout bounds how long a delete waits for the other holders
-// of a store to release it before closing it under them. Var: test seam.
-var storeDrainTimeout = 10 * time.Second
 
 // slowIndexBuildThreshold logs a one-time AddSeq index build taking at least this long. Var: test seam.
 var slowIndexBuildThreshold = 50 * time.Millisecond
@@ -74,10 +74,6 @@ type storeEntry struct {
 	// pending is non-nil while the entry opens, closes or is deleted,
 	// and closes when that finishes; the entry is unusable until then.
 	pending chan struct{}
-	// deleting refuses new references; drained closes when the last
-	// holder releases during a delete.
-	drained  chan struct{}
-	deleting bool
 
 	dbClosed bool
 }
@@ -99,8 +95,7 @@ func (r *storeRef) Close(context.Context) (err error) {
 // loadScope collects the references one space load takes. any-sync's
 // pull and space-assembly error paths return without closing a storage
 // they opened; the loader releases those through the scope, or the
-// entry stays held and every later delete of the space waits out
-// storeDrainTimeout.
+// entry stays held and every later delete of the space is refused.
 type loadScope struct {
 	mu   sync.Mutex
 	refs []*storeRef
@@ -135,6 +130,19 @@ func (s *storageProvider) newRef(ctx context.Context, e *storeEntry) *storeRef {
 		scope.mu.Unlock()
 	}
 	return r
+}
+
+// hold takes another reference to the store st refers to, for a holder
+// that outlives st's own. nil when st is not one of the provider's.
+func (s *storageProvider) hold(st spacestorage.SpaceStorage) *storeRef {
+	r, ok := st.(*storeRef)
+	if !ok {
+		return nil
+	}
+	s.mu.Lock()
+	r.e.refs++
+	s.mu.Unlock()
+	return &storeRef{SpaceStorage: r.e.st, p: s, e: r.e}
 }
 
 // SetOnSetChange installs the space-set change callback. Call during
@@ -254,8 +262,7 @@ func (s *storageProvider) WaitSpaceStorage(ctx context.Context, id string) (spac
 		// open-with-create mints one when a reader races an offload that
 		// removes the file between its stat and its open. Report missing
 		// so the pull bootstrap recreates the space; CreateSpaceStorage
-		// sweeps the husk. No removal here — a legit creator's file is
-		// also briefly zero-byte and must not be unlinked under it.
+		// sweeps the husk.
 		if statErr == nil && fi.Size() == 0 {
 			return nil, nil, spacestorage.ErrSpaceStorageMissing
 		}
@@ -265,8 +272,20 @@ func (s *storageProvider) WaitSpaceStorage(ctx context.Context, id string) (spac
 		}
 		st, err := spacestorage.New(ctx, id, db)
 		if err != nil {
+			husk := errors.Is(err, anystorev1.ErrCollectionNotFound) && isHusk(ctx, db)
 			_ = db.Close()
-			return nil, nil, err
+			if !husk {
+				return nil, nil, err
+			}
+			// A create killed before its commit left this file: it holds
+			// no space, and while it stays the space counts as stored.
+			// acquire runs one open per space, so no creator is behind it.
+			if err := removeStoreFiles(path); err != nil {
+				return nil, nil, fmt.Errorf("anysyncx: remove unfinished space storage %s: %w", id, err)
+			}
+			s.notifySetChange()
+			// The load fails without a pull; the next one finds no file.
+			return nil, nil, fmt.Errorf("%w: %s", errStorageHusk, id)
 		}
 		if err := s.ensureAddSeqIndex(id, db); err != nil {
 			_ = db.Close()
@@ -287,10 +306,7 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 			// Zero-byte husk (see WaitSpaceStorage) — sweep it, with its
 			// companions, and create fresh. Safe here: acquire runs one
 			// open per space, so no creator can be behind the empty file.
-			_ = os.Remove(path)
-			for _, suffix := range []string{"-wal", "-shm", ".lock"} {
-				_ = os.Remove(path + suffix)
-			}
+			_ = removeStoreFiles(path)
 		}
 		db, err := anystorev1.Open(ctx, path, s.anyStoreConfig())
 		if err != nil {
@@ -299,7 +315,7 @@ func (s *storageProvider) CreateSpaceStorage(ctx context.Context, payload spaces
 		st, err := spacestorage.Create(ctx, db, payload)
 		if err != nil {
 			_ = db.Close()
-			_ = os.Remove(path)
+			_ = removeStoreFiles(path)
 			return nil, nil, err
 		}
 		if err := s.ensureAddSeqIndex(id, db); err != nil {
@@ -332,9 +348,6 @@ func (s *storageProvider) acquire(ctx context.Context, id string, create bool, o
 			s.stores[id] = e
 			s.mu.Unlock()
 			return s.openEntry(ctx, e, open)
-		case e.deleting:
-			s.mu.Unlock()
-			return nil, errStorageDeleting
 		case e.pending != nil:
 			pending := e.pending
 			s.mu.Unlock()
@@ -355,7 +368,21 @@ func (s *storageProvider) acquire(ctx context.Context, id string, create bool, o
 }
 
 func (s *storageProvider) openEntry(ctx context.Context, e *storeEntry, open func() (anystorev1.DB, spacestorage.SpaceStorage, error)) (spacestorage.SpaceStorage, error) {
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		// open panicked: the id is free for the next open and for closeAll
+		s.mu.Lock()
+		pending := e.pending
+		e.pending = nil
+		delete(s.stores, e.id)
+		s.mu.Unlock()
+		close(pending)
+	}()
 	db, st, err := open()
+	finished = true
 	s.mu.Lock()
 	pending := e.pending
 	e.pending = nil
@@ -372,20 +399,11 @@ func (s *storageProvider) openEntry(ctx context.Context, e *storeEntry, open fun
 	return s.newRef(ctx, e), nil
 }
 
-// release drops one reference and closes the DB with the last one. A
-// store being deleted is closed by the delete instead.
+// release drops one reference and closes the DB with the last one.
 func (s *storageProvider) release(e *storeEntry) error {
 	s.mu.Lock()
 	e.refs--
 	if e.refs > 0 || e.dbClosed {
-		s.mu.Unlock()
-		return nil
-	}
-	if e.deleting {
-		if e.drained != nil {
-			close(e.drained)
-			e.drained = nil
-		}
 		s.mu.Unlock()
 		return nil
 	}
@@ -430,179 +448,84 @@ func (s *storageProvider) SpaceExists(id string) bool {
 	return err == nil
 }
 
-// storeClaim holds a space's store for deletion: until Delete or
-// Release, no holder can take a new reference to it.
-type storeClaim struct {
-	p *storageProvider
-	e *storeEntry
+// hasStore reports a store file with content: an empty one holds no
+// space and an open treats it as missing.
+func (s *storageProvider) hasStore(id string) bool {
+	fi, err := os.Stat(s.dbPath(id))
+	return err == nil && fi.Size() != 0
 }
 
-// ClaimSpaceStorage claims a space's store for deletion. An offload
-// claims before it evicts the space, so a load racing the teardown
-// (inbound sync, a follower pass) cannot reopen the store between the
-// eviction and the removal.
-func (s *storageProvider) ClaimSpaceStorage(ctx context.Context, id string) (*storeClaim, error) {
-	e, err := s.claimForDelete(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return &storeClaim{p: s, e: e}, nil
-}
-
-// DeleteSpaceStorageFile claims a space's store and deletes it (see
-// storeClaim.Delete). A missing file is not an error.
-func (s *storageProvider) DeleteSpaceStorageFile(ctx context.Context, id string) error {
-	c, err := s.ClaimSpaceStorage(ctx, id)
+// read runs fn on the space's store, opened for the call.
+func (s *storageProvider) read(ctx context.Context, id string, fn func(spacestorage.SpaceStorage) error) error {
+	st, err := s.WaitSpaceStorage(ctx, id)
 	if err != nil {
 		return err
 	}
-	return c.Delete(ctx)
+	defer func() { _ = st.Close(ctx) }()
+	return fn(st)
 }
 
-// Delete closes the claimed store and removes its on-disk DB file
-// (`<root>/<spaceId>.db`). The bulk of a space's local footprint —
-// every object tree — lives here, so this is the main disk-reclaim step
-// of an offload.
-//
-// Callers claim before they evict the space (App.EvictSpace), so the
-// space's own reference is gone and only a passing holder (a
-// discovery-key derivation) can remain. It gets storeDrainTimeout to
-// release before the DB closes under it: Windows cannot delete an open
-// file, and an unreclaimed file would keep advertising the space. The
-// wait ignores ctx — an offload whose collections are already dropped
-// must not keep its file, which only a restart would retry.
-func (c *storeClaim) Delete(context.Context) error {
-	s, e := c.p, c.e
-	s.drainForDelete(e)
-
-	var closeErr error
-	s.mu.Lock()
-	db := e.db
-	closeDB := db != nil && !e.dbClosed
-	e.dbClosed = true
-	s.mu.Unlock()
-	if closeDB {
-		closeErr = db.Close()
+// seed creates the space's store from payload unless a file holds one.
+// The caller holds the space's cache entry in an exclusive section, so no
+// load opens the store meanwhile.
+func (s *storageProvider) seed(ctx context.Context, payload spacestorage.SpaceStorageCreatePayload) (created bool, err error) {
+	if s.hasStore(payload.SpaceHeaderWithId.Id) {
+		return false, nil
 	}
-
-	path := s.dbPath(e.id)
-	removeErr := os.Remove(path)
-	if errors.Is(removeErr, os.ErrNotExist) {
-		removeErr = nil
+	st, err := s.CreateSpaceStorage(ctx, payload)
+	if err != nil {
+		return false, err
 	}
-	if removeErr == nil {
-		// Companion files survive an unclean close: sqlite's -wal/-shm
-		// and the durability sentinel. A stale WAL next to a later
-		// re-created space DB would corrupt it, so sweep them with the
-		// main file.
-		for _, suffix := range []string{"-wal", "-shm", ".lock"} {
-			_ = os.Remove(path + suffix)
-		}
-	}
-
-	s.mu.Lock()
-	if s.stores[e.id] == e {
-		delete(s.stores, e.id)
-	}
-	pending := e.pending
-	e.pending = nil
-	s.mu.Unlock()
-	close(pending)
-
-	if removeErr != nil {
-		return errors.Join(removeErr, closeErr)
-	}
-	s.notifySetChange()
-	return nil
+	return true, st.Close(ctx)
 }
 
-// Release gives the claimed store back without deleting it: holders can
-// take references again, and a DB nobody holds closes. The entry stays
-// deleting while that DB closes, so no open races the close.
-func (c *storeClaim) Release() {
-	s, e := c.p, c.e
-	for {
+// deleteStore removes the space's on-disk DB file with its companions:
+// the bulk of a space's local footprint. A store that is open is refused
+// with errStorageHeld; a missing file is not an error. The caller holds
+// the space's cache entry in an exclusive section.
+func (s *storageProvider) deleteStore(ctx context.Context, id string) error {
+	var e *storeEntry
+	for e == nil {
 		s.mu.Lock()
-		if e.refs > 0 || e.dbClosed {
-			e.deleting = false
-			e.drained = nil
-			if e.dbClosed && s.stores[e.id] == e {
-				delete(s.stores, e.id)
-			}
-			pending := e.pending
-			e.pending = nil
-			s.mu.Unlock()
-			close(pending)
-			return
-		}
-		db := e.db
-		e.dbClosed = true
-		s.mu.Unlock()
-		if err := db.Close(); err != nil {
-			storageLog.Warn("release: close space store", zap.String("spaceId", e.id), zap.Error(err))
-		}
-	}
-}
-
-// claimForDelete marks the space's entry as deleting, creating a
-// placeholder when nothing is open so no open races the removal.
-func (s *storageProvider) claimForDelete(ctx context.Context, id string) (*storeEntry, error) {
-	for {
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			return nil, errStorageClosed
-		}
-		e := s.stores[id]
+		cur := s.stores[id]
 		switch {
-		case e == nil:
-			e = &storeEntry{id: id, pending: make(chan struct{}), deleting: true, dbClosed: true}
+		case s.closed:
+			s.mu.Unlock()
+			return errStorageClosed
+		case cur == nil:
+			// no open races the removal
+			e = &storeEntry{id: id, pending: make(chan struct{}), dbClosed: true}
 			s.stores[id] = e
 			s.mu.Unlock()
-			return e, nil
-		case e.deleting:
-			s.mu.Unlock()
-			return nil, errStorageDeleting
-		case e.pending != nil:
-			pending := e.pending
+		case cur.pending != nil:
+			pending := cur.pending
 			s.mu.Unlock()
 			select {
 			case <-pending:
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return ctx.Err()
 			}
 		default:
-			e.deleting = true
-			e.pending = make(chan struct{})
-			if e.refs > 0 {
-				e.drained = make(chan struct{})
-			}
+			refs := cur.refs
 			s.mu.Unlock()
-			return e, nil
+			return fmt.Errorf("%w: %s, %d references", errStorageHeld, id, refs)
 		}
 	}
-}
+	// A stale WAL next to a re-created space DB would corrupt it: the
+	// companions go with the main file.
+	err := removeStoreFiles(s.dbPath(id))
 
-// drainForDelete waits up to storeDrainTimeout for the entry's holders
-// to release it.
-func (s *storageProvider) drainForDelete(e *storeEntry) {
 	s.mu.Lock()
-	drained := e.drained
+	delete(s.stores, id)
+	pending := e.pending
+	e.pending = nil
 	s.mu.Unlock()
-	if drained == nil {
-		return
+	close(pending)
+	if err != nil {
+		return err
 	}
-	timer := time.NewTimer(storeDrainTimeout)
-	defer timer.Stop()
-	select {
-	case <-drained:
-	case <-timer.C:
-		s.mu.Lock()
-		refs := e.refs
-		s.mu.Unlock()
-		storageLog.Warn("delete: closing a space store that is still held",
-			zap.String("spaceId", e.id), zap.Int("refs", refs))
-	}
+	s.notifySetChange()
+	return nil
 }
 
 // closeAll closes every open store and refuses later opens. It runs
@@ -619,13 +542,14 @@ func (s *storageProvider) closeAll() {
 	s.closeCancel()
 
 	for _, e := range entries {
+		// An open or a last release of the entry in flight ends first.
 		s.mu.Lock()
-		pending := e.pending
-		s.mu.Unlock()
-		if pending != nil {
+		for e.pending != nil {
+			pending := e.pending
+			s.mu.Unlock()
 			<-pending
+			s.mu.Lock()
 		}
-		s.mu.Lock()
 		if e.dbClosed || e.db == nil {
 			s.mu.Unlock()
 			continue
@@ -644,4 +568,26 @@ func (s *storageProvider) closeAll() {
 			storageLog.Warn("close: space store", zap.String("spaceId", e.id), zap.Error(err))
 		}
 	}
+}
+
+// isHusk reports a db that holds no collection. A space create commits
+// every collection in one transaction, so a db that has none is what a
+// create killed before its commit left behind. An unreadable db is not a
+// husk.
+func isHusk(ctx context.Context, db anystorev1.DB) bool {
+	names, err := db.GetCollectionNames(ctx)
+	return err == nil && len(names) == 0
+}
+
+// removeStoreFiles removes a store's db file, then its companions:
+// sqlite's -wal and -shm and the durability sentinel. A db file that
+// stays keeps its companions and is reported.
+func removeStoreFiles(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm", ".lock"} {
+		_ = os.Remove(path + suffix)
+	}
+	return nil
 }

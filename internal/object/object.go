@@ -253,10 +253,10 @@ func New(cfg Config, treeFunc TreeFunc) (*Object, error) {
 // applies finish" barrier. Idempotent — second call is a no-op.
 // ocache calls this on Remove and on cache shutdown.
 //
-// The listener is nilled before the tree closes so any Update /
+// The listener is replaced before the tree closes so any Update /
 // Rebuild that races the close (any-sync's tree may still hold this
-// *Object in memory via SyncAll iteration past eviction) no-ops
-// instead of driving a stale apply against a freshly-loaded peer
+// *Object in memory via SyncAll iteration past eviction) marks the
+// gap instead of driving a stale apply against a freshly-loaded peer
 // Object.
 //
 // tree.Close drives any-sync's OnClose hook
@@ -288,7 +288,7 @@ func (o *Object) Close() error {
 		o.tree.Unlock()
 		return nil
 	}
-	o.setListenerNilLocked()
+	o.detachListenerLocked()
 	o.closed = true
 	o.tree.Unlock()
 	o.releaseResources()
@@ -368,7 +368,7 @@ func (o *Object) TryClose(_ time.Duration) (bool, error) {
 		o.tree.Unlock()
 		return false, nil
 	}
-	o.setListenerNilLocked()
+	o.detachListenerLocked()
 	o.closed = true
 	o.tree.Unlock()
 	o.releaseResources()
@@ -393,7 +393,7 @@ func (o *Object) RetireForRebuild(prepare func() error) error {
 		o.tree.Unlock()
 		return err
 	}
-	o.setListenerNilLocked()
+	o.detachListenerLocked()
 	o.closed = true
 	o.tree.Unlock()
 	o.releaseResources()
@@ -432,12 +432,13 @@ func (o *Object) releaseResources() {
 	}
 }
 
-// setListenerNilLocked sets the synctree listener to nil. Caller
-// must hold o.tree's lock. No-op when the underlying tree is not a
-// synctree (e.g. tests with a plain objecttree mock).
-func (o *Object) setListenerNilLocked() {
+// detachListenerLocked replaces the synctree listener with one that
+// applies nothing and marks the gap. Caller must hold o.tree's lock. No-op when the
+// underlying tree is not a synctree (e.g. tests with a plain
+// objecttree mock).
+func (o *Object) detachListenerLocked() {
 	if setter, ok := o.tree.(synctree.ListenerSetter); ok {
-		setter.SetListener(nil)
+		setter.SetListener(closedListener{o: o})
 	}
 }
 
@@ -1769,4 +1770,26 @@ func isSchemaRefDataVersion(s string) bool {
 		}
 	}
 	return true
+}
+
+// closedListener is the listener of a closed Object's tree. A change
+// the tree stores between the Object's close and its own is applied by
+// no one: the gap mark makes the next load replay it. The tree calls
+// it under its lock.
+type closedListener struct{ o *Object }
+
+func (l closedListener) Update(objecttree.ObjectTree) error {
+	l.markGap()
+	return nil
+}
+
+func (l closedListener) Rebuild(objecttree.ObjectTree) error {
+	l.markGap()
+	return nil
+}
+
+func (l closedListener) markGap() {
+	if !l.o.deleted && l.o.onGap != nil {
+		l.o.onGap(true)
+	}
 }

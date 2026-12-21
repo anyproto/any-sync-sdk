@@ -44,7 +44,11 @@ func takeoverDelay() time.Duration {
 func (s *Service) RunFileJob(ctx context.Context, job status.Job) error {
 	if job.SpaceId != s.tsp.SpaceId() {
 		// The tech space has no registry row: it is the registry.
-		if rec, ok := s.tsp.Get(ctx, job.SpaceId); !ok || (rec.IsDeleted() && !rec.JoinEnded()) {
+		rec, ok, err := s.tsp.Lookup(ctx, job.SpaceId)
+		if err != nil {
+			return fmt.Errorf("spaceimpl: file job: read row: %w", err)
+		}
+		if !ok || (rec.IsDeleted() && !rec.JoinEnded()) {
 			return nil
 		}
 	}
@@ -142,14 +146,17 @@ func (r *fileSubs) hasSubs(spaceId string) bool {
 // status and push it to this space's subscribers. Best-effort — a
 // derivation failure drops the event; Status reads stay the truth.
 func (s *Service) OnFileJobChange(job status.Job, _ bool) {
-	if s.isClosingOrOffloading(job.SpaceId) || !s.fileStatusSubs.hasSubs(job.SpaceId) {
+	if s.isClosing() || !s.fileStatusSubs.hasSubs(job.SpaceId) {
+		return
+	}
+	// Only a loaded space: the queue reports from inside Store passes,
+	// and a load here would wait on the close that waits for the pass.
+	a := s.attached(job.SpaceId)
+	if a == nil {
 		return
 	}
 	ctx := context.Background()
-	impl, err := s.implFor(ctx, job.SpaceId)
-	if err != nil {
-		return
-	}
+	impl := a.sp
 	st, err := impl.fileStatus(ctx, job.FileId)
 	if err != nil {
 		return

@@ -97,7 +97,9 @@ type App struct {
 	globalEnabled bool
 
 	spaceCache spaceCache
-	headCache  *HeadCache
+	// loads holds the ids whose load is in flight.
+	loads     *loadSet
+	headCache *HeadCache
 
 	syncStatus *syncstatus.Service
 
@@ -106,13 +108,13 @@ type App struct {
 	kvMu       sync.RWMutex
 	kvHandlers map[string][]*kvHandlerReg
 
-	// syncers indexes the per-space treeSyncerAdapter so the debug
-	// surface can read per-peer SyncAll stats by spaceId. Populated
-	// from newTreeSyncerForSpace; never removed (adapter lives as
-	// long as the space stays in the spaceCache, and stats survive
-	// brief ocache evictions when the same id loads again).
-	syncersMu sync.Mutex
-	syncers   map[string]*treeSyncerAdapter
+	// syncers indexes the tree syncer of each loaded space. parked keeps
+	// each space's parked trees across reloads; ForgetParked drops them.
+	// syncJobsClosed refuses the registration of later loads.
+	syncersMu      sync.Mutex
+	syncers        map[string]*treeSyncerAdapter
+	parked         map[string]*parkedSet
+	syncJobsClosed bool
 	// treeLimits is the per-peer request budget every space's tree
 	// syncer takes from: a peer caps a client's requests across all
 	// its spaces.
@@ -126,7 +128,10 @@ type App struct {
 	// spaces signing as that identity. Atomic — space loads can race
 	// the wiring during boot, in which case they resolve nil (guest
 	// rows aren't eager-loaded before the fn is set).
-	guestKeyFn atomic.Pointer[func(spaceId string) crypto.PrivKey]
+	guestKeyFn atomic.Pointer[func(spaceId string) (crypto.PrivKey, error)]
+
+	// spaceHooks is the upper layer's part of a space load.
+	spaceHooks atomic.Pointer[SpaceHooks]
 
 	// selectiveTreeTypes is cfg.Sync.TreeTypes — the selective-sync
 	// tree-type allowlist. Empty = sync and materialize everything.
@@ -222,6 +227,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	sync := newSpaceSyncHandler()
 	stream := newStreamHandler(sync)
 	tree := newTreeManager()
+	tree.registry = runtimeRegistry{h: sync}
 	localOnly := newLocalOnlySpaces()
 	peerStore := p2p.NewPeerStore()
 	stream.peers = peerStore
@@ -451,6 +457,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		headCache:          newHeadCache(),
 		syncStatus:         syncStatus,
 		syncers:            map[string]*treeSyncerAdapter{},
+		parked:             map[string]*parkedSet{},
 		treeLimits:         newPeerLimits(),
 		keys:               keys,
 		inbox:              inbox,
@@ -513,7 +520,9 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		out.syncStatus.PresenceChanged()
 	})
 	out.spaceService = a.MustComponent(commonspace.CName).(commonspace.SpaceService)
+	out.loads = newLoadSet()
 	out.spaceCache = out.newSpaceCache()
+	discoveryKeys.read = out.tryReadStorage
 
 	if err := a.Start(ctx); err != nil {
 		return nil, fmt.Errorf("anysyncx: app start: %w", err)
@@ -620,6 +629,7 @@ func (a *App) Close(ctx context.Context) error {
 	a.StopAuthObserver()
 	a.CloseSyncJobs()
 	if a.spaceCache != nil {
+		a.sync.markAllClosing()
 		_ = a.spaceCache.Close()
 	}
 	if a.syncStatus != nil {
@@ -1105,7 +1115,11 @@ func (a *App) runPendingAuthResumes(ctx context.Context) {
 				}
 				syncCtx, cancel := context.WithTimeout(ctx, authResumeSyncTimeout)
 				defer cancel()
-				if err := sp.SyncHeads(syncCtx); err != nil {
+				syncHeads := sp.SyncHeads
+				if a.sync != nil {
+					syncHeads = func(ctx context.Context) error { return a.sync.syncHeads(ctx, sp) }
+				}
+				if err := syncHeads(syncCtx); err != nil {
 					streamLog.Debug("auth resume head-sync", zap.String("spaceId", id), zap.Error(err))
 				}
 				a.finishAuthResumeRound(ctx, id, sp, start)
@@ -1400,19 +1414,23 @@ func (a *App) SetKnownSpaceIdsFn(fn func() []string) {
 // tech-space index). Guest spaces load with an account-service
 // override so the commonspace signs as the guest identity — see
 // loadSpaceForCache.
-func (a *App) SetGuestKeyFn(fn func(spaceId string) crypto.PrivKey) {
+func (a *App) SetGuestKeyFn(fn func(spaceId string) (crypto.PrivKey, error)) {
 	a.guestKeyFn.Store(&fn)
 }
 
 // guestKeyFor resolves spaceId's guest identity, nil when the resolver
-// isn't wired yet or the space isn't guest-mode.
-func (a *App) guestKeyFor(spaceId string) crypto.PrivKey {
+// isn't wired yet or the space isn't guest-mode. An error means the
+// resolver could not tell.
+func (a *App) guestKeyFor(spaceId string) (crypto.PrivKey, error) {
 	fn := a.guestKeyFn.Load()
 	if fn == nil {
-		return nil
+		return nil, nil
 	}
 	return (*fn)(spaceId)
 }
+
+// SetSpaceHooks wires the upper layer's part of a space load.
+func (a *App) SetSpaceHooks(h SpaceHooks) { a.spaceHooks.Store(&h) }
 
 // BroadcastP2P re-runs the LAN handshake with every known local peer —
 // called when the tech-space index changes (new row synced, a joining
@@ -1449,10 +1467,6 @@ func (a *App) RepublishGlobalRecord(spaceId string) {
 	}
 }
 
-// SetSpaceRegistry wires the tree manager to a space-level registry.
-// Called once by the space package after it builds its ocache.
-func (a *App) SetSpaceRegistry(r SpaceRegistry) { a.tree.SetRegistry(r) }
-
 // SelectiveTreeTypes is the selective-sync tree-type allowlist
 // (cfg.Sync.TreeTypes). Empty = sync and materialize everything.
 func (a *App) SelectiveTreeTypes() []string { return a.selectiveTreeTypes }
@@ -1485,24 +1499,16 @@ func (a *App) MarkSpaceLocalOnly(spaceId string) { a.localOnly.mark(spaceId) }
 // Used by the space layer to decide between Open and Create paths.
 func (a *App) SpaceExists(spaceId string) bool { return a.storage.SpaceExists(spaceId) }
 
-// SpaceStorageClaim holds a space's any-sync store for deletion: nothing
-// can open it until Delete removes it or Release gives it back.
-type SpaceStorageClaim interface {
-	// Delete closes the store and removes `<DataDir>/anysync/<spaceId>.db`.
-	Delete(ctx context.Context) error
-	// Release gives the store back without deleting it.
-	Release()
-}
-
-// ClaimSpaceStorage claims a space's any-sync store for deletion. The
-// offload path claims before EvictSpace, so no load can reopen the
-// space while it is torn down.
-func (a *App) ClaimSpaceStorage(ctx context.Context, spaceId string) (SpaceStorageClaim, error) {
-	c, err := a.storage.ClaimSpaceStorage(ctx, spaceId)
-	if err != nil {
-		return nil, err
+// DeleteSpaceStorage removes spaceId's any-sync store,
+// `<DataDir>/anysync/<spaceId>.db`, and its cached head hash: a head
+// probe for the space is not answered from the cache again. Call it
+// inside WithSpaceClosed: a store something still holds is refused.
+func (a *App) DeleteSpaceStorage(ctx context.Context, spaceId string) error {
+	if err := a.storage.deleteStore(ctx, spaceId); err != nil {
+		return err
 	}
-	return c, nil
+	a.headCache.Delete(spaceId)
+	return nil
 }
 
 // HeadCache exposes the per-space hash cache. Useful for tests and
@@ -1512,9 +1518,8 @@ func (a *App) HeadCache() *HeadCache { return a.headCache }
 
 // buildTreeSyncerForSpace constructs a fresh TreeSyncer bound to spaceId
 // for commonspace.Deps without publishing it into a.syncers yet; the
-// space cache calls registerTreeSyncer only once NewSpace + Init succeed
-// so a teardown racing an in-flight load cannot close a half-loaded
-// space's sync job before ocache publishes the space.
+// space load registers it once the runtime is built. It syncs into the
+// space's kept parked set.
 func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	// onRound: a 0/0 success round against a responsible peer means
 	// the entire space is converged — sweep every tree the tracker
@@ -1534,6 +1539,7 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 		a.syncStatus.For(spaceId).BulkSyncedFromPeerSince(out.PeerId, out.StartedAt)
 	}
 	ts = newTreeSyncer(spaceId, a.tree.registry, onRound)
+	ts.parked = a.parkedFor(spaceId)
 	ts.limits = a.treeLimits
 	if a.pushGate != nil && !a.IsLocalOnly(spaceId) {
 		ts.allowPush = func(peerId string) bool {
@@ -1549,9 +1555,34 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	return ts
 }
 
-func (a *App) registerTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
+// registerTreeSyncer publishes a loaded space's tree syncer. It refuses
+// once the sync jobs are closed.
+func (a *App) registerTreeSyncer(spaceId string, ts *treeSyncerAdapter) bool {
 	a.syncersMu.Lock()
+	defer a.syncersMu.Unlock()
+	if a.syncJobsClosed {
+		return false
+	}
 	a.syncers[spaceId] = ts
+	return true
+}
+
+// parkedFor returns spaceId's parked set, creating it on first use.
+func (a *App) parkedFor(spaceId string) *parkedSet {
+	a.syncersMu.Lock()
+	defer a.syncersMu.Unlock()
+	p, ok := a.parked[spaceId]
+	if !ok {
+		p = newParkedSet()
+		a.parked[spaceId] = p
+	}
+	return p
+}
+
+// ForgetParked drops spaceId's parked trees: its storage is gone.
+func (a *App) ForgetParked(spaceId string) {
+	a.syncersMu.Lock()
+	delete(a.parked, spaceId)
 	a.syncersMu.Unlock()
 }
 
@@ -1689,41 +1720,29 @@ func (a *App) isLiveResponsiblePeer(spaceId, peerId string) bool {
 			slices.Contains(a.peerStore.GlobalPeerIds(spaceId), peerId))
 }
 
-// ParkedTreeCount returns the number of trees parked for retry in
-// spaceId's treesyncer adapter — fetched to storage but never
-// materialized into the CRDT projection (see treeSyncerAdapter.pending).
-// 0 when the space was never loaded this session. Consumed by the
-// SDK's close-time watermark gate: a space with parked trees must keep
-// its boot replay, so its watermark is not snapshotted at Close.
+// ParkedTreeCount returns the number of spaceId's parked trees: in
+// storage, possibly not in the CRDT projection (see parkedSet). The set
+// outlives the space's runtime, so the count holds for a space that is
+// not loaded; a closing runtime adds what its sync job still held. 0
+// when the space was never loaded this session. Consumed by the
+// close-time watermark gate: a space with parked trees keeps its boot
+// replay.
 func (a *App) ParkedTreeCount(spaceId string) int {
 	a.syncersMu.Lock()
-	ts := a.syncers[spaceId]
+	p := a.parked[spaceId]
 	a.syncersMu.Unlock()
-	if ts == nil {
+	if p == nil {
 		return 0
 	}
-	return ts.pendingCount()
+	return p.count()
 }
 
-// CloseSyncJob ends spaceId's sync job and waits for its workers and
-// any inline sync rounds; it must not be called from inside a sync
-// round's goroutine. The SDK calls it before it closes the space's
-// store: a job that outlives the store would park every tree it still
-// holds, and a load through the registry would rebuild the store the
-// teardown just closed. The trees the job still holds stay counted
-// (SyncingTreeCount).
-func (a *App) CloseSyncJob(spaceId string) {
-	a.syncersMu.Lock()
-	ts := a.syncers[spaceId]
-	a.syncersMu.Unlock()
-	if ts != nil {
-		ts.job.close()
-	}
-}
-
-// CloseSyncJobs ends every space's sync job; see CloseSyncJob.
+// CloseSyncJobs ends every space's sync job, waiting for its workers and
+// inline rounds, and refuses the jobs of spaces loaded later. It must not
+// be called from inside a sync round's goroutine.
 func (a *App) CloseSyncJobs() {
 	a.syncersMu.Lock()
+	a.syncJobsClosed = true
 	all := make([]*treeSyncerAdapter, 0, len(a.syncers))
 	for _, ts := range a.syncers {
 		all = append(all, ts)
@@ -1736,11 +1755,7 @@ func (a *App) CloseSyncJobs() {
 
 // SyncingTreeCount returns the number of trees spaceId's sync job holds
 // — queued, being fetched or being replayed — plus the ones a round
-// syncs inline right now. 0 when the space was never loaded this
-// session. Consumed, with ParkedTreeCount, by the SDK's close-time
-// watermark gate: a tree fetched and not yet replayed when Close comes
-// is in storage but not in the projection, and only the boot replay
-// brings it back.
+// syncs inline right now. 0 when the space is not loaded.
 func (a *App) SyncingTreeCount(spaceId string) int {
 	a.syncersMu.Lock()
 	ts := a.syncers[spaceId]

@@ -13,19 +13,17 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 )
 
-// ErrSpaceRegistryUnset is returned when GetTree fires before the
-// space registry has been wired up. Indicates init order bug, not a
-// runtime miss.
+// ErrSpaceRegistryUnset is returned when a tree is asked of a space
+// loaded with no hooks wired, so with no attachment.
 var ErrSpaceRegistryUnset = errors.New("anysyncx: space registry not set")
 
-// SpaceRegistry is the contract treeManager uses to resolve trees. Set
-// once by the space layer after it builds its ocache. We keep this
-// indirection so anysyncx doesn't depend on the higher-level space
-// package — matches the pattern from anytype-heart's treemanager.
+// SpaceRegistry is what the tree manager, the tree syncers and the sync
+// jobs resolve trees through, by space id. The App's implementation
+// (runtimeRegistry) routes each call to the TreeRegistry of the space's
+// runtime.
 type SpaceRegistry interface {
 	// GetTree returns the live ObjectTree for (spaceId, treeId), loading
-	// the space and the object via ocache as needed. Errors propagate
-	// from any-sync directly.
+	// the object as needed. It never loads the space.
 	GetTree(ctx context.Context, spaceId, treeId string) (objecttree.ObjectTree, error)
 
 	// HasTree reports whether the tree already exists in local storage.
@@ -44,8 +42,8 @@ type SpaceRegistry interface {
 	DeleteTree(ctx context.Context, spaceId, treeId string) error
 
 	// ShouldPullTree decides whether a locally-missing tree announced by
-	// a head update should be fetched (selective sync by tree type —
-	// SYN-18). root is the tree's raw root change carried by the update;
+	// a head update should be fetched (selective sync by tree type).
+	// root is the tree's raw root change carried by the update;
 	// heads are the sender's current heads. Implementations returning
 	// false are expected to record the heads so the sync diff converges
 	// without the tree's change bodies. Full-sync deployments always
@@ -76,8 +74,7 @@ type SpaceRegistry interface {
 }
 
 // treeManagerAdapter implements treemanager.TreeManager by routing
-// every call through SpaceRegistry. Stays thin on purpose — the
-// space-package implementation owns ocache wiring and lifecycle.
+// every call through SpaceRegistry.
 type treeManagerAdapter struct {
 	registry SpaceRegistry
 	// onFetched reports a tree that did not exist locally and was built
@@ -93,10 +90,6 @@ func (t *treeManagerAdapter) Init(_ *app.App) error         { return nil }
 func (t *treeManagerAdapter) Name() string                  { return treemanager.CName }
 func (t *treeManagerAdapter) Run(_ context.Context) error   { return nil }
 func (t *treeManagerAdapter) Close(_ context.Context) error { return nil }
-
-// SetRegistry wires in the SpaceRegistry. Must be called once before
-// any inbound sync activity touches the tree manager.
-func (t *treeManagerAdapter) SetRegistry(r SpaceRegistry) { t.registry = r }
 
 func (t *treeManagerAdapter) GetTree(ctx context.Context, spaceId, treeId string) (objecttree.ObjectTree, error) {
 	if t.registry == nil {

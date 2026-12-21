@@ -47,13 +47,13 @@ var ErrSpaceRegistryUnknown = context.Canceled
 // a load without a peer in the context, is not.
 func TestTreeManagerReportsPushedTrees(t *testing.T) {
 	tm := newTreeManager()
-	tm.SetRegistry(&pushRegistry{
+	tm.registry = &pushRegistry{
 		stored: map[string]bool{"existing": true},
 		trees: map[string]objecttree.ObjectTree{
 			"pushed":   headsTree{heads: []string{"h1", "h2"}},
 			"existing": headsTree{heads: []string{"h3"}},
 		},
-	})
+	}
 	var got []string
 	tm.onFetched = func(spaceId, peerId, treeId string, heads []string) {
 		got = append(got, spaceId+"/"+peerId+"/"+treeId+"/"+heads[0])

@@ -65,6 +65,37 @@ func TestCatchUp_ClosedStoreRefusedAtEntry(t *testing.T) {
 	assert.ErrorIs(t, err, spaceobjects.ErrStoreClosed)
 }
 
+// TestReconcileDeletions_ClosedStoreRefused checks that a deletion
+// reconcile on a Store closed by an evict fails with ErrStoreClosed and
+// stores no gate while the space is loaded again, before and after the
+// reconcile on the live Store.
+func TestReconcileDeletions_ClosedStoreRefused(t *testing.T) {
+	e := newLifecycleEnv(t, "reconcile-closed-store")
+	id := e.addSpace(t, techspace.SpaceIndexRecord{})
+	_, a := e.load(t, id)
+	closed := a.store
+	require.NoError(t, e.s.Evict(e.ctx, id))
+	live, err := e.s.StoreFor(e.ctx, id)
+	require.NoError(t, err)
+	meta, err := e.s.db.Collection(e.ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	gateVersion := func() int {
+		t.Helper()
+		_, ver, err := crdt.LoadSpaceDeletedGate(e.ctx, meta, id)
+		require.NoError(t, err)
+		return ver
+	}
+
+	err = spacesync.ReconcileDeletions(e.ctx, e.s.app, e.s.db, closed)
+	assert.ErrorIs(t, err, spaceobjects.ErrStoreClosed)
+	assert.Zero(t, gateVersion(), "the closed Store's pass stores no gate")
+
+	require.NoError(t, spacesync.ReconcileDeletions(e.ctx, e.s.app, e.s.db, live))
+	require.NotZero(t, gateVersion(), "the live Store's pass stores the gate")
+	err = spacesync.ReconcileDeletions(e.ctx, e.s.app, e.s.db, closed)
+	assert.ErrorIs(t, err, spaceobjects.ErrStoreClosed)
+}
+
 // TestCatchUp_LoadsNoSpace checks that a catch-up pass over a space that
 // is not loaded fails with ErrStoreClosed and leaves the space unloaded.
 func TestCatchUp_LoadsNoSpace(t *testing.T) {

@@ -31,6 +31,9 @@ func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, 
 		return errors.New("spacesync: nil store")
 	}
 	spaceId := store.SpaceId()
+	if store.Closed() {
+		return fmt.Errorf("spacesync: reconcile %s: %w", spaceId, spaceobjects.ErrStoreClosed)
+	}
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
 	if err != nil {
 		return fmt.Errorf("spacesync: reconcile open _meta: %w", err)
@@ -82,18 +85,30 @@ func ReconcileDeletions(ctx context.Context, app *anysyncx.App, db anystore.DB, 
 	// each id (never-materialized ids are cheap no-ops) and lists collection
 	// names once, so the O(all-collections) drop cost is paid at most once
 	// regardless of how many ids survived.
-	if err := store.PurgeObjects(ctx, deleted); err != nil {
-		return fmt.Errorf("spacesync: reconcile purge: %w", err)
-	}
-
+	//
 	// Persist the START-of-pass head only after a fully successful sweep; a
 	// deletion landing mid-pass advances the live head so the next boot
 	// re-runs.
-	if err := crdt.PersistSpaceDeletedGate(ctx, metaColl, spaceId, crdt.SpaceDeletedGate{
-		Head:    cur,
-		Version: reconcileVersion,
-	}); err != nil {
-		return fmt.Errorf("spacesync: persist deleted gate: %w", err)
+	//
+	// Both run with the runtime held open: a space that started to close
+	// under the pass is left to the next boot.
+	held, err := app.WithSpaceOpen(ctx, spaceId, func() error {
+		if store.Closed() {
+			return spaceobjects.ErrStoreClosed
+		}
+		if err := store.PurgeObjects(ctx, deleted); err != nil {
+			return fmt.Errorf("purge: %w", err)
+		}
+		return crdt.PersistSpaceDeletedGate(ctx, metaColl, spaceId, crdt.SpaceDeletedGate{
+			Head:    cur,
+			Version: reconcileVersion,
+		})
+	})
+	if err == nil && !held {
+		err = spaceobjects.ErrStoreClosed
+	}
+	if err != nil {
+		return fmt.Errorf("spacesync: reconcile %s: %w", spaceId, err)
 	}
 	return nil
 }

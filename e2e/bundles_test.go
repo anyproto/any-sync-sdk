@@ -771,6 +771,12 @@ func TestE2E_BundlesTypeDeclaringCreatedRoot(t *testing.T) {
 	waitCtx, waitCancel = context.WithTimeout(ctx, 90*time.Second)
 	require.NoError(t, spB.WaitIndexSynced(waitCtx), "device B: WaitIndexSynced")
 	waitCancel()
+	// The registry row is a later change of the index tree than the
+	// metadata WaitIndexSynced waits for.
+	require.True(t, waitFor(ctx, 60*time.Second, 100*time.Millisecond, func() bool {
+		_, err = spB.Bundles().Get(ctx, req.Id)
+		return err == nil
+	}), "device B: Bundles().Get never returned the install: %v", err)
 	var adoptedB space.Bundle
 	require.True(t, waitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
 		b, installedB, err := spB.Bundles().Ensure(ctx, req)

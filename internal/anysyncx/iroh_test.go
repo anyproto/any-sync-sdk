@@ -23,6 +23,7 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tmc/go-iroh/endpointticket"
 	"github.com/tmc/go-iroh/relayserver"
 
 	"github.com/anyproto/any-sync-sdk/config"
@@ -152,7 +153,7 @@ func exchangeOverIroh(t *testing.T, dialer, receiver *managedIrohFixture, payloa
 	}
 }
 
-func TestManagedIroh_PauseCloseReopenAndHomeRelayOrdering(t *testing.T) {
+func TestManagedIroh_PauseCloseAndReopen(t *testing.T) {
 	relay1 := httptest.NewServer(relayserver.New())
 	t.Cleanup(relay1.Close)
 	relay2 := httptest.NewServer(relayserver.New())
@@ -161,8 +162,6 @@ func TestManagedIroh_PauseCloseReopenAndHomeRelayOrdering(t *testing.T) {
 	netKey, _, err := crypto.GenerateRandomEd25519KeyPair()
 	require.NoError(t, err)
 
-	// Start A with only relay2 reachable so it adopts relay2 as its home relay,
-	// while B uses relay2 as well.
 	fxA := newManagedIrohFixture(t, netKey, []string{relay2.URL})
 	fxB := newManagedIrohFixture(t, netKey, []string{relay2.URL})
 
@@ -179,7 +178,7 @@ func TestManagedIroh_PauseCloseReopenAndHomeRelayOrdering(t *testing.T) {
 		require.FailNow(t, "initial TicketUpdates signal did not arrive")
 	}
 	initialTicket := fxA.tr.Ticket()
-	assert.Equal(t, relay2.URL+"/", ticketHomeRelay(initialTicket))
+	assert.Equal(t, relay2.URL+"/", testTicketHomeRelay(initialTicket))
 
 	// Initial traffic over relay succeeds.
 	exchangeOverIroh(t, fxA, fxB, "before-pause")
@@ -223,12 +222,8 @@ func TestManagedIroh_PauseCloseReopenAndHomeRelayOrdering(t *testing.T) {
 	// Reopened endpoint dials B cleanly.
 	exchangeOverIroh(t, fxA, fxB, "after-reopen")
 
-	// With multiple relays configured, GetIroh places the last observed
-	// home relay (relay2) ahead of relay1 while preserving fallbacks.
-	fxA.cfg.sdk.P2P.Global.RelayURLs = []string{relay1.URL, relay2.URL}
-	assert.Equal(t, []string{relay2.URL, relay1.URL}, fxA.cfg.GetIroh().RelayURLs)
-
 	// Reopen when PauseClose never ran (freeze inside grace) closes the old endpoint first.
+	fxA.cfg.sdk.P2P.Global.RelayURLs = []string{relay1.URL, relay2.URL}
 	require.NoError(t, fxA.tr.Reopen(context.Background()))
 	require.Eventually(t, func() bool {
 		return fxA.tr.Ticket() != "" && fxA.tr.RelayConnected()
@@ -332,14 +327,13 @@ func TestManagedIroh_CloseWaitsForDetachedPauseClose(t *testing.T) {
 	}
 }
 
-func TestReorderRelayURLs(t *testing.T) {
-	relays := []string{"https://r1.example.com", "https://r2.example.com", "https://r3.example.com"}
-
-	assert.Equal(t, []string{"https://r2.example.com", "https://r1.example.com", "https://r3.example.com"},
-		reorderRelayURLs(relays, "https://r2.example.com/"))
-	assert.Equal(t, relays, reorderRelayURLs(relays, "https://r1.example.com/"))
-	assert.Equal(t, relays, reorderRelayURLs(relays, "https://unknown.example.com/"))
-	assert.Equal(t, relays, reorderRelayURLs(relays, ""))
-	// Original slice must remain unmodified.
-	assert.Equal(t, []string{"https://r1.example.com", "https://r2.example.com", "https://r3.example.com"}, relays)
+func testTicketHomeRelay(ticket string) string {
+	addr, err := endpointticket.Decode(ticket)
+	if err != nil {
+		return ""
+	}
+	if urls := addr.RelayURLs(); len(urls) > 0 {
+		return urls[0].String()
+	}
+	return ""
 }

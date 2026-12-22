@@ -11,19 +11,14 @@ import (
 	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/util/crypto"
-	"github.com/tmc/go-iroh/endpointticket"
 )
 
 const irohCloseTimeout = 2 * time.Second
 
-type preferredRelaySetter interface {
-	setPreferredIrohRelay(relayURL string)
-}
-
 // managedIroh wraps stock any-sync iroh.Iroh under the same component
 // name so background pause can close the endpoint with a deadline and
 // foreground wake can build a fresh stock instance keeping the accepter,
-// both filters, one stable ticket channel, and the last home relay first.
+// both filters, and one stable ticket channel.
 type managedIroh struct {
 	opMu         sync.Mutex
 	closingWG    sync.WaitGroup
@@ -33,7 +28,6 @@ type managedIroh struct {
 
 	mu            sync.Mutex
 	app           *app.App
-	relays        preferredRelaySetter
 	pending       iroh.Iroh
 	inner         iroh.Iroh
 	accepter      transport.Accepter
@@ -63,10 +57,8 @@ func (m *managedIroh) Init(a *app.App) error {
 	if err := inner.Init(a); err != nil {
 		return err
 	}
-	relays, _ := a.Component("config").(preferredRelaySetter)
 	m.mu.Lock()
 	m.app = a
-	m.relays = relays
 	m.pending = inner
 	m.mu.Unlock()
 	return nil
@@ -124,8 +116,7 @@ func (m *managedIroh) PauseClose(ctx context.Context) error {
 }
 
 // Reopen closes any still-running iroh endpoint and starts a fresh
-// stock instance preserving filters, accepter, ticket channel, and the
-// last home relay first in the configured relay list.
+// stock instance preserving filters, accepter, and the ticket channel.
 func (m *managedIroh) Reopen(ctx context.Context) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -376,7 +367,6 @@ func (m *managedIroh) observeInnerTicket(inner iroh.Iroh) {
 	if t == "" {
 		return
 	}
-	relay := ticketHomeRelay(t)
 	m.mu.Lock()
 	if m.inner != inner {
 		m.mu.Unlock()
@@ -384,13 +374,9 @@ func (m *managedIroh) observeInnerTicket(inner iroh.Iroh) {
 	}
 	changed := t != m.lastTicket
 	m.lastTicket = t
-	relays := m.relays
 	onReady := m.onTicketReady
 	m.mu.Unlock()
 
-	if relay != "" && relays != nil {
-		relays.setPreferredIrohRelay(relay)
-	}
 	if changed {
 		select {
 		case m.updates <- struct{}{}:
@@ -400,15 +386,4 @@ func (m *managedIroh) observeInnerTicket(inner iroh.Iroh) {
 	if onReady != nil {
 		onReady()
 	}
-}
-
-func ticketHomeRelay(ticket string) string {
-	addr, err := endpointticket.Decode(ticket)
-	if err != nil {
-		return ""
-	}
-	if urls := addr.RelayURLs(); len(urls) > 0 {
-		return urls[0].String()
-	}
-	return ""
 }

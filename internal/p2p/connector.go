@@ -3,6 +3,7 @@ package p2p
 import (
 	"context"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -141,7 +142,9 @@ func (c *connector) setPaused(paused bool) {
 		return
 	}
 	c.mu.Lock()
-	clear(c.next)
+	maps.DeleteFunc(c.next, func(peerId string, _ time.Time) bool {
+		return c.g.status.Tier(peerId) == TierActive
+	})
 	c.mu.Unlock()
 	c.paused.Store(false)
 	c.wakeUp()

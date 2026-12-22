@@ -1854,8 +1854,8 @@ func (a *App) PauseP2PConnector() {
 	}
 }
 
-// WakeP2PConnector unpauses the global P2P connector and clears transient
-// retry timers.
+// WakeP2PConnector unpauses the global P2P connector and clears
+// active-peer retry timers.
 func (a *App) WakeP2PConnector() {
 	if a != nil && a.global != nil {
 		a.global.WakeConnector()
@@ -1888,11 +1888,17 @@ func (a *App) CloseIroh(ctx context.Context) error {
 	return a.iroh.PauseClose(ctx)
 }
 
-// ReopenIroh clears stale global connection tracking, closes any still-open
-// iroh endpoint, and opens a fresh one preserving the last home relay first.
+// ReopenIroh closes any still-open iroh endpoint, resets stale global
+// connection tracking, and opens a fresh iroh endpoint.
 func (a *App) ReopenIroh(ctx context.Context) error {
 	if a == nil || a.iroh == nil {
 		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err := a.iroh.PauseClose(ctx); err != nil && ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if a.global != nil {
 		a.global.ResetLive()

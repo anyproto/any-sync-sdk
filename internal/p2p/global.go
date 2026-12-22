@@ -44,8 +44,13 @@ const (
 	// liveSkewWindow is how far a live row's timestamp may sit from the
 	// local clock and still count as "seen now" (see liveSeen).
 	liveSkewWindow = 24 * time.Hour
-	// publishDebounce coalesces ticket changes before republishing.
-	publishDebounce = 3 * time.Second
+	// publishDebounce coalesces ticket changes before republishing;
+	// relayChangeDebounce waits past go-iroh's 3 s QAD probe window so
+	// a start or reopen that briefly lands on the alphabetically first
+	// relay before net_report moves to the nearest one does not publish
+	// the transient relay.
+	publishDebounce     = 3 * time.Second
+	relayChangeDebounce = 4500 * time.Millisecond
 	// pendingInbound is how long a peer admitted by the handshake filter
 	// counts as connected before its connection reached the live set.
 	pendingInbound = 15 * time.Second
@@ -180,9 +185,12 @@ type Global struct {
 	acct atomic.Pointer[accountLayer]
 
 	tasks              chan task
+	publishWake        chan struct{}
 	conn               *connector
 	needPublish        atomic.Bool
 	needAccountPublish atomic.Bool
+	ticketSettling     atomic.Bool
+	ticketResetGen     atomic.Uint64
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -205,6 +213,7 @@ func NewGlobal(cfg config.GlobalP2P, selfPeerId, selfIdentity string, store *Pee
 		live:            map[string]peer.Peer{},
 		pending:         map[string]time.Time{},
 		tasks:           make(chan task, taskQueueSize),
+		publishWake:     make(chan struct{}, 1),
 	}
 	g.conn = newConnector(g)
 	return g
@@ -263,10 +272,19 @@ func (g *Global) Run(_ context.Context) error {
 		log.Warn("load peer status", zap.Error(err))
 	}
 	g.status.SetOnAdvance(g.conn.reactivate)
+	var initialTicket string
+	if g.ep != nil {
+		if len(g.ep.TicketUpdates()) == 0 {
+			initialTicket = g.ep.Ticket()
+		}
+		if initialTicket == "" {
+			g.ticketSettling.Store(true)
+		}
+	}
 	g.runCtx, g.runCancel = context.WithCancel(context.Background())
 	g.wg.Add(4)
 	go g.worker()
-	go g.watchTicket()
+	go g.watchTicket(initialTicket)
 	go g.tickers()
 	go g.conn.loop(g.runCtx, &g.wg)
 	if g.account() != nil {
@@ -324,46 +342,53 @@ func (g *Global) PauseConnector() {
 	g.resetLive()
 }
 
-// WakeConnector unpauses the global connector, clears transient retry
-// timers, and triggers a publish if a space or account record missed one
-// while closed.
+// WakeConnector unpauses the global connector, clears active-peer retry
+// timers, and nudges ticket settling if a ticket is already present.
 func (g *Global) WakeConnector() {
 	if g == nil {
 		return
 	}
 	g.conn.setPaused(false)
 	if g.ep != nil && g.ep.Ticket() != "" {
-		g.flushPendingPublishes()
+		g.schedulePublish()
 	}
 }
 
-// ResetLive cancels any in-flight global dial, clears tracked live and
-// pending connections, and closes old live peers asynchronously before
-// an iroh reopen.
+// ResetLive cancels any in-flight global dial, marks the reopening
+// ticket as settling, clears tracked live and pending connections, and
+// closes old live peers asynchronously before an iroh reopen.
 func (g *Global) ResetLive() {
 	if g == nil {
 		return
 	}
+	g.ticketSettling.Store(true)
+	g.ticketResetGen.Add(1)
+	g.schedulePublish()
 	g.conn.cancelInflight()
 	g.resetLive()
 }
 
-// NotifyTicketReady publishes any space or account record that missed a
-// publish while the iroh endpoint had no ticket.
+// NotifyTicketReady wakes watchTicket so any deferred space or account
+// publish runs once the reopened ticket settles.
 func (g *Global) NotifyTicketReady() {
 	if g == nil {
 		return
 	}
-	g.flushPendingPublishes()
+	g.schedulePublish()
 }
 
-func (g *Global) flushPendingPublishes() {
-	if g.needPublish.Swap(false) {
-		g.enqueue(task{kind: taskPublish})
+func (g *Global) schedulePublish() {
+	select {
+	case g.publishWake <- struct{}{}:
+	default:
 	}
-	if g.needAccountPublish.Swap(false) {
-		g.RepublishAccount()
+}
+
+func (g *Global) changeDebounce() time.Duration {
+	if g.publishDebounce != publishDebounce {
+		return g.publishDebounce
 	}
+	return relayChangeDebounce
 }
 
 // ConnectorPaused reports whether the global connector is background-paused.
@@ -558,9 +583,9 @@ func (g *Global) publish(spaceId string) {
 		return
 	}
 	ticket := g.ep.Ticket()
-	if ticket == "" {
+	if ticket == "" || g.ticketSettling.Load() {
 		wasNeeded := g.needPublish.Swap(true)
-		if ticket = g.ep.Ticket(); ticket == "" {
+		if ticket = g.ep.Ticket(); ticket == "" || g.ticketSettling.Load() {
 			return
 		}
 		if !wasNeeded {
@@ -821,29 +846,90 @@ func (g *Global) peerIdentity(peerId string) string {
 	return latest.identity
 }
 
-// watchTicket republishes into every loaded space when the own ticket
-// changes, debounced.
-func (g *Global) watchTicket() {
+// watchTicket republishes into every loaded space and the account
+// record once the own ticket settles after a change or reopen.
+func (g *Global) watchTicket(initialTicket string) {
 	defer g.wg.Done()
+	lastTicket := initialTicket
+	handledResetGen := g.ticketResetGen.Load()
 	var (
-		pending bool
-		due     time.Time
+		pending       bool
+		pendingChange bool
+		due           time.Time
 	)
+	arm := func(d time.Duration, isChange bool) {
+		g.ticketSettling.Store(true)
+		pending = true
+		pendingChange = isChange
+		due = time.Now().Add(d)
+	}
+	syncReset := func() bool {
+		if gen := g.ticketResetGen.Load(); gen != handledResetGen {
+			handledResetGen = gen
+			pending = false
+			pendingChange = false
+			return true
+		}
+		return false
+	}
+	onTicket := func(resetTimer bool) {
+		syncReset()
+		cur := g.ep.Ticket()
+		switch {
+		case cur == "":
+			pending = false
+			pendingChange = false
+			g.ticketSettling.Store(true)
+		case cur == lastTicket && lastTicket != "":
+			if pending && !pendingChange && !resetTimer {
+				return
+			}
+			pending = false
+			pendingChange = false
+			g.ticketSettling.Store(false)
+			if g.needPublish.Load() || g.needAccountPublish.Load() {
+				arm(g.publishDebounce, false)
+			}
+		default:
+			if resetTimer || !pending {
+				arm(g.changeDebounce(), true)
+			}
+		}
+	}
 	for {
 		var wait <-chan time.Time
 		if pending {
-			wait = time.After(time.Until(due))
+			wait = time.After(max(time.Until(due), 0))
 		}
 		select {
 		case <-g.runCtx.Done():
 			return
 		case <-g.ep.TicketUpdates():
-			pending = true
-			due = time.Now().Add(g.publishDebounce)
+			onTicket(true)
+		case <-g.publishWake:
+			onTicket(false)
 		case <-wait:
+			if syncReset() {
+				continue
+			}
 			pending = false
-			g.enqueue(task{kind: taskPublish})
-			g.RepublishAccount()
+			pendingChange = false
+			cur := g.ep.Ticket()
+			if cur == "" {
+				g.ticketSettling.Store(true)
+				continue
+			}
+			g.ticketSettling.Store(false)
+			changed := cur != lastTicket
+			lastTicket = cur
+			needPub := g.needPublish.Swap(false)
+			needAcct := g.needAccountPublish.Swap(false)
+			if changed || needPub {
+				g.enqueue(task{kind: taskPublish})
+			}
+			if changed || needAcct {
+				g.RepublishAccount()
+			}
 		}
 	}
 }

@@ -38,6 +38,7 @@ import (
 	"github.com/anyproto/any-sync/net/rpc/server"
 	"github.com/anyproto/any-sync/net/secureservice"
 	"github.com/anyproto/any-sync/net/streampool"
+	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/node/nodeclient"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/nodeconf/nodeconfstore"
@@ -90,8 +91,9 @@ type App struct {
 	fileP2PServer *filep2p.Server
 	addrBook      *p2p.AddrBook
 	// global is the internet-wide p2p layer; nil when cfg.P2P.Global is
-	// off.
+	// off. iroh is the reopenable iroh transport wrapper, nil when off.
 	global *p2p.Global
+	iroh   *managedIroh
 
 	// p2pEnabled / globalEnabled are cfg.P2P.IsEnabled() and
 	// cfg.P2P.Global.IsEnabled(), captured for the status surfaces.
@@ -368,6 +370,10 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		Register(nodeconf.New()).
 		Register(wrapComponent(secureservice.New()))
 	registerTransports(a, globalEnabled)
+	irohComp, _ := a.Component(transport.IrohCName).(*managedIroh)
+	if global != nil && irohComp != nil {
+		irohComp.setOnTicketReady(global.NotifyTicketReady)
+	}
 	var inbox inboxclient.InboxClient
 	if !cfg.Headless {
 		inbox = inboxclient.New()
@@ -455,6 +461,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 		exchange:           exchange,
 		addrBook:           addrBook,
 		global:             global,
+		iroh:               irohComp,
 		p2pEnabled:         p2pCfg.IsEnabled(),
 		globalEnabled:      globalEnabled,
 		headCache:          newHeadCache(),
@@ -1838,6 +1845,78 @@ func (a *App) SetLocalDiscoveryEnabled(enabled bool) { a.discovery.SetEnabled(en
 
 // LocalDiscoveryEnabled is the mDNS switch state.
 func (a *App) LocalDiscoveryEnabled() bool { return a.discovery.Enabled() }
+
+// PauseP2PConnector pauses global P2P connector dials and clears tracked
+// live/pending connections.
+func (a *App) PauseP2PConnector() {
+	if a != nil && a.global != nil {
+		a.global.PauseConnector()
+	}
+}
+
+// WakeP2PConnector unpauses the global P2P connector and clears transient
+// retry timers.
+func (a *App) WakeP2PConnector() {
+	if a != nil && a.global != nil {
+		a.global.WakeConnector()
+	}
+}
+
+// SetLocalDiscoveryPaused pauses or resumes mDNS for background state
+// without changing the user's local-discovery setting.
+func (a *App) SetLocalDiscoveryPaused(paused bool) {
+	if a != nil && a.discovery != nil {
+		a.discovery.SetPaused(paused)
+	}
+}
+
+// RestartOrResumeLocalDiscovery resumes mDNS when it was paused, or
+// restarts an active session when the app woke without running pause.
+func (a *App) RestartOrResumeLocalDiscovery(wasPaused bool) {
+	if a == nil || a.discovery == nil {
+		return
+	}
+	if wasPaused {
+		a.discovery.SetPaused(false)
+		return
+	}
+	a.discovery.RestartSession()
+}
+
+// CloseIroh closes the live iroh endpoint with a bounded wait.
+func (a *App) CloseIroh(ctx context.Context) error {
+	if a == nil || a.iroh == nil {
+		return nil
+	}
+	return a.iroh.PauseClose(ctx)
+}
+
+// ReopenIroh clears stale global connection tracking, closes any still-open
+// iroh endpoint, and opens a fresh one preserving the last home relay first.
+func (a *App) ReopenIroh(ctx context.Context) error {
+	if a == nil || a.iroh == nil {
+		return nil
+	}
+	if a.global != nil {
+		a.global.ResetLive()
+	}
+	return a.iroh.Reopen(ctx)
+}
+
+// IrohRunning reports whether the iroh endpoint is currently open.
+func (a *App) IrohRunning() bool {
+	return a != nil && a.iroh != nil && a.iroh.Running()
+}
+
+// LocalDiscoveryPaused reports whether mDNS is paused for background state.
+func (a *App) LocalDiscoveryPaused() bool {
+	return a != nil && a.discovery != nil && a.discovery.Paused()
+}
+
+// P2PConnectorPaused reports whether the global P2P connector is paused.
+func (a *App) P2PConnectorPaused() bool {
+	return a != nil && a.global != nil && a.global.ConnectorPaused()
+}
 
 // P2PStatus is the account-wide p2p snapshot for the debug surface:
 // LAN listener state, discovery possibility, every LAN peer with its

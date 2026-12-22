@@ -5,7 +5,10 @@ import (
 	"math"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
@@ -18,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync/net/transport/webtransport"
 	"github.com/anyproto/any-sync/net/transport/yamux"
 	"github.com/anyproto/any-sync/nodeconf"
+	"github.com/tmc/go-iroh/netaddr"
 	"gopkg.in/yaml.v3"
 
 	"github.com/anyproto/any-sync-sdk/config"
@@ -74,12 +78,26 @@ func parseNodeConf(raw []byte) (nodeconf.Configuration, error) {
 // reach for during Init. Built from the SDK's public config.Config plus
 // the parsed nodeconf.
 type configAdapter struct {
-	sdk      config.Config
-	nodeConf nodeconf.Configuration
+	sdk            config.Config
+	nodeConf       nodeconf.Configuration
+	mu             sync.Mutex
+	preferredRelay string
 }
 
 func newConfig(cfg config.Config, nc nodeconf.Configuration) *configAdapter {
 	return &configAdapter{sdk: cfg, nodeConf: nc}
+}
+
+func (c *configAdapter) setPreferredIrohRelay(relayURL string) {
+	c.mu.Lock()
+	c.preferredRelay = relayURL
+	c.mu.Unlock()
+}
+
+func (c *configAdapter) preferredIrohRelay() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.preferredRelay
 }
 
 func (c *configAdapter) Init(_ *app.App) error { return nil }
@@ -126,7 +144,7 @@ func (c *configAdapter) GetQuic() quic.Config {
 func (c *configAdapter) GetIroh() iroh.Config {
 	g := c.sdk.ResolveP2P().Global
 	conf := iroh.Config{
-		RelayURLs:          g.RelayURLs,
+		RelayURLs:          reorderRelayURLs(g.RelayURLs, c.preferredIrohRelay()),
 		InsecureRelay:      g.InsecureRelay,
 		WriteTimeoutSec:    c.dialSeconds(),
 		DialTimeoutSec:     wholeSeconds(g.DialTimeout),
@@ -188,4 +206,31 @@ func wholeSeconds(d time.Duration) int {
 		return 0
 	}
 	return int(math.Ceil(d.Seconds()))
+}
+
+func normalizeRelayURL(raw string) string {
+	if u, err := netaddr.ParseRelayURL(raw); err == nil {
+		return u.String()
+	}
+	return strings.TrimRight(raw, "/")
+}
+
+// reorderRelayURLs returns a copy of relays with preferred placed first
+// when it matches an entry, keeping all fallback relays intact.
+func reorderRelayURLs(relays []string, preferred string) []string {
+	if len(relays) <= 1 || preferred == "" {
+		return slices.Clone(relays)
+	}
+	want := normalizeRelayURL(preferred)
+	idx := slices.IndexFunc(relays, func(raw string) bool {
+		return normalizeRelayURL(raw) == want
+	})
+	if idx <= 0 {
+		return slices.Clone(relays)
+	}
+	out := make([]string, 0, len(relays))
+	out = append(out, relays[idx])
+	out = append(out, relays[:idx]...)
+	out = append(out, relays[idx+1:]...)
+	return out
 }

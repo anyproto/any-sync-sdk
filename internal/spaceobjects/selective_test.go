@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	anyencv1 "github.com/anyproto/any-store/anyenc"
-	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
@@ -307,7 +306,4 @@ func TestInspectTreeIdsByChangeType(t *testing.T) {
 		"stub-payloads-type",
 		payObj2.Id(),
 	}, insp2.Unresolved)
-
-	// Confirm the collection error distinction does not treat closed DB as empty.
-	_ = anystore.ErrCollectionClosed
 }

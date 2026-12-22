@@ -176,31 +176,6 @@ func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]bo
 	return spaceFilesFromImpl(ctx, impl)
 }
 
-func spaceFilesFromImpl(ctx context.Context, impl *spaceImpl) (map[string]bool, error) {
-	pa := impl.PayloadsInternal()
-	insp, err := impl.store.InspectTreeIdsByChangeType(ctx, payloads.ChangeType)
-	if err != nil {
-		return nil, err
-	}
-	if len(insp.Unresolved) > 0 {
-		return nil, fmt.Errorf("files: space %s has %d unresolved trees", impl.id, len(insp.Unresolved))
-	}
-	out := make(map[string]bool)
-	for _, t := range insp.Materialized {
-		rows, err := pa.listRowsIn(ctx, t.TreeId)
-		if err != nil {
-			return nil, err
-		}
-		if impl.store.HasObjectApplyGap(t.TreeId) {
-			return nil, fmt.Errorf("files: space %s payloads tree %s has an unapplied change gap", impl.id, t.TreeId)
-		}
-		for _, row := range rows {
-			out[row.Id] = row.NetworkSign != ""
-		}
-	}
-	return out, nil
-}
-
 // ResolveIntent is the gc.RowResolver heal hook: the live rows of
 // ownerId whose rootCid is root (the attach crash window left them
 // without their CAR ref).
@@ -266,4 +241,29 @@ func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileSt
 		}
 	}
 	return st, nil
+}
+
+func spaceFilesFromImpl(ctx context.Context, impl *spaceImpl) (map[string]bool, error) {
+	pa := impl.PayloadsInternal()
+	insp, err := impl.store.InspectTreeIdsByChangeType(ctx, payloads.ChangeType)
+	if err != nil {
+		return nil, err
+	}
+	if len(insp.Unresolved) > 0 {
+		return nil, fmt.Errorf("files: space %s has %d unresolved trees", impl.id, len(insp.Unresolved))
+	}
+	out := make(map[string]bool)
+	for _, t := range insp.Materialized {
+		rows, err := pa.listRowsIn(ctx, t.TreeId)
+		if err != nil {
+			return nil, err
+		}
+		if impl.store.HasObjectApplyGap(t.TreeId) {
+			return nil, fmt.Errorf("files: space %s payloads tree %s has an unapplied change gap", impl.id, t.TreeId)
+		}
+		for _, row := range rows {
+			out[row.Id] = row.NetworkSign != ""
+		}
+	}
+	return out, nil
 }

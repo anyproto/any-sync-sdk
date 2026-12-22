@@ -613,3 +613,25 @@ func TestSweepAndFreeUp_FailingSpaceMemoizedAndBlockedError(t *testing.T) {
 		assert.Equal(t, store.StateOffload, cur.State)
 	}
 }
+
+func TestSweep_CanceledContextDuringSpaceFilesFailsClosed(t *testing.T) {
+	st := newStore(t)
+	setClocks(t, -time.Second, -time.Second)
+	car := addFile(t, st, 8192, "f1")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	rows := &fakeRows{
+		m: map[string]rowFact{"f1": {durable: false, exists: true}},
+		onSpaceFiles: func() {
+			cancel()
+		},
+	}
+	svc := New(st, rows, nil)
+	err := svc.Sweep(ctx)
+	require.ErrorIs(t, err, context.Canceled, "Sweep must return ctx.Err() when cancelled during SpaceFiles")
+
+	cur, gerr := st.Info(context.Background(), car.SpaceId, car.Root)
+	require.NoError(t, gerr, "CAR must be retained when SpaceFiles returns concurrently with ctx cancel")
+	assert.Equal(t, store.StateComplete, cur.State)
+	assert.Equal(t, []string{"f1"}, cur.Refs, "refs must not be pruned on ctx cancel")
+}

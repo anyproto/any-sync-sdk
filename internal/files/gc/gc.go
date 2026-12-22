@@ -97,7 +97,10 @@ func (c *rowsCache) space(ctx context.Context, spaceId string) (map[string]bool,
 	}
 	files, err := c.rows.SpaceFiles(ctx, spaceId)
 	if ctx.Err() != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return nil, ctx.Err()
 	}
 	c.m[spaceId] = rowsEntry{files: files, err: err}
 	if err != nil {
@@ -332,6 +335,9 @@ func (s *Service) Sweep(ctx context.Context) error {
 		}
 		files, rerr := cache.space(ctx, info.SpaceId)
 		if rerr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			continue // conservative: unresolvable space retains
 		}
 		var (

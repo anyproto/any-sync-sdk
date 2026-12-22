@@ -51,6 +51,12 @@ import (
 
 var log = logger.NewNamed("sdk")
 
+// FileCacheBlockedError is returned by FreeUpFileCache when one or more spaces
+// could not be resolved during reclamation. Cached bytes in those spaces were
+// retained; the returned freed byte count still reflects bytes reclaimed from
+// healthy spaces.
+type FileCacheBlockedError = gc.BlockedSpacesError
+
 // SDK is the top-level handle held by middleware for the lifetime of
 // use. Constructed by Open; torn down by Close.
 type SDK struct {
@@ -153,12 +159,6 @@ func (s *SDK) BootstrapDone() <-chan struct{} {
 func (s *SDK) FileCacheSize(ctx context.Context) (int64, error) {
 	return s.filesGC.CacheSize(ctx)
 }
-
-// FileCacheBlockedError is returned by FreeUpFileCache when one or more spaces
-// could not be resolved during reclamation. Cached bytes in those spaces were
-// retained; the returned freed byte count still reflects bytes reclaimed from
-// healthy spaces.
-type FileCacheBlockedError = gc.BlockedSpacesError
 
 // FreeUpFileCache reclaims local file bytes until at least `bytes` are
 // freed, least-recently-used first, dropping only content that is safe

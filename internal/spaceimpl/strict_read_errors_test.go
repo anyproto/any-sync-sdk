@@ -130,6 +130,34 @@ func TestQuery_EvictionReopenAndRefillRebuilding(t *testing.T) {
 	_, err = readRebuild.Lookup("r1")
 	require.ErrorIs(t, err, subscribe.ErrRefillDeferred)
 
+	// Verify rebuilding=true on a live/open collection also defers Rows (0 yielded) and Lookup.
+	openColl, err := ctrl2.ReopenCollection(ctx, "wt_notes")
+	require.NoError(t, err)
+	require.NotNil(t, openColl)
+	_, err = openColl.FindId(ctx, "r1")
+	require.NoError(t, err, "handle must be live/open before testing rebuild deferral")
+	liveRebuildRefill := newRefill(refillSpec{
+		ctx:   ctx,
+		store: s2.store,
+		source: func(context.Context, any) (refillTarget, error) {
+			return refillTarget{
+				coll:       openColl,
+				filter:     withoutTombstones(nil),
+				stored:     withoutTombstones(nil),
+				rebuilding: func() bool { return true },
+			}, nil
+		},
+	})
+	liveRead, err := liveRebuildRefill(obj2)
+	require.NoError(t, err)
+	defer liveRead.Close()
+	var liveYielded int
+	err = liveRead.Rows(func(string, *anyenc.Value) { liveYielded++ })
+	require.ErrorIs(t, err, subscribe.ErrRefillDeferred)
+	assert.Zero(t, liveYielded)
+	_, err = liveRead.Lookup("r1")
+	require.ErrorIs(t, err, subscribe.ErrRefillDeferred)
+
 	// Also verify nil collection while rebuilding defers rather than returning empty.
 	nilRebuildRefill := newRefill(refillSpec{
 		ctx:   ctx,

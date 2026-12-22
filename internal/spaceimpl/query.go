@@ -210,6 +210,9 @@ func newRefill(spec refillSpec) subscribe.RefillFn {
 		}
 		return subscribe.RefillRead{
 			Rows: func(yield func(id string, doc *anyenc.Value)) error {
+				if t.rebuilding != nil && t.rebuilding() {
+					return errRefillRebuilding
+				}
 				var rowsYielded int
 				run := func(c anystore.Collection) error {
 					return readWindow(txCtx, c, t.filter, spec.sort, spec.limit, spec.offset, func(id string, v *anyenc.Value) {

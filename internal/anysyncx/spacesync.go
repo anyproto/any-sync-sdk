@@ -22,8 +22,10 @@ import (
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/server"
+	"github.com/anyproto/any-sync/net/secureservice"
 	"github.com/anyproto/any-sync/net/streampool"
 	"github.com/anyproto/any-sync/net/streampool/streamhandler"
+	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
 	"storj.io/drpc"
@@ -296,8 +298,19 @@ func (h *spaceSyncHandler) tryHeadCache(req *spacesyncproto.HeadSyncRequest) *sp
 	}
 }
 
+func (h *spaceSyncHandler) currentFlushGen() uint64 {
+	if app := h.app.Load(); app != nil && app.stream != nil {
+		return app.stream.currentFlushGen()
+	}
+	return 0
+}
+
 func (h *spaceSyncHandler) ObjectSyncStream(stream spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream) error {
-	return h.streamPool.ReadStream(stream, 100)
+	wrapped := &connStream{
+		Stream: stream,
+		gen:    h.currentFlushGen(),
+	}
+	return h.streamPool.ReadStream(wrapped, 100, p2pStreamTag)
 }
 
 // The four handlers below serve OTHER PEERS, not sync nodes — they
@@ -463,7 +476,7 @@ func (h *spaceSyncHandler) SyncSpaces(spaceIds []string) {
 // spaceIds are base58 object ids.
 const nodeStreamTag = "anysyncx/node-stream"
 
-// p2pStreamTag marks outbound streams to local-network peers instead.
+// p2pStreamTag marks non-node peer streams (inbound and outbound).
 // Kept distinct so hasNodeStream health checks aren't fooled into
 // "healthy" by a LAN stream while every node is unreachable.
 const p2pStreamTag = "anysyncx/p2p-stream"
@@ -505,6 +518,10 @@ type streamHandler struct {
 	resyncing     atomic.Bool
 	resyncPending atomic.Bool
 	resyncWait    time.Duration
+	flushGen      atomic.Uint64
+
+	nodeOpenMu  sync.Mutex
+	nodeOpening map[string]*nodeOpenSlot
 
 	stopMu      sync.Mutex
 	stopped     bool
@@ -533,6 +550,7 @@ func newStreamHandler(sh *spaceSyncHandler) *streamHandler {
 	return &streamHandler{
 		syncHandler: sh,
 		startedAt:   time.Now(),
+		nodeOpening: make(map[string]*nodeOpenSlot),
 		closeCtx:    ctx,
 		closeCancel: cancel,
 	}
@@ -579,14 +597,266 @@ func (h *streamHandler) debounce() time.Duration {
 	return resyncDebounce
 }
 
-func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Stream, []string, int, error) {
+func (h *streamHandler) nextFlushGen() uint64 {
+	return h.flushGen.Add(1)
+}
+
+func (h *streamHandler) currentFlushGen() uint64 {
+	return h.flushGen.Load()
+}
+
+func (h *streamHandler) isSyncNode(peerId string) bool {
+	return h.nodeConf != nil && slices.Contains(h.nodeConf.NodeTypes(peerId), nodeconf.NodeTypeTree)
+}
+
+func (h *streamHandler) isStalePeer(p peer.Peer) bool {
+	if p == nil || p.IsClosed() {
+		return true
+	}
+	app := h.syncHandler.app.Load()
+	if app == nil || app.a == nil {
+		return false
+	}
+	return !app.isUsablePeer(p)
+}
+
+func (h *streamHandler) hasLiveSyncNodeStream(peerId string, minGen uint64) bool {
+	if h.streamPool == nil {
+		return false
+	}
+	if app := h.syncHandler.app.Load(); app != nil {
+		return app.hasLiveNodeStream(peerId, minGen)
+	}
+	for _, st := range h.streamPool.Streams(nodePeerStreamTag(peerId)) {
+		if st.Context().Err() != nil {
+			continue
+		}
+		if cs, ok := st.(*connStream); ok && cs.gen < minGen {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (h *streamHandler) waitForLiveNodeStream(ctx context.Context, peerId string, p peer.Peer, minGen uint64) bool {
+	if h.hasLiveSyncNodeStream(peerId, minGen) {
+		return true
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-waitCtx.Done():
+			return h.hasLiveSyncNodeStream(peerId, minGen)
+		case <-ticker.C:
+			if h.hasLiveSyncNodeStream(peerId, minGen) {
+				return true
+			}
+			if h.isStalePeer(p) {
+				return false
+			}
+		}
+	}
+}
+
+func (h *streamHandler) abortStaleNodeStreams(peerId string, minGen uint64) {
+	if h.streamPool == nil {
+		return
+	}
+	app := h.syncHandler.app.Load()
+	for _, st := range h.streamPool.Streams(nodePeerStreamTag(peerId)) {
+		cs, ok := st.(*connStream)
+		if ok && cs.gen >= minGen && (cs.peer == nil || app == nil || app.isUsablePeer(cs.peer)) {
+			continue
+		}
+		if ok {
+			cs.abort()
+			continue
+		}
+		go func(s drpc.Stream) { _ = s.Close() }(st)
+	}
+}
+
+func (h *streamHandler) newStreamContext(dialCtx context.Context, p peer.Peer) (context.Context, context.CancelFunc) {
+	streamCtx, cancel := context.WithCancel(h.baseContext())
+	streamCtx = peer.CtxWithPeerId(streamCtx, p.Id())
+	proto, err := peer.CtxProtoVersion(dialCtx)
+	if err != nil {
+		if pCtx := p.Context(); pCtx != nil {
+			proto, err = peer.CtxProtoVersion(pCtx)
+		}
+		if err != nil {
+			proto = secureservice.ProtoVersion
+		}
+	}
+	streamCtx = peer.CtxWithProtoVersion(streamCtx, proto)
+	return streamCtx, cancel
+}
+
+func (h *streamHandler) ensureNodeStream(ctx context.Context, p peer.Peer, minGen uint64) bool {
+	if ctx.Err() != nil || h.isStalePeer(p) || h.streamPool == nil {
+		return false
+	}
+	peerId := p.Id()
+	if h.hasLiveSyncNodeStream(peerId, max(minGen, h.currentFlushGen())) {
+		return true
+	}
+
+	h.nodeOpenMu.Lock()
+	if h.hasLiveSyncNodeStream(peerId, max(minGen, h.currentFlushGen())) {
+		h.nodeOpenMu.Unlock()
+		return true
+	}
+	if existing, ok := h.nodeOpening[peerId]; ok {
+		h.nodeOpenMu.Unlock()
+		select {
+		case <-existing.done:
+		case <-ctx.Done():
+			return h.hasLiveSyncNodeStream(peerId, minGen)
+		}
+		if existing.failed || !existing.fromPool {
+			return h.hasLiveSyncNodeStream(peerId, minGen)
+		}
+		return h.waitForLiveNodeStream(ctx, peerId, p, minGen)
+	}
+	if h.nodeOpening == nil {
+		h.nodeOpening = make(map[string]*nodeOpenSlot)
+	}
+	slot := &nodeOpenSlot{done: make(chan struct{})}
+	h.nodeOpening[peerId] = slot
+	h.nodeOpenMu.Unlock()
+
+	opened, err := h.openStreamRaw(ctx, p)
+
+	h.nodeOpenMu.Lock()
+	delete(h.nodeOpening, peerId)
+	if err == nil {
+		curGen := h.currentFlushGen()
+		if opened.stream.gen < curGen || h.hasLiveSyncNodeStream(peerId, curGen) || h.isStalePeer(p) {
+			slot.failed = true
+			close(slot.done)
+			h.nodeOpenMu.Unlock()
+			_ = opened.stream.Close()
+			return h.hasLiveSyncNodeStream(peerId, minGen)
+		}
+		h.abortStaleNodeStreams(peerId, curGen)
+		if addErr := h.streamPool.AddStream(opened.stream, opened.queueSize, opened.tags...); addErr != nil {
+			slot.failed = true
+			close(slot.done)
+			h.nodeOpenMu.Unlock()
+			_ = opened.stream.Close()
+			return false
+		}
+	} else {
+		slot.failed = true
+	}
+	close(slot.done)
+	h.nodeOpenMu.Unlock()
+	return err == nil && h.hasLiveSyncNodeStream(peerId, minGen)
+}
+
+func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (stream drpc.Stream, tags []string, queueSize int, err error) {
+	if h.isStalePeer(p) {
+		return nil, nil, 0, transport.ErrConnClosed
+	}
+	if h.streamPool == nil || !h.isSyncNode(p.Id()) {
+		opened, openErr := h.openStreamRaw(ctx, p)
+		if openErr != nil {
+			return nil, nil, 0, openErr
+		}
+		return opened.stream, opened.tags, opened.queueSize, nil
+	}
+	peerId := p.Id()
+	for {
+		if err = ctx.Err(); err != nil {
+			return nil, nil, 0, err
+		}
+		if h.isStalePeer(p) {
+			return nil, nil, 0, transport.ErrConnClosed
+		}
+		h.nodeOpenMu.Lock()
+		if h.hasLiveSyncNodeStream(peerId, h.currentFlushGen()) {
+			h.nodeOpenMu.Unlock()
+			return alreadyOpenNodeStream{}, nil, 0, nil
+		}
+		if existing, ok := h.nodeOpening[peerId]; ok {
+			h.nodeOpenMu.Unlock()
+			select {
+			case <-existing.done:
+				continue
+			case <-ctx.Done():
+				return nil, nil, 0, ctx.Err()
+			}
+		}
+		if h.nodeOpening == nil {
+			h.nodeOpening = make(map[string]*nodeOpenSlot)
+		}
+		slot := &nodeOpenSlot{
+			done:     make(chan struct{}),
+			fromPool: true,
+		}
+		h.nodeOpening[peerId] = slot
+		h.nodeOpenMu.Unlock()
+
+		opened, openErr := h.openStreamRaw(ctx, p)
+		h.nodeOpenMu.Lock()
+		curGen := h.currentFlushGen()
+		if openErr == nil && (opened.stream.gen < curGen || h.isStalePeer(p)) {
+			slot.failed = true
+			delete(h.nodeOpening, peerId)
+			close(slot.done)
+			h.nodeOpenMu.Unlock()
+			_ = opened.stream.Close()
+			return nil, nil, 0, transport.ErrConnClosed
+		}
+		if openErr == nil && h.hasLiveSyncNodeStream(peerId, curGen) {
+			slot.failed = false
+			delete(h.nodeOpening, peerId)
+			close(slot.done)
+			h.nodeOpenMu.Unlock()
+			_ = opened.stream.Close()
+			return alreadyOpenNodeStream{}, nil, 0, nil
+		}
+		if openErr == nil {
+			h.abortStaleNodeStreams(peerId, curGen)
+		}
+		slot.failed = openErr != nil
+		delete(h.nodeOpening, peerId)
+		close(slot.done)
+		h.nodeOpenMu.Unlock()
+		if openErr != nil {
+			return nil, nil, 0, openErr
+		}
+		return opened.stream, opened.tags, opened.queueSize, nil
+	}
+}
+
+func (h *streamHandler) openStreamRaw(ctx context.Context, p peer.Peer) (openedStream, error) {
+	if err := ctx.Err(); err != nil {
+		return openedStream{}, err
+	}
+	gen := h.flushGen.Load()
+	if h.isStalePeer(p) {
+		return openedStream{}, transport.ErrConnClosed
+	}
 	conn, err := p.AcquireDrpcConn(ctx)
 	if err != nil {
-		return nil, nil, 0, err
+		return openedStream{}, err
 	}
-	objectStream, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).ObjectSyncStream(ctx)
+	streamCtx, streamCancel := h.newStreamContext(ctx, p)
+	stopDial := context.AfterFunc(ctx, streamCancel)
+	cleanup := func() {
+		stopDial()
+		streamCancel()
+		p.ReleaseDrpcConn(streamCtx, conn)
+	}
+	objectStream, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).ObjectSyncStream(streamCtx)
 	if err != nil {
-		return nil, nil, 0, err
+		cleanup()
+		return openedStream{}, err
 	}
 	ids := h.syncHandler.RegisteredSpaceIds()
 	// The preamble asks the peer to push every registered space. A
@@ -603,17 +873,26 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Strea
 		}
 	}
 	if len(ids) > 0 {
-		sub := &spacesyncproto.SpaceSubscription{
-			SpaceIds: ids,
-			Action:   spacesyncproto.SpaceSubscriptionAction_Subscribe,
-		}
-		payload, mErr := sub.MarshalVT()
+		payload, mErr := subscribePayload(ids)
 		if mErr != nil {
-			return nil, nil, 0, mErr
+			cleanup()
+			return openedStream{}, mErr
 		}
 		if sErr := objectStream.Send(&spacesyncproto.ObjectSyncMessage{Payload: payload}); sErr != nil {
-			return nil, nil, 0, sErr
+			cleanup()
+			return openedStream{}, sErr
 		}
+	}
+	if !stopDial() {
+		cleanup()
+		if err := ctx.Err(); err != nil {
+			return openedStream{}, err
+		}
+		return openedStream{}, context.Canceled
+	}
+	if h.baseContext().Err() != nil || h.flushGen.Load() != gen || h.isStalePeer(p) {
+		cleanup()
+		return openedStream{}, transport.ErrConnClosed
 	}
 	// A push (HeadUpdate) is fire-and-forget: any-sync's streampool tears
 	// the whole shared node stream down on the first read/write/handle
@@ -628,7 +907,7 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Strea
 	// hasNodeStream). Streams to local-network peers get their own tag
 	// so they never masquerade as node health.
 	tags := []string{p2pStreamTag}
-	if len(h.nodeConf.NodeTypes(p.Id())) > 0 {
+	if h.isSyncNode(p.Id()) {
 		tags = []string{nodeStreamTag, nodePeerStreamTag(p.Id())}
 		h.maybeRefreshAuth()
 	}
@@ -637,7 +916,19 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Strea
 	// overflow is silently swallowed inside the worker — no error ever
 	// reaches the caller, so this is the one drop point the park buffer
 	// cannot cover. Sized with the dial queue.
-	return objectStream, tags, outgoingQueueSize, nil
+	wrapped := &connStream{
+		Stream:    objectStream,
+		peer:      p,
+		conn:      conn,
+		streamCtx: streamCtx,
+		cancel:    streamCancel,
+		gen:       gen,
+	}
+	return openedStream{
+		stream:    wrapped,
+		tags:      tags,
+		queueSize: outgoingQueueSize,
+	}, nil
 }
 
 func (h *streamHandler) maybeRefreshAuth() {
@@ -821,6 +1112,94 @@ func (h *streamHandler) HandleMessage(ctx context.Context, peerId string, msg dr
 
 func (h *streamHandler) NewReadMessage() drpc.Message { return &objectmessages.HeadUpdate{} }
 
+// connStream binds a streampool stream to its flush generation and, for
+// outbound streams, its peer and drpc connection so teardown cancels and
+// releases the sub-connection without blocking on socket writes.
+type connStream struct {
+	drpc.Stream
+	peer        peer.Peer
+	conn        drpc.Conn
+	streamCtx   context.Context
+	cancel      context.CancelFunc
+	gen         uint64
+	releaseOnce sync.Once
+}
+
+func (s *connStream) Close() error {
+	if s.cancel == nil && s.conn == nil {
+		return s.Stream.Close()
+	}
+	s.release()
+	return nil
+}
+
+func (s *connStream) abort() {
+	if s.cancel == nil && s.conn == nil {
+		s.releaseOnce.Do(func() {
+			go func() { _ = s.Stream.Close() }()
+		})
+		return
+	}
+	s.release()
+}
+
+func (s *connStream) release() {
+	s.releaseOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		if s.peer != nil && s.conn != nil {
+			ctx := s.streamCtx
+			if ctx == nil {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(context.Background())
+				cancel()
+			}
+			s.peer.ReleaseDrpcConn(ctx, s.conn)
+			return
+		}
+		if s.conn != nil {
+			go func() { _ = s.conn.Close() }()
+		}
+	})
+}
+
+type openedStream struct {
+	stream    *connStream
+	tags      []string
+	queueSize int
+}
+
+type nodeOpenSlot struct {
+	done     chan struct{}
+	fromPool bool
+	failed   bool
+}
+
+// alreadyOpenNodeStream signals to streampool.openStream that a live
+// stream for this sync node was already added concurrently. Returning a
+// context without CtxPeerId makes streampool.AddStream fail cleanly with
+// op.err = nil so getStreams immediately reuses the existing stream.
+type alreadyOpenNodeStream struct{}
+
+func (alreadyOpenNodeStream) Context() context.Context { return context.Background() }
+func (alreadyOpenNodeStream) MsgSend(drpc.Message, drpc.Encoding) error {
+	return transport.ErrConnClosed
+}
+func (alreadyOpenNodeStream) MsgRecv(drpc.Message, drpc.Encoding) error {
+	return transport.ErrConnClosed
+}
+func (alreadyOpenNodeStream) CloseSend() error { return nil }
+func (alreadyOpenNodeStream) Close() error     { return nil }
+
 func nodePeerStreamTag(peerId string) string {
 	return nodePeerTagPrefix + peerId
+}
+
+func subscribePayload(spaceIds []string) ([]byte, error) {
+	sub := &spacesyncproto.SpaceSubscription{
+		SpaceIds: spaceIds,
+		Action:   spacesyncproto.SpaceSubscriptionAction_Subscribe,
+	}
+	return sub.MarshalVT()
 }

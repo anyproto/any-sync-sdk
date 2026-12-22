@@ -77,6 +77,8 @@ type App struct {
 	inboxReceiver atomic.Pointer[InboxMessageHandler]
 
 	sync          *spaceSyncHandler
+	stream        *streamHandler
+	reconnect     *reconnector
 	tree          *treeManagerAdapter
 	storage       *storageProvider
 	discoveryKeys *discoveryKeySource
@@ -443,6 +445,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	out := &App{
 		fileP2PServer:      fileP2PServer,
 		sync:               sync,
+		stream:             stream,
 		tree:               tree,
 		storage:            storage,
 		discoveryKeys:      discoveryKeys,
@@ -610,6 +613,8 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// path sees the same map updated by space loads, and the app
 	// back-reference the peer-facing SpacePush handler loads through.
 	sync.headCache = out.headCache
+	out.reconnect = newReconnector(out)
+	out.reconnect.start()
 	out.startAuthObserver()
 	sync.app.Store(out)
 	return out, nil
@@ -623,6 +628,7 @@ var ErrSpaceClosing = errors.New("anysyncx: space is closing")
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	a.StopReconnect()
 	if a.storage != nil {
 		a.storage.cancelOpens()
 	}

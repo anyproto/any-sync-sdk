@@ -1,6 +1,7 @@
 package spaceimpl
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -70,7 +71,7 @@ func TestPartRecords_CanonicalKeyAndMarker(t *testing.T) {
 		assert.Equal(t, wantColl[i], coll)
 	}
 
-	_, recs, err := partRecords(&anyenc.Arena{}, modules, &draft)
+	_, recs, err := defIds{}.partRecords(&anyenc.Arena{}, modules, &draft)
 	require.NoError(t, err)
 	marked := map[string]bool{}
 	for _, rec := range recs {
@@ -85,7 +86,7 @@ func TestPartRecords_CanonicalKeyAndMarker(t *testing.T) {
 	spelled := space.DatasetDraft{Module: "editor", Key: "editor_blocks"}
 	_, err = normalizeDatasetDraft(modules, "type", &spelled)
 	require.NoError(t, err)
-	_, recs, err = datasetDefRecords(&anyenc.Arena{}, modules, "part", &spelled)
+	_, recs, err = defIds{}.datasetRecords(&anyenc.Arena{}, modules, partRef{id: "part"}, &spelled)
 	require.NoError(t, err)
 	assert.True(t, recs[0].Ops[0].Payload.GetBool(typetype.DefFieldCanonical), "the canonical name spelled out is the canonical dataset")
 
@@ -101,7 +102,7 @@ func TestPartRecords_SharedMarker(t *testing.T) {
 	coll, err := normalizeDatasetDraft(modules, "type", &shared)
 	require.NoError(t, err)
 	assert.Equal(t, "type_samples", coll)
-	_, recs, err := datasetDefRecords(&anyenc.Arena{}, modules, "part", &shared)
+	_, recs, err := defIds{}.datasetRecords(&anyenc.Arena{}, modules, partRef{id: "part"}, &shared)
 	require.NoError(t, err)
 	assert.True(t, recs[0].Ops[0].Payload.GetBool(typetype.DefFieldPerSpace))
 	assert.Nil(t, recs[0].Ops[0].Payload.Get(typetype.DefFieldCanonical), "a shared dataset is not the canonical one")
@@ -109,7 +110,7 @@ func TestPartRecords_SharedMarker(t *testing.T) {
 	plain := space.DatasetDraft{Key: "segments"}
 	_, err = normalizeDatasetDraft(modules, "type", &plain)
 	require.NoError(t, err)
-	_, recs, err = datasetDefRecords(&anyenc.Arena{}, modules, "part", &plain)
+	_, recs, err = defIds{}.datasetRecords(&anyenc.Arena{}, modules, partRef{id: "part"}, &plain)
 	require.NoError(t, err)
 	assert.Nil(t, recs[0].Ops[0].Payload.Get(typetype.DefFieldPerSpace))
 
@@ -133,7 +134,7 @@ func TestDatasetDefRecords_Indexes(t *testing.T) {
 	}}
 	_, err := normalizeDatasetDraft(modules, "type", &draft)
 	require.NoError(t, err)
-	headId, recs, err := datasetDefRecords(&anyenc.Arena{}, modules, "part", &draft)
+	headId, recs, err := defIds{}.datasetRecords(&anyenc.Arena{}, modules, partRef{id: "part"}, &draft)
 	require.NoError(t, err)
 
 	type indexRec struct {
@@ -173,12 +174,12 @@ func TestDatasetDefRecords_Indexes(t *testing.T) {
 	}
 	for _, tc := range refused {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := datasetDefRecords(&anyenc.Arena{}, modules, "part", &tc.draft)
+			_, _, err := defIds{}.datasetRecords(&anyenc.Arena{}, modules, partRef{id: "part"}, &tc.draft)
 			require.ErrorIs(t, err, schema.ErrDecl)
 		})
 	}
 
-	_, _, err = datasetDefRecords(&anyenc.Arena{}, modules, "part", &space.DatasetDraft{
+	_, _, err = defIds{}.datasetRecords(&anyenc.Arena{}, modules, partRef{id: "part"}, &space.DatasetDraft{
 		Module: "editor", Key: "summary", Indexes: []space.IndexDraft{{Key: "x", Fields: []string{"ts"}}},
 	})
 	require.ErrorIs(t, err, space.ErrModuleOwned)
@@ -205,4 +206,78 @@ func TestValidateIndexDrafts_AgainstExisting(t *testing.T) {
 		{Key: "last", Fields: []string{"b"}}, {Key: "over", Fields: []string{"a", "b"}},
 	}, full, false), schema.ErrDecl)
 	require.ErrorIs(t, validateIndexDrafts(ds, []space.IndexDraft{{Key: "broken", Fields: []string{"b"}}}, full, false), schema.ErrDecl)
+}
+
+// A bundle's part records carry derived ids: the same on every device
+// for the same root, keys and declaration, whatever order the draft
+// lists its fields in, and distinct per root, part, dataset, field and
+// index. A dataset declared differently is another head under the same
+// part. A part a member adds gets random ids and leaves field and index
+// ids to the change.
+func TestDefIds_Derived(t *testing.T) {
+	modules := types.NewModules(types.ModuleInfo{Name: "chat", Canonical: "chat_messages"})
+	draft := func() *space.PartDraft {
+		d := &space.PartDraft{Key: "board", Datasets: []space.DatasetDraft{
+			{Module: "chat"},
+			{Key: "cards", Fields: []space.DatasetFieldDraft{
+				{Key: "title", Kind: space.PropertyKindString},
+				{Key: "rank", Kind: space.PropertyKindString},
+			}, Indexes: []space.IndexDraft{{Key: "by_rank", Fields: []string{"rank"}}}},
+		}}
+		for i := range d.Datasets {
+			_, err := normalizeDatasetDraft(modules, "root", &d.Datasets[i])
+			require.NoError(t, err)
+		}
+		return d
+	}
+	recIds := func(ids defIds, d *space.PartDraft) (string, []string) {
+		partId, recs, err := ids.partRecords(&anyenc.Arena{}, modules, d)
+		require.NoError(t, err)
+		out := make([]string, 0, len(recs))
+		for _, r := range recs {
+			out = append(out, r.Id)
+		}
+		return partId, out
+	}
+
+	partId, ids := recIds(defIds{rootId: "root"}, draft())
+	// part, chat head, cards head, two fields, one index.
+	require.Len(t, ids, 6)
+	assert.Equal(t, partId, ids[0])
+	assert.NotContains(t, ids, "")
+	seen := map[string]struct{}{}
+	for _, id := range ids {
+		seen[id] = struct{}{}
+	}
+	assert.Len(t, seen, len(ids), "every record has its own id")
+
+	_, again := recIds(defIds{rootId: "root"}, draft())
+	assert.Equal(t, ids, again, "the same root and keys give the same ids")
+
+	_, other := recIds(defIds{rootId: "other"}, draft())
+	renamed := draft()
+	renamed.Key = "kanban"
+	_, moved := recIds(defIds{rootId: "root"}, renamed)
+	for i := range ids {
+		assert.NotEqual(t, ids[i], other[i], "another root")
+		assert.NotEqual(t, ids[i], moved[i], "another part key")
+	}
+
+	reordered := draft()
+	slices.Reverse(reordered.Datasets[1].Fields)
+	_, sameSet := recIds(defIds{rootId: "root"}, reordered)
+	assert.ElementsMatch(t, ids, sameSet, "field order is not part of the declaration")
+
+	changed := draft()
+	changed.Datasets[1].Fields[1].Kind = space.PropertyKindNumber
+	_, differs := recIds(defIds{rootId: "root"}, changed)
+	assert.Equal(t, ids[:2], differs[:2], "the part and the untouched dataset")
+	for i := 2; i < len(ids); i++ {
+		assert.NotEqual(t, ids[i], differs[i], "a dataset declared differently")
+	}
+
+	_, random := recIds(defIds{}, draft())
+	_, random2 := recIds(defIds{}, draft())
+	assert.NotEqual(t, random[:3], random2[:3], "a member's part and heads are random")
+	assert.Equal(t, []string{"", "", ""}, random[3:], "field and index ids are left to the change")
 }

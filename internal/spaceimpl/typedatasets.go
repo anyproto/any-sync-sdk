@@ -7,11 +7,13 @@ package spaceimpl
 // (AddProperty / RemoveProperty / PatchProperty) one file over.
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -237,9 +239,9 @@ func encodeShapeInto(arena *anyenc.Arena, obj *anyenc.Value, shape *schema.Schem
 	}
 	if shape.Kind == schema.KindObject && shape.Properties != nil {
 		props := arena.NewObject()
-		for k, sub := range shape.Properties {
+		for _, k := range slices.Sorted(maps.Keys(shape.Properties)) {
 			node := arena.NewObject()
-			encodeShapeInto(arena, node, sub)
+			encodeShapeInto(arena, node, shape.Properties[k])
 			props.Set(k, node)
 		}
 		obj.Set(typetype.FieldProperties, props)
@@ -391,12 +393,144 @@ func (t *typesAPI) writeDatasetDefs(ctx context.Context, typeId string, recs ...
 	})
 }
 
-// newDefId mints a part / head record id client-side. The id must be
-// known before the write so the records referencing it (heads on a
+// defIds names the records of a part and its datasets. The ids must be
+// known before the write so the records referencing them (heads on a
 // part, fields on a head) can ride the SAME change: one atomic change
-// means a crash can never strand an orphan. Uniqueness comes from
-// randomness (concurrent same-key definitions are distinct records,
-// folded by the compiler).
+// means a crash can never strand an orphan.
+//
+// The zero value mints random part and head ids and leaves field and
+// index ids to the change: concurrent same-key definitions are distinct
+// records, folded by the compiler. With a rootId the ids are derived,
+// so devices declaring one bundle part while apart write the same
+// records: a part's from the root and its key, a head's from those and
+// the whole dataset declaration, a field's or index's from its head.
+// Declarations that differ stay distinct heads for the compiler to
+// fold.
+type defIds struct{ rootId string }
+
+func (d defIds) part(partKey string) (string, error) {
+	if d.rootId == "" {
+		return newDefId("prt")
+	}
+	return crdt.DeriveRecordId("bundle-part:" + d.rootId + ":" + partKey), nil
+}
+
+// head is the id of a dataset's head record. declaration is the
+// encoded head, fields and indexes.
+func (d defIds) head(part partRef, datasetKey string, declaration []byte) (string, error) {
+	if d.rootId == "" {
+		return newDefId("dsd")
+	}
+	return crdt.DeriveRecordId("bundle-dataset:" + d.rootId + ":" + part.key + ":" + datasetKey + ":" + string(declaration)), nil
+}
+
+// child is the id of a field or index record under a head; "" leaves
+// it to the change.
+func (d defIds) child(kind, headId, key string) string {
+	if d.rootId == "" {
+		return ""
+	}
+	return crdt.DeriveRecordId("bundle-" + kind + ":" + headId + ":" + key)
+}
+
+// partRecords builds the records of one part: the part record plus
+// every dataset's head and fields. Returns the part id with the
+// records.
+func (d defIds) partRecords(arena *anyenc.Arena, modules types.Modules, draft *space.PartDraft) (string, []crdt.RecordChange, error) {
+	partId, err := d.part(draft.Key)
+	if err != nil {
+		return "", nil, err
+	}
+	payload, err := encodePart(arena, draft)
+	if err != nil {
+		return "", nil, err
+	}
+	recs := []crdt.RecordChange{{
+		Id:     partId,
+		Upsert: true,
+		Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: payload}},
+	}}
+	for i := range draft.Datasets {
+		_, r, err := d.datasetRecords(arena, modules, partRef{id: partId, key: draft.Key}, &draft.Datasets[i])
+		if err != nil {
+			return "", nil, err
+		}
+		recs = append(recs, r...)
+	}
+	return partId, recs, nil
+}
+
+// datasetRecords validates the draft and builds its head, field and
+// index records (one head under the part, the rest referencing it).
+// Returns the head id with the records.
+func (d defIds) datasetRecords(arena *anyenc.Arena, modules types.Modules, part partRef, draft *space.DatasetDraft) (string, []crdt.RecordChange, error) {
+	decl, err := draftToDecl(draft)
+	if err != nil {
+		return "", nil, err
+	}
+	// Children are encoded before the head id exists: the id covers
+	// them. Each takes its head reference once the id is known.
+	head := encodeDatasetHead(arena, part.id, draft, modules.IsCanonicalKey(draft.Module, draft.Key))
+	children := make([]defChild, 0, len(decl.Fields)+len(draft.Indexes))
+	for i := range decl.Fields {
+		payload, err := encodeDatasetField(arena, "", &decl.Fields[i])
+		if err != nil {
+			return "", nil, err
+		}
+		children = append(children, defChild{kind: "field", key: decl.Fields[i].Id, payload: payload})
+	}
+	for i := range draft.Indexes {
+		payload := encodeDatasetIndex(arena, "", draftIndexDecl(&draft.Indexes[i]))
+		children = append(children, defChild{kind: "index", key: draft.Indexes[i].Key, payload: payload})
+	}
+	headId, err := d.head(part, draft.Key, declarationBytes(head, children))
+	if err != nil {
+		return "", nil, err
+	}
+	recs := make([]crdt.RecordChange, 0, len(children)+1)
+	recs = append(recs, crdt.RecordChange{
+		Id:     headId,
+		Upsert: true,
+		Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: head}},
+	})
+	for _, c := range children {
+		c.payload.Set(typetype.DefFieldDataset, arena.NewString(headId))
+		recs = append(recs, crdt.RecordChange{
+			Id:     d.child(c.kind, headId, c.key), // empty → derived from the ChangeId
+			Upsert: true,
+			Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: c.payload}},
+		})
+	}
+	return headId, recs, nil
+}
+
+// defChild is a field or index record of a dataset before its head id
+// is known.
+type defChild struct {
+	kind, key string
+	payload   *anyenc.Value
+}
+
+// declarationBytes is a dataset declaration as bytes: the head and its
+// field and index records, whatever order the draft lists them in.
+func declarationBytes(head *anyenc.Value, children []defChild) []byte {
+	parts := make([][]byte, 0, len(children))
+	for _, c := range children {
+		parts = append(parts, c.payload.MarshalTo(nil))
+	}
+	slices.SortFunc(parts, bytes.Compare)
+	out := head.MarshalTo(nil)
+	for _, p := range parts {
+		out = append(append(out, 0), p...)
+	}
+	return out
+}
+
+// partRef names the part a dataset's records go under. The key is
+// needed for derived ids only.
+type partRef struct{ id, key string }
+
+// newDefId mints a random part / head record id.
 func newDefId(prefix string) (string, error) {
 	var b [12]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -468,70 +602,6 @@ func (t *typesAPI) preflightPart(typeId string, draft *space.PartDraft, existing
 	return nil
 }
 
-// partRecords builds the records of one part: the part record plus
-// every dataset's head and fields, all referencing ids minted here so
-// they ride one change. Returns the part id with the records.
-func partRecords(arena *anyenc.Arena, modules types.Modules, draft *space.PartDraft) (string, []crdt.RecordChange, error) {
-	partId, err := newDefId("prt")
-	if err != nil {
-		return "", nil, err
-	}
-	payload, err := encodePart(arena, draft)
-	if err != nil {
-		return "", nil, err
-	}
-	recs := []crdt.RecordChange{{
-		Id:     partId,
-		Upsert: true,
-		Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: payload}},
-	}}
-	for i := range draft.Datasets {
-		_, r, err := datasetDefRecords(arena, modules, partId, &draft.Datasets[i])
-		if err != nil {
-			return "", nil, err
-		}
-		recs = append(recs, r...)
-	}
-	return partId, recs, nil
-}
-
-// datasetDefRecords validates the draft and builds its head + field
-// records (one head under partId, fields referencing it). Returns the
-// minted head id with the records.
-func datasetDefRecords(arena *anyenc.Arena, modules types.Modules, partId string, draft *space.DatasetDraft) (string, []crdt.RecordChange, error) {
-	decl, err := draftToDecl(draft)
-	if err != nil {
-		return "", nil, err
-	}
-	headId, err := newDefId("dsd")
-	if err != nil {
-		return "", nil, err
-	}
-	recs := make([]crdt.RecordChange, 0, len(draft.Fields)+1)
-	recs = append(recs, crdt.RecordChange{
-		Id:     headId,
-		Upsert: true,
-		Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: encodeDatasetHead(arena, partId, draft, modules.IsCanonicalKey(draft.Module, draft.Key))}},
-	})
-	for i := range decl.Fields {
-		payload, err := encodeDatasetField(arena, headId, &decl.Fields[i])
-		if err != nil {
-			return "", nil, err
-		}
-		recs = append(recs, crdt.RecordChange{
-			Upsert: true, // empty Id → fieldDefId derived from ChangeId
-			Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: payload}},
-		})
-	}
-	for i := range draft.Indexes {
-		recs = append(recs, crdt.RecordChange{
-			Upsert: true, // empty Id → indexDefId derived from ChangeId
-			Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: encodeDatasetIndex(arena, headId, draftIndexDecl(&draft.Indexes[i]))}},
-		})
-	}
-	return headId, recs, nil
-}
-
 func (t *typesAPI) Parts(ctx context.Context, typeId string) ([]space.PartDef, error) {
 	var ct *types.CompiledType
 	var err error
@@ -567,7 +637,7 @@ func (t *typesAPI) AddPart(ctx context.Context, typeId string, draft space.PartD
 	if err := t.preflightPart(typeId, &draft, existing); err != nil {
 		return "", err
 	}
-	partId, recs, err := partRecords(&anyenc.Arena{}, t.parent.store.Modules(), &draft)
+	partId, recs, err := defIds{}.partRecords(&anyenc.Arena{}, t.parent.store.Modules(), &draft)
 	if err != nil {
 		return "", err
 	}
@@ -755,7 +825,7 @@ func (t *typesAPI) AddDataset(ctx context.Context, typeId, partId string, draft 
 	if err := t.preflightDataset(typeId, &draft, existing, map[string]struct{}{}); err != nil {
 		return "", err
 	}
-	headId, recs, err := datasetDefRecords(&anyenc.Arena{}, t.parent.store.Modules(), partId, &draft)
+	headId, recs, err := defIds{}.datasetRecords(&anyenc.Arena{}, t.parent.store.Modules(), partRef{id: partId}, &draft)
 	if err != nil {
 		return "", err
 	}

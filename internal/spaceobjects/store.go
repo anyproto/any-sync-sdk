@@ -1010,12 +1010,6 @@ func (s *Store) DatasetHeadKey(ctx context.Context, typeId, defId string) (strin
 	return types.DatasetHeadKey(ctx, s.db, typeId, defId)
 }
 
-// HasDatasetDefs reports whether anything was ever declared on the
-// type object, removed definitions included. See types.HasDatasetDefs.
-func (s *Store) HasDatasetDefs(ctx context.Context, typeId string) (bool, error) {
-	return types.HasDatasetDefs(ctx, s.db, typeId)
-}
-
 // NotifyDrainer is the public hook used by callers (e.g. the
 // space service on first-touch) to trigger an asynchronous Drain
 // pass. The afterApply path notifies internally; this is for

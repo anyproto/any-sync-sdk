@@ -264,12 +264,20 @@ are known before the install, so the consumer writes those values with
 
 ### Adopt heals what is absent
 
-Ensure never patches, resurrects or doubles a definition.
+Ensure writes only what the root lacks: it never patches or doubles a
+definition.
 
-- **Parts** are written only on a root with no part declaration at all
-  (crash before the declaring write, or a row adopted before the root
-  tree synced). A root with any declaration, live or removed through
-  `Types().RemovePart` / `RemoveDataset`, is left alone.
+- **Parts** are checked one at a time, and the absent ones are written
+  with their datasets under derived ids: a part's from
+  `(rootId, part key)`, a dataset head's from those, the dataset key and
+  the whole declaration (head, fields, indexes), a field's or index's
+  from its head. A part is present when the root carries its derived id
+  (live, or removed through `Types().RemovePart`: the tombstone keeps
+  the id), a live part with its key under any id, or one of its datasets
+  under another live part. A part removed under another id — one
+  `Types().AddPart` declared, or an install that predates derived ids —
+  leaves a tombstone without its key: the request's part is declared
+  once more, and a removal of that one holds.
 - **Properties** are checked one at a time. A definition is present when
   the root carries its deterministic id (live, or removed through
   `Types().RemoveProperty`: the tombstone keeps the id) or a live
@@ -279,9 +287,10 @@ Ensure never patches, resurrects or doubles a definition.
   has none, a listed collection (`$addToSet`), a handle when the root has
   none. Seeds are never re-written.
 
-Evolution goes through `Types().AddPart` / `AddDataset` /
-`AddDatasetField` / `PatchDataset` / `AddProperty` / `PatchProperty` with
-`typeId = rootId`.
+A request that gains a part or a property reaches an existing install
+this way. Any other evolution goes through `Types().AddPart` /
+`AddDataset` / `AddDatasetField` / `PatchDataset` / `AddProperty` /
+`PatchProperty` with `typeId = rootId`.
 
 ### Concurrency and crashes
 
@@ -290,11 +299,22 @@ Evolution goes through `Types().AddPart` / `AddDataset` /
   the next Ensure heals (a derived root at each device's own
   materialization; a created winner once its tree is local). The reverse
   order would strand an unreferenced root and wedge the bundle id.
-- Two devices declaring the same key write two records;
-  `CompileTypeParts` folds them to one per key (earliest `_ver.id`,
-  datasets and fields unioned), so every replica converges on one
-  definition. A `DefId` read before sync may change after it: look
-  definitions up by key when evolving them.
+- Two devices declaring a bundle part while apart write the same part
+  record, and the same dataset records when their declarations are the
+  same; a dataset declared differently is a second head under the part,
+  folded as below. A removed part, or a removed dataset declared the
+  same, is not brought back by a declaration ordered after the removal;
+  a dataset declared differently is. Mutable fields of the shared
+  records (a part's display fields and `uses`, a head's `displayName`,
+  a field's `name` and `x-format`) merge per field, last write wins: a
+  patch holds on a field the declaration does not carry (`hidden` on a
+  part declared visible) and can lose, on one it carries, to a
+  declaration ordered after it.
+- Two devices adding the same key through `Types().AddPart` /
+  `AddDataset` write two records; `CompileTypeParts` folds them to one
+  per key (earliest `_ver.id`, datasets and fields unioned), so every
+  replica converges on one definition. A `DefId` read before sync may
+  change after it: look definitions up by key when evolving them.
 - Concurrent created installs fork into roots that each carry their own
   declarations. Clients merge a loser's records through the winner's
   declaration, then `ResolveLoser` deletes the loser, declarations

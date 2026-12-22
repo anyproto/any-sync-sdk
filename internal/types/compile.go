@@ -339,28 +339,6 @@ func liveDefIds(ctx context.Context, db anystore.DB, typeId, def, key string) ([
 	return out, nil
 }
 
-// HasDatasetDefs reports whether anything was ever declared on the
-// type object — live or tombstoned records alike (a tombstone keeps
-// no fields, so a removed part is known only by its presence).
-// False when the type has no datasets collection.
-func HasDatasetDefs(ctx context.Context, db anystore.DB, typeId string) (bool, error) {
-	if db == nil {
-		return false, nil
-	}
-	coll, err := db.OpenCollection(ctx, typeId+"_datasets")
-	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	n, err := coll.Find(nil).Limit(1).Count(ctx)
-	if err != nil {
-		return false, fmt.Errorf("types: dataset defs count: %w", err)
-	}
-	return n > 0, nil
-}
-
 // CompileDatasetDefs is the flat dataset view of CompileTypeParts —
 // every dataset of every part, in collection order.
 func CompileDatasetDefs(ctx context.Context, db anystore.DB, typeId string, modules Modules) ([]CompiledDataset, error) {

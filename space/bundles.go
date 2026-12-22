@@ -150,13 +150,16 @@ type EnsureBundleRequest struct {
 	// itself hosts them too: a definition object implicitly implements
 	// itself, which is how a bundle keeps its own records (favourites
 	// entries, an app's layouts) on its root. Refused with Collection.
-	// Declared in one change after the registering write, and on adopt
-	// only when the root's tree is local and carries no declaration
-	// yet (crash between registering and declaring, a row adopted
-	// before the root tree synced); a root with any declaration —
-	// live, or removed through Types().RemovePart — is left alone:
-	// nothing is patched, added or resurrected by Ensure. Later
-	// evolution goes through Types().AddPart / AddDataset /
+	// Declared in one change after the registering write, under ids
+	// derived from the root, the keys and the declaration. On adopt,
+	// when the root's tree is local, a part the root lacks is declared
+	// the same way (a part the request gained since the install, a
+	// crash between registering and declaring). A part is present,
+	// and left as it is, when the root holds its key, one of its
+	// datasets under another live part, or its derived id — live, or
+	// removed through Types().RemovePart: this Ensure patches nothing,
+	// and a part removed under its derived id stays removed.
+	// Other evolution goes through Types().AddPart / AddDataset /
 	// AddDatasetField / PatchDataset with typeId = rootId. An invalid
 	// or duplicate draft fails the request with ErrBundleBadRequest
 	// before any root is minted. With a created strategy, omit NewRoot

@@ -204,3 +204,52 @@ func TestDatasetDefsHandler_ShortIdConvergence(t *testing.T) {
 		assert.Equal(t, []string{"cp0(p0,datasets)", "def-c(v1,datasets)"}, shortIdSet(ctrl))
 	})
 }
+
+// Two devices declaring one bundle part while apart write the same
+// part record. Whatever the delivery order, replicas hold one record:
+// a hide survives the duplicate create, and a removal is not undone by
+// a duplicate create ordered after it.
+func TestDatasetDefsHandler_DuplicatePartCreate(t *testing.T) {
+	ctx := context.Background()
+	arena := &anyenc.Arena{}
+	const partId = "part-det"
+
+	create := func(ver crdt.VersionId, chId string) crdt.Change {
+		return defsChange(ver, chId, partId, true,
+			partPayload(arena, "discussion", map[string]any{typetype.FieldName: "Discussion"}))
+	}
+	a, b := create("v1", "ch-a"), create("v3", "ch-b")
+	hide := defsChange("v2", "ch-hide", partId, false,
+		crdt.Op{Type: crdt.OpSet, Path: []string{typetype.PartFieldHidden}, Payload: arena.NewTrue()})
+	remove := defsChange("v2", "ch-remove", partId, false, crdt.Op{Type: crdt.OpDelete})
+
+	apply := func(t *testing.T, changes ...crdt.Change) *anyenc.Value {
+		t.Helper()
+		ctrl, _ := newDefsController(t)
+		for _, ch := range changes {
+			require.NoError(t, ctrl.ApplyChange(ctx, ch))
+		}
+		rec := ctrl.Get(ctx, typetype.DatasetDefs, partId)
+		require.NotNil(t, rec)
+		return rec
+	}
+
+	for name, order := range map[string][]crdt.Change{
+		"a hide b": {a, hide, b}, "a b hide": {a, b, hide}, "b a hide": {b, a, hide},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := apply(t, order...)
+			assert.Nil(t, rec.Get(crdt.DeletedAtField))
+			assert.Equal(t, "discussion", rec.GetString(typetype.FieldKey))
+			assert.True(t, rec.GetBool(typetype.PartFieldHidden))
+			assert.Equal(t, "v1", rec.GetString("_ver", "id"), "the creation marker is the earliest create")
+		})
+	}
+	for name, order := range map[string][]crdt.Change{
+		"a remove b": {a, remove, b}, "a b remove": {a, b, remove}, "b a remove": {b, a, remove},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.NotNil(t, apply(t, order...).Get(crdt.DeletedAtField))
+		})
+	}
+}

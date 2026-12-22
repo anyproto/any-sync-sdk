@@ -123,13 +123,10 @@ func (b *bundlesAPI) Ensure(ctx context.Context, req space.EnsureBundleRequest, 
 		// local copy only rejoins sync once something writes to it.
 		// RootProperties are NOT re-seeded — seeding belongs to the
 		// install, and the installer's values sync in.
-		// Parts ARE declared when the root carries none yet (crash
-		// between declaring and registering, a row adopted before the
-		// root tree synced); a root with any declaration — live or
-		// removed — is left alone. Properties heal per deterministic
-		// id: a definition absent from the root (never written, not
-		// removed) is written, nothing else. The name stamp is written
-		// only when the root carries none: adopting never renames.
+		// The parts and properties the root lacks are written (see
+		// declareParts and declareProperties), nothing else. The name
+		// stamp is written only when the root carries none: adopting
+		// never renames.
 		if req.DerivedRoot && bd.Derived {
 			rootId, err := b.deriveRoot(ctx, req)
 			if err != nil {
@@ -148,10 +145,10 @@ func (b *bundlesAPI) Ensure(ctx context.Context, req space.EnsureBundleRequest, 
 			// Created winner: heal what the root lacks when its tree is
 			// local — a collection or handle the request gained since
 			// the install (the stamp adds / fills only what is absent),
-			// then the declaration when the root carries none (crash
-			// between the registering write and declaring). A winner
-			// whose tree has not arrived is left alone — the
-			// installer's writes sync with it.
+			// then the parts and properties the root lacks (gained since
+			// the install, or a crash between the registering write and
+			// declaring). A winner whose tree has not arrived is left
+			// alone — the installer's writes sync with it.
 			if _, present, perr := b.parent.store.TreeIsDerived(ctx, bd.RootId); perr == nil && present {
 				if err := b.stampRoot(ctx, bd.RootId, req, true); err != nil {
 					return space.Bundle{}, false, fmt.Errorf("spaceimpl: bundles: stamp root %q: %w", bd.RootId, err)
@@ -388,10 +385,9 @@ func bundlePropertyId(rootId, xKey string) string {
 	return crdt.DeriveRecordId("bundle-property:" + rootId + ":" + xKey)
 }
 
-// declareType writes the type declaration on the root: the parts (one
-// change, only on a root with no declaration at all — see
-// declareParts) and the properties (one change, only the definitions
-// whose deterministic id the root does not carry yet).
+// declareType writes the type declaration on the root: the parts and
+// the properties the root lacks, one change each (see declareParts and
+// declareProperties).
 func (b *bundlesAPI) declareType(ctx context.Context, rootId string, req space.EnsureBundleRequest) error {
 	if err := b.declareParts(ctx, rootId, req.Parts); err != nil {
 		return err
@@ -516,41 +512,69 @@ func (b *bundlesAPI) validateBundleParts(drafts []space.PartDraft, systemInstall
 	return nil
 }
 
-// declareParts writes the drafts as parts (with their datasets) with
-// typeId = rootId, all in one change, on a root that carries no
-// declaration yet. A root with any declaration — live, invalid
-// (repair goes through Types()) or removed (a tombstone keeps no
-// key; a removal is never undone here) — is left alone: the install
-// declared atomically, later evolution is Types().AddPart /
-// AddDataset. The apply is synchronous: the catalog knows the datasets
-// when this returns.
+// declareParts writes the parts the root lacks, each with its datasets,
+// in one change, under ids derived from the root and the keys (defIds):
+// two devices declaring a part while apart write the same records. A
+// part is present — and left alone, nothing patched or resurrected —
+// when the root carries its derived id (live, or removed through
+// Types().RemovePart: the tombstone keeps the id), a live part with its
+// key under any id, or one of its datasets under another live part.
+// The apply is synchronous: the catalog knows the datasets when this
+// returns.
+//
+// The root is loaded first, for the reason declareProperties gives.
 func (b *bundlesAPI) declareParts(ctx context.Context, rootId string, drafts []space.PartDraft) error {
 	if len(drafts) == 0 {
 		return nil
 	}
-	declared, err := b.parent.store.HasDatasetDefs(ctx, rootId)
+	obj, err := b.parent.store.Get(ctx, rootId)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: bundles: load root %q: %w", rootId, err)
+	}
+	ctrl := obj.Controller()
+	declared, err := liveDefKeys(ctx, ctrl)
 	if err != nil {
 		return fmt.Errorf("spaceimpl: bundles: read declarations of root %q: %w", rootId, err)
 	}
-	if declared {
-		return nil
-	}
+	ids := defIds{rootId: rootId}
+	modules := b.parent.store.Modules()
 	arena := &anyenc.Arena{}
 	var recs []crdt.RecordChange
 	for i := range drafts {
-		for j := range drafts[i].Datasets {
-			if _, err := normalizeDatasetDraft(b.parent.store.Modules(), rootId, &drafts[i].Datasets[j]); err != nil {
-				return fmt.Errorf("spaceimpl: %w: dataset %q: %w", space.ErrBundleBadRequest, drafts[i].Datasets[j].Key, err)
+		draft := &drafts[i]
+		for j := range draft.Datasets {
+			if _, err := normalizeDatasetDraft(modules, rootId, &draft.Datasets[j]); err != nil {
+				return fmt.Errorf("spaceimpl: %w: dataset %q: %w", space.ErrBundleBadRequest, draft.Datasets[j].Key, err)
 			}
 		}
-		_, r, err := partRecords(arena, b.parent.store.Modules(), &drafts[i])
+		partId, err := ids.part(draft.Key)
 		if err != nil {
-			return fmt.Errorf("spaceimpl: bundles: declare part %q on root %q: %w", drafts[i].Key, rootId, err)
+			return err
+		}
+		if declared.has(draft) || ctrl.Get(ctx, typetype.DatasetDefs, partId) != nil {
+			continue
+		}
+		_, r, err := ids.partRecords(arena, modules, draft)
+		if err != nil {
+			return fmt.Errorf("spaceimpl: bundles: declare part %q on root %q: %w", draft.Key, rootId, err)
 		}
 		recs = append(recs, r...)
 	}
-	if _, err := b.parent.types.writeDatasetDefs(ctx, rootId, recs...); err != nil {
+	if len(recs) == 0 {
+		return nil
+	}
+	res, err := b.parent.types.writeDatasetDefs(ctx, rootId, recs...)
+	if err != nil {
 		return fmt.Errorf("spaceimpl: bundles: declare parts on root %q: %w", rootId, err)
+	}
+	for _, rej := range res.Rejections {
+		// The record exists after all (it landed between the check and
+		// the write): the definition is present, which is the goal.
+		if rej.RecordIndex >= 0 && rej.RecordIndex < len(recs) &&
+			ctrl.Get(ctx, typetype.DatasetDefs, recs[rej.RecordIndex].Id) != nil {
+			continue
+		}
+		return fmt.Errorf("spaceimpl: bundles: declare parts on root %q: %w", rootId, rej.Err)
 	}
 	return nil
 }
@@ -1229,4 +1253,49 @@ func decodeBundleRecord(v *anyenc.Value) space.Bundle {
 		}
 	}
 	return bd
+}
+
+// defKeys are the keys of a root's live parts and of the datasets
+// under them.
+type defKeys struct {
+	parts, datasets map[string]struct{}
+}
+
+// has reports whether the root holds the draft's key or one of its
+// datasets.
+func (k defKeys) has(draft *space.PartDraft) bool {
+	if _, ok := k.parts[draft.Key]; ok {
+		return true
+	}
+	return slices.ContainsFunc(draft.Datasets, func(d space.DatasetDraft) bool {
+		_, ok := k.datasets[d.Key]
+		return ok
+	})
+}
+
+// liveDefKeys reads the root's live part keys and the keys of the
+// datasets whose part is live.
+func liveDefKeys(ctx context.Context, ctrl *crdt.Controller) (defKeys, error) {
+	defs, err := ctrl.ListRecords(ctx, typetype.DatasetDefs)
+	if err != nil {
+		return defKeys{}, err
+	}
+	keys := defKeys{parts: map[string]struct{}{}, datasets: map[string]struct{}{}}
+	partIds := map[string]struct{}{}
+	for _, v := range defs {
+		if v == nil || v.Get(crdt.DeletedAtField) != nil || v.GetString(typetype.DefFieldDef) != typetype.DefKindPart {
+			continue
+		}
+		partIds[v.GetString(crdt.IdField)] = struct{}{}
+		keys.parts[v.GetString(typetype.FieldKey)] = struct{}{}
+	}
+	for _, v := range defs {
+		if v == nil || v.Get(crdt.DeletedAtField) != nil || v.GetString(typetype.DefFieldDef) != typetype.DefKindDataset {
+			continue
+		}
+		if _, live := partIds[v.GetString(typetype.DefFieldPart)]; live {
+			keys.datasets[v.GetString(typetype.FieldKey)] = struct{}{}
+		}
+	}
+	return keys, nil
 }

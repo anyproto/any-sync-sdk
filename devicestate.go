@@ -1,8 +1,11 @@
 package anysyncsdk
 
 import (
+	"context"
 	"sync"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 // DeviceState reports whether the host application is on screen or may
@@ -27,16 +30,36 @@ const (
 )
 
 const (
-	wakeFlushMinAway   = 3 * time.Second
-	wakeFlushForceAway = 60 * time.Second
+	wakeFlushMinAway     = 3 * time.Second
+	wakeFlushForceAway   = 60 * time.Second
+	backgroundPauseGrace = 3 * time.Second
 )
 
+type p2pSnapshot struct {
+	enteredBgAt    time.Time
+	grace          time.Duration
+	now            time.Time
+	bgSeq          uint64
+	reopenSeq      uint64
+	state          DeviceState
+	pauseImmediate bool
+	closed         bool
+}
+
 type deviceTracker struct {
-	mu        sync.Mutex
-	nowFn     func() time.Time
-	awaySince time.Time
-	state     DeviceState
-	closed    bool
+	mu             sync.Mutex
+	nowFn          func() time.Time
+	awaySince      time.Time
+	enteredBgAt    time.Time
+	grace          time.Duration
+	bgSeq          uint64
+	reopenSeq      uint64
+	p2pWake        chan struct{}
+	p2pCancel      context.CancelFunc
+	p2pDone        chan struct{}
+	state          DeviceState
+	pauseImmediate bool
+	closed         bool
 }
 
 func (d *deviceTracker) nowLocked() time.Time {
@@ -46,6 +69,13 @@ func (d *deviceTracker) nowLocked() time.Time {
 	return time.Now().Round(0)
 }
 
+func (d *deviceTracker) graceLocked() time.Duration {
+	if d.grace > 0 {
+		return d.grace
+	}
+	return backgroundPauseGrace
+}
+
 func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsWakeFlush func() bool) deviceAction {
 	now := d.nowLocked()
 	switch state {
@@ -53,11 +83,23 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 		if d.state == DeviceForeground {
 			d.state = DeviceBackground
 			d.awaySince = now
+			d.enteredBgAt = now
+			d.bgSeq++
+			d.pauseImmediate = socketsLost
 			if socketsLost {
 				return deviceFlushAndReconnect
 			}
 			return deviceNoAction
 		}
+		bgClockMovedBack := !d.enteredBgAt.IsZero() && now.Before(d.enteredBgAt)
+		var bgAway time.Duration
+		if !d.enteredBgAt.IsZero() && !bgClockMovedBack {
+			bgAway = now.Sub(d.enteredBgAt)
+		}
+		if socketsLost || bgClockMovedBack || bgAway >= d.graceLocked() {
+			d.pauseImmediate = true
+		}
+
 		clockMovedBack := !d.awaySince.IsZero() && now.Before(d.awaySince)
 		var away time.Duration
 		if !d.awaySince.IsZero() && !clockMovedBack {
@@ -77,6 +119,12 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 		return deviceNoAction
 	case DeviceForeground:
 		wasBackground := d.state == DeviceBackground
+		bgClockMovedBack := wasBackground && !d.enteredBgAt.IsZero() && now.Before(d.enteredBgAt)
+		var bgAway time.Duration
+		if wasBackground && !d.enteredBgAt.IsZero() && !bgClockMovedBack {
+			bgAway = now.Sub(d.enteredBgAt)
+		}
+
 		clockMovedBack := wasBackground && !d.awaySince.IsZero() && now.Before(d.awaySince)
 		var away time.Duration
 		if wasBackground && !d.awaySince.IsZero() && !clockMovedBack {
@@ -84,6 +132,11 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 		}
 		d.state = DeviceForeground
 		d.awaySince = time.Time{}
+		d.enteredBgAt = time.Time{}
+		d.pauseImmediate = false
+		if socketsLost || (wasBackground && (bgClockMovedBack || bgAway >= wakeFlushMinAway)) {
+			d.reopenSeq++
+		}
 		checkWake := wasBackground && (clockMovedBack || away >= wakeFlushMinAway)
 		if socketsLost || away >= wakeFlushForceAway || (checkWake && needsWakeFlush()) {
 			return deviceFlushAndReconnect
@@ -94,15 +147,59 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 		return deviceNoAction
 	default:
 		if socketsLost {
+			if d.state == DeviceBackground {
+				d.pauseImmediate = true
+			} else {
+				d.reopenSeq++
+			}
 			return deviceFlushAndReconnect
 		}
 		return deviceNoAction
 	}
 }
 
+func (d *deviceTracker) snapshot() p2pSnapshot {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return p2pSnapshot{
+		enteredBgAt:    d.enteredBgAt,
+		grace:          d.graceLocked(),
+		now:            d.nowLocked(),
+		bgSeq:          d.bgSeq,
+		reopenSeq:      d.reopenSeq,
+		state:          d.state,
+		pauseImmediate: d.pauseImmediate,
+		closed:         d.closed,
+	}
+}
+
+func (d *deviceTracker) markPauseDue(bgSeq uint64) {
+	d.mu.Lock()
+	if d.state == DeviceBackground && d.bgSeq == bgSeq {
+		d.pauseImmediate = true
+	}
+	d.mu.Unlock()
+}
+
+func (d *deviceTracker) wakeLocked() {
+	if d.p2pWake == nil {
+		return
+	}
+	select {
+	case d.p2pWake <- struct{}{}:
+	default:
+	}
+}
+
 func (d *deviceTracker) setNow(fn func() time.Time) {
 	d.mu.Lock()
 	d.nowFn = fn
+	d.mu.Unlock()
+}
+
+func (d *deviceTracker) setGrace(grace time.Duration) {
+	d.mu.Lock()
+	d.grace = grace
 	d.mu.Unlock()
 }
 
@@ -114,7 +211,8 @@ func (d *deviceTracker) inBackground() bool {
 
 // SetDeviceState updates the host lifecycle state. When a flush is due,
 // it flushes the connection pool before returning and wakes the
-// background worker that reconnects sync-node streams.
+// background workers that reconnect sync-node streams and pause or
+// reopen P2P transports.
 func (s *SDK) SetDeviceState(state DeviceState, socketsLost bool) {
 	if s == nil || s.app == nil {
 		return
@@ -124,11 +222,93 @@ func (s *SDK) SetDeviceState(state DeviceState, socketsLost bool) {
 	if s.device.closed {
 		return
 	}
-	switch s.device.updateLocked(state, socketsLost, s.app.NeedsWakeFlush) {
+	action := s.device.updateLocked(state, socketsLost, s.app.NeedsWakeFlush)
+	s.startP2PWorkerLocked()
+	s.device.wakeLocked()
+	switch action {
 	case deviceFlushAndReconnect:
 		s.app.FlushAndReconnect()
 	case deviceReconnectOnly:
 		s.app.WakeReconnect()
+	}
+}
+
+func (s *SDK) startP2PWorkerLocked() {
+	if s.device.p2pDone != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	wake := make(chan struct{}, 1)
+	done := make(chan struct{})
+	s.device.p2pWake = wake
+	s.device.p2pCancel = cancel
+	s.device.p2pDone = done
+	go s.p2pLoop(ctx, done, wake)
+}
+
+func (s *SDK) p2pLoop(ctx context.Context, done chan struct{}, wake <-chan struct{}) {
+	defer close(done)
+	var (
+		paused           bool
+		handledReopenSeq uint64
+	)
+	for ctx.Err() == nil {
+		snap := s.device.snapshot()
+		if snap.closed {
+			return
+		}
+		switch snap.state {
+		case DeviceBackground:
+			if !paused {
+				clockMovedBack := !snap.enteredBgAt.IsZero() && snap.now.Before(snap.enteredBgAt)
+				var elapsed time.Duration
+				if !snap.enteredBgAt.IsZero() && !clockMovedBack {
+					elapsed = snap.now.Sub(snap.enteredBgAt)
+				}
+				if snap.pauseImmediate || snap.reopenSeq != handledReopenSeq || clockMovedBack || elapsed >= snap.grace {
+					s.app.PauseP2PConnector()
+					s.app.SetLocalDiscoveryPaused(true)
+					_ = s.app.CloseIroh(ctx)
+					if ctx.Err() != nil {
+						return
+					}
+					paused = true
+					handledReopenSeq = snap.reopenSeq
+					continue
+				}
+				timer := time.NewTimer(snap.grace - elapsed)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-wake:
+					timer.Stop()
+				case <-timer.C:
+					s.device.markPauseDue(snap.bgSeq)
+				}
+				continue
+			}
+		case DeviceForeground:
+			if paused || snap.reopenSeq != handledReopenSeq {
+				wasPaused := paused
+				if err := s.app.ReopenIroh(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("reopen iroh on foreground", zap.Error(err))
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				s.app.WakeP2PConnector()
+				s.app.RestartOrResumeLocalDiscovery(wasPaused)
+				paused = false
+				handledReopenSeq = snap.reopenSeq
+				continue
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		}
 	}
 }
 
@@ -141,7 +321,15 @@ func (s *SDK) closeDeviceState() {
 	}
 	s.device.mu.Lock()
 	s.device.closed = true
+	p2pCancel := s.device.p2pCancel
+	p2pDone := s.device.p2pDone
 	s.device.mu.Unlock()
+	if p2pCancel != nil {
+		p2pCancel()
+	}
+	if p2pDone != nil {
+		<-p2pDone
+	}
 	if s.app != nil {
 		s.app.StopReconnect()
 	}
@@ -149,6 +337,10 @@ func (s *SDK) closeDeviceState() {
 
 func (s *SDK) setWallClockForTest(fn func() time.Time) {
 	s.device.setNow(fn)
+}
+
+func (s *SDK) setBackgroundGraceForTest(d time.Duration) {
+	s.device.setGrace(d)
 }
 
 func (s *SDK) inBackgroundForTest() bool {

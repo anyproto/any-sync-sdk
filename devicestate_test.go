@@ -2,10 +2,13 @@ package anysyncsdk
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"maps"
 	"net"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,11 +32,14 @@ import (
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tmc/go-iroh/dnsserver"
+	"github.com/tmc/go-iroh/relayserver"
 	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
+	sdkp2p "github.com/anyproto/any-sync-sdk/p2p"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -972,8 +978,540 @@ func TestDeviceTracker_EdgeCases(t *testing.T) {
 		d := deviceTracker{nowFn: func() time.Time { return base }}
 
 		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceForeground, false, func() bool { return true }))
+		assert.Zero(t, d.reopenSeq)
 		assert.Equal(t, deviceFlushAndReconnect, d.updateLocked(DeviceForeground, true, func() bool { return false }))
+		assert.Equal(t, uint64(1), d.reopenSeq)
 	})
+
+	t.Run("enteredBgAt preserved across repeated background flushes and tracks pause/reopen", func(t *testing.T) {
+		base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		now := base
+		d := deviceTracker{nowFn: func() time.Time { return now }}
+
+		// Entering background with sockets intact starts grace; pauseImmediate is false.
+		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceBackground, false, func() bool { return false }))
+		assert.Equal(t, base, d.enteredBgAt)
+		assert.Equal(t, uint64(1), d.bgSeq)
+		assert.False(t, d.pauseImmediate)
+
+		// Repeated background past grace marks pauseImmediate and preserves enteredBgAt
+		// even when awaySince resets on flush.
+		now = base.Add(4 * time.Second)
+		assert.Equal(t, deviceFlushAndReconnect, d.updateLocked(DeviceBackground, false, func() bool { return true }))
+		assert.Equal(t, now, d.awaySince)
+		assert.Equal(t, base, d.enteredBgAt)
+		assert.True(t, d.pauseImmediate)
+
+		// Foreground 1s after background flush still sees total background time >= 3s
+		// via enteredBgAt and bumps reopenSeq even though awaySince < 3s.
+		now = now.Add(time.Second)
+		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceForeground, false, func() bool { return true }))
+		assert.Equal(t, uint64(1), d.reopenSeq)
+		assert.True(t, d.enteredBgAt.IsZero())
+		assert.False(t, d.pauseImmediate)
+
+		// Quick background -> foreground < 3s does not bump reopenSeq.
+		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceBackground, false, func() bool { return false }))
+		now = now.Add(2 * time.Second)
+		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceForeground, false, func() bool { return false }))
+		assert.Equal(t, uint64(1), d.reopenSeq)
+
+		// Backward wall clock jump bumps reopenSeq on foreground and pauseImmediate on repeated background.
+		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceBackground, false, func() bool { return false }))
+		now = now.Add(-10 * time.Second)
+		assert.Equal(t, deviceReconnectOnly, d.updateLocked(DeviceBackground, false, func() bool { return false }))
+		assert.True(t, d.pauseImmediate)
+		now = now.Add(-5 * time.Second)
+		assert.Equal(t, deviceReconnectOnly, d.updateLocked(DeviceForeground, false, func() bool { return false }))
+		assert.Equal(t, uint64(2), d.reopenSeq)
+
+		// Entering background with socketsLost sets pauseImmediate immediately.
+		assert.Equal(t, deviceFlushAndReconnect, d.updateLocked(DeviceBackground, true, func() bool { return false }))
+		assert.True(t, d.pauseImmediate)
+	})
+}
+
+type deviceSeedProvider struct {
+	account []byte
+	device  []byte
+}
+
+func (p *deviceSeedProvider) AccountKey(context.Context) ([]byte, error) { return p.account, nil }
+func (p *deviceSeedProvider) DeviceKey(context.Context) ([]byte, error)  { return p.device, nil }
+
+type recordingDiscoveryDriver struct {
+	announceStarts atomic.Int32
+	announceActive atomic.Int32
+	browseStarts   atomic.Int32
+	browseActive   atomic.Int32
+}
+
+func (d *recordingDiscoveryDriver) Announce(ctx context.Context, _ sdkp2p.Announcement) error {
+	d.announceStarts.Add(1)
+	d.announceActive.Add(1)
+	defer d.announceActive.Add(-1)
+	<-ctx.Done()
+	return nil
+}
+
+func (d *recordingDiscoveryDriver) Browse(ctx context.Context, _ string, _ func(sdkp2p.DiscoveredPeer), _ func(string)) error {
+	d.browseStarts.Add(1)
+	d.browseActive.Add(1)
+	defer d.browseActive.Add(-1)
+	<-ctx.Done()
+	return nil
+}
+
+func installRecordingDiscovery(t *testing.T) *recordingDiscoveryDriver {
+	t.Helper()
+	drv := &recordingDiscoveryDriver{}
+	sdkp2p.SetDriverFactory(func() sdkp2p.Driver { return drv })
+	sdkp2p.SetPossibilityProbe(func(context.Context, int) sdkp2p.Possibility {
+		return sdkp2p.PossibilityPossible
+	})
+	t.Cleanup(func() {
+		sdkp2p.SetDriverFactory(nil)
+		sdkp2p.SetPossibilityProbe(nil)
+	})
+	return drv
+}
+
+func deadNodeConfYAML(t *testing.T) []byte {
+	t.Helper()
+	netKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	_, fileNetPub, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	coordKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	treeKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+
+	closedPort := func() string {
+		lis, lerr := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, lerr)
+		addr := lis.Addr().String()
+		require.NoError(t, lis.Close())
+		return "yamux://" + addr
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "id: dead1\nnetworkId: %s\nfileNetworkId: %s\nnodes:\n",
+		netKey.GetPublic().Network(), fileNetPub.Network())
+	fmt.Fprintf(&b, "  - peerId: %s\n    addresses: [%q]\n    types: [coordinator]\n",
+		coordKey.GetPublic().PeerId(), closedPort())
+	fmt.Fprintf(&b, "  - peerId: %s\n    addresses: [%q]\n    types: [tree]\n",
+		treeKey.GetPublic().PeerId(), closedPort())
+	return []byte(b.String())
+}
+
+func deviceP2PConfig(dataDir string, nodeYAML []byte, relayURL, pkarrURL string, lanEnabled bool) config.Config {
+	globalOn := true
+	cfg := config.Config{
+		Storage: config.Storage{DataDir: dataDir, Topology: config.StorageShared},
+		Network: config.Network{NodeConfYAML: nodeYAML},
+		P2P: config.P2P{
+			Enabled: &lanEnabled,
+			Global: config.GlobalP2P{
+				Enabled:        &globalOn,
+				RelayURLs:      []string{relayURL},
+				InsecureRelay:  true,
+				PkarrRelayURLs: []string{pkarrURL},
+				InsecurePkarr:  true,
+				DialTimeout:    5 * time.Second,
+				KeepAlive:      10 * time.Second,
+			},
+		},
+		Types: []handler.Type{{
+			Id:   "wm-blocks-type",
+			Name: "WMBlocks",
+			Datasets: []handler.Dataset{{
+				Name:        wmDataset,
+				DataVersion: "wm-v1",
+				Handler:     handler.DefaultHandler{},
+			}},
+		}},
+	}
+	return cfg
+}
+
+func openWithProvider(t *testing.T, ctx context.Context, cfg config.Config, prov *deviceSeedProvider) (sdk *SDK, closeSDK func() error) {
+	t.Helper()
+	sdk, err := Open(ctx, cfg, prov)
+	require.NoError(t, err)
+	closeSDK = sync.OnceValue(sdk.Close)
+	t.Cleanup(func() { _ = closeSDK() })
+	return sdk, closeSDK
+}
+
+func hasConnectedGlobalPeer(sdk *SDK, peerId string) bool {
+	for _, p := range sdk.P2PStatus().Global.Peers {
+		if p.PeerId == peerId && p.Connected {
+			return true
+		}
+	}
+	return false
+}
+
+func waitGlobalConnectedPair(t *testing.T, sdkA, sdkB *SDK) {
+	t.Helper()
+	peerA, peerB := sdkA.PeerId(), sdkB.PeerId()
+	require.Eventually(t, func() bool {
+		return hasConnectedGlobalPeer(sdkA, peerB) && hasConnectedGlobalPeer(sdkB, peerA)
+	}, 30*time.Second, 50*time.Millisecond, "expected both peers connected over iroh")
+}
+
+func TestSetDeviceState_IrohCloseAndReopenWithTwoPeers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	relaySrv := httptest.NewServer(relayserver.New())
+	defer relaySrv.Close()
+	pkarrSrv := httptest.NewServer(dnsserver.New())
+	defer pkarrSrv.Close()
+	nodeYAML := deadNodeConfYAML(t)
+	drv := installRecordingDiscovery(t)
+
+	_, accPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	_, devA, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	_, devB, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	sdkA, _ := openWithProvider(t, ctx,
+		deviceP2PConfig(t.TempDir(), nodeYAML, relaySrv.URL, pkarrSrv.URL, true),
+		&deviceSeedProvider{account: accPriv, device: devA})
+	clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+	sdkA.setWallClockForTest(clock.Now)
+
+	require.Eventually(t, func() bool {
+		return sdkA.app.IrohRunning() &&
+			sdkA.P2PStatus().Global.RelayConnected &&
+			drv.announceActive.Load() == 1 &&
+			drv.browseActive.Load() == 1
+	}, 15*time.Second, 20*time.Millisecond)
+	require.True(t, sdkA.LocalDiscoveryEnabled())
+
+	spA, err := sdkA.Spaces().Create(ctx, space.CreateRequest{Name: "IrohLifecycle"})
+	require.NoError(t, err)
+	objId, err := spA.Objects().Create(ctx, space.CreateObjectOpts{Type: "wm-blocks-type"})
+	require.NoError(t, err)
+	_, err = spA.Modify(ctx, space.ModifyBatch{
+		ObjectId: objId, Dataset: wmDataset,
+		Records: []space.RecordModify{{
+			Id: "r1", Upsert: true,
+			Ops: []space.Op{{Type: space.OpSet, Path: "v", Value: "before-pause"}},
+		}},
+	})
+	require.NoError(t, err)
+
+	// Wait until A published its account record so B discovers A immediately on Open.
+	require.Eventually(t, func() bool {
+		return sdkA.P2PStatus().Global.Account.OwnEntry
+	}, 15*time.Second, 50*time.Millisecond)
+
+	sdkB, _ := openWithProvider(t, ctx,
+		deviceP2PConfig(t.TempDir(), nodeYAML, relaySrv.URL, pkarrSrv.URL, false),
+		&deviceSeedProvider{account: accPriv, device: devB})
+
+	waitGlobalConnectedPair(t, sdkA, sdkB)
+	require.Eventually(t, func() bool {
+		return sdkB.P2PStatus().Global.Account.OwnEntry
+	}, 15*time.Second, 50*time.Millisecond)
+	sdkA.app.Global().RepublishAccount()
+	require.Eventually(t, func() bool {
+		return sdkA.P2PStatus().Global.Account.Devices >= 1
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// B learns the space and syncs the initial write over iroh.
+	require.Eventually(t, func() bool {
+		list, lerr := sdkB.Spaces().List(ctx)
+		return lerr == nil && slices.ContainsFunc(list, func(info space.SpaceInfo) bool {
+			return info.Id == spA.Id()
+		})
+	}, 30*time.Second, 50*time.Millisecond)
+	spB, err := sdkB.Spaces().Get(ctx, spA.Id())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_ = spB.SyncHeads(ctx)
+		doc, gerr := spB.Query(objId, wmDataset).Filter(`{"id": "r1"}`).One(ctx)
+		return gerr == nil && doc != nil && doc.GetString("v") == "before-pause"
+	}, 20*time.Second, 50*time.Millisecond)
+
+	// Ensure A holds B's space KV ticket (from spB publishing on load) before pausing A.
+	require.Eventually(t, func() bool {
+		return sdkA.app.P2PStatus().Global.RelayConnected && hasConnectedGlobalPeer(sdkA, sdkB.PeerId())
+	}, 15*time.Second, 50*time.Millisecond)
+
+	// Quick flip under grace must not touch iroh or mDNS.
+	sdkA.setBackgroundGraceForTest(400 * time.Millisecond)
+	startsBeforeFlip := drv.announceStarts.Load()
+	sdkA.SetDeviceState(DeviceBackground, false)
+	time.Sleep(30 * time.Millisecond)
+	clock.Advance(30 * time.Millisecond)
+	sdkA.SetDeviceState(DeviceForeground, false)
+	assert.True(t, sdkA.app.IrohRunning(), "quick flip under grace must not close iroh")
+	assert.False(t, sdkA.app.P2PConnectorPaused())
+	assert.False(t, sdkA.app.LocalDiscoveryPaused())
+	assert.Equal(t, startsBeforeFlip, drv.announceStarts.Load(), "quick flip under grace must not restart mDNS")
+
+	// Background past grace pauses connector, pauses mDNS (leaving user setting true), and closes iroh.
+	sdkA.setBackgroundGraceForTest(60 * time.Millisecond)
+	sdkA.SetDeviceState(DeviceBackground, false)
+	require.Eventually(t, func() bool {
+		return !sdkA.app.IrohRunning() &&
+			sdkA.app.P2PConnectorPaused() &&
+			sdkA.app.LocalDiscoveryPaused() &&
+			drv.announceActive.Load() == 0 &&
+			drv.browseActive.Load() == 0
+	}, 5*time.Second, 20*time.Millisecond)
+	assert.True(t, sdkA.LocalDiscoveryEnabled(), "background pause must not change user local-discovery setting")
+
+	// Repeated background (even triggering a 65s wake flush) keeps P2P paused.
+	clock.Advance(65 * time.Second)
+	sdkA.SetDeviceState(DeviceBackground, false)
+	assert.Never(t, func() bool {
+		return sdkA.app.IrohRunning() || !sdkA.app.P2PConnectorPaused() || !sdkA.app.LocalDiscoveryPaused()
+	}, 150*time.Millisecond, 15*time.Millisecond, "repeated background must keep P2P paused")
+	assert.True(t, sdkA.LocalDiscoveryEnabled())
+
+	// Foreground reopens iroh, wakes connector, resumes mDNS, and syncs live writes over iroh.
+	startsBeforeWake := drv.announceStarts.Load()
+	clock.Advance(5 * time.Second)
+	sdkA.SetDeviceState(DeviceForeground, false)
+	require.Eventually(t, func() bool {
+		return sdkA.app.IrohRunning() &&
+			!sdkA.app.P2PConnectorPaused() &&
+			!sdkA.app.LocalDiscoveryPaused() &&
+			drv.announceStarts.Load() > startsBeforeWake &&
+			drv.announceActive.Load() == 1 &&
+			drv.browseActive.Load() == 1
+	}, 10*time.Second, 20*time.Millisecond)
+
+	waitGlobalConnectedPair(t, sdkA, sdkB)
+
+	_, err = spA.Modify(ctx, space.ModifyBatch{
+		ObjectId: objId, Dataset: wmDataset,
+		Records: []space.RecordModify{{
+			Id: "r2", Upsert: true,
+			Ops: []space.Op{{Type: space.OpSet, Path: "v", Value: "after-reopen"}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_ = spB.SyncHeads(ctx)
+		doc, gerr := spB.Query(objId, wmDataset).Filter(`{"id": "r2"}`).One(ctx)
+		return gerr == nil && doc != nil && doc.GetString("v") == "after-reopen"
+	}, 20*time.Second, 50*time.Millisecond, "post-reopen write must sync over iroh")
+}
+
+func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
+	t.Run("next call is background finishes pause immediately", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+
+		relaySrv := httptest.NewServer(relayserver.New())
+		defer relaySrv.Close()
+		pkarrSrv := httptest.NewServer(dnsserver.New())
+		defer pkarrSrv.Close()
+		drv := installRecordingDiscovery(t)
+
+		_, accPriv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		_, devPriv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+
+		sdk, _ := openWithProvider(t, ctx,
+			deviceP2PConfig(t.TempDir(), deadNodeConfYAML(t), relaySrv.URL, pkarrSrv.URL, true),
+			&deviceSeedProvider{account: accPriv, device: devPriv})
+		clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+		sdk.setWallClockForTest(clock.Now)
+
+		require.Eventually(t, func() bool {
+			return sdk.app.IrohRunning() && drv.announceActive.Load() == 1
+		}, 15*time.Second, 20*time.Millisecond)
+
+		// Default 3s real grace: first background leaves iroh and mDNS running during grace.
+		sdk.SetDeviceState(DeviceBackground, false)
+		time.Sleep(40 * time.Millisecond)
+		assert.True(t, sdk.app.IrohRunning(), "iroh must stay open inside 3s grace")
+		assert.False(t, sdk.app.LocalDiscoveryPaused())
+
+		// Simulate OS freeze inside grace: wall clock jumps 10s before real timer fires.
+		clock.Advance(10 * time.Second)
+		start := time.Now()
+		sdk.SetDeviceState(DeviceBackground, false)
+		require.Eventually(t, func() bool {
+			return !sdk.app.IrohRunning() &&
+				sdk.app.P2PConnectorPaused() &&
+				sdk.app.LocalDiscoveryPaused() &&
+				drv.announceActive.Load() == 0
+		}, 1500*time.Millisecond, 20*time.Millisecond, "background after freeze in grace must finish pause immediately")
+		assert.Less(t, time.Since(start), 2*time.Second)
+		assert.True(t, sdk.LocalDiscoveryEnabled())
+	})
+
+	t.Run("next call is foreground cancels pause reopens iroh and restarts mDNS", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		cluster := startDeviceTestCluster(t, 1)
+		relaySrv := httptest.NewServer(relayserver.New())
+		defer relaySrv.Close()
+		pkarrSrv := httptest.NewServer(dnsserver.New())
+		defer pkarrSrv.Close()
+		drv := installRecordingDiscovery(t)
+
+		_, accPriv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		_, devA, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		_, devB, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+
+		cfgA := deviceP2PConfig(t.TempDir(), cluster.nodeYAML, relaySrv.URL, pkarrSrv.URL, true)
+		cfgA.Headless = true
+		sdkA, _ := openWithProvider(t, ctx, cfgA, &deviceSeedProvider{account: accPriv, device: devA})
+		clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+		sdkA.setWallClockForTest(clock.Now)
+
+		require.Eventually(t, func() bool {
+			return sdkA.app.IrohRunning() &&
+				sdkA.P2PStatus().Global.Account.OwnEntry &&
+				drv.announceActive.Load() == 1
+		}, 15*time.Second, 20*time.Millisecond)
+
+		cfgB := deviceP2PConfig(t.TempDir(), cluster.nodeYAML, relaySrv.URL, pkarrSrv.URL, false)
+		cfgB.Headless = true
+		sdkB, _ := openWithProvider(t, ctx, cfgB, &deviceSeedProvider{account: accPriv, device: devB})
+		waitGlobalConnectedPair(t, sdkA, sdkB)
+		require.Eventually(t, func() bool {
+			return sdkB.P2PStatus().Global.Account.OwnEntry
+		}, 15*time.Second, 50*time.Millisecond)
+		// Trigger one account-record resolve on A so A holds B's relay ticket
+		// instead of waiting for the 10-minute background account cycle.
+		sdkA.app.Global().RepublishAccount()
+		require.Eventually(t, func() bool {
+			return sdkA.P2PStatus().Global.Account.Devices >= 1
+		}, 10*time.Second, 20*time.Millisecond)
+
+		// Keep coordinator peer open so a 10s foreground wake does NOT flush the node pool;
+		// closing oldIrohPeer therefore proves ReopenIroh itself closed the unpaused endpoint.
+		coordPeer, err := sdkA.PoolInternal().Get(ctx, cluster.coord.peerId)
+		require.NoError(t, err)
+		oldIrohPeer, err := sdkA.PoolInternal().Pick(ctx, sdkB.PeerId())
+		require.NoError(t, err)
+		require.False(t, oldIrohPeer.IsClosed())
+
+		startsBefore := drv.announceStarts.Load()
+		sdkA.SetDeviceState(DeviceBackground, false)
+		time.Sleep(40 * time.Millisecond)
+		assert.True(t, sdkA.app.IrohRunning(), "pause must not have run inside 3s grace")
+		assert.False(t, sdkA.app.LocalDiscoveryPaused())
+
+		// Simulate OS freeze inside grace: wall clock jumps 10s, next call is foreground.
+		clock.Advance(10 * time.Second)
+		sdkA.SetDeviceState(DeviceForeground, false)
+
+		require.Eventually(t, func() bool {
+			return oldIrohPeer.IsClosed() &&
+				sdkA.app.IrohRunning() &&
+				!sdkA.app.P2PConnectorPaused() &&
+				!sdkA.app.LocalDiscoveryPaused() &&
+				drv.announceStarts.Load() > startsBefore &&
+				drv.announceActive.Load() == 1
+		}, 5*time.Second, 20*time.Millisecond, "foreground after freeze in grace must reopen unpaused iroh and restart mDNS")
+		assert.False(t, coordPeer.IsClosed(), "node pool must not flush at 10s while coordinator is open")
+		assert.True(t, sdkA.LocalDiscoveryEnabled())
+
+		// Fresh iroh endpoint reconnects to B cleanly.
+		waitGlobalConnectedPair(t, sdkA, sdkB)
+	})
+}
+
+func TestSetDeviceState_QuickFlipsAndCloseWithIroh(t *testing.T) {
+	before := goroutineIds()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	relaySrv := httptest.NewServer(relayserver.New())
+	defer relaySrv.Close()
+	pkarrSrv := httptest.NewServer(dnsserver.New())
+	defer pkarrSrv.Close()
+	_ = installRecordingDiscovery(t)
+
+	_, accPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	_, devPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	sdk, closeSDK := openWithProvider(t, ctx,
+		deviceP2PConfig(t.TempDir(), deadNodeConfYAML(t), relaySrv.URL, pkarrSrv.URL, true),
+		&deviceSeedProvider{account: accPriv, device: devPriv})
+	clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+	sdk.setWallClockForTest(clock.Now)
+	sdk.setBackgroundGraceForTest(20 * time.Millisecond)
+
+	require.Eventually(t, sdk.app.IrohRunning, 15*time.Second, 20*time.Millisecond)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		worker := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for step := 0; ; step++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				switch (step + worker) % 4 {
+				case 0:
+					sdk.SetDeviceState(DeviceBackground, false)
+				case 1:
+					clock.Advance(4 * time.Second)
+					sdk.SetDeviceState(DeviceBackground, false)
+				case 2:
+					clock.Advance(4 * time.Second)
+					sdk.SetDeviceState(DeviceForeground, false)
+				case 3:
+					sdk.SetDeviceState(DeviceForeground, true)
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}()
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	closed := goErr(closeSDK)
+	require.NoError(t, recvBefore(t, closed, inFlightCloseBound, "Close during iroh quick flips"))
+	close(stop)
+
+	workersDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(workersDone)
+	}()
+	recvBefore(t, workersDone, closeBound, "quick-flip workers")
+
+	sdk.SetDeviceState(DeviceBackground, true)
+	sdk.SetDeviceState(DeviceForeground, true)
+
+	relaySrv.Close()
+	pkarrSrv.Close()
+	var left []string
+	if !assert.Eventually(t, func() bool {
+		left = slices.Concat(
+			goroutinesSince(before, "github.com/anyproto/any-sync"),
+			goroutinesSince(before, "github.com/tmc/go-iroh"),
+		)
+		return len(left) == 0
+	}, 20*time.Second, 100*time.Millisecond) {
+		t.Logf("goroutines left after Close:\n%s", strings.Join(left, "\n\n"))
+	}
 }
 
 func TestSetDeviceState_ConcurrentRacesAndClose(t *testing.T) {

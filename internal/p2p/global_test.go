@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/go-iroh/endpointticket"
 	"github.com/tmc/go-iroh/netaddr"
@@ -219,7 +220,7 @@ func (f *fakeGlobalPool) Pick(ctx context.Context, id string) (peer.Peer, error)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	if ok {
+	if ok && !p.IsClosed() {
 		return p, nil
 	}
 	return nil, errors.New("not connected")
@@ -1216,4 +1217,99 @@ func TestConnectorDemandOnAStoppedLayer(t *testing.T) {
 	require.Empty(t, id)
 	require.Less(t, time.Since(start), time.Second, "closed")
 	require.Empty(t, fx.g.conn.demands)
+}
+
+func TestConnectorPauseCancelsInflightAndResumesCleanly(t *testing.T) {
+	fx := newGlobalFixture(t, config.GlobalP2P{
+		MaxConnections:    2,
+		MaxDialsPerMinute: 10,
+		DialTimeout:       5 * time.Second,
+	})
+	other := newTestPeer(t, "other")
+	kv := newFakeKV(fx.self, fx.clock)
+	kv.put(other, other.ticket, fx.now)
+	sp := &fakeSpace{kv: kv, canWrite: true, members: map[string]bool{fx.self.identity: true, other.identity: true}}
+
+	dialStarted := make(chan struct{}, 1)
+	dialCanceled := make(chan struct{}, 1)
+	var allowDial atomic.Bool
+	fx.pool.dialFn = func(ctx context.Context, id string) (peer.Peer, error) {
+		if !allowDial.Load() {
+			select {
+			case dialStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			select {
+			case dialCanceled <- struct{}{}:
+			default:
+			}
+			return nil, ctx.Err()
+		}
+		return irohPeer(id), nil
+	}
+
+	fx.run(t)
+	fx.g.SpaceLoaded("s1", sp)
+
+	select {
+	case <-dialStarted:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "initial cover dial did not start")
+	}
+
+	// Pause cancels the in-flight dial without punishing StatusBook failures.
+	fx.g.PauseConnector()
+	assert.True(t, fx.g.ConnectorPaused())
+	select {
+	case <-dialCanceled:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "PauseConnector did not cancel in-flight dial")
+	}
+
+	// Demands answer empty while paused and cover does not dial.
+	dialsAfterPause := fx.pool.dialCount()
+	id, connected := fx.g.ConnectOne(demandCtx(t), "s1", "", nil)
+	assert.Empty(t, id)
+	assert.False(t, connected)
+	time.Sleep(80 * time.Millisecond)
+	assert.Equal(t, dialsAfterPause, fx.pool.dialCount())
+	rec, _ := fx.status.Get(other.peerId)
+	assert.Zero(t, rec.Failures, "pause-cancelled dial must not increment failure count")
+
+	// Seed a long backoff and a pending/live mark, then verify PauseConnector clears live/pending
+	// and WakeConnector clears transient backoff and redials immediately.
+	oldPeer := fx.connect(other.peerId)
+	fx.g.markPending("pending-peer")
+	fx.g.PauseConnector()
+	require.Eventually(t, oldPeer.IsClosed, 2*time.Second, 10*time.Millisecond)
+	assert.False(t, fx.g.connected(other.peerId))
+	assert.False(t, fx.g.connected("pending-peer"))
+
+	fx.g.conn.mu.Lock()
+	fx.g.conn.next[other.peerId] = fx.now.Add(10 * time.Minute)
+	fx.g.conn.mu.Unlock()
+
+	allowDial.Store(true)
+	fx.g.WakeConnector()
+	assert.False(t, fx.g.ConnectorPaused())
+	require.Eventually(t, func() bool {
+		return fx.g.connected(other.peerId)
+	}, 5*time.Second, 20*time.Millisecond, "WakeConnector must clear backoff and redial immediately")
+
+	// A space loaded while the iroh ticket is empty publishes once NotifyTicketReady fires.
+	fx.ep.setTicket("")
+	kv2 := newFakeKV(fx.self, fx.clock)
+	sp2 := &fakeSpace{kv: kv2, canWrite: true, members: map[string]bool{fx.self.identity: true}}
+	fx.g.SpaceLoaded("s2", sp2)
+	require.Eventually(t, fx.g.needPublish.Load, 3*time.Second, 10*time.Millisecond)
+	assert.Zero(t, kv2.setCount())
+
+	fx.ep.mu.Lock()
+	fx.ep.ticket = fx.self.ticket
+	fx.ep.mu.Unlock()
+	fx.g.NotifyTicketReady()
+	require.Eventually(t, func() bool {
+		return kv2.setCount() == 1
+	}, 3*time.Second, 10*time.Millisecond, "NotifyTicketReady must publish space loaded while ticket was empty")
 }

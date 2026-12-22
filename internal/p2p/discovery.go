@@ -86,8 +86,11 @@ type Discovery struct {
 
 	// enabled is the local-discovery switch (config p2p.localDiscovery,
 	// SetEnabled). Read by probe on every cycle; off reads as
-	// PossibilityDisabled.
-	enabled atomic.Bool
+	// PossibilityDisabled. paused is the separate background-lifecycle
+	// pause switch, leaving the user's setting untouched.
+	enabled    atomic.Bool
+	paused     atomic.Bool
+	restartGen atomic.Uint64
 
 	// timing knobs — the constants above, overridable in tests.
 	resweepEvery time.Duration
@@ -161,11 +164,7 @@ func (d *Discovery) Close(_ context.Context) error {
 		return nil
 	}
 	d.cancel()
-	done := make(chan struct{})
-	go func() { d.wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(closeTimeout):
+	if !waitGroupTimeout(&d.wg, closeTimeout) {
 		log.Warn("discovery close timed out waiting for driver goroutines")
 	}
 	return nil
@@ -183,6 +182,11 @@ func (d *Discovery) Possibility() sdkp2p.Possibility {
 // config, since discovery never runs then whatever the switch says.
 func (d *Discovery) Enabled() bool { return d.cfg.IsEnabled() && d.enabled.Load() }
 
+// Paused reports whether mDNS is paused for device background state.
+func (d *Discovery) Paused() bool { return d != nil && d.paused.Load() }
+
+func (d *Discovery) active() bool { return d.enabled.Load() && !d.paused.Load() }
+
 // SetEnabled switches mDNS announce and browse on or off at runtime
 // (SDK.SetLocalDiscoveryEnabled has the contract). Off ends a live
 // session at once and keeps the supervisor from starting another; on
@@ -193,6 +197,35 @@ func (d *Discovery) SetEnabled(enabled bool) {
 		return
 	}
 	d.nudge()
+}
+
+// SetPaused pauses or resumes mDNS for device background state without
+// changing the user's local-discovery setting.
+func (d *Discovery) SetPaused(paused bool) {
+	if d == nil {
+		return
+	}
+	if d.paused.Swap(paused) == paused {
+		return
+	}
+	d.nudge()
+	if !paused && d.Enabled() {
+		d.emit(discoveryEvent{resweep: true})
+	}
+}
+
+// RestartSession clears any pause and forces a running session to close
+// its sockets and start a fresh one without waiting for retry backoff.
+func (d *Discovery) RestartSession() {
+	if d == nil {
+		return
+	}
+	d.paused.Store(false)
+	d.restartGen.Add(1)
+	d.nudge()
+	if d.Enabled() {
+		d.emit(discoveryEvent{resweep: true})
+	}
 }
 
 // nudge wakes the supervisor to re-probe now rather than at its next
@@ -239,15 +272,19 @@ func (d *Discovery) setPossibility(p sdkp2p.Possibility) {
 func (d *Discovery) superviseLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		p := d.probe(ctx)
-		// The switch is re-read after the probe: a flip in between must
-		// neither publish Possible nor start a session; its nudge is
-		// consumed by backOff.
-		if !d.enabled.Load() {
+		// Re-read after the probe: a flip in between must neither
+		// publish Possible nor start a session; its nudge is consumed
+		// by backOff.
+		if !d.active() {
 			p = sdkp2p.PossibilityDisabled
 		}
 		d.setPossibility(p)
+		restarted := false
 		if p == sdkp2p.PossibilityPossible {
-			d.runSession(ctx)
+			restarted = d.runSession(ctx)
+		}
+		if restarted && d.active() {
+			continue
 		}
 		if !d.backOff(ctx) {
 			return
@@ -274,20 +311,21 @@ func (d *Discovery) backOff(ctx context.Context) bool {
 
 // runSession runs one announce+browse pair under a child context and
 // blocks until it ends: driver death, interface-set change (watcher
-// cancels for a clean restart), the switch turning off, or component
-// close.
-func (d *Discovery) runSession(ctx context.Context) {
+// cancels for a clean restart), the switch turning off, pause/restart,
+// or component close. Reports whether a restart was requested.
+func (d *Discovery) runSession(ctx context.Context) bool {
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	sessionGen := d.restartGen.Load()
 	fingerprint := interfaceFingerprint()
 	var swg sync.WaitGroup
 	swg.Add(2)
 	go func() {
 		defer swg.Done()
 		defer cancel() // announce died → end the session
-		if !d.enabled.Load() {
-			return // switched off since the supervisor's check: no multicast
+		if !d.active() {
+			return // switched off or paused since the supervisor's check: no multicast
 		}
 		if err := d.driver.Announce(sctx, sdkp2p.Announcement{
 			PeerId:      d.peerId,
@@ -300,6 +338,9 @@ func (d *Discovery) runSession(ctx context.Context) {
 	go func() {
 		defer swg.Done()
 		defer cancel() // browse died → end the session
+		if !d.active() {
+			return
+		}
 		if err := d.driver.Browse(sctx, d.serviceType, d.onFound, d.onLost); err != nil && sctx.Err() == nil {
 			log.Warn("discovery browse", zap.Error(err))
 		}
@@ -309,17 +350,19 @@ func (d *Discovery) runSession(ctx context.Context) {
 	defer ticker.Stop()
 	endSession := func() {
 		cancel()
-		swg.Wait()
+		if !waitGroupTimeout(&swg, closeTimeout) {
+			log.Warn("discovery session end timed out waiting for driver goroutines")
+		}
 	}
-	// ended ends the live session once the switch is off and records
-	// Disabled at once (the supervisor only re-probes between sessions,
-	// after its backoff). The platform probe is not re-read here: one
-	// flaky answer must not kill a healthy session.
+	// ended ends the live session once inactive and records Disabled at
+	// once (the supervisor only re-probes between sessions, after its
+	// backoff). The platform probe is not re-read here: one flaky answer
+	// must not kill a healthy session.
 	ended := func() bool {
-		if d.enabled.Load() {
+		if d.active() {
 			return false
 		}
-		log.Info("local discovery switched off, ending session")
+		log.Info("local discovery inactive, ending session")
 		endSession()
 		d.setPossibility(sdkp2p.PossibilityDisabled)
 		return true
@@ -327,17 +370,22 @@ func (d *Discovery) runSession(ctx context.Context) {
 	for {
 		select {
 		case <-sctx.Done():
-			swg.Wait()
-			return
+			waitGroupTimeout(&swg, closeTimeout)
+			return d.restartGen.Load() != sessionGen
 		case <-d.refresh:
 			if ended() {
-				return
+				return false
+			}
+			if d.restartGen.Load() != sessionGen {
+				log.Info("restarting discovery session")
+				endSession()
+				return true
 			}
 		case <-ticker.C:
 			if fp := interfaceFingerprint(); fp != fingerprint {
 				log.Info("network interfaces changed, restarting discovery session")
 				endSession()
-				return
+				return false
 			}
 			d.emit(discoveryEvent{resweep: true})
 		}
@@ -356,7 +404,13 @@ func (d *Discovery) consumeLoop(ctx context.Context) {
 		case ev := <-d.events:
 			switch {
 			case ev.resweep:
+				if d.paused.Load() {
+					continue
+				}
 				for _, p := range known {
+					if d.paused.Load() {
+						break
+					}
 					d.notify(ctx, p)
 				}
 			case ev.lostPeerId != "":
@@ -367,6 +421,9 @@ func (d *Discovery) consumeLoop(ctx context.Context) {
 					continue
 				}
 				known[ev.peer.PeerId] = ev.peer
+				if d.paused.Load() {
+					continue
+				}
 				d.notify(ctx, ev.peer)
 			}
 		}
@@ -397,14 +454,14 @@ func (d *Discovery) emit(ev discoveryEvent) {
 // the switch is off; otherwise the injected platform probe if any (iOS),
 // else "is there a usable multicast interface with an IPv4 address".
 func (d *Discovery) probe(ctx context.Context) sdkp2p.Possibility {
-	if !d.enabled.Load() {
+	if !d.active() {
 		return sdkp2p.PossibilityDisabled
 	}
 	if f := sdkp2p.PossibilityProbe(); f != nil {
 		p := f(ctx, d.port)
 		// A platform probe may take seconds (iOS self-dials); a switch
-		// flipped off meanwhile must not be outvoted by its answer.
-		if !d.enabled.Load() {
+		// flipped off or paused meanwhile must not be outvoted by its answer.
+		if !d.active() {
 			return sdkp2p.PossibilityDisabled
 		}
 		return p
@@ -479,4 +536,20 @@ func interfaceFingerprint() string {
 	}
 	slices.Sort(parts)
 	return strings.Join(parts, ";")
+}
+
+func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }

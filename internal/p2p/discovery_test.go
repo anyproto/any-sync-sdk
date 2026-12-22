@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/config"
@@ -292,4 +293,56 @@ func TestDiscoveryProbeReadBetweenSessionsAndSwitchWinsOverIt(t *testing.T) {
 	awaitSession(t, drv)
 	waitFor(t, func() bool { return drv.announceCount() == 1 })
 	require.Equal(t, sdkp2p.PossibilityPossible, d.Possibility())
+}
+
+func TestDiscoveryPausePreservesUserSettingAndRestartsSession(t *testing.T) {
+	drv := newFakeDriver()
+	notifier := &recordingNotifier{}
+	d := NewDiscovery(config.P2P{}, "self", func() (int, bool) { return 4242, true }, notifier)
+	d.driver = drv
+	d.retryDelay = time.Hour
+
+	require.NoError(t, d.Run(context.Background()))
+	defer func() { require.NoError(t, d.Close(context.Background())) }()
+	awaitSession(t, drv)
+	waitFor(t, func() bool { return drv.announceCount() == 1 })
+
+	// Discover a peer before pausing so we can verify resweep on resume.
+	drv.emitFound(sdkp2p.DiscoveredPeer{PeerId: "lan-peer", Addrs: []string{"10.0.0.2:4242"}})
+	waitFor(t, func() bool { return len(notifier.seen()) == 1 })
+
+	// Pausing ends the active session and reports Disabled while keeping Enabled() true.
+	d.SetPaused(true)
+	waitFor(t, func() bool { return d.Possibility() == sdkp2p.PossibilityDisabled })
+	assert.True(t, d.Paused())
+	assert.True(t, d.Enabled(), "background pause must not change user local-discovery setting")
+
+	// Sightings while paused must not trigger handshakes.
+	drv.emitFound(sdkp2p.DiscoveredPeer{PeerId: "lan-peer", Addrs: []string{"10.0.0.2:4242"}})
+	time.Sleep(50 * time.Millisecond)
+	assert.Len(t, notifier.seen(), 1)
+
+	// Resuming cuts retryDelay short, starts a fresh session, and resweeps known peers.
+	d.SetPaused(false)
+	awaitSession(t, drv)
+	waitFor(t, func() bool { return drv.announceCount() == 2 })
+	assert.False(t, d.Paused())
+	assert.Equal(t, sdkp2p.PossibilityPossible, d.Possibility())
+	waitFor(t, func() bool { return len(notifier.seen()) >= 2 })
+
+	// RestartSession replaces a live unpaused session immediately without waiting out retryDelay.
+	d.RestartSession()
+	awaitSession(t, drv)
+	waitFor(t, func() bool { return drv.announceCount() == 3 })
+	assert.Equal(t, sdkp2p.PossibilityPossible, d.Possibility())
+
+	// If the user disables discovery while paused, resuming must keep it disabled.
+	d.SetPaused(true)
+	waitFor(t, func() bool { return d.Possibility() == sdkp2p.PossibilityDisabled })
+	d.SetEnabled(false)
+	assert.False(t, d.Enabled())
+	d.SetPaused(false)
+	time.Sleep(80 * time.Millisecond)
+	assert.Equal(t, 3, drv.announceCount(), "resuming must not start discovery when user disabled it")
+	assert.Equal(t, sdkp2p.PossibilityDisabled, d.Possibility())
 }

@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -178,8 +179,9 @@ type Global struct {
 	// transport's accept goroutines, so it is an atomic pointer.
 	acct atomic.Pointer[accountLayer]
 
-	tasks chan task
-	conn  *connector
+	tasks       chan task
+	conn        *connector
+	needPublish atomic.Bool
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -309,6 +311,50 @@ func (g *Global) Close(_ context.Context) error {
 // file only a peer holds; the cover alone decides what stays connected.
 func (g *Global) ConnectOne(ctx context.Context, spaceId, prefer string, skip []string) (peerId string, connected bool) {
 	return g.conn.connectOne(ctx, spaceId, prefer, skip)
+}
+
+// PauseConnector stops global connector dials, cancels any dial in
+// flight, and clears tracked live/pending connections before iroh closes.
+func (g *Global) PauseConnector() {
+	if g == nil {
+		return
+	}
+	g.conn.setPaused(true)
+	g.resetLive()
+}
+
+// WakeConnector unpauses the global connector, clears transient retry
+// timers, and triggers a publish if a space missed one while closed.
+func (g *Global) WakeConnector() {
+	if g == nil {
+		return
+	}
+	g.conn.setPaused(false)
+	if g.ep != nil && g.ep.Ticket() != "" && g.needPublish.Swap(false) {
+		g.enqueue(task{kind: taskPublish})
+	}
+}
+
+// ResetLive clears tracked live and pending global connections and
+// closes old live peers asynchronously before an iroh reopen.
+func (g *Global) ResetLive() {
+	if g == nil {
+		return
+	}
+	g.resetLive()
+}
+
+// NotifyTicketReady publishes any space that missed a publish while the
+// iroh endpoint had no ticket.
+func (g *Global) NotifyTicketReady() {
+	if g != nil && g.needPublish.Swap(false) {
+		g.enqueue(task{kind: taskPublish})
+	}
+}
+
+// ConnectorPaused reports whether the global connector is background-paused.
+func (g *Global) ConnectorPaused() bool {
+	return g != nil && g.conn.paused.Load()
 }
 
 // SpaceLoaded registers a loaded space: its records are read, its
@@ -493,9 +539,13 @@ func (g *Global) forSpaces(spaceId string, fn func(spaceId string)) {
 // or the row is older than heartbeatStaleAfter. Readers can't write
 // rows and stay dial-only.
 func (g *Global) publish(spaceId string) {
-	ticket := g.ep.Ticket()
 	sp := g.space(spaceId)
-	if ticket == "" || sp == nil || !g.advertised(spaceId) || !sp.kv.CanWrite() {
+	if sp == nil || !g.advertised(spaceId) || !sp.kv.CanWrite() {
+		return
+	}
+	ticket := g.ep.Ticket()
+	if ticket == "" {
+		g.needPublish.Store(true)
 		return
 	}
 	ctx, cancel := context.WithTimeout(g.runCtx, opTimeout)
@@ -830,7 +880,7 @@ func (g *Global) pickIroh(peerId string) peer.Peer {
 		ctx = context.Background()
 	}
 	p, err := PickLive(ctx, g.pool, peerId)
-	if err != nil || !strings.HasPrefix(peer.CtxPeerAddr(p.Context()), transport.Iroh+"://") {
+	if err != nil || p.IsClosed() || !strings.HasPrefix(peer.CtxPeerAddr(p.Context()), transport.Iroh+"://") {
 		return nil
 	}
 	return p
@@ -866,6 +916,17 @@ func (g *Global) addLive(p peer.Peer) {
 		}
 		g.liveMu.Unlock()
 	}()
+}
+
+func (g *Global) resetLive() {
+	g.liveMu.Lock()
+	peers := slices.Collect(maps.Values(g.live))
+	clear(g.live)
+	clear(g.pending)
+	g.liveMu.Unlock()
+	for _, p := range peers {
+		go func(pr peer.Peer) { _ = pr.Close() }(p)
+	}
 }
 
 // markPending records a peer the handshake filter just admitted, so it

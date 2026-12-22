@@ -72,6 +72,9 @@ type connector struct {
 	demands        []*demand
 	wake           chan struct{}
 	power          atomic.Int32
+	paused         atomic.Bool
+	dialMu         sync.Mutex
+	dialCancel     context.CancelFunc
 }
 
 // demand is a caller waiting for one more live peer of a space: a file
@@ -112,6 +115,28 @@ func (c *connector) reactivate(peerId string) {
 	c.mu.Lock()
 	delete(c.next, peerId)
 	c.mu.Unlock()
+	c.wakeUp()
+}
+
+func (c *connector) isPaused() bool {
+	return c.paused.Load() || sdkp2p.PowerHint(c.power.Load()) == sdkp2p.PowerLow
+}
+
+func (c *connector) setPaused(paused bool) {
+	if paused {
+		c.paused.Store(true)
+		c.dialMu.Lock()
+		if c.dialCancel != nil {
+			c.dialCancel()
+		}
+		c.dialMu.Unlock()
+		c.wakeUp()
+		return
+	}
+	c.mu.Lock()
+	clear(c.next)
+	c.mu.Unlock()
+	c.paused.Store(false)
 	c.wakeUp()
 }
 
@@ -161,7 +186,7 @@ func (c *connector) step(ctx context.Context) time.Duration {
 
 // cover plans the space cover once and dials at most one peer for it.
 func (c *connector) cover(ctx context.Context) time.Duration {
-	if sdkp2p.PowerHint(c.power.Load()) == sdkp2p.PowerLow {
+	if c.isPaused() {
 		return idleCheck
 	}
 	g := c.g
@@ -284,7 +309,7 @@ func (c *connector) serveDemands(ctx context.Context) (wait time.Duration, diale
 			c.answer(d, demandResult{peerId: live, connected: true})
 			continue
 		case target == "",
-			sdkp2p.PowerHint(c.power.Load()) == sdkp2p.PowerLow,
+			c.isPaused(),
 			g.liveCount() >= demandCeiling(g.cfg):
 			c.answer(d, demandResult{})
 			continue
@@ -526,6 +551,9 @@ func (c *connector) forget(peerId string) {
 // dialed connection is usable, before the wait that tells a refusal
 // from a connection. Reports whether the peer is connected.
 func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, onLive func()) bool {
+	if c.isPaused() {
+		return false
+	}
 	g := c.g
 	now := g.now()
 	// the plan is stale by now if the peer connected to us in between:
@@ -542,8 +570,22 @@ func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, 
 	c.mu.Unlock()
 
 	dctx, cancel := context.WithTimeout(peerservice.CtxWithGlobalDial(ctx), g.cfg.DialTimeout)
+	c.dialMu.Lock()
+	if c.isPaused() {
+		c.dialMu.Unlock()
+		cancel()
+		return false
+	}
+	c.dialCancel = cancel
+	c.dialMu.Unlock()
 	p, err := g.dialer.Dial(dctx, peerId)
+	c.dialMu.Lock()
+	c.dialCancel = nil
+	c.dialMu.Unlock()
 	cancel()
+	if err != nil && (c.paused.Load() || ctx.Err() != nil) {
+		return false
+	}
 	if errors.Is(err, peerservice.ErrAddrsNotFound) {
 		// The addr book handed the peer to the LAN or dropped its ticket
 		// between planning and dialing. Not evidence about the peer —
@@ -554,6 +596,10 @@ func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, 
 		return false
 	}
 	if err == nil {
+		if c.paused.Load() {
+			_ = p.Close()
+			return false
+		}
 		p.SetTTL(ttl)
 		if err = g.pool.AddPeer(ctx, p); err != nil {
 			_ = p.Close()
@@ -571,6 +617,9 @@ func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, 
 			case <-ctx.Done():
 			}
 		}
+	}
+	if err != nil && (c.paused.Load() || ctx.Err() != nil) {
+		return false
 	}
 	ok := err == nil
 	g.status.Attempt(peerId, ok)

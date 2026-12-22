@@ -468,6 +468,10 @@ const nodeStreamTag = "anysyncx/node-stream"
 // "healthy" by a LAN stream while every node is unreachable.
 const p2pStreamTag = "anysyncx/p2p-stream"
 
+// nodePeerTagPrefix prefixes the per-node tag attached to every outbound
+// stream opened to a sync node.
+const nodePeerTagPrefix = "anysyncx/node:"
+
 // peerKinds is the slice of the p2p peer store the stream handler
 // needs to tell a global-only peer from a node or LAN peer.
 type peerKinds interface {
@@ -495,10 +499,19 @@ type streamHandler struct {
 	startedAt time.Time
 	// lastAuthRefresh paces reconnect-triggered receipt refreshes.
 	lastAuthRefresh atomic.Int64
-	// resyncing coalesces concurrent recovery head-syncs: every node
-	// stream (re)open triggers kickResync, but only one pass runs at a
-	// time. See kickResync.
-	resyncing atomic.Bool
+	// resyncing and resyncPending coalesce overlapping recovery
+	// head-syncs while ensuring a kick arriving during a pass runs one
+	// more pass.
+	resyncing     atomic.Bool
+	resyncPending atomic.Bool
+	resyncWait    time.Duration
+
+	stopMu      sync.Mutex
+	stopped     bool
+	stopOnce    sync.Once
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	resyncWG    sync.WaitGroup
 }
 
 // resyncDebounce lets the burst of node-stream reopens that follow a
@@ -516,7 +529,13 @@ const (
 )
 
 func newStreamHandler(sh *spaceSyncHandler) *streamHandler {
-	return &streamHandler{syncHandler: sh, startedAt: time.Now()}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &streamHandler{
+		syncHandler: sh,
+		startedAt:   time.Now(),
+		closeCtx:    ctx,
+		closeCancel: cancel,
+	}
 }
 
 func (h *streamHandler) Init(a *app.App) error {
@@ -526,6 +545,39 @@ func (h *streamHandler) Init(a *app.App) error {
 }
 
 func (h *streamHandler) Name() string { return streamhandler.CName }
+
+func (h *streamHandler) Run(_ context.Context) error { return nil }
+
+func (h *streamHandler) Close(_ context.Context) error {
+	h.stop()
+	return nil
+}
+
+func (h *streamHandler) stop() {
+	h.stopOnce.Do(func() {
+		h.stopMu.Lock()
+		h.stopped = true
+		if h.closeCancel != nil {
+			h.closeCancel()
+		}
+		h.stopMu.Unlock()
+		h.resyncWG.Wait()
+	})
+}
+
+func (h *streamHandler) baseContext() context.Context {
+	if h.closeCtx != nil {
+		return h.closeCtx
+	}
+	return context.Background()
+}
+
+func (h *streamHandler) debounce() time.Duration {
+	if h.resyncWait > 0 {
+		return h.resyncWait
+	}
+	return resyncDebounce
+}
 
 func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Stream, []string, int, error) {
 	conn, err := p.AcquireDrpcConn(ctx)
@@ -575,9 +627,9 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Strea
 	// channel to the node fleet drops and re-subscribe promptly (see
 	// hasNodeStream). Streams to local-network peers get their own tag
 	// so they never masquerade as node health.
-	tag := p2pStreamTag
+	tags := []string{p2pStreamTag}
 	if len(h.nodeConf.NodeTypes(p.Id())) > 0 {
-		tag = nodeStreamTag
+		tags = []string{nodeStreamTag, nodePeerStreamTag(p.Id())}
 		h.maybeRefreshAuth()
 	}
 	// The queue size is the per-stream write buffer: after the dial
@@ -585,7 +637,7 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (drpc.Strea
 	// overflow is silently swallowed inside the worker — no error ever
 	// reaches the caller, so this is the one drop point the park buffer
 	// cannot cover. Sized with the dial queue.
-	return objectStream, []string{tag}, outgoingQueueSize, nil
+	return objectStream, tags, outgoingQueueSize, nil
 }
 
 func (h *streamHandler) maybeRefreshAuth() {
@@ -601,27 +653,61 @@ func (h *streamHandler) maybeRefreshAuth() {
 	}
 }
 
-// kickResync schedules one recovery head-sync pass across all registered
-// spaces. Concurrent (re)opens — e.g. the three per-node streams
-// reopening after a connection reset — coalesce into a single pass via
-// the resyncing guard, and a short debounce lets that burst settle
-// first. Best-effort and fully detached from the caller: head-sync is
-// the same diff the periodic timer runs, just triggered on reconnect.
+// kickResync schedules a recovery head-sync pass across all registered
+// spaces. Bursts during the debounce window coalesce into one pass, and
+// a request arriving while a pass is running triggers one more pass once
+// it finishes.
 func (h *streamHandler) kickResync() {
+	h.resyncPending.Store(true)
 	if !h.resyncing.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
-		defer h.resyncing.Store(false)
-		time.Sleep(resyncDebounce)
+	h.stopMu.Lock()
+	if h.stopped {
+		h.stopMu.Unlock()
+		h.resyncPending.Store(false)
+		h.resyncing.Store(false)
+		return
+	}
+	baseCtx := h.baseContext()
+	h.resyncWG.Add(1)
+	h.stopMu.Unlock()
+	go h.runResync(baseCtx)
+}
+
+func (h *streamHandler) runResync(baseCtx context.Context) {
+	defer h.resyncWG.Done()
+	for {
+		timer := time.NewTimer(h.debounce())
+		select {
+		case <-baseCtx.Done():
+			timer.Stop()
+			h.resyncPending.Store(false)
+			h.resyncing.Store(false)
+			return
+		case <-timer.C:
+		}
+		h.resyncPending.Store(false)
 		for _, sp := range h.syncHandler.snapshotSpaces() {
-			ctx, cancel := context.WithTimeout(context.Background(), resyncTimeout)
+			if baseCtx.Err() != nil {
+				h.resyncPending.Store(false)
+				h.resyncing.Store(false)
+				return
+			}
+			ctx, cancel := context.WithTimeout(baseCtx, resyncTimeout)
 			if err := h.syncHandler.syncHeads(ctx, sp); err != nil {
 				streamLog.Debug("resync head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
 			}
 			cancel()
 		}
-	}()
+		if h.resyncPending.Load() {
+			continue
+		}
+		h.resyncing.Store(false)
+		if baseCtx.Err() != nil || !h.resyncPending.Load() || !h.resyncing.CompareAndSwap(false, true) {
+			return
+		}
+	}
 }
 
 // isGlobalOnly reports a peer known through space records only: not a
@@ -734,3 +820,7 @@ func (h *streamHandler) HandleMessage(ctx context.Context, peerId string, msg dr
 }
 
 func (h *streamHandler) NewReadMessage() drpc.Message { return &objectmessages.HeadUpdate{} }
+
+func nodePeerStreamTag(peerId string) string {
+	return nodePeerTagPrefix + peerId
+}

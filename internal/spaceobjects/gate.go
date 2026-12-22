@@ -999,7 +999,7 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 			if _, known := s.catalog.lookup(decoded.Dataset); !known && !obj.Controller().HasDataset(decoded.Dataset) {
 				return fmt.Errorf("drain: dataset %q still unknown for %s", decoded.Dataset, row.ChangeId)
 			}
-			_, _ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
+			_ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
 			if obj, err = s.Get(ctx, row.ObjectId); err != nil {
 				return fmt.Errorf("drain: reload %s: %w", row.ObjectId, err)
 			}
@@ -1008,7 +1008,7 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 			return claimDetachedInColl(txCtx, detColl, row.ChangeId)
 		})
 		if errors.Is(err, object.ErrClosed) {
-			_, _ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
+			_ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
 			continue
 		}
 		if err != nil {
@@ -1105,7 +1105,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 					break
 				}
 				if stale {
-					_, _ = s.cache.RemoveSame(context.Background(), objectId, obj)
+					_ = s.cache.RemoveSame(context.Background(), objectId, obj)
 					if obj, gerr = s.Get(ctx, objectId); gerr != nil {
 						if treeDeleted(gerr) {
 							for _, row := range group[subStart:] {
@@ -1120,7 +1120,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 				}
 				committed, berr := obj.ApplyClaimedBatch(ctx, sub)
 				if errors.Is(berr, object.ErrClosed) {
-					_, _ = s.cache.RemoveSame(context.Background(), objectId, obj)
+					_ = s.cache.RemoveSame(context.Background(), objectId, obj)
 					continue
 				}
 				totalCommitted += committed
@@ -1231,12 +1231,8 @@ func (s *Store) restoreCachedDeferredOwners(ctx context.Context, skip map[string
 		if _, done := skip[owner]; done {
 			continue
 		}
-		v, perr := s.cache.Pick(ctx, owner)
+		obj, perr := s.cache.Pick(ctx, owner)
 		if perr != nil {
-			continue
-		}
-		obj, ok := v.(*object.Object)
-		if !ok || obj == nil {
 			continue
 		}
 		s.restoreDeferredAfterDrain(ctx, obj, owner)

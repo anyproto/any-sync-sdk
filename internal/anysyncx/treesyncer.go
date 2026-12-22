@@ -13,6 +13,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
@@ -943,6 +944,7 @@ func isClosedStoreErr(err error) bool {
 		errors.Is(err, anystore.ErrDBIsClosed) ||
 		errors.Is(err, anystorev1.ErrDBIsClosed) ||
 		errors.Is(err, ocache.ErrClosed) ||
+		errors.Is(err, ocache2.ErrClosed) ||
 		errors.Is(err, errStorageClosed)
 }
 

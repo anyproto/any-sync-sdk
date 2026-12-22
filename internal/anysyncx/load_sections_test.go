@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/stretchr/testify/assert"
@@ -36,7 +36,7 @@ func TestLoad_PanicClosesWhatItBuilt(t *testing.T) {
 			hooks := newTestHooks(a, firstAttachment(tc.script))
 
 			_, err := a.GetSpace(ctx, sp.id)
-			require.ErrorIs(t, err, ocache.ErrLoadPanic)
+			require.ErrorIs(t, err, ocache2.ErrLoadPanic)
 			requireGone(t, a, sp.id)
 			alive, _ := hooks.aliveCounts(sp.id)
 			assert.Zero(t, alive, "an attachment of the panicked load is open")

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -162,7 +162,7 @@ func TestOpen_AttachFailureFailsCleanly(t *testing.T) {
 			if tc.built {
 				require.NotNil(t, tsp.Store())
 				_, err = tsp.Store().Get(e.ctx, tsp.IndexObjectId())
-				require.ErrorIs(t, err, ocache.ErrClosed, "the failed load closes its store")
+				require.ErrorIs(t, err, ocache2.ErrClosed, "the failed load closes its store")
 			} else {
 				assert.Nil(t, tsp.Store(), "a refused attach builds no store")
 			}
@@ -194,7 +194,7 @@ func TestOpen_CloseThenOpenAgain(t *testing.T) {
 	require.NoError(t, tsp.Close(e.ctx))
 	assert.False(t, e.loaded(tsp), "Close evicts the tech space")
 	_, err = first.Get(e.ctx, indexId)
-	require.ErrorIs(t, err, ocache.ErrClosed, "Close closes the store")
+	require.ErrorIs(t, err, ocache2.ErrClosed, "Close closes the store")
 	_, _, err = tsp.Lookup(e.ctx, "space-a")
 	require.Error(t, err, "a closed service serves no reads")
 

@@ -12,7 +12,6 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -58,12 +57,12 @@ func reindexStore(t *testing.T) (context.Context, *Store, *crdt.Controller) {
 		}
 		return crdt.MaxObjectApplySeq(c, coll, s.spaceId)
 	})
-	s.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+	s.cache = stubCache(func(_ context.Context, id string) (*object.Object, error) {
 		return nil, fmt.Errorf("unexpected load %s", id)
 	})
 	t.Cleanup(func() {
 		s.stopSweep()
-		_ = s.cache.Close()
+		_ = s.cache.Close(context.Background())
 	})
 
 	shared, err := s.SharedObjects(ctx)
@@ -266,8 +265,8 @@ func TestReindex_SweepLoadsStaleObjectsOnly(t *testing.T) {
 
 	var mu sync.Mutex
 	var loaded []string
-	s.cache.Close()
-	s.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+	s.cache.Close(context.Background())
+	s.cache = stubCache(func(_ context.Context, id string) (*object.Object, error) {
 		mu.Lock()
 		loaded = append(loaded, id)
 		mu.Unlock()
@@ -275,7 +274,7 @@ func TestReindex_SweepLoadsStaleObjectsOnly(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		s.stopSweep()
-		_ = s.cache.Close()
+		_ = s.cache.Close(context.Background())
 	})
 
 	defer swapSweepPacing(time.Millisecond)()
@@ -319,8 +318,8 @@ func TestReindex_WipeFailureAbortsRebuild(t *testing.T) {
 }
 
 // Close must not return while a rebuild is still writing: an offload
-// drops the space's collections immediately after, and a sweep that
-// outlived Close would re-create them behind it.
+// drops the space's collections immediately after, and a sweep's load
+// that outlived Close would re-create them behind it.
 func TestReindex_CloseWaitsForSweep(t *testing.T) {
 	ctx, s, _ := reindexStore(t)
 
@@ -335,16 +334,14 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 	inLoad := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	s.cache.Close()
-	s.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+	s.cache.Close(context.Background())
+	s.cache = stubCache(func(_ context.Context, id string) (*object.Object, error) {
 		once.Do(func() { close(inLoad) })
 		<-release
 		return nil, fmt.Errorf("load stub %s", id)
 	})
-	t.Cleanup(func() {
-		s.stopSweep()
-		_ = s.cache.Close()
-	})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
 
 	defer swapSweepPacing(time.Millisecond)()
 	s.StartReindexSweep()
@@ -357,20 +354,22 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 
 	stopped := make(chan struct{})
 	go func() {
+		// As Close does: the sweep stops, then the cache drains its loads.
 		s.stopSweep()
+		s.closeCache()
 		close(stopped)
 	}()
 	select {
 	case <-stopped:
-		t.Fatal("stopSweep returned while a rebuild was still in flight")
+		t.Fatal("Close returned while a rebuild was still in flight")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(release)
+	releaseLoad()
 	select {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
-		t.Fatal("stopSweep did not return after the rebuild finished")
+		t.Fatal("Close did not return after the rebuild finished")
 	}
 
 	// Documented "safe to call multiple times" — and two shutdown paths
@@ -468,8 +467,8 @@ func TestReindex_SharedSweeperSurvivesSingleStoreClose(t *testing.T) {
 	}))
 
 	loaded := make(chan string, 1)
-	_ = storeB.cache.Close()
-	storeB.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+	_ = storeB.cache.Close(context.Background())
+	storeB.cache = stubCache(func(_ context.Context, id string) (*object.Object, error) {
 		loaded <- id
 		return nil, fmt.Errorf("load stub %s", id)
 	})
@@ -628,8 +627,8 @@ func TestReindexSweep_ReleasesRebuiltObject(t *testing.T) {
 		Schema: schema.Dataset{Dynamic: true},
 	}}
 
-	_ = s.cache.Close()
-	s.cache = ocache.New(func(_ context.Context, _ string) (ocache.Object, error) {
+	_ = s.cache.Close(context.Background())
+	s.cache = stubCache(func(_ context.Context, _ string) (*object.Object, error) {
 		return &object.Object{}, nil
 	})
 
@@ -644,8 +643,8 @@ func TestReindexSweep_ReleasesRebuiltObject(t *testing.T) {
 func TestReindexSweep_SkipsReleaseForAlreadyResidentObject(t *testing.T) {
 	ctx, s, _ := reindexStore(t)
 
-	_ = s.cache.Close()
-	s.cache = ocache.New(func(_ context.Context, _ string) (ocache.Object, error) {
+	_ = s.cache.Close(context.Background())
+	s.cache = stubCache(func(_ context.Context, _ string) (*object.Object, error) {
 		return &object.Object{}, nil
 	})
 	_, err := s.Get(ctx, "resident-obj")

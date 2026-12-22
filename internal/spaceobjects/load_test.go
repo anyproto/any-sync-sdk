@@ -54,7 +54,8 @@ func (e *loadEnv) interrupt(t *testing.T, db, objectId string, at int) ltState {
 	ctx, cancel := context.WithCancel(e.ctx)
 	defer cancel()
 	e.probe.reset(at, cancel)
-	_, err := s.st.Get(ctx, objectId)
+	// The loader runs here: a cache load does not end with its caller.
+	_, err := s.st.load(ctx, objectId, loadInput{})
 	require.ErrorIs(t, err, context.Canceled)
 	e.probe.reset(0, nil)
 	mid := s.state(objectId)

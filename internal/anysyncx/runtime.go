@@ -96,7 +96,6 @@ type spaceRuntime struct {
 	sealed   bool
 
 	closeOnce sync.Once
-	closeErr  error
 }
 
 func newSpaceRuntime(a *App, id string) *spaceRuntime {
@@ -214,15 +213,17 @@ func (r *spaceRuntime) seal() (drained bool) {
 
 // Close tears the runtime down in order: calls are refused and the ones
 // inside awaited, the sync job and the commonspace close, then the
-// attachment, then the storage reference.
+// attachment, then the storage reference. The cache calls it; a close
+// error is logged and not returned, so that the exclusive section that
+// took the runtime still runs.
 func (r *spaceRuntime) Close() error {
-	r.closeOnce.Do(func() { r.closeErr = r.close(false) })
-	return r.closeErr
+	r.closeOnce.Do(func() {
+		if err := r.close(false); err != nil {
+			cacheLog.Warn("close space", zap.String("spaceId", r.id), zap.Error(err))
+		}
+	})
+	return nil
 }
-
-// TryClose refuses the cache's idle eviction: a runtime closes through
-// EvictSpace or App.Close.
-func (r *spaceRuntime) TryClose(time.Duration) (bool, error) { return false, nil }
 
 func (r *spaceRuntime) close(bounded bool) error {
 	a := r.app

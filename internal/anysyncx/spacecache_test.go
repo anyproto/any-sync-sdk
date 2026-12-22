@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,15 +22,6 @@ type stubCommonSpace struct {
 }
 
 func (stubCommonSpace) Close() error { return nil }
-
-type fakeSpace struct{ id string }
-
-func (f *fakeSpace) Id() string                           { return f.id }
-func (f *fakeSpace) Inner() commonspace.Space             { return nil }
-func (f *fakeSpace) SyncHeads(context.Context) error      { return nil }
-func (f *fakeSpace) Attachment() SpaceAttachment          { return nil }
-func (f *fakeSpace) Close() error                         { return nil }
-func (f *fakeSpace) TryClose(time.Duration) (bool, error) { return true, nil }
 
 // stubRuntime is a published runtime over a stub commonspace with ts as
 // its tree syncer, in a's tables the way a finished load leaves it.
@@ -51,17 +42,16 @@ func TestPeekSpace_NeverWaits(t *testing.T) {
 	release := make(chan struct{})
 	loading := make(chan struct{})
 	var once sync.Once
-	a := &App{}
-	a.spaceCache = ocache.New(func(ctx context.Context, id string) (ocache.Object, error) {
+	a := stubApp(&scriptedRegistry{})
+	a.spaceCache = newStubCache(t, func(ctx context.Context, id string) (*spaceRuntime, error) {
 		once.Do(func() { close(loading) })
 		select {
 		case <-release:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return &fakeSpace{id: id}, nil
-	}, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC)).(spaceCache)
-	t.Cleanup(func() { _ = a.spaceCache.Close() })
+		return stubRuntime(a, id, a.buildTreeSyncerForSpace(id)), nil
+	})
 
 	_, ok := a.PeekSpace("sp")
 	require.False(t, ok, "absent")
@@ -109,7 +99,7 @@ func TestEvictSpace_CancelsLoadInFlight(t *testing.T) {
 	loads := make(chan context.Context, 2)
 	built := make(chan *treeSyncerAdapter, 2)
 	var n atomic.Int32
-	a.spaceCache = newStubCache(t, func(ctx context.Context, id string) (ocache.Object, error) {
+	a.spaceCache = newStubCache(t, func(ctx context.Context, id string) (*spaceRuntime, error) {
 		ts := a.buildTreeSyncerForSpace(id)
 		built <- ts
 		loads <- ctx
@@ -117,8 +107,7 @@ func TestEvictSpace_CancelsLoadInFlight(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		a.registerTreeSyncer(id, ts)
-		return &fakeSpace{id: id}, nil
+		return stubRuntime(a, id, ts), nil
 	})
 
 	loadDone := make(chan error, 1)
@@ -153,7 +142,7 @@ func TestEvictSpace_ReturnsNilWhenInFlightLoadFails(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	a := &App{}
-	a.spaceCache = newStubCache(t, func(_ context.Context, _ string) (ocache.Object, error) {
+	a.spaceCache = newStubCache(t, func(_ context.Context, _ string) (*spaceRuntime, error) {
 		once.Do(func() { close(loading) })
 		<-release
 		return nil, errLoad
@@ -316,7 +305,7 @@ func TestEvictSpace_RoundCallbackReenteringGetSpaceFailsFast(t *testing.T) {
 		mu sync.Mutex
 		rt *spaceRuntime
 	)
-	a.spaceCache = newStubCache(t, func(_ context.Context, id string) (ocache.Object, error) {
+	a.spaceCache = newStubCache(t, func(_ context.Context, id string) (*spaceRuntime, error) {
 		ts := newTreeSyncer(id, a.tree.registry, func(PeerRoundOutcome) {
 			close(inRecord)
 			<-releaseRecord
@@ -395,7 +384,12 @@ func TestCloseSpaces_ClosesALoadAwaitingItsPublish(t *testing.T) {
 	a.loads = newLoadSet()
 	built := make(chan *spaceRuntime, 1)
 	release := make(chan struct{})
-	a.spaceCache = newStubCache(t, func(loadCtx context.Context, id string) (ocache.Object, error) {
+	var loads atomic.Int32
+	a.spaceCache = newStubCache(t, func(loadCtx context.Context, id string) (*spaceRuntime, error) {
+		// The Get that waited on the closed load loads again.
+		if loads.Add(1) > 1 {
+			return nil, errors.New("test: second load")
+		}
 		rt := stubRuntime(a, id, a.buildTreeSyncerForSpace(id))
 		built <- rt
 		// The load is over; the cache publishes the runtime on return.
@@ -442,10 +436,12 @@ func stubApp(reg SpaceRegistry) *App {
 
 // newStubCache is the space cache over load, owning its loads like the
 // App's.
-func newStubCache(t *testing.T, load ocache.LoadFunc) spaceCache {
+func newStubCache(t *testing.T, load func(ctx context.Context, id string) (*spaceRuntime, error)) *spaceCache {
 	t.Helper()
-	c := ocache.New(load, ocache.WithTTL(spaceLoaderTTL), ocache.WithGCPeriod(spaceLoaderGC), ocache.WithCacheOwnedLoad()).(spaceCache)
-	t.Cleanup(func() { _ = c.Close() })
+	c := ocache2.New(func(ctx context.Context, id string, _ struct{}) (*spaceRuntime, error) {
+		return load(ctx, id)
+	}, ocache2.Options{})
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
 	return c
 }
 
@@ -458,7 +454,7 @@ func stubRuntimeCache(t *testing.T, a *App, prepare func(ts *treeSyncerAdapter))
 		mu   sync.Mutex
 		last *spaceRuntime
 	)
-	a.spaceCache = newStubCache(t, func(_ context.Context, id string) (ocache.Object, error) {
+	a.spaceCache = newStubCache(t, func(_ context.Context, id string) (*spaceRuntime, error) {
 		ts := a.buildTreeSyncerForSpace(id)
 		if prepare != nil {
 			prepare(ts)

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
@@ -19,25 +19,6 @@ import (
 )
 
 var cacheLog = logger.NewNamed("anysyncx.spacecache")
-
-// Space cache TTL is disabled: once a commonspace.Space is loaded it
-// stays loaded for the SDK lifetime. Loaded spaces own only headsync
-// + syncacl + a small set of tree handles per active object — the
-// per-space memory floor is bounded and well below what auto-eviction
-// was designed to claw back. Keeping spaces resident lets headsync /
-// syncacl stay subscribed at all times so a peer that wakes up offline
-// receives ACL updates and pushed changes without anyone touching the
-// space first. Eviction also broke the inverse case: if no caller
-// referenced a space for spaceLoaderTTL after boot, periodic headsync
-// never fired at all (the per-space components only start on first
-// app.GetSpace), so an idle peer would silently fall behind.
-//
-// Passing 0 to either WithTTL or WithGCPeriod disables the ocache
-// ticker entirely (see app/ocache/ocache.go: `if c.ttl != 0 && c.gc != 0`).
-const (
-	spaceLoaderTTL = 0
-	spaceLoaderGC  = 0
-)
 
 // SpaceHandle is the handle returned by App.GetSpace. Callers operate
 // on it for the duration of a logical operation; the underlying
@@ -73,13 +54,9 @@ type bareCtx struct{ context.Context }
 // Value reports no value for any key.
 func (bareCtx) Value(any) any { return nil }
 
-// spaceCache is the ocache plus its non-blocking Peek and its per-id
-// exclusive sections.
-type spaceCache interface {
-	ocache.OCache
-	ocache.Peeker
-	ocache.Exclusive
-}
+// spaceCache holds the loaded runtimes by space id. A load takes no
+// input: what it needs is the App's.
+type spaceCache = ocache2.Cache[string, struct{}, *spaceRuntime]
 
 // SpaceSeed describes a load that can build its space's storage locally.
 type SpaceSeed struct {
@@ -123,13 +100,20 @@ func (l *loadSet) list() []string {
 // NewSpace, Init, register — so callers reach a ready Space straight
 // from Get. A load belongs to the cache: it runs under the cache's
 // context and ends when its last waiter leaves.
-func (a *App) newSpaceCache() spaceCache {
-	return ocache.New(
-		a.loadSpaceForCache,
-		ocache.WithTTL(spaceLoaderTTL),
-		ocache.WithGCPeriod(spaceLoaderGC),
-		ocache.WithCacheOwnedLoad(),
-	).(spaceCache)
+//
+// The cache has no TTL: once a commonspace.Space is loaded it stays
+// loaded for the SDK lifetime. Loaded spaces own only headsync
+// + syncacl + a small set of tree handles per active object — the
+// per-space memory floor is bounded and well below what auto-eviction
+// was designed to claw back. Keeping spaces resident lets headsync /
+// syncacl stay subscribed at all times so a peer that wakes up offline
+// receives ACL updates and pushed changes without anyone touching the
+// space first. Eviction also broke the inverse case: if no caller
+// referenced a space for the TTL after boot, periodic headsync
+// never fired at all (the per-space components only start on first
+// app.GetSpace), so an idle peer would silently fall behind.
+func (a *App) newSpaceCache() *spaceCache {
+	return ocache2.New(a.loadSpaceForCache, ocache2.Options{})
 }
 
 // admit asks the wired hooks whether spaceId may load. Nothing wired
@@ -142,13 +126,13 @@ func (a *App) admit(ctx context.Context, spaceId string) error {
 	return (*h).Admit(bareCtx{ctx}, spaceId)
 }
 
-// loadSpaceForCache is the ocache LoadFunc. Independent of "is this a
+// loadSpaceForCache is the cache's loader. Independent of "is this a
 // regular space or the tech space" — both flow through here. Admission
 // comes first: a refused load opens and pulls nothing. Missing storage
 // is pulled; a create builds it before the load (LoadSeeded). The
 // runtime is built part by part and published last; a load that fails
 // once the commonspace exists closes what it built.
-func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, error) {
+func (a *App) loadSpaceForCache(ctx context.Context, id string, _ struct{}) (*spaceRuntime, error) {
 	defer a.loads.begin(id)()
 	if err := a.admit(ctx, id); err != nil {
 		return nil, err
@@ -312,11 +296,11 @@ func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 	case r != nil:
 		return r, nil
 	}
-	v, err := a.spaceCache.Get(ctx, id)
+	rt, err := a.spaceCache.Get(ctx, id, struct{}{})
 	if err != nil {
 		return nil, err
 	}
-	return v.(SpaceHandle), nil
+	return rt, nil
 }
 
 // seededLoadRounds bounds the sections LoadSeeded tries on a space that
@@ -345,17 +329,16 @@ func (a *App) LoadSeeded(ctx context.Context, seed SpaceSeed) (h SpaceHandle, pr
 		return seed.Prepare(ctx, build)
 	}
 	for skipped, rebuilt := 0, false; ; {
-		ran, err := a.section(ctx, id, false, prepare)
+		loaded, ran, err := a.section(ctx, id, ocache2.IfAbsent, prepare)
 		prepared = prepared || ran
-		if err != nil && (ran || !errors.Is(err, ocache.ErrExists)) {
+		if err != nil {
 			return nil, prepared, err
 		}
 		if !ran {
-			// A space that closed since the section saw it loaded is
-			// tried through the section again, never through a plain
-			// load.
-			if h, ok := a.PickSpace(ctx, id); ok {
-				return h, prepared, nil
+			// A loaded space that is closing is tried through the
+			// section again, never through a plain load.
+			if !loaded.closing.Load() {
+				return loaded, prepared, nil
 			}
 			if err := ctx.Err(); err != nil {
 				return nil, prepared, err
@@ -399,34 +382,17 @@ func (a *App) WithSpaceClosed(ctx context.Context, spaceId string, fn func(ctx c
 	if a.spaceCache == nil {
 		return fn(ctx)
 	}
-	_, err := a.section(ctx, spaceId, true, fn)
+	_, _, err := a.section(ctx, spaceId, ocache2.Exclusive, fn)
 	return err
 }
 
-// section runs fn in an exclusive section of id's cache entry; take
-// closes a loaded space first, and without it a loaded space fails with
-// ocache.ErrExists. ran reports that fn ran. The close error of the
-// runtime it closed is logged.
-func (a *App) section(ctx context.Context, id string, take bool, fn func(ctx context.Context) error) (ran bool, err error) {
-	run := a.spaceCache.ExclusiveIfAbsent
-	if take {
-		run = a.spaceCache.Exclusive
-	}
-	var fnErr error
-	err = run(ctx, id, func(ctx context.Context) error {
-		ran = true
-		if fn != nil {
-			fnErr = fn(ctx)
-		}
-		return fnErr
+// section runs fn while it owns id's cache entry and leaves the entry
+// empty. Exclusive closes a loaded space first; the other modes return
+// it as loaded, and fn does not run. ran reports that fn ran.
+func (a *App) section(ctx context.Context, id string, mode ocache2.Mode, fn func(ctx context.Context) error) (loaded *spaceRuntime, ran bool, err error) {
+	return a.spaceCache.Section(ctx, id, mode, func(ctx context.Context) (*spaceRuntime, error) {
+		return nil, fn(ctx)
 	})
-	if !ran {
-		return false, err
-	}
-	if fnErr == nil && err != nil {
-		cacheLog.Warn("close space", zap.String("spaceId", id), zap.Error(err))
-	}
-	return true, fnErr
 }
 
 // errSpaceBusy reports a space that is loading, closing or held by a
@@ -451,29 +417,36 @@ func (a *App) readStorageMode(ctx context.Context, id string, wait bool, fn func
 	if a.spaceCache == nil {
 		return a.storage.read(ctx, id, fn)
 	}
+	mode := ocache2.IfIdle
+	if !wait {
+		mode = ocache2.TryIfIdle
+	}
 	for range 3 {
-		if r, _ := a.resident(id); r != nil {
-			if release, err := r.hold(ctx, false); err == nil {
-				defer release()
-				return fn(r.cs.Storage())
-			}
-		}
-		if !wait {
-			if _, state := a.spaceCache.Peek(id, false); state == ocache.PeekBusy {
+		r, _ := a.resident(id)
+		if r == nil {
+			var (
+				ran bool
+				err error
+			)
+			r, ran, err = a.section(ctx, id, mode, func(ctx context.Context) error {
+				return a.storage.read(ctx, id, fn)
+			})
+			switch {
+			case errors.Is(err, ocache2.ErrBusy):
 				return errSpaceBusy
+			case ran || err != nil:
+				return err
 			}
 		}
-		err := a.spaceCache.ExclusiveIfIdle(ctx, id, func(ctx context.Context) error {
-			return a.storage.read(ctx, id, fn)
-		})
-		if !errors.Is(err, ocache.ErrExists) {
-			return err
+		// Loaded: the runtime stays open for the read, unless it closes
+		// first.
+		if release, err := r.hold(ctx, false); err == nil {
+			defer release()
+			return fn(r.cs.Storage())
 		}
 		if !wait {
 			return errSpaceBusy
 		}
-		// A load is in flight: wait for it to end.
-		_, _ = a.spaceCache.Pick(ctx, id)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -482,8 +455,8 @@ func (a *App) readStorageMode(ctx context.Context, id string, wait bool, fn func
 }
 
 // PickSpace returns a handle only if the space is already resident in
-// the cache; it never triggers a load (ocache.Pick does not call the
-// LoadFunc). ok is false when the space is not loaded. Cheap read
+// the cache; it never triggers a load. ok is false when the space is
+// not loaded. Cheap read
 // paths such as Spaces().List must use this rather than GetSpace: a
 // commonspace.Init can block indefinitely when the responsible
 // sync-node is unreachable, and a per-row List load would hang the
@@ -499,11 +472,11 @@ func (a *App) PickSpace(ctx context.Context, id string) (SpaceHandle, bool) {
 	case r != nil:
 		return r, true
 	}
-	v, err := a.spaceCache.Pick(ctx, id)
+	rt, err := a.spaceCache.Pick(ctx, id)
 	if err != nil {
 		return nil, false
 	}
-	return v.(SpaceHandle), true
+	return rt, true
 }
 
 // PeekSpace returns the handle of a loaded space without loading or
@@ -514,11 +487,11 @@ func (a *App) PeekSpace(id string) (SpaceHandle, bool) {
 	if a.spaceCache == nil {
 		return nil, false
 	}
-	v, state := a.spaceCache.Peek(id, false)
-	if state != ocache.PeekHit {
+	rt, state := a.spaceCache.Peek(id, false)
+	if state != ocache2.Hit {
 		return nil, false
 	}
-	return v.(SpaceHandle), true
+	return rt, true
 }
 
 // SyncHeads loads the space (through the cache) and forces an immediate
@@ -538,12 +511,9 @@ func (a *App) LoadedSpaces() []SpaceHandle {
 		return nil
 	}
 	var out []SpaceHandle
-	a.spaceCache.ForEach(func(obj ocache.Object) bool {
-		if h, ok := obj.(SpaceHandle); ok {
-			out = append(out, h)
-		}
-		return true
-	})
+	for _, rt := range a.spaceCache.Snapshot() {
+		out = append(out, rt)
+	}
 	return out
 }
 
@@ -604,6 +574,22 @@ func (a *App) EvictSpace(ctx context.Context, id string) error {
 	if a.spaceCache == nil {
 		return nil
 	}
-	_, err := a.section(ctx, id, true, nil)
+	_, _, err := a.spaceCache.Section(ctx, id, ocache2.Exclusive, nil)
 	return err
+}
+
+// spaceCacheCloseRounds bounds the waits of closeSpaceCache; one wait
+// is the cache's own close timeout.
+const spaceCacheCloseRounds = 3
+
+// closeSpaceCache closes the cache and waits for its runtimes to close:
+// what the App closes next is still in use by a runtime that has not. A
+// load or a close that outlasts the rounds is left running.
+func (a *App) closeSpaceCache() {
+	for range spaceCacheCloseRounds {
+		if err := a.spaceCache.Close(context.Background()); !errors.Is(err, ocache2.ErrIncomplete) {
+			return
+		}
+	}
+	cacheLog.Warn("close: spaces still closing")
 }

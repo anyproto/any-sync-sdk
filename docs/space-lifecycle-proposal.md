@@ -259,8 +259,8 @@ load. Callers of `Get` wait and load afterwards.
   chunks and leaves the storage file as the retry marker, as a failed
   sweep does. The storage delete refuses a store something still holds.
 - **Evict**: `Exclusive(id, nil)`.
-- **Create** (derive, 1-1, the tech space): `LoadSeeded`, which is
-  `ExclusiveIfAbsent(id, prepare)` then `Get`. The section asks `Admit`
+- **Create** (derive, 1-1, the tech space): `LoadSeeded`, which is an
+  `IfAbsent` section of `prepare`, then `Get`. The section asks `Admit`
   (a tombstoned space gets no storage) and builds the storage from the
   seed when the space has none. The section cancels a pull in flight; a
   loaded space is returned as it is and the body does not run; one that
@@ -323,39 +323,47 @@ write and ownership checks, `Objects().Delete`, payload keys, `SyncHeads`,
 The tech space is a runtime with its own attachment. It loads first, is
 never evicted or offloaded, and closes last.
 
-## ocache changes (any-sync)
+## Cache (any-sync `app/ocache2`)
 
-Additive and opt-in; existing users keep today's behaviour.
+Both caches, spaces and objects, are an `ocache2.Cache[K, A, V]`: typed
+keys and values, per-key FIFO ownership, no value pinning.
 
 ```go
-// WithCacheOwnedLoad runs each load on its own goroutine under the cache's
-// context. It ends when the last waiter leaves and is cancelled by
-// Exclusive and Close. No value of a caller's context reaches the load.
-func WithCacheOwnedLoad() Option
+// Get returns the value or joins the one load of key. A load runs on a
+// goroutine of the cache, under the cache's context, with the input of
+// the Get that started it. It ends when its last waiter leaves and is
+// cancelled by an Exclusive or IfAbsent section and by Close; a Get
+// that waited on a cancelled load loads again.
+Get(ctx context.Context, key K, input A) (V, error)
 
-// Exclusive runs fn while id holds no value and cannot load. A load in
-// flight is cancelled and awaited; a loaded value is closed first.
-Exclusive(ctx context.Context, id string, fn func(ctx context.Context) error) error
-
-// ExclusiveIfAbsent is Exclusive that returns ErrExists for a loaded value.
-ExclusiveIfAbsent(ctx context.Context, id string, fn func(ctx context.Context) error) error
-
-// ExclusiveIfIdle takes id only when it has no value and no load in
-// flight, and returns ErrExists otherwise. It cancels nothing.
-ExclusiveIfIdle(ctx context.Context, id string, fn func(ctx context.Context) error) error
+// Section runs fn while it owns key; a non-zero result of fn becomes
+// the key's value. The mode says what it does with what it finds:
+//   Exclusive  cancels a load in flight and closes a loaded value
+//   IfAbsent   cancels a load in flight, returns a loaded value (fn does not run)
+//   IfIdle     waits for a load in flight, returns a loaded value
+//   TryIfIdle  IfIdle that fails with ErrBusy instead of waiting
+Section(ctx context.Context, key K, mode Mode, fn func(ctx context.Context) (V, error)) (value V, ran bool, err error)
 ```
 
-The sections reuse the entry's `closing` state: `Get` already waits on a
-closing entry and loads afterwards.
+`Peek` reads a key without waiting, `Pick` waits for a load in flight
+without starting one, `Close` cancels the loads, closes the values and
+waits for both.
 
-`ExclusiveIfIdle` is the reader's hold of an absent id: it does not cancel
-a load in flight. `Remove` waits a load out, as it does today.
+An `IfIdle` section is the reader's hold of an absent id: it does not
+cancel a load in flight.
 
 A caller's context can carry a transaction (any-store keeps it there), so
-a detached load must not inherit caller values. The space load needs none
-once create seeds storage in its section. The object cache passes its
-create payload through the context and keeps today's load until it has its
-own model.
+a load inherits no caller values: what it needs comes as its typed input.
+The space load needs none once create seeds storage in its section. The
+object load takes its creation payload and the peer its caller's context
+names, the one a missing tree is fetched from.
+
+A load does not end with the Get that started it: a caller whose context
+ended has left a load that may still be running. Whatever must not
+overlap a load closes the cache, which waits for it: `Store.Close` does.
+
+A value's `Close` error skips the body of the `Exclusive` section that
+took it, so the runtime logs its close error and returns none.
 
 `commonspace` `sync` close: `requestManager.Close` is empty and
 `syncService.Close` only closes the receive queue, so handlers outlive
@@ -411,9 +419,8 @@ Each phase ships alone and leaves the tree green.
    The storage claim and `EvictSpace` stay. Done
    when `Service` holds no per-space runtime map and defects 1–3 and 9
    have regression tests.
-3. **any-sync.** `WithCacheOwnedLoad`, `Exclusive`, `ExclusiveIfAbsent`,
-   the non-preempting hold, with tests for each entry state. Independent
-   of phases 1–2.
+3. **any-sync.** Cache-owned loads and per-id sections (`app/ocache2`),
+   with tests for each entry state. Independent of phases 1–2.
 4. **Exclusive sections.** Offload, evict, create, re-add, guest key
    rotation and storage readers move onto phase 3; the delete-driven
    offload reads the row in its section. The claim, the polling

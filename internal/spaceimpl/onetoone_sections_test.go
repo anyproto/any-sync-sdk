@@ -25,8 +25,8 @@ const (
 
 	// frameSeal waits for the calls inside a closing runtime.
 	frameSeal = "anysyncx.(*spaceRuntime).seal("
-	// fnWaitHeld waits for an entry another section holds.
-	fnWaitHeld = "ocache.(*entry).waitClose"
+	// fnTakeSection reads the ctx of a section before it takes its id.
+	fnTakeSection = "ocache2.(*Cache[...]).lockKeyHead"
 	// fnActivateRow writes an activated 1-1's row.
 	fnActivateRow = "spaceimpl.(*Service).activateOneToOneRow"
 )
@@ -180,7 +180,7 @@ func TestSections_OneToOneLoadAfterItsSectionIsNotVouched(t *testing.T) {
 
 	deleted.Store(true)
 	removed := goErr(func() error { return e.s.Delete(e.ctx, id) })
-	requireWaiting(t, "Delete's offload cancels the load", frameOffload, frameWaitPreempted)
+	requireWaiting(t, "Delete's offload cancels the load", frameOffload, frameWaitHeld)
 	release()
 
 	require.NoError(t, recv(t, removed, "Delete"))
@@ -252,7 +252,7 @@ func TestSections_ConcurrentActivationsKeepTheFirstRuntime(t *testing.T) {
 				})
 			})
 			recv(t, entered, "the held section")
-			later := newStallCtx(e.ctx, fnWaitHeld)
+			later := newStallCtx(e.ctx, fnTakeSection)
 			defer later.release()
 			second := goCall(func() (space.Space, error) { return e.s.OneToOne(later, peerId) })
 			recv(t, later.stalled, "the later activation waiting for the space")

@@ -12,7 +12,6 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -487,14 +486,14 @@ func TestDrain_PerPassMemoPreventsMidScanSplitAndUnreadyPayloadsNotRetained(t *t
 	var before, during runtime.MemStats
 	runtime.ReadMemStats(&before)
 	prevCache := st.cache
-	st.cache = ocache.New(func(ctx context.Context, id string) (ocache.Object, error) {
+	st.cache = stubCache(func(ctx context.Context, id string) (*object.Object, error) {
 		if id == probeObjId {
 			runtime.GC()
 			runtime.ReadMemStats(&during)
 		}
 		return sp.load(ctx, st, id)
 	})
-	_ = prevCache.Close()
+	_ = prevCache.Close(context.Background())
 
 	require.NoError(t, st.Drain(ctx))
 	require.NotZero(t, during.HeapAlloc)

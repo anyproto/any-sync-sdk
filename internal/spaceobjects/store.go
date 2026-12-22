@@ -31,13 +31,14 @@ import (
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
 	"github.com/anyproto/any-sync/app/logger"
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
 
@@ -145,11 +146,11 @@ type DeriveOpts struct {
 // instances for one space. Constructed once per loaded space by the
 // space-level service.
 //
-// Backed by ocache: LoadFunc builds Object + Controller + tree +
-// ColdRestore atomically; concurrent Get on the same id is
-// serialized by ocache. TTL-evicted Objects detach their synctree
-// listener via TryClose, so stale tree references can't fire
-// callbacks on a freshly-loaded peer Object.
+// Backed by the object cache: its loader builds Object + Controller +
+// tree + ColdRestore atomically, and concurrent Gets of one id share
+// the load. TTL-evicted Objects detach their synctree listener via
+// TryClose, so stale tree references can't fire callbacks on a
+// freshly-loaded peer Object.
 type Store struct {
 	closed  atomic.Bool
 	cs      commonspace.Space
@@ -230,10 +231,10 @@ type Store struct {
 	// is read-only after construction, safe to share.
 	staticSchemaHandlers map[string]*crdt.SchemaHandler
 
-	// cache is the per-space *object.Object cache. LoadFunc holds
-	// the per-id lock during build+ColdRestore, so peers waiting on
-	// the same id never see partial state.
-	cache ocache.OCache
+	// cache is the per-space *object.Object cache. A load owns its id
+	// during build+ColdRestore, so peers waiting on the same id never
+	// see partial state.
+	cache *objectCache
 
 	// released holds the ids the sync job released; the release loop
 	// closes each Object once it has gone releaseIdle without a Get.
@@ -422,23 +423,31 @@ const (
 	objectCacheGC  = 20 * time.Second
 )
 
-// loadPayloadKey is the context-key type for the optional creation
-// payload getWithPayload threads into the cache's LoadFunc. Absent →
-// the load takes the BuildTree path.
-type loadPayloadKey struct{}
+// objectCache holds the loaded Objects of one space by object id.
+type objectCache = ocache2.Cache[string, loadInput, *object.Object]
 
-// loadPayload carries a TreeStorageCreatePayload to the LoadFunc; ran
-// records that a load started under the caller's ctx.
+// loadInput is what a Get gives the load it starts. The cache runs a
+// load under its own context, so nothing of the caller's context
+// reaches the load but this.
+type loadInput struct {
+	// payload is the caller's creation payload; nil takes the
+	// BuildTree path.
+	payload *loadPayload
+	// peerId is the peer the caller's context names: a tree missing
+	// here is fetched from it.
+	peerId string
+}
+
+// loadPayload carries a TreeStorageCreatePayload to the loader; ran
+// records that a load started with it.
 type loadPayload struct {
 	payload *treestorage.TreeStorageCreatePayload
 	ran     atomic.Bool
 }
 
-// loadPayloadFromCtx is the LoadFunc's first step: it marks the
-// caller's payload as run and returns it, nil when the load carries
-// none.
-func loadPayloadFromCtx(ctx context.Context) *treestorage.TreeStorageCreatePayload {
-	lp, _ := ctx.Value(loadPayloadKey{}).(*loadPayload)
+// take is the loader's first step: it marks the payload as run and
+// returns it, nil when the load carries none.
+func (lp *loadPayload) take() *treestorage.TreeStorageCreatePayload {
 	if lp == nil {
 		return nil
 	}
@@ -451,30 +460,50 @@ func loadPayloadFromCtx(ctx context.Context) *treestorage.TreeStorageCreatePaylo
 const maxForeignRetries = 3
 
 // getWithPayload is Get for a caller that holds objectId's creation
-// payload (Create, Derive, PutTreeFromPayload). ocache runs one load
-// per id, under the first caller's ctx, and hands its outcome to every
-// caller waiting on the id: a Get that arrives while another caller's
-// load of the same id is in flight (a sync pull of a tree another peer
-// derived) gets that load's outcome, with its own payload unread. That
-// load's failure says nothing about this caller, whose payload is
-// enough on its own, so Get runs again; the failure of a load that ran
-// under this caller's ctx is returned. A closed cache and a cancelled
-// ctx end the loop.
+// payload (Create, Derive, PutTreeFromPayload). The cache runs one load
+// per id, with the input of the Get that started it, and hands its
+// outcome to every caller waiting on the id: a Get that arrives while
+// another caller's load of the same id is in flight (a sync pull of a
+// tree another peer derived) gets that load's outcome, with its own
+// payload unread. That load's failure says nothing about this caller,
+// whose payload is enough on its own, so the Get runs again; the
+// failure of a load that ran with this caller's payload is returned. A
+// closed cache and a cancelled ctx end the loop.
 func (s *Store) getWithPayload(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (*object.Object, error) {
 	for retries := 0; ; retries++ {
 		lp := &loadPayload{payload: payload}
-		obj, err := s.Get(context.WithValue(ctx, loadPayloadKey{}, lp), objectId)
-		if err == nil || lp.ran.Load() || retries == maxForeignRetries || errors.Is(err, ocache.ErrClosed) || ctx.Err() != nil {
+		obj, err := s.get(ctx, objectId, lp)
+		if err == nil || lp.ran.Load() || retries == maxForeignRetries || errors.Is(err, ocache2.ErrClosed) || ctx.Err() != nil {
 			return obj, err
 		}
 	}
 }
 
-// load is the cache's LoadFunc. The caller's payload is read first, so
-// a load under the caller's ctx is marked as run before anything can
-// fail (getWithPayload).
-func (s *Store) load(ctx context.Context, objectId string) (ocache.Object, error) {
-	return s.loadObject(ctx, objectId, loadPayloadFromCtx(ctx))
+// get returns the cached Object, or loads it with lp and the peer ctx
+// names.
+func (s *Store) get(ctx context.Context, objectId string, lp *loadPayload) (*object.Object, error) {
+	obj, state := s.cache.Peek(objectId, true)
+	if state != ocache2.Hit {
+		in := loadInput{payload: lp}
+		in.peerId, _ = peer.CtxPeerId(ctx)
+		var err error
+		if obj, err = s.cache.Get(ctx, objectId, in); err != nil {
+			return nil, err
+		}
+	}
+	s.touchReleased(objectId)
+	return obj, nil
+}
+
+// load is the cache's loader. The payload is taken first, so a load
+// with the caller's payload is marked as run before anything can fail
+// (getWithPayload).
+func (s *Store) load(ctx context.Context, objectId string, in loadInput) (*object.Object, error) {
+	payload := in.payload.take()
+	if in.peerId != "" {
+		ctx = peer.CtxWithPeerId(ctx, in.peerId)
+	}
+	return s.loadObject(ctx, objectId, payload)
 }
 
 // SystemDataset is a per-store type-less built-in: a handler
@@ -829,11 +858,7 @@ func NewStore(cfg StoreConfig) *Store {
 			s.readMat = newReadMaterializer(s)
 		}
 	}
-	s.cache = ocache.New(
-		s.load,
-		ocache.WithTTL(objectCacheTTL),
-		ocache.WithGCPeriod(objectCacheGC),
-	)
+	s.cache = ocache2.New(s.load, ocache2.Options{TTL: objectCacheTTL, GCPeriod: objectCacheGC})
 	s.passCond = sync.NewCond(&s.passStateMu)
 	s.initCollectionParents(context.Background())
 	s.drainer = newDrainer(s)
@@ -857,13 +882,26 @@ func (s *Store) Close() error {
 	}
 	derr := s.drainer.Close()
 	if s.cache != nil {
-		_ = s.cache.Close()
+		s.closeCache()
 	}
 	s.closeCollectionPasses()
 	if s.engine != nil {
 		_ = s.engine.Close()
 	}
 	return derr
+}
+
+// closeCache closes the object cache and waits for every load and
+// every Object's close to end: what the store closes next is theirs to
+// use until then.
+func (s *Store) closeCache() {
+	for {
+		err := s.cache.Close(context.Background())
+		if !errors.Is(err, ocache2.ErrIncomplete) {
+			return
+		}
+		storeLog.Warn("close: objects still closing", zap.String("spaceId", s.spaceId))
+	}
 }
 
 // Closed reports that Close has started.
@@ -1496,12 +1534,11 @@ func (s *Store) EnsureDatasetRegistered(ctx context.Context, objectId, dataset s
 	if !known {
 		return
 	}
-	v, err := s.cache.Pick(ctx, objectId)
+	obj, err := s.cache.Pick(ctx, objectId)
 	if err != nil {
 		return // not resident: the next load registers it naturally
 	}
-	obj, ok := v.(*object.Object)
-	if !ok || obj.Controller() == nil {
+	if obj.Controller() == nil {
 		return
 	}
 	if ctrl := obj.Controller(); ctrl.HasDataset(dataset) && ctrl.DatasetSchemaRev(dataset) == ds.SchemaRev {
@@ -1562,7 +1599,7 @@ func (s *Store) Allocator() *object.VersionAllocator { return s.alloc }
 // tombstones, and a deleted object's id is content-addressable so
 // it never reuses.
 func (s *Store) Drop(objectId string) {
-	_, _ = s.cache.Remove(context.Background(), objectId)
+	_, _, _ = s.cache.Section(context.Background(), objectId, ocache2.Exclusive, nil)
 }
 
 // PutTreeFromPayload binds a tree delivered by a remote peer.
@@ -1725,15 +1762,14 @@ func (s *Store) PeekLoaded(objectId string) *object.Object {
 	if s.Rebuilding(objectId) {
 		return nil
 	}
-	peeker, ok := s.cache.(ocache.Peeker)
-	if !ok {
+	if s.cache == nil {
 		return nil
 	}
-	v, state := peeker.Peek(objectId, false)
-	if state != ocache.PeekHit {
+	obj, state := s.cache.Peek(objectId, false)
+	if state != ocache2.Hit {
 		return nil
 	}
-	return v.(*object.Object)
+	return obj
 }
 
 // Rebuilding reports whether a load is rebuilding objectId's rows.
@@ -1742,17 +1778,11 @@ func (s *Store) Rebuilding(objectId string) bool {
 }
 
 // Get returns the *object.Object for objectId, lazy-loading on first
-// access via the ocache LoadFunc. Concurrent Get on the same id
-// share one load; the LoadFunc runs Controller build, tree open,
-// SetTree, and ColdRestore atomically before returning, so peers
-// never observe a partial Object.
+// access. Concurrent Gets of the same id share one load; the loader
+// runs Controller build, tree open, SetTree, and ColdRestore atomically
+// before returning, so peers never observe a partial Object.
 func (s *Store) Get(ctx context.Context, objectId string) (*object.Object, error) {
-	v, err := s.cache.Get(ctx, objectId)
-	if err != nil {
-		return nil, err
-	}
-	s.touchReleased(objectId)
-	return v.(*object.Object), nil
+	return s.get(ctx, objectId, nil)
 }
 
 // Create makes a new object on the space and returns its bound
@@ -1885,7 +1915,7 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 
 // Derive makes a deterministic object on the space. Idempotent — a
 // second Derive with the same opts.ChangePayload returns the same
-// objectId. ocache shares one load among parallel callers;
+// objectId. The cache shares one load among parallel callers;
 // getWithPayload retries one it did not run.
 //
 // A child (opts.ParentId set) that is already stored here is loaded as

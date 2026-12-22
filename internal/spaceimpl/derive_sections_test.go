@@ -171,7 +171,7 @@ func TestSections_DeriveLoadIsAdmittedByTheRow(t *testing.T) {
 	assert.True(t, rec.Derived)
 	assert.Equal(t, techspace.StatusActive, rec.RemoteStatus)
 	got := goCall(func() (space.Space, error) { return e.s.Get(e.ctx, id) })
-	requireWaiting(t, "the Get joins the load", "spaceimpl.(*Service).Get(", "ocache.(*entry).waitLoad(")
+	requireWaiting(t, "the Get joins the load", "spaceimpl.(*Service).Get(", "ocache2.(*Cache[...]).waitFlight(")
 	release()
 
 	r := recv(t, derived, "Derive")

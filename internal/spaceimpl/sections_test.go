@@ -26,10 +26,11 @@ const (
 	frameOffload   = "spaceimpl.(*Service).offload("
 	frameStoreFor  = "spaceimpl.(*Service).StoreFor("
 	frameLoad      = "spaceimpl.(*Service).load("
-	// frameWaitHeld waits for an entry a section holds.
-	frameWaitHeld = "ocache.(*entry).waitClose("
-	// frameWaitPreempted waits for a load a section cancelled.
-	frameWaitPreempted = "ocache.(*oCache).awaitPreempted("
+	// frameWaitHeld is a section waiting for its id: a section holds
+	// it, or the load it cancelled has not ended.
+	frameWaitHeld = "ocache2.(*Cache[...]).waitTicketHead("
+	// frameGetWaitHeld is a Get waiting for an id a section holds.
+	frameGetWaitHeld = "ocache2.(*Cache[...]).getSlow("
 )
 
 // OneToOne right after the delete of the same 1-1 waits for an offload
@@ -137,7 +138,7 @@ func TestSections_OffloadBehindAOneToOneReAddKeepsIt(t *testing.T) {
 	readded := goCall(func() (space.Space, error) { return e.s.OneToOne(e.ctx, peerId) })
 	recv(t, gate.preempted, "OneToOne cancels the load")
 	offloaded := goErr(func() error { return e.s.OffloadDeleted(e.ctx, id) })
-	requireWaiting(t, "the offload waits behind OneToOne", frameOffload, frameWaitPreempted)
+	requireWaiting(t, "the offload waits behind OneToOne", frameOffload, frameWaitHeld)
 	gate.release()
 
 	r := recv(t, readded, "OneToOne")
@@ -321,7 +322,7 @@ func TestSections_LoadDuringTheOffloadWaitsThenIsRefused(t *testing.T) {
 	offloaded := goErr(func() error { return e.s.OffloadDeleted(e.ctx, f.id) })
 	recv(t, sweep.entered, "the offload's sweep")
 	loaded := goCall(func() (any, error) { return e.s.StoreFor(e.ctx, f.id) })
-	requireWaiting(t, "StoreFor waits for the offload's section", frameStoreFor, frameWaitHeld)
+	requireWaiting(t, "StoreFor waits for the offload's section", frameStoreFor, frameGetWaitHeld)
 	sweep.release()
 
 	require.NoError(t, recv(t, offloaded, "the offload"))

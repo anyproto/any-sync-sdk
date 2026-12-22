@@ -9,16 +9,17 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// payloadStore is a Store whose cache runs load for every object load
-// and hands back one prebuilt object on success.
-func payloadStore(t *testing.T, load func(ctx context.Context) error) (*Store, *object.Object) {
+// payloadStore is a Store whose cache runs load, with the load's input,
+// for every object load and hands back one prebuilt object on success.
+func payloadStore(t *testing.T, load func(in loadInput) error) (*Store, *object.Object) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, t.TempDir()+"/test.db", nil)
 	require.NoError(t, err)
@@ -31,13 +32,13 @@ func payloadStore(t *testing.T, load func(ctx context.Context) error) (*Store, *
 			return &closableStubTree{stubTree{id: "obj"}}, nil
 		})
 	require.NoError(t, err)
-	_ = store.cache.Close()
-	store.cache = ocache.New(func(ctx context.Context, _ string) (ocache.Object, error) {
-		if err := load(ctx); err != nil {
+	_ = store.cache.Close(context.Background())
+	store.cache = ocache2.New(func(_ context.Context, _ string, in loadInput) (*object.Object, error) {
+		if err := load(in); err != nil {
 			return nil, err
 		}
 		return obj, nil
-	})
+	}, ocache2.Options{})
 	return store, obj
 }
 
@@ -79,14 +80,14 @@ func TestGetWithPayload(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			loads := 0
-			store, want := payloadStore(t, func(ctx context.Context) error {
+			store, want := payloadStore(t, func(in loadInput) error {
 				loads++
 				var l scriptedLoad
 				if loads <= len(tc.loads) {
 					l = tc.loads[loads-1]
 				}
 				if !l.foreign {
-					require.NotNil(t, loadPayloadFromCtx(ctx))
+					assert.NotNil(t, in.payload.take())
 				}
 				return l.err
 			})
@@ -102,22 +103,23 @@ func TestGetWithPayload(t *testing.T) {
 	}
 }
 
-// A ctx cancelled while a foreign load fails ends the loop.
+// A ctx cancelled while a foreign load fails ends the loop with the
+// ctx's error.
 func TestGetWithPayload_CancelledCtx(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	loads := 0
-	store, _ := payloadStore(t, func(context.Context) error {
+	store, _ := payloadStore(t, func(loadInput) error {
 		loads++
 		cancel()
 		return errForeign
 	})
 	_, err := store.getWithPayload(ctx, "obj", &treestorage.TreeStorageCreatePayload{})
-	require.ErrorIs(t, err, errForeign)
+	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, loads)
 }
 
-// The cache's LoadFunc marks the payload as run before its first step
+// The cache's loader marks the payload as run before its first step
 // can fail: an own load that fails at once (a store without a space) is
 // not taken for another caller's.
 func TestLoad_MarksPayloadFirst(t *testing.T) {
@@ -128,29 +130,20 @@ func TestLoad_MarksPayloadFirst(t *testing.T) {
 	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
 	lp := &loadPayload{payload: &treestorage.TreeStorageCreatePayload{}}
-	_, err = store.load(context.WithValue(ctx, loadPayloadKey{}, lp), "obj")
+	_, err = store.load(ctx, "obj", loadInput{payload: lp})
 	require.ErrorIs(t, err, errNoSpace)
 	require.True(t, lp.ran.Load())
 }
 
-// countingCache counts the Gets a cache answers.
-type countingCache struct {
-	ocache.OCache
-	gets int
-}
-
-func (c *countingCache) Get(ctx context.Context, id string) (ocache.Object, error) {
-	c.gets++
-	return c.OCache.Get(ctx, id)
-}
-
-// A closed cache answers without a load; the caller does not ask again.
+// A closed cache answers without a load.
 func TestGetWithPayload_ClosedCache(t *testing.T) {
-	store, _ := payloadStore(t, func(context.Context) error { return nil })
-	require.NoError(t, store.cache.Close())
-	cache := &countingCache{OCache: store.cache}
-	store.cache = cache
+	loads := 0
+	store, _ := payloadStore(t, func(loadInput) error {
+		loads++
+		return nil
+	})
+	require.NoError(t, store.cache.Close(context.Background()))
 	_, err := store.getWithPayload(context.Background(), "obj", &treestorage.TreeStorageCreatePayload{})
-	require.ErrorIs(t, err, ocache.ErrClosed)
-	require.Equal(t, 1, cache.gets)
+	require.ErrorIs(t, err, ocache2.ErrClosed)
+	require.Zero(t, loads)
 }

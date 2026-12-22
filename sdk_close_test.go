@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/auth"
@@ -86,11 +86,11 @@ func TestClose_ClosesLoadedSpaceStores(t *testing.T) {
 	require.NoError(t, sdk.Close())
 
 	_, err = store.Get(ctx, sp.SpaceIndexObjectId())
-	require.ErrorIs(t, err, ocache.ErrClosed, "Close must close a loaded space's store")
+	require.ErrorIs(t, err, ocache2.ErrClosed, "Close must close a loaded space's store")
 	_, err = sdk.spaces.StoreFor(ctx, sp.Id())
-	require.ErrorIs(t, err, ocache.ErrClosed, "a late StoreFor must not load the space again")
+	require.ErrorIs(t, err, ocache2.ErrClosed, "a late StoreFor must not load the space again")
 	_, err = sdk.spaces.StoreFor(ctx, "space-first-seen-after-close")
-	require.ErrorIs(t, err, ocache.ErrClosed, "a space first touched after Close does not load")
+	require.ErrorIs(t, err, ocache2.ErrClosed, "a space first touched after Close does not load")
 }
 
 // openFilesUnder lists this process's open files below dir. Only Linux

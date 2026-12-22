@@ -12,7 +12,6 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
@@ -51,10 +50,10 @@ func purgeStore(t *testing.T) (context.Context, *Store) {
 		}
 		return crdt.MaxObjectApplySeq(c, coll, s.spaceId)
 	})
-	s.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+	s.cache = stubCache(func(_ context.Context, id string) (*object.Object, error) {
 		return nil, fmt.Errorf("unexpected load %s", id)
 	})
-	t.Cleanup(func() { _ = s.cache.Close() })
+	t.Cleanup(func() { _ = s.cache.Close(context.Background()) })
 	return ctx, s
 }
 
@@ -346,8 +345,8 @@ func TestDeleteTree_PurgesATreeDeletedAlready(t *testing.T) {
 	t.Run("load refused", func(t *testing.T) {
 		ctx, s := purgeStore(t)
 		writeObjectRow(t, ctx, s, "o1")
-		_ = s.cache.Close()
-		s.cache = ocache.New(func(context.Context, string) (ocache.Object, error) {
+		_ = s.cache.Close(context.Background())
+		s.cache = stubCache(func(context.Context, string) (*object.Object, error) {
 			return nil, fmt.Errorf("load: %w", spacestorage.ErrTreeStorageAlreadyDeleted)
 		})
 		require.NoError(t, s.DeleteTree(ctx, "o1"))
@@ -363,8 +362,8 @@ func TestDeleteTree_PurgesATreeDeletedAlready(t *testing.T) {
 				return &deletedStubTree{closableStubTree{stubTree{id: "o1"}}}, nil
 			})
 		require.NoError(t, err)
-		_ = s.cache.Close()
-		s.cache = ocache.New(func(context.Context, string) (ocache.Object, error) { return obj, nil })
+		_ = s.cache.Close(context.Background())
+		s.cache = stubCache(func(context.Context, string) (*object.Object, error) { return obj, nil })
 		require.NoError(t, s.DeleteTree(ctx, "o1"))
 		assert.False(t, objectRowExists(t, ctx, s, "o1"))
 	})

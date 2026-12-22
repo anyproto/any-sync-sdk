@@ -179,9 +179,10 @@ type Global struct {
 	// transport's accept goroutines, so it is an atomic pointer.
 	acct atomic.Pointer[accountLayer]
 
-	tasks       chan task
-	conn        *connector
-	needPublish atomic.Bool
+	tasks              chan task
+	conn               *connector
+	needPublish        atomic.Bool
+	needAccountPublish atomic.Bool
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -324,31 +325,44 @@ func (g *Global) PauseConnector() {
 }
 
 // WakeConnector unpauses the global connector, clears transient retry
-// timers, and triggers a publish if a space missed one while closed.
+// timers, and triggers a publish if a space or account record missed one
+// while closed.
 func (g *Global) WakeConnector() {
 	if g == nil {
 		return
 	}
 	g.conn.setPaused(false)
-	if g.ep != nil && g.ep.Ticket() != "" && g.needPublish.Swap(false) {
-		g.enqueue(task{kind: taskPublish})
+	if g.ep != nil && g.ep.Ticket() != "" {
+		g.flushPendingPublishes()
 	}
 }
 
-// ResetLive clears tracked live and pending global connections and
-// closes old live peers asynchronously before an iroh reopen.
+// ResetLive cancels any in-flight global dial, clears tracked live and
+// pending connections, and closes old live peers asynchronously before
+// an iroh reopen.
 func (g *Global) ResetLive() {
 	if g == nil {
 		return
 	}
+	g.conn.cancelInflight()
 	g.resetLive()
 }
 
-// NotifyTicketReady publishes any space that missed a publish while the
-// iroh endpoint had no ticket.
+// NotifyTicketReady publishes any space or account record that missed a
+// publish while the iroh endpoint had no ticket.
 func (g *Global) NotifyTicketReady() {
-	if g != nil && g.needPublish.Swap(false) {
+	if g == nil {
+		return
+	}
+	g.flushPendingPublishes()
+}
+
+func (g *Global) flushPendingPublishes() {
+	if g.needPublish.Swap(false) {
 		g.enqueue(task{kind: taskPublish})
+	}
+	if g.needAccountPublish.Swap(false) {
+		g.RepublishAccount()
 	}
 }
 
@@ -545,8 +559,13 @@ func (g *Global) publish(spaceId string) {
 	}
 	ticket := g.ep.Ticket()
 	if ticket == "" {
-		g.needPublish.Store(true)
-		return
+		wasNeeded := g.needPublish.Swap(true)
+		if ticket = g.ep.Ticket(); ticket == "" {
+			return
+		}
+		if !wasNeeded {
+			g.needPublish.Store(false)
+		}
 	}
 	ctx, cancel := context.WithTimeout(g.runCtx, opTimeout)
 	defer cancel()

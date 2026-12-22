@@ -208,6 +208,9 @@ func (d *Discovery) SetPaused(paused bool) {
 	if d.paused.Swap(paused) == paused {
 		return
 	}
+	if !paused {
+		d.restartGen.Add(1)
+	}
 	d.nudge()
 	if !paused && d.Enabled() {
 		d.emit(discoveryEvent{resweep: true})
@@ -364,13 +367,17 @@ func (d *Discovery) runSession(ctx context.Context) bool {
 		}
 		log.Info("local discovery inactive, ending session")
 		endSession()
-		d.setPossibility(sdkp2p.PossibilityDisabled)
+		if !d.active() {
+			d.setPossibility(sdkp2p.PossibilityDisabled)
+		}
 		return true
 	}
 	for {
 		select {
 		case <-sctx.Done():
-			waitGroupTimeout(&swg, closeTimeout)
+			if !waitGroupTimeout(&swg, closeTimeout) {
+				log.Warn("discovery session end timed out waiting for driver goroutines")
+			}
 			return d.restartGen.Load() != sessionGen
 		case <-d.refresh:
 			if ended() {

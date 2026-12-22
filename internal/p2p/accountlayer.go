@@ -244,7 +244,11 @@ func (g *Global) accountCycle() error {
 	base := a.knownRecord()
 	relay := homeRelay(g.ep.Ticket())
 	if relay == "" {
-		return nil
+		g.needAccountPublish.Store(true)
+		if relay = homeRelay(g.ep.Ticket()); relay == "" {
+			return nil
+		}
+		g.needAccountPublish.Store(false)
 	}
 	if i := slices.IndexFunc(base.Devices, func(d account.Device) bool { return d.PeerId == g.selfPeerId }); i >= 0 {
 		own := base.Devices[i]

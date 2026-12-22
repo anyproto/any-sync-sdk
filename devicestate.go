@@ -33,6 +33,8 @@ const (
 	wakeFlushMinAway     = 3 * time.Second
 	wakeFlushForceAway   = 60 * time.Second
 	backgroundPauseGrace = 3 * time.Second
+	reopenIrohRetryMin   = 100 * time.Millisecond
+	reopenIrohRetryMax   = 5 * time.Second
 )
 
 type p2pSnapshot struct {
@@ -130,11 +132,12 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 		if wasBackground && !d.awaySince.IsZero() && !clockMovedBack {
 			away = now.Sub(d.awaySince)
 		}
+		wasPauseImmediate := d.pauseImmediate
 		d.state = DeviceForeground
 		d.awaySince = time.Time{}
 		d.enteredBgAt = time.Time{}
 		d.pauseImmediate = false
-		if socketsLost || (wasBackground && (bgClockMovedBack || bgAway >= wakeFlushMinAway)) {
+		if socketsLost || (wasBackground && (wasPauseImmediate || bgClockMovedBack || bgAway >= wakeFlushMinAway)) {
 			d.reopenSeq++
 		}
 		checkWake := wasBackground && (clockMovedBack || away >= wakeFlushMinAway)
@@ -251,6 +254,7 @@ func (s *SDK) p2pLoop(ctx context.Context, done chan struct{}, wake <-chan struc
 	var (
 		paused           bool
 		handledReopenSeq uint64
+		irohRetryDelay   time.Duration
 	)
 	for ctx.Err() == nil {
 		snap := s.device.snapshot()
@@ -273,6 +277,7 @@ func (s *SDK) p2pLoop(ctx context.Context, done chan struct{}, wake <-chan struc
 						return
 					}
 					paused = true
+					irohRetryDelay = 0
 					handledReopenSeq = snap.reopenSeq
 					continue
 				}
@@ -289,17 +294,43 @@ func (s *SDK) p2pLoop(ctx context.Context, done chan struct{}, wake <-chan struc
 				continue
 			}
 		case DeviceForeground:
-			if paused || snap.reopenSeq != handledReopenSeq {
-				wasPaused := paused
-				if err := s.app.ReopenIroh(ctx); err != nil && ctx.Err() == nil {
+			if paused || snap.reopenSeq != handledReopenSeq || irohRetryDelay > 0 {
+				needWake := paused || snap.reopenSeq != handledReopenSeq
+				if !paused && irohRetryDelay == 0 {
+					s.app.PauseP2PConnector()
+				}
+				if needWake {
+					s.app.RestartOrResumeLocalDiscovery()
+				}
+				if err := s.app.ReopenIroh(ctx); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
 					log.Warn("reopen iroh on foreground", zap.Error(err))
+					paused = false
+					handledReopenSeq = snap.reopenSeq
+					if irohRetryDelay <= 0 {
+						irohRetryDelay = reopenIrohRetryMin
+					} else {
+						irohRetryDelay = min(irohRetryDelay*2, reopenIrohRetryMax)
+					}
+					timer := time.NewTimer(irohRetryDelay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-wake:
+						timer.Stop()
+					case <-timer.C:
+					}
+					continue
 				}
 				if ctx.Err() != nil {
 					return
 				}
 				s.app.WakeP2PConnector()
-				s.app.RestartOrResumeLocalDiscovery(wasPaused)
 				paused = false
+				irohRetryDelay = 0
 				handledReopenSeq = snap.reopenSeq
 				continue
 			}

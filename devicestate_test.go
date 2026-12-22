@@ -1025,9 +1025,13 @@ func TestDeviceTracker_EdgeCases(t *testing.T) {
 		assert.Equal(t, deviceReconnectOnly, d.updateLocked(DeviceForeground, false, func() bool { return false }))
 		assert.Equal(t, uint64(2), d.reopenSeq)
 
-		// Entering background with socketsLost sets pauseImmediate immediately.
+		// Entering background with socketsLost sets pauseImmediate immediately,
+		// and a fast foreground (< 3s) before pause runs still bumps reopenSeq.
 		assert.Equal(t, deviceFlushAndReconnect, d.updateLocked(DeviceBackground, true, func() bool { return false }))
 		assert.True(t, d.pauseImmediate)
+		now = now.Add(20 * time.Millisecond)
+		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceForeground, false, func() bool { return false }))
+		assert.Equal(t, uint64(3), d.reopenSeq)
 	})
 }
 
@@ -1105,18 +1109,29 @@ func deadNodeConfYAML(t *testing.T) []byte {
 	return []byte(b.String())
 }
 
-func deviceP2PConfig(dataDir string, nodeYAML []byte, relayURL, pkarrURL string, lanEnabled bool) config.Config {
+type deviceP2POpts struct {
+	dataDir    string
+	nodeYAML   []byte
+	relayURL   string
+	pkarrURL   string
+	lanEnabled bool
+	headless   bool
+}
+
+func deviceP2PConfig(opts deviceP2POpts) config.Config {
 	globalOn := true
-	cfg := config.Config{
-		Storage: config.Storage{DataDir: dataDir, Topology: config.StorageShared},
-		Network: config.Network{NodeConfYAML: nodeYAML},
+	lanEnabled := opts.lanEnabled
+	return config.Config{
+		Storage:  config.Storage{DataDir: opts.dataDir, Topology: config.StorageShared},
+		Network:  config.Network{NodeConfYAML: opts.nodeYAML},
+		Headless: opts.headless,
 		P2P: config.P2P{
 			Enabled: &lanEnabled,
 			Global: config.GlobalP2P{
 				Enabled:        &globalOn,
-				RelayURLs:      []string{relayURL},
+				RelayURLs:      []string{opts.relayURL},
 				InsecureRelay:  true,
-				PkarrRelayURLs: []string{pkarrURL},
+				PkarrRelayURLs: []string{opts.pkarrURL},
 				InsecurePkarr:  true,
 				DialTimeout:    5 * time.Second,
 				KeepAlive:      10 * time.Second,
@@ -1132,7 +1147,6 @@ func deviceP2PConfig(dataDir string, nodeYAML []byte, relayURL, pkarrURL string,
 			}},
 		}},
 	}
-	return cfg
 }
 
 func openWithProvider(t *testing.T, ctx context.Context, cfg config.Config, prov *deviceSeedProvider) (sdk *SDK, closeSDK func() error) {
@@ -1145,12 +1159,9 @@ func openWithProvider(t *testing.T, ctx context.Context, cfg config.Config, prov
 }
 
 func hasConnectedGlobalPeer(sdk *SDK, peerId string) bool {
-	for _, p := range sdk.P2PStatus().Global.Peers {
-		if p.PeerId == peerId && p.Connected {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(sdk.P2PStatus().Global.Peers, func(p sdkp2p.PeerStatus) bool {
+		return p.PeerId == peerId && p.Connected
+	})
 }
 
 func waitGlobalConnectedPair(t *testing.T, sdkA, sdkB *SDK) {
@@ -1166,9 +1177,9 @@ func TestSetDeviceState_IrohCloseAndReopenWithTwoPeers(t *testing.T) {
 	defer cancel()
 
 	relaySrv := httptest.NewServer(relayserver.New())
-	defer relaySrv.Close()
+	t.Cleanup(relaySrv.Close)
 	pkarrSrv := httptest.NewServer(dnsserver.New())
-	defer pkarrSrv.Close()
+	t.Cleanup(pkarrSrv.Close)
 	nodeYAML := deadNodeConfYAML(t)
 	drv := installRecordingDiscovery(t)
 
@@ -1180,7 +1191,13 @@ func TestSetDeviceState_IrohCloseAndReopenWithTwoPeers(t *testing.T) {
 	require.NoError(t, err)
 
 	sdkA, _ := openWithProvider(t, ctx,
-		deviceP2PConfig(t.TempDir(), nodeYAML, relaySrv.URL, pkarrSrv.URL, true),
+		deviceP2PConfig(deviceP2POpts{
+			dataDir:    t.TempDir(),
+			nodeYAML:   nodeYAML,
+			relayURL:   relaySrv.URL,
+			pkarrURL:   pkarrSrv.URL,
+			lanEnabled: true,
+		}),
 		&deviceSeedProvider{account: accPriv, device: devA})
 	clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	sdkA.setWallClockForTest(clock.Now)
@@ -1212,7 +1229,12 @@ func TestSetDeviceState_IrohCloseAndReopenWithTwoPeers(t *testing.T) {
 	}, 15*time.Second, 50*time.Millisecond)
 
 	sdkB, _ := openWithProvider(t, ctx,
-		deviceP2PConfig(t.TempDir(), nodeYAML, relaySrv.URL, pkarrSrv.URL, false),
+		deviceP2PConfig(deviceP2POpts{
+			dataDir:  t.TempDir(),
+			nodeYAML: nodeYAML,
+			relayURL: relaySrv.URL,
+			pkarrURL: pkarrSrv.URL,
+		}),
 		&deviceSeedProvider{account: accPriv, device: devB})
 
 	waitGlobalConnectedPair(t, sdkA, sdkB)
@@ -1244,17 +1266,20 @@ func TestSetDeviceState_IrohCloseAndReopenWithTwoPeers(t *testing.T) {
 		return sdkA.app.P2PStatus().Global.RelayConnected && hasConnectedGlobalPeer(sdkA, sdkB.PeerId())
 	}, 15*time.Second, 50*time.Millisecond)
 
-	// Quick flip under grace must not touch iroh or mDNS.
-	sdkA.setBackgroundGraceForTest(400 * time.Millisecond)
+	// Quick flip under grace cancels the pending pause timer and does not
+	// touch iroh or mDNS even past the original grace deadline.
+	sdkA.setBackgroundGraceForTest(120 * time.Millisecond)
 	startsBeforeFlip := drv.announceStarts.Load()
 	sdkA.SetDeviceState(DeviceBackground, false)
 	time.Sleep(30 * time.Millisecond)
 	clock.Advance(30 * time.Millisecond)
 	sdkA.SetDeviceState(DeviceForeground, false)
-	assert.True(t, sdkA.app.IrohRunning(), "quick flip under grace must not close iroh")
-	assert.False(t, sdkA.app.P2PConnectorPaused())
-	assert.False(t, sdkA.app.LocalDiscoveryPaused())
-	assert.Equal(t, startsBeforeFlip, drv.announceStarts.Load(), "quick flip under grace must not restart mDNS")
+	assert.Never(t, func() bool {
+		return !sdkA.app.IrohRunning() ||
+			sdkA.app.P2PConnectorPaused() ||
+			sdkA.app.LocalDiscoveryPaused() ||
+			drv.announceStarts.Load() != startsBeforeFlip
+	}, 220*time.Millisecond, 15*time.Millisecond, "quick flip under grace must cancel pending pause and leave iroh/mDNS untouched")
 
 	// Background past grace pauses connector, pauses mDNS (leaving user setting true), and closes iroh.
 	sdkA.setBackgroundGraceForTest(60 * time.Millisecond)
@@ -1312,9 +1337,9 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 		defer cancel()
 
 		relaySrv := httptest.NewServer(relayserver.New())
-		defer relaySrv.Close()
+		t.Cleanup(relaySrv.Close)
 		pkarrSrv := httptest.NewServer(dnsserver.New())
-		defer pkarrSrv.Close()
+		t.Cleanup(pkarrSrv.Close)
 		drv := installRecordingDiscovery(t)
 
 		_, accPriv, err := ed25519.GenerateKey(rand.Reader)
@@ -1323,23 +1348,30 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 		require.NoError(t, err)
 
 		sdk, _ := openWithProvider(t, ctx,
-			deviceP2PConfig(t.TempDir(), deadNodeConfYAML(t), relaySrv.URL, pkarrSrv.URL, true),
+			deviceP2PConfig(deviceP2POpts{
+				dataDir:    t.TempDir(),
+				nodeYAML:   deadNodeConfYAML(t),
+				relayURL:   relaySrv.URL,
+				pkarrURL:   pkarrSrv.URL,
+				lanEnabled: true,
+			}),
 			&deviceSeedProvider{account: accPriv, device: devPriv})
 		clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 		sdk.setWallClockForTest(clock.Now)
+		sdk.setBackgroundGraceForTest(15 * time.Second)
 
 		require.Eventually(t, func() bool {
 			return sdk.app.IrohRunning() && drv.announceActive.Load() == 1
 		}, 15*time.Second, 20*time.Millisecond)
 
-		// Default 3s real grace: first background leaves iroh and mDNS running during grace.
+		// Long real grace: first background leaves iroh and mDNS running during grace.
 		sdk.SetDeviceState(DeviceBackground, false)
 		time.Sleep(40 * time.Millisecond)
-		assert.True(t, sdk.app.IrohRunning(), "iroh must stay open inside 3s grace")
+		assert.True(t, sdk.app.IrohRunning(), "iroh must stay open inside grace")
 		assert.False(t, sdk.app.LocalDiscoveryPaused())
 
-		// Simulate OS freeze inside grace: wall clock jumps 10s before real timer fires.
-		clock.Advance(10 * time.Second)
+		// Simulate OS freeze inside grace: wall clock jumps past grace before real timer fires.
+		clock.Advance(20 * time.Second)
 		start := time.Now()
 		sdk.SetDeviceState(DeviceBackground, false)
 		require.Eventually(t, func() bool {
@@ -1347,8 +1379,8 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 				sdk.app.P2PConnectorPaused() &&
 				sdk.app.LocalDiscoveryPaused() &&
 				drv.announceActive.Load() == 0
-		}, 1500*time.Millisecond, 20*time.Millisecond, "background after freeze in grace must finish pause immediately")
-		assert.Less(t, time.Since(start), 2*time.Second)
+		}, 5*time.Second, 20*time.Millisecond, "background after freeze in grace must finish pause immediately")
+		assert.Less(t, time.Since(start), 5*time.Second)
 		assert.True(t, sdk.LocalDiscoveryEnabled())
 	})
 
@@ -1358,9 +1390,9 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 
 		cluster := startDeviceTestCluster(t, 1)
 		relaySrv := httptest.NewServer(relayserver.New())
-		defer relaySrv.Close()
+		t.Cleanup(relaySrv.Close)
 		pkarrSrv := httptest.NewServer(dnsserver.New())
-		defer pkarrSrv.Close()
+		t.Cleanup(pkarrSrv.Close)
 		drv := installRecordingDiscovery(t)
 
 		_, accPriv, err := ed25519.GenerateKey(rand.Reader)
@@ -1370,11 +1402,19 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 		_, devB, err := ed25519.GenerateKey(rand.Reader)
 		require.NoError(t, err)
 
-		cfgA := deviceP2PConfig(t.TempDir(), cluster.nodeYAML, relaySrv.URL, pkarrSrv.URL, true)
-		cfgA.Headless = true
-		sdkA, _ := openWithProvider(t, ctx, cfgA, &deviceSeedProvider{account: accPriv, device: devA})
+		sdkA, _ := openWithProvider(t, ctx,
+			deviceP2PConfig(deviceP2POpts{
+				dataDir:    t.TempDir(),
+				nodeYAML:   cluster.nodeYAML,
+				relayURL:   relaySrv.URL,
+				pkarrURL:   pkarrSrv.URL,
+				lanEnabled: true,
+				headless:   true,
+			}),
+			&deviceSeedProvider{account: accPriv, device: devA})
 		clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 		sdkA.setWallClockForTest(clock.Now)
+		sdkA.setBackgroundGraceForTest(15 * time.Second)
 
 		require.Eventually(t, func() bool {
 			return sdkA.app.IrohRunning() &&
@@ -1382,9 +1422,15 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 				drv.announceActive.Load() == 1
 		}, 15*time.Second, 20*time.Millisecond)
 
-		cfgB := deviceP2PConfig(t.TempDir(), cluster.nodeYAML, relaySrv.URL, pkarrSrv.URL, false)
-		cfgB.Headless = true
-		sdkB, _ := openWithProvider(t, ctx, cfgB, &deviceSeedProvider{account: accPriv, device: devB})
+		sdkB, _ := openWithProvider(t, ctx,
+			deviceP2PConfig(deviceP2POpts{
+				dataDir:  t.TempDir(),
+				nodeYAML: cluster.nodeYAML,
+				relayURL: relaySrv.URL,
+				pkarrURL: pkarrSrv.URL,
+				headless: true,
+			}),
+			&deviceSeedProvider{account: accPriv, device: devB})
 		waitGlobalConnectedPair(t, sdkA, sdkB)
 		require.Eventually(t, func() bool {
 			return sdkB.P2PStatus().Global.Account.OwnEntry
@@ -1396,7 +1442,7 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 			return sdkA.P2PStatus().Global.Account.Devices >= 1
 		}, 10*time.Second, 20*time.Millisecond)
 
-		// Keep coordinator peer open so a 10s foreground wake does NOT flush the node pool;
+		// Keep coordinator peer open so a 20s foreground wake does NOT flush the node pool;
 		// closing oldIrohPeer therefore proves ReopenIroh itself closed the unpaused endpoint.
 		coordPeer, err := sdkA.PoolInternal().Get(ctx, cluster.coord.peerId)
 		require.NoError(t, err)
@@ -1407,11 +1453,11 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 		startsBefore := drv.announceStarts.Load()
 		sdkA.SetDeviceState(DeviceBackground, false)
 		time.Sleep(40 * time.Millisecond)
-		assert.True(t, sdkA.app.IrohRunning(), "pause must not have run inside 3s grace")
+		assert.True(t, sdkA.app.IrohRunning(), "pause must not have run inside grace")
 		assert.False(t, sdkA.app.LocalDiscoveryPaused())
 
-		// Simulate OS freeze inside grace: wall clock jumps 10s, next call is foreground.
-		clock.Advance(10 * time.Second)
+		// Simulate OS freeze inside grace: wall clock jumps 20s, next call is foreground.
+		clock.Advance(20 * time.Second)
 		sdkA.SetDeviceState(DeviceForeground, false)
 
 		require.Eventually(t, func() bool {
@@ -1422,7 +1468,7 @@ func TestSetDeviceState_FreezeInsideGraceFinishesPauseAndReopens(t *testing.T) {
 				drv.announceStarts.Load() > startsBefore &&
 				drv.announceActive.Load() == 1
 		}, 5*time.Second, 20*time.Millisecond, "foreground after freeze in grace must reopen unpaused iroh and restart mDNS")
-		assert.False(t, coordPeer.IsClosed(), "node pool must not flush at 10s while coordinator is open")
+		assert.False(t, coordPeer.IsClosed(), "node pool must not flush at 20s while coordinator is open")
 		assert.True(t, sdkA.LocalDiscoveryEnabled())
 
 		// Fresh iroh endpoint reconnects to B cleanly.
@@ -1436,9 +1482,9 @@ func TestSetDeviceState_QuickFlipsAndCloseWithIroh(t *testing.T) {
 	defer cancel()
 
 	relaySrv := httptest.NewServer(relayserver.New())
-	defer relaySrv.Close()
+	t.Cleanup(relaySrv.Close)
 	pkarrSrv := httptest.NewServer(dnsserver.New())
-	defer pkarrSrv.Close()
+	t.Cleanup(pkarrSrv.Close)
 	_ = installRecordingDiscovery(t)
 
 	_, accPriv, err := ed25519.GenerateKey(rand.Reader)
@@ -1447,7 +1493,13 @@ func TestSetDeviceState_QuickFlipsAndCloseWithIroh(t *testing.T) {
 	require.NoError(t, err)
 
 	sdk, closeSDK := openWithProvider(t, ctx,
-		deviceP2PConfig(t.TempDir(), deadNodeConfYAML(t), relaySrv.URL, pkarrSrv.URL, true),
+		deviceP2PConfig(deviceP2POpts{
+			dataDir:    t.TempDir(),
+			nodeYAML:   deadNodeConfYAML(t),
+			relayURL:   relaySrv.URL,
+			pkarrURL:   pkarrSrv.URL,
+			lanEnabled: true,
+		}),
 		&deviceSeedProvider{account: accPriv, device: devPriv})
 	clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
 	sdk.setWallClockForTest(clock.Now)

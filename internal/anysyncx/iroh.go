@@ -26,6 +26,7 @@ type preferredRelaySetter interface {
 // both filters, one stable ticket channel, and the last home relay first.
 type managedIroh struct {
 	opMu         sync.Mutex
+	closingWG    sync.WaitGroup
 	closeTimeout time.Duration
 	newInner     func() iroh.Iroh
 	updates      chan struct{}
@@ -40,7 +41,7 @@ type managedIroh struct {
 	hsFilter      func(peerId string, identity crypto.PubKey) bool
 	onTicketReady func()
 	lastTicket    string
-	lastHomeRelay string
+	filterGen     uint64
 	watchCancel   context.CancelFunc
 	watchWG       sync.WaitGroup
 	started       bool
@@ -107,6 +108,7 @@ func (m *managedIroh) Close(ctx context.Context) error {
 	if pending != nil {
 		_ = m.closeWithBudget(ctx, pending)
 	}
+	m.waitClosingLocked(ctx)
 	return err
 }
 
@@ -115,6 +117,9 @@ func (m *managedIroh) Close(ctx context.Context) error {
 func (m *managedIroh) PauseClose(ctx context.Context) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return m.closeInnerLocked(ctx)
 }
 
@@ -124,6 +129,9 @@ func (m *managedIroh) PauseClose(ctx context.Context) error {
 func (m *managedIroh) Reopen(ctx context.Context) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 
 	m.mu.Lock()
 	canOpen := m.started && !m.closed
@@ -131,11 +139,11 @@ func (m *managedIroh) Reopen(ctx context.Context) error {
 	if !canOpen {
 		return nil
 	}
-	if err := m.closeInnerLocked(ctx); err != nil && ctx.Err() != nil {
+	if err := m.closeInnerLocked(ctx); err != nil && ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return m.openLocked(ctx, nil)
 }
@@ -159,6 +167,7 @@ func (m *managedIroh) SetAccepter(accepter transport.Accepter) {
 func (m *managedIroh) SetIncomingFilter(f func(peerId string) bool) {
 	m.mu.Lock()
 	m.inFilter = f
+	m.filterGen++
 	inner := m.inner
 	m.mu.Unlock()
 	if inner != nil {
@@ -169,6 +178,7 @@ func (m *managedIroh) SetIncomingFilter(f func(peerId string) bool) {
 func (m *managedIroh) SetHandshakeFilter(f func(peerId string, identity crypto.PubKey) bool) {
 	m.mu.Lock()
 	m.hsFilter = f
+	m.filterGen++
 	inner := m.inner
 	m.mu.Unlock()
 	if inner != nil {
@@ -226,6 +236,7 @@ func (m *managedIroh) openLocked(ctx context.Context, inner iroh.Iroh) error {
 	accepter := m.accepter
 	inFilter := m.inFilter
 	hsFilter := m.hsFilter
+	snapFilterGen := m.filterGen
 	closed := m.closed
 	m.mu.Unlock()
 	if closed {
@@ -262,7 +273,19 @@ func (m *managedIroh) openLocked(ctx context.Context, inner iroh.Iroh) error {
 	m.inner = inner
 	m.watchCancel = watchCancel
 	m.watchWG.Add(1)
+	reapplyFilters := m.filterGen != snapFilterGen
+	latestIn := m.inFilter
+	latestHs := m.hsFilter
 	m.mu.Unlock()
+
+	if reapplyFilters {
+		if latestIn != nil {
+			inner.SetIncomingFilter(latestIn)
+		}
+		if latestHs != nil {
+			inner.SetHandshakeFilter(latestHs)
+		}
+	}
 
 	go m.forwardTickets(watchCtx, inner)
 	return nil
@@ -297,7 +320,9 @@ func (m *managedIroh) closeWithBudget(parent context.Context, inner iroh.Iroh) e
 	closeCtx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	done := make(chan error, 1)
+	m.closingWG.Add(1)
 	go func() {
+		defer m.closingWG.Done()
 		done <- inner.Close(closeCtx)
 	}()
 	select {
@@ -305,6 +330,27 @@ func (m *managedIroh) closeWithBudget(parent context.Context, inner iroh.Iroh) e
 		return err
 	case <-closeCtx.Done():
 		return closeCtx.Err()
+	}
+}
+
+func (m *managedIroh) waitClosingLocked(parent context.Context) {
+	timeout := m.closeTimeout
+	if timeout <= 0 {
+		timeout = irohCloseTimeout
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		m.closingWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-waitCtx.Done():
 	}
 }
 
@@ -316,7 +362,10 @@ func (m *managedIroh) forwardTickets(ctx context.Context, inner iroh.Iroh) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-updates:
+		case _, ok := <-updates:
+			if !ok {
+				return
+			}
 			m.observeInnerTicket(inner)
 		}
 	}
@@ -335,9 +384,6 @@ func (m *managedIroh) observeInnerTicket(inner iroh.Iroh) {
 	}
 	changed := t != m.lastTicket
 	m.lastTicket = t
-	if relay != "" {
-		m.lastHomeRelay = relay
-	}
 	relays := m.relays
 	onReady := m.onTicketReady
 	m.mu.Unlock()

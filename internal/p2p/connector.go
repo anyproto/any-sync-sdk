@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/net/peerservice"
+	"github.com/anyproto/any-sync/net/transport/iroh"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/config"
@@ -73,6 +74,7 @@ type connector struct {
 	wake           chan struct{}
 	power          atomic.Int32
 	paused         atomic.Bool
+	pauseGen       atomic.Uint64
 	dialMu         sync.Mutex
 	dialCancel     context.CancelFunc
 }
@@ -122,14 +124,19 @@ func (c *connector) isPaused() bool {
 	return c.paused.Load() || sdkp2p.PowerHint(c.power.Load()) == sdkp2p.PowerLow
 }
 
+func (c *connector) cancelInflight() {
+	c.dialMu.Lock()
+	c.pauseGen.Add(1)
+	if c.dialCancel != nil {
+		c.dialCancel()
+	}
+	c.dialMu.Unlock()
+}
+
 func (c *connector) setPaused(paused bool) {
 	if paused {
 		c.paused.Store(true)
-		c.dialMu.Lock()
-		if c.dialCancel != nil {
-			c.dialCancel()
-		}
-		c.dialMu.Unlock()
+		c.cancelInflight()
 		c.wakeUp()
 		return
 	}
@@ -571,6 +578,7 @@ func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, 
 
 	dctx, cancel := context.WithTimeout(peerservice.CtxWithGlobalDial(ctx), g.cfg.DialTimeout)
 	c.dialMu.Lock()
+	gen := c.pauseGen.Load()
 	if c.isPaused() {
 		c.dialMu.Unlock()
 		cancel()
@@ -578,12 +586,15 @@ func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, 
 	}
 	c.dialCancel = cancel
 	c.dialMu.Unlock()
+	aborted := func() bool {
+		return c.paused.Load() || c.pauseGen.Load() != gen || ctx.Err() != nil
+	}
 	p, err := g.dialer.Dial(dctx, peerId)
 	c.dialMu.Lock()
 	c.dialCancel = nil
 	c.dialMu.Unlock()
 	cancel()
-	if err != nil && (c.paused.Load() || ctx.Err() != nil) {
+	if err != nil && (aborted() || errors.Is(err, iroh.ErrNotRunning)) {
 		return false
 	}
 	if errors.Is(err, peerservice.ErrAddrsNotFound) {
@@ -596,7 +607,7 @@ func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, 
 		return false
 	}
 	if err == nil {
-		if c.paused.Load() {
+		if aborted() {
 			_ = p.Close()
 			return false
 		}
@@ -618,7 +629,7 @@ func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, 
 			}
 		}
 	}
-	if err != nil && (c.paused.Load() || ctx.Err() != nil) {
+	if err != nil && aborted() {
 		return false
 	}
 	ok := err == nil

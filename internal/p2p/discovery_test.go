@@ -336,13 +336,22 @@ func TestDiscoveryPausePreservesUserSettingAndRestartsSession(t *testing.T) {
 	waitFor(t, func() bool { return drv.announceCount() == 3 })
 	assert.Equal(t, sdkp2p.PossibilityPossible, d.Possibility())
 
+	// Immediate SetPaused(true) -> SetPaused(false) before runSession drains refresh
+	// still tears down and restarts the running session.
+	d.SetPaused(true)
+	d.SetPaused(false)
+	awaitSession(t, drv)
+	waitFor(t, func() bool { return drv.announceCount() >= 4 })
+	assert.Equal(t, sdkp2p.PossibilityPossible, d.Possibility())
+
 	// If the user disables discovery while paused, resuming must keep it disabled.
+	beforeDisabled := drv.announceCount()
 	d.SetPaused(true)
 	waitFor(t, func() bool { return d.Possibility() == sdkp2p.PossibilityDisabled })
 	d.SetEnabled(false)
 	assert.False(t, d.Enabled())
 	d.SetPaused(false)
 	time.Sleep(80 * time.Millisecond)
-	assert.Equal(t, 3, drv.announceCount(), "resuming must not start discovery when user disabled it")
+	assert.Equal(t, beforeDisabled, drv.announceCount(), "resuming must not start discovery when user disabled it")
 	assert.Equal(t, sdkp2p.PossibilityDisabled, d.Possibility())
 }

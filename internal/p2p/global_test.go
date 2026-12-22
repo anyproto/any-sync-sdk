@@ -1312,4 +1312,45 @@ func TestConnectorPauseCancelsInflightAndResumesCleanly(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return kv2.setCount() == 1
 	}, 3*time.Second, 10*time.Millisecond, "NotifyTicketReady must publish space loaded while ticket was empty")
+
+	// Quick PauseConnector -> WakeConnector while an in-flight dial unwinds late
+	// must neither record a StatusBook failure nor install backoff (pauseGen guard).
+	releaseLate := make(chan struct{})
+	lateStarted := make(chan struct{}, 1)
+	lateDone := make(chan struct{}, 1)
+	var lateOnce sync.Once
+	fx.pool.mu.Lock()
+	fx.pool.dialFn = func(ctx context.Context, id string) (peer.Peer, error) {
+		var isFirst bool
+		lateOnce.Do(func() { isFirst = true })
+		if isFirst {
+			lateStarted <- struct{}{}
+			<-ctx.Done()
+			<-releaseLate
+			lateDone <- struct{}{}
+			return nil, ctx.Err()
+		}
+		return irohPeer(id), nil
+	}
+	fx.pool.mu.Unlock()
+	fx.g.PauseConnector()
+	fx.g.WakeConnector()
+	select {
+	case <-lateStarted:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "late-unwinding dial did not start")
+	}
+	fx.g.PauseConnector()
+	fx.g.WakeConnector()
+	close(releaseLate)
+	select {
+	case <-lateDone:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "late-unwinding dial did not exit")
+	}
+	require.Eventually(t, func() bool {
+		return fx.g.connected(other.peerId)
+	}, 5*time.Second, 20*time.Millisecond, "connector must still redial without backoff after late-unwinding dial")
+	rec, _ = fx.status.Get(other.peerId)
+	assert.Zero(t, rec.Failures, "late-unwinding pause-aborted dial must not increment failure count")
 }

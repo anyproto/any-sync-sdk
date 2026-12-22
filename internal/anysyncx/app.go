@@ -1870,14 +1870,11 @@ func (a *App) SetLocalDiscoveryPaused(paused bool) {
 	}
 }
 
-// RestartOrResumeLocalDiscovery resumes mDNS when it was paused, or
-// restarts an active session when the app woke without running pause.
-func (a *App) RestartOrResumeLocalDiscovery(wasPaused bool) {
+// RestartOrResumeLocalDiscovery clears background pause and restarts
+// any still-running mDNS session so foreground recovery never stays on
+// stale sockets across fast pause/resume transitions.
+func (a *App) RestartOrResumeLocalDiscovery() {
 	if a == nil || a.discovery == nil {
-		return
-	}
-	if wasPaused {
-		a.discovery.SetPaused(false)
 		return
 	}
 	a.discovery.RestartSession()

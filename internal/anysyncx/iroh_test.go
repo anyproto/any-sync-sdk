@@ -154,9 +154,9 @@ func exchangeOverIroh(t *testing.T, dialer, receiver *managedIrohFixture, payloa
 
 func TestManagedIroh_PauseCloseReopenAndHomeRelayOrdering(t *testing.T) {
 	relay1 := httptest.NewServer(relayserver.New())
-	defer relay1.Close()
+	t.Cleanup(relay1.Close)
 	relay2 := httptest.NewServer(relayserver.New())
-	defer relay2.Close()
+	t.Cleanup(relay2.Close)
 
 	netKey, _, err := crypto.GenerateRandomEd25519KeyPair()
 	require.NoError(t, err)
@@ -175,7 +175,8 @@ func TestManagedIroh_PauseCloseReopenAndHomeRelayOrdering(t *testing.T) {
 	// Drain initial ticket update.
 	select {
 	case <-updatesCh:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "initial TicketUpdates signal did not arrive")
 	}
 	initialTicket := fxA.tr.Ticket()
 	assert.Equal(t, relay2.URL+"/", ticketHomeRelay(initialTicket))
@@ -287,6 +288,48 @@ func TestManagedIroh_PauseCloseIsBounded(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, elapsed, 400*time.Millisecond, "PauseClose must not wait unbounded on hung inner Close")
 	assert.False(t, tr.Running())
+}
+
+func TestManagedIroh_CloseWaitsForDetachedPauseClose(t *testing.T) {
+	hung := &hangingCloseIroh{unblock: make(chan struct{})}
+	t.Cleanup(hung.release)
+
+	tr := newManagedIroh()
+	tr.closeTimeout = time.Second
+	tr.newInner = func() iroh.Iroh { return hung }
+
+	a := new(app.App)
+	require.NoError(t, tr.Init(a))
+	require.NoError(t, tr.Run(context.Background()))
+
+	// Cancel PauseClose's parent ctx mid-close so closeWithBudget returns early
+	// while inner.Close is still finishing.
+	pctx, pcancel := context.WithCancel(context.Background())
+	pauseDone := make(chan error, 1)
+	go func() {
+		pauseDone <- tr.PauseClose(pctx)
+	}()
+	require.Eventually(t, func() bool { return !tr.Running() }, time.Second, 5*time.Millisecond)
+	pcancel()
+	assert.ErrorIs(t, <-pauseDone, context.Canceled)
+
+	// Close must wait for the detached inner.Close goroutine to finish.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- tr.Close(context.Background())
+	}()
+	select {
+	case err := <-closeDone:
+		require.FailNowf(t, "Close returned before detached inner.Close finished", "err=%v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	hung.release()
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "Close did not finish after detached inner.Close unblocked")
+	}
 }
 
 func TestReorderRelayURLs(t *testing.T) {

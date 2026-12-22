@@ -26,6 +26,34 @@ type PayloadsView interface {
 	ListRows(ctx context.Context, payloadsObjectId string) ([]PayloadRow, error)
 }
 
+// PayloadsInspector is an optional interface implemented by PayloadsView
+// values that expose completeness and replay-watermark metadata alongside
+// materialized payloads objects.
+type PayloadsInspector interface {
+	// InspectObjects classifies every non-deleted, non-system head entry in
+	// the space, returning materialized payloads trees with their local
+	// watermark state alongside any entries that could not be safely
+	// classified as a non-payloads tree.
+	InspectObjects(ctx context.Context) (PayloadsInspection, error)
+}
+
+// PayloadsInspection is the result of PayloadsInspector.InspectObjects.
+type PayloadsInspection struct {
+	Materialized []PayloadsTreeInfo
+	Unresolved   []string
+}
+
+// PayloadsTreeInfo describes one materialized payloads tree and its local
+// replay-watermark state.
+type PayloadsTreeInfo struct {
+	Heads            []string
+	TreeId           string
+	LastAddSeq       uint64
+	MaxAddSeq        uint64
+	ReindexPending   bool
+	ReplayWindowOpen bool
+}
+
 // PayloadRow is the cleartext (broker) view of one payloads record —
 // everything a node needs for refcount / GC / quota / durability. The
 // sealed member-only secrets (wrapped file key, name, sha256, mime,

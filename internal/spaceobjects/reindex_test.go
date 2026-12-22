@@ -2,6 +2,7 @@ package spaceobjects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -125,7 +126,8 @@ func TestReindex_CaptureLocalLeaves(t *testing.T) {
 		v.Set("text", a.NewString("read already"))
 	})
 
-	leaves := s.captureLocalLeaves(ctx, "obj1", ctrl)
+	leaves, err := s.captureLocalLeaves(ctx, "obj1", ctrl)
+	require.NoError(t, err)
 	require.Len(t, leaves, 2, "one per-property local value, one record flag")
 
 	i := slices.IndexFunc(leaves, func(l localLeaf) bool { return l.Dataset == properties.Dataset })
@@ -912,4 +914,89 @@ func TestReindex_FailedPrepareDoesNotStickApplyGap(t *testing.T) {
 	_, err = st.Get(env.ctx, objectId)
 	require.Error(t, err)
 	assert.False(t, gaps.Has(objectId), "failed pre-rewind loadObject must restore clean GapSet state")
+}
+
+type failOpenCollectionDB struct {
+	anystore.DB
+	targetName string
+	failErr    error
+}
+
+func (f *failOpenCollectionDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	if f.failErr != nil && name == f.targetName {
+		return nil, f.failErr
+	}
+	return f.DB.OpenCollection(ctx, name)
+}
+
+func TestReindex_CaptureErrorAbortsPrepareAndReindex(t *testing.T) {
+	ctx, s, ctrl := reindexStore(t)
+
+	shared, err := s.SharedObjects(ctx)
+	require.NoError(t, err)
+	upsert(t, ctx, shared, "obj1", func(a *anyenc.Arena, v *anyenc.Value) {
+		typed := a.NewObject()
+		typed.Set("pLocal", a.NewNumberInt(42))
+		v.Set("typeA", typed)
+	})
+	notes, err := s.db.Collection(ctx, "obj1_"+reindexNotes)
+	require.NoError(t, err)
+	upsert(t, ctx, notes, "rec1", func(a *anyenc.Arena, v *anyenc.Value) {
+		v.Set("text", a.NewString("keep"))
+		v.Set("unread", a.NewTrue())
+	})
+
+	// Fail OpenCollection on the per-object dataset during reindexPrepare.
+	rawDB := s.db
+	s.db = &failOpenCollectionDB{
+		DB:         rawDB,
+		targetName: "obj1_" + reindexNotes,
+		failErr:    errors.New("simulated open failure"),
+	}
+	_, err = s.reindexPrepare(ctx, "obj1", ctrl, []string{reindexNotes})
+	require.Error(t, err)
+	assert.False(t, ctrl.ReindexPending(), "failed capture must abort before ResetForReindexWith")
+
+	// Device-local values must remain intact on disk.
+	s.db = rawDB
+	notesAfter, err := rawDB.OpenCollection(ctx, "obj1_"+reindexNotes)
+	require.NoError(t, err)
+	doc, err := notesAfter.FindId(ctx, "rec1")
+	require.NoError(t, err)
+	assert.True(t, doc.Value().GetBool("unread"), "per-object local field must survive aborted reindexPrepare")
+	sharedDoc, err := shared.FindId(ctx, "obj1")
+	require.NoError(t, err)
+	assert.Equal(t, 42, sharedDoc.Value().GetInt("typeA", "pLocal"), "shared local field must survive aborted reindexPrepare")
+
+	// Now verify Store.Reindex aborts cleanly on capture error while preserving local values.
+	env := newLoadEnv(t, "devCapture")
+	s1 := env.open(t, "sdk", 1)
+	objId, _ := s1.createWithHistory(1)
+	obj, err := s1.st.Get(env.ctx, objId)
+	require.NoError(t, err)
+	a := &anyenc.Arena{}
+	_, err = obj.LocalSet(env.ctx, crdt.Change{
+		Dataset: ltDataset, DataVersion: ltDataVersion,
+		Records: []crdt.RecordChange{{
+			Id:     "r1",
+			Upsert: true,
+			Ops:    []crdt.Op{{Type: crdt.OpSet, Path: []string{ltPin}, Payload: a.NewNumberInt(77)}},
+		}},
+	})
+	require.NoError(t, err)
+
+	origDB := s1.st.db
+	s1.st.db = &failOpenCollectionDB{
+		DB:         origDB,
+		targetName: objId + "_" + ltDataset,
+		failErr:    errors.New("simulated capture open error"),
+	}
+	err = s1.st.Reindex(env.ctx, objId)
+	require.Error(t, err)
+	s1.st.db = origDB
+
+	assert.False(t, obj.Controller().ReindexPending(), "Reindex must abort before ResetForReindexWith")
+	rec := obj.Controller().Get(env.ctx, ltDataset, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, 77, rec.GetInt(ltPin), "device-local value must remain intact after aborted Reindex")
 }

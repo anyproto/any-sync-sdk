@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"io"
 	mrand "math/rand"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -511,5 +514,102 @@ func TestSweep_SpaceFilesCallbackCanReenterFreeUp(t *testing.T) {
 		assert.True(t, reentered)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "Sweep deadlocked when SpaceFiles triggered re-entrant FreeUp")
+	}
+}
+
+type multiSpaceRows struct {
+	mu      sync.Mutex
+	calls   map[string]int
+	errBySp map[string]error
+	files   map[string]map[string]bool
+}
+
+func (r *multiSpaceRows) SpaceFiles(_ context.Context, spId string) (map[string]bool, error) {
+	r.mu.Lock()
+	r.calls[spId]++
+	err := r.errBySp[spId]
+	files := r.files[spId]
+	r.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return files, nil
+}
+
+func (r *multiSpaceRows) ResolveIntent(context.Context, string, string, cid.Cid) ([]string, error) {
+	return nil, nil
+}
+
+func addFileInSpace(t *testing.T, st *store.Store, spId string, size int, seed int64, ref string) store.Info {
+	t.Helper()
+	ctx := context.Background()
+	plain := make([]byte, size)
+	mrand.New(mrand.NewSource(seed)).Read(plain)
+	key := make([]byte, 32)
+	_, err := rand.Read(key)
+	require.NoError(t, err)
+	b, err := st.NewBuild(ctx, spId)
+	require.NoError(t, err)
+	ct, err := crypt.NewEncryptReader(key, bytes.NewReader(plain))
+	require.NoError(t, err)
+	node, err := fileservice.NewFileHandler(b.Blockstore()).AddFile(ctx, ct)
+	require.NoError(t, err)
+	info, err := b.Finalize(ctx, node.Cid(), ref)
+	require.NoError(t, err)
+	return info
+}
+
+func TestSweepAndFreeUp_FailingSpaceMemoizedAndBlockedError(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	setClocks(t, -time.Second, -time.Second)
+
+	const (
+		badSpace  = "space.failing"
+		goodSpace = "space.healthy"
+	)
+	badCars := make([]store.Info, 0, 20)
+	for i := range 20 {
+		ref := fmt.Sprintf("bad-file-%d", i)
+		badCars = append(badCars, addFileInSpace(t, st, badSpace, 4096+i*17, int64(100+i), ref))
+	}
+	goodA := addFileInSpace(t, st, goodSpace, 16_384, 5001, "good-a")
+	goodB := addFileInSpace(t, st, goodSpace, 20_480, 5002, "good-b")
+
+	rows := &multiSpaceRows{
+		calls:   make(map[string]int),
+		errBySp: map[string]error{badSpace: errors.New("indeterminate space state")},
+		files: map[string]map[string]bool{
+			goodSpace: {"good-a": true, "good-b": true},
+		},
+	}
+	svc := New(st, rows, nil)
+
+	require.NoError(t, svc.Sweep(ctx))
+	assert.Equal(t, 1, rows.calls[badSpace], "Sweep must call SpaceFiles once per failing space per pass")
+	for i, car := range badCars {
+		cur, err := st.Info(ctx, badSpace, car.Root)
+		require.NoError(t, err, "failing space CAR %d must be retained", i)
+		assert.Equal(t, store.StateComplete, cur.State)
+		assert.Equal(t, []string{fmt.Sprintf("bad-file-%d", i)}, cur.Refs, "failing space refs must not be pruned")
+	}
+
+	clear(rows.calls)
+	freed, err := svc.FreeUp(ctx, 1<<30)
+	var blocked *BlockedSpacesError
+	require.ErrorAs(t, err, &blocked)
+	assert.Equal(t, []string{badSpace}, blocked.SpaceIds)
+	assert.Equal(t, goodA.Size+goodB.Size, freed, "healthy space bytes must still be reclaimed and reported")
+	assert.Equal(t, 1, rows.calls[badSpace], "FreeUp must call SpaceFiles once per failing space per pass")
+
+	for i, car := range badCars {
+		cur, gerr := st.Info(ctx, badSpace, car.Root)
+		require.NoError(t, gerr, "failing space CAR %d must survive FreeUp", i)
+		assert.Equal(t, store.StateComplete, cur.State)
+	}
+	for _, car := range []store.Info{goodA, goodB} {
+		cur, gerr := st.Info(ctx, goodSpace, car.Root)
+		require.NoError(t, gerr)
+		assert.Equal(t, store.StateOffload, cur.State)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/anyenc/anyencutil"
 	"github.com/anyproto/any-store/v2/query"
@@ -271,7 +272,13 @@ func (s *spaceImpl) upsertReadPage(ctx context.Context, objectId, dataset string
 		return nil, err
 	}
 	ctrl := obj.Controller()
-	coll := ctrl.Collection(ctx, dataset)
+	coll, err := ctrl.OpenForRead(ctx, dataset)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		coll, err = ctrl.ReopenCollection(ctx, dataset)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("spaceimpl: Upsert: open %q: %w", dataset, err)
+	}
 	if coll == nil {
 		return nil, nil
 	}
@@ -287,8 +294,22 @@ func (s *spaceImpl) upsertReadPage(ctx context.Context, objectId, dataset string
 	if len(vals) == 0 {
 		return nil, nil
 	}
-	iter, err := coll.Find(query.Key{Path: []string{crdt.IdField}, Filter: query.NewInValue(vals...)}).Iter(ctx)
+	filter := query.Key{Path: []string{crdt.IdField}, Filter: query.NewInValue(vals...)}
+	iter, err := coll.Find(filter).Iter(ctx)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		coll, err = ctrl.ReopenCollection(ctx, dataset)
+		if err != nil {
+			return nil, fmt.Errorf("spaceimpl: Upsert: reopen %q: %w", dataset, err)
+		}
+		if coll == nil {
+			return nil, nil
+		}
+		iter, err = coll.Find(filter).Iter(ctx)
+	}
 	if err != nil {
+		if isCollectionNotFound(err) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("spaceimpl: Upsert: read page: %w", err)
 	}
 	defer iter.Close()

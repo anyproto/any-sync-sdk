@@ -1741,6 +1741,15 @@ func (s *Store) Rebuilding(objectId string) bool {
 	return s.hasLoadFlag(objectId, loadFlagRebuilding)
 }
 
+// HasObjectApplyGap reports whether objectId currently has an unapplied-change gap.
+func (s *Store) HasObjectApplyGap(objectId string) bool {
+	if (s.gaps != nil && s.gaps.Has(objectId)) || s.Rebuilding(objectId) {
+		return true
+	}
+	obj := s.PeekLoaded(objectId)
+	return obj != nil && obj.HasApplyGap()
+}
+
 // Get returns the *object.Object for objectId, lazy-loading on first
 // access via the ocache LoadFunc. Concurrent Get on the same id
 // share one load; the LoadFunc runs Controller build, tree open,
@@ -1881,6 +1890,203 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 		}
 	}
 	return out, nil
+}
+
+// InspectTreeIdsByChangeType classifies every non-deleted, non-system head
+// entry in the space. Materialized trees matching changeType are returned
+// together with their local replay watermark state; entries that cannot be
+// proven to be deleted or a different tree type are returned in Unresolved.
+func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType string) (space.PayloadsInspection, error) {
+	if s.cs == nil {
+		return space.PayloadsInspection{}, errNoSpace
+	}
+	st := s.cs.Storage()
+	if st == nil {
+		return space.PayloadsInspection{}, errors.New("spaceobjects: space storage unavailable")
+	}
+	excluded := s.systemTreeIds(ctx, st)
+
+	type headCandidate struct {
+		heads      []string
+		id         string
+		lastAddSeq uint64
+	}
+	var candidates []headCandidate
+	if err := st.HeadStorage().IterateEntries(ctx, headstorage.IterOpts{}, func(e headstorage.HeadsEntry) (bool, error) {
+		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted {
+			return true, nil
+		}
+		if _, skip := excluded[e.Id]; skip {
+			return true, nil
+		}
+		candidates = append(candidates, headCandidate{
+			heads:      slices.Clone(e.Heads),
+			id:         e.Id,
+			lastAddSeq: e.LastAddSeq,
+		})
+		return true, nil
+	}); err != nil {
+		return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: iterate heads entries: %w", err)
+	}
+
+	var (
+		skiplistColl   anystore.Collection
+		skiplistOpened bool
+		metaColl       anystore.Collection
+		metaOpened     bool
+		insp           space.PayloadsInspection
+	)
+	isSkippedOtherType := func(id string) (bool, error) {
+		if s.db == nil {
+			return false, nil
+		}
+		if !skiplistOpened {
+			skiplistOpened = true
+			coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+skiplistDataset)
+			if err != nil {
+				if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
+					return false, nil
+				}
+				return false, fmt.Errorf("spaceobjects: open skiplist: %w", err)
+			}
+			skiplistColl = coll
+		}
+		if skiplistColl == nil {
+			return false, nil
+		}
+		doc, err := skiplistColl.FindId(ctx, id)
+		if err != nil {
+			if errors.Is(err, anystore.ErrDocNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("spaceobjects: read skiplist %s: %w", id, err)
+		}
+		tv := doc.Value().Get(skiplistTypeKey)
+		return tv != nil && tv.Type() == anyenc.TypeString && string(tv.GetStringBytes()) != changeType, nil
+	}
+	readMeta := func(id string) (crdt.MetaRow, error) {
+		if s.db == nil {
+			return crdt.MetaRow{}, nil
+		}
+		if !metaOpened {
+			metaOpened = true
+			coll, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+			if err != nil {
+				if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
+					return crdt.MetaRow{}, nil
+				}
+				return crdt.MetaRow{}, fmt.Errorf("spaceobjects: open _meta: %w", err)
+			}
+			metaColl = coll
+		}
+		if metaColl == nil {
+			return crdt.MetaRow{}, nil
+		}
+		row, _, err := crdt.ReadMetaRow(ctx, metaColl, id)
+		if err != nil {
+			return crdt.MetaRow{}, fmt.Errorf("spaceobjects: read _meta %s: %w", id, err)
+		}
+		return row, nil
+	}
+
+	for _, cand := range candidates {
+		ts, err := st.TreeStorage(ctx, cand.id)
+		if err != nil {
+			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrCollectionNotFound) {
+				skippedOther, serr := isSkippedOtherType(cand.id)
+				if serr != nil {
+					return space.PayloadsInspection{}, serr
+				}
+				if skippedOther {
+					continue
+				}
+				deleted, derr := s.TreeDeleted(ctx, cand.id)
+				if derr != nil {
+					return space.PayloadsInspection{}, derr
+				}
+				if deleted {
+					continue
+				}
+				insp.Unresolved = append(insp.Unresolved, cand.id)
+				continue
+			}
+			return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: open tree storage %s: %w", cand.id, err)
+		}
+		rootCh, err := ts.Root(ctx)
+		if err != nil {
+			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrDocNotFound) {
+				deleted, derr := s.TreeDeleted(ctx, cand.id)
+				if derr != nil {
+					return space.PayloadsInspection{}, derr
+				}
+				if deleted {
+					continue
+				}
+				insp.Unresolved = append(insp.Unresolved, cand.id)
+				continue
+			}
+			return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: read tree root %s: %w", cand.id, err)
+		}
+		raw := rootCh.RawTreeChangeWithId()
+		if raw == nil || raw.GetId() != cand.id {
+			insp.Unresolved = append(insp.Unresolved, cand.id)
+			continue
+		}
+		root, err := parseVerifiedRoot(raw)
+		if err != nil {
+			insp.Unresolved = append(insp.Unresolved, cand.id)
+			continue
+		}
+		if root.ChangeType != changeType {
+			continue
+		}
+		metaRow, err := readMeta(cand.id)
+		if err != nil {
+			return space.PayloadsInspection{}, err
+		}
+		insp.Materialized = append(insp.Materialized, space.PayloadsTreeInfo{
+			Heads:            cand.heads,
+			TreeId:           cand.id,
+			LastAddSeq:       cand.lastAddSeq,
+			MaxAddSeq:        metaRow.MaxAddSeq,
+			ReindexPending:   metaRow.ReindexPending,
+			ReplayWindowOpen: metaRow.Window != nil,
+		})
+	}
+	return insp, nil
+}
+
+func (s *Store) systemTreeIds(ctx context.Context, st spacestorage.SpaceStorage) map[string]struct{} {
+	excluded := make(map[string]struct{}, 4)
+	if s.spaceIndexObjId != "" {
+		excluded[s.spaceIndexObjId] = struct{}{}
+	}
+	if ss := st.StateStorage(); ss != nil {
+		if id := ss.SettingsId(); id != "" {
+			excluded[id] = struct{}{}
+		}
+		if state, err := ss.GetState(ctx); err == nil {
+			if state.SettingsId != "" {
+				excluded[state.SettingsId] = struct{}{}
+			}
+			if state.AclId != "" {
+				excluded[state.AclId] = struct{}{}
+			}
+		}
+	}
+	if acl := s.cs.Acl(); acl != nil {
+		if id := acl.Id(); id != "" {
+			excluded[id] = struct{}{}
+		}
+	}
+	if kv := s.cs.KeyValue(); kv != nil {
+		if ds := kv.DefaultStore(); ds != nil {
+			if id := ds.Id(); id != "" {
+				excluded[id] = struct{}{}
+			}
+		}
+	}
+	return excluded
 }
 
 // Derive makes a deterministic object on the space. Idempotent — a

@@ -1,0 +1,211 @@
+package spaceimpl
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	anyencv1 "github.com/anyproto/any-store/anyenc"
+	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-sync-sdk/internal/payloads"
+	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
+	"github.com/anyproto/any-sync-sdk/internal/subscribe"
+	"github.com/anyproto/any-sync-sdk/space"
+)
+
+func TestQuery_EvictionReopenAndRefillRebuilding(t *testing.T) {
+	ctx := context.Background()
+	s, objId, hdb := newOfflineSpaceHooked(t)
+
+	_, err := s.Modify(ctx, space.ModifyBatch{
+		ObjectId: objId,
+		Dataset:  "wt_notes",
+		Records: []space.RecordModify{
+			{Id: "r1", Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "alpha"}}},
+			{Id: "r2", Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "beta"}}},
+		},
+	})
+	require.NoError(t, err)
+
+	obj, err := s.store.Get(ctx, objId)
+	require.NoError(t, err)
+	ctrl := obj.Controller()
+
+	// Warm cached handle, then evict handles right between resolveTarget and page read inside Snapshot.
+	coll, err := ctrl.OpenForRead(ctx, "wt_notes")
+	require.NoError(t, err)
+	require.NotNil(t, coll)
+
+	hdb.setOnReadTx(func() {
+		require.NoError(t, ctrl.CloseOwnedCollections())
+	})
+	snap, err := s.Query(objId, "wt_notes").Sort("title").Snapshot(ctx, space.QueryOpts{IncludeTotal: true})
+	require.NoError(t, err)
+	require.Len(t, snap.Initial, 2)
+	assert.Equal(t, 2, snap.Total)
+
+	// On a fresh space, close the cached handle directly (leaving it in ctrl's cache)
+	// so Subscribe, All, Count, and Upsert all hit ErrCollectionClosed and recover via ReopenCollection.
+	s2, objId2, _ := newOfflineSpaceHooked(t)
+	_, err = s2.Modify(ctx, space.ModifyBatch{
+		ObjectId: objId2,
+		Dataset:  "wt_notes",
+		Records: []space.RecordModify{
+			{Id: "r1", Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "one"}}},
+			{Id: "r2", Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "two"}}},
+		},
+	})
+	require.NoError(t, err)
+
+	obj2, err := s2.store.Get(ctx, objId2)
+	require.NoError(t, err)
+	ctrl2 := obj2.Controller()
+	coll2, err := ctrl2.OpenForRead(ctx, "wt_notes")
+	require.NoError(t, err)
+	require.NotNil(t, coll2)
+	require.NoError(t, coll2.Close())
+
+	subRes, err := s2.Query(objId2, "wt_notes").Sort("title").Subscribe(ctx, space.QueryOpts{IncludeTotal: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = subRes.Sub.Close() })
+	require.Len(t, subRes.Initial, 2)
+	assert.Equal(t, 2, subRes.Total)
+
+	require.NoError(t, coll2.Close())
+	allRows, err := s2.Query(objId2, "wt_notes").Sort("title").All(ctx)
+	require.NoError(t, err)
+	assert.Len(t, allRows, 2)
+
+	cnt, err := s2.Query(objId2, "wt_notes").Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, cnt)
+
+	// upsertReadPage must also reopen on a closed cached handle instead of treating it as empty.
+	stored, err := s2.upsertReadPage(ctx, objId2, "wt_notes", []space.UpsertRecord{{Id: "r1"}, {Id: "r2"}})
+	require.NoError(t, err)
+	assert.Len(t, stored, 2)
+
+	// newRefill: reopening on ErrCollectionClosed returns rows when not rebuilding,
+	// and defers (ErrRefillDeferred) instead of drifting when rebuilding is active.
+	closedColl, err := ctrl2.ReopenCollection(ctx, "wt_notes")
+	require.NoError(t, err)
+	require.NotNil(t, closedColl)
+	require.NoError(t, closedColl.Close())
+
+	rebuilding := false
+	refill := newRefill(refillSpec{
+		ctx:   ctx,
+		store: s2.store,
+		source: func(context.Context, any) (refillTarget, error) {
+			return refillTarget{
+				coll:       closedColl,
+				filter:     withoutTombstones(nil),
+				stored:     withoutTombstones(nil),
+				rebuilding: func() bool { return rebuilding },
+				reopen:     func(c context.Context) (anystore.Collection, error) { return ctrl2.ReopenCollection(c, "wt_notes") },
+			}, nil
+		},
+	})
+
+	read, err := refill(obj2)
+	require.NoError(t, err)
+	var seen []string
+	require.NoError(t, read.Rows(func(id string, _ *anyenc.Value) { seen = append(seen, id) }))
+	assert.ElementsMatch(t, []string{"r1", "r2"}, seen)
+	got, err := read.Lookup("r1")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	read.Close()
+
+	rebuilding = true
+	readRebuild, err := refill(obj2)
+	require.NoError(t, err)
+	defer readRebuild.Close()
+	err = readRebuild.Rows(func(string, *anyenc.Value) {})
+	require.ErrorIs(t, err, subscribe.ErrRefillDeferred)
+	_, err = readRebuild.Lookup("r1")
+	require.ErrorIs(t, err, subscribe.ErrRefillDeferred)
+
+	// Also verify nil collection while rebuilding defers rather than returning empty.
+	nilRebuildRefill := newRefill(refillSpec{
+		ctx:   ctx,
+		store: s2.store,
+		source: func(context.Context, any) (refillTarget, error) {
+			return refillTarget{
+				coll:       nil,
+				rebuilding: func() bool { return true },
+			}, nil
+		},
+	})
+	_, err = nilRebuildRefill(obj2)
+	require.ErrorIs(t, err, subscribe.ErrRefillDeferred)
+}
+
+func TestPayloads_InspectFindRowAndSpaceFilesStrictErrors(t *testing.T) {
+	ctx := context.Background()
+	s, ownerId := newOfflineSpace(t)
+	s.parent = &Service{}
+
+	pa := s.PayloadsInternal()
+	fileId, payloadsObjId, err := pa.RegisterFile(ctx, ownerId, RegisterFileOpts{
+		RootCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+		Size:    128,
+		Enc:     payloads.EncPayload{Name: "doc.bin"},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, fileId)
+	require.NotEmpty(t, payloadsObjId)
+
+	// Fresh healthy space InspectObjects must have zero unresolved entries.
+	inspector, ok := s.Payloads().(space.PayloadsInspector)
+	require.True(t, ok, "PayloadsView must implement optional PayloadsInspector")
+	insp, err := inspector.InspectObjects(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, insp.Unresolved)
+	require.Len(t, insp.Materialized, 1)
+	assert.Equal(t, payloadsObjId, insp.Materialized[0].TreeId)
+	assert.NotEmpty(t, insp.Materialized[0].Heads)
+
+	// spaceFilesFromImpl succeeds on healthy space and reports the registered row.
+	files, err := spaceFilesFromImpl(ctx, s)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{fileId: false}, files)
+
+	// spaceFilesFromImpl returns an indeterminate error when an object apply gap is present.
+	gaps := spaceobjects.NewGapSet()
+	s.store.SetGapSet(gaps)
+	gaps.Set(payloadsObjId, true)
+	_, err = spaceFilesFromImpl(ctx, s)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unapplied change gap")
+	gaps.Set(payloadsObjId, false)
+
+	// Corrupt payloads tree root so InspectTreeIdsByChangeType reports it Unresolved.
+	handle, err := s.app.GetSpace(ctx, s.id)
+	require.NoError(t, err)
+	changesColl, err := handle.Inner().Storage().AnyStore().OpenCollection(ctx, "changes")
+	require.NoError(t, err)
+	rootDoc, err := changesColl.FindId(ctx, payloadsObjId)
+	require.NoError(t, err)
+	origBytes := rootDoc.Value().MarshalTo(nil)
+	arena := &anyencv1.Arena{}
+	corruptDoc, err := anyencv1.Parse(origBytes)
+	require.NoError(t, err)
+	corruptDoc.Set("r", arena.NewBinary([]byte("damaged-payloads-root")))
+	require.NoError(t, changesColl.UpsertOne(ctx, corruptDoc))
+
+	// With no KV index entry (filesStore == nil), FindRow falls back to scanning and
+	// must return a non-ErrNotFound error so RunFileJob retains pending upload jobs.
+	_, err = pa.FindRow(ctx, fileId)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, space.ErrNotFound), "unresolved payloads tree must not collapse to ErrNotFound")
+
+	// spaceFilesFromImpl also fails closed when any tree is unresolved.
+	_, err = spaceFilesFromImpl(ctx, s)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unresolved")
+}

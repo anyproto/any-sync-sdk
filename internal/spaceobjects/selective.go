@@ -131,6 +131,9 @@ func (s *Store) ShouldPullTree(ctx context.Context, treeId string, raw *treechan
 	if !s.SelectiveMode() {
 		return true
 	}
+	if raw == nil || raw.GetId() != treeId {
+		return true
+	}
 	root, err := parseVerifiedRoot(raw)
 	if err != nil {
 		return true

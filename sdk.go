@@ -154,11 +154,19 @@ func (s *SDK) FileCacheSize(ctx context.Context) (int64, error) {
 	return s.filesGC.CacheSize(ctx)
 }
 
+// FileCacheBlockedError is returned by FreeUpFileCache when one or more spaces
+// could not be resolved during reclamation. Cached bytes in those spaces were
+// retained; the returned freed byte count still reflects bytes reclaimed from
+// healthy spaces.
+type FileCacheBlockedError = gc.BlockedSpacesError
+
 // FreeUpFileCache reclaims local file bytes until at least `bytes` are
 // freed, least-recently-used first, dropping only content that is safe
 // to drop (backed up on the network — a later Open refetches — or no
 // longer referenced by any file). Returns the bytes actually freed,
 // which is less than requested when nothing else is safely evictable.
+// When any consulted space cannot be resolved, returns a
+// *FileCacheBlockedError alongside the bytes freed from healthy spaces.
 func (s *SDK) FreeUpFileCache(ctx context.Context, bytes int64) (freed int64, err error) {
 	return s.filesGC.FreeUp(ctx, bytes)
 }

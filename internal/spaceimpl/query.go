@@ -105,6 +105,7 @@ type refillTarget struct {
 	stored     query.Filter
 	final      func(id string) bool
 	rebuilding func() bool
+	reopen     func(ctx context.Context) (anystore.Collection, error)
 }
 
 // refillSource resolves a refill's target within txCtx from the apply's Event.Source.
@@ -149,6 +150,9 @@ func objectSource(store *spaceobjects.Store, objectId, dataset string, filter qu
 		}
 		coll, err := ctrl.PeekCollection(txCtx, dataset)
 		if err != nil {
+			if store.Rebuilding(objectId) {
+				return refillTarget{}, errRefillRebuilding
+			}
 			return refillTarget{}, err
 		}
 		rows := objectRows(ctrl, objectId, dataset)
@@ -157,6 +161,9 @@ func objectSource(store *spaceobjects.Store, objectId, dataset string, filter qu
 			filter:     withoutTombstones(scopedFilter(rows, filter)),
 			stored:     withoutTombstones(rows),
 			rebuilding: func() bool { return store.Rebuilding(objectId) },
+			reopen: func(ctx context.Context) (anystore.Collection, error) {
+				return ctrl.ReopenCollection(ctx, dataset)
+			},
 		}, nil
 	}
 }
@@ -190,6 +197,9 @@ func newRefill(spec refillSpec) subscribe.RefillFn {
 		}
 		if t.coll == nil {
 			_ = tx.Commit()
+			if t.rebuilding != nil && t.rebuilding() {
+				return subscribe.RefillRead{}, errRefillRebuilding
+			}
 			return subscribe.RefillRead{
 				Rows:       func(func(id string, doc *anyenc.Value)) error { return nil },
 				Lookup:     func(string) (*anyenc.Value, error) { return nil, nil },
@@ -200,11 +210,38 @@ func newRefill(spec refillSpec) subscribe.RefillFn {
 		}
 		return subscribe.RefillRead{
 			Rows: func(yield func(id string, doc *anyenc.Value)) error {
-				err := readWindow(txCtx, t.coll, t.filter, spec.sort, spec.limit, spec.offset, yield)
-				if errors.Is(err, anystore.ErrCollectionNotFound) {
-					if t.rebuilding != nil && t.rebuilding() {
+				var rowsYielded int
+				run := func(c anystore.Collection) error {
+					return readWindow(txCtx, c, t.filter, spec.sort, spec.limit, spec.offset, func(id string, v *anyenc.Value) {
+						rowsYielded++
+						yield(id, v)
+					})
+				}
+				err := run(t.coll)
+				if err != nil && t.rebuilding != nil && t.rebuilding() {
+					return errRefillRebuilding
+				}
+				if errors.Is(err, anystore.ErrCollectionClosed) && rowsYielded == 0 && t.reopen != nil {
+					reopened, oerr := t.reopen(txCtx)
+					if oerr != nil {
+						if t.rebuilding != nil && t.rebuilding() {
+							return errRefillRebuilding
+						}
+						return oerr
+					}
+					if reopened == nil {
+						if t.rebuilding != nil && t.rebuilding() {
+							return errRefillRebuilding
+						}
+						return nil
+					}
+					t.coll = reopened
+					err = run(reopened)
+					if err != nil && t.rebuilding != nil && t.rebuilding() {
 						return errRefillRebuilding
 					}
+				}
+				if isCollectionNotFound(err) {
 					return nil
 				}
 				return err
@@ -213,11 +250,34 @@ func newRefill(spec refillSpec) subscribe.RefillFn {
 				if t.final != nil && !t.final(id) {
 					return nil, errRefillRebuilding
 				}
+				if t.rebuilding != nil && t.rebuilding() {
+					return nil, errRefillRebuilding
+				}
 				v, err := lookupStored(txCtx, t.coll, t.stored, id)
-				if errors.Is(err, anystore.ErrCollectionNotFound) {
-					if t.rebuilding != nil && t.rebuilding() {
+				if err != nil && t.rebuilding != nil && t.rebuilding() {
+					return nil, errRefillRebuilding
+				}
+				if errors.Is(err, anystore.ErrCollectionClosed) && t.reopen != nil {
+					reopened, oerr := t.reopen(txCtx)
+					if oerr != nil {
+						if t.rebuilding != nil && t.rebuilding() {
+							return nil, errRefillRebuilding
+						}
+						return nil, oerr
+					}
+					if reopened == nil {
+						if t.rebuilding != nil && t.rebuilding() {
+							return nil, errRefillRebuilding
+						}
+						return nil, nil
+					}
+					t.coll = reopened
+					v, err = lookupStored(txCtx, reopened, t.stored, id)
+					if err != nil && t.rebuilding != nil && t.rebuilding() {
 						return nil, errRefillRebuilding
 					}
+				}
+				if isCollectionNotFound(err) {
 					return nil, nil
 				}
 				return v, err
@@ -442,7 +502,21 @@ func (q *queryImpl) Snapshot(ctx context.Context, opts space.QueryOpts) (*space.
 
 	combined := withoutTombstones(q.scoped())
 	initial, err := q.page(tx.Context(), coll, combined)
-	if errors.Is(err, anystore.ErrCollectionNotFound) {
+	if errors.Is(err, anystore.ErrCollectionClosed) && ctrl != nil {
+		coll, err = ctrl.ReopenCollection(tx.Context(), q.dataset)
+		if err != nil {
+			return nil, err
+		}
+		if coll == nil {
+			total := -1
+			if opts.IncludeTotal {
+				total = 0
+			}
+			return &space.QueryResult{Initial: nil, Total: total, ApplySeq: seq, StoreEpoch: epoch}, nil
+		}
+		initial, err = q.page(tx.Context(), coll, combined)
+	}
+	if isCollectionNotFound(err) {
 		total := -1
 		if opts.IncludeTotal {
 			total = 0
@@ -457,6 +531,17 @@ func (q *queryImpl) Snapshot(ctx context.Context, opts space.QueryOpts) (*space.
 	hasNext := false
 	if opts.IncludeTotal {
 		total, err = q.totalWithin(tx.Context(), coll, combined, int(q.limit), len(initial))
+		if errors.Is(err, anystore.ErrCollectionClosed) && ctrl != nil {
+			coll, err = ctrl.ReopenCollection(tx.Context(), q.dataset)
+			if err != nil {
+				return nil, err
+			}
+			if coll == nil {
+				total = 0
+			} else {
+				total, err = q.totalWithin(tx.Context(), coll, combined, int(q.limit), len(initial))
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -592,7 +677,9 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 			// write tx. Under the fence the lookup is then a map hit; a
 			// collection that appears in between is peeked without
 			// that write.
-			obj.Controller().Collection(ctx, q.dataset)
+			if _, oerr := obj.Controller().OpenForRead(ctx, q.dataset); oerr != nil && !errors.Is(oerr, anystore.ErrCollectionClosed) {
+				return nil, fmt.Errorf("query: %w", oerr)
+			}
 			q.rows = objectRows(obj.Controller(), q.objectId, q.dataset)
 		}
 	}
@@ -679,19 +766,35 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 			return nil
 		}
 		snapshotColl = coll
-		rerr := readWindow(txCtx, coll, combined, q.sort, q.limit, q.offset, func(id string, v *anyenc.Value) {
-			// Every row the read returned counts toward the cap,
-			// including one skipped below.
-			yielded++
-			// Initial's copy of the visible rows, cloned off the
-			// iterator's reused buffer. The sentinel is the engine's
-			// alone, and an unbounded sub keeps no copy of its own.
-			if id != "" && (q.limit == 0 || len(snapshotRows) < int(q.limit)) {
-				snapshotRows = append(snapshotRows, anyencx.Clone(v))
+		runRead := func(c anystore.Collection) error {
+			return readWindow(txCtx, c, combined, q.sort, q.limit, q.offset, func(id string, v *anyenc.Value) {
+				// Every row the read returned counts toward the cap,
+				// including one skipped below.
+				yielded++
+				// Initial's copy of the visible rows, cloned off the
+				// iterator's reused buffer. The sentinel is the engine's
+				// alone, and an unbounded sub keeps no copy of its own.
+				if id != "" && (q.limit == 0 || len(snapshotRows) < int(q.limit)) {
+					snapshotRows = append(snapshotRows, anyencx.Clone(v))
+				}
+				yield(id, v)
+			})
+		}
+		rerr := runRead(coll)
+		if errors.Is(rerr, anystore.ErrCollectionClosed) && yielded == 0 && obj != nil {
+			reopened, oerr := obj.Controller().ReopenCollection(txCtx, q.dataset)
+			if oerr != nil {
+				return oerr
 			}
-			yield(id, v)
-		})
-		if errors.Is(rerr, anystore.ErrCollectionNotFound) {
+			if reopened == nil {
+				snapshotColl = nil
+				snapshotRows = nil
+				return nil
+			}
+			snapshotColl = reopened
+			rerr = runRead(reopened)
+		}
+		if isCollectionNotFound(rerr) {
 			snapshotColl = nil
 			snapshotRows = nil
 			yielded = 0
@@ -716,6 +819,17 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 				asked = int(q.limit) + 1
 			}
 			totalCount, countErr = q.totalWithin(snapshotTx.Context(), snapshotColl, combined, asked, yielded)
+			if errors.Is(countErr, anystore.ErrCollectionClosed) && obj != nil {
+				reopened, oerr := obj.Controller().ReopenCollection(snapshotTx.Context(), q.dataset)
+				if oerr != nil {
+					countErr = oerr
+				} else if reopened == nil {
+					totalCount = 0
+					countErr = nil
+				} else {
+					totalCount, countErr = q.totalWithin(snapshotTx.Context(), reopened, combined, asked, yielded)
+				}
+			}
 		}
 	}
 	if snapshotTx != nil {
@@ -827,19 +941,36 @@ func (q *queryImpl) Count(ctx context.Context) (int, error) {
 	if q.parseErr != nil {
 		return 0, q.parseErr
 	}
-	coll, err := q.collection(ctx)
+	coll, ctrl, err := q.resolveTarget(ctx)
 	if err != nil {
 		return 0, err
 	}
 	if coll == nil {
 		return 0, nil
 	}
-	return coll.Find(q.findFilter()).Count(ctx)
+	n, err := coll.Find(q.findFilter()).Count(ctx)
+	if errors.Is(err, anystore.ErrCollectionClosed) && ctrl != nil {
+		coll, err = ctrl.ReopenCollection(ctx, q.dataset)
+		if err != nil {
+			return 0, err
+		}
+		if coll == nil {
+			return 0, nil
+		}
+		n, err = coll.Find(q.findFilter()).Count(ctx)
+	}
+	if isCollectionNotFound(err) {
+		return 0, nil
+	}
+	return n, err
 }
 
 // Iter opens a streaming iterator over the matching records.
 func (q *queryImpl) Iter(ctx context.Context) (space.Iterator, error) {
-	coll, err := q.collection(ctx)
+	if q.parseErr != nil {
+		return nil, q.parseErr
+	}
+	coll, ctrl, err := q.resolveTarget(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -851,7 +982,24 @@ func (q *queryImpl) Iter(ctx context.Context) (space.Iterator, error) {
 		return nil, err
 	}
 	asIter, err := built.Iter(ctx)
+	if errors.Is(err, anystore.ErrCollectionClosed) && ctrl != nil {
+		coll, err = ctrl.ReopenCollection(ctx, q.dataset)
+		if err != nil {
+			return nil, err
+		}
+		if coll == nil {
+			return emptyIterator{}, nil
+		}
+		built, err = q.build(coll)
+		if err != nil {
+			return nil, err
+		}
+		asIter, err = built.Iter(ctx)
+	}
 	if err != nil {
+		if isCollectionNotFound(err) {
+			return emptyIterator{}, nil
+		}
 		return nil, err
 	}
 	return &queryIterator{inner: asIter}, nil
@@ -906,7 +1054,18 @@ func resolveCollection(ctx context.Context, store *spaceobjects.Store, objectId,
 	}
 	// The controller that supplies the collection says how the object's
 	// rows are scoped in it (objectRows).
-	return ctrl.Collection(ctx, dataset), ctrl, nil
+	coll, err = ctrl.OpenForRead(ctx, dataset)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		coll, err = ctrl.ReopenCollection(ctx, dataset)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("query: %w", err)
+	}
+	return coll, ctrl, nil
+}
+
+func isCollectionNotFound(err error) bool {
+	return errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed)
 }
 
 // checkDataset refuses a read through ctrl of a dataset neither it nor

@@ -18,16 +18,18 @@ type payloadsView struct {
 	keys *aclKeyProvider
 }
 
-// Payloads returns the read-only payloads view. See space.PayloadsView.
-func (s *spaceImpl) Payloads() space.PayloadsView {
-	return &payloadsView{s: s, keys: &aclKeyProvider{s: s}}
-}
-
 // ListObjects enumerates the materialized payloads objects by their
 // tree root's changeType — the signed, content-addressed class marker,
 // so the set can't be spoofed and needs no collection-name parsing.
 func (v *payloadsView) ListObjects(ctx context.Context) ([]string, error) {
 	return v.s.store.TreeIdsByChangeType(ctx, payloads.ChangeType)
+}
+
+// InspectObjects classifies non-deleted, non-system head entries and returns
+// materialized payloads trees with replay watermarks alongside any entries
+// that could not be safely classified.
+func (v *payloadsView) InspectObjects(ctx context.Context) (space.PayloadsInspection, error) {
+	return v.s.store.InspectTreeIdsByChangeType(ctx, payloads.ChangeType)
 }
 
 // ListRows reads every live row of one payloads object and maps it to
@@ -61,3 +63,13 @@ func (v *payloadsView) ListRows(ctx context.Context, payloadsObjectId string) ([
 	}
 	return out, nil
 }
+
+// Payloads returns the read-only payloads view. See space.PayloadsView.
+func (s *spaceImpl) Payloads() space.PayloadsView {
+	return &payloadsView{s: s, keys: &aclKeyProvider{s: s}}
+}
+
+var (
+	_ space.PayloadsView      = (*payloadsView)(nil)
+	_ space.PayloadsInspector = (*payloadsView)(nil)
+)

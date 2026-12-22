@@ -71,7 +71,10 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	storeLog.Info("reindex: rebuilding object",
 		zap.String("objectId", objectId),
 		zap.Strings("datasets", stale))
-	leaves := s.reindexLeavesForPrepare(ctx, objectId, ctrl)
+	leaves, err := s.reindexLeavesForPrepare(ctx, objectId, ctrl)
+	if err != nil {
+		return nil, err
+	}
 	detColl, derr := s.detachedIfExists(ctx)
 	if derr != nil {
 		return nil, fmt.Errorf("spaceobjects: reindex check detached %s: %w", objectId, derr)
@@ -123,67 +126,122 @@ func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crd
 	return nil
 }
 
-func (s *Store) reindexLeavesForPrepare(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
+func (s *Store) reindexLeavesForPrepare(ctx context.Context, objectId string, ctrl *crdt.Controller) ([]localLeaf, error) {
 	if ctrl.ReindexPending() {
-		return crdt.MergeLocalLeaves(
-			ctrl.ReindexLocalLeaves(),
-			s.captureMaterializedLocalLeaves(ctx, objectId, ctrl),
-		)
+		mat, err := s.captureMaterializedLocalLeaves(ctx, objectId, ctrl)
+		if err != nil {
+			return nil, err
+		}
+		return crdt.MergeLocalLeaves(ctrl.ReindexLocalLeaves(), mat), nil
 	}
 	return s.captureLocalLeaves(ctx, objectId, ctrl)
 }
 
 // captureLocalLeaves reads the object's local-scope values and merges any pre-existing deferred leaves from _reindex_local.
-func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
+func (s *Store) captureLocalLeaves(ctx context.Context, objectId string, ctrl *crdt.Controller) ([]localLeaf, error) {
 	var deferred []localLeaf
 	if s.db != nil {
 		var derr error
 		deferred, derr = crdt.ReadReindexLocalLeaves(ctx, s.db, objectId)
 		if derr != nil {
-			storeLog.Warn("reindex: read deferred local values",
-				zap.String("objectId", objectId), zap.Error(derr))
+			return nil, fmt.Errorf("spaceobjects: reindex read deferred local values %s: %w", objectId, derr)
 		}
 	}
-	out := s.captureMaterializedLocalLeaves(ctx, objectId, ctrl)
+	out, err := s.captureMaterializedLocalLeaves(ctx, objectId, ctrl)
+	if err != nil {
+		return nil, err
+	}
 	deferred = filterSupersededLeaves(ctx, ctrl, deferred)
-	return crdt.MergeLocalLeaves(deferred, out)
+	return crdt.MergeLocalLeaves(deferred, out), nil
 }
 
-func (s *Store) captureMaterializedLocalLeaves(ctx context.Context, objectId string, ctrl *crdt.Controller) []localLeaf {
+func (s *Store) captureMaterializedLocalLeaves(ctx context.Context, objectId string, ctrl *crdt.Controller) ([]localLeaf, error) {
 	var out []localLeaf
 	for _, dataset := range ctrl.RegisteredDatasets() {
-		var err error
 		if ctrl.IsShared(dataset) {
 			// One row per object in a per-space collection: read this
 			// object's row directly, and resolve the dynamic per-property
 			// heads through the type registry (the objects dataset carries
 			// per-property scopes the schema can't declare).
-			coll := ctrl.Collection(ctx, dataset)
+			coll, oerr := ctrl.OpenForRead(ctx, dataset)
+			if errors.Is(oerr, anystore.ErrCollectionClosed) {
+				coll, oerr = ctrl.ReopenCollection(ctx, dataset)
+			}
+			if oerr != nil {
+				return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, oerr)
+			}
 			if coll == nil {
 				continue // never materialized
 			}
+			n := len(out)
+			var err error
 			out, err = s.captureSharedRow(ctx, sharedCaptureIn{
 				coll:     coll,
 				objectId: objectId,
 				dataset:  dataset,
 				ctrl:     ctrl,
 			}, out)
+			if errors.Is(err, anystore.ErrCollectionClosed) {
+				out = out[:n]
+				coll, oerr = ctrl.ReopenCollection(ctx, dataset)
+				if oerr != nil {
+					return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, oerr)
+				}
+				if coll == nil {
+					continue
+				}
+				out, err = s.captureSharedRow(ctx, sharedCaptureIn{
+					coll:     coll,
+					objectId: objectId,
+					dataset:  dataset,
+					ctrl:     ctrl,
+				}, out)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, err)
+			}
 		} else if ctrl.IsKeyed(dataset) {
 			fields := ctrl.LocalFields(dataset)
 			if len(fields) == 0 {
 				continue
 			}
-			coll := ctrl.Collection(ctx, dataset)
+			coll, oerr := ctrl.OpenForRead(ctx, dataset)
+			if errors.Is(oerr, anystore.ErrCollectionClosed) {
+				coll, oerr = ctrl.ReopenCollection(ctx, dataset)
+			}
+			if oerr != nil {
+				return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, oerr)
+			}
 			if coll == nil {
 				continue
 			}
 			n := len(out)
+			var err error
 			out, err = captureRecordFields(ctx, recordCaptureIn{
 				coll:    coll,
 				dataset: dataset,
 				fields:  fields,
 				rows:    crdt.KeyedRows(objectId),
 			}, out)
+			if errors.Is(err, anystore.ErrCollectionClosed) {
+				out = out[:n]
+				coll, oerr = ctrl.ReopenCollection(ctx, dataset)
+				if oerr != nil {
+					return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, oerr)
+				}
+				if coll == nil {
+					continue
+				}
+				out, err = captureRecordFields(ctx, recordCaptureIn{
+					coll:    coll,
+					dataset: dataset,
+					fields:  fields,
+					rows:    crdt.KeyedRows(objectId),
+				}, out)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, err)
+			}
 			for i := n; i < len(out); i++ {
 				out[i].RecordId = crdt.KeyedRecordId(objectId, out[i].RecordId)
 			}
@@ -196,8 +254,13 @@ func (s *Store) captureMaterializedLocalLeaves(ctx context.Context, objectId str
 			hadCached := ctrl.HasCachedCollection(dataset)
 			coll, oerr := s.OpenObjectCollection(ctx, objectId, dataset)
 			if oerr != nil {
-				continue
+				if errors.Is(oerr, anystore.ErrCollectionNotFound) && !errors.Is(oerr, anystore.ErrCollectionClosed) {
+					continue
+				}
+				return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, oerr)
 			}
+			n := len(out)
+			var err error
 			out, err = captureRecordFields(ctx, recordCaptureIn{
 				coll:    coll,
 				dataset: dataset,
@@ -206,13 +269,30 @@ func (s *Store) captureMaterializedLocalLeaves(ctx context.Context, objectId str
 			if !hadCached {
 				_ = coll.Close()
 			}
-		}
-		if err != nil {
-			storeLog.Warn("reindex: capture local values",
-				zap.String("objectId", objectId), zap.String("dataset", dataset), zap.Error(err))
+			if errors.Is(err, anystore.ErrCollectionClosed) {
+				out = out[:n]
+				coll, oerr = s.OpenObjectCollection(ctx, objectId, dataset)
+				if oerr != nil {
+					if errors.Is(oerr, anystore.ErrCollectionNotFound) && !errors.Is(oerr, anystore.ErrCollectionClosed) {
+						continue
+					}
+					return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, oerr)
+				}
+				out, err = captureRecordFields(ctx, recordCaptureIn{
+					coll:    coll,
+					dataset: dataset,
+					fields:  fields,
+				}, out)
+				if !hadCached {
+					_ = coll.Close()
+				}
+			}
+			if err != nil {
+				return nil, fmt.Errorf("spaceobjects: reindex capture %s/%s: %w", objectId, dataset, err)
+			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 func filterSupersededLeaves(ctx context.Context, ctrl *crdt.Controller, leaves []localLeaf) []localLeaf {
@@ -847,7 +927,10 @@ func (s *Store) Reindex(ctx context.Context, objectId string) error {
 		}
 		err = obj.RetireForRebuild(func() error {
 			ctrl := obj.Controller()
-			leaves := s.reindexLeavesForPrepare(ctx, objectId, ctrl)
+			leaves, lerr := s.reindexLeavesForPrepare(ctx, objectId, ctrl)
+			if lerr != nil {
+				return lerr
+			}
 			if err := ctrl.ResetForReindexWith(ctx, leaves, unparkInTx); err != nil {
 				return err
 			}

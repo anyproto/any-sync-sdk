@@ -233,7 +233,7 @@ func (c *Controller) openForRead(ctx context.Context, dataset string) (anystore.
 		return nil, nil
 	}
 	coll, err := c.db.OpenCollection(ctx, c.objectId+"_"+dataset)
-	if errors.Is(err, anystore.ErrCollectionNotFound) {
+	if isCollectionNotFound(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -370,7 +370,34 @@ func (c *Controller) PeekCollection(ctx context.Context, dataset string) (anysto
 		return nil, nil
 	}
 	coll, err := c.db.OpenCollection(ctx, c.objectId+"_"+dataset)
-	if errors.Is(err, anystore.ErrCollectionNotFound) {
+	if isCollectionNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return coll, nil
+}
+
+// ReopenCollection opens the dataset's on-disk collection directly by name,
+// bypassing the per-object handle cache and skipping index reconciliation.
+// Shared datasets return their store-owned handle if present. Returns
+// (nil, nil) when the dataset has no handler or no collection exists on disk.
+func (c *Controller) ReopenCollection(ctx context.Context, dataset string) (anystore.Collection, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if _, isShared := c.shared[dataset]; isShared {
+		c.collMu.Lock()
+		coll := c.collections[dataset]
+		c.collMu.Unlock()
+		return coll, nil
+	}
+	if _, ok := c.handlers[dataset]; !ok {
+		return nil, nil
+	}
+	coll, err := c.db.OpenCollection(ctx, c.objectId+"_"+dataset)
+	if isCollectionNotFound(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -412,21 +439,7 @@ func (c *Controller) Get(ctx context.Context, dataset, id string) *anyenc.Value 
 // read that failed: (nil, nil) when the dataset or the record does not
 // exist, the store's error otherwise. Cloned like Get.
 func (c *Controller) Lookup(ctx context.Context, dataset, id string) (*anyenc.Value, error) {
-	coll, err := c.openForRead(ctx, dataset)
-	if err != nil {
-		return nil, err
-	}
-	if coll == nil {
-		return nil, nil
-	}
-	doc, err := coll.FindId(ctx, c.StoreId(dataset, id))
-	if errors.Is(err, anystore.ErrDocNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return anyencx.Clone(doc.Value()), nil
+	return c.LookupStored(ctx, dataset, c.StoreId(dataset, id))
 }
 
 // GetStored returns the record stored under storeId in the dataset, or
@@ -443,6 +456,9 @@ func (c *Controller) GetStored(ctx context.Context, dataset, storeId string) *an
 // collection or the record does not exist, the store's error otherwise.
 func (c *Controller) LookupStored(ctx context.Context, dataset, storeId string) (*anyenc.Value, error) {
 	coll, err := c.openForRead(ctx, dataset)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		coll, err = c.ReopenCollection(ctx, dataset)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +466,17 @@ func (c *Controller) LookupStored(ctx context.Context, dataset, storeId string) 
 		return nil, nil
 	}
 	doc, err := coll.FindId(ctx, storeId)
-	if errors.Is(err, anystore.ErrDocNotFound) {
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		coll, err = c.ReopenCollection(ctx, dataset)
+		if err != nil {
+			return nil, err
+		}
+		if coll == nil {
+			return nil, nil
+		}
+		doc, err = coll.FindId(ctx, storeId)
+	}
+	if errors.Is(err, anystore.ErrDocNotFound) || isCollectionNotFound(err) {
 		return nil, nil
 	}
 	if err != nil {
@@ -581,6 +607,9 @@ func (c *Controller) Records(ctx context.Context, dataset string) []*anyenc.Valu
 // dataset without a collection is (nil, nil).
 func (c *Controller) ListRecords(ctx context.Context, dataset string) (out []*anyenc.Value, err error) {
 	coll, err := c.openForRead(ctx, dataset)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		coll, err = c.ReopenCollection(ctx, dataset)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +621,20 @@ func (c *Controller) ListRecords(ctx context.Context, dataset string) (out []*an
 		filter = c.objectRows()
 	}
 	iter, err := coll.Find(filter).Iter(ctx)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		coll, err = c.ReopenCollection(ctx, dataset)
+		if err != nil {
+			return nil, err
+		}
+		if coll == nil {
+			return nil, nil
+		}
+		iter, err = coll.Find(filter).Iter(ctx)
+	}
 	if err != nil {
+		if isCollectionNotFound(err) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("crdt: records iter: %w", err)
 	}
 	defer iter.Close()
@@ -613,4 +655,8 @@ func (c *Controller) ListRecords(ctx context.Context, dataset string) (out []*an
 		return nil, fmt.Errorf("crdt: records iter: %w", err)
 	}
 	return out, nil
+}
+
+func isCollectionNotFound(err error) bool {
+	return errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed)
 }

@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -29,9 +30,14 @@ import (
 	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
 	"storj.io/drpc"
+
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 )
 
 var streamLog = logger.NewNamed("anysyncx.streamhandler")
+
+// Head-sync failures log once a minute per space.
+var kickLog, resyncLog, headUpdateLog logx.EveryKey
 
 // SpaceSyncHandlerCName is registered as our app component name. Has
 // to be unique across the app — any-sync's commonspace registers
@@ -460,8 +466,10 @@ func (h *spaceSyncHandler) SyncSpaces(spaceIds []string) {
 	go func() {
 		for _, sp := range sps {
 			ctx, cancel := context.WithTimeout(context.Background(), resyncTimeout)
-			if err := h.syncHeads(ctx, sp); err != nil {
-				streamLog.Debug("p2p kick head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
+			if err := h.syncHeads(ctx, sp); err != nil && !errors.Is(err, ErrSpaceClosing) {
+				if held, ok := kickLog.Allow(sp.Id()); ok {
+					streamLog.Warn("p2p kick head-sync", zap.String("spaceId", sp.Id()), logx.Held(held), zap.Error(err))
+				}
 			}
 			cancel()
 		}
@@ -1000,8 +1008,10 @@ func (h *streamHandler) runResync(baseCtx context.Context) {
 				return
 			}
 			ctx, cancel := context.WithTimeout(baseCtx, resyncTimeout)
-			if err := h.syncHandler.syncHeads(ctx, sp); err != nil {
-				streamLog.Debug("resync head-sync", zap.String("spaceId", sp.Id()), zap.Error(err))
+			if err := h.syncHandler.syncHeads(ctx, sp); err != nil && !errors.Is(err, ErrSpaceClosing) {
+				if held, ok := resyncLog.Allow(sp.Id()); ok {
+					streamLog.Warn("resync head-sync", zap.String("spaceId", sp.Id()), logx.Held(held), zap.Error(err))
+				}
 			}
 			cancel()
 		}
@@ -1119,7 +1129,9 @@ func (h *streamHandler) HandleMessage(ctx context.Context, peerId string, msg dr
 	// the space queues the update and handles it after this call: it
 	// gets the stream's ctx, which outlives the call
 	if err := sp.HandleMessage(ctx, headUpdate); err != nil {
-		streamLog.Debug("apply head update", zap.String("spaceId", headUpdate.SpaceId()), zap.Error(err))
+		if held, ok := headUpdateLog.Allow(headUpdate.SpaceId()); ok {
+			streamLog.Warn("apply head update", zap.String("spaceId", headUpdate.SpaceId()), logx.Held(held), zap.Error(err))
+		}
 	}
 	return nil
 }

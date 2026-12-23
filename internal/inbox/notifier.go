@@ -24,9 +24,14 @@ import (
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/util/crypto"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 )
 
 var log = logger.NewNamed("sdk.inbox")
+
+// fetchFailLog holds the fetch-failure line to one a minute.
+var fetchFailLog logx.Every
 
 // ErrRetry, returned by a Handler, marks a TRANSIENT failure (e.g. a
 // local write that should be retried). The notifier halts the cursor at
@@ -210,8 +215,10 @@ func (n *Notifier) processAll(ctx context.Context) {
 		}
 		msgs, hasMore, err := n.deps.Fetch(ctx, offset)
 		if err != nil {
-			// Offline / down / unimplemented — silent-ish; retry next tick.
-			log.Debug("inbox fetch", zap.Error(err))
+			// Offline / down / unimplemented; retry next tick.
+			if held, ok := fetchFailLog.Allow(); ok {
+				log.Warn("inbox fetch", logx.Held(held), zap.Error(err))
+			}
 			return
 		}
 		if len(msgs) == 0 {

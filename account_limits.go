@@ -12,6 +12,7 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
 	"github.com/anyproto/any-sync-sdk/internal/files/broker"
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -137,6 +138,8 @@ type limitsPart[T any] struct {
 	noWait  bool
 	retryAt time.Time
 	closed  bool
+	// failLog holds fetch failures to one line a minute.
+	failLog logx.Every
 }
 
 // limitsRun is one fetch in flight.
@@ -290,7 +293,9 @@ func (p *limitsPart[T]) runFetch(a *accountImpl, run *limitsRun, key string) {
 
 	p.mu.Lock()
 	if err != nil {
-		log.Debug("account limits: fetch failed", zap.String("part", p.key), zap.Error(err))
+		if held, ok := p.failLog.Allow(); ok {
+			log.Warn("account limits: fetch failed", zap.String("part", p.key), logx.Held(held), zap.Error(err))
+		}
 		p.noWait, p.retryAt, p.run = true, time.Now().Add(p.retry), nil
 		p.mu.Unlock()
 		close(run.answered)

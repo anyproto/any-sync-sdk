@@ -13,6 +13,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/config"
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 	sdkp2p "github.com/anyproto/any-sync-sdk/p2p"
 )
 
@@ -449,11 +450,16 @@ func (d *Discovery) notify(ctx context.Context, p sdkp2p.DiscoveredPeer) {
 func (d *Discovery) onFound(p sdkp2p.DiscoveredPeer) { d.emit(discoveryEvent{peer: p}) }
 func (d *Discovery) onLost(peerId string)            { d.emit(discoveryEvent{lostPeerId: peerId}) }
 
+// droppedEventLog holds the dropped-event line to one a minute.
+var droppedEventLog logx.Every
+
 func (d *Discovery) emit(ev discoveryEvent) {
 	select {
 	case d.events <- ev:
 	default:
-		log.Debug("discovery event dropped, queue full")
+		if held, ok := droppedEventLog.Allow(); ok {
+			log.Warn("discovery event dropped, queue full", logx.Held(held))
+		}
 	}
 }
 

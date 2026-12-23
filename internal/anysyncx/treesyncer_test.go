@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -348,6 +349,23 @@ func TestTreeSyncerSkippedTreeIsNotParked(t *testing.T) {
 	reg.fail["u"] = reg.fail["t"]
 	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"u"}))
 	require.Equal(t, 0, ts.Stats()[0].Pending)
+}
+
+// Trees parked for a missing read key log one line a minute, not one per
+// tree per round.
+func TestTreeSyncerNoReadKeyLogsOnce(t *testing.T) {
+	reg := &scriptedRegistry{fail: map[string]error{"t1": list.ErrNoReadKey, "t2": list.ErrNoReadKey}}
+	ts := newTreeSyncer("space1", reg, nil)
+	core, logs := observer.New(zapcore.DebugLevel)
+	ts.log = logger.CtxLogger{Logger: zap.New(core)}
+	p := fakePeer{id: "peer1"}
+
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1", "t2"}))
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+	require.Equal(t, 2, ts.Stats()[0].Pending)
+	parked := logs.FilterMessage("tree parked: no read key").All()
+	require.Len(t, parked, 1)
+	assert.Equal(t, zapcore.InfoLevel, parked[0].Level)
 }
 
 // A peer that turns a fetch away as busy is asked again within the

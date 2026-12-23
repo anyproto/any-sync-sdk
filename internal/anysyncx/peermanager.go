@@ -48,6 +48,7 @@ type peerManagerProvider struct {
 	lastDirectAt       map[string]time.Time
 	bgMu               sync.Mutex
 	bgWake             chan struct{}
+	inBackground       atomic.Bool
 	bgPaused           atomic.Bool
 	pendingBgReconnect bool
 }
@@ -169,6 +170,16 @@ func (p *peerManagerProvider) setBackgroundPaused(paused bool) {
 
 func (p *peerManagerProvider) backgroundPaused() bool {
 	return p != nil && p.bgPaused.Load()
+}
+
+func (p *peerManagerProvider) setInBackground(inBg bool) {
+	if p != nil {
+		p.inBackground.Store(inBg)
+	}
+}
+
+func (p *peerManagerProvider) deviceInBackground() bool {
+	return p != nil && p.inBackground.Load()
 }
 
 func (p *peerManagerProvider) backgroundPauseWait() (bool, <-chan struct{}) {
@@ -619,7 +630,7 @@ func (m *spacePeerManager) GetResponsiblePeers(ctx context.Context) ([]peer.Peer
 		nodeErr error
 	)
 	if nodeIds := m.nodeConf.NodeIds(m.spaceId); len(nodeIds) > 0 {
-		if m.backgroundNodePaused() && isPeriodicSyncCall(ctx) {
+		if m.shouldParkSubscribe() && isPeriodicSyncCall(ctx) {
 			if p := m.pickLiveNodePeer(ctx, nodeIds); p != nil {
 				peers = append(peers, p)
 			}
@@ -1240,7 +1251,7 @@ func (m *spacePeerManager) KeepAlive(ctx context.Context) {
 	}
 	msg := &spacesyncproto.ObjectSyncMessage{Payload: m.subscribeMsgRaw}
 	_ = m.streamPool.Send(m.runCtx, msg, func(ctx context.Context) ([]peer.Peer, error) {
-		if m.backgroundNodePaused() {
+		if m.shouldParkSubscribe() {
 			return m.pickLiveNodePeers(ctx), nil
 		}
 		return m.GetNodePeers(ctx)

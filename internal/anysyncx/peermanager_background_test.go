@@ -8,13 +8,12 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/app"
-	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
+	"github.com/anyproto/any-sync/util/periodicsync"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 )
 
 // countingPool records Get and GetOneOf dials separately from Pick calls.
@@ -132,12 +131,33 @@ func (f *bgTestFixture) newManager(t *testing.T, nodes []string) *spacePeerManag
 	return m
 }
 
+func capturePeriodicSyncCtx(t *testing.T) context.Context {
+	t.Helper()
+	got := make(chan context.Context, 1)
+	ps := periodicsync.NewPeriodicSyncDuration(time.Hour, 0, func(ctx context.Context) error {
+		select {
+		case got <- ctx:
+		default:
+		}
+		return nil
+	}, pmLog)
+	ps.Run()
+	defer ps.Close()
+	select {
+	case ctx := <-got:
+		return context.WithoutCancel(ctx)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "periodicSync did not invoke callback")
+		return nil
+	}
+}
+
 func TestBackgroundNodePause_PeriodicVsExplicitAndBroadcast(t *testing.T) {
 	fx := newBgTestFixture()
 	m := fx.newManager(t, []string{"n1", "n2"})
 	t.Cleanup(func() { require.NoError(t, m.Close(context.Background())) })
 
-	periodicCtx := logger.CtxWithFields(context.Background(), zap.String("rootOp", "periodicCall"))
+	periodicCtx := capturePeriodicSyncCtx(t)
 
 	// Foreground: KeepAlive and periodic GetResponsiblePeers dial via pool.Get / pool.GetOneOf.
 	m.KeepAlive(context.Background())
@@ -167,9 +187,9 @@ func TestBackgroundNodePause_PeriodicVsExplicitAndBroadcast(t *testing.T) {
 	require.NoError(t, m.BroadcastMessage(context.Background(), objMsg{objectId: "o1"}))
 	assert.Equal(t, getsBefore+2, fx.pool.getCount(), "BroadcastMessage must still dial sync nodes via GetNodePeers")
 
-	// With a live node peer in the pool while background-paused, KeepAlive and periodic GetResponsiblePeers reuse it.
+	// With no node stream up while background-paused, KeepAlive and periodic GetResponsiblePeers
+	// reuse any live pooled peer via PickLive without dialing missing nodes.
 	fx.pool.setPeer("n1", fakePeer{id: "n1"})
-	fx.send.setNodeUp(true)
 	dialsBefore = fx.pool.dialCount()
 	sentBefore := len(fx.send.sent())
 	m.KeepAlive(context.Background())
@@ -181,6 +201,18 @@ func TestBackgroundNodePause_PeriodicVsExplicitAndBroadcast(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"n1"}, peerIds(peers))
 	assert.Equal(t, dialsBefore, fx.pool.dialCount(), "periodic GetResponsiblePeers picks live peer without dialing")
+
+	// With any live node stream open in the background, a space whose own nodes dropped
+	// still dials via GetNodePeers and GetOneOf so partial drops heal.
+	fx.pool.setPeer("n1", nil)
+	fx.send.setNodeUp(true)
+	getsBefore = fx.pool.getCount()
+	getOneOfBefore := fx.pool.getOneOfCount()
+	m.KeepAlive(context.Background())
+	assert.Equal(t, getsBefore+2, fx.pool.getCount(), "KeepAlive must dial missing nodes when another node stream is live")
+	_, err = m.GetResponsiblePeers(periodicCtx)
+	require.ErrorIs(t, err, errPeerUnreachable)
+	assert.Equal(t, getOneOfBefore+1, fx.pool.getOneOfCount(), "periodic GetResponsiblePeers must dial when another node stream is live")
 }
 
 func TestBackgroundNodePause_SubscribeLoopParksWakesAndClosesCleanly(t *testing.T) {
@@ -194,7 +226,7 @@ func TestBackgroundNodePause_SubscribeLoopParksWakesAndClosesCleanly(t *testing.
 	assert.Zero(t, fx.pool.dialCount(), "parked subscribeLoop must not dial")
 	assert.Empty(t, fx.send.sent(), "parked subscribeLoop must not send Subscribe")
 
-	// Opening a node stream and waking background loops sends Subscribe on the live peer without dialing.
+	// Opening a node stream and waking background loops sends Subscribe on the live peer.
 	fx.pool.setPeer("n1", fakePeer{id: "n1"})
 	fx.send.setNodeUp(true)
 	fx.provider.wakeBackgroundLoops()
@@ -202,19 +234,20 @@ func TestBackgroundNodePause_SubscribeLoopParksWakesAndClosesCleanly(t *testing.
 		sent := fx.send.sent()
 		return len(sent) >= 1 && slices.Equal(sent[len(sent)-1], []string{"n1"})
 	}, 2*time.Second, 10*time.Millisecond, "node stream open must wake parked subscribeLoop")
-	assert.Zero(t, fx.pool.dialCount(), "background wake with live stream uses PickLive without dialing")
 
 	// Parking again and returning to foreground wakes immediately and dials.
 	fx.pool.setPeer("n1", nil)
 	fx.send.setNodeUp(false)
+	dialsBefore := fx.pool.dialCount()
+	getsBefore := fx.pool.getCount()
 	m2 := fx.newManager(t, []string{"n1", "n2"})
 	require.NoError(t, m2.Run(context.Background()))
 	time.Sleep(100 * time.Millisecond)
-	assert.Zero(t, fx.pool.dialCount())
+	assert.Equal(t, dialsBefore, fx.pool.dialCount())
 
 	fx.provider.setBackgroundPaused(false)
 	require.Eventually(t, func() bool {
-		return fx.pool.getCount() >= 2
+		return fx.pool.getCount() >= getsBefore+2
 	}, 2*time.Second, 10*time.Millisecond, "foreground must wake parked subscribeLoop immediately")
 
 	require.NoError(t, m2.Close(context.Background()))

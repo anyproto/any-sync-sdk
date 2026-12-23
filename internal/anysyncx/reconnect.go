@@ -513,6 +513,21 @@ func (a *App) spacesForNode(nodeId string) []string {
 	return out
 }
 
+// SetDeviceInBackground records whether the host is currently in
+// DeviceBackground (including during the background pause grace window).
+func (a *App) SetDeviceInBackground(inBg bool) {
+	if a == nil || a.peerManagers == nil {
+		return
+	}
+	a.peerManagers.setInBackground(inBg)
+}
+
+// DeviceInBackground reports whether the host is currently in
+// DeviceBackground.
+func (a *App) DeviceInBackground() bool {
+	return a != nil && a.peerManagers != nil && a.peerManagers.deviceInBackground()
+}
+
 // SetBackgroundNodePaused pauses or resumes background sync-node
 // subscription retries and periodic head-sync node dials.
 func (a *App) SetBackgroundNodePaused(paused bool) {
@@ -522,9 +537,9 @@ func (a *App) SetBackgroundNodePaused(paused bool) {
 	a.peerManagers.setBackgroundPaused(paused)
 }
 
-// BackgroundNodePaused reports whether background pause is active for
-// sync-node subscription retries and periodic head-sync / KeepAlive
-// node lookups.
+// BackgroundNodePaused reports whether background pause is active; when
+// active and no sync-node stream is open, subscription retries park and
+// periodic head-sync and KeepAlive avoid dialing sync nodes.
 func (a *App) BackgroundNodePaused() bool {
 	return a != nil && a.peerManagers != nil && a.peerManagers.backgroundPaused()
 }

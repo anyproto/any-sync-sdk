@@ -225,16 +225,16 @@ func (d *deviceTracker) inBackground() bool {
 //
 // Once background pause takes effect (after the grace window or
 // immediately when socketsLost is true), mDNS and the global P2P
-// connector pause, the iroh endpoint closes, periodic head-sync and
-// KeepAlive resolve sync nodes only from already-live pooled
-// connections without dialing (continuing over live connections while
-// streams remain open), and while no sync-node stream is open each
-// space parks its node-subscription retries. Explicit fetches and
-// outbound writes still dial sync nodes on demand. If no reconnect pass
-// ran on entry and no sync-node stream is open, one bounded reconnect
-// pass runs. Opening a sync-node stream or transitioning to
-// DeviceForeground wakes parked loops immediately without waiting for
-// iroh to reopen.
+// connector pause, the iroh endpoint closes, and while no sync-node
+// stream is open each space parks its node-subscription retries and
+// resolves periodic head-sync and KeepAlive sync nodes only from
+// already-live pooled connections without dialing. With a live
+// sync-node stream open in the background, subscriptions and periodic
+// head-sync continue as normal; explicit fetches and outbound writes
+// always dial sync nodes on demand. If no reconnect pass ran on entry
+// and no sync-node stream is open, one bounded reconnect pass runs.
+// Opening a sync-node stream or transitioning to DeviceForeground wakes
+// parked loops immediately without waiting for iroh to reopen.
 func (s *SDK) SetDeviceState(state DeviceState, socketsLost bool) {
 	if s == nil || s.app == nil {
 		return
@@ -245,6 +245,7 @@ func (s *SDK) SetDeviceState(state DeviceState, socketsLost bool) {
 		return
 	}
 	action := s.device.updateLocked(state, socketsLost, s.app.NeedsWakeFlush)
+	s.app.SetDeviceInBackground(s.device.state == DeviceBackground)
 	s.startP2PWorkerLocked()
 	s.device.wakeLocked()
 	switch action {

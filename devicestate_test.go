@@ -2043,3 +2043,36 @@ func TestSetDeviceState_ForegroundWakesParkedLoopsAndCloseWhileParked(t *testing
 		}
 	})
 }
+
+func TestSetDeviceState_BackgroundPartialNodeDropHeals(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	cluster := startDeviceTestCluster(t, 15)
+	sdk, _ := cluster.openSDK(t, ctx, true)
+	ds := cluster.createDisjointSpaces(t, ctx, sdk)
+	require.Eventually(t, func() bool {
+		return allNodesSubscribed(cluster, ds.nodesA, ds.spA.Id()) &&
+			allNodesSubscribed(cluster, ds.nodesB, ds.spB.Id())
+	}, 20*time.Second, 20*time.Millisecond)
+
+	// Wait past the cold-start subscribeRamp (15.7s) so steady-state refresh and periodic head-sync drive recovery.
+	time.Sleep(16 * time.Second)
+	sdk.setBackgroundGraceForTest(60 * time.Millisecond)
+	sdk.SetDeviceState(DeviceBackground, false)
+	require.Eventually(t, sdk.app.BackgroundNodePaused, 3*time.Second, 10*time.Millisecond)
+
+	// Drop only space B's node connections while space A's node streams stay live.
+	subsB := snapshotSubs(cluster, ds.nodesB, ds.spB.Id())
+	headB := totalHeadSyncs(cluster, ds.nodesB, ds.spB.Id())
+	for _, id := range ds.nodesB {
+		cluster.nodes[id].gate.dropActive()
+	}
+
+	require.Eventually(t, func() bool {
+		return totalHeadSyncs(cluster, ds.nodesB, ds.spB.Id()) > headB &&
+			allSubsIncreased(cluster, subsB, ds.spB.Id())
+	}, 25*time.Second, 50*time.Millisecond,
+		"space on dropped node set must still heal in background while another node stream stays live")
+	assert.True(t, sdk.app.BackgroundNodePaused())
+}

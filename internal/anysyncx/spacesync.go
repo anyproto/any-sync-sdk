@@ -1133,7 +1133,8 @@ func (h *streamHandler) wakeBackgroundNodeLoops() {
 }
 
 func (h *streamHandler) waitAndWakeNodeLoops(peerId string, p peer.Peer, minGen uint64) {
-	if h.syncHandler.app.Load() == nil {
+	app := h.syncHandler.app.Load()
+	if app == nil || (!app.DeviceInBackground() && !app.BackgroundNodePaused()) {
 		return
 	}
 	h.stopMu.Lock()

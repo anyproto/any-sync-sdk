@@ -1812,7 +1812,7 @@ func (s *Store) Create(ctx context.Context, opts CreateOpts) (*object.Object, er
 		Seed:          seed,
 		// Timestamp is the creation moment baked into the immutable
 		// root change. SystemPropertiesHandler reads it back via
-		// tree.Root().Timestamp to auto-stamp `createdAt` on the
+		// the tree's stored root to auto-stamp `createdAt` on the
 		// object's row at first property write — without setting it
 		// here, the root carries 0 and the auto-stamp is silently
 		// skipped (see properties.stampAutoFields).

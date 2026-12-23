@@ -2,7 +2,6 @@ package object
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -61,7 +60,7 @@ func (f *fakeLocalWriteTree) Lock()         { f.mu.Lock() }
 func (f *fakeLocalWriteTree) Unlock()       { f.mu.Unlock() }
 func (f *fakeLocalWriteTree) TryLock() bool { return f.mu.TryLock() }
 func (f *fakeLocalWriteTree) Id() string    { return f.id }
-func (f *fakeLocalWriteTree) Root() *objecttree.Change {
+func (f *fakeLocalWriteTree) UnmarshalledHeader() *objecttree.Change {
 	return f.root
 }
 func (f *fakeLocalWriteTree) GetChange(id string) (*objecttree.Change, error) {
@@ -73,8 +72,10 @@ func (f *fakeLocalWriteTree) GetChange(id string) (*objecttree.Change, error) {
 			return c, nil
 		}
 	}
-	return nil, errors.New("not found")
+	return nil, objecttree.ErrNoChangeInTree
 }
+
+func (f *fakeLocalWriteTree) Storage() objecttree.Storage { return &fakeStorage{} }
 
 // AddContent hands out nextId/nextOrd/nextSeq on the first call and
 // "ch-N" / "a00000000N" / nextSeq+N-1 after it.

@@ -2,7 +2,6 @@ package spaceobjects
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 
@@ -91,8 +90,9 @@ func (s *scriptTree) IterateAfterAddSeq(_ context.Context, addSeq uint64, conver
 	return nil
 }
 
-func (s *scriptTree) GetChange(string) (*objecttree.Change, error) {
-	return nil, errors.New("scriptTree: no signed change")
+// GetChange returns an unsigned change: a script has no identities.
+func (s *scriptTree) GetChange(id string) (*objecttree.Change, error) {
+	return &objecttree.Change{Id: id}, nil
 }
 
 // scriptSpace serves a store's object loads from scripted trees: the

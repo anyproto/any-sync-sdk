@@ -378,10 +378,10 @@ type stubTree struct {
 	onTryLock func()
 }
 
-func (s *stubTree) Lock()                    { s.mu.Lock() }
-func (s *stubTree) Unlock()                  { s.mu.Unlock() }
-func (s *stubTree) Id() string               { return s.id }
-func (s *stubTree) Root() *objecttree.Change { return nil }
+func (s *stubTree) Lock()                                  { s.mu.Lock() }
+func (s *stubTree) Unlock()                                { s.mu.Unlock() }
+func (s *stubTree) Id() string                             { return s.id }
+func (s *stubTree) UnmarshalledHeader() *objecttree.Change { return nil }
 
 // A re-index keeps the device-local values of the object's rows in a
 // shared dataset, and leaves another object's rows as they were.

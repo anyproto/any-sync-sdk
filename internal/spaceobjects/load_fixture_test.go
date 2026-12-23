@@ -228,11 +228,17 @@ type loadSession struct {
 // open starts a store over the named database at the given handler version.
 func (e *loadEnv) open(t *testing.T, name string, version int) *loadSession {
 	t.Helper()
+	return e.openTypes(t, name, ltTypes(version, e.probe))
+}
+
+// openTypes starts a store over the named database with the given types.
+func (e *loadEnv) openTypes(t *testing.T, name string, types []handler.Type) *loadSession {
+	t.Helper()
 	db, err := anystore.Open(e.ctx, filepath.Join(e.dir, name+".db"), nil)
 	require.NoError(t, err)
 	st := NewStore(StoreConfig{
 		Space: e.space(t), DB: db, SignKey: e.signKey, SpaceId: e.spaceId,
-		Alloc: object.NewVersionAllocator(""), ExtTypes: ltTypes(version, e.probe),
+		Alloc: object.NewVersionAllocator(""), ExtTypes: types,
 	})
 	require.NoError(t, st.EnsureApplySeq(e.ctx))
 	var once sync.Once

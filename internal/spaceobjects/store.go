@@ -1934,6 +1934,8 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 		skiplistOpened bool
 		metaColl       anystore.Collection
 		metaOpened     bool
+		collNames      map[string]struct{}
+		collNamesReady bool
 		insp           space.PayloadsInspection
 	)
 	isSkippedOtherType := func(id string) (bool, error) {
@@ -1964,29 +1966,47 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 		tv := doc.Value().Get(skiplistTypeKey)
 		return tv != nil && tv.Type() == anyenc.TypeString && string(tv.GetStringBytes()) != changeType, nil
 	}
-	readMeta := func(id string) (crdt.MetaRow, error) {
+	readMeta := func(id string) (crdt.MetaRow, bool, error) {
 		if s.db == nil {
-			return crdt.MetaRow{}, nil
+			return crdt.MetaRow{}, false, nil
 		}
 		if !metaOpened {
 			metaOpened = true
 			coll, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
 			if err != nil {
 				if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
-					return crdt.MetaRow{}, nil
+					return crdt.MetaRow{}, false, nil
 				}
-				return crdt.MetaRow{}, fmt.Errorf("spaceobjects: open _meta: %w", err)
+				return crdt.MetaRow{}, false, fmt.Errorf("spaceobjects: open _meta: %w", err)
 			}
 			metaColl = coll
 		}
 		if metaColl == nil {
-			return crdt.MetaRow{}, nil
+			return crdt.MetaRow{}, false, nil
 		}
-		row, _, err := crdt.ReadMetaRow(ctx, metaColl, id)
+		row, found, err := crdt.ReadMetaRow(ctx, metaColl, id)
 		if err != nil {
-			return crdt.MetaRow{}, fmt.Errorf("spaceobjects: read _meta %s: %w", id, err)
+			return crdt.MetaRow{}, false, fmt.Errorf("spaceobjects: read _meta %s: %w", id, err)
 		}
-		return row, nil
+		return row, found, nil
+	}
+	hasDatasetColl := func(id string) (bool, error) {
+		if s.db == nil {
+			return false, nil
+		}
+		if !collNamesReady {
+			collNamesReady = true
+			names, err := s.db.GetCollectionNames(ctx)
+			if err != nil {
+				return false, fmt.Errorf("spaceobjects: list collections: %w", err)
+			}
+			collNames = make(map[string]struct{}, len(names))
+			for _, name := range names {
+				collNames[name] = struct{}{}
+			}
+		}
+		_, ok := collNames[id+"_"+changeType]
+		return ok, nil
 	}
 
 	for _, cand := range candidates {
@@ -2006,6 +2026,22 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 				}
 				if deleted {
 					continue
+				}
+				metaRow, metaFound, merr := readMeta(cand.id)
+				if merr != nil {
+					return space.PayloadsInspection{}, merr
+				}
+				if metaFound && metaRow.Deleted {
+					continue
+				}
+				if !s.SelectiveMode() && !metaFound {
+					hasColl, cerr := hasDatasetColl(cand.id)
+					if cerr != nil {
+						return space.PayloadsInspection{}, cerr
+					}
+					if !hasColl {
+						continue
+					}
 				}
 				insp.Unresolved = append(insp.Unresolved, cand.id)
 				continue
@@ -2040,7 +2076,7 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 		if root.ChangeType != changeType {
 			continue
 		}
-		metaRow, err := readMeta(cand.id)
+		metaRow, _, err := readMeta(cand.id)
 		if err != nil {
 			return space.PayloadsInspection{}, err
 		}

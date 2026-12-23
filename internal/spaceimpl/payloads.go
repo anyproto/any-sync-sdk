@@ -455,11 +455,9 @@ func (p *PayloadsAPI) findRow(ctx context.Context, fileId string) (payloads.Row,
 	}
 	kv := p.s.parent.filesStore()
 	if kv != nil {
-		objId, ok, err := kv.GetKV(ctx, fileIndexKey(p.s.id, fileId))
-		if err != nil {
-			return payloads.Row{}, err
-		}
-		if ok {
+		// The KV index is a local lookup cache; on read error, fall through to
+		// the strict payloads tree scan below so intact rows stay readable.
+		if objId, ok, err := kv.GetKV(ctx, fileIndexKey(p.s.id, fileId)); err == nil && ok {
 			// A fileId lives in one payloads object, and deletion is
 			// final: the entry has no further use, and the scan is
 			// skipped.

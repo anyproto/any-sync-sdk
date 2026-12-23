@@ -1000,3 +1000,113 @@ func TestReindex_CaptureErrorAbortsPrepareAndReindex(t *testing.T) {
 	require.NotNil(t, rec)
 	assert.Equal(t, 77, rec.GetInt(ltPin), "device-local value must remain intact after aborted Reindex")
 }
+
+type failReadCollection struct {
+	anystore.Collection
+	findIdErr error
+	iterErr   error
+}
+
+func (c *failReadCollection) FindId(ctx context.Context, id any) (anystore.Doc, error) {
+	if c.findIdErr != nil {
+		return nil, c.findIdErr
+	}
+	return c.Collection.FindId(ctx, id)
+}
+
+func (c *failReadCollection) Find(q any) anystore.Query {
+	return &failReadQuery{Query: c.Collection.Find(q), iterErr: c.iterErr}
+}
+
+type failReadQuery struct {
+	anystore.Query
+	iterErr error
+}
+
+func (q *failReadQuery) Iter(ctx context.Context) (anystore.Iterator, error) {
+	if q.iterErr != nil {
+		return nil, q.iterErr
+	}
+	return q.Query.Iter(ctx)
+}
+
+type wrapOpenCollectionDB struct {
+	anystore.DB
+	wrap func(name string, coll anystore.Collection) (anystore.Collection, error)
+}
+
+func (w *wrapOpenCollectionDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	coll, err := w.DB.OpenCollection(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return w.wrap(name, coll)
+}
+
+func TestReindex_CaptureAllBranchesAndDeferredReadErrors(t *testing.T) {
+	ctx, s, ctrl := reindexStore(t)
+	rawDB := s.db
+
+	// 1. ReadReindexLocalLeaves error in captureLocalLeaves.
+	s.db = &failOpenCollectionDB{
+		DB:         rawDB,
+		targetName: "_reindex_local",
+		failErr:    errors.New("simulated _reindex_local open error"),
+	}
+	_, err := s.captureLocalLeaves(ctx, "obj1", ctrl)
+	require.ErrorContains(t, err, "simulated _reindex_local open error")
+	s.db = rawDB
+
+	// 2. Per-object read error (OpenCollection succeeds, Iter fails).
+	notes, err := rawDB.Collection(ctx, "obj1_"+reindexNotes)
+	require.NoError(t, err)
+	upsert(t, ctx, notes, "rec1", func(a *anyenc.Arena, v *anyenc.Value) {
+		v.Set("unread", a.NewTrue())
+	})
+	s.db = &wrapOpenCollectionDB{
+		DB: rawDB,
+		wrap: func(name string, coll anystore.Collection) (anystore.Collection, error) {
+			if name == "obj1_"+reindexNotes {
+				return &failReadCollection{Collection: coll, iterErr: errors.New("per-object read error")}, nil
+			}
+			return coll, nil
+		},
+	}
+	_, err = s.captureMaterializedLocalLeaves(ctx, "obj1", ctrl)
+	require.ErrorContains(t, err, "per-object read error")
+	s.db = rawDB
+
+	// 3. Shared dataset read error (FindId fails on shared collection).
+	sharedColl, err := s.SharedObjects(ctx)
+	require.NoError(t, err)
+	sharedFailCtrl, err := crdt.NewControllerWithShared(ctx, "obj1", rawDB,
+		crdt.SharedCollections{
+			properties.Dataset: &failReadCollection{Collection: sharedColl, findIdErr: errors.New("shared read error")},
+		},
+		crdt.HandlerReg{
+			Name: properties.Dataset, Handler: crdt.DefaultHandler{},
+			Schema: schema.Dataset{Dynamic: true}, DynamicScopeByKey: true,
+		},
+	)
+	require.NoError(t, err)
+	_, err = s.captureMaterializedLocalLeaves(ctx, "obj1", sharedFailCtrl)
+	require.ErrorContains(t, err, "shared read error")
+
+	// 4. Keyed dataset read error (Iter fails on keyed shared collection).
+	keyedColl, err := rawDB.Collection(ctx, "spaceA_keyed_local")
+	require.NoError(t, err)
+	keyedFailCtrl, err := crdt.NewControllerWithShared(ctx, "obj1", rawDB,
+		crdt.SharedCollections{
+			"klocal": &failReadCollection{Collection: keyedColl, iterErr: errors.New("keyed read error")},
+		},
+		crdt.HandlerReg{
+			Name: "klocal", Keyed: true, Handler: crdt.DefaultHandler{},
+			Schema: schema.Dataset{Fields: []schema.Field{
+				{Id: "pin", Schema: schema.Leaf(schema.KindBoolean), Scope: schema.ScopeLocal},
+			}},
+		},
+	)
+	require.NoError(t, err)
+	_, err = s.captureMaterializedLocalLeaves(ctx, "obj1", keyedFailCtrl)
+	require.ErrorContains(t, err, "keyed read error")
+}

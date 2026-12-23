@@ -3,6 +3,7 @@ package spaceimpl
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	anyencv1 "github.com/anyproto/any-store/anyenc"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/payloads"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/subscribe"
@@ -236,4 +238,76 @@ func TestPayloads_InspectFindRowAndSpaceFilesStrictErrors(t *testing.T) {
 	_, err = spaceFilesFromImpl(ctx, s)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unresolved")
+}
+
+func TestAggregateAndPayloads_ReopenClosedHandleAndKVFallback(t *testing.T) {
+	ctx := context.Background()
+	s, ownerId := newOfflineSpace(t)
+	kvDB, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "files.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = kvDB.Close() })
+	fst, err := store.New(ctx, t.TempDir(), kvDB)
+	require.NoError(t, err)
+	s.parent = &Service{fstore: fst}
+
+	// 1. Aggregate All/Count/Explain recover from closed cached collection handle instead of ErrBadPipeline.
+	_, err = s.Modify(ctx, space.ModifyBatch{
+		ObjectId: ownerId,
+		Dataset:  "wt_notes",
+		Records: []space.RecordModify{
+			{Id: "a1", Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "alpha"}}},
+			{Id: "a2", Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "beta"}}},
+		},
+	})
+	require.NoError(t, err)
+	obj, err := s.store.Get(ctx, ownerId)
+	require.NoError(t, err)
+	ctrl := obj.Controller()
+	cached, err := ctrl.OpenForRead(ctx, "wt_notes")
+	require.NoError(t, err)
+	require.NoError(t, cached.Close())
+
+	docs, err := s.Aggregate(ownerId, "wt_notes", nil).All(ctx)
+	require.NoError(t, err, "Aggregate.All must reopen a closed handle")
+	assert.Len(t, docs, 2)
+
+	cached, err = ctrl.OpenForRead(ctx, "wt_notes")
+	require.NoError(t, err)
+	require.NoError(t, cached.Close())
+	n, err := s.Aggregate(ownerId, "wt_notes", nil).Count(ctx)
+	require.NoError(t, err, "Aggregate.Count must reopen a closed handle")
+	assert.Equal(t, 2, n)
+
+	cached, err = ctrl.OpenForRead(ctx, "wt_notes")
+	require.NoError(t, err)
+	require.NoError(t, cached.Close())
+	plan, err := s.Aggregate(ownerId, "wt_notes", nil).Explain(ctx)
+	require.NoError(t, err, "Aggregate.Explain must reopen a closed handle")
+	assert.NotEmpty(t, plan)
+
+	// 2. getRowIn reopens a closed payloads collection handle, and findRow falls
+	// through to the strict scan when the local filesStore KV index handle is closed.
+	pa := s.PayloadsInternal()
+	fileId, payloadsObjId, err := pa.RegisterFile(ctx, ownerId, RegisterFileOpts{
+		RootCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+		Size:    256,
+		Enc:     payloads.EncPayload{Name: "a.bin"},
+	})
+	require.NoError(t, err)
+	pObj, err := s.store.Get(ctx, payloadsObjId)
+	require.NoError(t, err)
+	pColl, err := pObj.Controller().OpenForRead(ctx, payloads.Dataset)
+	require.NoError(t, err)
+	require.NoError(t, pColl.Close())
+
+	gotRow, err := pa.getRowIn(ctx, payloadsObjId, fileId)
+	require.NoError(t, err, "getRowIn must reopen closed payloads collection handle")
+	assert.Equal(t, fileId, gotRow.Id)
+
+	// Close kvDB so kv.GetKV returns an error; findRow must fall through
+	// to the strict payloads scan and still return the intact row.
+	require.NoError(t, kvDB.Close())
+	gotRow, err = pa.FindRow(ctx, fileId)
+	require.NoError(t, err, "findRow must fall through KV cache error to strict scan")
+	assert.Equal(t, fileId, gotRow.Id)
 }

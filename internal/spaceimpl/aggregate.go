@@ -30,6 +30,7 @@ import (
 // per read.
 type aggImpl struct {
 	store    *spaceobjects.Store
+	ctrl     *crdt.Controller
 	objectId string
 	dataset  string
 	// allObjects runs over a shared dataset across every object that
@@ -72,21 +73,30 @@ func newDatasetAgg(store *spaceobjects.Store, dataset string, pipeline any) *agg
 	return a
 }
 
+// newSharedAgg builds an aggImpl over the per-space `objects`
+// collection — independent of any objectId.
+func newSharedAgg(store *spaceobjects.Store, pipeline any) *aggImpl {
+	return newAgg(store, "", sharedObjectsDataset, pipeline)
+}
+
 // collection resolves the collection the pipeline runs over.
 func (a *aggImpl) collection(ctx context.Context) (anystore.Collection, error) {
 	if a.allObjects {
+		a.ctrl = nil
 		return resolveDatasetCollection(ctx, a.store, a.dataset)
 	}
 	coll, ctrl, err := resolveCollection(ctx, a.store, a.objectId, a.dataset)
+	a.ctrl = ctrl
 	a.keyed = ctrl != nil && ctrl.IsKeyed(a.dataset)
 	a.shared = ctrl != nil && !a.keyed && ctrl.IsShared(a.dataset)
 	return coll, err
 }
 
-// newSharedAgg builds an aggImpl over the per-space `objects`
-// collection — independent of any objectId.
-func newSharedAgg(store *spaceobjects.Store, pipeline any) *aggImpl {
-	return newAgg(store, "", sharedObjectsDataset, pipeline)
+func (a *aggImpl) reopenCollection(ctx context.Context) (anystore.Collection, error) {
+	if a.ctrl != nil {
+		return a.ctrl.ReopenCollection(ctx, a.dataset)
+	}
+	return a.collection(ctx)
 }
 
 // normalizePipeline accepts the same input forms as Query.Filter — an
@@ -180,28 +190,6 @@ func (a *aggImpl) buildAgg(coll anystore.Collection) anystore.AggQuery {
 	return aq
 }
 
-// classifyAggErr wraps terminal-call errors as space.ErrBadPipeline.
-// Context errors and the limit sentinels pass through untouched.
-// Heuristic: any-store's pipeline parse / stage validation / prefix
-// violation errors are plain errors with no sentinel, so a rare
-// genuine storage failure at Iter time gets mislabeled as a bad
-// pipeline — acceptable; the alternative (parse errors reading as
-// internal failures) is worse.
-func classifyAggErr(err error) error {
-	if errors.Is(err, anystore.ErrAggregateReadOnly) {
-		return fmt.Errorf("%w: %v", space.ErrBadPipeline, err)
-	}
-	if err == nil ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, space.ErrBadPipeline) ||
-		errors.Is(err, anystore.ErrGroupLimitExceeded) ||
-		errors.Is(err, anystore.ErrAccumArrayLimitExceeded) ||
-		errors.Is(err, anystore.ErrAggMemoryLimitExceeded) {
-		return err
-	}
-	return fmt.Errorf("%w: %w", space.ErrBadPipeline, err)
-}
-
 // Iter executes the pipeline and streams result documents. Results
 // are pipeline output (a $group doc carries the group key as `id`, a
 // $count doc has no id at all), so no tombstone post-filtering or id
@@ -219,6 +207,16 @@ func (a *aggImpl) Iter(ctx context.Context) (space.Iterator, error) {
 		return emptyIterator{}, nil
 	}
 	it, err := a.buildAgg(coll).Iter(ctx)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		reopened, rerr := a.reopenCollection(ctx)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if reopened == nil {
+			return emptyIterator{}, nil
+		}
+		it, err = a.buildAgg(reopened).Iter(ctx)
+	}
 	if err != nil {
 		return nil, classifyAggErr(err)
 	}
@@ -259,6 +257,16 @@ func (a *aggImpl) Count(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	n, err := a.buildAgg(coll).Count(ctx)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		reopened, rerr := a.reopenCollection(ctx)
+		if rerr != nil {
+			return 0, rerr
+		}
+		if reopened == nil {
+			return 0, nil
+		}
+		n, err = a.buildAgg(reopened).Count(ctx)
+	}
 	return n, classifyAggErr(err)
 }
 
@@ -276,10 +284,42 @@ func (a *aggImpl) Explain(ctx context.Context) (string, error) {
 		return "empty: dataset not materialised", nil
 	}
 	ex, err := a.buildAgg(coll).Explain(ctx)
+	if errors.Is(err, anystore.ErrCollectionClosed) {
+		reopened, rerr := a.reopenCollection(ctx)
+		if rerr != nil {
+			return "", rerr
+		}
+		if reopened == nil {
+			return "empty: dataset not materialised", nil
+		}
+		ex, err = a.buildAgg(reopened).Explain(ctx)
+	}
 	if err != nil {
 		return "", classifyAggErr(err)
 	}
 	return ex.Plan, nil
+}
+
+// classifyAggErr wraps terminal-call errors as space.ErrBadPipeline.
+// Context errors and the limit sentinels pass through untouched.
+// Heuristic: any-store's pipeline parse / stage validation / prefix
+// violation errors are plain errors with no sentinel, so a rare
+// genuine storage failure at Iter time gets mislabeled as a bad
+// pipeline — acceptable; the alternative (parse errors reading as
+// internal failures) is worse.
+func classifyAggErr(err error) error {
+	if errors.Is(err, anystore.ErrAggregateReadOnly) {
+		return fmt.Errorf("%w: %v", space.ErrBadPipeline, err)
+	}
+	if err == nil ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, space.ErrBadPipeline) ||
+		errors.Is(err, anystore.ErrGroupLimitExceeded) ||
+		errors.Is(err, anystore.ErrAccumArrayLimitExceeded) ||
+		errors.Is(err, anystore.ErrAggMemoryLimitExceeded) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", space.ErrBadPipeline, err)
 }
 
 // Compile-time interface check.

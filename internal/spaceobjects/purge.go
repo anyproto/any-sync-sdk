@@ -10,6 +10,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"go.uber.org/zap"
@@ -59,7 +60,8 @@ func (s *Store) DeleteTree(ctx context.Context, treeId string) error {
 	tree := obj.Tree()
 	if tree == nil {
 		obj.MarkDeleted()
-		return s.purgeAndDrop(ctx, treeId)
+		_, err = s.purgeAndDrop(ctx, treeId)
+		return err
 	}
 	if err := tree.Delete(); err != nil && !treeDeleted(err) {
 		return fmt.Errorf("spaceobjects: tree.Delete %s: %w", treeId, err)
@@ -70,7 +72,24 @@ func (s *Store) DeleteTree(ctx context.Context, treeId string) error {
 	// resurrect rows. After tree.Delete, so a failed delete leaves the
 	// object unmarked over its live tree.
 	obj.MarkDeleted()
-	return s.purgeAndDrop(ctx, treeId)
+	res, err := s.purgeAndDrop(ctx, treeId)
+	if err != nil {
+		return err
+	}
+	// A locally aborted, never-materialized, non-derived tree (e.g. a refused
+	// Create bootstrap) has no settings-tree deletion record and no _meta row;
+	// remove its orphan headstorage entry so selective-mode inspections do not
+	// report it as unresolved.
+	if !res.materialized {
+		if hs, ok, herr := s.headStorage(ctx); herr == nil && ok {
+			if entry, gerr := hs.GetEntry(ctx, treeId); gerr == nil &&
+				entry.DeletedStatus == headstorage.DeletedStatusNotDeleted &&
+				!entry.IsDerived {
+				_ = hs.DeleteEntry(ctx, treeId)
+			}
+		}
+	}
+	return nil
 }
 
 // MarkTreeDeleted is the soft-delete callback any-sync fires when it
@@ -88,7 +107,8 @@ func (s *Store) MarkTreeDeleted(ctx context.Context, treeId string) error {
 // absent from local storage, or deleted already.
 func (s *Store) purgeAbsent(ctx context.Context, treeId string) error {
 	s.markCachedDeleted(ctx, treeId)
-	return s.purgeAndDrop(ctx, treeId)
+	_, err := s.purgeAndDrop(ctx, treeId)
+	return err
 }
 
 // purgeAndDrop purges objectId and evicts it, one purge at a time.
@@ -96,17 +116,18 @@ func (s *Store) purgeAbsent(ctx context.Context, treeId string) error {
 // second waits for the first one's reclaim, which removes the object's
 // shared-dataset rows, so neither returns while those are still
 // readable. Its own purge then removes, stamps and reclaims nothing.
-func (s *Store) purgeAndDrop(ctx context.Context, objectId string) error {
+func (s *Store) purgeAndDrop(ctx context.Context, objectId string) (purgeResult, error) {
 	s.purgeMu.Lock()
 	defer s.purgeMu.Unlock()
-	if err := s.purgeObject(ctx, objectId); err != nil {
-		return err
+	res, err := s.purgeObjectResult(ctx, objectId)
+	if err != nil {
+		return res, err
 	}
 	if s.gaps != nil {
 		s.gaps.Set(objectId, false)
 	}
 	s.Drop(objectId)
-	return nil
+	return res, nil
 }
 
 // treeDeleted reports an error that means the object's tree is deleted:
@@ -166,33 +187,38 @@ func (s *Store) markCachedDeleted(ctx context.Context, objectId string) {
 // missing stamp would leave it forever in a consumer's index). The
 // per-object data-collection drop and the notifications stay best-effort.
 func (s *Store) purgeObject(ctx context.Context, objectId string) error {
+	_, err := s.purgeObjectResult(ctx, objectId)
+	return err
+}
+
+func (s *Store) purgeObjectResult(ctx context.Context, objectId string) (purgeResult, error) {
 	// A purged object has nothing left to catch up.
 	s.gaps.Set(objectId, false)
 	coll, err := s.SharedObjects(ctx)
 	if err != nil {
-		return fmt.Errorf("spaceobjects: purge open shared objects %s: %w", objectId, err)
+		return purgeResult{}, fmt.Errorf("spaceobjects: purge open shared objects %s: %w", objectId, err)
 	}
 	metaColl, err := s.metaCollection(ctx)
 	if err != nil {
-		return fmt.Errorf("spaceobjects: purge open _meta %s: %w", objectId, err)
+		return purgeResult{}, fmt.Errorf("spaceobjects: purge open _meta %s: %w", objectId, err)
 	}
 
 	if s.applySeqs != nil {
 		if err := s.applySeqs.Seed(ctx); err != nil {
-			return fmt.Errorf("spaceobjects: purge seed applySeq %s: %w", objectId, err)
+			return purgeResult{}, fmt.Errorf("spaceobjects: purge seed applySeq %s: %w", objectId, err)
 		}
 	}
 	tx, err := s.db.WriteTx(ctx)
 	if err != nil {
-		return fmt.Errorf("spaceobjects: purge tx %s: %w", objectId, err)
+		return purgeResult{}, fmt.Errorf("spaceobjects: purge tx %s: %w", objectId, err)
 	}
 	res, perr := s.purgeRowInTx(tx.Context(), coll, metaColl, objectId)
 	if perr != nil {
 		_ = tx.Rollback()
-		return perr
+		return purgeResult{}, perr
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("spaceobjects: purge commit %s: %w", objectId, err)
+		return purgeResult{}, fmt.Errorf("spaceobjects: purge commit %s: %w", objectId, err)
 	}
 
 	// Best-effort from here — disk reclaim + notifications, not correctness.
@@ -235,7 +261,7 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 	if det, _ := s.detachedIfExists(ctx); det != nil {
 		s.drainer.Notify(types.DataVersionPair{TypeId: objectId})
 	}
-	return nil
+	return res, nil
 }
 
 // purgeResult is one object's outcome in a purge transaction.

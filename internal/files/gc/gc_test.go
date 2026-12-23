@@ -522,6 +522,7 @@ type multiSpaceRows struct {
 	calls   map[string]int
 	errBySp map[string]error
 	files   map[string]map[string]bool
+	onCall  func(spId string)
 }
 
 func (r *multiSpaceRows) SpaceFiles(_ context.Context, spId string) (map[string]bool, error) {
@@ -529,7 +530,11 @@ func (r *multiSpaceRows) SpaceFiles(_ context.Context, spId string) (map[string]
 	r.calls[spId]++
 	err := r.errBySp[spId]
 	files := r.files[spId]
+	onCall := r.onCall
 	r.mu.Unlock()
+	if onCall != nil {
+		onCall(spId)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -617,21 +622,51 @@ func TestSweepAndFreeUp_FailingSpaceMemoizedAndBlockedError(t *testing.T) {
 func TestSweep_CanceledContextDuringSpaceFilesFailsClosed(t *testing.T) {
 	st := newStore(t)
 	setClocks(t, -time.Second, -time.Second)
-	car := addFile(t, st, 8192, "f1")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	rows := &fakeRows{
-		m: map[string]rowFact{"f1": {durable: false, exists: true}},
+	const (
+		firstSpace  = "space.first"
+		secondSpace = "space.second"
+	)
+	firstCar := addFileInSpace(t, st, firstSpace, 8192, 7001, "dead-ref")
+	secondCar := addFileInSpace(t, st, secondSpace, 8192, 7002, "live-ref")
+
+	// Direct rowsCache.space check: when ctx cancels concurrently with SpaceFiles
+	// returning (files, nil), rowsCache must return (nil, ctx.Err()) and never (nil, nil).
+	cancelCtx, cancelDirect := context.WithCancel(context.Background())
+	directRows := &fakeRows{
+		m: map[string]rowFact{"live-ref": {durable: false, exists: true}},
 		onSpaceFiles: func() {
-			cancel()
+			cancelDirect()
+		},
+	}
+	files, cerr := newRowsCache(directRows).space(cancelCtx, secondSpace)
+	assert.Nil(t, files)
+	require.ErrorIs(t, cerr, context.Canceled, "rowsCache.space must fail closed when ctx cancels during SpaceFiles")
+
+	// Multi-space Sweep check: space 1 queues a dead-ref prune action, then space 2
+	// cancels ctx inside SpaceFiles returning (files, nil); Sweep must abort with
+	// ctx.Err() without treating space 2 as empty or deleting/pruning space 2's CAR.
+	ctx, cancel := context.WithCancel(context.Background())
+	rows := &multiSpaceRows{
+		calls: make(map[string]int),
+		files: map[string]map[string]bool{
+			firstSpace:  {},
+			secondSpace: {"live-ref": false},
+		},
+		onCall: func(spId string) {
+			if spId == secondSpace {
+				cancel()
+			}
 		},
 	}
 	svc := New(st, rows, nil)
 	err := svc.Sweep(ctx)
 	require.ErrorIs(t, err, context.Canceled, "Sweep must return ctx.Err() when cancelled during SpaceFiles")
 
-	cur, gerr := st.Info(context.Background(), car.SpaceId, car.Root)
-	require.NoError(t, gerr, "CAR must be retained when SpaceFiles returns concurrently with ctx cancel")
-	assert.Equal(t, store.StateComplete, cur.State)
-	assert.Equal(t, []string{"f1"}, cur.Refs, "refs must not be pruned on ctx cancel")
+	cur2, gerr := st.Info(context.Background(), secondCar.SpaceId, secondCar.Root)
+	require.NoError(t, gerr, "second space CAR must be retained on ctx cancel")
+	assert.Equal(t, store.StateComplete, cur2.State)
+	assert.Equal(t, []string{"live-ref"}, cur2.Refs, "refs must not be pruned on ctx cancel")
+	_, gerr = st.Info(context.Background(), firstCar.SpaceId, firstCar.Root)
+	require.NoError(t, gerr)
 }

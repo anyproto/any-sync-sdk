@@ -36,7 +36,7 @@ func stubRuntime(a *App, id string, ts *treeSyncerAdapter) *spaceRuntime {
 }
 
 // PeekSpace answers at once in every cache state: absent, loading,
-// loaded and removed. A load in flight is a miss, not a wait.
+// loaded, closing and removed. A load in flight is a miss, not a wait.
 func TestPeekSpace_NeverWaits(t *testing.T) {
 	ctx := context.Background()
 	release := make(chan struct{})
@@ -83,6 +83,10 @@ func TestPeekSpace_NeverWaits(t *testing.T) {
 	h, ok := a.PeekSpace("sp")
 	require.True(t, ok, "loaded")
 	require.Equal(t, "sp", h.Id())
+
+	h.(*spaceRuntime).closing.Store(true)
+	_, ok = a.PeekSpace("sp")
+	assert.False(t, ok, "closing")
 
 	require.NoError(t, a.EvictSpace(ctx, "sp"))
 	_, ok = a.PeekSpace("sp")

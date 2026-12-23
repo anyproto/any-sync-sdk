@@ -574,6 +574,7 @@ func TestAppClose_CancelsIndexBuildBeforeSpaceCacheClose(t *testing.T) {
 		a:          new(app.App),
 		sync:       newSpaceSyncHandler(),
 		storage:    p,
+		loads:      newLoadSet(),
 		spaceCache: cache,
 	}
 	closeStart := time.Now()

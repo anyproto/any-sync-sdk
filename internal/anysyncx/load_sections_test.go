@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/anyproto/any-sync/app/ocache2"
@@ -53,6 +54,61 @@ func TestLoad_PanicClosesWhatItBuilt(t *testing.T) {
 			err = a.WithSpaceClosed(ctx, sp.id, func(ctx context.Context) error { return a.DeleteSpaceStorage(ctx, sp.id) })
 			require.NoError(t, err)
 			assert.False(t, a.SpaceExists(sp.id))
+		})
+	}
+}
+
+// A load whose last caller left closes what it built. A GetSpace that
+// comes meanwhile waits for it and loads the space, also when the load
+// ignored its cancel.
+func TestGetSpace_LoadsAgainAfterAnAbandonedLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(ctx context.Context) error
+	}{
+		{"cancelled", func(ctx context.Context) error { return ctx.Err() }},
+		{"ignores the cancel", func(context.Context) error { return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			a := newOfflineApp(t)
+			sp := deriveTestSpace(t, a, "test.sections.abandoned", true)
+			sp.store(t, a)
+			started, inClose, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			releaseClose := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(releaseClose)
+			newTestHooks(a, firstAttachment(func(att *testAttachment) error {
+				att.start = func(ctx, _ context.Context) error {
+					close(started)
+					<-ctx.Done()
+					return tc.end(ctx)
+				}
+				att.onClose = func() {
+					close(inClose)
+					<-release
+				}
+				return nil
+			}))
+
+			leaving, leave := context.WithCancel(ctx)
+			defer leave()
+			left := goGet(leaving, a, sp.id)
+			recv(t, started, "the load")
+			leave()
+			require.ErrorIs(t, recv(t, left, "the caller that left").err, context.Canceled)
+			recv(t, inClose, "the load closing what it built")
+
+			waiting := newJoinCtx(ctx)
+			got := goGet(waiting, a, sp.id)
+			select {
+			case r := <-got:
+				require.NoError(t, r.err, "GetSpace did not wait")
+			case <-waiting.joined:
+			}
+			releaseClose()
+			r := recv(t, got, "GetSpace")
+			require.NoError(t, r.err)
+			assert.Same(t, a.sync.runtime(sp.id), r.h)
 		})
 	}
 }

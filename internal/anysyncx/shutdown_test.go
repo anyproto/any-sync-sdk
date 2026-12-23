@@ -6,8 +6,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace"
 	commonconfig "github.com/anyproto/any-sync/commonspace/config"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/keyvaluestorage/innerstorage"
@@ -234,6 +236,49 @@ func TestCloseSpaces_LoadIgnoringItsCtx(t *testing.T) {
 	assert.Zero(t, alive)
 	requireGone(t, a, held.id)
 	assert.Zero(t, a.spaceCache.Len())
+}
+
+// App.Close waits for a loaded space to close, however long it takes: the
+// storage closes next.
+func TestAppClose_WaitsForALoadedSpace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		a := stubApp(&scriptedRegistry{})
+		a.a, a.loads = new(app.App), newLoadSet()
+		release := make(chan struct{})
+		a.spaceCache = newStubCache(t, func(_ context.Context, id string) (*spaceRuntime, error) {
+			rt := stubRuntime(a, id, a.buildTreeSyncerForSpace(id))
+			rt.cs = slowCommonSpace{release: release}
+			return rt, nil
+		})
+		_, err := a.GetSpace(ctx, "sp")
+		require.NoError(t, err)
+
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			assert.NoError(t, a.Close(ctx))
+		}()
+		time.Sleep(time.Hour)
+		select {
+		case <-closed:
+			assert.Fail(t, "App.Close returned with a space closing")
+		default:
+		}
+		close(release)
+		<-closed
+	})
+}
+
+// slowCommonSpace is a commonspace whose Close waits for release.
+type slowCommonSpace struct {
+	commonspace.Space
+	release <-chan struct{}
+}
+
+func (s slowCommonSpace) Close() error {
+	<-s.release
+	return nil
 }
 
 // The commonspace config the App hands any-sync carries the handlers

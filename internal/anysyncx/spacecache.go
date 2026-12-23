@@ -198,6 +198,11 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string, _ struct{}) (*sp
 		}
 	}
 
+	// Only a published runtime's close refuses GetSpace: a cancelled load
+	// is not published.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	close(rt.ready)
 	a.noteAuthSpaceLoaded(id, loadSnap, cs)
 
@@ -259,15 +264,15 @@ func (a *App) resident(id string) (r *spaceRuntime, closing bool) {
 }
 
 // GetSpace returns a handle for the space, loading it if needed. A space
-// whose runtime is closing fails with ErrSpaceClosing: the close may be
-// waiting for the caller.
+// whose published runtime is closing fails with ErrSpaceClosing: the
+// close may be waiting for the caller.
 func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 	if a.spaceCache == nil {
 		return nil, errors.New("anysyncx: space cache not initialised")
 	}
 	// Only the cache serves a runtime: one its load has built is the
 	// cache's to keep or to close until the load returns.
-	if _, closing := a.resident(id); closing {
+	if r := a.builtRuntime(id); r != nil && r.closing.Load() {
 		return nil, ErrSpaceClosing
 	}
 	if rt, state := a.spaceCache.Peek(id, true); state == ocache2.Hit {
@@ -485,7 +490,7 @@ func (a *App) PeekSpace(id string) (SpaceHandle, bool) {
 		return nil, false
 	}
 	rt, state := a.spaceCache.Peek(id, false)
-	if state != ocache2.Hit {
+	if state != ocache2.Hit || rt.closing.Load() {
 		return nil, false
 	}
 	return rt, true
@@ -579,6 +584,9 @@ func (a *App) EvictSpace(ctx context.Context, id string) error {
 const spaceCacheCloseTimeout = 30 * time.Second
 
 func (a *App) closeSpaceCache() {
+	// The timeout is for a load that ignores its cancel: the storage must
+	// not close under a loaded space, however long its close takes.
+	_ = a.CloseSpaces(context.Background(), "")
 	ctx, cancel := context.WithTimeout(context.Background(), spaceCacheCloseTimeout)
 	defer cancel()
 	if errors.Is(a.spaceCache.Close(ctx), ocache2.ErrIncomplete) {

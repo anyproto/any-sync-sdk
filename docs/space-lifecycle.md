@@ -92,7 +92,7 @@ Rules:
 4. `Init`.
 5. `Attach` (Store over the initialised commonspace).
 6. `Start`, register the sync job.
-7. Mark the runtime ready.
+7. Mark the runtime ready, unless the load was cancelled.
 
 `NewSpace` returns a commonspace whose components are unset until `Init`
 returns, and `Init` starts loops that call back before it returns. So
@@ -121,7 +121,7 @@ references. After step 3 it runs the close sequence.
 
 `GetSpace` and `PickSpace` return the runtime the cache holds: one that
 its load has built but not returned is still the cache's to close. For a
-runtime that is closing `GetSpace` fails with `ErrSpaceClosing` and
+ready runtime that is closing `GetSpace` fails with `ErrSpaceClosing` and
 `PickSpace` reports no space, instead of waiting: the close may be waiting
 for the caller (a pass inside the Store that resolves its own space).
 `GetSpace` waits for a load or a section; `PickSpace` waits for a load
@@ -292,7 +292,8 @@ names, the one a missing tree is fetched from.
 A load does not end with the Get that started it: a caller whose context
 ended has left a load that may still be running. Whatever must not
 overlap a load closes the cache and waits: `Store.Close` does, without
-a bound; `App.Close` gives up after 30 s.
+a bound; `App.Close` gives up on a load after 30 s. It waits for a loaded
+space to close without a bound.
 
 A load lasts while any caller waits for it, so the object load bounds
 the fetch of a tree the storage does not hold: a caller with no deadline

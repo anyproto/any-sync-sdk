@@ -238,6 +238,7 @@ func (a *App) loadSpaceForCache(ctx context.Context, id string) (ocache.Object, 
 
 	close(rt.ready)
 	a.noteAuthSpaceLoaded(id, loadSnap, cs)
+	a.noteBackgroundSpaceLoaded(id)
 
 	// Global p2p follows the space's key-value records and publishes
 	// this device's own. Local-only spaces never reach the network and

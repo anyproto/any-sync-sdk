@@ -4,7 +4,6 @@ package anysyncx
 
 import (
 	"github.com/anyproto/any-sync/app"
-	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/net/transport/quic"
 	"github.com/anyproto/any-sync/net/transport/webtransport"
 	"github.com/anyproto/any-sync/net/transport/yamux"
@@ -21,6 +20,6 @@ func registerTransports(a *app.App, global bool) {
 		Register(quic.New()).
 		Register(webtransport.New())
 	if global {
-		a.Register(iroh.New())
+		a.Register(newManagedIroh())
 	}
 }

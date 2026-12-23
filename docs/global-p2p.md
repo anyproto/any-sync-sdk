@@ -120,7 +120,10 @@ Device-wide, in `config.P2P.Global` (`config.GlobalP2P`):
   pings a minute), whether or not anything is connected.
 - `p2p.SetPowerHint(p2p.PowerLow)` (platform bridges) stops probing;
   `PowerNormal` resumes it. The endpoint stays bound, so a backgrounded
-  device still pays the relay session cost.
+  device still pays the relay session cost. `SDK.SetDeviceState` with
+  `DeviceBackground` pauses the connector and closes the endpoint after
+  a 3 s grace (or at once on `socketsLost`), and `DeviceForeground`
+  reopens the endpoint and resumes probing.
 
 ## Head updates and head-sync
 

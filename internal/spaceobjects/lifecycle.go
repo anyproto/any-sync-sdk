@@ -50,12 +50,9 @@ func (s *Store) storedAbove(ctx context.Context, objectId string, addSeq uint64)
 // slowLoadThreshold bounds loadObject duration before logging a phase breakdown.
 var slowLoadThreshold = 150 * time.Millisecond
 
-// loadObject is the body of the cache's loader (load). Builds
-// Controller + Object + any-sync tree + ColdRestore in one atomic step
-// while the load owns the id. payload is the caller's creation
-// payload (getWithPayload: Create / Derive / PutTreeFromPayload):
-// present takes the PutTree path with BuildTree fallback on
-// ErrTreeExists; absent takes BuildTree directly.
+// loadObject is the body of the cache's loader: it builds the Controller,
+// the Object and the tree, and runs ColdRestore, while the load owns the
+// id. A payload takes the PutTree path, with BuildTree on ErrTreeExists.
 func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (loaded *object.Object, err error) {
 	loadStart := time.Now()
 	var (

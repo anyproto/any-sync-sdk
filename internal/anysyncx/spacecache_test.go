@@ -375,9 +375,8 @@ func TestEvictSpace_ConcurrentCallerHonoursContextDeadline(t *testing.T) {
 }
 
 // TestCloseSpaces_ClosesALoadAwaitingItsPublish checks that CloseSpaces
-// closes a space whose load has left the load set and has not returned
-// to the cache: the runtime table names it, and the close ends the
-// load, whose runtime the cache closes.
+// closes a space whose load has left the load set and has not yet
+// returned to the cache.
 func TestCloseSpaces_ClosesALoadAwaitingItsPublish(t *testing.T) {
 	ctx := context.Background()
 	a := stubApp(&scriptedRegistry{})

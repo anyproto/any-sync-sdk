@@ -211,11 +211,9 @@ func (r *spaceRuntime) seal() (drained bool) {
 	}
 }
 
-// Close tears the runtime down in order: calls are refused and the ones
-// inside awaited, the sync job and the commonspace close, then the
-// attachment, then the storage reference. The cache calls it; a close
-// error is logged and not returned, so that the exclusive section that
-// took the runtime still runs.
+// Close refuses calls and waits for the ones inside, then closes the sync
+// job, the commonspace, the attachment and the storage reference. Its
+// error is logged, not returned, so the section that took the runtime runs.
 func (r *spaceRuntime) Close() error {
 	r.closeOnce.Do(func() {
 		if err := r.close(false); err != nil {

@@ -142,15 +142,9 @@ type DeriveOpts struct {
 	Unencrypted bool
 }
 
-// Store owns per-object Controllers and handed-out *object.Object
-// instances for one space. Constructed once per loaded space by the
-// space-level service.
-//
-// Backed by the object cache: its loader builds Object + Controller +
-// tree + ColdRestore atomically, and concurrent Gets of one id share
-// the load. TTL-evicted Objects detach their synctree listener via
-// TryClose, so stale tree references can't fire callbacks on a
-// freshly-loaded peer Object.
+// Store owns the Controllers and the *object.Object instances of one
+// space, in the object cache: concurrent Gets of one id share a load
+// that builds the Object whole.
 type Store struct {
 	closed  atomic.Bool
 	cs      commonspace.Space
@@ -460,9 +454,8 @@ func (lp *loadPayload) take() *treestorage.TreeStorageCreatePayload {
 const maxForeignRetries = 3
 
 // getWithPayload is Get for a caller that holds objectId's creation
-// payload. A load another caller started (a sync pull of the same tree)
-// leaves this payload unread, so its failure is not this caller's: the
-// Get runs again, maxForeignRetries times at most.
+// payload. A load another caller started leaves the payload unread, so
+// its failure is not returned: the Get runs again.
 func (s *Store) getWithPayload(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (*object.Object, error) {
 	for retries := 0; ; retries++ {
 		lp := &loadPayload{payload: payload}
@@ -1771,10 +1764,8 @@ func (s *Store) Rebuilding(objectId string) bool {
 	return s.hasLoadFlag(objectId, loadFlagRebuilding)
 }
 
-// Get returns the *object.Object for objectId, lazy-loading on first
-// access. Concurrent Gets of the same id share one load; the loader
-// runs Controller build, tree open, SetTree, and ColdRestore atomically
-// before returning, so peers never observe a partial Object.
+// Get returns the Object for objectId, loading it on first access.
+// Concurrent Gets of one id share the load and never see a partial Object.
 func (s *Store) Get(ctx context.Context, objectId string) (*object.Object, error) {
 	return s.get(ctx, objectId, nil)
 }

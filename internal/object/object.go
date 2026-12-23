@@ -340,12 +340,8 @@ func (o *Object) HasApplyGap() bool {
 	return o.applyGap
 }
 
-// TryClose is the non-blocking variant the cache's GC uses. Returns
-// (false, nil) when the tree is locked by an in-flight handler
-// (LocalWrite, inbound synchandler, drain). The cache retries on the
-// next tick. On success it closes the tree to reap the receive-queue
-// goroutine — see Close for why the tree close runs unlocked and why
-// collection handles are released here.
+// TryClose is Close for the cache's GC: it returns false when a handler
+// holds the tree lock, and the cache tries again on its next tick.
 func (o *Object) TryClose(_ time.Duration) (bool, error) {
 	if o.tree == nil {
 		if !o.closed {

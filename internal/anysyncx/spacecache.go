@@ -96,10 +96,9 @@ func (l *loadSet) list() []string {
 	return slices.Collect(maps.Keys(l.ids))
 }
 
-// newSpaceCache builds the cache. A load returns a fully wired space and
-// belongs to the cache: it runs under the cache's context and ends when
-// its last waiter leaves. There is no TTL: a loaded space stays loaded,
-// so its headsync and ACL sync keep running.
+// newSpaceCache builds the cache. A load runs under the cache's context
+// and ends when its last waiter leaves. There is no TTL: a loaded space
+// keeps its headsync and ACL sync running.
 func (a *App) newSpaceCache() *spaceCache {
 	return ocache2.New(a.loadSpaceForCache, ocache2.Options{})
 }
@@ -114,12 +113,9 @@ func (a *App) admit(ctx context.Context, spaceId string) error {
 	return (*h).Admit(bareCtx{ctx}, spaceId)
 }
 
-// loadSpaceForCache is the cache's loader. Independent of "is this a
-// regular space or the tech space" — both flow through here. Admission
-// comes first: a refused load opens and pulls nothing. Missing storage
-// is pulled; a create builds it before the load (LoadSeeded). The
-// runtime is built part by part and published last; a load that fails
-// once the commonspace exists closes what it built.
+// loadSpaceForCache is the cache's loader, for regular spaces and the
+// tech space. Admission comes first; missing storage is pulled. The
+// runtime is published last, and a failed load closes what it built.
 func (a *App) loadSpaceForCache(ctx context.Context, id string, _ struct{}) (*spaceRuntime, error) {
 	defer a.loads.begin(id)()
 	if err := a.admit(ctx, id); err != nil {
@@ -268,10 +264,9 @@ func (a *App) resident(id string) (r *spaceRuntime, closing bool) {
 	return r, false
 }
 
-// GetSpace returns a handle for the given space id, loading it through
-// the cache if necessary. A space whose runtime is closing fails with
-// ErrSpaceClosing: the close may be waiting for the caller. A space
-// held by an exclusive section loads when the section ends.
+// GetSpace returns a handle for the space, loading it if needed. A space
+// whose runtime is closing fails with ErrSpaceClosing: the close may be
+// waiting for the caller.
 func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 	if a.spaceCache == nil {
 		return nil, errors.New("anysyncx: space cache not initialised")
@@ -472,13 +467,9 @@ func (a *App) readStorageMode(ctx context.Context, id string, wait bool, fn func
 	return fmt.Errorf("%w: %s", errSpaceBusy, id)
 }
 
-// PickSpace returns a handle only if the space is already resident in
-// the cache; it never triggers a load. It waits for a load in flight
-// and for nothing else: a space that is closing or held by an exclusive
-// section is not loaded. Cheap read paths such as Spaces().List must
-// use this rather than GetSpace: a commonspace.Init can block
-// indefinitely when the responsible sync-node is unreachable, and a
-// per-row List load would hang the whole call.
+// PickSpace returns a handle only for a space the cache holds; it never
+// starts a load. It waits for a load in flight and for nothing else, so
+// read paths such as Spaces().List use it instead of GetSpace.
 func (a *App) PickSpace(ctx context.Context, id string) (SpaceHandle, bool) {
 	if a.spaceCache == nil {
 		return nil, false

@@ -569,10 +569,9 @@ func goGet(ctx context.Context, a *App, id string) <-chan handleResult {
 	return ch
 }
 
-// TestLoadSeeded_SpaceClosingAtEverySection checks that a seeded load
-// never loads its space without the seed: a space every section finds
-// loaded and closing ends the load with ErrSpaceClosing, Prepare unrun
-// and no load of its own.
+// TestLoadSeeded_SpaceClosingAtEverySection checks that a seeded load of
+// a space that is loaded and closing ends with ErrSpaceClosing: Prepare
+// does not run and nothing loads.
 func TestLoadSeeded_SpaceClosingAtEverySection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer cancel()

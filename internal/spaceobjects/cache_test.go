@@ -48,10 +48,9 @@ func TestGet_LoadOpensTreeWithCallersPeer(t *testing.T) {
 	assert.Equal(t, []string{"peerA", ""}, b.asked())
 }
 
-// TestGet_RemoteLoadIsBounded checks that the load of a tree the
-// storage does not hold ends on its own when the peer never answers,
-// whatever its callers wait for, and that the next load asks its own
-// peer. A stored tree loads without the bound.
+// TestGet_RemoteLoadIsBounded checks that the fetch of a tree the storage
+// does not hold ends when the peer never answers, and that the next load
+// asks its own peer. A stored tree loads without the bound.
 func TestGet_RemoteLoadIsBounded(t *testing.T) {
 	env := newLoadEnv(t, "a")
 	w := env.open(t, "writer", 1)

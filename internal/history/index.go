@@ -16,7 +16,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 )
 
-// Engine B: the persistent history index (proposal §4.4). Change and
+// Engine B: the persistent history index (docs/version-history.md §4.4). Change and
 // record rows live in PER-OBJECT collections (mirroring the
 // `<objectId>_<dataset>` projection layout) keyed by OrderId, so:
 //
@@ -68,14 +68,11 @@ const (
 )
 
 // DefaultBackfillBatch bounds changes per backfill transaction
-// (proposal §4.4: ~1000 changes per tx).
+// (docs/version-history.md §4.4: ~1000 changes per tx).
 const DefaultBackfillBatch = 1000
 
-// NOTE: v1 runs stale-index backfills synchronously inside the first
-// history query (spaceimpl ensureFresh). The proposal's async contract
-// (an ErrHistoryIndexBuilding + progress callback) is deferred until
-// backfill latency proves to matter — no dead error variable until
-// then.
+// A stale index is backfilled synchronously inside ListChanges
+// (spaceimpl ensureFresh).
 
 // Index is the per-space history index. Safe for use from apply hooks:
 // any-store's single writer serializes concurrent object applies.
@@ -294,7 +291,7 @@ func (ix *Index) PurgeObject(ctx context.Context, objectId string) error {
 
 // Backfill (re)builds the object's index rows by walking the tree —
 // bounded batches, one WriteTx per batch, stale flag cleared in the
-// final one (proposal §4.4). The caller provides a tree that is safe
+// final one (docs/version-history.md §4.4). The caller provides a tree that is safe
 // to iterate (a history tree, or the live tree under its lock).
 // Synchronous; see the note above DefaultBackfillBatch.
 //
@@ -376,7 +373,7 @@ func (ix *Index) Backfill(ctx context.Context, tree objecttree.ReadableObjectTre
 	return ix.clearStale(ctx, objectId)
 }
 
-// Filter narrows a ListChanges scan (proposal §7 HistoryFilter; the
+// Filter narrows a ListChanges scan (docs/version-history.md §7 HistoryFilter; the
 // Coalesce option layers on top at the API level).
 type Filter struct {
 	ObjectId string // required unless TraceId is set (space-wide trace scan)
@@ -393,7 +390,7 @@ type TouchedRecord struct {
 	Ops      []string
 }
 
-// ChangeMeta is one history-list entry (proposal §7).
+// ChangeMeta is one history-list entry (docs/version-history.md §7).
 type ChangeMeta struct {
 	Version   Version // ChangeId; for coalesced entries: head of group
 	ObjectId  string

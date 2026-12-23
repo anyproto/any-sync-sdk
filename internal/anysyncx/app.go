@@ -563,7 +563,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	// connection event, a nodeconf change or a global peer leaving the
 	// disabled tier, refreshed when the p2p peer store or the discovery
 	// possibility changes, and re-read on a slow backstop
-	// (docs/sync-status-proposal.md).
+	// (docs/sync-status.md).
 	poolComp := a.MustComponent(pool.CName).(pool.Pool)
 	pickable := func(id string) bool { return pickNow(poolComp, id) }
 	out.syncStatus.SetPeerCountsFn(func(spaceId string) (networkPeers, localPeers, globalPeers int) {

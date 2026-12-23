@@ -55,7 +55,7 @@ type ModifyBatch struct {
 	// ScopeAccount and ScopeDerived are rejected: derived is
 	// handler-only, and the account transport for dataset records is
 	// not wired yet — the account mirror handles objects rows only
-	// (docs/scoped-properties-proposal.md § Account transport).
+	// (docs/scoped-properties.md § Account transport).
 	Scope Scope
 
 	// IfUnchangedSince makes the batch conditional: it applies only if

@@ -2,7 +2,7 @@
 // values. One derived carrier object per TARGET space, dataset
 // `account_values`, one record per (objectId, dataset, recordId) of
 // the target space. See internal/accountvalues (key codec + mirror
-// diff) and docs/scoped-properties-proposal.md § "Account transport".
+// diff) and docs/scoped-properties.md § "Account transport".
 
 package techspace
 
@@ -176,12 +176,10 @@ func (s *Service) DeleteAccountValuesForObject(ctx context.Context, targetSpaceI
 // DropAccountValues deletes the whole carrier object for
 // targetSpaceId — the space-leave/delete GC.
 //
-// KNOWN PROTOCOL VIOLATION, to be replaced (docs/scoped-properties-proposal.md): any-sync forbids deleting DERIVED trees —
-// deterministic ids mean delete + re-derive = the same identity with
-// fresh history (history replacement). This must become record-level
-// GC (tombstone every carrier record, keep the empty derived tree).
-// Kept for now for spaces that do not come back through Join; the call is
-// best-effort.
+// Known protocol violation (docs/scoped-properties.md § Removal):
+// any-sync forbids deleting derived trees, because delete and re-derive
+// give the same id a fresh history. The call is best-effort and is made
+// only for spaces that do not come back through Join.
 func (s *Service) DropAccountValues(ctx context.Context, targetSpaceId string) error {
 	obj, err := s.AccountValuesObject(ctx, targetSpaceId)
 	if err != nil {

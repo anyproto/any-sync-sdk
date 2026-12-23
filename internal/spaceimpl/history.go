@@ -14,7 +14,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// historyAPI implements space.HistoryAPI (proposal §7) on top of the
+// historyAPI implements space.HistoryAPI (docs/version-history.md §7) on top of the
 // two history engines: on-demand causal replay (internal/history
 // replay.go/record.go) for states and diffs, and the persistent index
 // (index.go) for listing and filtering. All methods lazily backfill a
@@ -291,7 +291,7 @@ func (h *historyAPI) Diff(ctx context.Context, objectId string, base, version sp
 	}
 	filter := history.DiffFilter{Dataset: f.Dataset, RecordIds: recordIds}
 
-	// Single-replay fast path (proposal §5): base is an ancestor of
+	// Single-replay fast path (docs/version-history.md §5): base is an ancestor of
 	// version in the common "what changed since" case and always for
 	// effect diffs (PrevIds are ancestors by construction).
 	rp := params
@@ -323,7 +323,7 @@ func (h *historyAPI) Diff(ctx context.Context, objectId string, base, version sp
 	return out, nil
 }
 
-// diffConcurrent handles the neither-is-ancestor case (proposal §5):
+// diffConcurrent handles the neither-is-ancestor case (docs/version-history.md §5):
 // two full views, two-way structural diff. Rare — a caller comparing
 // two concurrent branches explicitly. versionTree is the caller's
 // already-built (and not yet walked) history tree at version, so only

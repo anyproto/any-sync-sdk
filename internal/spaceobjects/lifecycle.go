@@ -460,7 +460,7 @@ func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Contr
 // store runs, plus the dataset names that project into a per-space
 // shared collection (row id = ObjectId). Shared collections are NOT
 // opened here — the live path opens the space one (SharedObjects), the
-// history replay path opens scratch ones (proposal §4.1).
+// history replay path opens scratch ones (docs/version-history.md §4.1).
 func (s *Store) buildRegs() (regs []crdt.HandlerReg, shared []string, err error) {
 	objH := s.objectsHandler()
 	regs = []crdt.HandlerReg{
@@ -705,7 +705,7 @@ func (s *Store) composedApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 }
 
 // historyApplyHook writes warm-path history-index rows in the apply tx
-// (proposal §4.4). Nil under DisableHistory (tech space): its objects
+// (docs/version-history.md §4.4). Nil under DisableHistory (tech space): its objects
 // are internal bookkeeping with no history surface, and indexing them
 // would grow a permanent index nobody can query. Objects mid-cold-
 // restore are skipped — they're marked stale and lazily backfilled

@@ -24,6 +24,6 @@ type Indexer interface {
 	// object's property record applies (locally or pushed from a
 	// peer). Idempotent overwrite of name/description/icon — `type`
 	// stays pinned by the tech-space handler. See
-	// docs/space-index-proposal.md for the convergence story.
+	// docs/space-index.md for the convergence story.
 	OnSpaceMetadataUpdated(ctx context.Context, spaceId string, meta SpaceInfo) error
 }

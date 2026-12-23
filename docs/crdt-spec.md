@@ -538,7 +538,7 @@ Any hook may be a no-op; `DefaultHandler` is the embeddable no-op base. Errors f
 - `Change`: the envelope (§6.1), including `Creator` (the signer of this change) and `ObjectAuthor` (the signer of the root change).
 - `Before`: the record's state before the op, updated across ops of the same `RecordChange`; nil in `BeforeCreate`.
 - `Get(dataset, id)`: reads another record of the same object inside the apply transaction. Hooks run on every replica and must not diverge, so a handler may read only fields that are immutable after creation (derived creation stamps) on records that are causal ancestors of the triggering change.
-- `SelfIdentity`, `RecordId`: set only on the read-tracking classify path ([read-tracking-proposal.md](read-tracking-proposal.md)), so handler validation stays replica-independent.
+- `SelfIdentity`, `RecordId`: set only on the read-tracking classify path ([read-tracking.md](read-tracking.md)), so handler validation stays replica-independent.
 
 **Sink** is how hooks write:
 
@@ -589,7 +589,7 @@ Inbound rejections drop the op or record and are recorded, never fatal (§7.2). 
 
 ## 9. Property Scopes (protocol)
 
-Every property and every declared dataset field has exactly one scope, fixed by its declaration. There are no per-value variants and no priority merge. Full design: [scoped-properties-proposal.md](scoped-properties-proposal.md).
+Every property and every declared dataset field has exactly one scope, fixed by its declaration. There are no per-value variants and no priority merge. Full design: [scoped-properties.md](scoped-properties.md).
 
 ### 9.1 One path, one write route
 - `synced` — the regular CRDT pipeline on the object. `_ver` holds the object tree's versionIds.

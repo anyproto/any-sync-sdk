@@ -13,7 +13,7 @@ declaration instantiates the module's compiled-in behaviour on a
 collection of the type's own.
 
 Related docs: [crdt-spec.md](crdt-spec.md) §7–8 (apply gates,
-handler registration), [types-properties-proposal.md](types-properties-proposal.md)
+handler registration), [types-properties.md](types-properties.md)
 (the property machinery this reuses), [data-structure.md](data-structure.md)
 (the `type` meta-type's datasets and rendering metadata),
 [bundles.md](bundles.md) (bundle roots declaring parts).

@@ -19,7 +19,7 @@ import (
 //   "<typeId>:<shortId>":                one type
 //   "<typeIdA>:<sA>;<typeIdB>:<sB>":     multi-type write
 //
-// docs/types-properties-proposal.md § "Change-level DataVersion".
+// docs/types-properties.md § "Change-level DataVersion".
 
 // DataVersionPair is one (typeId, shortId) entry inside a DataVersion.
 type DataVersionPair struct {

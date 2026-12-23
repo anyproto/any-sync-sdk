@@ -24,7 +24,7 @@ Scope is a fixed attribute of a property definition (and of a declared
 dataset field), from the `schema.Scope` taxonomy. It is pinned at
 creation like `kind`: changing scope means defining a new property
 with a new propId. Design and rationale:
-[`scoped-properties-proposal.md`](scoped-properties-proposal.md).
+[`scoped-properties.md`](scoped-properties.md).
 
 | Scope | Write route | Version domain | Syncs to |
 |------|------|------|------|
@@ -110,7 +110,7 @@ per-account / per-device results. Consequences:
   This is convergent: the DataVersion gate parks changes whose schema
   has not synced, so the scope lookup never races the definition.
 - **Account mirror** (tech-space watcher, see
-  `scoped-properties-proposal.md` § Account transport): applies
+  `scoped-properties.md` § Account transport): applies
   converged carrier values into target rows as injected applies stamped
   with tech versionIds. Unknown propIds are skipped and retried by the
   state-based re-mirror on space load.
@@ -504,7 +504,7 @@ stores it opaquely:
 
 Adding or removing a definition mints a new shortId for its owner;
 property writes are stamped with owner shortIds and parked on peers
-that lack that schema state (types-properties-proposal.md).
+that lack that schema state (types-properties.md).
 
 ### Read tolerance
 

@@ -318,7 +318,7 @@ Each tracked object's read frontier is published to the tech space's
 key-value store under `read/<spaceId>/<objectId>`, one row per device,
 and merged into the other devices' read-state engines. The owner-only ACL
 keeps read positions invisible to other members. See
-`read-tracking-proposal.md`.
+`read-tracking.md`.
 
 ### Grant hint (key-value store)
 
@@ -364,7 +364,7 @@ other space members.
   trees (delete + re-derive replaces history under the same id); this
   should become record-level GC that tombstones every carrier record and
   keeps the empty tree.
-- Contract: `scoped-properties-proposal.md § "Account transport"`;
+- Contract: `scoped-properties.md § "Account transport"`;
   mirror: `internal/spaceimpl/accountmirror.go`.
 
 ## Key Decisions (continued)

@@ -10,10 +10,9 @@ import (
 )
 
 // Delivery-order / branch-shape fuzz for the record-filtered replay
-// fast path (docs/version-history-proposal.md §4.2). The base soundness
+// fast path (docs/version-history.md §4.2). The base soundness
 // test (TestFilteredReplayMatchesFullReplay) runs one ascending order;
-// the proposal requires the claim to hold across delivery orders and
-// branch-heavy DAGs before shipping.
+// the claim must hold across delivery orders and branch-heavy DAGs.
 //
 // Two distinct claims are exercised:
 //
@@ -35,7 +34,6 @@ import (
 //     - $inc concurrent with $set on the same field diverges by
 //       construction (inc applies relative to whatever value was
 //       current), so the concurrent generator uses $set/$delete only.
-//       Flagged for grooming in the proposal.
 
 // stripOrderArtifacts removes bookkeeping whose value legitimately
 // depends on delivery order or apply count, not on the change set:

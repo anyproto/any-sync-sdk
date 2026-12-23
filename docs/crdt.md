@@ -218,7 +218,7 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   limit)` for catch-up, ascending by applySeq; `MaxApplySeq()` for the cursor
   ceiling; `Subscribe(cb)` for a best-effort live feed of `ObjectChange{ObjectId,
   ApplySeq, Deleted}`; `Generation()` to detect a rebuilt store. The consumer
-  owns the cursor. See `change-index-proposal.md`.
+  owns the cursor. See `change-index.md`.
 
 ## Conflict rules
 

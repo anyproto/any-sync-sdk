@@ -15,7 +15,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 )
 
-// Engine A fast path: record-filtered replay (proposal §4.2). Sound
+// Engine A fast path: record-filtered replay (docs/version-history.md §4.2). Sound
 // because CRDT gating is strictly record-local — changes that don't
 // touch record M cannot influence M's bytes
 // (TestFilteredReplayMatchesFullReplay / TestFilteredReplayFuzz,
@@ -174,7 +174,7 @@ func recordFromTree(ctx context.Context, tree objecttree.HistoryTree, p RecordAt
 		// The whole change applies (not just the target's RecordChange):
 		// that is exactly the workload the soundness test verifies, and
 		// sibling rows in the scratch are invisible to this API — it
-		// returns one record, not a store (proposal §4.2 caveats).
+		// returns one record, not a store (docs/version-history.md §4.2 caveats).
 		if applyErr := ctrl.ApplyChange(txCtx, *decoded); applyErr != nil {
 			if errors.Is(applyErr, crdt.ErrInvalidChange) {
 				return true // skipped by the live replay too

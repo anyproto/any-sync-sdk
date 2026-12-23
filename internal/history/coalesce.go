@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// List-time coalescing (proposal §7.1): raw changes are keystroke-
+// List-time coalescing (docs/version-history.md §7.1): raw changes are keystroke-
 // grained; UIs need human-scale versions. Consecutive changes collapse
 // into one entry iff they form a linear chain (each the sole parent of
 // the next), share the same author, and fall within a time window.

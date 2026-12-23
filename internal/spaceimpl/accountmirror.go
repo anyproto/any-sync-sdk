@@ -24,7 +24,7 @@ import (
 
 // accountMirror applies the tech-space carrier's converged
 // account-scoped values into this space's objects rows. One mirror per
-// loaded spaceId. See docs/scoped-properties-proposal.md § "Account
+// loaded spaceId. See docs/scoped-properties.md § "Account
 // transport".
 //
 // Three triggers, all funnelling into the same state-based reconcile

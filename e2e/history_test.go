@@ -16,7 +16,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// Version-history e2e (docs/version-history-proposal.md): a single
+// Version-history e2e (docs/version-history.md): a single
 // offline device (dead loopback nodeconf, same trick as the p2p suite)
 // writes a document-shaped dataset, then exercises the whole
 // Space.History() surface — listing with filters and pagination,

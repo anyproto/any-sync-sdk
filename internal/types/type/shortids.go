@@ -16,7 +16,7 @@ import (
 // every type object's Controller alongside DatasetPropertyDefs. One row
 // per important change to the type's properties dataset.
 //
-// docs/types-properties-proposal.md § "Known-shortIds set":
+// docs/types-properties.md § "Known-shortIds set":
 //
 //	{ shortId, versionId, changeId }
 //

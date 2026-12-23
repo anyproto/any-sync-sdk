@@ -13,7 +13,7 @@
 // without `properties` accepts any shape; an array without `items`
 // accepts any element). This is progressive disclosure — simple schemas
 // stay simple. Additional keywords (`enum`, `required`, `additionalProperties`)
-// land when a concrete need appears. See docs/types-properties-proposal.md.
+// land when a concrete need appears. See docs/types-properties.md.
 //
 // The Validator's single entry point is Validate(name, value), called
 // after an op has been applied to the record. The caller identifies

@@ -533,7 +533,7 @@ dialed on a sync path; see `global-p2p.md`.
   tech space is derived from the account key, so the key is known before
   any space loads, including on a new device.
 - **Sync status.** Per-space, per-object and peer state: see
-  `sync-status-proposal.md`.
+  `sync-status.md`.
 
 ### Files
 

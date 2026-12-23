@@ -22,7 +22,7 @@ import (
 
 // propertiesAPI implements space.PropertiesAPI. All three write routes
 // are live: synced (object CRDT), account (tech-space carrier +
-// mirror), local (LocalSet). See docs/scoped-properties-proposal.md.
+// mirror), local (LocalSet). See docs/scoped-properties.md.
 type propertiesAPI struct {
 	parent *spaceImpl
 }

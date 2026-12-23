@@ -130,7 +130,7 @@ per-space cache and closes them after one idle minute.
   it yields an empty initial snapshot, so a subscription registered before
   the object lands still receives its events.
 - **Consumers learn of deletions** through the change index
-  (`ObjectChange.Deleted`, docs/change-index-proposal.md).
+  (`ObjectChange.Deleted`, docs/change-index.md).
 - **Deletion is final.** The object layer has no restore window.
 
 ## Snapshots
@@ -140,7 +140,7 @@ The CRDT doesn't need snapshots, because any-store holds the materialized
 state. Snapshots would only shorten any-sync's sync and load paths, and when
 to write them is an open question (below). Old changes stay in any-sync
 storage, where version history reads them
-(docs/version-history-proposal.md).
+(docs/version-history.md).
 
 ## Sync and conflicts
 

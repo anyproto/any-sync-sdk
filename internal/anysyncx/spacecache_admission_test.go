@@ -126,7 +126,6 @@ func newJoinCtx(ctx context.Context) *joinCtx {
 	return &joinCtx{Context: ctx, joined: make(chan struct{})}
 }
 
-// requireJoined waits until n goroutines wait on a load of the cache.
 func requireJoined(t *testing.T, n int) {
 	t.Helper()
 	buf := make([]byte, 4<<20)

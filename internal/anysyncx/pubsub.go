@@ -236,8 +236,8 @@ func (c *pubsubCrypto) derived(kid string, readKey crypto.SymKey) (crypto.SymKey
 	return key, nil
 }
 
-// memberPickTimeout bounds the membership check's wait for a space that
-// is loading: the check runs on the peer's stream read loop.
+// memberPickTimeout is short: the membership check runs on the peer's
+// stream read loop.
 const memberPickTimeout = time.Second
 
 // pubsubMembership is the engine's MembershipChecker: identity must be

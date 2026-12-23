@@ -19,8 +19,6 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// releaseObjects loads the Objects of a release test and counts their
-// loads and closes by id.
 type releaseObjects struct {
 	db     anystore.DB
 	known  map[string]bool
@@ -30,7 +28,6 @@ type releaseObjects struct {
 	closes map[string]int
 }
 
-// load builds a new Object for a known id.
 func (r *releaseObjects) load(ctx context.Context, id string) (*object.Object, error) {
 	r.mu.Lock()
 	r.loads[id]++
@@ -53,8 +50,6 @@ func (r *releaseObjects) load(ctx context.Context, id string) (*object.Object, e
 	}}, func(updatelistener.UpdateListener) (objecttree.ObjectTree, error) { return tree, nil })
 }
 
-// setBusy locks or unlocks the tree of id's loaded Object: an Object
-// declines TryClose while a handler holds its tree locked.
 func (r *releaseObjects) setBusy(id string, busy bool) {
 	r.mu.Lock()
 	tree := r.trees[id]
@@ -78,7 +73,6 @@ func (r *releaseObjects) loadCounts() map[string]int {
 	return maps.Clone(r.loads)
 }
 
-// releaseStore is a Store whose cache holds an Object for each of ids.
 func releaseStore(t *testing.T, ids ...string) (*Store, *releaseObjects) {
 	db, err := anystore.Open(t.Context(), t.TempDir()+"/test.db", nil)
 	require.NoError(t, err)

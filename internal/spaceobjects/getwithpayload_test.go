@@ -17,8 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// payloadStore is a Store whose cache runs load, with the load's input,
-// for every object load and hands back one prebuilt object on success.
 func payloadStore(t *testing.T, load func(in loadInput) error) (*Store, *object.Object) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, t.TempDir()+"/test.db", nil)

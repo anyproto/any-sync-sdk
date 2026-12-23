@@ -54,8 +54,6 @@ type bareCtx struct{ context.Context }
 // Value reports no value for any key.
 func (bareCtx) Value(any) any { return nil }
 
-// spaceCache holds the loaded runtimes by space id. A load takes no
-// input: what it needs is the App's.
 type spaceCache = ocache2.Cache[string, struct{}, *spaceRuntime]
 
 // SpaceSeed describes a load that can build its space's storage locally.
@@ -96,9 +94,8 @@ func (l *loadSet) list() []string {
 	return slices.Collect(maps.Keys(l.ids))
 }
 
-// newSpaceCache builds the cache. A load runs under the cache's context
-// and ends when its last waiter leaves. There is no TTL: a loaded space
-// keeps its headsync and ACL sync running.
+// newSpaceCache sets no TTL: a loaded space keeps its headsync and ACL
+// sync running.
 func (a *App) newSpaceCache() *spaceCache {
 	return ocache2.New(a.loadSpaceForCache, ocache2.Options{})
 }
@@ -113,9 +110,6 @@ func (a *App) admit(ctx context.Context, spaceId string) error {
 	return (*h).Admit(bareCtx{ctx}, spaceId)
 }
 
-// loadSpaceForCache is the cache's loader, for regular spaces and the
-// tech space. Admission comes first; missing storage is pulled. The
-// runtime is published last, and a failed load closes what it built.
 func (a *App) loadSpaceForCache(ctx context.Context, id string, _ struct{}) (*spaceRuntime, error) {
 	defer a.loads.begin(id)()
 	if err := a.admit(ctx, id); err != nil {
@@ -299,7 +293,6 @@ func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 	return nil, err
 }
 
-// builtRuntime returns id's runtime once its load has built it.
 func (a *App) builtRuntime(id string) *spaceRuntime {
 	if a.sync == nil {
 		return nil
@@ -399,9 +392,8 @@ func (a *App) WithSpaceClosed(ctx context.Context, spaceId string, fn func(ctx c
 	return err
 }
 
-// section runs fn while it owns id's cache entry and leaves the entry
-// empty. Exclusive closes a loaded space first; the other modes return
-// it as loaded, and fn does not run. ran reports that fn ran.
+// section runs fn while it owns id's cache entry. fn does not run for a
+// space the mode returns as loaded.
 func (a *App) section(ctx context.Context, id string, mode ocache2.Mode, fn func(ctx context.Context) error) (loaded *spaceRuntime, ran bool, err error) {
 	return a.spaceCache.Section(ctx, id, mode, func(ctx context.Context) (*spaceRuntime, error) {
 		return nil, fn(ctx)
@@ -583,12 +575,8 @@ func (a *App) EvictSpace(ctx context.Context, id string) error {
 	return err
 }
 
-// spaceCacheCloseTimeout bounds the wait of closeSpaceCache.
 const spaceCacheCloseTimeout = 30 * time.Second
 
-// closeSpaceCache closes the cache and waits for its runtimes to close:
-// what the App closes next is still in use by a runtime that has not. A
-// load or a close that outlasts the wait is left running.
 func (a *App) closeSpaceCache() {
 	ctx, cancel := context.WithTimeout(context.Background(), spaceCacheCloseTimeout)
 	defer cancel()

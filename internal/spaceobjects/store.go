@@ -417,12 +417,10 @@ const (
 	objectCacheGC  = 20 * time.Second
 )
 
-// objectCache holds the loaded Objects of one space by object id.
 type objectCache = ocache2.Cache[string, loadInput, *object.Object]
 
-// loadInput is what a Get gives the load it starts. The cache runs a
-// load under its own context, so nothing of the caller's context
-// reaches the load but this.
+// loadInput is all a load gets from its caller: the cache runs a load
+// under its own context.
 type loadInput struct {
 	// payload is the caller's creation payload; nil takes the
 	// BuildTree path.
@@ -432,15 +430,11 @@ type loadInput struct {
 	peerId string
 }
 
-// loadPayload carries a TreeStorageCreatePayload to the loader; ran
-// records that a load started with it.
 type loadPayload struct {
 	payload *treestorage.TreeStorageCreatePayload
 	ran     atomic.Bool
 }
 
-// take is the loader's first step: it marks the payload as run and
-// returns it, nil when the load carries none.
 func (lp *loadPayload) take() *treestorage.TreeStorageCreatePayload {
 	if lp == nil {
 		return nil
@@ -466,8 +460,6 @@ func (s *Store) getWithPayload(ctx context.Context, objectId string, payload *tr
 	}
 }
 
-// get returns the cached Object, or loads it with lp and the peer ctx
-// names.
 func (s *Store) get(ctx context.Context, objectId string, lp *loadPayload) (*object.Object, error) {
 	in := loadInput{payload: lp}
 	in.peerId, _ = peer.CtxPeerId(ctx)
@@ -480,14 +472,11 @@ func (s *Store) get(ctx context.Context, objectId string, lp *loadPayload) (*obj
 }
 
 // remoteLoadTimeout bounds the fetch of a tree the storage does not
-// hold: a load lasts while any caller waits for it, and a caller with
-// no deadline would keep a fetch from a silent peer alive.
+// hold: a load lasts while any caller waits, with or without a deadline.
 var remoteLoadTimeout = 2 * time.Minute
 
-// load is the cache's loader. The payload is taken first, so a load
-// with the caller's payload is marked as run before anything can fail
-// (getWithPayload).
 func (s *Store) load(ctx context.Context, objectId string, in loadInput) (*object.Object, error) {
+	// Taken first: a load that fails later still counts as run with it.
 	payload := in.payload.take()
 	if in.peerId != "" {
 		ctx = peer.CtxWithPeerId(ctx, in.peerId)
@@ -880,9 +869,6 @@ func (s *Store) Close() error {
 	return derr
 }
 
-// closeCache closes the object cache and waits for every load and
-// every Object's close to end: what the store closes next is theirs to
-// use until then.
 func (s *Store) closeCache() {
 	slow := time.AfterFunc(10*time.Second, func() {
 		storeLog.Warn("close: objects still closing", zap.String("spaceId", s.spaceId))

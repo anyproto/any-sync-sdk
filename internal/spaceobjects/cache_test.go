@@ -22,7 +22,6 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 )
 
-// stubCache is an object cache over load, with no idle eviction.
 func stubCache(load func(ctx context.Context, id string) (*object.Object, error)) *objectCache {
 	return ocache2.New(func(ctx context.Context, id string, _ loadInput) (*object.Object, error) {
 		return load(ctx, id)
@@ -132,7 +131,6 @@ func TestGet_CancelledCallerLeavesTheLoadToTheOthers(t *testing.T) {
 	assert.EqualValues(t, 1, loads.Load())
 }
 
-// peerTreeSpace is a space whose tree builds go to b.
 type peerTreeSpace struct {
 	commonspace.Space
 	b *peerTreeBuilder
@@ -140,9 +138,6 @@ type peerTreeSpace struct {
 
 func (s peerTreeSpace) TreeBuilder() objecttreebuilder.TreeBuilder { return s.b }
 
-// peerTreeBuilder records the peer the ctx of every tree build names
-// and fails the build as a missing tree. A build for the silent peer
-// first waits for release or the end of its ctx.
 type peerTreeBuilder struct {
 	objecttreebuilder.TreeBuilder
 	silent  string
@@ -166,7 +161,6 @@ func (b *peerTreeBuilder) BuildTree(ctx context.Context, _ string, _ objecttreeb
 	return nil, treestorage.ErrUnknownTreeId
 }
 
-// asked returns the peers of the builds so far.
 func (b *peerTreeBuilder) asked() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -46,16 +46,17 @@ IndexSeeded(ctx context.Context) bool
   without write permission when they apply the change against the ACL.
 - Reads go through `Space.Info` / `Service.List` (the tech-space mirror)
   or a `Query.Subscribe` on the object's `objects` row for live UI.
-- `WaitIndexSynced` blocks until the local view is trustworthy: either
-  the metadata row is already present locally (no network needed), or a
-  clean head-sync round settles against a connected responsible peer. The
-  second exit covers spaces with no metadata row, such as one-to-one
-  spaces, which never seed one; an absent object after convergence is a
-  valid answer. While the account has no sync-write grant and no direct
-  peer is connected, every responsible node answering that it does not
-  hold the space also ends the wait. The wait repeats rounds until `ctx`
-  ends or the space is closed, so an offline device with no local index
-  keeps waiting.
+- `WaitIndexSynced` blocks until the local view is trustworthy: either the
+  metadata row is already present locally (no network needed), or a
+  head-sync call returns without error and the space reads converged: a
+  responsible peer confirmed heads in this run, nothing is pending and a
+  peer is connected. The second exit covers spaces with no metadata row,
+  such as one-to-one spaces, which never seed one; an absent object after
+  convergence is a valid answer. While the account has no sync-write grant
+  and no direct peer is connected, every responsible node answering that it
+  does not hold the space also ends the wait. The wait repeats rounds until
+  `ctx` ends or the space is closed, so an offline device with no local
+  index keeps waiting.
 - `IndexSeeded` is the first exit as a probe: it reports whether the
   metadata row is in this device's storage and runs no sync round. True
   does not prove that the creator's index is here: an owner's device also
@@ -72,7 +73,7 @@ one change. Writing blanks keeps the namespace present, so "seeded with
 blanks" is distinguishable from "never seeded".
 
 **On load (lazy seed).** Covers owned spaces with no seed at create:
-derived spaces, spaces predating the object, and spaces whose owner
+derived spaces, spaces without the object, and spaces whose owner
 crashed between creating the space and writing the seed. It runs in the
 background after each `Get` or `Derive` of the space, not on the boot
 load, and only on an owner's device:

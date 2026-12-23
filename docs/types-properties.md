@@ -8,9 +8,11 @@ object, collections, the `objects` row) is in
 
 ## Model
 
-- Every object has one type (`any.type`) and up to 64 direct collections
+- Every object has one type (`any.type`) and its direct collections
   (`any.directCollections`); the derived `any.collections` adds their
-  ancestors along `collection.parentId`.
+  ancestors along `collection.parentId`. A local write may not take an
+  object past 64 direct collections, and only the first 64 count toward
+  `any.collections`.
 - A type or collection is an object whose `properties` dataset holds one
   record per property, keyed by propId: `kind`, optional `scope`, `items`
   and `properties`, display fields (`name`, `description`, …), and the
@@ -202,12 +204,14 @@ its tree, because a handler's verdict can depend on it: a strict update
 lands nothing on a record whose create has not applied, and
 `DeleteBy: author` rejects the delete of a record never created. A row is
 not held back for an earlier one that isn't ready. A ready row that fails
-to apply stays for a later pass, together with the object's rows after it.
+to apply stays for a later pass, together with the object's rows after it;
+a row of an unknown dataset does not hold the later rows back.
 
 A row is dropped without applying when its object is deleted, when its
 dataset is unregistered and the owning type is deleted, when the change is
-invalid as a whole (`crdt.ErrInvalidChange`), and when its object is
-rebuilt, since the replay gates every change again. A row whose schema
+invalid as a whole (`crdt.ErrInvalidChange`), when its object is
+rebuilt, since the replay gates every change again, and when the space is
+offloaded. A row whose schema
 never arrives stays parked. It is never applied, so it does no damage;
 there is no GC by age.
 

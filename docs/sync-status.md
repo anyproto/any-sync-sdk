@@ -82,7 +82,8 @@ HeadsApply   (senderId, treeId, heads, allAdded) // post-apply
   arrives by push still reaches `Synced`.
 - A diff round against a responsible peer that reports zero new and
   zero changed trees marks every tracked tree `Synced`, except those that
-  changed after the round started, and anchors the space-level sync time.
+  changed after the comparison finished, and anchors the space-level sync
+  time.
   Trees in local storage that the tracker has never seen then read as
   `Synced` too. In a round with a peer that refuses this account's writes,
   withheld local trees count as changed, and a round that skipped the
@@ -93,7 +94,8 @@ HeadsApply   (senderId, treeId, heads, allAdded) // post-apply
 peer-to-peer still reaches `Synced`.
 
 **Excluded trees** — the ACL tree, the settings tree and the
-`spaceIndex` object never count toward the rollup.
+`spaceIndex` object never count as pending. The `spaceIndex` row is still
+part of `Total`.
 
 ## Rollup
 
@@ -135,9 +137,9 @@ otherwise `Unknown`.
   network compatibility, sync grant.
 - **Tracker** (per space). Per-tree state machine and per-object
   subscriber registry.
-- **Rollup loop.** Every tracker update, peer-store change,
+- **Rollup loop.** A tracker state change, peer-store change,
   discovery-possibility change, sync-grant change and change of the
-  account's own role marks the affected spaces dirty; a new tracker is
+  account's own role mark the affected spaces dirty; a new tracker is
   dirty at creation so the space's first rollup goes out to the
   subscribers present at that tick. A 1s tick drains the dirty set,
   recomputes each rollup, records it, and dispatches when it differs from

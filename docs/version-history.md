@@ -49,9 +49,10 @@ inclusive. The same cut applies at every scope (object, dataset,
 record).
 
 A causal cut is the same set of changes on every device, so a shared
-"version X" link shows the same content everywhere. The cost: a
-historical view may include concurrent changes the user had not seen at
-that moment, or omit ones they had.
+"version X" link names the same changes everywhere. The content shown also
+depends on the device's current definitions and registered datasets. The
+cost: a historical view may include concurrent changes the user had not seen
+at that moment, or omit ones they had.
 
 ## 4. Engines
 
@@ -92,7 +93,8 @@ The index (§4.4) supplies the ids of those changes, so the rest are not
 decoded. It is only a pre-filter. `RecordAt` never triggers a backfill:
 when the index is stale or absent, the dataset is `SkipHistory`, or more
 than 100k changes touch the record, every change in the cut is decoded
-and filtered by its payload, with the same result.
+and filtered by its payload. That path also applies a change the live
+gate has parked, which has no index row.
 
 **Soundness.** CRDT gating is record-local: a record's `_ver` is
 compared only against ops targeting that record, sticky tombstones and
@@ -149,8 +151,9 @@ Collections:
   `recIds` is a sparse multikey index mirroring `recs`, so "changes
   touching record R" is `{"recIds": R}` on the same scan that serves the
   dataset, author and trace filters.
-  - OrderIds are monotonic per tree, so inserts are append-ordered and
-    descending listings are reverse primary-key scans.
+  - Rows are keyed by OrderId, so a descending listing is a reverse
+    primary-key scan. A late concurrent branch gets OrderIds between
+    existing ones.
   - Record ids are the stored ids: `<objectId>/<recordId>` for a shared
     dataset (`docs/user-datasets.md`). `HistoryAPI` accepts either form.
   - The object's history is dropped by the same `<objectId>_*` purge
@@ -190,7 +193,9 @@ collections.
 **`SkipHistory`** on a dataset registration keeps chatty
 machine-written datasets (presence-like state) out of the index: no
 rows, invisible in listings. `ViewAt`, `RecordAt` and `Diff` read the
-DAG and still serve the dataset. Clearing the flag marks no object
+DAG and still serve the dataset. The flag is read when the space's index
+opens: a dataset declared later with it is indexed until the space is
+reopened. Clearing the flag marks no object
 stale, so changes skipped earlier stay unlisted until a backfill runs.
 
 **OrderId stability.** any-sync assigns a stored change's `OrderId`
@@ -214,8 +219,8 @@ type DiffResult  struct { Base, Version Version; Datasets []DatasetDiff }
 - **Dataset / object diff**: merge by record id across the object's
   datasets. `DiffFilter` narrows it to a dataset or to record ids.
 - **Effect of change C**: `Diff(base: "", version: C)` diffs C against
-  its parents: what actually landed after gating, excluding ops gated
-  out by newer concurrent writes. The listing's `Touched` entries give
+  its parents: what C changed relative to them. Concurrent writes are
+  outside the cut. The listing's `Touched` entries give
   the op kinds per record.
 - **Base is an ancestor of version** (the common case, and always for
   effect diffs): `DiffRange` does one replay and one tree walk. Base
@@ -246,7 +251,7 @@ type DiffResult  struct { Base, Version Version; Datasets []DatasetDiff }
 Space.History() HistoryAPI
 
 type HistoryAPI interface {
-	// Newest first (descending OrderId: parents never after children).
+	// Newest first (descending OrderId: a change comes before its parents).
 	// Opaque cursor; "" = exhausted. Backfills a stale index first.
 	ListChanges(ctx context.Context, objectId string, f HistoryFilter, limit int, cursor string) (ChangeList, error)
 
@@ -315,9 +320,8 @@ only the display: the handles stay correct cuts.
 ## 9. Failure modes and constraints
 
 - **History horizon.** The SDK writes no tree snapshots, so an object's
-  full history is local. `ErrHistoryTruncated` and
-  `ChangeMeta.Truncated` are reserved for a cut that reaches past the
-  local history; nothing produces them. Version history is best-effort
+  full history is local. Nothing returns `ErrHistoryTruncated` or sets
+  `ChangeMeta.Truncated`. Version history is best-effort
   depth, never a durability promise.
 - **Missing read keys.** A change in the replayed range whose read key
   the member does not hold fails the whole call, including the

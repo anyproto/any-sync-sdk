@@ -28,10 +28,11 @@ type ChangeIndexAPI interface {
   capped at `limit` (0 = no cap). Page by passing the last returned
   `ApplySeq` as the next `since`.
 - `MaxApplySeq` — the current cursor ceiling; 0 when nothing has applied.
-- `Subscribe` — fires after commit, once per applied change that wrote a
-  record and once per purged object. Runs synchronously on the path that
-  made the change, so the callback must not write the object whose change
-  is in progress or close the space. Cancel is idempotent.
+- `Subscribe` — fires after commit: once per applied change that wrote a
+  record, once per member updated when a collection's parent changes, and
+  once per purged object. Runs synchronously on the path that made the
+  change, so the callback must not write the object or collection whose
+  change is in progress, or close the space. Cancel is idempotent.
 - `Generation` — per-space epoch that changes when the space's rows in the
   SDK store are rebuilt from nothing: `sdk.db` was wiped, or the space was
   offloaded and materialized again. Re-indexing an object keeps it; the
@@ -123,10 +124,10 @@ content wiped and `id`, `_deletedAt`, `_ver`, `_traces`, `_addSeq`,
    `QueryObjects` snapshot; deletions are re-established by absence.
 3. Catch up with `ChangedSince(cursor, limit)` pages, advancing the
    cursor after each page is indexed.
-4. Use `Subscribe` for liveness only. Events of different objects may
-   arrive out of applySeq order, so advance the cursor from `ChangedSince`
-   pages, not from events. Delivery is best-effort: a dropped event (crash,
-   slow callback) is recovered by re-running `ChangedSince` from the
+4. Use `Subscribe` for liveness only. Events may arrive out of applySeq
+   order, so advance the cursor from `ChangedSince` pages, not from
+   events. Delivery is best-effort: a missed event (crash, no subscriber
+   at the time) is recovered by re-running `ChangedSince` from the
    persisted cursor. It is not a durable queue.
 
 The live feed is gated on having subscribers, so cold restore and catch-up

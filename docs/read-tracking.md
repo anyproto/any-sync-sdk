@@ -27,7 +27,7 @@ frontiers.
   account's key wrote it on the user's behalf (an agent reply): it then
   tracks unread on the author's own devices like any other member's
   change. Every device must classify it the same way: a replica that
-  treats the change as born read advances its frontier past it, and once
+  treats the change as born read can advance its frontier past it, and once
   that frontier is published the merge clears the entry on the others.
   The writer's own replica tracks it too, so a program writing on the
   user's behalf must not mark read.
@@ -83,15 +83,16 @@ change: the first non-empty key wins.
 
 **Audience.** `Audience` is a typed any-store filter matched against the
 target record after the change applies (one in-transaction point read).
-The entry tracks only on replicas where the record matches; elsewhere
-the change applies untracked, and the key still supersedes or clears. A
+A record tracks only on replicas where it matches; elsewhere it applies
+untracked, and the key still supersedes or clears. A
 missing record tracks for nobody. Classifiers build identity-relative
 filters from `ChangeCtx.SelfIdentity` (set only on this path; handler
 validation stays replica-independent), e.g. a reaction counts only for
 the reacted-to message's author (`creator == SelfIdentity`). The filter
 must read only fields immutable after create, or replays diverge.
 
-`Audience` gates the whole entry, every tag. When only part of the
+`Audience` gates a record's whole verdict, every tag; a change that
+writes several records is gated record by record. When only part of the
 verdict depends on record state (a "mention" tag next to an
 unconditional "message" tag), the classifier point-reads the post-apply
 record via `ChangeCtx.Get` + `ChangeCtx.RecordId`. Verdicts are
@@ -99,12 +100,11 @@ device-local and incremental replays resume from the persisted
 watermark, so post-apply state at re-classification matches the
 original run.
 
-**Rejections never classify.** The hook narrows each record change to
-the ops that landed (`ApplyResult.Rejections`). A rejected delete must
-not wipe the victim's unread entries; a rejected edit must not create or
-clear keyed entries. Records the change did not write are skipped; a
-partially salvaged multi-field op is dropped from classification (a
-rejection can only suppress tracking, never forge it).
+**Rejections never classify.** The hook drops rejected ops
+(`ApplyResult.Rejections`). A rejected delete must not wipe the victim's
+unread entries; a rejected edit must not create or clear keyed entries. Records the change did not write are
+skipped; a partially salvaged multi-field op is dropped from classification
+(a rejection can only suppress tracking, never forge it).
 
 **Record deletion** updates the unread entries in the same transaction:
 an entry that references only deleted records is removed and its counters
@@ -248,8 +248,9 @@ unread entries join to records with no extra lookup.
 
 Errors:
 
-- `ErrReadTrackingDisabled` when no dataset in the space opted in.
-  `Subscribe` then returns a no-op cancel.
+- `ErrReadTrackingDisabled` when the space has no read-tracking engine
+  (no registered module is trackable); marks also return it when read
+  sync is not running. `Subscribe` then returns a no-op cancel.
 - `ErrSpaceNotTracked` from marks when the space is unknown, deleted or
   pending on this device, has no local storage, or does not load.
 - `ErrObjectDeleted` from `MarkRead` for an object deleted here.
@@ -281,10 +282,12 @@ query and subscribe engine:
   dataset schema; an index on them keeps `unread == true` queries
   index-backed.
 
-A materializer worker listens to state pings, debounces 50 ms, coalesces
-per object, loads the object, recomputes desired values from the read
-state and diffs against stored values. A dropped ping self-heals on the
-next one. Local writes don't ping, so there is no feedback loop.
+The materializer worker exists when a statically registered dataset declares
+counter fields or record flags; declarations of runtime module instances do
+not start it. It listens to state pings, debounces 50 ms, coalesces per
+object, loads the object, recomputes desired values from the read state and
+diffs against stored values. A dropped ping self-heals on the next one.
+Local writes don't ping, so there is no feedback loop.
 
 Whether an edit re-marks a message unread is the classifier's call; the
 flag rule has no special cases.
@@ -345,11 +348,12 @@ re-seeds.
 
 ## Seeding
 
-Seeding applies when every tracked dataset registered in the space uses
-`ReadSeedAtFirstSight`; one `ReadSeedAllUnread` dataset turns it off for
-the whole space. On an object's first tracked load it checks the account's
-published frontiers first (the tech space usually syncs before other
-spaces' trees):
+Seeding applies when every statically registered tracked dataset uses
+`ReadSeedAtFirstSight`; one `ReadSeedAllUnread` dataset among them turns it
+off for the whole space. Datasets declared at runtime are not consulted, and
+a space that tracks only those is never seeded. On an object's first tracked
+load it checks the account's published frontiers first (the tech space
+usually syncs before other spaces' trees):
 
 - **Frontiers published:** the restore tracks history normally and the
   published frontiers merge in, so a fresh device lands on the account's

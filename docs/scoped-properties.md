@@ -16,6 +16,8 @@ covers both:
   changing it means defining a new property with a new propId. `derived`
   is reserved for the built-ins: `id`, `author`, `spaceId`, `createdAt`,
   `modifiedAt`, `modifiedBy` at the row root, and `any.collections`.
+  `any.collections` is computed when the record is finalized, not through
+  `Sink.Derive`, and carries no `_ver` entry.
 - A dataset schema field may declare any of the four scopes; in a runtime
   definition only a stamped field is `derived` (docs/user-datasets.md).
 - A value lives at its normal path (`{ownerId}.{propId}` on the objects
@@ -83,10 +85,12 @@ Set(ctx context.Context, objectId, ownerId string, patch map[string]any) (Modify
 ```
 
 - Routes by each key's declared scope; a nil value unsets the key. Keys
-  that don't resolve fall through to the chosen route's strict
-  validation, which produces the precise rejection (`unknown_property`,
-  `type_unknown`, `type_not_implemented`). When no key resolves, the
-  route is synced. Derived keys have no route and are refused.
+  with a value that don't resolve fall through to the chosen route's
+  strict validation, which produces the precise rejection
+  (`unknown_property`, `type_unknown`, `type_not_implemented`). On the
+  synced route, unsetting an unresolved key is accepted. When no key
+  resolves, the route is synced. Derived keys have no route and are
+  refused.
 - **One scope per call.** A patch spanning scopes is rejected with the
   per-scope key split. Routes commit in different version domains with
   no cross-route rollback.
@@ -132,7 +136,7 @@ synced-only. `Modify` rejects `ScopeAccount` and `ScopeDerived`.
   `InjectedSet` per version in ascending order, so no batch claims a
   version it doesn't carry.
 - **Mirror** (`internal/spaceimpl/accountmirror.go`), one per loaded
-  space. Every trigger runs the same idempotent reconcile:
+  space. Its triggers are idempotent:
   - space load: full re-mirror of every carrier record;
   - carrier events: coalesced into full reconciles;
   - target row created: replay that object's carrier record;
@@ -168,12 +172,14 @@ which would race the schema-sync window.
   account write loses to the carrier tombstone, and a deleted object
   refuses injected applies, so nothing resurrects.
 - **Space left or deleted.** The offload deletes this device's copy of
-  the carrier tree (`DropAccountValues`, best-effort), unless the space
-  can be revived by `Join` and isn't the account's own. Known limit: the
-  carrier is a derived tree, and any-sync forbids deleting one, because
-  delete and re-derive give the same id a fresh history. A dropped carrier
-  reads as unset after a re-join until a restart: the head diff still
-  lists the old heads, so nothing fetches it again. The deletion
+  the carrier tree (`DropAccountValues`, best-effort). The offload of a
+  deleted space keeps it when the space can be revived by `Join` and
+  isn't the account's own. Known limit: the carrier is a derived tree,
+  and any-sync forbids deleting one, because delete and re-derive give
+  the same id a fresh history. A dropped carrier
+  reads as unset after a re-join until a restart or the next change to it
+  from another device: the head diff still lists the old heads, so a diff
+  round does not fetch it. The deletion
   reconciler also drops it when it offloads a space the coordinator
   reports gone, which nobody can join again.
 - **Property definition removed.** Carrier values under the dead propId

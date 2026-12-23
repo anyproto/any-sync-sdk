@@ -15,7 +15,6 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
@@ -89,8 +88,8 @@ func (d *ucDev) open() {
 	d.db = db
 	st := NewStore(StoreConfig{DB: db, SpaceId: ucSpaceId, ExtTypes: d.ext})
 	require.NoError(d.t, st.EnsureApplySeq(d.ctx))
-	_ = st.cache.Close()
-	st.cache = ocache.New(func(ctx context.Context, id string) (ocache.Object, error) {
+	_ = st.cache.Close(context.Background())
+	st.cache = stubCache(func(ctx context.Context, id string) (*object.Object, error) {
 		return d.load(ctx, st, id)
 	})
 	d.st = st
@@ -110,7 +109,7 @@ func (d *ucDev) restart() {
 	d.open()
 }
 
-func (d *ucDev) load(ctx context.Context, s *Store, id string) (ret ocache.Object, err error) {
+func (d *ucDev) load(ctx context.Context, s *Store, id string) (ret *object.Object, err error) {
 	sp := d.sp
 	sp.mu.Lock()
 	tree, ok := sp.trees[id]

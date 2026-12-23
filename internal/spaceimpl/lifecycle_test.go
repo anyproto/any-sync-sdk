@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
@@ -264,7 +264,7 @@ func attachmentClosed(a *spaceAttachment) bool {
 // is closed.
 func storeClosed(ctx context.Context, st *spaceobjects.Store, objectId string) bool {
 	_, err := st.Get(ctx, objectId)
-	return errors.Is(err, ocache.ErrClosed)
+	return errors.Is(err, ocache2.ErrClosed)
 }
 
 // holdOnce returns a hook that, on its first call for spaceId, closes

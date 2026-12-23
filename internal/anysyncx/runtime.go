@@ -85,9 +85,9 @@ type spaceRuntime struct {
 	cancel context.CancelFunc
 	// ready closes when the runtime is published.
 	ready chan struct{}
-	// closing is set by a closer before it takes the runtime out of the
-	// cache: GetSpace refuses the id from then on instead of waiting
-	// for a close that may wait for the caller.
+	// closing is set when the close starts, or the App's: GetSpace
+	// refuses the id from then on instead of waiting for a close that
+	// may wait for the caller.
 	closing atomic.Bool
 
 	mu       sync.Mutex
@@ -96,7 +96,6 @@ type spaceRuntime struct {
 	sealed   bool
 
 	closeOnce sync.Once
-	closeErr  error
 }
 
 func newSpaceRuntime(a *App, id string) *spaceRuntime {
@@ -212,17 +211,17 @@ func (r *spaceRuntime) seal() (drained bool) {
 	}
 }
 
-// Close tears the runtime down in order: calls are refused and the ones
-// inside awaited, the sync job and the commonspace close, then the
-// attachment, then the storage reference.
+// Close refuses calls and waits for the ones inside, then closes the sync
+// job, the commonspace, the attachment and the storage reference. Its
+// error is logged, not returned, so the section that took the runtime runs.
 func (r *spaceRuntime) Close() error {
-	r.closeOnce.Do(func() { r.closeErr = r.close(false) })
-	return r.closeErr
+	r.closeOnce.Do(func() {
+		if err := r.close(false); err != nil {
+			cacheLog.Warn("close space", zap.String("spaceId", r.id), zap.Error(err))
+		}
+	})
+	return nil
 }
-
-// TryClose refuses the cache's idle eviction: a runtime closes through
-// EvictSpace or App.Close.
-func (r *spaceRuntime) TryClose(time.Duration) (bool, error) { return false, nil }
 
 func (r *spaceRuntime) close(bounded bool) error {
 	a := r.app

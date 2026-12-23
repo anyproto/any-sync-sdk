@@ -454,11 +454,6 @@ func TestLoadSpace_AttachesAfterInitAndStartsBeforePublish(t *testing.T) {
 	assert.True(t, rt.published())
 	assert.NotNil(t, syncerOf(a, sp.id))
 	require.NoError(t, att.lifeCtx().Err())
-	closed, err := rt.TryClose(0)
-	require.NoError(t, err)
-	assert.False(t, closed, "the cache's idle close")
-	assert.True(t, rt.published())
-
 	require.NoError(t, a.EvictSpace(ctx, sp.id))
 	assert.ErrorIs(t, att.lifeCtx().Err(), context.Canceled, "life outlived the runtime")
 	assert.Equal(t, 1, att.closeCount())

@@ -6,7 +6,7 @@
 //
 //   - SpaceService      — Create / Join / Derive spaces
 //   - ObjectTree        — content-addressable DAG + AddContent
-//   - ocache            — TTL-based live-instance cache for spaces/objects
+//   - ocache2           — live-instance cache for spaces/objects
 //   - ACL client        — invite, accept/decline, change permissions,
 //     ownership transfer, self-remove
 //   - KeyValue service  — per-space KV (used by techspace chat-read tracking)

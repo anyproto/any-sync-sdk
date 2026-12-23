@@ -100,7 +100,7 @@ type App struct {
 	p2pEnabled    bool
 	globalEnabled bool
 
-	spaceCache spaceCache
+	spaceCache *spaceCache
 	// loads holds the ids whose load is in flight.
 	loads     *loadSet
 	headCache *HeadCache
@@ -643,7 +643,7 @@ func (a *App) Close(ctx context.Context) error {
 	a.CloseSyncJobs()
 	if a.spaceCache != nil {
 		a.sync.markAllClosing()
-		_ = a.spaceCache.Close()
+		a.closeSpaceCache()
 	}
 	if a.syncStatus != nil {
 		a.syncStatus.Close()

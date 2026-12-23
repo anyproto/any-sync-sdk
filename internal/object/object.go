@@ -251,7 +251,7 @@ func New(cfg Config, treeFunc TreeFunc) (*Object, error) {
 // lock LocalWrite, the synchandler-driven Update, and the drain path
 // all serialize on, so waiting here is the natural "let in-flight
 // applies finish" barrier. Idempotent — second call is a no-op.
-// ocache calls this on Remove and on cache shutdown.
+// The object cache calls this on removal and on shutdown.
 //
 // The listener is replaced before the tree closes so any Update /
 // Rebuild that races the close (any-sync's tree may still hold this
@@ -340,12 +340,8 @@ func (o *Object) HasApplyGap() bool {
 	return o.applyGap
 }
 
-// TryClose is the non-blocking variant ocache GC uses. Returns
-// (false, nil) when the tree is locked by an in-flight handler
-// (LocalWrite, inbound synchandler, drain). ocache retries on the
-// next tick. On success it closes the tree to reap the receive-queue
-// goroutine — see Close for why the tree close runs unlocked and why
-// collection handles are released here.
+// TryClose is Close for the cache's GC: it returns false when a handler
+// holds the tree lock, and the cache tries again on its next tick.
 func (o *Object) TryClose(_ time.Duration) (bool, error) {
 	if o.tree == nil {
 		if !o.closed {

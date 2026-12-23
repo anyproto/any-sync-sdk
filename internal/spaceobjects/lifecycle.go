@@ -7,7 +7,6 @@ import (
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
@@ -15,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -50,13 +50,7 @@ func (s *Store) storedAbove(ctx context.Context, objectId string, addSeq uint64)
 // slowLoadThreshold bounds loadObject duration before logging a phase breakdown.
 var slowLoadThreshold = 150 * time.Millisecond
 
-// loadObject is the body of the cache's LoadFunc (load). Builds
-// Controller + Object + any-sync tree + ColdRestore in one atomic step
-// under ocache's per-id load lock. payload is the caller's creation
-// payload (getWithPayload: Create / Derive / PutTreeFromPayload):
-// present takes the PutTree path with BuildTree fallback on
-// ErrTreeExists; absent takes BuildTree directly.
-func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (loaded ocache.Object, err error) {
+func (s *Store) loadObject(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (loaded *object.Object, err error) {
 	loadStart := time.Now()
 	var (
 		ctrlDur, openTreeDur, coldRestoreDur time.Duration
@@ -293,6 +287,15 @@ type openTreeParams struct {
 func (s *Store) openTree(ctx context.Context, p openTreeParams) (tree objecttree.ObjectTree, err error) {
 	objectId, payload, listener := p.objectId, p.payload, p.listener
 	tb := p.cs.TreeBuilder()
+	if _, err := peer.CtxPeerId(ctx); err == nil && payload == nil {
+		// Only a fetch is bounded: the replay of what it stores is not.
+		// BuildTree fetches a tree that TreeStorage does not know.
+		if _, err := p.cs.Storage().TreeStorage(ctx, objectId); errors.Is(err, treestorage.ErrUnknownTreeId) {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, remoteLoadTimeout)
+			defer cancel()
+		}
+	}
 	if payload != nil {
 		tree, err := tb.PutTree(ctx, *payload, listener)
 		if err == nil {

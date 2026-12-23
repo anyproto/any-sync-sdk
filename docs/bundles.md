@@ -400,9 +400,10 @@ root whose tree or row hasn't arrived; retry after sync),
   until `ctx` expires.
 - **`Space.WaitIndexSynced`** — blocks until the local index view is
   trustworthy: the seeded metadata row is projected locally (immediate,
-  works offline), or a clean head-sync round reports Synced. The second
-  condition covers 1-1 and nameless derived spaces that never seed
-  metadata: an absent index after convergence reads as "nothing set up".
+  works offline), or a head-sync round converges with a connected peer
+  (space-index.md § API). The second condition covers spaces with no
+  metadata: a 1-1 space, which never gets any, and a derived space not
+  seeded yet. An absent index after convergence reads as "nothing set up".
   It covers projection, not just heads.
 - **`Space.IndexSeeded`** — the first condition as a probe: a read of
   local storage that runs no sync round. True on a space this device

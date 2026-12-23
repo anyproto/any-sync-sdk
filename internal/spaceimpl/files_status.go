@@ -258,7 +258,11 @@ func spaceFilesFromImpl(ctx context.Context, impl *spaceImpl) (map[string]bool, 
 		if err != nil {
 			return nil, err
 		}
-		if impl.store.HasObjectApplyGap(t.TreeId) {
+		hasGap, err := impl.store.HasObjectApplyGap(ctx, t.TreeId)
+		if err != nil {
+			return nil, err
+		}
+		if hasGap {
 			return nil, fmt.Errorf("files: space %s payloads tree %s has an unapplied change gap", impl.id, t.TreeId)
 		}
 		for _, row := range rows {

@@ -70,7 +70,7 @@ type Space interface {
 	// History exposes version history: list an object's changes (who
 	// changed what, when), view objects/records at past versions, and
 	// diff versions. See HistoryAPI and
-	// docs/version-history-proposal.md.
+	// docs/version-history.md.
 	History() HistoryAPI
 
 	// Payloads is the read-only view over the space's file payloads

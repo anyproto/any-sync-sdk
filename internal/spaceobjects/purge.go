@@ -143,10 +143,8 @@ func treeDeleted(err error) bool {
 // (see Object.MarkDeleted) when one is resident; an absent object has
 // nothing to refuse. Never loads.
 func (s *Store) markCachedDeleted(ctx context.Context, objectId string) {
-	if v, err := s.cache.Pick(ctx, objectId); err == nil {
-		if obj, ok := v.(*object.Object); ok {
-			obj.MarkDeleted()
-		}
+	if obj, err := s.resident(ctx, objectId); err == nil && obj != nil {
+		obj.MarkDeleted()
 	}
 }
 

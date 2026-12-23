@@ -18,7 +18,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/object"
 )
 
-// Engine A: on-demand causal replay (proposal §4.1). "View object O at
+// Engine A: on-demand causal replay (docs/version-history.md §4.1). "View object O at
 // version X" = build the history tree for X's causal past, replay it
 // through a fresh Controller into an in-memory scratch store under one
 // outer WriteTx, and hand the caller a read-only View.
@@ -26,14 +26,14 @@ import (
 var (
 	// ErrViewTooLarge — the causal cut materializes more records than
 	// the guardrail allows; the caller must narrow scope (dataset /
-	// record) instead (proposal §9 "Memory").
+	// record) instead (docs/version-history.md §9 "Memory").
 	ErrViewTooLarge = errors.New("history: view too large — narrow the scope (dataset or record)")
 	// ErrVersionNotFound — a requested cut head is not present in this
 	// device's tree storage.
 	ErrVersionNotFound = errors.New("history: version not found")
-	// ErrHistoryTruncated — the causal past walks off the locally
-	// available history (missing PrevId: snapshot horizon or ACL gap).
-	// Best-effort-depth contract, proposal §9.
+	// ErrHistoryTruncated — any-sync reports a load from before the tree
+	// root (objecttree.ErrLoadBeforeRoot). Nothing returns that error
+	// (docs/version-history.md §9).
 	ErrHistoryTruncated = errors.New("history: earlier changes not available on this device")
 )
 
@@ -105,7 +105,7 @@ func (rc *recordCounter) add(ch *crdt.Change) bool {
 type ViewParams struct {
 	ObjectId string
 	// Heads are the ChangeIds of the cut; the view is the projection of
-	// exactly their causal past, inclusive (proposal §3.2). Usually one
+	// exactly their causal past, inclusive (docs/version-history.md §3.2). Usually one
 	// ChangeId (the public Version); several for a PrevIds-based
 	// per-change base cut. Must be non-empty.
 	Heads []string
@@ -155,7 +155,7 @@ type View struct {
 
 // BuildView materializes the causal cut described by p. The scratch
 // projection contains synced-scope state only: local/account values
-// never enter the DAG, so they cannot appear here (proposal §4.3
+// never enter the DAG, so they cannot appear here (docs/version-history.md §4.3
 // contract) — and no _applySeq is stamped (no allocator on the scratch
 // controller).
 func BuildView(ctx context.Context, p ViewParams) (*View, error) {
@@ -271,7 +271,7 @@ func replayIntoScratch(ctx context.Context, db anystore.DB, tree objecttree.Hist
 		}
 		if _, ok := known[decoded.Dataset]; !ok {
 			// Unregistered dataset: invisible in the projection, same
-			// as the live schema gate's parked changes (proposal §9).
+			// as the live schema gate's parked changes (docs/version-history.md §9).
 			return true
 		}
 		stampEnvelope(decoded, ch, p.ObjectId, objectAuthor, objectCreatedAt)
@@ -380,7 +380,7 @@ func (v *View) Close() error {
 	return db.Close()
 }
 
-// DiffFilter narrows a view diff (proposal §7 DiffFilter).
+// DiffFilter narrows a view diff (docs/version-history.md §7 DiffFilter).
 type DiffFilter struct {
 	Dataset   string
 	RecordIds []string // requires Dataset

@@ -143,7 +143,7 @@ const PropertyHandlerLocalVersion = 4
 
 // Property-record field names. The shape is hardcoded in Go (no JSON
 // Schema applies on this dataset — see
-// docs/types-properties-proposal.md § "Schema format — decision").
+// docs/types-properties.md § "Schema format").
 const (
 	FieldKey         = "key"         // user-facing stable identifier (e.g. "actors")
 	FieldKind        = "kind"        // "string"/"number"/"boolean"/"null"/"array"/"object"/"datetime"
@@ -168,17 +168,11 @@ const (
 // vocabulary, the leaf-only patch rule and value validation belong to
 // the consumer (the `any` server), never to a handler.
 
-// schemaBearingFields are pinned for the life of the property record.
-// Edits to any of these on an existing record drop the offending op.
-// Per docs/types-properties-proposal.md § "Schema evolution rules":
-// "Modify an existing property's schema-bearing fields (`kind`,
-// `items`, `properties`) — rejected at write time. Kinds are pinned
-// for life." `key` is included because storing-by-propId means the
-// key identifies the property's user-side identity; renaming would
-// silently break callers indexing by it (re-add for that case).
-// `scope` is pinned for the same reason kinds are: a propId's write
-// route and version domain must never change (changing scope = mint a
-// new property; see docs/scoped-properties-proposal.md).
+// schemaBearingFields are fixed, with their subtrees, once the property
+// record exists: an op editing one is dropped (docs/types-properties.md
+// § "Schema evolution rules"). `key` is included because callers index
+// by it, `scope` because a propId's write route and version domain must
+// not change (docs/scoped-properties.md).
 var schemaBearingFields = map[string]struct{}{
 	FieldKey:        {},
 	FieldKind:       {},
@@ -223,7 +217,7 @@ var ErrBadXFormat = errors.New("typetype: `x-format` must be an object created w
 // PropertyHandler validates ops on a type object's `properties`
 // dataset and projects shortId rows into the sibling shortIds dataset
 // on every "important" change (add / remove). Per
-// docs/types-properties-proposal.md § "Schema evolution rules" and
+// docs/types-properties.md § "Schema evolution rules" and
 // § "ShortId — derivation".
 type PropertyHandler struct{}
 

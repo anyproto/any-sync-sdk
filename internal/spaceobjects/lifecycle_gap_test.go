@@ -62,7 +62,8 @@ func TestLoad_FailedOpenGapsStoredTree(t *testing.T) {
 				}
 				return tc.err
 			})
-			_, err := st.Get(ctx, objectId)
+			// The loader runs here, so that the open cancels its ctx.
+			_, err := st.load(ctx, objectId, loadInput{})
 			require.ErrorIs(t, err, tc.err)
 			assert.Equal(t, tc.gap, gaps.Has(objectId))
 		})
@@ -95,7 +96,7 @@ func TestLoad_FailedRebuildKeepsGapOfStoredTree(t *testing.T) {
 			// The new handler version rebuilds the object; the load's ctx
 			// ends as its tree opens, so the rebuild fails after the open.
 			st, gaps := storeOver{db: tc.db, space: openedTreeSpace{Space: env.space(t), opened: cancel}, version: 2}.open(t, env)
-			_, err := st.Get(ctx, objectId)
+			_, err := st.load(ctx, objectId, loadInput{})
 			require.ErrorIs(t, err, context.Canceled)
 			require.ErrorContains(t, err, "reindex")
 			assert.Equal(t, tc.gap, gaps.Has(objectId))

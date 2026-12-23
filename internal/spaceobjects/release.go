@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 )
 
 // releaseIdle is how long a released Object must go without a Get
@@ -121,7 +121,7 @@ func (s *Store) sweepReleased(now time.Time) bool {
 		}
 		s.releaseMu.Lock()
 		if cur, ok := s.released[id]; ok && cur == r {
-			if (closed || errors.Is(err, ocache.ErrNotExists)) && !r.reloaded {
+			if (closed || errors.Is(err, ocache2.ErrMissing)) && !r.reloaded {
 				s.released[id] = releasedObject{last: r.last, closed: now}
 			} else {
 				delete(s.released, id)

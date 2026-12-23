@@ -10,12 +10,12 @@ import (
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 )
@@ -73,8 +73,8 @@ func TestStoreSweep_LoadsFormatMarkedObjects(t *testing.T) {
 
 	var mu sync.Mutex
 	var loaded []string
-	_ = s.cache.Close()
-	s.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+	_ = s.cache.Close(context.Background())
+	s.cache = stubCache(func(_ context.Context, id string) (*object.Object, error) {
 		mu.Lock()
 		loaded = append(loaded, id)
 		mu.Unlock()
@@ -82,7 +82,7 @@ func TestStoreSweep_LoadsFormatMarkedObjects(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		s.stopSweep()
-		_ = s.cache.Close()
+		_ = s.cache.Close(context.Background())
 	})
 	defer swapSweepPacing(time.Millisecond)()
 	s.StartReindexSweep()

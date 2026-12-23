@@ -22,7 +22,7 @@ import (
 var ErrNotAncestor = errors.New("history: base is not an ancestor of version")
 
 // DiffRange computes the diff between the cuts base..version with ONE
-// replay and ONE tree walk (proposal §5): base changes apply as they
+// replay and ONE tree walk (docs/version-history.md §5): base changes apply as they
 // stream, delta changes (causal(version) \ causal(base)) are buffered,
 // the records the delta touches are snapshotted at base, then the
 // buffered delta applies on top and the snapshots are diffed. Sound

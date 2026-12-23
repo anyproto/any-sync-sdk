@@ -1,30 +1,30 @@
 # Space lifecycle models
 
-Two TLA+ models of one space's load, evict, offload and shutdown. The design they check is in `docs/space-lifecycle-proposal.md`.
+Two TLA+ models of one space's load, evict, offload and shutdown. The design they check is in `docs/space-lifecycle.md`.
 
 | File | Models |
 |------|--------|
-| `SpaceLifecycleAsIs.tla` | The current teardown: the space cache, `Service.stores` with its build flight and offload barrier, and the storage claim, as three registries that look each other up lazily |
-| `SpaceRuntime.tla` | The proposed single owner: one cache entry builds and closes the whole runtime. Switches `AdmitInLoad`, `Detached`, `CancelLoads`, `RecheckRow` and `SessionState` turn each rule back into today's behaviour |
+| `SpaceLifecycleAsIs.tla` | A teardown the code does not use: the space cache, `Service.stores` with its build flight and offload barrier, and the storage claim, as three registries that look each other up lazily |
+| `SpaceRuntime.tla` | The design of the code, a single owner: one cache entry builds and closes the whole runtime. Switches `AdmitInLoad`, `Detached`, `CancelLoads`, `RecheckRow` and `SessionState` each turn one rule off |
 
 ## Running
 
 ```bash
 cd tla/lifecycle
 
-# Current code: each config reaches one defect.
+# Three registries: each config reaches one defect.
 tlc -workers auto -cleanup -config AsIsOffload.cfg SpaceLifecycleAsIs.tla  # Store built after the offload finished
 tlc -workers auto -cleanup -config AsIsSweep.cfg SpaceLifecycleAsIs.tla    # collections reopened after their sweep
 tlc -workers auto -cleanup -config AsIsEvict.cfg SpaceLifecycleAsIs.tla    # two open Stores during Evict
 tlc -workers auto -cleanup -config AsIsPass.cfg SpaceLifecycleAsIs.tla     # offload and a subscriber pass wait on each other
 
-# Proposed design (0 errors):
+# Single owner (0 errors):
 tlc -workers auto -cleanup -config RuntimeSafe.cfg SpaceRuntime.tla
 tlc -workers auto -cleanup -config RuntimeSafe4.cfg SpaceRuntime.tla
 tlc -workers auto -cleanup -config RuntimeLiveOffline.cfg SpaceRuntime.tla
 tlc -workers auto -cleanup -config RuntimeLiveOnline.cfg SpaceRuntime.tla
 
-# Proposed design with one rule switched back: each config breaks one property.
+# Single owner with one rule switched off: each config breaks one property.
 tlc -workers auto -cleanup -config TodayCallerAdmit.cfg SpaceRuntime.tla      # row check in the caller, not in the load
 tlc -workers auto -cleanup -config TodayFirstCallerCtx.cfg SpaceRuntime.tla   # load on its first caller's context
 tlc -workers auto -cleanup -config TodayEvictWaitsLoad.cfg SpaceRuntime.tla   # teardown waits for a load in flight
@@ -35,7 +35,7 @@ tlc -workers auto -cleanup -config TodayParkedInRuntime.cfg SpaceRuntime.tla  # 
 
 ## Results
 
-Current code:
+Three registries:
 
 | Config | Result | Trace |
 |--------|--------|-------|
@@ -44,7 +44,7 @@ Current code:
 | `AsIsEvict` | `InvOneLiveStore` violated | `Evict` takes the Store out of the map; `storeFor` builds a second one before the first closes |
 | `AsIsPass` | deadlock | a subscriber pass calls `Get` and waits on the barrier; the offload holds the barrier and waits for the pass in `Store.Close` |
 
-Proposed design:
+Single owner:
 
 | Config | Bounds | States (distinct) | Result |
 |--------|--------|-------------------|--------|
@@ -53,7 +53,7 @@ Proposed design:
 | `RuntimeLiveOffline` | 2 callers, network down | 252,919 (71,369) | 5 liveness properties hold |
 | `RuntimeLiveOnline` | 2 callers, network up | 254,509 (71,774) | 5 liveness properties hold |
 
-One rule switched back:
+One rule switched off:
 
 | Config | Switch | Result |
 |--------|--------|--------|

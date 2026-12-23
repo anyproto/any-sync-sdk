@@ -13,7 +13,7 @@ import (
 	anystorev1 "github.com/anyproto/any-store"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
-	"github.com/anyproto/any-sync/app/ocache"
+	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
@@ -528,18 +528,6 @@ func TestStorageProviderEnsureAddSeqIndex_CancelOpensInterruptsBuild(t *testing.
 	assert.GreaterOrEqual(t, dur, time.Duration(0))
 }
 
-type testCachedSpace struct {
-	st spacestorage.SpaceStorage
-}
-
-func (s *testCachedSpace) Close() error {
-	return s.st.Close(context.Background())
-}
-
-func (s *testCachedSpace) TryClose(time.Duration) (bool, error) {
-	return true, s.Close()
-}
-
 func TestAppClose_CancelsIndexBuildBeforeSpaceCacheClose(t *testing.T) {
 	ctx := context.Background()
 	p := newTestProvider(t)
@@ -561,18 +549,18 @@ func TestAppClose_CancelsIndexBuildBeforeSpaceCacheClose(t *testing.T) {
 	t.Cleanup(func() { ensureAddSeqIndexFn = prev })
 
 	loadErrCh := make(chan error, 1)
-	cache := ocache.New(func(loadCtx context.Context, spaceId string) (ocache.Object, error) {
+	cache := ocache2.New(func(loadCtx context.Context, spaceId string, _ struct{}) (*spaceRuntime, error) {
 		st, openErr := p.WaitSpaceStorage(loadCtx, spaceId)
 		loadErrCh <- openErr
 		if openErr != nil {
 			return nil, openErr
 		}
-		return &testCachedSpace{st: st}, nil
-	}).(spaceCache)
+		return nil, st.Close(context.Background())
+	}, ocache2.Options{})
 
 	getErrCh := make(chan error, 1)
 	go func() {
-		_, getErr := cache.Get(ctx, id)
+		_, getErr := cache.Get(ctx, id, struct{}{})
 		getErrCh <- getErr
 	}()
 
@@ -586,6 +574,7 @@ func TestAppClose_CancelsIndexBuildBeforeSpaceCacheClose(t *testing.T) {
 		a:          new(app.App),
 		sync:       newSpaceSyncHandler(),
 		storage:    p,
+		loads:      newLoadSet(),
 		spaceCache: cache,
 	}
 	closeStart := time.Now()

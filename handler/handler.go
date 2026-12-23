@@ -241,7 +241,7 @@ type Dataset struct {
 	// the per-object unread set / frontier / counters, and marking is
 	// forward-only (Space read-state API). Optional; nil = untracked.
 	// Fields named in RecordFlags must be declared local-scope in
-	// Schema. See docs/read-tracking-proposal.md.
+	// Schema. See docs/read-tracking.md.
 	ReadTracking *ReadTracking
 
 	// SkipHistory keeps this dataset out of the version-history index:
@@ -250,14 +250,14 @@ type Dataset struct {
 	// (presence-like state) whose permanent index would leak disk for
 	// history nobody asks for. DAG changes still retain everything —
 	// flipping the flag later just requires an index backfill. See
-	// docs/version-history-proposal.md §4.4.
+	// docs/version-history.md §4.4.
 	SkipHistory bool
 
-	// DisableFilteredReplay opts the dataset out of the record-scope
-	// history fast path (History().RecordAt), forcing the full-object
-	// slow path. Set it when the dataset's Handler reads OTHER records
-	// during apply — the fast path is sound only for record-local
-	// hooks. See docs/version-history-proposal.md §4.2.
+	// DisableFilteredReplay makes History().RecordAt replay every change
+	// of this dataset in the version's causal past, not only those naming
+	// the record. Set it when the dataset's Handler reads OTHER records
+	// during apply. The replay skips the other datasets. See
+	// docs/version-history.md §4.2.
 	DisableFilteredReplay bool
 }
 

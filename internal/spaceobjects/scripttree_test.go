@@ -6,7 +6,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
@@ -130,8 +129,8 @@ func (sp *scriptSpace) markDeleted(id string) {
 
 // attach wires store's object cache to the scripted trees without registering a test cleanup.
 func (sp *scriptSpace) attach(store *Store) {
-	_ = store.cache.Close()
-	store.cache = ocache.New(func(ctx context.Context, id string) (ocache.Object, error) {
+	_ = store.cache.Close(context.Background())
+	store.cache = stubCache(func(ctx context.Context, id string) (*object.Object, error) {
 		return sp.load(ctx, store, id)
 	})
 }
@@ -143,7 +142,7 @@ func (sp *scriptSpace) serve(t *testing.T, store *Store) {
 	t.Cleanup(func() { _ = store.Close() })
 }
 
-func (sp *scriptSpace) load(ctx context.Context, s *Store, id string) (ocache.Object, error) {
+func (sp *scriptSpace) load(ctx context.Context, s *Store, id string) (*object.Object, error) {
 	sp.mu.Lock()
 	tree, ok := sp.trees[id]
 	deleted := sp.deleted[id]

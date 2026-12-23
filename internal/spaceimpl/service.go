@@ -846,7 +846,7 @@ func (s *Service) List(ctx context.Context) ([]space.SpaceInfo, error) {
 // shape.
 func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord) space.SpaceInfo {
 	// The header/ACL peeks below never *trigger* a load (PickSpace),
-	// but ocache's Pick waits on a load already in flight — and rows
+	// but the cache's Pick waits on a load already in flight — and rows
 	// with an empty type are exactly the mid-pull ones. Bound the
 	// peeks so a stuck pull can't stall List or the Subscribe
 	// translator; a timed-out peek just reports the row as-is.

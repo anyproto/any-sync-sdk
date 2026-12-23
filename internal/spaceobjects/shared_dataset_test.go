@@ -12,7 +12,6 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/stretchr/testify/assert"
@@ -374,8 +373,9 @@ func TestSharedDataset_ReindexWipeNotifiesSubscribers(t *testing.T) {
 // stubTree is the part of an object tree a device-local write touches.
 type stubTree struct {
 	objecttree.ObjectTree
-	mu sync.Mutex
-	id string
+	mu        sync.Mutex
+	id        string
+	onTryLock func()
 }
 
 func (s *stubTree) Lock()                    { s.mu.Lock() }
@@ -771,8 +771,8 @@ func TestDrain_FailedStepPreservesStrictUpdateOrder(t *testing.T) {
 				}
 				return nil
 			})
-			_ = store.cache.Close()
-			store.cache = ocache.New(func(_ context.Context, objectId string) (ocache.Object, error) {
+			_ = store.cache.Close(context.Background())
+			store.cache = stubCache(func(_ context.Context, objectId string) (*object.Object, error) {
 				return object.New(object.Config{SpaceId: "spaceA", Controller: ctrl},
 					func(updatelistener.UpdateListener) (objecttree.ObjectTree, error) {
 						return &closableStubTree{stubTree{id: objectId}}, nil

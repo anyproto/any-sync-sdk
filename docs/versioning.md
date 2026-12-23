@@ -77,8 +77,9 @@ replaying it needs no per-version migration code.
   partial docs, converging when the replay ends.
 - **Consumer cursors stay valid.** applySeq keeps climbing across a rebuild
   (the allocator seeds past the space's high-water mark), so a re-applied
-  row surfaces as changed again. Only a wiped sdk.db restarts the axis at
-  zero, which mints a new space `Generation`.
+  row surfaces as changed again. Only a wiped sdk.db, or an offload of
+  the space, restarts the axis at zero, which mints a new space
+  `Generation`.
 - **Local-scope values survive.** They never entered the DAG, so no replay
   reproduces them. They are captured before the wipe, persisted in chunked
   `_reindex_local` rows in the same `WriteTx` as the watermark rewind, and

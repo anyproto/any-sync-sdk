@@ -6,7 +6,6 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
@@ -119,8 +118,8 @@ func TestDrain_UnparksDeletedObject(t *testing.T) {
 		})
 	require.NoError(t, err)
 	marked.MarkDeleted()
-	_ = store.cache.Close()
-	store.cache = ocache.New(func(_ context.Context, id string) (ocache.Object, error) {
+	_ = store.cache.Close(context.Background())
+	store.cache = stubCache(func(_ context.Context, id string) (*object.Object, error) {
 		switch id {
 		case "obj-deleted":
 			return nil, treeOpenError("BuildTree", id, spacestorage.ErrTreeStorageAlreadyDeleted)
@@ -129,7 +128,7 @@ func TestDrain_UnparksDeletedObject(t *testing.T) {
 		}
 		return nil, errors.New("offline")
 	})
-	defer store.cache.Close()
+	defer store.cache.Close(context.Background())
 
 	payload, err := object.NewCodec().Encode(&crdt.Change{
 		Dataset: "blocks", DataVersion: "test-v1",
@@ -155,8 +154,14 @@ func TestDrain_UnparksDeletedObject(t *testing.T) {
 // closableStubTree is a stubTree the object cache can close.
 type closableStubTree struct{ stubTree }
 
-func (s *closableStubTree) TryLock() bool { return s.mu.TryLock() }
-func (s *closableStubTree) Close() error  { return nil }
+func (s *closableStubTree) Close() error { return nil }
+
+func (s *closableStubTree) TryLock() bool {
+	if s.onTryLock != nil {
+		s.onTryLock()
+	}
+	return s.mu.TryLock()
+}
 
 func TestDrain_InTxTokenPreventsDoubleApply(t *testing.T) {
 	ctx := context.Background()

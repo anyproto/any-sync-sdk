@@ -24,7 +24,7 @@ Scope is a fixed attribute of a property definition (and of a declared
 dataset field), from the `schema.Scope` taxonomy. It is pinned at
 creation like `kind`: changing scope means defining a new property
 with a new propId. Design and rationale:
-[`scoped-properties-proposal.md`](scoped-properties-proposal.md).
+[`scoped-properties.md`](scoped-properties.md).
 
 | Scope | Write route | Version domain | Syncs to |
 |------|------|------|------|
@@ -72,7 +72,7 @@ any of its datasets (editor blocks, chat messages, runtime datasets).
 
 Values of every scope sit at `{ownerId}.{propId}` in the object's row;
 there are no scope-specific fields. One `_ver` tree per record holds
-all version domains: no two routes write the same path (scope pinning
+all version domains: no two routes set the same path (scope pinning
 plus apply-side route enforcement, CRDT spec §9).
 
 ```json
@@ -106,14 +106,15 @@ per-account / per-device results. Consequences:
 
 - **`SystemPropertiesHandler`** serves the synced route. Besides kind
   validation it enforces route-vs-scope: an inbound DAG op targeting a
-  propId declared `account` / `local` / `derived` is dropped per op.
-  This is convergent: the DataVersion gate parks changes whose schema
-  has not synced, so the scope lookup never races the definition.
+  propId declared `account` / `local` / `derived` is dropped per op,
+  except an inbound `$unset` of an account or local property (CRDT spec
+  §9.2). The DataVersion gate parks a change that names a schema state
+  this device lacks.
 - **Account mirror** (tech-space watcher, see
-  `scoped-properties-proposal.md` § Account transport): applies
+  `scoped-properties.md` § Account transport): applies
   converged carrier values into target rows as injected applies stamped
-  with tech versionIds. Unknown propIds are skipped and retried by the
-  state-based re-mirror on space load.
+  with tech versionIds. Unknown propIds are skipped and retried by each
+  re-mirror: on space load, on a carrier change and every 30 s.
 - **Local route**: `Object.LocalSet`, validated writer-side.
 - **Write API**: `Properties().Set(ctx, objectId, ownerId, patch)`
   resolves each propId's scope and writes on that route. A patch
@@ -125,8 +126,9 @@ versionId per event from that route's domain.
 
 ### Scopes on dataset fields
 
-Dataset schema fields use the same taxonomy, including `account` (e.g.
-a per-account `read` flag on chat messages). The account carrier keys
+Dataset schema fields use the same taxonomy. `account` is enforced on
+them but has no transport: the mirror handles `objects` rows only, and
+`Modify` rejects `ScopeAccount`. The account carrier keys
 records by `(objectId, dataset, recordId)`; the objects row is the case
 where dataset is `objects` and recordId is the objectId. A scoped field
 has no shadowing: it is a field with a different write route.
@@ -504,7 +506,7 @@ stores it opaquely:
 
 Adding or removing a definition mints a new shortId for its owner;
 property writes are stamped with owner shortIds and parked on peers
-that lack that schema state (types-properties-proposal.md).
+that lack that schema state (types-properties.md).
 
 ### Read tolerance
 

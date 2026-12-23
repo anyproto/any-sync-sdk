@@ -831,7 +831,7 @@ type PropertyPatch struct {
 }
 
 // PropertyKind mirrors the JSON-Schema-subset types supported on
-// property definitions. See docs/types-properties-proposal.md.
+// property definitions. See docs/types-properties.md.
 //
 // The zero value is intentionally unnamed — every property has a
 // concrete kind, so a zero PropertyKind is a caller-side error

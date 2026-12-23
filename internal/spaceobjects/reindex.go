@@ -14,7 +14,6 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
-	"github.com/anyproto/any-sync/app/ocache"
 	"github.com/cheggaaa/mb/v3"
 	"go.uber.org/zap"
 
@@ -940,7 +939,7 @@ func (s *Store) Reindex(ctx context.Context, objectId string) error {
 			return nil
 		})
 		if errors.Is(err, object.ErrClosed) {
-			_, _ = s.cache.RemoveSame(context.Background(), objectId, obj)
+			_ = s.cache.RemoveSame(context.Background(), objectId, obj)
 			continue
 		}
 		if errors.Is(err, object.ErrDeleted) {
@@ -949,7 +948,7 @@ func (s *Store) Reindex(ctx context.Context, objectId string) error {
 		if err != nil {
 			return err
 		}
-		_, _ = s.cache.RemoveSame(context.Background(), objectId, obj)
+		_ = s.cache.RemoveSame(context.Background(), objectId, obj)
 		if _, err = s.Get(ctx, objectId); err != nil {
 			s.enqueueObjectForSweep(objectId)
 			return err
@@ -1158,7 +1157,7 @@ func (s *Store) runSweepTask(sweeperCtx context.Context, objectId string) {
 	ctx, cancel := mergeCancelCtx(storeCtx, sweeperCtx)
 	defer cancel()
 
-	if _, perr := s.cache.Pick(ctx, objectId); perr == nil || errors.Is(perr, ocache.ErrClosed) || ctx.Err() != nil {
+	if obj, err := s.resident(ctx, objectId); err != nil || obj != nil {
 		return
 	}
 	if _, err := s.Get(ctx, objectId); err != nil {
@@ -1171,7 +1170,8 @@ func (s *Store) runSweepTask(sweeperCtx context.Context, objectId string) {
 	s.Release(objectId)
 }
 
-// stopSweep cancels this store's queued/in-flight sweep work and waits for any active load to finish.
+// stopSweep leaves a load the sweep started running; closeCache waits
+// for it.
 func (s *Store) stopSweep() {
 	s.sweepMu.Lock()
 	s.sweepClosed = true

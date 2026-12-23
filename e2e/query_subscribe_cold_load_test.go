@@ -131,8 +131,8 @@ func TestE2E_QuerySubscribe_ColdObjectLoad(t *testing.T) {
 		res *space.QueryResult
 		err error
 	}
-	// A joined load can surface the loader's own cancellation (ocache
-	// shares the first caller's ctx); that is a retry, not a verdict.
+	// A joined load can surface the loader's own cancellation; that is
+	// a retry, not a verdict.
 	var got outcome
 	for attempt := 0; ; attempt++ {
 		done := make(chan outcome, 1)

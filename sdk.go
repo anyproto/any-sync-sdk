@@ -101,6 +101,8 @@ type SDK struct {
 	// write concurrently.
 	caughtUpMu sync.Mutex
 	caughtUp   map[string]struct{}
+
+	device deviceTracker
 }
 
 // markCaughtUp adds spaceId to the watermark-snapshot allowlist.
@@ -920,6 +922,7 @@ func watchSpaceIndex(tsp *techspace.Service, onChange func()) (stop func()) {
 // tech space, the any-sync app, and finally the SDK DB.
 func (s *SDK) Close() error {
 	ctx := context.Background()
+	s.closeDeviceState()
 	// No space loads from here on.
 	if s.spaces != nil {
 		s.spaces.StopLoads()

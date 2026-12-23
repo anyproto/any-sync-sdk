@@ -53,8 +53,8 @@ type ModifyBatch struct {
 	// property values go through PropertiesAPI.Set.
 	//
 	// ScopeAccount and ScopeDerived are rejected: derived is
-	// handler-only, and the account transport for dataset records is
-	// not wired yet — the account mirror handles objects rows only
+	// handler-only, and account values of dataset records have no
+	// transport — the account mirror handles objects rows only
 	// (docs/scoped-properties.md § Account transport).
 	Scope Scope
 

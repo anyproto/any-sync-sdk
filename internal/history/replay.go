@@ -31,9 +31,9 @@ var (
 	// ErrVersionNotFound — a requested cut head is not present in this
 	// device's tree storage.
 	ErrVersionNotFound = errors.New("history: version not found")
-	// ErrHistoryTruncated — the causal past walks off the locally
-	// available history (missing PrevId: snapshot horizon or ACL gap).
-	// Best-effort-depth contract, docs/version-history.md §9.
+	// ErrHistoryTruncated — any-sync reports a load from before the tree
+	// root (objecttree.ErrLoadBeforeRoot). Nothing returns that error
+	// (docs/version-history.md §9).
 	ErrHistoryTruncated = errors.New("history: earlier changes not available on this device")
 )
 

@@ -78,14 +78,15 @@ classified. Per applied change on a tracked dataset:
 **Supersede key.** A new entry with the same key replaces the previous
 one; `Track=false` with a key clears it. One rule covers reaction toggles
 (react then un-react leaves nothing; key e.g.
-`reaction:<reactor>:<recordId>`) and edit-replaces-edit. One key per
-change: the first non-empty key wins.
+`reaction:<emoji>:<account>:<recordId>`, which names the toggled value,
+so un-reacting with one emoji does not clear another's entry) and
+edit-replaces-edit. One key per change: the first non-empty key wins.
 
 **Audience.** `Audience` is a typed any-store filter matched against the
 target record after the change applies (one in-transaction point read).
 A record tracks only on replicas where it matches; elsewhere it applies
-untracked, and the key still supersedes or clears. A
-missing record tracks for nobody. Classifiers build identity-relative
+untracked, and the key still supersedes or clears. A missing record
+tracks for nobody. Classifiers build identity-relative
 filters from `ChangeCtx.SelfIdentity` (set only on this path; handler
 validation stays replica-independent), e.g. a reaction counts only for
 the reacted-to message's author (`creator == SelfIdentity`). The filter
@@ -102,9 +103,10 @@ original run.
 
 **Rejections never classify.** The hook drops rejected ops
 (`ApplyResult.Rejections`). A rejected delete must not wipe the victim's
-unread entries; a rejected edit must not create or clear keyed entries. Records the change did not write are
-skipped; a partially salvaged multi-field op is dropped from classification
-(a rejection can only suppress tracking, never forge it).
+unread entries; a rejected edit must not create or clear keyed entries.
+Records the change did not write are skipped; a partially salvaged
+multi-field op is dropped from classification (a rejection can only
+suppress tracking, never forge it).
 
 **Record deletion** updates the unread entries in the same transaction:
 an entry that references only deleted records is removed and its counters
@@ -248,9 +250,10 @@ unread entries join to records with no extra lookup.
 
 Errors:
 
-- `ErrReadTrackingDisabled` when the space has no read-tracking engine
-  (no registered module is trackable); marks also return it when read
-  sync is not running. `Subscribe` then returns a no-op cancel.
+- `ErrReadTrackingDisabled` when the space has no read-tracking engine:
+  no registered dataset and no registered module sets `ReadTracking`.
+  `Subscribe` then returns a no-op cancel. Marks also return the error
+  while read sync is not running.
 - `ErrSpaceNotTracked` from marks when the space is unknown, deleted or
   pending on this device, has no local storage, or does not load.
 - `ErrObjectDeleted` from `MarkRead` for an object deleted here.
@@ -349,8 +352,8 @@ re-seeds.
 ## Seeding
 
 Seeding applies when every statically registered tracked dataset uses
-`ReadSeedAtFirstSight`; one `ReadSeedAllUnread` dataset among them turns it
-off for the whole space. Datasets declared at runtime are not consulted, and
+`ReadSeedAtFirstSight`, the zero value of `Seed`; one `ReadSeedAllUnread`
+dataset among them turns it off for the whole space. Datasets declared at runtime are not consulted, and
 a space that tracks only those is never seeded. On an object's first tracked
 load it checks the account's published frontiers first (the tech space
 usually syncs before other spaces' trees):

@@ -154,7 +154,7 @@ A dataset declared `DeleteBy: none` (user-datasets.md § Declaration vocabulary)
 
 ### 3.6 `_traces` — trace-id correlation map
 
-`Change.TraceIds` are opaque correlation tokens chosen by the caller: a UI session id, an agent's operation id, a UUID. They travel inside the change payload (§6.4), the local version-history index makes a space's changes listable by trace, and the apply path stamps them on the record:
+`Change.TraceIds` are opaque correlation tokens chosen by the caller: a UI session id, an agent's operation id, a UUID. They travel inside the change payload (§6.4), the local version-history index makes an object's changes filterable by trace, and the apply path stamps them on the record:
 
 ```json
 {
@@ -180,7 +180,7 @@ The map stays bounded by the distinct versionIds live in `_ver`. When a later `$
 
 `$inc` (and `$addToSet` / `$pull` on undeclared `Dynamic` fields) doesn't update `_ver`, so its traces are not kept on the record. On declared array fields, `$addToSet` and `$pull` stamp per-element versions in `_ver` and retain their `_traces` entries until superseded or collapsed.
 
-Delete copies `_traces` onto the tombstone; GC then keeps the entries for the creation marker and the delete itself, so history queries still find deleted records.
+Delete copies `_traces` onto the tombstone; GC then keeps the entries for the creation marker and the delete itself, so a tombstone still names the traces that created and deleted the record.
 
 Traces are a function of `_ver` and change content, so they converge like `_ver`, with the peer-local versionId caveat of §4.
 
@@ -574,7 +574,7 @@ The handler set isn't fixed at compile time. It can differ across app versions, 
 
 ### 8.2 Unknown Datasets
 
-A change for a dataset with no registered handler is already accepted into the any-sync tree but is not applied to any-store. The space layer's apply gate parks it in the per-space detached-changes collection (`<spaceId>__detached`), the same machinery the DataVersion gate uses, and the drain replays it once a registration exists. A runtime definition applying refreshes the catalog and wakes the drainer, which evicts a stale resident controller so the rebuilt registration applies the row. Until then a read of the dataset fails with `ErrDatasetUnknown` (§11), nothing is lost, and the object's replay doesn't stall. See [user-datasets.md](user-datasets.md) § Runtime registration. A raw Controller with no gate returns `ErrUnknownDataset`.
+A change for a dataset with no registered handler is already accepted into the any-sync tree but is not applied to any-store. The space layer's apply gate parks it in the per-space detached-changes collection (`<spaceId>__detached`), the same machinery the DataVersion gate uses, and the drain replays it once a registration exists. A change whose dataset belongs to a deleted type is skipped instead. A runtime definition applying refreshes the catalog and wakes the drainer, which evicts a stale resident controller so the rebuilt registration applies the row. Until then a read of the dataset fails with `ErrDatasetUnknown` (§11), nothing is lost, and the object's replay doesn't stall. See [user-datasets.md](user-datasets.md) § Runtime registration. A raw Controller with no gate returns `ErrUnknownDataset`.
 
 ### 8.3 Validation
 
@@ -598,12 +598,12 @@ Every property and every declared dataset field has exactly one scope, fixed by 
 - `derived` — written only by handlers (§8).
 
 ### 9.2 One `_ver` tree, disjoint domains
-A record keeps a single `_ver` tree (§3). No two routes write the same path: a property's scope is pinned for its life (first write wins on the definition, like `kind`), and the apply path drops an op whose route doesn't match its field's scope, identically on every peer. The DataVersion gate parks changes whose schema hasn't synced, so the scope lookup never races the definition.
+A record keeps a single `_ver` tree (§3). No two routes write the same path: a property's scope is pinned for its life (first write wins on the definition, like `kind`), and the apply path drops an op whose route doesn't match its field's scope. The exception is an inbound `$unset` of an account or local property, or of its `{ownerId}` namespace: it applies, so that devices converge whichever of the op and the definition arrives first. The DataVersion gate parks a change that names a schema state this device lacks. A `Modify` on `objects` names none, so a peer without the property's definition drops the value.
 
-VersionIds from different scopes aren't comparable, and nothing compares them.
+VersionIds from different scopes aren't comparable, and outside that exception nothing compares them.
 
 ### 9.3 No computed root
-The value at a path is the value its one scope last wrote. Events carry one versionId per change, in the domain of the route that produced it, so the client rule `_ver.<op.path> = event.versionId` works for every scope.
+The value at a path is the value its one scope last wrote. Events carry one versionId per change, in the domain of the route that produced it. A client reads a path's version from `_ver` in the event's `doc`, for every scope alike; not every op stamps it (§5).
 
 ---
 

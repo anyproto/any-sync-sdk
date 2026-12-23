@@ -11,11 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Version-history feasibility benchmarks: "state at version X" is planned as
-// an on-demand replay of DAG changes through a fresh Controller into an
-// in-memory any-store scratch DB (docs/version-history.md). These
-// benchmarks measure the Controller-apply half of that path (decrypt+decode
-// are excluded).
+// Version-history benchmarks: "state at version X" is an on-demand
+// replay of DAG changes through a fresh Controller into an in-memory
+// any-store scratch DB (docs/version-history.md). The replay benchmarks
+// measure the Controller apply only, without decrypt and decode.
 
 // genHistoryWorkload builds a deterministic change sequence in ascending
 // versionId order: numRecords creates (5-field $set upserts) interleaved

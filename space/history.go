@@ -11,16 +11,16 @@ import (
 // Version history (docs/version-history.md). The public
 // version handle is a ChangeId — the content-hash CID of a DAG change,
 // stable across peers and restarts. "State at version X" is the
-// projection of exactly X's causal past, inclusive (§3.2): stable on
-// every device, at the cost that a historical view may include
-// concurrent changes the user hadn't seen at the time.
+// projection of exactly X's causal past, inclusive (§3.2): the same
+// changes on every device, shown under its current definitions. It may
+// include concurrent changes the user hadn't seen at the time.
 type Version = string
 
 // History-surface errors.
 var (
-	// ErrHistoryTruncated — the causal past walks off the locally
-	// available history (snapshot horizon or ACL gap). Version history
-	// is best-effort-depth by contract, never a durability promise.
+	// ErrHistoryTruncated — the causal past starts before the locally
+	// stored history. Nothing returns it: the SDK writes no tree
+	// snapshots (docs/version-history.md §9).
 	ErrHistoryTruncated = errors.New("space: history: earlier changes not available on this device")
 	// ErrViewTooLarge — the requested cut materializes more state than
 	// a view may hold; narrow the scope (dataset / record).
@@ -33,7 +33,7 @@ var (
 // HistoryAPI is the per-space version-history surface (docs/version-history.md §7).
 type HistoryAPI interface {
 	// ListChanges lists an object's history, newest first (descending
-	// causal order: parents never appear after children; timestamps
+	// causal order: a change comes before its parents; timestamps
 	// are author-supplied and display-only). Pagination via the opaque
 	// cursor returned in ChangeList. The first call on an object whose
 	// index is stale triggers a lazy backfill.
@@ -54,9 +54,9 @@ type HistoryAPI interface {
 	RecordAt(ctx context.Context, objectId, dataset, recordId string, version Version) (*anyenc.Value, error)
 
 	// Diff computes the structural difference between two versions.
-	// base == "" means version's parents — the per-change effect diff
-	// ("what did this change actually land", ops gated out by newer
-	// concurrent writes excluded). Scope narrows via the filter.
+	// base == "" means version's parents: what the change altered
+	// relative to them. Concurrent writes are outside the cut. Scope
+	// narrows via the filter.
 	Diff(ctx context.Context, objectId string, base, version Version, f DiffFilter) (DiffResult, error)
 }
 
@@ -94,12 +94,8 @@ type ChangeMeta struct {
 	Dataset   string
 	TraceIds  []string
 	Touched   []TouchedRecord
-	// Truncated marks the oldest listable entry when the history
-	// horizon was hit. RESERVED: always false today — the SDK never
-	// writes tree snapshots, so full history is always local. It
-	// becomes meaningful with the future snapshot/GC contract
-	// (docs/version-history.md §9); until then only ViewAt/Diff can surface
-	// ErrHistoryTruncated (ACL gaps).
+	// Truncated is always false: the SDK writes no tree snapshots, so the
+	// full history is local (docs/version-history.md §9).
 	Truncated bool
 	GroupSize int // 1 unless coalesced
 }

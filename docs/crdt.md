@@ -169,7 +169,8 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 
 - **Handler-based.** Each dataset has a handler (schema and rules). A change
   for a dataset with no registered handler stays in any-sync and is parked,
-  not applied, until a registration exists (spec §8.2).
+  not applied, until a registration exists, unless its owning type is
+  deleted (spec §8.2).
 - **Permissions.** any-sync's ACL decides who can write to the object at
   all; handlers enforce per-record rules (for example, "edit only your own
   chat message").

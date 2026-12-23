@@ -53,8 +53,8 @@ type RecordAtParams struct {
 // RecordAt reconstructs one record as of Version. Returns nil when the
 // record does not exist at that cut; a tombstoned record comes back as
 // its tombstone row (callers check crdt.DeletedAtField). If the
-// dataset's registration sets DisableFilteredReplay, the read routes
-// through a full-object view instead (slow path, same result).
+// dataset's registration sets DisableFilteredReplay, every change of
+// that dataset in the cut is replayed (slower; other datasets are skipped).
 func RecordAt(ctx context.Context, p RecordAtParams) (*anyenc.Value, error) {
 	if p.Dataset == "" || p.RecordId == "" {
 		return nil, errors.New("history: RecordAt: Dataset and RecordId required")
@@ -174,7 +174,7 @@ func recordFromTree(ctx context.Context, tree objecttree.HistoryTree, p RecordAt
 		// The whole change applies (not just the target's RecordChange):
 		// that is exactly the workload the soundness test verifies, and
 		// sibling rows in the scratch are invisible to this API — it
-		// returns one record, not a store (docs/version-history.md §4.2 caveats).
+		// returns one record, not a store (docs/version-history.md §4.2).
 		if applyErr := ctrl.ApplyChange(txCtx, *decoded); applyErr != nil {
 			if errors.Is(applyErr, crdt.ErrInvalidChange) {
 				return true // skipped by the live replay too

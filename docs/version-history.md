@@ -51,8 +51,8 @@ record).
 A causal cut is the same set of changes on every device, so a shared
 "version X" link names the same changes everywhere. The content shown also
 depends on the device's current definitions and registered datasets. The
-cost: a historical view may include concurrent changes the user had not seen
-at that moment, or omit ones they had.
+cost of a causal cut: a historical view may include concurrent changes the
+user had not seen at that moment, or omit ones they had.
 
 ## 4. Engines
 
@@ -93,8 +93,8 @@ The index (§4.4) supplies the ids of those changes, so the rest are not
 decoded. It is only a pre-filter. `RecordAt` never triggers a backfill:
 when the index is stale or absent, the dataset is `SkipHistory`, or more
 than 100k changes touch the record, every change in the cut is decoded
-and filtered by its payload. That path also applies a change the live
-gate has parked, which has no index row.
+and filtered by its payload. That path also applies a change parked for
+a missing DataVersion pair, which has no index row until a backfill.
 
 **Soundness.** CRDT gating is record-local: a record's `_ver` is
 compared only against ops targeting that record, sticky tombstones and
@@ -195,8 +195,8 @@ machine-written datasets (presence-like state) out of the index: no
 rows, invisible in listings. `ViewAt`, `RecordAt` and `Diff` read the
 DAG and still serve the dataset. The flag is read when the space's index
 opens: a dataset declared later with it is indexed until the space is
-reopened. Clearing the flag marks no object
-stale, so changes skipped earlier stay unlisted until a backfill runs.
+reopened. Clearing the flag marks no object stale, so changes skipped
+earlier stay unlisted until a backfill runs.
 
 **OrderId stability.** any-sync assigns a stored change's `OrderId`
 once and never rewrites it, so index rows stay valid.
@@ -220,8 +220,8 @@ type DiffResult  struct { Base, Version Version; Datasets []DatasetDiff }
   datasets. `DiffFilter` narrows it to a dataset or to record ids.
 - **Effect of change C**: `Diff(base: "", version: C)` diffs C against
   its parents: what C changed relative to them. Concurrent writes are
-  outside the cut. The listing's `Touched` entries give
-  the op kinds per record.
+  outside the cut. The listing's `Touched` entries give the op kinds per
+  record.
 - **Base is an ancestor of version** (the common case, and always for
   effect diffs): `DiffRange` does one replay and one tree walk. Base
   changes apply as they stream, the delta is buffered, the records it
@@ -321,8 +321,8 @@ only the display: the handles stay correct cuts.
 
 - **History horizon.** The SDK writes no tree snapshots, so an object's
   full history is local. Nothing returns `ErrHistoryTruncated` or sets
-  `ChangeMeta.Truncated`. Version history is best-effort
-  depth, never a durability promise.
+  `ChangeMeta.Truncated`. Version history is best-effort depth, never a
+  durability promise.
 - **Missing read keys.** A change in the replayed range whose read key
   the member does not hold fails the whole call, including the
   `ListChanges` backfill, with an error wrapping any-sync's
@@ -335,6 +335,7 @@ only the display: the handles stay correct cuts.
   approximate. Beyond it `ErrViewTooLarge` asks for a narrower scope.
 - **Unknown datasets.** Changes for unregistered handlers are parked by
   the schema gate and absent from the projection; replayed views skip
-  them the same way. The warm path indexes a parked change when it is
+  them the same way, but `RecordAt` on such a dataset fails when a change
+  names the record. The warm path indexes a parked change when it is
   drained and applied. A backfill indexes it regardless, so a listing
   can show a change that no view contains.

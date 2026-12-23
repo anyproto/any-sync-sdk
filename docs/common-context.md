@@ -79,7 +79,7 @@ The SDK's caller is the middleware:
 6. [Data structure](data-structure.md) — records, datasets, queries, property scopes
 7. [Files](files.md) — file storage
 8. [Versioning](versioning.md) — handler and schema versions, re-indexing
-9. [Sync status](sync-status.md) — per-space, per-object and per-peer sync state
+9. [Sync status](sync-status.md) — per-space and per-object sync state, peer presence
 
 Feature designs (one-to-one spaces, identities, invites, datasets, p2p,
 read tracking, version history, bundles and others) have their own

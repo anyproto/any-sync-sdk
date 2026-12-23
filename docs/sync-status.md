@@ -83,11 +83,10 @@ HeadsApply   (senderId, treeId, heads, allAdded) // post-apply
 - A diff round against a responsible peer that reports zero new and
   zero changed trees marks every tracked tree `Synced`, except those that
   changed after the comparison finished, and anchors the space-level sync
-  time.
-  Trees in local storage that the tracker has never seen then read as
-  `Synced` too. In a round with a peer that refuses this account's writes,
-  withheld local trees count as changed, and a round that skipped the
-  comparison marks nothing.
+  time. Trees in local storage that the tracker has never seen then read
+  as `Synced` too. In a round with a peer that refuses this account's
+  writes, withheld local trees count as changed, and a round that skipped
+  the comparison marks nothing.
 
 **Responsible senders** are the space's sync nodes plus the direct peers
 (LAN and global) that share the space, so a space synced purely
@@ -120,6 +119,10 @@ part of `Total`.
 A space synced over the LAN alone is not `Offline`: its peers count. A
 device that reached nobody never reads `Synced`, whatever it holds. A
 space with no tracker reads `Unknown` with its peer presence filled in.
+
+Trees a diff round finds missing on this device are not counted: until
+pulled and applied they are in neither `Total` nor pending, so during a
+first download a space can read `Synced` before all of it is here.
 
 `Object(id)` returns the tree's tracked state. An untracked id reads
 `Synced` if the loaded space stores its content (a non-deleted tree that

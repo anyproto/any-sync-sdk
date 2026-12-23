@@ -173,13 +173,12 @@ func (s *Service) DeleteAccountValuesForObject(ctx context.Context, targetSpaceI
 	return err
 }
 
-// DropAccountValues deletes the whole carrier object for
-// targetSpaceId — the space-leave/delete GC.
+// DropAccountValues deletes this device's copy of targetSpaceId's
+// carrier object — the space-leave/delete GC.
 //
 // Known protocol violation (docs/scoped-properties.md § Removal):
 // any-sync forbids deleting derived trees, because delete and re-derive
-// give the same id a fresh history. The call is best-effort and is made
-// only for spaces that do not come back through Join.
+// give the same id a fresh history. The call is best-effort.
 func (s *Service) DropAccountValues(ctx context.Context, targetSpaceId string) error {
 	obj, err := s.AccountValuesObject(ctx, targetSpaceId)
 	if err != nil {

@@ -12,18 +12,15 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 )
 
-// ShortIdsDataset is the name of the sibling collection registered on
-// every type object's Controller alongside DatasetPropertyDefs. One row
-// per important change to the type's properties dataset.
+// ShortIdsDataset is the name of the sibling collection that holds a
+// type or collection object's known-shortIds set: one row per important
+// change to its property or dataset definitions
+// (docs/types-properties.md § "Known-shortIds set"):
 //
-// docs/types-properties.md § "Known-shortIds set":
+//	{ id: shortId, changeId, propId | defId, src, kind, removed }
 //
-//	{ shortId, versionId, changeId }
-//
-// Append-only in v1; no GC. The shortId record id is
-// base58(xxh3-64(changeId)) — the same derivation as
-// crdt.DeriveRecordId, since a content-addressable changeId is the
-// only thing we hash.
+// Append-only, no GC. The id is crdt.DeriveRecordId(changeId); `_ver.id`
+// holds the versionId.
 const ShortIdsDataset = "shortIds"
 
 // ShortId row field names.

@@ -253,11 +253,11 @@ type Dataset struct {
 	// docs/version-history.md §4.4.
 	SkipHistory bool
 
-	// DisableFilteredReplay opts the dataset out of the record-scope
-	// history fast path (History().RecordAt), forcing the full-object
-	// slow path. Set it when the dataset's Handler reads OTHER records
-	// during apply — the fast path is sound only for record-local
-	// hooks. See docs/version-history.md §4.2.
+	// DisableFilteredReplay makes History().RecordAt replay every change
+	// of this dataset in the version's causal past, not only those naming
+	// the record. Set it when the dataset's Handler reads OTHER records
+	// during apply. The replay skips the other datasets. See
+	// docs/version-history.md §4.2.
 	DisableFilteredReplay bool
 }
 

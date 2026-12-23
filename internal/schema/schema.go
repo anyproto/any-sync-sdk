@@ -4,16 +4,16 @@
 // Validate method allocates zero on scalar success paths. This is
 // load-bearing: schema checks run on every write op.
 //
-// Supported in v1:
-//   - Leaf kinds: `string`, `number`, `boolean`, `null`, `array`, `object`.
+// Supported:
+//   - Kinds: `string`, `number`, `boolean`, `null`, `array`, `object`,
+//     `datetime`.
 //   - `items` on arrays — recursive sub-schema for array elements.
 //   - `properties` on objects — recursive sub-schemas for named fields.
 //
-// Fields not present on a record are left unconstrained (an object
-// without `properties` accepts any shape; an array without `items`
-// accepts any element). This is progressive disclosure — simple schemas
-// stay simple. Additional keywords (`enum`, `required`, `additionalProperties`)
-// land when a concrete need appears. See docs/types-properties.md.
+// An object without `properties` accepts any shape, an array without
+// `items` any element, and an absent value always matches. Other
+// keywords (`enum`, `required`, `additionalProperties`) are not part of
+// a shape. See docs/types-properties.md.
 //
 // The Validator's single entry point is Validate(name, value), called
 // after an op has been applied to the record. The caller identifies

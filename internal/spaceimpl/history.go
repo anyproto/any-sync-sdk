@@ -17,8 +17,8 @@ import (
 // historyAPI implements space.HistoryAPI (docs/version-history.md §7) on top of the
 // two history engines: on-demand causal replay (internal/history
 // replay.go/record.go) for states and diffs, and the persistent index
-// (index.go) for listing and filtering. All methods lazily backfill a
-// stale index before serving it (§4.4).
+// (index.go) for listing and filtering. ListChanges backfills a stale
+// index first (§4.4).
 type historyAPI struct {
 	parent *spaceImpl
 }
@@ -108,8 +108,7 @@ func (h *historyAPI) ensureFresh(ctx context.Context, ix *history.Index, obj *ob
 	}
 	// Full-tree walk (empty Heads = every change), decrypting through
 	// the object's key machinery; batched tx writes inside Backfill.
-	// Synchronous by design in v1 — the async/progress contract is
-	// deferred (see internal/history/index.go note).
+	// Synchronous: the caller waits for the whole walk.
 	histTree, err := buildTreeLocked(obj.Tree(), nil)
 	if err != nil {
 		return mapHistoryErr(err)

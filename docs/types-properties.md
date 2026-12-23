@@ -204,16 +204,14 @@ its tree, because a handler's verdict can depend on it: a strict update
 lands nothing on a record whose create has not applied, and
 `DeleteBy: author` rejects the delete of a record never created. A row is
 not held back for an earlier one that isn't ready. A ready row that fails
-to apply stays for a later pass, together with the object's rows after it;
-a row of an unknown dataset does not hold the later rows back.
+to apply stays for a later pass, together with the object's rows after it.
 
 A row is dropped without applying when its object is deleted, when its
 dataset is unregistered and the owning type is deleted, when the change is
 invalid as a whole (`crdt.ErrInvalidChange`), when its object is
 rebuilt, since the replay gates every change again, and when the space is
-offloaded. A row whose schema
-never arrives stays parked. It is never applied, so it does no damage;
-there is no GC by age.
+offloaded. A row whose schema never arrives stays parked. It is never
+applied, so it does no damage; there is no GC by age.
 
 ## Schema format
 

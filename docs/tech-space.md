@@ -351,7 +351,7 @@ derived carrier object (seed `builtin:accountValues/<spaceId>`, dataset
 other space members.
 
 - One carrier record per target `(objectId, dataset, recordId)`, key
-  `<objectId>:<dataset>:<recordId>`; the objects row is the common case.
+  `<objectId>:<dataset>:<recordId>`; only objects rows are written.
   Record fields are the account-scoped paths verbatim
   (`{typeId}.{propId}`), so the record's own `_ver`, including entries
   retained by `$unset`, is the version source the per-space mirror
@@ -359,11 +359,11 @@ other space members.
 - Lifecycle matches the target space: derived on first use (mirror start
   or first account write). Records of a deleted target object are
   tombstoned by whichever device sees the deletion first (idempotent).
-- Space offload (leave or delete) drops the carrier tree, best-effort
-  (`DropAccountValues`). Known issue: any-sync forbids deleting derived
-  trees (delete + re-derive replaces history under the same id); this
-  should become record-level GC that tombstones every carrier record and
-  keeps the empty tree.
+- Space offload keeps the carrier of a space `Join` can revive and the
+  account does not own; otherwise it drops the carrier tree, best-effort
+  (`DropAccountValues`). Known limit: any-sync forbids deleting a derived
+  tree, because delete and re-derive give the same id a fresh history
+  (`scoped-properties.md` § Removal).
 - Contract: `scoped-properties.md § "Account transport"`;
   mirror: `internal/spaceimpl/accountmirror.go`.
 

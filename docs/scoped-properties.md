@@ -67,8 +67,9 @@ and by the dataset schema for dataset fields.
   refuses `$unset` too. For declared dataset fields the controller drops
   any op whose route doesn't match the field's scope
   (`fieldScopeRules.classifyWrite`). A multi-field op sheds only the
-  offending keys. The DataVersion gate parks changes whose definitions
-  haven't synced.
+  offending keys. The DataVersion gate parks a change that names a
+  schema state this device lacks; a `Modify` on `objects` names none, so
+  a peer without the definition drops the value.
 - **Mirror side.** The mirror resolves scope before applying. A value
   under an unknown propId is skipped, not dropped: the carrier keeps it
   and the next re-mirror retries once the definition syncs.
@@ -88,7 +89,8 @@ Set(ctx context.Context, objectId, ownerId string, patch map[string]any) (Modify
   with a value that don't resolve fall through to the chosen route's
   strict validation, which produces the precise rejection
   (`unknown_property`, `type_unknown`, `type_not_implemented`). On the
-  synced route, unsetting an unresolved key is accepted. When no key
+  synced route, unsetting an unresolved key is accepted; the account and
+  local routes refuse it with `unknown_property`. When no key
   resolves, the route is synced. Derived keys have no route and are
   refused.
 - **One scope per call.** A patch spanning scopes is rejected with the
@@ -114,7 +116,9 @@ synced-only. `Modify` rejects `ScopeAccount` and `ScopeDerived`.
 - The tech space hosts one **carrier object** per target space: derived
   from seed `builtin:accountValues/<spaceId>`, dataset `account_values`
   (`internal/accountvalues`). Every device of the account derives the
-  same object id.
+  same object id. One carrier per space keeps each DAG to one space's
+  values. It is derived when the space's mirror starts or on the first
+  account write.
 - One carrier record per target `(objectId, dataset, recordId)`, keyed
   `objectId:dataset:recordId` (a colon never appears in CIDs). The
   objects row is `<objId>:objects:<objId>`. Record fields are the
@@ -171,17 +175,16 @@ which would race the schema-sync window.
   are idempotent and tombstones sticky, so this converges. A racing
   account write loses to the carrier tombstone, and a deleted object
   refuses injected applies, so nothing resurrects.
-- **Space left or deleted.** The offload deletes this device's copy of
-  the carrier tree (`DropAccountValues`, best-effort). The offload of a
-  deleted space keeps it when the space can be revived by `Join` and
-  isn't the account's own. Known limit: the carrier is a derived tree,
-  and any-sync forbids deleting one, because delete and re-derive give
-  the same id a fresh history. A dropped carrier
-  reads as unset after a re-join until a restart or the next change to it
-  from another device: the head diff still lists the old heads, so a diff
-  round does not fetch it. The deletion
-  reconciler also drops it when it offloads a space the coordinator
-  reports gone, which nobody can join again.
+- **Space left or deleted.** The offload keeps the carrier of a space
+  `Join` can revive and the account does not own. For any other space it
+  deletes this device's copy of the carrier tree (`DropAccountValues`,
+  best-effort). Known limit: the carrier is a derived tree, and any-sync
+  forbids deleting one, because delete and re-derive give the same id a
+  fresh history. A dropped carrier reads as unset once the space is
+  added again, until a restart or the next change to it: the head diff
+  still lists the old heads, so a diff round does not fetch it. The
+  deletion reconciler also drops it when it offloads a space the
+  coordinator reports gone, which nobody can join again.
 - **Property definition removed.** Carrier values under the dead propId
   are orphans with the same read tolerance as synced orphans
   (docs/data-structure.md § Orphan values). The mirror does not GC them:

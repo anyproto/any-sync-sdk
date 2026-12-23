@@ -48,9 +48,11 @@ IndexSeeded(ctx context.Context) bool
   or a `Query.Subscribe` on the object's `objects` row for live UI.
 - `WaitIndexSynced` blocks until the local view is trustworthy: either the
   metadata row is already present locally (no network needed), or a
-  head-sync call returns without error and the space reads converged: a
-  responsible peer confirmed heads in this run, nothing is pending and a
-  peer is connected. The second exit covers spaces with no metadata row,
+  head-sync call returns without error and the space reads converged.
+  Either a comparison made in this round with a connected responsible
+  peer left nothing to read, with no tree parked or syncing; or, unless
+  the space is `PlanRequired`, a responsible peer confirmed heads in this
+  run, nothing is pending and a peer is connected. The second exit covers spaces with no metadata row,
   such as one-to-one spaces, which never seed one; an absent object after
   convergence is a valid answer. While the account has no sync-write grant
   and no direct peer is connected, every responsible node answering that it
@@ -72,9 +74,9 @@ object and write its type and all four fields, empty strings included, in
 one change. Writing blanks keeps the namespace present, so "seeded with
 blanks" is distinguishable from "never seeded".
 
-**On load (lazy seed).** Covers owned spaces with no seed at create:
-derived spaces, spaces without the object, and spaces whose owner
-crashed between creating the space and writing the seed. It runs in the
+**On load (lazy seed).** Covers owned spaces that have no metadata yet:
+derived spaces, and spaces whose owner crashed between creating the
+space and writing the seed. It runs in the
 background after each `Get` or `Derive` of the space, not on the boot
 load, and only on an owner's device:
 

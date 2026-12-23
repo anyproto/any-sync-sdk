@@ -472,7 +472,8 @@ declarations reach them through a store-level **catalog**:
   controller built after the removal answers `ErrDatasetUnknown`.
 - **Inbound**: the apply gate parks a change whose dataset this
   controller doesn't currently carry (unknown or stale rev) into the
-  `_detached` collection (spec §8.2 persist-but-skip).
+  `_detached` collection (spec §8.2 persist-but-skip), or skips it when
+  the declaring type is deleted.
   When the definition applies, the catalog refreshes and the drainer
   wakes; the drain evicts exactly the parked objects' stale
   controllers before replaying. Rows whose dataset is still

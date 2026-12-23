@@ -36,8 +36,8 @@ type fakeEntry struct {
 	payload []byte
 }
 
-func (f *fakeHistoryTree) Id() string               { return f.id }
-func (f *fakeHistoryTree) Root() *objecttree.Change { return f.root }
+func (f *fakeHistoryTree) Id() string                             { return f.id }
+func (f *fakeHistoryTree) UnmarshalledHeader() *objecttree.Change { return f.root }
 
 func (f *fakeHistoryTree) GetChange(id string) (*objecttree.Change, error) {
 	if id == f.id {

@@ -180,3 +180,48 @@ func TestTreeSnapshots_ReplayRebuildsTheSameRows(t *testing.T) {
 	assert.Equal(t, live, d.messages())
 	assert.Equal(t, createdAt, d.createdAt())
 }
+
+// Every version stays readable after snapshots, and the debug counts cover
+// the whole tree.
+func TestTreeSnapshots_HistoryReachesTheRoot(t *testing.T) {
+	tsSnapshotEvery(t, 4)
+	d := newTSDevice(t)
+	const posts = 12
+	first := d.post("message 0")
+	for i := 1; i < posts; i++ {
+		d.post(fmt.Sprint("message ", i))
+	}
+	d.reopen(nil)
+
+	list, err := d.sp.History().ListChanges(d.ctx, d.chat, space.HistoryFilter{Dataset: tsMessages}, 100, "")
+	require.NoError(t, err)
+	require.Len(t, list.Changes, posts)
+	author := list.Changes[0].Author
+	require.NotEmpty(t, author)
+	for i, ch := range list.Changes { // newest first
+		assert.Equal(t, author, ch.Author)
+		view, err := d.sp.History().ViewAt(d.ctx, d.chat, ch.Version)
+		require.NoError(t, err)
+		recs, err := view.Records(d.ctx, tsMessages)
+		require.NoError(t, err)
+		assert.Len(t, recs, posts-i, "messages at version %d", i)
+		require.NoError(t, view.Close())
+	}
+
+	oldest, newest := list.Changes[posts-1].Version, list.Changes[0].Version
+	rec, err := d.sp.History().RecordAt(d.ctx, d.chat, tsMessages, first, oldest)
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	assert.Equal(t, author, rec.GetString("by"))
+	diff, err := d.sp.History().Diff(d.ctx, d.chat, oldest, newest, space.DiffFilter{Dataset: tsMessages})
+	require.NoError(t, err)
+	require.Len(t, diff.Datasets, 1)
+	assert.Len(t, diff.Datasets[0].Records, posts-1)
+	_, err = d.sp.History().ViewAt(d.ctx, d.chat, "no-such-version")
+	assert.ErrorIs(t, err, space.ErrVersionNotFound)
+
+	dbg, err := d.sp.Debug().Object(d.ctx, d.chat)
+	require.NoError(t, err)
+	assert.Greater(t, dbg.TreeLen, posts)
+	assert.Greater(t, dbg.Snapshots, 2)
+}

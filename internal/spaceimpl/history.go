@@ -57,13 +57,27 @@ func (h *historyAPI) viewParams(ctx context.Context, objectId string) (*object.O
 	}, nil
 }
 
-// hasVersion checks the version exists in local tree storage under the
-// tree lock (cheap map lookup) so unknown versions map to
-// ErrVersionNotFound instead of an opaque tree-build failure.
-func hasVersion(tree objecttree.ObjectTree, version space.Version) bool {
+// requireVersion returns ErrVersionNotFound for a version the local tree
+// does not hold, instead of an opaque tree-build failure. A tree loaded
+// from a snapshot has its older versions in storage; one loaded from its
+// root has every version in memory, and a row found only in storage is not
+// part of it.
+func requireVersion(ctx context.Context, tree objecttree.ObjectTree, version space.Version) error {
 	tree.Lock()
 	defer tree.Unlock()
-	return tree.HasChanges(version)
+	if tree.HasChanges(version) {
+		return nil
+	}
+	if root := tree.Root(); root != nil && root.Id != tree.Id() {
+		has, err := tree.Storage().Has(ctx, version)
+		if err != nil {
+			return fmt.Errorf("history: look up version %s: %w", version, err)
+		}
+		if has {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s", space.ErrVersionNotFound, version)
 }
 
 // buildTreeLocked builds a history tree over the LIVE tree's storage
@@ -73,15 +87,22 @@ func hasVersion(tree objecttree.ObjectTree, version space.Version) bool {
 // path, and (b) fences ocache eviction for the scan's duration —
 // Object.TryClose needs the same lock, and tree.Close would close the
 // storage the scan reads. Iteration afterwards walks the in-memory
-// history tree and needs no lock. Empty heads = full tree (backfill).
+// history tree and needs no lock. The tree starts at the object's root,
+// below any snapshot. Empty heads = full tree (backfill).
 func buildTreeLocked(tree objecttree.ObjectTree, heads []string) (objecttree.HistoryTree, error) {
 	tree.Lock()
 	defer tree.Unlock()
+	return buildTree(tree, heads)
+}
+
+// buildTree is buildTreeLocked for a caller that holds the tree's lock.
+func buildTree(tree objecttree.ObjectTree, heads []string) (objecttree.HistoryTree, error) {
 	return objecttree.BuildNonVerifiableHistoryTree(objecttree.HistoryTreeParams{
 		Storage:         tree.Storage(),
 		AclList:         tree.AclList(),
 		Heads:           heads,
 		IncludeBeforeId: true,
+		FromRoot:        true,
 	})
 }
 
@@ -186,8 +207,8 @@ func (h *historyAPI) ViewAt(ctx context.Context, objectId string, version space.
 	if err != nil {
 		return nil, err
 	}
-	if !hasVersion(obj.Tree(), version) {
-		return nil, fmt.Errorf("%w: %s", space.ErrVersionNotFound, version)
+	if err := requireVersion(ctx, obj.Tree(), version); err != nil {
+		return nil, err
 	}
 	tree, err := buildTreeLocked(obj.Tree(), []string{version})
 	if err != nil {
@@ -211,8 +232,8 @@ func (h *historyAPI) RecordAt(ctx context.Context, objectId, dataset, recordId s
 	if err != nil {
 		return nil, err
 	}
-	if !hasVersion(obj.Tree(), version) {
-		return nil, fmt.Errorf("%w: %s", space.ErrVersionNotFound, version)
+	if err := requireVersion(ctx, obj.Tree(), version); err != nil {
+		return nil, err
 	}
 
 	// Index-fed pre-filter, but only off an already-fresh index; nil
@@ -256,8 +277,8 @@ func (h *historyAPI) Diff(ctx context.Context, objectId string, base, version sp
 		return space.DiffResult{}, err
 	}
 	tree := obj.Tree()
-	if !hasVersion(tree, version) {
-		return space.DiffResult{}, fmt.Errorf("%w: %s", space.ErrVersionNotFound, version)
+	if err := requireVersion(ctx, tree, version); err != nil {
+		return space.DiffResult{}, err
 	}
 
 	// One locked build of version's history tree serves everything
@@ -276,8 +297,8 @@ func (h *historyAPI) Diff(ctx context.Context, objectId string, base, version sp
 			return space.DiffResult{}, fmt.Errorf("%w: %s", space.ErrVersionNotFound, version)
 		}
 		baseHeads = ch.PreviousIds
-	} else if !hasVersion(tree, base) {
-		return space.DiffResult{}, fmt.Errorf("%w: %s", space.ErrVersionNotFound, base)
+	} else if err := requireVersion(ctx, tree, base); err != nil {
+		return space.DiffResult{}, err
 	}
 	if len(baseHeads) == 1 && baseHeads[0] == tree.Id() {
 		baseHeads = nil // first content change: diff against the empty projection

@@ -70,24 +70,23 @@ func (d *debugAPI) Object(ctx context.Context, objectId string) (space.ObjectDeb
 	// of the walk — caller's price for joint consistency.
 	tree.Lock()
 	heads := slices.Clone(tree.Heads())
-	treeLen := tree.Len()
-	snapshots, branches, walkErr := walkTreeStats(tree)
 	latest := latestVersionLocked(tree, heads)
 	maxAddSeq := obj.Controller().MaxAddSeq()
+	stats, walkErr := wholeTreeStats(tree)
 	tree.Unlock()
 	if walkErr != nil {
 		return space.ObjectDebug{}, fmt.Errorf("debug: tree walk %s: %w", objectId, walkErr)
 	}
 
 	if len(heads) > 1 {
-		branches += len(heads) - 1
+		stats.branches += len(heads) - 1
 	}
 
 	out.Heads = heads
 	out.HeadsCount = len(heads)
-	out.BranchCount = branches
-	out.TreeLen = treeLen
-	out.Snapshots = snapshots
+	out.BranchCount = stats.branches
+	out.TreeLen = stats.length
+	out.Snapshots = stats.snapshots
 	out.LatestVersionId = latest
 	out.MaxAddSeq = maxAddSeq
 
@@ -125,24 +124,39 @@ func (d *debugAPI) Space() space.SpaceDebug {
 	return out
 }
 
-// walkTreeStats runs one IterateRoot pass counting snapshots
-// and merge-closed branches. Branch count returned here covers
-// merges only; the caller adds (HeadsCount-1) for still-open
+// treeStats counts an object's changes, its snapshots and its merge-closed
 // branches.
-func walkTreeStats(tree objecttree.ObjectTree) (snapshots, branches int, err error) {
-	err = tree.IterateRoot(nil, func(c *objecttree.Change) bool {
+type treeStats struct {
+	length    int
+	snapshots int
+	branches  int
+}
+
+// wholeTreeStats counts over the object's whole history; the caller adds
+// (HeadsCount-1) branches for still-open ones. A tree loaded from a
+// snapshot holds only the changes since, so the counts then come from a
+// tree built from the root. Caller must hold the tree mutex.
+func wholeTreeStats(tree objecttree.ObjectTree) (stats treeStats, err error) {
+	var whole objecttree.ReadableObjectTree = tree
+	if root := tree.Root(); root != nil && root.Id != tree.Id() {
+		if whole, err = buildTree(tree, nil); err != nil {
+			return stats, err
+		}
+	}
+	err = whole.IterateRoot(nil, func(c *objecttree.Change) bool {
 		if c == nil {
 			return true
 		}
 		if c.IsSnapshot {
-			snapshots++
+			stats.snapshots++
 		}
 		if len(c.PreviousIds) > 1 {
-			branches += len(c.PreviousIds) - 1
+			stats.branches += len(c.PreviousIds) - 1
 		}
 		return true
 	})
-	return
+	stats.length = whole.Len()
+	return stats, err
 }
 
 // latestVersionLocked picks the lexid-max OrderId across the

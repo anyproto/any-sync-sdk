@@ -176,6 +176,7 @@ func BuildView(ctx context.Context, p ViewParams) (*View, error) {
 			AclList:         p.Acl,
 			Heads:           p.Heads,
 			IncludeBeforeId: true,
+			FromRoot:        true,
 		})
 		if err != nil {
 			return nil, mapTreeErr(err)

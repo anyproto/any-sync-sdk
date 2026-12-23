@@ -319,10 +319,10 @@ only the display: the handles stay correct cuts.
 
 ## 9. Failure modes and constraints
 
-- **History horizon.** The SDK writes no tree snapshots, so an object's
-  full history is local. Nothing returns `ErrHistoryTruncated` or sets
-  `ChangeMeta.Truncated`. Version history is best-effort depth, never a
-  durability promise.
+- **History horizon.** History trees are built from the object's root,
+  below any tree snapshot, so an object's full history is local. Nothing
+  returns `ErrHistoryTruncated` or sets `ChangeMeta.Truncated`. Version
+  history is best-effort depth, never a durability promise.
 - **Missing read keys.** A change in the replayed range whose read key
   the member does not hold fails the whole call, including the
   `ListChanges` backfill, with an error wrapping any-sync's

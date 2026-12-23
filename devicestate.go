@@ -61,6 +61,7 @@ type deviceTracker struct {
 	p2pDone        chan struct{}
 	state          DeviceState
 	pauseImmediate bool
+	bgReconnected  bool
 	closed         bool
 }
 
@@ -88,6 +89,7 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 			d.enteredBgAt = now
 			d.bgSeq++
 			d.pauseImmediate = socketsLost
+			d.bgReconnected = socketsLost
 			if socketsLost {
 				return deviceFlushAndReconnect
 			}
@@ -110,12 +112,14 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 		checkWake := clockMovedBack || away >= wakeFlushMinAway
 		if socketsLost || away >= wakeFlushForceAway || (checkWake && needsWakeFlush()) {
 			d.awaySince = now
+			d.bgReconnected = true
 			return deviceFlushAndReconnect
 		}
 		if clockMovedBack {
 			d.awaySince = now
 		}
 		if checkWake {
+			d.bgReconnected = true
 			return deviceReconnectOnly
 		}
 		return deviceNoAction
@@ -137,6 +141,7 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 		d.awaySince = time.Time{}
 		d.enteredBgAt = time.Time{}
 		d.pauseImmediate = false
+		d.bgReconnected = false
 		if socketsLost || (wasBackground && (wasPauseImmediate || bgClockMovedBack || bgAway >= wakeFlushMinAway)) {
 			d.reopenSeq++
 		}
@@ -152,6 +157,7 @@ func (d *deviceTracker) updateLocked(state DeviceState, socketsLost bool, needsW
 		if socketsLost {
 			if d.state == DeviceBackground {
 				d.pauseImmediate = true
+				d.bgReconnected = true
 			} else {
 				d.reopenSeq++
 			}
@@ -216,6 +222,19 @@ func (d *deviceTracker) inBackground() bool {
 // it flushes the connection pool before returning and wakes the
 // background workers that reconnect sync-node streams and pause or
 // reopen P2P transports.
+//
+// Once background pause takes effect (after the grace window or
+// immediately when socketsLost is true), mDNS and the global P2P
+// connector pause, the iroh endpoint closes, periodic head-sync and
+// KeepAlive resolve sync nodes only from already-live pooled
+// connections without dialing (continuing over live connections while
+// streams remain open), and while no sync-node stream is open each
+// space parks its node-subscription retries. Explicit fetches and
+// outbound writes still dial sync nodes on demand. If no reconnect pass
+// ran on entry and no sync-node stream is open, one bounded reconnect
+// pass runs. Opening a sync-node stream or transitioning to
+// DeviceForeground wakes parked loops immediately without waiting for
+// iroh to reopen.
 func (s *SDK) SetDeviceState(state DeviceState, socketsLost bool) {
 	if s == nil || s.app == nil {
 		return
@@ -234,6 +253,21 @@ func (s *SDK) SetDeviceState(state DeviceState, socketsLost bool) {
 	case deviceReconnectOnly:
 		s.app.WakeReconnect()
 	}
+	if state == DeviceForeground {
+		s.app.SetBackgroundNodePaused(false)
+	}
+}
+
+func (s *SDK) activateBackgroundNodePause(bgSeq uint64) (active, needReconnect bool) {
+	s.device.mu.Lock()
+	if !s.device.closed && s.device.state == DeviceBackground && s.device.bgSeq == bgSeq {
+		active = true
+		needReconnect = !s.device.bgReconnected
+		s.device.bgReconnected = true
+		s.app.SetBackgroundNodePaused(true)
+	}
+	s.device.mu.Unlock()
+	return active, needReconnect
 }
 
 func (s *SDK) startP2PWorkerLocked() {
@@ -253,6 +287,7 @@ func (s *SDK) p2pLoop(ctx context.Context, done chan struct{}, wake <-chan struc
 	defer close(done)
 	var (
 		paused           bool
+		nodePausedBgSeq  uint64
 		handledReopenSeq uint64
 		irohRetryDelay   time.Duration
 	)
@@ -263,21 +298,33 @@ func (s *SDK) p2pLoop(ctx context.Context, done chan struct{}, wake <-chan struc
 		}
 		switch snap.state {
 		case DeviceBackground:
-			if !paused {
+			if !paused || nodePausedBgSeq != snap.bgSeq {
 				clockMovedBack := !snap.enteredBgAt.IsZero() && snap.now.Before(snap.enteredBgAt)
 				var elapsed time.Duration
 				if !snap.enteredBgAt.IsZero() && !clockMovedBack {
 					elapsed = snap.now.Sub(snap.enteredBgAt)
 				}
 				if snap.pauseImmediate || snap.reopenSeq != handledReopenSeq || clockMovedBack || elapsed >= snap.grace {
-					s.app.PauseP2PConnector()
-					s.app.SetLocalDiscoveryPaused(true)
-					_ = s.app.CloseIroh(ctx)
-					if ctx.Err() != nil {
-						return
+					active, needReconnect := s.activateBackgroundNodePause(snap.bgSeq)
+					if !active {
+						continue
 					}
-					paused = true
-					irohRetryDelay = 0
+					nodePausedBgSeq = snap.bgSeq
+					if needReconnect {
+						s.app.EnsureBackgroundReconnect()
+					} else {
+						s.app.ArmBackgroundReconnectIfNoSpaces()
+					}
+					if !paused {
+						s.app.PauseP2PConnector()
+						s.app.SetLocalDiscoveryPaused(true)
+						_ = s.app.CloseIroh(ctx)
+						if ctx.Err() != nil {
+							return
+						}
+						paused = true
+						irohRetryDelay = 0
+					}
 					handledReopenSeq = snap.reopenSeq
 					continue
 				}
@@ -294,7 +341,9 @@ func (s *SDK) p2pLoop(ctx context.Context, done chan struct{}, wake <-chan struc
 				continue
 			}
 		case DeviceForeground:
+			nodePausedBgSeq = 0
 			if paused || snap.reopenSeq != handledReopenSeq || irohRetryDelay > 0 {
+				s.app.SetBackgroundNodePaused(false)
 				needWake := paused || snap.reopenSeq != handledReopenSeq
 				if !paused && irohRetryDelay == 0 {
 					s.app.PauseP2PConnector()

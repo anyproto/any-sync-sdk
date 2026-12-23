@@ -19,8 +19,10 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peerservice"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc"
@@ -52,15 +54,16 @@ const (
 )
 
 type deviceTCPGate struct {
-	lis       net.Listener
-	backend   string
-	mode      atomic.Uint32
-	hungDials atomic.Int32
-	mu        sync.Mutex
-	closed    bool
-	conns     map[net.Conn]struct{}
-	hungConns map[net.Conn]struct{}
-	wg        sync.WaitGroup
+	lis          net.Listener
+	backend      string
+	mode         atomic.Uint32
+	hungDials    atomic.Int32
+	refusedDials atomic.Int32
+	mu           sync.Mutex
+	closed       bool
+	conns        map[net.Conn]struct{}
+	hungConns    map[net.Conn]struct{}
+	wg           sync.WaitGroup
 }
 
 func newDeviceTCPGate(t *testing.T, backend string) *deviceTCPGate {
@@ -120,6 +123,7 @@ func (g *deviceTCPGate) acceptLoop() {
 		}
 		switch deviceGateMode(g.mode.Load()) {
 		case deviceGateRefuse:
+			g.refusedDials.Add(1)
 			_ = client.Close()
 		case deviceGateHang:
 			g.mu.Lock()
@@ -218,6 +222,7 @@ type deviceSyncNode struct {
 	peerId   string
 	gate     *deviceTCPGate
 	streams  atomic.Int32
+	treeReqs atomic.Int32
 	mu       sync.Mutex
 	subIds   map[string]int
 	updates  map[string]int
@@ -262,6 +267,11 @@ func (n *deviceSyncNode) HeadSync(_ context.Context, req *spacesyncproto.HeadSyn
 	n.headSync[req.SpaceId]++
 	n.mu.Unlock()
 	return &spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil
+}
+
+func (n *deviceSyncNode) ObjectSyncRequestStream(*spacesyncproto.ObjectSyncMessage, spacesyncproto.DRPCSpaceSync_ObjectSyncRequestStreamStream) error {
+	n.treeReqs.Add(1)
+	return spacesyncproto.ErrUnexpected
 }
 
 func (n *deviceSyncNode) subCount(spaceId string) int {
@@ -1025,13 +1035,22 @@ func TestDeviceTracker_EdgeCases(t *testing.T) {
 		assert.Equal(t, deviceReconnectOnly, d.updateLocked(DeviceForeground, false, func() bool { return false }))
 		assert.Equal(t, uint64(2), d.reopenSeq)
 
-		// Entering background with socketsLost sets pauseImmediate immediately,
-		// and a fast foreground (< 3s) before pause runs still bumps reopenSeq.
+		// Entering background with socketsLost sets pauseImmediate and bgReconnected immediately,
+		// and a fast foreground (< 3s) before pause runs still bumps reopenSeq and clears bgReconnected.
 		assert.Equal(t, deviceFlushAndReconnect, d.updateLocked(DeviceBackground, true, func() bool { return false }))
 		assert.True(t, d.pauseImmediate)
+		assert.True(t, d.bgReconnected)
 		now = now.Add(20 * time.Millisecond)
 		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceForeground, false, func() bool { return false }))
 		assert.Equal(t, uint64(3), d.reopenSeq)
+		assert.False(t, d.bgReconnected)
+
+		// First background without socketsLost leaves bgReconnected false until a wake action runs.
+		assert.Equal(t, deviceNoAction, d.updateLocked(DeviceBackground, false, func() bool { return false }))
+		assert.False(t, d.bgReconnected)
+		now = now.Add(4 * time.Second)
+		assert.Equal(t, deviceReconnectOnly, d.updateLocked(DeviceBackground, false, func() bool { return false }))
+		assert.True(t, d.bgReconnected)
 	})
 }
 
@@ -1114,6 +1133,7 @@ type deviceP2POpts struct {
 	nodeYAML   []byte
 	relayURL   string
 	pkarrURL   string
+	port       int
 	lanEnabled bool
 	headless   bool
 }
@@ -1133,6 +1153,7 @@ func deviceP2PConfig(opts deviceP2POpts) config.Config {
 				InsecureRelay:  true,
 				PkarrRelayURLs: []string{opts.pkarrURL},
 				InsecurePkarr:  true,
+				Port:           opts.port,
 				DialTimeout:    5 * time.Second,
 				KeepAlive:      10 * time.Second,
 			},
@@ -1662,4 +1683,363 @@ func TestSetDeviceState_ConcurrentRacesAndClose(t *testing.T) {
 	}, 20*time.Second, 100*time.Millisecond) {
 		t.Logf("goroutines left after Close:\n%s", strings.Join(left, "\n\n"))
 	}
+}
+
+func totalRefusedDials(cluster *deviceTestCluster, nodeIds []string) int32 {
+	var sum int32
+	for _, id := range nodeIds {
+		sum += cluster.nodes[id].gate.refusedDials.Load()
+	}
+	return sum
+}
+
+func totalTreeReqs(cluster *deviceTestCluster, nodeIds []string) int32 {
+	var sum int32
+	for _, id := range nodeIds {
+		sum += cluster.nodes[id].treeReqs.Load()
+	}
+	return sum
+}
+
+func TestSetDeviceState_BackgroundNodeDialsAndExplicitOps(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	cluster := startDeviceTestCluster(t, 3)
+	sdk, _ := cluster.openSDK(t, ctx, true)
+	sdk.setBackgroundGraceForTest(60 * time.Millisecond)
+
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "BgSuppress"})
+	require.NoError(t, err)
+	nodeIds := cluster.nodeConf.NodeIds(sp.Id())
+	require.Len(t, nodeIds, 3)
+	require.Eventually(t, func() bool {
+		return allNodesSubscribed(cluster, nodeIds, sp.Id())
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// With live node streams in background, writes and sync continue normally.
+	sdk.SetDeviceState(DeviceBackground, false)
+	require.Eventually(t, sdk.app.BackgroundNodePaused, 3*time.Second, 10*time.Millisecond)
+	updBefore := totalUpdates(cluster, nodeIds, sp.Id())
+	wmWrite(t, ctx, sp, 1)
+	require.Eventually(t, func() bool {
+		return totalUpdates(cluster, nodeIds, sp.Id()) > updBefore
+	}, 5*time.Second, 20*time.Millisecond, "live node stream in background must continue delivering updates")
+
+	// Once all node streams drop in background, subscribeLoop parks with zero node dials
+	// across multiple subscribeRamp intervals (200ms, 500ms, 1s).
+	for _, id := range nodeIds {
+		cluster.nodes[id].gate.setMode(deviceGateRefuse)
+		cluster.nodes[id].gate.dropActive()
+	}
+	require.Eventually(t, sdk.app.NeedsWakeFlush, 5*time.Second, 10*time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
+	refusedStart := totalRefusedDials(cluster, nodeIds)
+	time.Sleep(2200 * time.Millisecond)
+	assert.Equal(t, refusedStart, totalRefusedDials(cluster, nodeIds),
+		"parked background space must not dial sync nodes")
+
+	// Explicit tree fetch via treeRemoteGetter still dials while background-paused with no stream.
+	for _, id := range nodeIds {
+		cluster.nodes[id].gate.setMode(deviceGateUp)
+	}
+	h, err := sdk.app.GetSpace(ctx, sp.Id())
+	require.NoError(t, err)
+	reqCtx, reqCancel := context.WithTimeout(peer.CtxWithPeerId(ctx, peer.CtxResponsiblePeers), 5*time.Second)
+	defer reqCancel()
+	_, _ = h.Inner().TreeBuilder().BuildTree(reqCtx, "bafyreimissingtreebgfetch", objecttreebuilder.BuildTreeOpts{})
+	assert.Positive(t, totalTreeReqs(cluster, nodeIds),
+		"explicit tree fetch must still dial sync nodes while background-paused with no stream")
+
+	// Outbound write in background with no live connection dials sync nodes and wakes loops.
+	for _, id := range nodeIds {
+		cluster.nodes[id].gate.dropActive()
+	}
+	require.Eventually(t, sdk.app.NeedsWakeFlush, 5*time.Second, 10*time.Millisecond)
+	updBefore = totalUpdates(cluster, nodeIds, sp.Id())
+	subsBefore := snapshotSubs(cluster, nodeIds, sp.Id())
+	wmWrite(t, ctx, sp, 1)
+	require.Eventually(t, func() bool {
+		return totalUpdates(cluster, nodeIds, sp.Id()) > updBefore &&
+			allSubsIncreased(cluster, subsBefore, sp.Id())
+	}, 8*time.Second, 20*time.Millisecond,
+		"background write with no live connection must dial nodes and deliver update")
+}
+
+func TestSetDeviceState_BackgroundPushColdStartAndSilentPushWake(t *testing.T) {
+	t.Run("space loaded before grace expires", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		cluster := startDeviceTestCluster(t, 3)
+		for _, node := range cluster.nodes {
+			node.gate.setMode(deviceGateRefuse)
+		}
+		sdk, _ := cluster.openSDK(t, ctx, true)
+		sdk.setBackgroundGraceForTest(80 * time.Millisecond)
+
+		sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "PushColdBefore"})
+		require.NoError(t, err)
+		nodeIds := cluster.nodeConf.NodeIds(sp.Id())
+		require.Len(t, nodeIds, 3)
+
+		// First SetDeviceState is DeviceBackground(false) -> deviceNoAction.
+		sdk.SetDeviceState(DeviceBackground, false)
+		require.Eventually(t, sdk.app.BackgroundNodePaused, 3*time.Second, 10*time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
+
+		// Network comes up during the push without another SetDeviceState call:
+		// the single bounded reconnect pass connects and wakes parked loops.
+		for _, id := range nodeIds {
+			cluster.nodes[id].gate.setMode(deviceGateUp)
+		}
+		require.Eventually(t, func() bool {
+			return allNodesSubscribed(cluster, nodeIds, sp.Id()) &&
+				totalHeadSyncs(cluster, nodeIds, sp.Id()) > 0
+		}, 10*time.Second, 20*time.Millisecond,
+			"cold background push start must run one bounded reconnect pass and wake parked loops")
+	})
+
+	t.Run("space loaded after grace expires", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		cluster := startDeviceTestCluster(t, 3)
+		for _, node := range cluster.nodes {
+			node.gate.setMode(deviceGateRefuse)
+		}
+		sdk, _ := cluster.openSDK(t, ctx, true)
+		sdk.setBackgroundGraceForTest(60 * time.Millisecond)
+
+		sdk.SetDeviceState(DeviceBackground, false)
+		require.Eventually(t, sdk.app.BackgroundNodePaused, 3*time.Second, 10*time.Millisecond)
+
+		sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "PushColdAfter"})
+		require.NoError(t, err)
+		nodeIds := cluster.nodeConf.NodeIds(sp.Id())
+		require.Len(t, nodeIds, 3)
+
+		time.Sleep(150 * time.Millisecond)
+		for _, id := range nodeIds {
+			cluster.nodes[id].gate.setMode(deviceGateUp)
+		}
+		require.Eventually(t, func() bool {
+			return allNodesSubscribed(cluster, nodeIds, sp.Id()) &&
+				totalHeadSyncs(cluster, nodeIds, sp.Id()) > 0
+		}, 10*time.Second, 20*time.Millisecond,
+			"space loaded after cold background grace must trigger the single bounded reconnect pass")
+	})
+
+	t.Run("space loaded after socketsLost background with zero spaces", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		cluster := startDeviceTestCluster(t, 3)
+		for _, node := range cluster.nodes {
+			node.gate.setMode(deviceGateRefuse)
+		}
+		sdk, _ := cluster.openSDK(t, ctx, true)
+
+		sdk.SetDeviceState(DeviceBackground, true)
+		require.Eventually(t, func() bool {
+			return sdk.app.BackgroundNodePaused() && sdk.app.ReconnectIdleForTest()
+		}, 3*time.Second, 10*time.Millisecond)
+
+		sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "PushZeroSpacesSocketsLost"})
+		require.NoError(t, err)
+		nodeIds := cluster.nodeConf.NodeIds(sp.Id())
+		require.Len(t, nodeIds, 3)
+
+		time.Sleep(150 * time.Millisecond)
+		for _, id := range nodeIds {
+			cluster.nodes[id].gate.setMode(deviceGateUp)
+		}
+		require.Eventually(t, func() bool {
+			return allNodesSubscribed(cluster, nodeIds, sp.Id()) &&
+				totalHeadSyncs(cluster, nodeIds, sp.Id()) > 0
+		}, 10*time.Second, 20*time.Millisecond,
+			"space loaded after zero-space socketsLost background must still trigger one reconnect pass")
+	})
+}
+
+func TestSetDeviceState_ForegroundWakesParkedLoopsAndCloseWhileParked(t *testing.T) {
+	t.Run("foreground wakes parked loops while ReopenIroh is failing", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		cluster := startDeviceTestCluster(t, 3)
+		relaySrv := httptest.NewServer(relayserver.New())
+		t.Cleanup(relaySrv.Close)
+		pkarrSrv := httptest.NewServer(dnsserver.New())
+		t.Cleanup(pkarrSrv.Close)
+
+		probePC, err := net.ListenPacket("udp", ":0")
+		require.NoError(t, err)
+		port := probePC.LocalAddr().(*net.UDPAddr).Port
+		require.NoError(t, probePC.Close())
+
+		_, accPriv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		_, devPriv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+
+		sdk, _ := openWithProvider(t, ctx,
+			deviceP2PConfig(deviceP2POpts{
+				dataDir:  t.TempDir(),
+				nodeYAML: cluster.nodeYAML,
+				relayURL: relaySrv.URL,
+				pkarrURL: pkarrSrv.URL,
+				port:     port,
+				headless: true,
+			}),
+			&deviceSeedProvider{account: accPriv, device: devPriv})
+		sdk.setBackgroundGraceForTest(60 * time.Millisecond)
+
+		require.Eventually(t, sdk.app.IrohRunning, 15*time.Second, 20*time.Millisecond)
+		sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "FgNotBehindIroh"})
+		require.NoError(t, err)
+		nodeIds := cluster.nodeConf.NodeIds(sp.Id())
+		require.Len(t, nodeIds, 3)
+		require.Eventually(t, func() bool {
+			return allNodesSubscribed(cluster, nodeIds, sp.Id())
+		}, 10*time.Second, 20*time.Millisecond)
+
+		// Enter background while streams are live so EnsureBackgroundReconnect stays idle,
+		// then drop sync-node sockets so only parked subscribeLoops can recover on foreground.
+		sdk.SetDeviceState(DeviceBackground, false)
+		require.Eventually(t, func() bool {
+			return sdk.app.BackgroundNodePaused() && !sdk.app.IrohRunning()
+		}, 5*time.Second, 20*time.Millisecond)
+		require.True(t, sdk.app.ReconnectIdleForTest(), "reconnector must stay idle when streams were live at pause")
+
+		for _, id := range nodeIds {
+			cluster.nodes[id].gate.setMode(deviceGateRefuse)
+			cluster.nodes[id].gate.dropActive()
+		}
+		require.Eventually(t, sdk.app.NeedsWakeFlush, 5*time.Second, 10*time.Millisecond)
+		require.True(t, sdk.app.ReconnectIdleForTest())
+
+		// Occupy the pinned UDP port so ReopenIroh fails and retries in p2pLoop.
+		blocker, err := net.ListenPacket("udp", fmt.Sprintf(":%d", port))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = blocker.Close() })
+
+		subsBefore := snapshotSubs(cluster, nodeIds, sp.Id())
+		for _, id := range nodeIds {
+			cluster.nodes[id].gate.setMode(deviceGateUp)
+		}
+
+		// Foreground must wake parked node loops immediately even while ReopenIroh stays down.
+		sdk.SetDeviceState(DeviceForeground, false)
+		assert.False(t, sdk.app.BackgroundNodePaused())
+		require.Eventually(t, func() bool {
+			return allSubsIncreased(cluster, subsBefore, sp.Id())
+		}, 5*time.Second, 20*time.Millisecond,
+			"foreground must wake parked sync-node loops without waiting for ReopenIroh")
+		assert.False(t, sdk.app.IrohRunning(), "iroh reopen should still be blocked on occupied UDP port")
+
+		require.NoError(t, blocker.Close())
+		require.Eventually(t, sdk.app.IrohRunning, 10*time.Second, 20*time.Millisecond,
+			"iroh should reopen on retry once UDP port is free")
+	})
+
+	t.Run("socketsLost on background then foreground within 3s wakes parked loops", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		cluster := startDeviceTestCluster(t, 3)
+		sdk, _ := cluster.openSDK(t, ctx, true)
+		sdk.app.SetReconnectRampForTest([]time.Duration{10 * time.Millisecond}, 2)
+		clock := newFakeWallClock(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC))
+		sdk.setWallClockForTest(clock.Now)
+
+		sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "FastReturn"})
+		require.NoError(t, err)
+		nodeIds := cluster.nodeConf.NodeIds(sp.Id())
+		require.Len(t, nodeIds, 3)
+		require.Eventually(t, func() bool {
+			return allNodesSubscribed(cluster, nodeIds, sp.Id())
+		}, 10*time.Second, 20*time.Millisecond)
+
+		// Cut sockets and enter background with socketsLost=true (pauseImmediate), then wait
+		// until the bounded reconnect pass finishes so only parked subscribeLoops remain.
+		for _, id := range nodeIds {
+			cluster.nodes[id].gate.setMode(deviceGateRefuse)
+			cluster.nodes[id].gate.dropActive()
+		}
+		sdk.SetDeviceState(DeviceBackground, true)
+		require.Eventually(t, func() bool {
+			return sdk.app.BackgroundNodePaused() && sdk.app.ReconnectIdleForTest()
+		}, 3*time.Second, 10*time.Millisecond)
+
+		// Return within < 3s (deviceNoAction in updateLocked); parked loops must still wake.
+		subsBefore := snapshotSubs(cluster, nodeIds, sp.Id())
+		for _, id := range nodeIds {
+			cluster.nodes[id].gate.setMode(deviceGateUp)
+		}
+		clock.Advance(500 * time.Millisecond)
+		sdk.SetDeviceState(DeviceForeground, false)
+		assert.False(t, sdk.app.BackgroundNodePaused())
+		require.True(t, sdk.app.ReconnectIdleForTest(), "fast return (< 3s) returns deviceNoAction without waking reconnector")
+		require.Eventually(t, func() bool {
+			return allSubsIncreased(cluster, subsBefore, sp.Id())
+		}, 5*time.Second, 20*time.Millisecond,
+			"fast foreground return after socketsLost background must wake parked loops")
+	})
+
+	t.Run("coalesced foreground then background re-engages background node pause", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		cluster := startDeviceTestCluster(t, 3)
+		sdk, _ := cluster.openSDK(t, ctx, true)
+		sdk.setBackgroundGraceForTest(60 * time.Millisecond)
+
+		sdk.SetDeviceState(DeviceBackground, true)
+		require.Eventually(t, sdk.app.BackgroundNodePaused, 3*time.Second, 10*time.Millisecond)
+
+		// Rapid foreground then background can coalesce before p2pLoop observes foreground;
+		// p2pLoop must still re-engage background node pause for the new background session.
+		sdk.SetDeviceState(DeviceForeground, false)
+		sdk.SetDeviceState(DeviceBackground, false)
+		require.Eventually(t, sdk.app.BackgroundNodePaused, 3*time.Second, 10*time.Millisecond,
+			"coalesced foreground-then-background transition must re-engage background node pause")
+	})
+
+	t.Run("close while parked leaves no goroutine", func(t *testing.T) {
+		before := goroutineIds()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		dir := t.TempDir()
+		off := false
+		cfg := config.Config{
+			Storage:  config.Storage{DataDir: dir, Topology: config.StorageShared},
+			Network:  config.Network{NodeConfYAML: deadNodeConfYAML(t)},
+			P2P:      config.P2P{Enabled: &off},
+			Headless: true,
+		}
+		_, accPriv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		_, devPriv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		sdk, closeSDK := openWithProvider(t, ctx, cfg, &deviceSeedProvider{account: accPriv, device: devPriv})
+
+		for i := range 3 {
+			_, err = sdk.Spaces().Create(ctx, space.CreateRequest{Name: fmt.Sprintf("Parked-%d", i)})
+			require.NoError(t, err)
+		}
+		sdk.SetDeviceState(DeviceBackground, true)
+		require.Eventually(t, sdk.app.BackgroundNodePaused, 3*time.Second, 10*time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
+
+		require.NoError(t, recvBefore(t, goErr(closeSDK), closeBound, "Close while parked"))
+		var left []string
+		if !assert.Eventually(t, func() bool {
+			left = goroutinesSince(before, "github.com/anyproto/any-sync")
+			return len(left) == 0
+		}, 15*time.Second, 100*time.Millisecond) {
+			t.Logf("goroutines left after Close while parked:\n%s", strings.Join(left, "\n\n"))
+		}
+	})
 }

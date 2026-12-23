@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/app"
@@ -41,10 +42,14 @@ type peerManagerProvider struct {
 
 	// managers holds the live space managers so a newly connected
 	// global peer can be asked for pushes right away (wakeGlobalAsks).
-	managersMu   sync.Mutex
-	managers     map[*spacePeerManager]struct{}
-	directMu     sync.Mutex
-	lastDirectAt map[string]time.Time
+	managersMu         sync.Mutex
+	managers           map[*spacePeerManager]struct{}
+	directMu           sync.Mutex
+	lastDirectAt       map[string]time.Time
+	bgMu               sync.Mutex
+	bgWake             chan struct{}
+	bgPaused           atomic.Bool
+	pendingBgReconnect bool
 }
 
 // localPeerSource is the slice of p2p.PeerStore the peer manager needs;
@@ -76,6 +81,7 @@ func newPeerManagerProvider(localOnly *localOnlySpaces, localPeers localPeerSour
 		globalFanout: globalFanout,
 		managers:     map[*spacePeerManager]struct{}{},
 		lastDirectAt: map[string]time.Time{},
+		bgWake:       make(chan struct{}),
 	}
 }
 
@@ -143,6 +149,88 @@ func (p *peerManagerProvider) clearDirectPeerUsed(spaceId string) {
 	p.directMu.Lock()
 	delete(p.lastDirectAt, spaceId)
 	p.directMu.Unlock()
+}
+
+func (p *peerManagerProvider) setBackgroundPaused(paused bool) {
+	if p == nil {
+		return
+	}
+	p.bgMu.Lock()
+	was := p.bgPaused.Swap(paused)
+	if !paused {
+		p.pendingBgReconnect = false
+		if was && p.bgWake != nil {
+			close(p.bgWake)
+			p.bgWake = make(chan struct{})
+		}
+	}
+	p.bgMu.Unlock()
+}
+
+func (p *peerManagerProvider) backgroundPaused() bool {
+	return p != nil && p.bgPaused.Load()
+}
+
+func (p *peerManagerProvider) backgroundPauseWait() (bool, <-chan struct{}) {
+	if p == nil || !p.bgPaused.Load() {
+		return false, nil
+	}
+	p.bgMu.Lock()
+	defer p.bgMu.Unlock()
+	if !p.bgPaused.Load() {
+		return false, nil
+	}
+	if p.bgWake == nil {
+		p.bgWake = make(chan struct{})
+	}
+	return true, p.bgWake
+}
+
+func (p *peerManagerProvider) wakeBackgroundLoops() {
+	if p == nil || !p.bgPaused.Load() {
+		return
+	}
+	p.bgMu.Lock()
+	if p.bgWake != nil {
+		close(p.bgWake)
+		p.bgWake = make(chan struct{})
+	}
+	p.bgMu.Unlock()
+}
+
+func (p *peerManagerProvider) armPendingBgReconnectIfPaused() bool {
+	if p == nil {
+		return false
+	}
+	p.bgMu.Lock()
+	defer p.bgMu.Unlock()
+	if !p.bgPaused.Load() {
+		return false
+	}
+	p.pendingBgReconnect = true
+	return true
+}
+
+func (p *peerManagerProvider) clearPendingBgReconnect() {
+	if p == nil {
+		return
+	}
+	p.bgMu.Lock()
+	p.pendingBgReconnect = false
+	p.bgMu.Unlock()
+}
+
+func (p *peerManagerProvider) consumePendingBgReconnect() bool {
+	if p == nil {
+		return false
+	}
+	p.bgMu.Lock()
+	defer p.bgMu.Unlock()
+	if !p.pendingBgReconnect {
+		return false
+	}
+	p.pendingBgReconnect = false
+	return true
 }
 
 func (p *peerManagerProvider) Init(_ *app.App) error { return nil }
@@ -251,13 +339,14 @@ type spacePeerManager struct {
 	globalAskMode  globalAskMode
 	globalAskWake  chan struct{}
 	globalAskDone  chan struct{}
-	coalesced        map[string]drpc.Message
-	coalesceOrder    []string
-	coalesceSeq      int
-	coalesceTimer    *time.Timer
+	coalesced      map[string]drpc.Message
+	coalesceOrder  []string
+	coalesceSeq    int
+	coalesceTimer  *time.Timer
 
-	runCtx    context.Context
-	runCancel context.CancelFunc
+	runCtx        context.Context
+	runCancel     context.CancelFunc
+	subscribeDone chan struct{}
 
 	strikesMu   sync.Mutex
 	dialStrikes map[string]int
@@ -306,6 +395,7 @@ func (m *spacePeerManager) Init(a *app.App) error {
 // per-space app starts the subscribe loop on Start and tears it down
 // on Close.
 func (m *spacePeerManager) Run(_ context.Context) error {
+	m.subscribeDone = make(chan struct{})
 	go m.subscribeLoop()
 	if m.globalPeers != nil {
 		m.globalAskDone = make(chan struct{})
@@ -317,6 +407,9 @@ func (m *spacePeerManager) Run(_ context.Context) error {
 func (m *spacePeerManager) Close(_ context.Context) error {
 	if m.runCancel != nil {
 		m.runCancel()
+	}
+	if m.subscribeDone != nil {
+		<-m.subscribeDone
 	}
 	if m.globalAskDone != nil {
 		<-m.globalAskDone
@@ -408,17 +501,54 @@ const (
 // subscribeRefresh. KeepAlive failures are silently swallowed; the loop
 // keeps trying.
 func (m *spacePeerManager) subscribeLoop() {
-	m.broadcastSubscribe()
+	if m.subscribeDone != nil {
+		defer close(m.subscribeDone)
+	}
+	if !m.shouldParkSubscribe() {
+		m.broadcastSubscribe()
+	}
 
 	for i := 0; ; i++ {
+		if m.parkSubscribeIfPaused() {
+			if m.runCtx.Err() != nil {
+				return
+			}
+			i = max(i, len(subscribeRamp))
+			if !m.shouldParkSubscribe() {
+				m.broadcastSubscribe()
+			}
+			continue
+		}
 		d := nextSubscribeDelay(i, subscribeRamp, m.hasNodeStream())
 		select {
 		case <-m.runCtx.Done():
 			return
 		case <-time.After(d):
 		}
-		m.broadcastSubscribe()
+		if !m.shouldParkSubscribe() {
+			m.broadcastSubscribe()
+		}
 	}
+}
+
+func (m *spacePeerManager) backgroundNodePaused() bool {
+	return m.provider.backgroundPaused()
+}
+
+func (m *spacePeerManager) shouldParkSubscribe() bool {
+	return m.backgroundNodePaused() && !m.hasNodeStream()
+}
+
+func (m *spacePeerManager) parkSubscribeIfPaused() bool {
+	paused, wake := m.provider.backgroundPauseWait()
+	if !paused || m.hasNodeStream() {
+		return false
+	}
+	select {
+	case <-m.runCtx.Done():
+	case <-wake:
+	}
+	return true
 }
 
 // nextSubscribeDelay picks the wait before the next Subscribe broadcast.
@@ -489,11 +619,17 @@ func (m *spacePeerManager) GetResponsiblePeers(ctx context.Context) ([]peer.Peer
 		nodeErr error
 	)
 	if nodeIds := m.nodeConf.NodeIds(m.spaceId); len(nodeIds) > 0 {
-		p, err := m.pool.GetOneOf(ctx, nodeIds)
-		if err != nil {
-			nodeErr = err
+		if m.backgroundNodePaused() && isPeriodicSyncCall(ctx) {
+			if p := m.pickLiveNodePeer(ctx, nodeIds); p != nil {
+				peers = append(peers, p)
+			}
 		} else {
-			peers = append(peers, p)
+			p, err := m.pool.GetOneOf(ctx, nodeIds)
+			if err != nil {
+				nodeErr = err
+			} else {
+				peers = append(peers, p)
+			}
 		}
 	}
 	local := m.getLocalPeers(ctx)
@@ -639,6 +775,28 @@ func (m *spacePeerManager) GetNodePeers(ctx context.Context) ([]peer.Peer, error
 		peers = append(peers, p)
 	}
 	return peers, nil
+}
+
+func (m *spacePeerManager) pickLiveNodePeers(ctx context.Context) []peer.Peer {
+	nodeIds := m.nodeConf.NodeIds(m.spaceId)
+	peers := make([]peer.Peer, 0, len(nodeIds))
+	for _, id := range nodeIds {
+		p, err := p2p.PickLive(ctx, m.pool, id)
+		if err != nil {
+			continue
+		}
+		peers = append(peers, p)
+	}
+	return peers
+}
+
+func (m *spacePeerManager) pickLiveNodePeer(ctx context.Context, nodeIds []string) peer.Peer {
+	for _, id := range nodeIds {
+		if p, err := p2p.PickLive(ctx, m.pool, id); err == nil {
+			return p
+		}
+	}
+	return nil
 }
 
 // BroadcastMessage queues msg for delivery to every node peer in this
@@ -1082,6 +1240,9 @@ func (m *spacePeerManager) KeepAlive(ctx context.Context) {
 	}
 	msg := &spacesyncproto.ObjectSyncMessage{Payload: m.subscribeMsgRaw}
 	_ = m.streamPool.Send(m.runCtx, msg, func(ctx context.Context) ([]peer.Peer, error) {
+		if m.backgroundNodePaused() {
+			return m.pickLiveNodePeers(ctx), nil
+		}
 		return m.GetNodePeers(ctx)
 	})
 	m.noteNodeState()
@@ -1206,5 +1367,14 @@ func (m *spacePeerManager) sendGlobal(ctx context.Context, payload []byte, targe
 		return slices.DeleteFunc(peers, func(p peer.Peer) bool {
 			return slices.Contains(local, p.Id())
 		}), nil
+	})
+}
+
+func isPeriodicSyncCall(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	return slices.ContainsFunc(logger.CtxGetFields(ctx), func(f zap.Field) bool {
+		return f.Key == "rootOp" && f.String == "periodicCall"
 	})
 }

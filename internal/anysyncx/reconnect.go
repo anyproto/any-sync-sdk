@@ -34,15 +34,19 @@ type reconnector struct {
 	streamDrainTimeout time.Duration
 	rescanInterval     time.Duration
 
-	flushMu    sync.Mutex
-	mu         sync.Mutex
-	minGen     uint64
-	wakeSeq    uint64
-	flushing   bool
-	passCancel context.CancelFunc
-	closed     bool
-	started    bool
-	joinOnce   sync.Once
+	flushMu          sync.Mutex
+	mu               sync.Mutex
+	minGen           uint64
+	wakeSeq          uint64
+	handledSeq       uint64
+	flushing         bool
+	passScanning     bool
+	rescanNeeded     bool
+	lastPassHadNodes bool
+	passCancel       context.CancelFunc
+	closed           bool
+	started          bool
+	joinOnce         sync.Once
 }
 
 func newReconnector(a *App) *reconnector {
@@ -142,9 +146,35 @@ func (r *reconnector) wakeReconnect() {
 	_ = r.wake.TryAdd(struct{}{})
 }
 
+func (r *reconnector) wakeReconnectIfIdle(skipIfHadNodes bool) {
+	r.mu.Lock()
+	if r.closed || r.flushing || r.wakeSeq > r.handledSeq {
+		r.mu.Unlock()
+		return
+	}
+	if r.passScanning {
+		r.rescanNeeded = true
+		r.mu.Unlock()
+		return
+	}
+	if skipIfHadNodes && r.lastPassHadNodes {
+		r.mu.Unlock()
+		return
+	}
+	r.minGen = r.app.stream.currentFlushGen()
+	r.wakeSeq++
+	r.mu.Unlock()
+	_ = r.wake.TryAdd(struct{}{})
+}
+
+func (r *reconnector) isIdle() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.flushing && r.passCancel == nil && r.wakeSeq <= r.handledSeq
+}
+
 func (r *reconnector) loop() {
 	defer r.joinOnce.Do(func() { close(r.done) })
-	var handledSeq uint64
 	for {
 		if _, err := r.wake.WaitOne(r.ctx); err != nil {
 			return
@@ -154,13 +184,16 @@ func (r *reconnector) loop() {
 			r.mu.Unlock()
 			return
 		}
-		if r.flushing || r.wakeSeq <= handledSeq {
+		if r.flushing || r.wakeSeq <= r.handledSeq {
 			r.mu.Unlock()
 			continue
 		}
 		seq := r.wakeSeq
 		gen := r.minGen
-		handledSeq = seq
+		r.handledSeq = seq
+		r.passScanning = true
+		r.rescanNeeded = false
+		r.lastPassHadNodes = false
 		passCtx, passCancel := context.WithCancel(r.ctx)
 		r.passCancel = passCancel
 		r.mu.Unlock()
@@ -169,6 +202,7 @@ func (r *reconnector) loop() {
 		passCancel()
 
 		r.mu.Lock()
+		r.passScanning = false
 		if r.wakeSeq == seq {
 			r.passCancel = nil
 		}
@@ -182,11 +216,13 @@ func (r *reconnector) runPass(passCtx context.Context, gen uint64) {
 	started := make(map[string]struct{})
 	nodeDone := make(chan struct{}, 1)
 	var (
-		active atomic.Int32
-		wg     sync.WaitGroup
+		active   atomic.Int32
+		wg       sync.WaitGroup
+		hadNodes bool
 	)
 	spawnMissing := func() {
 		for _, nodeId := range r.app.targetSyncNodes() {
+			hadNodes = true
 			if _, ok := started[nodeId]; ok {
 				continue
 			}
@@ -216,6 +252,15 @@ func (r *reconnector) runPass(passCtx context.Context, gen uint64) {
 	for passCtx.Err() == nil {
 		spawnMissing()
 		if active.Load() == 0 {
+			r.mu.Lock()
+			if r.rescanNeeded {
+				r.rescanNeeded = false
+				r.mu.Unlock()
+				continue
+			}
+			r.passScanning = false
+			r.lastPassHadNodes = hadNodes
+			r.mu.Unlock()
 			break
 		}
 		select {
@@ -224,11 +269,20 @@ func (r *reconnector) runPass(passCtx context.Context, gen uint64) {
 		case <-ticker.C:
 		}
 	}
+	if passCtx.Err() != nil {
+		r.mu.Lock()
+		r.passScanning = false
+		r.lastPassHadNodes = hadNodes
+		r.mu.Unlock()
+	}
 	wg.Wait()
 }
 
 func (r *reconnector) reconnectNode(passCtx context.Context, nodeId string, gen uint64) {
-	for attempt := 0; attempt < r.maxAttempts; attempt++ {
+	r.mu.Lock()
+	maxAttempts := r.maxAttempts
+	r.mu.Unlock()
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if passCtx.Err() != nil || r.app.hasLiveNodeStream(nodeId, gen) {
 			return
 		}
@@ -269,6 +323,8 @@ func (r *reconnector) openNodeStreamOnce(passCtx context.Context, nodeId string,
 }
 
 func (r *reconnector) retryDelay(index int) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if index >= 0 && index < len(r.ramp) {
 		return r.ramp[index]
 	}
@@ -285,7 +341,9 @@ func (a *App) FlushAndReconnect() {
 	if a == nil || a.reconnect == nil {
 		return
 	}
+	a.peerManagers.clearPendingBgReconnect()
 	a.reconnect.flushAndReconnect()
+	a.ArmBackgroundReconnectIfNoSpaces()
 }
 
 // WakeReconnect wakes the background worker to open missing sync-node
@@ -294,7 +352,9 @@ func (a *App) WakeReconnect() {
 	if a == nil || a.reconnect == nil {
 		return
 	}
+	a.peerManagers.clearPendingBgReconnect()
 	a.reconnect.wakeReconnect()
+	a.ArmBackgroundReconnectIfNoSpaces()
 }
 
 // CancelReconnect cancels any in-flight stream drain or reconnect pass
@@ -451,6 +511,129 @@ func (a *App) spacesForNode(nodeId string) []string {
 		}
 	}
 	return out
+}
+
+// SetBackgroundNodePaused pauses or resumes background sync-node
+// subscription retries and periodic head-sync node dials.
+func (a *App) SetBackgroundNodePaused(paused bool) {
+	if a == nil || a.peerManagers == nil {
+		return
+	}
+	a.peerManagers.setBackgroundPaused(paused)
+}
+
+// BackgroundNodePaused reports whether background pause is active for
+// sync-node subscription retries and periodic head-sync / KeepAlive
+// node lookups.
+func (a *App) BackgroundNodePaused() bool {
+	return a != nil && a.peerManagers != nil && a.peerManagers.backgroundPaused()
+}
+
+// WakeBackgroundNodeLoops wakes parked space subscription loops after a
+// sync-node stream opens in the background.
+func (a *App) WakeBackgroundNodeLoops() {
+	if a == nil || a.peerManagers == nil {
+		return
+	}
+	a.peerManagers.wakeBackgroundLoops()
+}
+
+// EnsureBackgroundReconnect triggers one bounded reconnect pass when
+// background pause activates with no sync-node stream up and no
+// reconnect pass ran on entry.
+func (a *App) EnsureBackgroundReconnect() {
+	if a == nil || a.reconnect == nil || a.peerManagers == nil {
+		return
+	}
+	if !a.peerManagers.armPendingBgReconnectIfPaused() {
+		return
+	}
+	if len(a.targetSyncNodes()) == 0 {
+		return
+	}
+	if !a.peerManagers.consumePendingBgReconnect() {
+		return
+	}
+	if !a.hasAnyLiveNodeStream() {
+		a.reconnect.wakeReconnectIfIdle(false)
+	}
+}
+
+// ArmBackgroundReconnectIfNoSpaces arms a deferred background reconnect
+// pass when background pause is active and no syncable space has been
+// covered by a reconnect pass yet.
+func (a *App) ArmBackgroundReconnectIfNoSpaces() {
+	if a == nil || a.reconnect == nil || a.peerManagers == nil || !a.peerManagers.backgroundPaused() {
+		return
+	}
+	if len(a.targetSyncNodes()) > 0 {
+		if !a.hasAnyLiveNodeStream() {
+			a.reconnect.wakeReconnectIfIdle(true)
+		}
+		return
+	}
+	if !a.peerManagers.armPendingBgReconnectIfPaused() {
+		return
+	}
+	if len(a.targetSyncNodes()) == 0 {
+		return
+	}
+	if !a.peerManagers.consumePendingBgReconnect() {
+		return
+	}
+	if !a.hasAnyLiveNodeStream() {
+		a.reconnect.wakeReconnectIfIdle(true)
+	}
+}
+
+// SetReconnectRampForTest overrides the reconnect retry schedule for tests.
+func (a *App) SetReconnectRampForTest(ramp []time.Duration, maxAttempts int) {
+	if a == nil || a.reconnect == nil {
+		return
+	}
+	a.reconnect.mu.Lock()
+	a.reconnect.ramp = slices.Clone(ramp)
+	a.reconnect.maxAttempts = maxAttempts
+	a.reconnect.mu.Unlock()
+}
+
+// ReconnectIdleForTest reports whether the reconnect worker has no active
+// or queued pass.
+func (a *App) ReconnectIdleForTest() bool {
+	return a == nil || a.reconnect == nil || a.reconnect.isIdle()
+}
+
+func (a *App) noteBackgroundSpaceLoaded(spaceId string) {
+	if a == nil || a.IsLocalOnly(spaceId) || a.peerManagers == nil {
+		return
+	}
+	if a.peerManagers.consumePendingBgReconnect() {
+		a.EnsureBackgroundReconnect()
+	}
+}
+
+func (a *App) hasAnyLiveNodeStream() bool {
+	if a == nil || a.streamPool == nil {
+		return false
+	}
+	var minGen uint64
+	if a.stream != nil {
+		minGen = a.stream.currentFlushGen()
+	}
+	return slices.ContainsFunc(a.streamPool.Streams(nodeStreamTag), func(st drpc.Stream) bool {
+		if st.Context().Err() != nil {
+			return false
+		}
+		if cs, ok := st.(*connStream); ok {
+			if cs.gen < minGen {
+				return false
+			}
+			if cs.peer != nil && !a.isUsablePeer(cs.peer) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func allStreamsDrained(cur, stale []drpc.Stream) bool {

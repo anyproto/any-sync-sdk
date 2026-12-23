@@ -643,8 +643,12 @@ func (h *streamHandler) waitForLiveNodeStream(ctx context.Context, peerId string
 	if h.hasLiveSyncNodeStream(peerId, minGen) {
 		return true
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer cancel()
+	waitCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+	}
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -720,7 +724,13 @@ func (h *streamHandler) ensureNodeStream(ctx context.Context, p peer.Peer, minGe
 		if existing.failed || !existing.fromPool {
 			return h.hasLiveSyncNodeStream(peerId, minGen)
 		}
-		return h.waitForLiveNodeStream(ctx, peerId, p, minGen)
+		waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if h.waitForLiveNodeStream(waitCtx, peerId, p, minGen) {
+			h.wakeBackgroundNodeLoops()
+			return true
+		}
+		return false
 	}
 	if h.nodeOpening == nil {
 		h.nodeOpening = make(map[string]*nodeOpenSlot)
@@ -755,6 +765,9 @@ func (h *streamHandler) ensureNodeStream(ctx context.Context, p peer.Peer, minGe
 	}
 	close(slot.done)
 	h.nodeOpenMu.Unlock()
+	if err == nil {
+		h.wakeBackgroundNodeLoops()
+	}
 	return err == nil && h.hasLiveSyncNodeStream(peerId, minGen)
 }
 
@@ -830,6 +843,7 @@ func (h *streamHandler) OpenStream(ctx context.Context, p peer.Peer) (stream drp
 		if openErr != nil {
 			return nil, nil, 0, openErr
 		}
+		h.waitAndWakeNodeLoops(peerId, p, curGen)
 		return opened.stream, opened.tags, opened.queueSize, nil
 	}
 }
@@ -1111,6 +1125,34 @@ func (h *streamHandler) HandleMessage(ctx context.Context, peerId string, msg dr
 }
 
 func (h *streamHandler) NewReadMessage() drpc.Message { return &objectmessages.HeadUpdate{} }
+
+func (h *streamHandler) wakeBackgroundNodeLoops() {
+	if app := h.syncHandler.app.Load(); app != nil {
+		app.WakeBackgroundNodeLoops()
+	}
+}
+
+func (h *streamHandler) waitAndWakeNodeLoops(peerId string, p peer.Peer, minGen uint64) {
+	if h.syncHandler.app.Load() == nil {
+		return
+	}
+	h.stopMu.Lock()
+	if h.stopped {
+		h.stopMu.Unlock()
+		return
+	}
+	baseCtx := h.baseContext()
+	h.resyncWG.Add(1)
+	h.stopMu.Unlock()
+	go func() {
+		defer h.resyncWG.Done()
+		waitCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+		defer cancel()
+		if h.waitForLiveNodeStream(waitCtx, peerId, p, minGen) {
+			h.wakeBackgroundNodeLoops()
+		}
+	}()
+}
 
 // connStream binds a streampool stream to its flush generation and, for
 // outbound streams, its peer and drpc connection so teardown cancels and

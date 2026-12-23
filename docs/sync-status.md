@@ -3,7 +3,8 @@
 The SDK turns any-sync's per-tree status hooks into a per-space rollup
 and per-object state, consumed in-process by middleware. There is no
 transport: middleware picks the cadence and projects events to its
-clients.
+clients. Status lives in memory: after a start it rebuilds from hooks and
+diff rounds.
 
 Three read shapes:
 
@@ -30,14 +31,14 @@ type SyncStatusAPI interface {
 
 type SpaceSyncStatus struct {
     SpaceId      string
-    State        SyncState
-    Synced       int       // Total minus trees currently Syncing
+    LastSyncedAt time.Time // latest acknowledged apply or zero-diff round
+    Synced       int       // Total minus trees in Syncing
     Total        int       // regular objects known locally
     NetworkPeers int       // responsible sync nodes with a live connection
     LocalPeers   int       // LAN peers sharing the space, live
     GlobalPeers  int       // internet-wide peers sharing the space, live
+    State        SyncState
     P2P          P2PState  // LocalPeers + GlobalPeers summarized
-    LastSyncedAt time.Time // latest acknowledged apply
 }
 
 type ObjectSyncStatus struct {
@@ -47,13 +48,14 @@ type ObjectSyncStatus struct {
 }
 ```
 
-`SyncState` declares `Unknown`, `Offline`, `Syncing`, `Synced`, `Error`;
-the rollup produces all five (see Rollup). The peer counts and `P2P` say
-who is connected.
+`SyncState` declares `Unknown`, `Offline`, `Syncing`, `Synced`, `Error`,
+`PlanRequired`; the rollup produces all six (see Rollup). The peer counts
+and `P2P` say who is connected.
 
-`P2PState`: `NotPossible` (p2p disabled, or no usable interface),
-`NotConnected`, `Connected` (a live LAN or global peer),
-`Restricted` (OS denies local-network access).
+`P2PState`: `NotPossible` (p2p disabled, no usable interface, or local
+discovery switched off with no LAN peer known and no global layer),
+`NotConnected`, `Connected` (a live LAN or global peer), `Restricted` (OS
+denies local-network access), `Unknown` (no source wired).
 
 Callbacks run synchronously on the dispatching goroutine, like
 `Members().Subscribe` and `Service.Subscribe`. Keep them small or hand
@@ -79,35 +81,53 @@ HeadsApply   (senderId, treeId, heads, allAdded) // post-apply
   `HeadsApply(allAdded=true)` for its heads, so a tree that only ever
   arrives by push still reaches `Synced`.
 - A diff round against a responsible peer that reports zero new and
-  zero changed trees marks every tracked tree `Synced` and anchors the
-  space-level sync time. Trees in local storage that the tracker has
-  never seen then read as `Synced` too.
+  zero changed trees marks every tracked tree `Synced`, except those that
+  changed after the comparison finished, and anchors the space-level sync
+  time. Trees in local storage that the tracker has never seen then read
+  as `Synced` too. In a round with a peer that refuses this account's
+  writes, withheld local trees count as changed, and a round that skipped
+  the comparison marks nothing.
 
-**Responsible senders** are the space's sync nodes plus connected
-direct peers (LAN and global), so a space synced purely peer-to-peer
-still reaches `Synced`.
+**Responsible senders** are the space's sync nodes plus the direct peers
+(LAN and global) that share the space, so a space synced purely
+peer-to-peer still reaches `Synced`.
 
 **Excluded trees** — the ACL tree, the settings tree and the
-`spaceIndex` object never count toward the rollup.
+`spaceIndex` object never count as pending. The `spaceIndex` row is still
+part of `Total`.
 
 ## Rollup
 
 - `Total` = rows in the per-space `objects` collection
-  (`spaceobjects.Store.RegularObjectCount`).
+  (`spaceobjects.Store.RegularObjectCount`); 0 while the space is not
+  loaded.
 - `Synced` = `Total − pending`, clamped at 0. A tree with no hook
   history counts as synced.
-- `State`, first match wins: the network refuses this client's protocol
-  version (nodeconf reports the handshake turned it away; a network that
-  merely needs an update still syncs) → `Error`; no responsible node and no
-  direct peer connected → `Offline`; any pending tree → `Syncing`; a
-  responsible sender confirmed heads in this run (`LastSyncedAt` set) →
-  `Synced`; else `Unknown`. A space synced over the LAN alone is never
-  `Offline`: its peers count. A device that reached nobody never reads
-  `Synced`, whatever it holds.
+- `State` of a tracked space, first match wins:
+  1. the network refuses this client's protocol version (nodeconf reports
+     the handshake turned it away; a network that merely needs an update
+     still syncs) → `Error`;
+  2. no responsible node and no direct peer connected → `Offline`;
+  3. network writes to the space need a sync grant the account lacks →
+     `PlanRequired`. A space the account only reads, as a Reader or a
+     guest, needs no grant;
+  4. any pending tree → `Syncing`;
+  5. a responsible sender confirmed the space's heads in this run
+     (`LastSyncedAt` set) → `Synced`;
+  6. else `Unknown`.
 
-`Object(id)` returns the tree's tracked state; for an untracked id,
-`Synced` if it is a non-deleted tree in local storage and a zero-diff
-round has been seen, otherwise `Unknown`.
+A space synced over the LAN alone is not `Offline`: its peers count. A
+device that reached nobody never reads `Synced`, whatever it holds. A
+space with no tracker reads `Unknown` with its peer presence filled in.
+
+Trees a diff round finds missing on this device are not counted: until
+pulled and applied they are in neither `Total` nor pending, so during a
+first download a space can read `Synced` before all of it is here.
+
+`Object(id)` returns the tree's tracked state. An untracked id reads
+`Synced` if the loaded space stores its content (a non-deleted tree that
+is not a selective-sync stub) and a zero-diff round has been seen,
+otherwise `Unknown`.
 
 ## Components
 
@@ -116,24 +136,29 @@ round has been seen, otherwise `Unknown`.
 - **Service** (per account; built in `anysyncx.New`, exposed as
   `App.SyncStatus()`). Owns one `Tracker` per space (lazy, `For`), the
   account-wide subscriber registry, and the wired sources: node ids,
-  direct-peer ids, `Total`, peer counts, `P2P` state.
+  direct-peer ids, `Total`, local-tree lookup, peer counts, `P2P` state,
+  network compatibility, sync grant.
 - **Tracker** (per space). Per-tree state machine and per-object
   subscriber registry.
-- **Rollup loop.** Every tracker update, peer-store change and
-  discovery-possibility change marks the space dirty; a new tracker is
+- **Rollup loop.** A tracker state change, peer-store change,
+  discovery-possibility change, sync-grant change and change of the
+  account's own role mark the affected spaces dirty; a new tracker is
   dirty at creation so the space's first rollup goes out to the
   subscribers present at that tick. A 1s tick drains the dirty set,
-  recomputes each rollup, and dispatches when it differs from the last
-  emitted one (`LastSyncedAt` alone does not trigger an event). Only
-  tracked spaces are recorded and emitted; a dirty id with no tracker
-  leaves nothing behind. A peer-store change is one source's space set
-  changing. Offloading a space forgets its tracker and rollup.
-- **Presence re-read.** Presence (peer counts, `P2P`, compatibility)
-  also moves with no tracker update. These arm a re-read:
+  recomputes each rollup, records it, and dispatches when it differs from
+  the one recorded before (`LastSyncedAt` alone does not trigger an
+  event). Rollups are recorded with or without a subscriber, so a late
+  subscriber gets the next change, not the current state. Only tracked
+  spaces are recorded and emitted; a dirty id with no tracker leaves
+  nothing behind. A peer-store change is one source's space set changing.
+  Offloading a space forgets its tracker and rollup.
+- **Presence re-read.** Presence (peer counts, `P2P`, compatibility, sync
+  grant) also moves with no tracker update. These arm a re-read:
   - a pool connection to a tree node or a direct peer opening or
     closing (any-sync's peer observer);
   - a new nodeconf configuration;
   - a global peer leaving the disabled tier;
+  - a change of the sync grant or of the account's own role in a space;
   - a compatibility verdict that differs from the last tick's (it has
     no hook, so each tick reads it);
   - a rollup recorded for the first time or with its presence moved,
@@ -160,10 +185,3 @@ round has been seen, otherwise `Unknown`.
 | Projection to wire (proto / JSON)     |     | ✓          |
 | Replay to fresh client sessions       |     | ✓          |
 | Cross-feature counters (files, etc.)  |     | ✓          |
-
-## Not covered
-
-- File / storage counters.
-- "Missing ids" diff from headsync.
-- Persistence of status across restarts: state rebuilds from hooks and
-  diff rounds after start.

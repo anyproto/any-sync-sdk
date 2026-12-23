@@ -65,7 +65,7 @@ const LocalVersion = 6
 // local-scoped values via Object.LocalSet, neither of which invokes
 // dataset handlers; their validation is writer-side. The scope check
 // in validateField is what keeps the three routes path-disjoint (see
-// docs/scoped-properties-proposal.md).
+// docs/scoped-properties.md).
 //
 // Two validation paths, split along the local/inbound line:
 //

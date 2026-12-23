@@ -169,7 +169,8 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
 
 - **Handler-based.** Each dataset has a handler (schema and rules). A change
   for a dataset with no registered handler stays in any-sync and is parked,
-  not applied, until a registration exists (spec §8.2).
+  not applied, until a registration exists, unless its owning type is
+  deleted (spec §8.2).
 - **Permissions.** any-sync's ACL decides who can write to the object at
   all; handlers enforce per-record rules (for example, "edit only your own
   chat message").
@@ -218,7 +219,7 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   limit)` for catch-up, ascending by applySeq; `MaxApplySeq()` for the cursor
   ceiling; `Subscribe(cb)` for a best-effort live feed of `ObjectChange{ObjectId,
   ApplySeq, Deleted}`; `Generation()` to detect a rebuilt store. The consumer
-  owns the cursor. See `change-index-proposal.md`.
+  owns the cursor. See `change-index.md`.
 
 ## Conflict rules
 

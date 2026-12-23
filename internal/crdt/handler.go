@@ -314,15 +314,14 @@ type HandlerReg struct {
 	// (e.g. the derived author/createdAt/spaceId) stay fully enforced.
 	DynamicScopeByKey bool
 
-	// DisableFilteredReplay opts the dataset out of the record-filtered
-	// history fast path (docs/version-history-proposal.md §4.2). The
-	// fast path is sound only while apply hooks stay record-local —
-	// a handler that reads OTHER records during apply must set this,
-	// forcing per-record history through the full-object slow path.
+	// DisableFilteredReplay makes a per-record history read replay every
+	// change of this dataset in the cut, not only those naming the record
+	// (docs/version-history.md §4.2). A handler that reads OTHER records
+	// during apply must set this. The replay skips the other datasets.
 	DisableFilteredReplay bool
 
 	// SkipHistory keeps this dataset out of the persistent history
-	// index (docs/version-history-proposal.md §4.4): no index rows are
+	// index (docs/version-history.md §4.4): no index rows are
 	// written and the dataset is invisible in history listings. For
 	// chatty machine-written datasets (presence-like state) whose
 	// permanent index would leak disk for history nobody asks for.

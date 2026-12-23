@@ -237,7 +237,7 @@ func (s *spaceImpl) Changes() space.ChangeIndexAPI {
 }
 
 // History returns the version-history surface for this space. See
-// space.HistoryAPI and docs/version-history-proposal.md.
+// space.HistoryAPI and docs/version-history.md.
 func (s *spaceImpl) History() space.HistoryAPI {
 	return newHistoryAPI(s)
 }

@@ -13,5 +13,5 @@
 //
 // Not public — space.TypesAPI wraps the registry for caller use. See
 // docs/data-structure.md §"Types, Properties & Data Schemas" and
-// docs/types-properties-proposal.md.
+// docs/types-properties.md.
 package types

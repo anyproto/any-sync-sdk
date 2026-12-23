@@ -1,6 +1,6 @@
 // Package readstate owns the per-space read/unread engine: the unread
 // entries, the per-object seen-heads frontier and per-tag counters. See
-// docs/read-tracking-proposal.md.
+// docs/read-tracking.md.
 //
 // The engine persists two space-shared collections (one set per DB,
 // like _meta):

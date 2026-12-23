@@ -24,11 +24,11 @@ import (
 
 // accountMirror applies the tech-space carrier's converged
 // account-scoped values into this space's objects rows. One mirror per
-// loaded spaceId. See docs/scoped-properties-proposal.md § "Account
+// loaded spaceId. See docs/scoped-properties.md § "Account
 // transport".
 //
-// Three triggers, all funnelling into the same state-based reconcile
-// (accountvalues.Diff is idempotent, so overlap is free):
+// All triggers but a deleted target row run the same state-based
+// reconcile (accountvalues.Diff is idempotent, so overlap is free):
 //
 //   - start: full reconcile — the state-based re-mirror that replays
 //     anything that converged in tech space while this space was
@@ -39,12 +39,10 @@ import (
 //     shutdown) ends the loop — the next space load re-mirrors;
 //   - target row events: row created ⇒ replay that object's pending
 //     carrier record; row tombstoned ⇒ GC its carrier records;
-//   - a periodic tick: the retry for everything no event covers —
-//     chiefly carrier values whose property DEFINITIONS hadn't synced
-//     yet when the other triggers fired (the Hole-A skip is "retried
-//     by the next re-mirror"; the tick IS that re-mirror), and it
-//     keeps the carrier object resident/caught-up between headsync
-//     rounds.
+//   - a periodic tick: the retry for everything no event covers,
+//     chiefly carrier values whose property definitions had not synced
+//     when the other triggers fired. It also keeps the carrier object
+//     resident and caught-up between headsync rounds.
 //
 // Mirror applies are InjectedSet batches grouped by carrier version —
 // never a single max-version claim — and always go through the

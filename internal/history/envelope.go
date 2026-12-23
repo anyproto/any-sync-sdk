@@ -49,7 +49,7 @@ func rootMeta(tree objecttree.ReadableObjectTree) (author string, createdAt int6
 // apply pipeline stamps, so scratch projections and index rows agree
 // with the live projection. Live OrderIds are preserved by history
 // trees, so _ver maps come out identical to what the live projection
-// held when only these changes existed (proposal §4.1).
+// held when only these changes existed (docs/version-history.md §4.1).
 func stampEnvelope(decoded *crdt.Change, ch *objecttree.Change, objectId, objectAuthor string, objectCreatedAt int64) {
 	decoded.ObjectId = objectId
 	decoded.ChangeId = ch.Id

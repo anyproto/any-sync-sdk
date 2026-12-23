@@ -13,7 +13,7 @@ declaration instantiates the module's compiled-in behaviour on a
 collection of the type's own.
 
 Related docs: [crdt-spec.md](crdt-spec.md) §7–8 (apply gates,
-handler registration), [types-properties-proposal.md](types-properties-proposal.md)
+handler registration), [types-properties.md](types-properties.md)
 (the property machinery this reuses), [data-structure.md](data-structure.md)
 (the `type` meta-type's datasets and rendering metadata),
 [bundles.md](bundles.md) (bundle roots declaring parts).
@@ -472,7 +472,8 @@ declarations reach them through a store-level **catalog**:
   controller built after the removal answers `ErrDatasetUnknown`.
 - **Inbound**: the apply gate parks a change whose dataset this
   controller doesn't currently carry (unknown or stale rev) into the
-  `_detached` collection (spec §8.2 persist-but-skip).
+  `_detached` collection (spec §8.2 persist-but-skip), or skips it when
+  the declaring type is deleted.
   When the definition applies, the catalog refreshes and the drainer
   wakes; the drain evicts exactly the parked objects' stale
   controllers before replaying. Rows whose dataset is still

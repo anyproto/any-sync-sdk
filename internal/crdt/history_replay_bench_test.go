@@ -11,11 +11,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Version-history feasibility benchmarks: "state at version X" is planned as
-// an on-demand replay of DAG changes through a fresh Controller into an
-// in-memory any-store scratch DB (docs/version-history-proposal.md). These
-// benchmarks measure the Controller-apply half of that path (decrypt+decode
-// are excluded) so the proposal's latency claims are grounded.
+// Version-history benchmarks: "state at version X" is an on-demand
+// replay of DAG changes through a fresh Controller into an in-memory
+// any-store scratch DB (docs/version-history.md). The replay benchmarks
+// measure the Controller apply only, without decrypt and decode.
 
 // genHistoryWorkload builds a deterministic change sequence in ascending
 // versionId order: numRecords creates (5-field $set upserts) interleaved
@@ -327,7 +326,7 @@ func stripLocalSeqs(rec *anyenc.Value) *anyenc.Value {
 }
 
 // TestFilteredReplayMatchesFullReplay is the soundness proof for the
-// record-filtered fast path in the version-history proposal: because CRDT
+// record-filtered fast path in docs/version-history.md: because CRDT
 // gating is strictly record-local (per-record _ver, sticky tombstones,
 // _ver.id min-rule), applying only the changes that touch record X — in the
 // same ascending order — must produce a record byte-identical to the full

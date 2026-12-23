@@ -1,6 +1,6 @@
 // Package accountvalues defines the tech-space carrier for
 // account-scoped values and the pure diff that mirrors carrier state
-// into target-space records. See docs/scoped-properties-proposal.md
+// into target-space records. See docs/scoped-properties.md
 // § "Account transport".
 //
 // Topology: the tech space hosts ONE derived carrier object per target

@@ -13,7 +13,7 @@ import (
 // device-local LocalSet writes. It answers "is a consumer (indexer)
 // caught up with any-store", while AddSeq keeps answering "is any-store
 // caught up with any-sync" — two reconciliation links, each keyed by
-// its upstream's coordinate. See docs/scoped-properties-proposal.md
+// its upstream's coordinate. See docs/scoped-properties.md
 // § applySeq.
 //
 // Strictly local: never on the wire, never compared across peers. Gaps

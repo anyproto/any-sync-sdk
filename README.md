@@ -143,8 +143,8 @@ See [`docs/`](docs/):
 - `data-structure.md`: record shape, types, collections, properties
 - `files.md`: files and payloads
 - `versioning.md`: handler versions, re-indexing, the CRDT version mark
-- `sync-status-proposal.md`: per-space and per-object sync status
-- `change-index-proposal.md`: change feed for consumer-side indexers
+- `sync-status.md`: per-space and per-object sync status
+- `change-index.md`: change feed for consumer-side indexers
 - `one-to-one-spaces.md`: derived 1-1 spaces and inbox discovery
 - `identities.md`: account-global identity directory
 - `direct-add-invites.md`: adding accounts to a space by identity
@@ -154,11 +154,11 @@ See [`docs/`](docs/):
 - `global-p2p.md`: internet-wide device-to-device sync
 - `account-discovery.md`: finding the account's own devices
 - `bundles.md`: per-space registry of installed bundles
-- `read-tracking-proposal.md`: read/unread state
-- `scoped-properties-proposal.md`: property and field scopes
-- `space-index-proposal.md`: the per-space `spaceIndex` object
-- `types-properties-proposal.md`: schema versioning, DataVersion gating, parked changes
-- `version-history-proposal.md`: version history
+- `read-tracking.md`: read/unread state
+- `scoped-properties.md`: property and field scopes
+- `space-index.md`: the per-space `spaceIndex` object
+- `types-properties.md`: schema versioning, DataVersion gating, parked changes
+- `version-history.md`: version history
 
 ## Compatibility note
 

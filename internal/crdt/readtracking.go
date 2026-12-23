@@ -96,7 +96,7 @@ const (
 )
 
 // ReadTracking opts a dataset into read/unread tracking (see
-// docs/read-tracking-proposal.md). Attached to the dataset's
+// docs/read-tracking.md). Attached to the dataset's
 // registration; nil = untracked.
 type ReadTracking struct {
 	// Classify is required: the per-change verdict (track / tags /

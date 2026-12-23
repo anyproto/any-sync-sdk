@@ -1,7 +1,7 @@
 // Package history implements version history over any-sync object trees:
 // structural diffs between reconstructed states (this file), on-demand
 // causal replay, and the persistent history index. See
-// docs/version-history-proposal.md.
+// docs/version-history.md.
 package history
 
 import (
@@ -15,7 +15,7 @@ import (
 
 // Version is the public version handle: a ChangeId (content-hash CID),
 // stable across peers and restarts. OrderIds are never exposed as
-// identity (docs/version-history-proposal.md §3.1).
+// identity (docs/version-history.md §3.1).
 type Version = string
 
 // DiffKind classifies what happened to a record between two versions.
@@ -78,7 +78,7 @@ type DiffResult struct {
 }
 
 // Peer-local bookkeeping fields excluded from content comparison
-// (proposal §5): version maps, trace maps, and apply/add watermarks are
+// (docs/version-history.md §5): version maps, trace maps, and apply/add watermarks are
 // replay artifacts, not state.
 var excludedFields = map[string]struct{}{
 	crdt.VersionsKey:   {},

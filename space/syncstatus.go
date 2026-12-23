@@ -88,8 +88,8 @@ func (s P2PState) String() string {
 //
 // Counts:
 //   - Total  = number of regular objects known locally (the per-space
-//     `objects` collection). Excludes ACL / settings / spaceIndex /
-//     members system — non-user-visible trees.
+//     `objects` collection), the spaceIndex row included. Excludes the
+//     ACL and settings trees.
 //   - Synced = Total - count of trees the tracker currently holds in
 //     SyncStateSyncing. A tree that has never produced a status hook
 //     is treated as Synced — no evidence of work needed.

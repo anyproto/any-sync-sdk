@@ -174,21 +174,23 @@ controller and the boot pass call `Get` and run again on their next pass.
 
 ### Exclusive sections
 
-`Exclusive(id, fn)` takes the entry at once: a load in flight is cancelled
-and awaited, a loaded value is closed, then `fn` runs while the id cannot
-load. Callers of `Get` wait and load afterwards.
+`WithSpaceClosed(ctx, id, fn)` takes the entry at once: a load in flight
+is cancelled and awaited, a loaded value is closed, then `fn` runs while
+the id cannot load. A `GetSpace` that finds the runtime closing fails with
+`ErrSpaceClosing`; any other waits and loads afterwards.
 
-- **Offload**: write the tombstone, then `Exclusive(id, sweep collections,
-  clean file state, delete the storage file)`. The section reads the row
-  first and returns when the space is no longer deleted. The delete-driven
-  path also reads the row before the section, so a space that is back
-  keeps its runtime; one re-added between that read and the section is
-  closed once and loads again. A shutdown ends the section between sweep
-  chunks and leaves the storage file as the retry marker, as a failed
-  sweep does. The storage delete refuses a store something still holds.
-- **Evict**: `Exclusive(id, nil)`.
+- **Offload**: write the tombstone, then in `WithSpaceClosed` sweep
+  collections, clean file state, delete the storage file. The section
+  reads the row first and returns when the space is no longer deleted.
+  The delete-driven path also reads the row before the section, so a space
+  that is back keeps its runtime; one re-added between that read and the
+  section is closed once and loads again. A shutdown ends the section
+  between sweep chunks and leaves the storage file as the retry marker, as
+  a failed sweep does. The storage delete refuses a store something still
+  holds.
+- **Evict**: `EvictSpace`, the same section without a body.
 - **Create** (derive, 1-1, the tech space): `LoadSeeded`, which is an
-  `IfAbsent` section of `prepare`, then `Get`. The section asks `Admit`
+  `IfAbsent` section of `prepare`, then `GetSpace`. The section asks `Admit`
   (a tombstoned space gets no storage) and builds the storage from the
   seed when the space has none. The section cancels a pull in flight; a
   loaded space is returned as it is and the body does not run; one that
@@ -205,12 +207,12 @@ load. Callers of `Get` wait and load afterwards.
   and the payload is ignored; otherwise `LoadSeeded` with the checked
   payload. It never writes a row: a peer cannot make a space known or
   accepted.
-- **Re-add** of a deleted space: a 1-1 as a create above; a guest in
-  `Exclusive(id, write the row back)`. These un-deletes happen inside a
+- **Re-add** of a deleted space: a 1-1 as a create above; a guest writes
+  its row back in `WithSpaceClosed`. These un-deletes happen inside a
   section or under the runtime's gate, so the offload's row read is
   atomic against them, within the close's bound for the gate. The join
   loaders flip their row after a vouched load.
-- **Guest key rotation**: `Exclusive(id, store the new key)`. The runtime
+- **Guest key rotation**: `WithSpaceClosed` stores the new key. The runtime
   is closed before the key changes; a failed attempt leaves the old key.
 - **Readers** of storage outside the runtime (discovery keys,
   `SpaceRegister`): a loaded space is read through the runtime under its

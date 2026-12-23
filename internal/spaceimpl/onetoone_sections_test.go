@@ -25,8 +25,6 @@ const (
 
 	// frameSeal waits for the calls inside a closing runtime.
 	frameSeal = "anysyncx.(*spaceRuntime).seal("
-	// fnTakeSection reads the ctx of a section before it takes its id.
-	fnTakeSection = "ocache2.(*Cache[...]).lockKeyHead"
 	// fnActivateRow writes an activated 1-1's row.
 	fnActivateRow = "spaceimpl.(*Service).activateOneToOneRow"
 )
@@ -218,9 +216,8 @@ func TestSections_OneToOneLocalStatus(t *testing.T) {
 }
 
 // Two activations of one new or pending 1-1 both return live handles:
-// the later one, which reached the space while the earlier one could
-// not yet have written the row, finds the space loaded and keeps the
-// earlier one's runtime.
+// the later one, whose seeded load starts before the earlier one writes
+// the row, finds the space loaded and keeps the earlier one's runtime.
 func TestSections_ConcurrentActivationsKeepTheFirstRuntime(t *testing.T) {
 	e := newLifecycleEnv(t, "1-1-two-activations")
 	for _, tc := range []struct {
@@ -240,24 +237,10 @@ func TestSections_ConcurrentActivationsKeepTheFirstRuntime(t *testing.T) {
 				first = func() (space.Space, error) { return e.s.AcceptOneToOne(e.ctx, id) }
 			}
 
-			// A section holds the space while the later activation reaches it.
-			entered, ended := make(chan struct{}), make(chan struct{})
-			endSection := sync.OnceFunc(func() { close(ended) })
-			defer endSection()
-			section := goErr(func() error {
-				return e.s.app.WithSpaceClosed(e.ctx, id, func(context.Context) error {
-					close(entered)
-					<-ended
-					return nil
-				})
-			})
-			recv(t, entered, "the held section")
-			later := newStallCtx(e.ctx, fnTakeSection)
+			later := newStallCtx(e.ctx, "anysyncx.(*App).LoadSeeded")
 			defer later.release()
 			second := goCall(func() (space.Space, error) { return e.s.OneToOne(later, peerId) })
-			recv(t, later.stalled, "the later activation waiting for the space")
-			endSection()
-			require.NoError(t, recv(t, section, "the held section"))
+			recv(t, later.stalled, "the later activation's seeded load")
 
 			sp, err := first()
 			require.NoError(t, err)

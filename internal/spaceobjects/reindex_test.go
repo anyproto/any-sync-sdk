@@ -349,7 +349,7 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 	select {
 	case <-inLoad:
 	case <-time.After(5 * time.Second):
-		t.Fatal("sweep never reached a load")
+		require.FailNow(t, "sweep never reached a load")
 	}
 
 	stopped := make(chan struct{})

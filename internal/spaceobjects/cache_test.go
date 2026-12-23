@@ -12,6 +12,7 @@ import (
 
 	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
@@ -48,8 +49,9 @@ func TestGet_LoadOpensTreeWithCallersPeer(t *testing.T) {
 }
 
 // TestGet_RemoteLoadIsBounded checks that the fetch of a tree the storage
-// does not hold ends when the peer never answers, and that the next load
-// asks its own peer. A stored tree loads without the bound.
+// does not hold, or holds only the heads of, ends when the peer never
+// answers, and that the next load asks its own peer. A stored tree loads
+// without the bound.
 func TestGet_RemoteLoadIsBounded(t *testing.T) {
 	env := newLoadEnv(t, "a")
 	w := env.open(t, "writer", 1)
@@ -71,10 +73,13 @@ func TestGet_RemoteLoadIsBounded(t *testing.T) {
 		}()
 		return ch
 	}
-	require.ErrorIs(t, requireRecv(t, get("missingTree"), "the missing tree's load"), context.DeadlineExceeded)
-	_, err := st.Get(peer.CtxWithPeerId(env.ctx, "peerB"), "missingTree")
-	require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
-	assert.Equal(t, []string{"silent", "peerB"}, b.asked())
+	require.NoError(t, env.space(t).Storage().HeadStorage().UpdateEntry(env.ctx, headstorage.HeadsUpdate{Id: "headsOnlyTree", Heads: []string{"head"}}))
+	for _, objectId := range []string{"missingTree", "headsOnlyTree"} {
+		require.ErrorIs(t, requireRecv(t, get(objectId), objectId+"'s load"), context.DeadlineExceeded)
+		_, err := st.Get(peer.CtxWithPeerId(env.ctx, "peerB"), objectId)
+		require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+	}
+	assert.Equal(t, []string{"silent", "peerB", "silent", "peerB"}, b.asked())
 
 	got := get(stored)
 	select {

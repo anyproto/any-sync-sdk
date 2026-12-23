@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -23,6 +25,7 @@ func payloadStore(t *testing.T, load func(in loadInput) error) (*Store, *object.
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	t.Cleanup(func() { _ = store.Close() })
 	ctrl, err := crdt.NewController(ctx, "obj", db, crdt.HandlerReg{Name: "blocks", Handler: &crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}})
 	require.NoError(t, err)
 	obj, err := object.New(object.Config{SpaceId: "spaceA", Controller: ctrl},
@@ -40,8 +43,8 @@ func payloadStore(t *testing.T, load func(in loadInput) error) (*Store, *object.
 	return store, obj
 }
 
-// scriptedLoad is one object load: foreign leaves the caller's payload
-// unread, as a load another caller ran does; err is its outcome.
+// scriptedLoad is one object load: foreign runs it with another caller's
+// payload; err is its outcome.
 type scriptedLoad struct {
 	foreign bool
 	err     error
@@ -80,25 +83,67 @@ func TestGetWithPayload(t *testing.T) {
 			loads := 0
 			store, want := payloadStore(t, func(in loadInput) error {
 				loads++
+				assert.NotNil(t, in.payload)
 				var l scriptedLoad
 				if loads <= len(tc.loads) {
 					l = tc.loads[loads-1]
 				}
-				if !l.foreign {
-					assert.NotNil(t, in.payload.take())
+				if l.err == nil {
+					return nil
 				}
-				return l.err
+				if l.foreign {
+					in.payload = &treestorage.TreeStorageCreatePayload{}
+				}
+				return &payloadLoadError{error: l.err, payload: in.payload}
 			})
 			got, err := store.getWithPayload(ctx, "obj", &treestorage.TreeStorageCreatePayload{})
 			require.Equal(t, tc.wantLoads, loads)
 			if tc.wantErr != nil {
-				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, tc.wantErr, err)
 				return
 			}
 			require.NoError(t, err)
 			require.Same(t, want, got)
 		})
 	}
+}
+
+// A caller whose own load Drop revoked joins a load that ran without its
+// payload: that load's failure is not the caller's outcome.
+func TestGetWithPayload_ForeignLoadAfterRevokedOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := &Store{}
+		foreignRan := false
+		st.cache = ocache2.New(func(ctx context.Context, id string, in loadInput) (*object.Object, error) {
+			if in.payload == nil {
+				foreignRan = true
+				synctest.Wait() // the payload caller has joined
+				return nil, errForeign
+			}
+			obj, err := st.load(ctx, id, in)
+			if !foreignRan {
+				<-ctx.Done()
+			}
+			return obj, err
+		}, ocache2.Options{})
+
+		own := make(chan error, 1)
+		go func() {
+			_, err := st.getWithPayload(t.Context(), "obj", &treestorage.TreeStorageCreatePayload{})
+			own <- err
+		}()
+		// Both callers race for the key Drop frees; a Get that lost joins
+		// the next payload load and leaves it at the timeout.
+		for !foreignRan {
+			synctest.Wait()
+			st.Drop("obj")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			_, err := st.Get(ctx, "obj")
+			cancel()
+			require.Error(t, err)
+		}
+		require.Equal(t, errNoSpace, <-own)
+	})
 }
 
 // A ctx cancelled while a foreign load fails ends the loop with the
@@ -117,20 +162,22 @@ func TestGetWithPayload_CancelledCtx(t *testing.T) {
 	require.Equal(t, 1, loads)
 }
 
-// The cache's loader marks the payload as run before its first step
-// can fail: an own load that fails at once (a store without a space) is
-// not taken for another caller's.
-func TestLoad_MarksPayloadFirst(t *testing.T) {
+// The cache's loader names the payload even when its first step fails:
+// an own load that fails at once (a store without a space) is not taken
+// for another caller's.
+func TestLoad_FailureNamesPayload(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, t.TempDir()+"/test.db", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	t.Cleanup(func() { _ = store.Close() })
-	lp := &loadPayload{payload: &treestorage.TreeStorageCreatePayload{}}
-	_, err = store.load(ctx, "obj", loadInput{payload: lp})
-	require.ErrorIs(t, err, errNoSpace)
-	require.True(t, lp.ran.Load())
+	payload := &treestorage.TreeStorageCreatePayload{}
+	_, err = store.load(ctx, "obj", loadInput{payload: payload})
+	var loadErr *payloadLoadError
+	require.ErrorAs(t, err, &loadErr)
+	require.Equal(t, errNoSpace, loadErr.error)
+	require.Same(t, payload, loadErr.payload)
 }
 
 // A closed cache answers without a load.

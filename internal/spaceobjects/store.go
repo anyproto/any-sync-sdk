@@ -3,7 +3,7 @@
 // shared VersionAllocator + the SDK DB into per-objectId Controllers.
 //
 // Hides the detail that any-sync trees are loaded inside the
-// commonspace.Space (which is itself ocache-managed). Callers ask for
+// commonspace.Space (which is itself ocache2-managed). Callers ask for
 // Get(objectId) and get back a ready *object.Object — under the hood
 // we go through the store's space, BuildTree, ColdRestore.
 //
@@ -424,23 +424,16 @@ type objectCache = ocache2.Cache[string, loadInput, *object.Object]
 type loadInput struct {
 	// payload is the caller's creation payload; nil takes the
 	// BuildTree path.
-	payload *loadPayload
+	payload *treestorage.TreeStorageCreatePayload
 	// peerId is the peer the caller's context names: a tree missing
 	// here is fetched from it.
 	peerId string
 }
 
-type loadPayload struct {
+// payloadLoadError names the payload a failed load ran with; get strips it.
+type payloadLoadError struct {
+	error
 	payload *treestorage.TreeStorageCreatePayload
-	ran     atomic.Bool
-}
-
-func (lp *loadPayload) take() *treestorage.TreeStorageCreatePayload {
-	if lp == nil {
-		return nil
-	}
-	lp.ran.Store(true)
-	return lp.payload
 }
 
 // maxForeignRetries bounds how many times getWithPayload runs Get
@@ -448,27 +441,30 @@ func (lp *loadPayload) take() *treestorage.TreeStorageCreatePayload {
 const maxForeignRetries = 3
 
 // getWithPayload is Get for a caller that holds objectId's creation
-// payload. A load another caller started leaves the payload unread, so
-// its failure is not returned: the Get runs again.
+// payload. The failure of a load another caller started is not
+// returned: the Get runs again.
 func (s *Store) getWithPayload(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (*object.Object, error) {
 	for retries := 0; ; retries++ {
-		lp := &loadPayload{payload: payload}
-		obj, err := s.get(ctx, objectId, lp)
-		if err == nil || lp.ran.Load() || retries == maxForeignRetries || errors.Is(err, ocache2.ErrClosed) || ctx.Err() != nil {
+		obj, ownFailure, err := s.get(ctx, objectId, payload)
+		if err == nil || ownFailure || retries == maxForeignRetries || errors.Is(err, ocache2.ErrClosed) || ctx.Err() != nil {
 			return obj, err
 		}
 	}
 }
 
-func (s *Store) get(ctx context.Context, objectId string, lp *loadPayload) (*object.Object, error) {
-	in := loadInput{payload: lp}
+func (s *Store) get(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (obj *object.Object, ownFailure bool, err error) {
+	in := loadInput{payload: payload}
 	in.peerId, _ = peer.CtxPeerId(ctx)
-	obj, err := s.cache.Get(ctx, objectId, in)
+	obj, err = s.cache.Get(ctx, objectId, in)
+	var loadErr *payloadLoadError
+	if errors.As(err, &loadErr) {
+		return nil, loadErr.payload == payload, loadErr.error
+	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	s.touchReleased(objectId)
-	return obj, nil
+	return obj, false, nil
 }
 
 // remoteLoadTimeout bounds the fetch of a tree the storage does not
@@ -476,12 +472,14 @@ func (s *Store) get(ctx context.Context, objectId string, lp *loadPayload) (*obj
 var remoteLoadTimeout = 2 * time.Minute
 
 func (s *Store) load(ctx context.Context, objectId string, in loadInput) (*object.Object, error) {
-	// Taken first: a load that fails later still counts as run with it.
-	payload := in.payload.take()
 	if in.peerId != "" {
 		ctx = peer.CtxWithPeerId(ctx, in.peerId)
 	}
-	return s.loadObject(ctx, objectId, payload)
+	obj, err := s.loadObject(ctx, objectId, in.payload)
+	if err != nil && in.payload != nil {
+		return nil, &payloadLoadError{error: err, payload: in.payload}
+	}
+	return obj, err
 }
 
 // SystemDataset is a per-store type-less built-in: a handler
@@ -874,7 +872,9 @@ func (s *Store) closeCache() {
 		storeLog.Warn("close: objects still closing", zap.String("spaceId", s.spaceId))
 	})
 	defer slow.Stop()
-	_ = s.cache.Close(context.Background())
+	if err := s.cache.Close(context.Background()); err != nil {
+		storeLog.Warn("close: objects failed to close", zap.String("spaceId", s.spaceId), zap.Error(err))
+	}
 }
 
 // Closed reports that Close has started.
@@ -1507,8 +1507,8 @@ func (s *Store) EnsureDatasetRegistered(ctx context.Context, objectId, dataset s
 	if !known {
 		return
 	}
-	obj, err := s.cache.Pick(ctx, objectId)
-	if err != nil {
+	obj, err := s.resident(ctx, objectId)
+	if err != nil || obj == nil {
 		return // not resident: the next load registers it naturally
 	}
 	if obj.Controller() == nil {
@@ -1727,6 +1727,16 @@ func isDocNotFound(err error) bool {
 	return errors.Is(err, anystore.ErrDocNotFound) || errors.Is(err, anystorev1.ErrDocNotFound)
 }
 
+// resident returns the cached Object for objectId, nil when there is none,
+// and loads nothing. The cache's Pick misses an Object under eviction, which
+// may decline to close and stay; resident waits for the eviction's outcome.
+func (s *Store) resident(ctx context.Context, objectId string) (*object.Object, error) {
+	obj, _, err := s.cache.Section(ctx, objectId, ocache2.IfIdle, func(context.Context) (*object.Object, error) {
+		return nil, nil
+	})
+	return obj, err
+}
+
 // PeekLoaded returns the resident, loaded object for objectId without
 // loading or waiting: nil when none is loaded, or one is still
 // loading or closing. Safe under the subscribe engine's fence, where a
@@ -1753,7 +1763,8 @@ func (s *Store) Rebuilding(objectId string) bool {
 // Get returns the Object for objectId, loading it on first access.
 // Concurrent Gets of one id share the load and never see a partial Object.
 func (s *Store) Get(ctx context.Context, objectId string) (*object.Object, error) {
-	return s.get(ctx, objectId, nil)
+	obj, _, err := s.get(ctx, objectId, nil)
+	return obj, err
 }
 
 // Create makes a new object on the space and returns its bound

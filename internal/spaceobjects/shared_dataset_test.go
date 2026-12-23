@@ -373,8 +373,9 @@ func TestSharedDataset_ReindexWipeNotifiesSubscribers(t *testing.T) {
 // stubTree is the part of an object tree a device-local write touches.
 type stubTree struct {
 	objecttree.ObjectTree
-	mu sync.Mutex
-	id string
+	mu        sync.Mutex
+	id        string
+	onTryLock func()
 }
 
 func (s *stubTree) Lock()                    { s.mu.Lock() }

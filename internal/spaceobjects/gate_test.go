@@ -154,8 +154,14 @@ func TestDrain_UnparksDeletedObject(t *testing.T) {
 // closableStubTree is a stubTree the object cache can close.
 type closableStubTree struct{ stubTree }
 
-func (s *closableStubTree) TryLock() bool { return s.mu.TryLock() }
-func (s *closableStubTree) Close() error  { return nil }
+func (s *closableStubTree) Close() error { return nil }
+
+func (s *closableStubTree) TryLock() bool {
+	if s.onTryLock != nil {
+		s.onTryLock()
+	}
+	return s.mu.TryLock()
+}
 
 func TestDrain_InTxTokenPreventsDoubleApply(t *testing.T) {
 	ctx := context.Background()

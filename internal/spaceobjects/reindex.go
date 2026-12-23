@@ -14,7 +14,6 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
-	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/cheggaaa/mb/v3"
 	"go.uber.org/zap"
 
@@ -1075,7 +1074,7 @@ func (s *Store) runSweepTask(sweeperCtx context.Context, objectId string) {
 	ctx, cancel := mergeCancelCtx(storeCtx, sweeperCtx)
 	defer cancel()
 
-	if _, perr := s.cache.Pick(ctx, objectId); perr == nil || errors.Is(perr, ocache2.ErrClosed) || ctx.Err() != nil {
+	if obj, err := s.resident(ctx, objectId); err != nil || obj != nil {
 		return
 	}
 	if _, err := s.Get(ctx, objectId); err != nil {

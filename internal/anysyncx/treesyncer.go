@@ -84,7 +84,7 @@ type PeerSyncSnapshot struct {
 // commonspace.Deps.TreeSyncer. On SyncAll it hands the round's trees
 // to the space's sync job (syncjob.go), which fetches the missing ones
 // and pushes the changed ones via SyncWithPeer. Trees are not closed
-// here — they stay in ocache for the async exchange to land.
+// here — they stay in ocache2 for the async exchange to land.
 //
 // Materialization routes through SpaceRegistry.GetTree (NOT through the
 // per-space TreeBuilder directly): the registry's per-space

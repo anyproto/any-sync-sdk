@@ -1231,8 +1231,8 @@ func (s *Store) restoreCachedDeferredOwners(ctx context.Context, skip map[string
 		if _, done := skip[owner]; done {
 			continue
 		}
-		obj, perr := s.cache.Pick(ctx, owner)
-		if perr != nil {
+		obj, perr := s.resident(ctx, owner)
+		if perr != nil || obj == nil {
 			continue
 		}
 		s.restoreDeferredAfterDrain(ctx, obj, owner)

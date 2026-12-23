@@ -28,7 +28,7 @@ import (
 
 // purgeStore builds a Store wired with exactly what the purge path needs: a
 // temp DB, the applySeq allocator (seeding from the _meta rows like the real
-// store), the change-feed + row-event registries, and an ocache whose load
+// store), the change-feed + row-event registries, and an ocache2 whose load
 // func must never fire (purge never Gets).
 func purgeStore(t *testing.T) (context.Context, *Store) {
 	t.Helper()

@@ -507,8 +507,9 @@ func (a *App) LoadedSpaces() []SpaceHandle {
 	if a.spaceCache == nil {
 		return nil
 	}
-	var out []SpaceHandle
-	for _, rt := range a.spaceCache.Snapshot() {
+	loaded := a.spaceCache.Snapshot()
+	out := make([]SpaceHandle, 0, len(loaded))
+	for _, rt := range loaded {
 		out = append(out, rt)
 	}
 	return out

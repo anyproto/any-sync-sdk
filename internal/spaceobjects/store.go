@@ -460,15 +460,9 @@ func (lp *loadPayload) take() *treestorage.TreeStorageCreatePayload {
 const maxForeignRetries = 3
 
 // getWithPayload is Get for a caller that holds objectId's creation
-// payload (Create, Derive, PutTreeFromPayload). The cache runs one load
-// per id, with the input of the Get that started it, and hands its
-// outcome to every caller waiting on the id: a Get that arrives while
-// another caller's load of the same id is in flight (a sync pull of a
-// tree another peer derived) gets that load's outcome, with its own
-// payload unread. That load's failure says nothing about this caller,
-// whose payload is enough on its own, so the Get runs again; the
-// failure of a load that ran with this caller's payload is returned. A
-// closed cache and a cancelled ctx end the loop.
+// payload. A load another caller started (a sync pull of the same tree)
+// leaves this payload unread, so its failure is not this caller's: the
+// Get runs again, maxForeignRetries times at most.
 func (s *Store) getWithPayload(ctx context.Context, objectId string, payload *treestorage.TreeStorageCreatePayload) (*object.Object, error) {
 	for retries := 0; ; retries++ {
 		lp := &loadPayload{payload: payload}

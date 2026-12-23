@@ -96,22 +96,10 @@ func (l *loadSet) list() []string {
 	return slices.Collect(maps.Keys(l.ids))
 }
 
-// newSpaceCache builds the cache. The loader fully wires a space —
-// NewSpace, Init, register — so callers reach a ready Space straight
-// from Get. A load belongs to the cache: it runs under the cache's
-// context and ends when its last waiter leaves.
-//
-// The cache has no TTL: once a commonspace.Space is loaded it stays
-// loaded for the SDK lifetime. Loaded spaces own only headsync
-// + syncacl + a small set of tree handles per active object — the
-// per-space memory floor is bounded and well below what auto-eviction
-// was designed to claw back. Keeping spaces resident lets headsync /
-// syncacl stay subscribed at all times so a peer that wakes up offline
-// receives ACL updates and pushed changes without anyone touching the
-// space first. Eviction also broke the inverse case: if no caller
-// referenced a space for the TTL after boot, periodic headsync
-// never fired at all (the per-space components only start on first
-// app.GetSpace), so an idle peer would silently fall behind.
+// newSpaceCache builds the cache. A load returns a fully wired space and
+// belongs to the cache: it runs under the cache's context and ends when
+// its last waiter leaves. There is no TTL: a loaded space stays loaded,
+// so its headsync and ACL sync keep running.
 func (a *App) newSpaceCache() *spaceCache {
 	return ocache2.New(a.loadSpaceForCache, ocache2.Options{})
 }

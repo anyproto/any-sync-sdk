@@ -1,74 +1,9 @@
-# Space lifecycle: one owner per space
+# Space lifecycle
 
 A space's runtime (storage handle, commonspace, `spaceobjects.Store`,
 watchers, sync job) has one owner: one space-cache entry builds it in its
 load and closes it in its close. Offload, evict and create take the entry
-exclusively. Models and results: `tla/lifecycle/`.
-
-## Problem
-
-Three registries hold parts of one space, each with its own state machine:
-
-| Registry | Holds | State |
-|----------|-------|-------|
-| `anysyncx.storageProvider` | storage DB | refs, pending opens, delete claim, drain timeout |
-| `anysyncx` space cache (ocache) | commonspace | loading, active, closing |
-| `spaceimpl.Service` | Store, watchers, gap set | `stores`, `building` flight, `offloading` barrier, `closing` |
-
-Each half creates the other on demand. The commonspace reaches the Store
-through the registry (`GetTree` → `storeForSync`, which builds). The Store
-reaches the commonspace through the cache (`loadObject` → `App.GetSpace`,
-which loads, and pulls from the network when storage is missing).
-
-Teardown is a script over the three registries. Every interleaving it lost
-has its own compensation: the storage claim, the build flight, the offload
-barrier, the pre-build check, the closed-store retry, the second
-`EvictSpace`, the polling `EvictSpace` loop, the sync-job drain with its
-resume function, the create-load retry token, the load scope.
-
-Defects. A model config reproduces each of 1–7, 9 and 10; 8 follows from
-the close order; 11–16 are read from the code. Phase 1 closes 7 for loads
-(a space already loaded is not checked again), 12, and 13 on the paths
-that create, load or delete a space. Phase 2 closes 1–3 and 9, and removes
-the `Service` registry and the Store's own loads described above.
-
-1. A `Get` that read the row and passed `GetSpace` before a delete builds
-   a Store after the offload finished and reopens the swept collections.
-   Plain `storeFor` runs no build check.
-2. `Evict` removes the Store from the map before closing it; a concurrent
-   `storeFor` builds a second Store over the same collections.
-3. A subscriber pass that calls `Get` waits on the offload barrier while
-   the offload waits for that pass in `Store.Close`.
-4. A load runs on its first caller's context. A waiter retries an aborted
-   load three times, then fails with a cancellation it did not cause.
-5. Evict and Offload wait for a load in flight. A pull with no reachable
-   node holds them until their context ends, and the space stays loaded.
-6. A seeded create (derive, 1-1, inbound push) joins a pull in flight and
-   waits for the network.
-7. The tombstone is checked by callers before the load (`Get`, bootstrap,
-   join loaders, read sync, file jobs), never by the load. A delete that
-   lands after the check is missed; inbound push and the `App.GetSpace`
-   calls inside the Store have no check.
-8. `SDK.Close` closes Stores before the commonspaces stop taking inbound
-   messages, so `Store.Close` waits on tree locks the sync handlers keep
-   taking.
-9. The retry set of trees stored but not materialized lives in the tree
-   syncer of the loaded runtime. Evict and reload starts an empty set, and
-   `Close` saves the catch-up watermark past those trees.
-10. The deletion controller offloads on a row it read earlier and
-    `OffloadSpace` does not read it again: a space re-added in between is
-    swept.
-11. `JoinGuest` stores a rotated guest key before it evicts the runtime. A
-    failed evict is skipped on retry and the old key keeps running.
-12. A storage file left by a killed create has content and no space
-    collections: open fails on it and create refuses it.
-13. `techspace.Service.Get` turns a failed row read into "space unknown".
-14. A create right after a delete of the same space fails while the
-    offload holds the storage claim.
-15. Evict takes the Store without a barrier; an offload that starts then
-    sweeps the collections while that Store still closes.
-16. Wiring records a space as wired when its Store is already gone; the
-    next load skips its watchers.
+exclusively. Models: `tla/lifecycle/`.
 
 ## Invariants
 
@@ -101,17 +36,10 @@ Liveness:
 
 ### Runtime
 
-The space-cache value is the whole runtime:
-
-```go
-type spaceRuntime struct {
-    storage spacestorage.SpaceStorage // second reference, released last
-    cs      commonspace.Space
-    att     SpaceAttachment           // Store, watchers
-    job     *syncJob
-    ctx     context.Context           // cancelled at unpublish
-}
-```
+The space-cache value is the whole runtime: the commonspace, the upper
+layer's attachment (Store, watchers), the sync job, a storage reference of
+its own that is released last, and a context that ends when the close
+starts.
 
 `anysyncx` stays below `spaceimpl`; the upper layer supplies its part
 through hooks:
@@ -170,9 +98,8 @@ Rules:
 returns, and `Init` starts loops that call back before it returns. So
 nothing reaches the runtime before step 7. A callback of the space's own
 loops (tree manager, tree syncer) that arrives earlier waits for ready,
-bounded by its own and the runtime's context, as it waits behind the cache
-load today. An inbound RPC does not wait: a space that is not ready is not
-served, as a space that is not registered is not served today.
+bounded by its own and the runtime's context. An inbound RPC does not
+wait: a space that is not ready is not served.
 
 A load that fails or is cancelled before step 3 releases its storage
 references. After step 3 it runs the close sequence.
@@ -194,27 +121,26 @@ references. After step 3 it runs the close sequence.
 
 `GetSpace` and `PickSpace` return the runtime the cache holds: one that
 its load has built but not returned is still the cache's to close. For a
-runtime that is closing `GetSpace` fails
-with `ErrSpaceClosing` and `PickSpace` reports no space, instead of
-waiting: the close may be waiting for the caller (a pass inside the Store
-that resolves its own space). `GetSpace` waits for a load or a section;
-`PickSpace` waits for a load only, and reports no space for an id a
-section holds.
+runtime that is closing `GetSpace` fails with `ErrSpaceClosing` and
+`PickSpace` reports no space, instead of waiting: the close may be waiting
+for the caller (a pass inside the Store that resolves its own space).
+`GetSpace` waits for a load or a section; `PickSpace` waits for a load
+only, and reports no space for an id a section holds.
 
 ### Callbacks
 
-The registered-spaces map of `spaceSyncHandler` becomes the callback table:
-space id → runtime, entered before the commonspace initialises and served
-once published. `treeManagerAdapter`, the tree syncer and the stream
-handler resolve through it. A callback's miss is `ErrSpaceClosing`,
-reported as a closed space, never as "tree absent". An entry point takes
+The callback table maps a space id to its runtime. An entry is made
+before the commonspace initialises and served once published.
+`treeManagerAdapter`, the tree syncer and the stream handler resolve
+through it. A callback's miss is `ErrSpaceClosing`, reported as a closed
+space, never as "tree absent". An entry point takes
 the runtime's in-flight gate for the duration of the call and runs under
 the runtime context; the stream `HandleMessage` only queues its update,
-which the commonspace applies under the stream's context. For every handler that resolves a space (`ObjectSyncRequestStream`,
-`HeadSync`, `SpacePull`, `StoreDiff`, `StoreElements`, the stream
-`HandleMessage`, `SyncSpaces`, the resync kick) the call is the whole
-handler: a gate held only inside `GetTree` is released before the handler
-takes the tree lock.
+which the commonspace applies under the stream's context. For every
+handler that resolves a space (`ObjectSyncRequestStream`, `HeadSync`,
+`SpacePull`, `StoreDiff`, `StoreElements`, the stream `HandleMessage`,
+`SyncSpaces`, the resync kick) the call is the whole handler: a gate held
+only inside `GetTree` is released before the handler takes the tree lock.
 
 ### Admission
 
@@ -236,7 +162,7 @@ accepted join whose row is `joining`, an ended join the ACL grants after
 all, an accepted invite whose flip failed. The flip to active follows a
 successful load. Each takes a vouch for the id around its load: an
 in-memory, counted set on the hooks object. A crash loses the set; the
-boot pass starts the loaders again from the rows as today.
+boot pass starts the loaders again from the rows.
 
 The guest-key resolver of the load reads the row with `Lookup` too: a
 failed read fails the load instead of opening a guest space as the
@@ -282,8 +208,8 @@ load. Callers of `Get` wait and load afterwards.
 - **Re-add** of a deleted space: a 1-1 as a create above; a guest in
   `Exclusive(id, write the row back)`. These un-deletes happen inside a
   section or under the runtime's gate, so the offload's row read is
-  atomic against them, within the close's bound for the gate. The join loaders flip their row after a vouched
-  load.
+  atomic against them, within the close's bound for the gate. The join
+  loaders flip their row after a vouched load.
 - **Guest key rotation**: `Exclusive(id, store the new key)`. The runtime
   is closed before the key changes; a failed attempt leaves the old key.
 - **Readers** of storage outside the runtime (discovery keys,
@@ -357,7 +283,7 @@ cancel a load in flight.
 
 A caller's context can carry a transaction (any-store keeps it there), so
 a load inherits no caller values: what it needs comes as its typed input.
-The space load needs none once create seeds storage in its section. The
+The space load needs none: create seeds storage in its section. The
 object load takes its creation payload and the peer its caller's context
 names, the one a missing tree is fetched from.
 
@@ -374,126 +300,23 @@ tree is not bounded.
 A value's `Close` error skips the body of the `Exclusive` section that
 took it, so the runtime logs its close error and returns none.
 
-`commonspace` `sync` close: `requestManager.Close` is empty and
-`syncService.Close` only closes the receive queue, so handlers outlive
-`Space.Close`. Closing must cancel and await them. This bounds runtime
-close; safety does not depend on it, because `Store.Close` waits for a
-running handler on the tree lock. A handler that outlives `Space.Close`
-could store a change before the watermark is read, without applying it.
+## Models and tests
 
-What these do not fix: a Store built outside the cache entry, callbacks
-that load, admission, shutdown order. Those are SDK composition; the
-as-is model reaches defects 1–3 without touching the cache.
+`tla/lifecycle/README.md` lists the models, configs, commands and state
+counts.
 
-Per-id exclusivity cannot live above the cache. A lock taken around
-`Remove` either deadlocks with a load that waits for the lock, or leaves a
-window between `Remove` and the lock in which a new load starts; closing
-that window needs a polling `EvictSpace`.
-
-## What goes away
-
-| Code | Replaced by |
-|------|-------------|
-| `Service.stores`, `building`, `offloading`; `storeOnce`, `storeOnceCtx`, `storeForSync`, `runBuild`, `waitStoreBuilds`, `awaitBuildLocked`, `awaitOffloadLocked`, `waitOffloads` | the cache entry |
-| `checkSpaceStoreBuild`, `canRetryClosedStore`, `isClosingOrOffloading`, row checks in bootstrap, read sync and file jobs | `Admit` |
-| `beginOffloadRuntime`, `takeSpaceRuntime`, `deleteSpaceRuntimeLocked`, `evictSpaceActors`, the second `EvictSpace` in `closeSpaceRuntime` | runtime close |
-| duplicate-watcher and offload re-checks in `ensureSpaceIndexWiring` | `Start` runs once per runtime |
-| polling `EvictSpace`, `drainForEvict` and its resume function | `Exclusive` |
-| `ClaimSpaceStorage`, `storeClaim`, the deleting entry state, the drain timeout | `Exclusive` and the runtime's own storage reference |
-| `GetSpaceCreating` with its load token and retries, the create description on the load's context | `LoadSeeded` |
-| the six `App.GetSpace` calls in `spaceobjects` | the commonspace reference |
-
-The load scope stays: any-sync's `NewSpace` and pull return an error
-without closing a storage they opened.
-
-## Phases
-
-Each phase ships alone and leaves the tree green.
-
-1. **Admission and storage safety.** `Admit` in the space loader with the
-   vouch set; `Lookup` errors returned on the paths that create, load or
-   delete; inbound push goes through the same gate and is refused while
-   no gate is wired; crash-safe storage create. Derive and 1-1 still
-   write the row after the load in this phase, so they vouch for the id
-   for the duration of their create; from phase 4 the vouch covers only
-   the section's own admission. Done when a
-   deleted, unknown or unaccepted space fails to load from every entry
-   point, and a killed create leaves a space that loads.
-2. **Single owner.** `Attach`/`Start`/`Close`; the Store takes the
-   commonspace; the runtime is published last; callbacks resolve the
-   published runtime; handlers hold the gate for the whole call; pubsub
-   and seeding close with the runtime; the watermark is saved inside the
-   close; gap set and parked set keyed by space
-   outside the runtime; sync-job registration refuses after closing.
-   The storage claim and `EvictSpace` stay. Done
-   when `Service` holds no per-space runtime map and defects 1–3 and 9
-   have regression tests.
-3. **any-sync.** Cache-owned loads and per-id sections (`app/ocache2`),
-   with tests for each entry state. Independent of phases 1–2.
-4. **Exclusive sections.** Offload, evict, create, re-add, guest key
-   rotation and storage readers move onto phase 3; the delete-driven
-   offload reads the row in its section. The claim, the polling
-   loop, the drain and the create token are deleted. Done when an offline
-   derive ends while a pull of the same space is in flight, Evict ends
-   with no reachable node, and a 1-1 created right after its delete
-   succeeds.
-5. **Shutdown.** The order above, parallel runtime close, `sync` close
-   that cancels and awaits its handlers (any-sync), a bound on the wait
-   for calls inside a closing runtime. Done when `Close` ends
-   within a fixed bound with every node unreachable and a sync round in
-   flight.
-
-Not part of this plan, listed as separate tasks: the files queue waiting
-for a cancelled attempt before an offload deletes file data, `Space.TryClose` against
-`BuildTree` (dormant while spaces have no TTL), concurrent `Track`, the
-join controller's boot pass, discovery and pool close latency, the
-any-sync close deadline across an OS suspend.
-
-## Verification
-
-`tla/lifecycle/README.md` lists configs, commands and state counts.
-
-- `SpaceLifecycleAsIs.tla` reaches defects 1–3 in the current teardown.
 - `SpaceRuntime.tla` holds every invariant and liveness property above
   under offload, evict, shutdown, a seeded create that may re-add a
   deleted space, cancelling callers and callbacks that park trees, with
   the network up and down.
-- With one rule switched back (`AdmitInLoad`, `Detached`, `CancelLoads`,
-  `RecheckRow`, `SessionState`) the same model reaches defects 4–7, 9 and
-  10. No rule is redundant.
+- With one rule switched off (`AdmitInLoad`, `Detached`, `CancelLoads`,
+  `RecheckRow`, `SessionState`) the model breaks an invariant: no rule is
+  redundant.
 - The model covers the tombstone part of admission. The unknown and
   unaccepted rows, the vouch set and crash-safe storage create are not
   modeled.
 
-Defects 1–3 and 9 have regression tests:
-`TestLifecycle_GetRacingOffloadLeavesNoStore`,
+Regression tests: `TestLifecycle_GetRacingOffloadLeavesNoStore`,
 `TestLifecycle_EvictRacingLoadsKeepsOneStore`,
 `TestLifecycle_StorePassCallingBackDoesNotDeadlock`,
 `TestParkedTrees_SurviveEvictAndReload`.
-
-Each model trace becomes a deterministic test in its phase.
-
-## Open questions
-
-- `commonspace.Space.Close` has three waits with no deadline (headsync
-  loop, settings tree lock, ACL lock). They end when in-flight handlers
-  end, which the runtime context cancels where the handler honours it.
-  `BuildTree` checks cancellation only on entry.
-- Idle eviction of spaces becomes safe with a single owner and keeps the
-  gap set and parked set; whether hosts switch an idle offload to an evict
-  is a separate decision. Measured offline at this head: an idle
-  loaded space costs about 0.77 MiB of resident memory when empty,
-  0.79 MiB with 200 objects and 2.3 MiB with 2,000, plus 7 goroutines and
-  5 file descriptors. An evict returns 0.57 MiB (1.4 MiB at 2,000 objects)
-  and every descriptor and goroutine. About half of the empty-space cost
-  is the space storage handle, held outside the Go heap; each further
-  storage read connection adds about 131 KiB and 2 descriptors, up to 8
-  per space (the run had one). At 35 spaces an evict of every space saves
-  about 20 MiB, against fixed costs of 64 MiB (storage page pool) and up
-  to 128 MiB (`sdk.db` page buffer). Not measured: spaces above 2,000
-  objects, a connected network, a phone.
-- The object cache inside a Store closes values other callers still hold
-  (`object: closed` between `Get` and a write).
-- Boot loads spaces one at a time and list endpoints wait on loads. With
-  independent per-space loads both can change; neither is part of this
-  plan.

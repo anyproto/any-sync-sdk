@@ -1,6 +1,6 @@
 # Space lifecycle models
 
-Two TLA+ models of one space's load, evict, offload and shutdown. The design they check is in `docs/space-lifecycle-proposal.md`.
+Two TLA+ models of one space's load, evict, offload and shutdown. The design they check is in `docs/space-lifecycle.md`.
 
 | File | Models |
 |------|--------|

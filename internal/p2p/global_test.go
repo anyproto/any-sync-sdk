@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/net/transport/iroh"
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/go-iroh/endpointticket"
 	"github.com/tmc/go-iroh/netaddr"
@@ -219,7 +220,7 @@ func (f *fakeGlobalPool) Pick(ctx context.Context, id string) (peer.Peer, error)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	if ok {
+	if ok && !p.IsClosed() {
 		return p, nil
 	}
 	return nil, errors.New("not connected")
@@ -302,6 +303,7 @@ func newGlobalFixture(t *testing.T, cfg config.GlobalP2P) *globalFixture {
 	g.pool = fx.pool
 	g.dialer = fx.pool
 	g.publishDebounce = 50 * time.Millisecond
+	g.relayChangeDebounce = 50 * time.Millisecond
 	g.subscribe = func(spaceId string, h KVHandler) func() {
 		fx.mu.Lock()
 		fx.handlers[spaceId] = h
@@ -1216,4 +1218,259 @@ func TestConnectorDemandOnAStoppedLayer(t *testing.T) {
 	require.Empty(t, id)
 	require.Less(t, time.Since(start), time.Second, "closed")
 	require.Empty(t, fx.g.conn.demands)
+}
+
+func TestConnectorPauseCancelsInflightAndResumesCleanly(t *testing.T) {
+	fx := newGlobalFixture(t, config.GlobalP2P{
+		MaxConnections:    2,
+		MaxDialsPerMinute: 10,
+		DialTimeout:       5 * time.Second,
+	})
+	other := newTestPeer(t, "other")
+	kv := newFakeKV(fx.self, fx.clock)
+	kv.put(other, other.ticket, fx.now)
+	sp := &fakeSpace{kv: kv, canWrite: true, members: map[string]bool{fx.self.identity: true, other.identity: true}}
+
+	dialStarted := make(chan struct{}, 1)
+	dialCanceled := make(chan struct{}, 1)
+	var allowDial atomic.Bool
+	fx.pool.dialFn = func(ctx context.Context, id string) (peer.Peer, error) {
+		if !allowDial.Load() {
+			select {
+			case dialStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			select {
+			case dialCanceled <- struct{}{}:
+			default:
+			}
+			return nil, ctx.Err()
+		}
+		return irohPeer(id), nil
+	}
+
+	fx.run(t)
+	fx.g.SpaceLoaded("s1", sp)
+
+	select {
+	case <-dialStarted:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "initial cover dial did not start")
+	}
+
+	// Pause cancels the in-flight dial without punishing StatusBook failures.
+	fx.g.PauseConnector()
+	assert.True(t, fx.g.ConnectorPaused())
+	select {
+	case <-dialCanceled:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "PauseConnector did not cancel in-flight dial")
+	}
+
+	// Demands answer empty while paused and cover does not dial.
+	dialsAfterPause := fx.pool.dialCount()
+	id, connected := fx.g.ConnectOne(demandCtx(t), "s1", "", nil)
+	assert.Empty(t, id)
+	assert.False(t, connected)
+	time.Sleep(80 * time.Millisecond)
+	assert.Equal(t, dialsAfterPause, fx.pool.dialCount())
+	rec, _ := fx.status.Get(other.peerId)
+	assert.Zero(t, rec.Failures, "pause-cancelled dial must not increment failure count")
+
+	// Seed a long backoff and a pending/live mark, then verify PauseConnector clears live/pending
+	// and WakeConnector clears active-peer retry timers and redials immediately.
+	oldPeer := fx.connect(other.peerId)
+	fx.g.markPending("pending-peer")
+	fx.g.PauseConnector()
+	require.Eventually(t, oldPeer.IsClosed, 2*time.Second, 10*time.Millisecond)
+	assert.False(t, fx.g.connected(other.peerId))
+	assert.False(t, fx.g.connected("pending-peer"))
+
+	fx.g.conn.mu.Lock()
+	fx.g.conn.next[other.peerId] = fx.now.Add(10 * time.Minute)
+	fx.g.conn.mu.Unlock()
+
+	allowDial.Store(true)
+	fx.g.WakeConnector()
+	assert.False(t, fx.g.ConnectorPaused())
+	require.Eventually(t, func() bool {
+		return fx.g.connected(other.peerId)
+	}, 5*time.Second, 20*time.Millisecond, "WakeConnector must clear backoff and redial immediately")
+
+	// A space loaded while the iroh ticket is empty publishes once NotifyTicketReady fires.
+	fx.ep.setTicket("")
+	kv2 := newFakeKV(fx.self, fx.clock)
+	sp2 := &fakeSpace{kv: kv2, canWrite: true, members: map[string]bool{fx.self.identity: true}}
+	fx.g.SpaceLoaded("s2", sp2)
+	require.Eventually(t, fx.g.needPublish.Load, 3*time.Second, 10*time.Millisecond)
+	assert.Zero(t, kv2.setCount())
+
+	fx.ep.mu.Lock()
+	fx.ep.ticket = fx.self.ticket
+	fx.ep.mu.Unlock()
+	fx.g.NotifyTicketReady()
+	require.Eventually(t, func() bool {
+		return kv2.setCount() == 1
+	}, 3*time.Second, 10*time.Millisecond, "NotifyTicketReady must publish space loaded while ticket was empty")
+
+	// Quick PauseConnector -> WakeConnector while an in-flight dial unwinds late
+	// must neither record a StatusBook failure nor install backoff (pauseGen guard).
+	releaseLate := make(chan struct{})
+	lateStarted := make(chan struct{}, 1)
+	lateDone := make(chan struct{}, 1)
+	var lateOnce sync.Once
+	fx.pool.mu.Lock()
+	fx.pool.dialFn = func(ctx context.Context, id string) (peer.Peer, error) {
+		var isFirst bool
+		lateOnce.Do(func() { isFirst = true })
+		if isFirst {
+			lateStarted <- struct{}{}
+			<-ctx.Done()
+			<-releaseLate
+			lateDone <- struct{}{}
+			return nil, ctx.Err()
+		}
+		return irohPeer(id), nil
+	}
+	fx.pool.mu.Unlock()
+	fx.g.PauseConnector()
+	fx.g.WakeConnector()
+	select {
+	case <-lateStarted:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "late-unwinding dial did not start")
+	}
+	fx.g.PauseConnector()
+	fx.g.WakeConnector()
+	close(releaseLate)
+	select {
+	case <-lateDone:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "late-unwinding dial did not exit")
+	}
+	require.Eventually(t, func() bool {
+		return fx.g.connected(other.peerId)
+	}, 5*time.Second, 20*time.Millisecond, "connector must still redial without backoff after late-unwinding dial")
+	rec, _ = fx.status.Get(other.peerId)
+	assert.Zero(t, rec.Failures, "late-unwinding pause-aborted dial must not increment failure count")
+}
+
+func TestWakeConnectorPreservesDormantAndStaleTimers(t *testing.T) {
+	fx := newGlobalFixture(t, config.GlobalP2P{MaxConnections: 2, MaxDialsPerMinute: 60, DialTimeout: time.Second})
+	dormant := newTestPeer(t, "dormant")
+	stale := newTestPeer(t, "stale")
+	kv := newFakeKV(fx.self, fx.clock)
+	kv.put(dormant, dormant.ticket, fx.now.Add(-10*24*time.Hour))
+	kv.put(stale, stale.ticket, fx.now.Add(-3*time.Hour))
+	sp := &fakeSpace{
+		kv:       kv,
+		canWrite: true,
+		members:  map[string]bool{fx.self.identity: true, dormant.identity: true, stale.identity: true},
+	}
+	fx.pool.dialFn = func(context.Context, string) (peer.Peer, error) { return nil, errors.New("offline") }
+
+	fx.run(t)
+	fx.g.SpaceLoaded("s1", sp)
+	require.Eventually(t, func() bool {
+		fx.g.conn.mu.Lock()
+		defer fx.g.conn.mu.Unlock()
+		_, hasDormant := fx.g.conn.next[dormant.peerId]
+		_, hasStale := fx.g.conn.next[stale.peerId]
+		return fx.pool.dialCount() == 2 && hasDormant && hasStale
+	}, 3*time.Second, 5*time.Millisecond)
+	assert.Equal(t, TierDormant, fx.status.Tier(dormant.peerId))
+	assert.Equal(t, TierStale, fx.status.Tier(stale.peerId))
+
+	// Repeated background pauses and foreground wakes within minutes must
+	// not clear dormant/stale backoff timers or re-dial those peers.
+	for range 5 {
+		fx.advance(time.Minute)
+		fx.g.PauseConnector()
+		fx.g.WakeConnector()
+		time.Sleep(40 * time.Millisecond)
+	}
+	assert.Equal(t, 2, fx.pool.dialCount(), "dormant and stale peers must keep their slow probe timers across wakes")
+}
+
+func TestGlobalReopenTwoRelaysSettlesWithoutChurn(t *testing.T) {
+	t.Run("pending publish waits for settled ticket", func(t *testing.T) {
+		fx := newGlobalFixture(t, config.GlobalP2P{})
+		fx.g.publishDebounce = 250 * time.Millisecond
+		fx.g.relayChangeDebounce = 250 * time.Millisecond
+		tickA := mintTicket(t, fx.self.peerId, "https://relay-de.test")
+		tickB := mintTicket(t, fx.self.peerId, "https://relay-fr.test")
+
+		spExisting := fx.space()
+		spExisting.kv.put(fx.self, tickB, fx.now)
+		spNew := fx.space()
+
+		fx.ep.setTicket("")
+		<-fx.ep.updates
+		fx.run(t)
+
+		fx.g.SpaceLoaded("existing", spExisting)
+		fx.g.SpaceLoaded("new", spNew)
+		fx.drain(t)
+		assert.Zero(t, spExisting.kv.setCount())
+		assert.Zero(t, spNew.kv.setCount())
+
+		for _, tk := range []string{tickA, tickB} {
+			fx.ep.setTicket(tk)
+			fx.g.NotifyTicketReady()
+			time.Sleep(80 * time.Millisecond)
+		}
+		require.Eventually(t, func() bool {
+			return spNew.kv.setCount() == 1
+		}, 2*time.Second, 15*time.Millisecond, "new space must publish once after ticket settles")
+		time.Sleep(350 * time.Millisecond)
+		assert.Zero(t, spExisting.kv.setCount(), "existing space already holding settled ticket must write nothing")
+		assert.Equal(t, 1, spNew.kv.setCount(), "new space must write only the settled ticket, not the transient relay")
+		assert.False(t, fx.g.needPublish.Load(), "needPublish must be cleared after settled publish")
+		spNew.kv.mu.Lock()
+		gotTicket := string(spNew.kv.rows[fx.self.peerId].Value.Value)
+		spNew.kv.mu.Unlock()
+		assert.Equal(t, tickB, gotTicket, "new space must store the settled ticket")
+	})
+
+	t.Run("return through far relay back to near relay writes nothing", func(t *testing.T) {
+		fx := newGlobalFixture(t, config.GlobalP2P{})
+		fx.g.publishDebounce = publishDebounce
+		fx.g.relayChangeDebounce = relayChangeDebounce
+		far := mintTicket(t, fx.self.peerId, "https://relay-de.test")
+		near := mintTicket(t, fx.self.peerId, "https://relay-fr.test")
+
+		fx.ep.setTicket(near)
+		<-fx.ep.updates
+		fx.run(t)
+
+		spaces := make([]*fakeSpace, 3)
+		for i := range spaces {
+			spaces[i] = fx.space()
+			spaces[i].kv.put(fx.self, near, fx.now)
+			fx.g.SpaceLoaded(string(rune('a'+i)), spaces[i])
+		}
+		fx.drain(t)
+
+		fx.g.PauseConnector()
+		fx.ep.mu.Lock()
+		fx.ep.ticket = ""
+		fx.ep.mu.Unlock()
+		fx.g.ResetLive()
+		time.Sleep(50 * time.Millisecond)
+		fx.g.WakeConnector()
+		time.Sleep(130 * time.Millisecond)
+		fx.ep.setTicket(far)
+		fx.g.NotifyTicketReady()
+		time.Sleep(3120 * time.Millisecond)
+		fx.ep.setTicket(near)
+		fx.g.NotifyTicketReady()
+		time.Sleep(3500 * time.Millisecond)
+
+		for _, sp := range spaces {
+			assert.Zero(t, sp.kv.setCount(), "returning to the same home relay after a transient far relay must write nothing")
+		}
+		assert.False(t, fx.g.needPublish.Load())
+		assert.False(t, fx.g.ticketSettling.Load())
+	})
 }

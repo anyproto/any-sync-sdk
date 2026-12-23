@@ -534,6 +534,22 @@ dialed on a sync path; see `global-p2p.md`.
   any space loads, including on a new device.
 - **Sync status.** Per-space, per-object and peer state: see
   `sync-status-proposal.md`.
+- **Background lifecycle (`SDK.SetDeviceState`).** When the host reports
+  `DeviceBackground`, the SDK waits a 3 s grace window (or acts at once
+  when `socketsLost` is set) before pausing local mDNS discovery and the
+  global P2P connector and closing the iroh endpoint. Once background
+  pause is active and no sync-node stream is open, each space parks its
+  node-subscription retries instead of retrying every 2 s, and periodic
+  head-sync and `KeepAlive` resolve sync nodes only from already-live
+  pooled connections without dialing. With a live sync-node stream open
+  in the background, subscriptions and periodic head-sync continue as
+  normal (healing partial node drops on other spaces); explicit tree or
+  space fetches and outbound writes (`BroadcastMessage`) always dial
+  sync nodes on demand. If background pause activates with no sync-node
+  stream open and no reconnect pass ran on entry (for example, a process
+  launched in the background by a push), one bounded reconnect pass
+  runs. Opening a sync-node stream or returning to `DeviceForeground`
+  wakes all parked loops at once, without waiting for iroh to reopen.
 
 ### Files
 

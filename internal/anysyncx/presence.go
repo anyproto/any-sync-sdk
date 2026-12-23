@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peerobserver"
 	"github.com/anyproto/any-sync/nodeconf"
 
@@ -21,16 +22,25 @@ func networkRefusesClient(st nodeconf.NetworkCompatibilityStatus) bool {
 	return st == nodeconf.NetworkCompatibilityStatusIncompatible
 }
 
+// pickPeerNow returns a live pooled connection to id without dialing or
+// waiting, or nil when none is open right now.
+func pickPeerNow(p p2p.Picker, id string) peer.Peer {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	pr, err := p.Pick(ctx, id)
+	if err != nil {
+		return nil
+	}
+	return pr
+}
+
 // pickNow reports whether a live pool connection to id exists right
 // now. It never dials and never waits: a peer still being dialed is
 // not connected, and a spent context makes pool.Pick answer at once
 // instead of waiting on the dial. Sync status reads all presence
 // through it.
 func pickNow(p p2p.Picker, id string) bool {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	pr, err := p.Pick(ctx, id)
-	return err == nil && pr != nil
+	return pickPeerNow(p, id) != nil
 }
 
 // presenceObserver feeds pool connections opening and closing to sync

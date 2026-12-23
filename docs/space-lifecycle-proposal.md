@@ -192,12 +192,14 @@ references. After step 3 it runs the close sequence.
    parked set and gap set are empty.
 5. Release the runtime's storage reference.
 
-`GetSpace` and `PickSpace` return a published runtime from the callback
-table without the cache. For a runtime that is closing `GetSpace` fails
+`GetSpace` and `PickSpace` return the runtime the cache holds: one that
+its load has built but not returned is still the cache's to close. For a
+runtime that is closing `GetSpace` fails
 with `ErrSpaceClosing` and `PickSpace` reports no space, instead of
 waiting: the close may be waiting for the caller (a pass inside the Store
-that resolves its own space). Only an id with no runtime goes to the
-cache, where it waits for a load or a section.
+that resolves its own space). `GetSpace` waits for a load or a section;
+`PickSpace` waits for a load only, and reports no space for an id a
+section holds.
 
 ### Callbacks
 
@@ -331,9 +333,9 @@ keys and values, per-key FIFO ownership, no value pinning.
 ```go
 // Get returns the value or joins the one load of key. A load runs on a
 // goroutine of the cache, under the cache's context, with the input of
-// the Get that started it. It ends when its last waiter leaves and is
-// cancelled by an Exclusive or IfAbsent section and by Close; a Get
-// that waited on a cancelled load loads again.
+// the Get that started it. It is cancelled when its last waiter leaves,
+// by an Exclusive or IfAbsent section, and by Close; a Get that waited
+// on a load a section cancelled loads again.
 Get(ctx context.Context, key K, input A) (V, error)
 
 // Section runs fn while it owns key; a non-zero result of fn becomes
@@ -345,9 +347,10 @@ Get(ctx context.Context, key K, input A) (V, error)
 Section(ctx context.Context, key K, mode Mode, fn func(ctx context.Context) (V, error)) (value V, ran bool, err error)
 ```
 
-`Peek` reads a key without waiting, `Pick` waits for a load in flight
-without starting one, `Close` cancels the loads, closes the values and
-waits for both.
+`Peek` reads a key without waiting. `Pick` waits for a load in flight
+without starting one, and never for a section. `Close` cancels the
+loads, closes the values and waits for both until its context ends;
+then it returns `ErrIncomplete` and the rest finishes in the background.
 
 An `IfIdle` section is the reader's hold of an absent id: it does not
 cancel a load in flight.
@@ -360,7 +363,13 @@ names, the one a missing tree is fetched from.
 
 A load does not end with the Get that started it: a caller whose context
 ended has left a load that may still be running. Whatever must not
-overlap a load closes the cache, which waits for it: `Store.Close` does.
+overlap a load closes the cache and waits: `Store.Close` does, without
+a bound; `App.Close` gives up after 30 s.
+
+A load lasts while any caller waits for it, so the object load bounds
+the fetch of a tree the storage does not hold: a caller with no deadline
+would keep a fetch from a silent peer alive. The replay of a fetched
+tree is not bounded.
 
 A value's `Close` error skips the body of the `Exclusive` section that
 took it, so the runtime logs its close error and returns none.
@@ -484,8 +493,7 @@ Each model trace becomes a deterministic test in its phase.
   to 128 MiB (`sdk.db` page buffer). Not measured: spaces above 2,000
   objects, a connected network, a phone.
 - The object cache inside a Store closes values other callers still hold
-  (`object: closed` between `Get` and a write) and carries a create payload
-  through the load context. It needs its own model before a change.
+  (`object: closed` between `Get` and a write).
 - Boot loads spaces one at a time and list endpoints wait on loads. With
   independent per-space loads both can change; neither is part of this
   plan.

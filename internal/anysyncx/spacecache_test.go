@@ -375,9 +375,9 @@ func TestEvictSpace_ConcurrentCallerHonoursContextDeadline(t *testing.T) {
 }
 
 // TestCloseSpaces_ClosesALoadAwaitingItsPublish checks that CloseSpaces
-// closes a space whose load has left the load set and is not yet
-// published by the cache: the runtime table names it, and the close
-// waits for the publish.
+// closes a space whose load has left the load set and has not returned
+// to the cache: the runtime table names it, and the close ends the
+// load, whose runtime the cache closes.
 func TestCloseSpaces_ClosesALoadAwaitingItsPublish(t *testing.T) {
 	ctx := context.Background()
 	a := stubApp(&scriptedRegistry{})
@@ -392,7 +392,7 @@ func TestCloseSpaces_ClosesALoadAwaitingItsPublish(t *testing.T) {
 		}
 		rt := stubRuntime(a, id, a.buildTreeSyncerForSpace(id))
 		built <- rt
-		// The load is over; the cache publishes the runtime on return.
+		// The load is over but for its return to the cache.
 		select {
 		case <-loadCtx.Done():
 		case <-release:
@@ -476,4 +476,94 @@ func stubRuntimeCache(t *testing.T, a *App, prepare func(ts *treeSyncerAdapter))
 func requireClosing(t *testing.T, rt *spaceRuntime) {
 	t.Helper()
 	recv(t, rt.ts.job.ctx.Done(), "the close aborting the sync job")
+}
+
+// GetSpace does not hand out a runtime its load has built and not yet
+// returned: the cache may still close it.
+func TestGetSpace_WaitsForTheLoadToReturn(t *testing.T) {
+	ctx := context.Background()
+	a := stubApp(&scriptedRegistry{})
+	built, release := make(chan *spaceRuntime, 1), make(chan struct{})
+	a.spaceCache = newStubCache(t, func(_ context.Context, id string) (*spaceRuntime, error) {
+		rt := stubRuntime(a, id, a.buildTreeSyncerForSpace(id))
+		built <- rt
+		<-release
+		return rt, nil
+	})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
+
+	first := goGet(ctx, a, "sp")
+	rt := recv(t, built, "the load")
+	second := goGet(ctx, a, "sp")
+	requireBlocked(t, second, "GetSpace returned a runtime its load still holds")
+	releaseLoad()
+	for _, got := range []<-chan handleResult{first, second} {
+		r := recv(t, got, "GetSpace")
+		require.NoError(t, r.err)
+		assert.Same(t, rt, r.h)
+	}
+}
+
+// A GetSpace waiting behind the section that closes its space ends
+// with ErrSpaceClosing when the close starts: the close may wait for
+// the caller.
+func TestGetSpace_EndsWhenTheRuntimeStartsToClose(t *testing.T) {
+	ctx := context.Background()
+	a := stubApp(&scriptedRegistry{})
+	a.spaceCache = newStubCache(t, func(context.Context, string) (*spaceRuntime, error) {
+		return nil, errors.New("test: no load")
+	})
+	// Built and out of the cache, as a section leaves it before the close.
+	rt := stubRuntime(a, "sp", a.buildTreeSyncerForSpace("sp"))
+	entered, release := make(chan struct{}), make(chan struct{})
+	held := goErr(func() error {
+		_, _, err := a.section(ctx, "sp", ocache2.Exclusive, func(context.Context) error {
+			close(entered)
+			<-release
+			return nil
+		})
+		return err
+	})
+	recv(t, entered, "the section")
+
+	got := goGet(ctx, a, "sp")
+	requireBlocked(t, got, "GetSpace returned while the section held the space")
+	rt.cancel()
+	require.ErrorIs(t, recv(t, got, "GetSpace").err, ErrSpaceClosing)
+	close(release)
+	require.NoError(t, recv(t, held, "the section"))
+}
+
+// PickSpace waits for a load in flight, also one that has built its
+// runtime, and returns the space it loads; a closing space is a miss.
+func TestPickSpace_WaitsForALoadInFlight(t *testing.T) {
+	ctx := context.Background()
+	a := stubApp(&scriptedRegistry{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	a.spaceCache = newStubCache(t, func(_ context.Context, id string) (*spaceRuntime, error) {
+		rt := stubRuntime(a, id, a.buildTreeSyncerForSpace(id))
+		close(entered)
+		<-release
+		return rt, nil
+	})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseLoad)
+
+	got := goGet(ctx, a, "sp")
+	recv(t, entered, "the load")
+	picked := make(chan bool, 1)
+	go func() {
+		_, ok := a.PickSpace(ctx, "sp")
+		picked <- ok
+	}()
+	requireBlocked(t, picked, "PickSpace did not wait for the load")
+	releaseLoad()
+	assert.True(t, recv(t, picked, "PickSpace"))
+	loaded := recv(t, got, "GetSpace")
+	require.NoError(t, loaded.err)
+
+	loaded.h.(*spaceRuntime).closing.Store(true)
+	_, ok := a.PickSpace(ctx, "sp")
+	assert.False(t, ok, "PickSpace returned a closing space")
 }

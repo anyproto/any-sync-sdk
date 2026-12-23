@@ -482,18 +482,20 @@ func (s *Store) getWithPayload(ctx context.Context, objectId string, payload *tr
 // get returns the cached Object, or loads it with lp and the peer ctx
 // names.
 func (s *Store) get(ctx context.Context, objectId string, lp *loadPayload) (*object.Object, error) {
-	obj, state := s.cache.Peek(objectId, true)
-	if state != ocache2.Hit {
-		in := loadInput{payload: lp}
-		in.peerId, _ = peer.CtxPeerId(ctx)
-		var err error
-		if obj, err = s.cache.Get(ctx, objectId, in); err != nil {
-			return nil, err
-		}
+	in := loadInput{payload: lp}
+	in.peerId, _ = peer.CtxPeerId(ctx)
+	obj, err := s.cache.Get(ctx, objectId, in)
+	if err != nil {
+		return nil, err
 	}
 	s.touchReleased(objectId)
 	return obj, nil
 }
+
+// remoteLoadTimeout bounds the fetch of a tree the storage does not
+// hold: a load lasts while any caller waits for it, and a caller with
+// no deadline would keep a fetch from a silent peer alive.
+var remoteLoadTimeout = 2 * time.Minute
 
 // load is the cache's loader. The payload is taken first, so a load
 // with the caller's payload is marked as run before anything can fail
@@ -895,13 +897,11 @@ func (s *Store) Close() error {
 // every Object's close to end: what the store closes next is theirs to
 // use until then.
 func (s *Store) closeCache() {
-	for {
-		err := s.cache.Close(context.Background())
-		if !errors.Is(err, ocache2.ErrIncomplete) {
-			return
-		}
+	slow := time.AfterFunc(10*time.Second, func() {
 		storeLog.Warn("close: objects still closing", zap.String("spaceId", s.spaceId))
-	}
+	})
+	defer slow.Stop()
+	_ = s.cache.Close(context.Background())
 }
 
 // Closed reports that Close has started.

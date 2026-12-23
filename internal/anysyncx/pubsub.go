@@ -236,6 +236,10 @@ func (c *pubsubCrypto) derived(kid string, readKey crypto.SymKey) (crypto.SymKey
 	return key, nil
 }
 
+// memberPickTimeout bounds the membership check's wait for a space that
+// is loading: the check runs on the peer's stream read loop.
+const memberPickTimeout = time.Second
+
 // pubsubMembership is the engine's MembershipChecker: identity must be
 // StatusActive in the space's ACL. Resident spaces only (PickSpace,
 // never a load) — the check runs on peer-driven paths (inbound LAN
@@ -250,7 +254,9 @@ func (m *pubsubMembership) CheckMember(ctx context.Context, spaceId string, iden
 	if a == nil {
 		return errors.New("anysyncx: pubsub membership not wired")
 	}
-	handle, ok := a.PickSpace(ctx, spaceId)
+	pickCtx, cancel := context.WithTimeout(ctx, memberPickTimeout)
+	handle, ok := a.PickSpace(pickCtx, spaceId)
+	cancel()
 	if !ok {
 		return fmt.Errorf("anysyncx: pubsub: space %s not resident: %w", spaceId, pubsubproto.ErrNotAMember)
 	}

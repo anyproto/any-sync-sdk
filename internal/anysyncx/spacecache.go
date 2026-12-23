@@ -281,26 +281,56 @@ func (a *App) resident(id string) (r *spaceRuntime, closing bool) {
 }
 
 // GetSpace returns a handle for the given space id, loading it through
-// the cache if necessary. A loaded space is returned without the cache,
-// and a space whose runtime is closing fails with ErrSpaceClosing: the
-// close may be waiting for the caller. A space held by an exclusive
-// section loads when the section ends.
+// the cache if necessary. A space whose runtime is closing fails with
+// ErrSpaceClosing: the close may be waiting for the caller. A space
+// held by an exclusive section loads when the section ends.
 func (a *App) GetSpace(ctx context.Context, id string) (SpaceHandle, error) {
 	if a.spaceCache == nil {
 		return nil, errors.New("anysyncx: space cache not initialised")
 	}
-	r, closing := a.resident(id)
-	switch {
-	case closing:
+	// Only the cache serves a runtime: one its load has built is the
+	// cache's to keep or to close until the load returns.
+	if _, closing := a.resident(id); closing {
 		return nil, ErrSpaceClosing
-	case r != nil:
-		return r, nil
 	}
-	rt, err := a.spaceCache.Get(ctx, id, struct{}{})
-	if err != nil {
-		return nil, err
+	if rt, state := a.spaceCache.Peek(id, true); state == ocache2.Hit {
+		return rt, nil
 	}
-	return rt, nil
+	// A built runtime the cache does not hold is on its way in or out.
+	// The wait ends when it starts to close: a section takes it out of
+	// the cache before the close marks it, and waits for its callers.
+	getCtx, r := ctx, a.builtRuntime(id)
+	if r != nil {
+		var cancel context.CancelFunc
+		getCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(r.ctx, cancel)()
+	}
+	rt, err := a.spaceCache.Get(getCtx, id, struct{}{})
+	switch {
+	case err == nil:
+		return rt, nil
+	case getCtx.Err() != nil && ctx.Err() == nil:
+		return nil, ErrSpaceClosing
+	}
+	return nil, err
+}
+
+// builtRuntime returns id's runtime once its load has built it.
+func (a *App) builtRuntime(id string) *spaceRuntime {
+	if a.sync == nil {
+		return nil
+	}
+	r := a.sync.runtime(id)
+	if r == nil {
+		return nil
+	}
+	select {
+	case <-r.ready:
+		return r
+	default:
+		return nil
+	}
 }
 
 // seededLoadRounds bounds the sections LoadSeeded tries on a space that
@@ -455,22 +485,18 @@ func (a *App) readStorageMode(ctx context.Context, id string, wait bool, fn func
 }
 
 // PickSpace returns a handle only if the space is already resident in
-// the cache; it never triggers a load. ok is false when the space is
-// not loaded. Cheap read
-// paths such as Spaces().List must use this rather than GetSpace: a
-// commonspace.Init can block indefinitely when the responsible
-// sync-node is unreachable, and a per-row List load would hang the
-// whole call.
+// the cache; it never triggers a load. It waits for a load in flight
+// and for nothing else: a space that is closing or held by an exclusive
+// section is not loaded. Cheap read paths such as Spaces().List must
+// use this rather than GetSpace: a commonspace.Init can block
+// indefinitely when the responsible sync-node is unreachable, and a
+// per-row List load would hang the whole call.
 func (a *App) PickSpace(ctx context.Context, id string) (SpaceHandle, bool) {
 	if a.spaceCache == nil {
 		return nil, false
 	}
-	r, closing := a.resident(id)
-	switch {
-	case closing:
+	if _, closing := a.resident(id); closing {
 		return nil, false
-	case r != nil:
-		return r, true
 	}
 	rt, err := a.spaceCache.Pick(ctx, id)
 	if err != nil {
@@ -578,18 +604,16 @@ func (a *App) EvictSpace(ctx context.Context, id string) error {
 	return err
 }
 
-// spaceCacheCloseRounds bounds the waits of closeSpaceCache; one wait
-// is the cache's own close timeout.
-const spaceCacheCloseRounds = 3
+// spaceCacheCloseTimeout bounds the wait of closeSpaceCache.
+const spaceCacheCloseTimeout = 30 * time.Second
 
 // closeSpaceCache closes the cache and waits for its runtimes to close:
 // what the App closes next is still in use by a runtime that has not. A
-// load or a close that outlasts the rounds is left running.
+// load or a close that outlasts the wait is left running.
 func (a *App) closeSpaceCache() {
-	for range spaceCacheCloseRounds {
-		if err := a.spaceCache.Close(context.Background()); !errors.Is(err, ocache2.ErrIncomplete) {
-			return
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), spaceCacheCloseTimeout)
+	defer cancel()
+	if errors.Is(a.spaceCache.Close(ctx), ocache2.ErrIncomplete) {
+		cacheLog.Warn("close: spaces still closing")
 	}
-	cacheLog.Warn("close: spaces still closing")
 }

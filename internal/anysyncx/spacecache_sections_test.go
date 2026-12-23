@@ -571,8 +571,8 @@ func goGet(ctx context.Context, a *App, id string) <-chan handleResult {
 
 // TestLoadSeeded_SpaceClosingAtEverySection checks that a seeded load
 // never loads its space without the seed: a space every section finds
-// loaded and closing ends the load with ErrSpaceClosing after the
-// bounded rounds, Prepare unrun and no load of its own.
+// loaded and closing ends the load with ErrSpaceClosing, Prepare unrun
+// and no load of its own.
 func TestLoadSeeded_SpaceClosingAtEverySection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
 	defer cancel()
@@ -595,4 +595,32 @@ func TestLoadSeeded_SpaceClosingAtEverySection(t *testing.T) {
 	assert.False(t, prepared)
 	assert.Zero(t, prepares)
 	assert.Len(t, hooks.attachments(sp.id), 1, "a load other than the test's")
+}
+
+// PickSpace does not wait for an exclusive section: the space it holds
+// is not loaded, however long the section runs.
+func TestPickSpace_DoesNotWaitForASection(t *testing.T) {
+	ctx := context.Background()
+	a := newOfflineApp(t)
+	sp := deriveTestSpace(t, a, "test.pick.section", true)
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	held := make(chan error, 1)
+	go func() {
+		held <- a.WithSpaceClosed(ctx, sp.id, func(context.Context) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	recv(t, entered, "the section")
+
+	picked := make(chan bool, 1)
+	go func() {
+		_, ok := a.PickSpace(ctx, sp.id)
+		picked <- ok
+	}()
+	assert.False(t, recv(t, picked, "PickSpace"))
+	close(release)
+	require.NoError(t, recv(t, held, "the section"))
 }

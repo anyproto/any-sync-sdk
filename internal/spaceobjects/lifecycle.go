@@ -14,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -292,6 +293,12 @@ type openTreeParams struct {
 func (s *Store) openTree(ctx context.Context, p openTreeParams) (tree objecttree.ObjectTree, err error) {
 	objectId, payload, listener := p.objectId, p.payload, p.listener
 	tb := p.cs.TreeBuilder()
+	// Only the fetch is bounded: the replay of what it stores is not.
+	if _, err := peer.CtxPeerId(ctx); err == nil && payload == nil && !s.HoldsTree(ctx, objectId) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remoteLoadTimeout)
+		defer cancel()
+	}
 	if payload != nil {
 		tree, err := tb.PutTree(ctx, *payload, listener)
 		if err == nil {

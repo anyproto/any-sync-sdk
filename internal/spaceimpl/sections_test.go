@@ -29,8 +29,10 @@ const (
 	// frameWaitHeld is a section waiting for its id: a section holds
 	// it, or the load it cancelled has not ended.
 	frameWaitHeld = "ocache2.(*Cache[...]).waitTicketHead("
-	// frameGetWaitHeld is a Get waiting for an id a section holds.
-	frameGetWaitHeld = "ocache2.(*Cache[...]).getSlow("
+	// frameGetSlow is a Get that missed; with frameGetFlight it waits
+	// on a load, without it for an id a section holds.
+	frameGetSlow   = "ocache2.(*Cache[...]).getSlow("
+	frameGetFlight = "ocache2.(*Cache[...]).waitFlight("
 )
 
 // OneToOne right after the delete of the same 1-1 waits for an offload
@@ -322,7 +324,7 @@ func TestSections_LoadDuringTheOffloadWaitsThenIsRefused(t *testing.T) {
 	offloaded := goErr(func() error { return e.s.OffloadDeleted(e.ctx, f.id) })
 	recv(t, sweep.entered, "the offload's sweep")
 	loaded := goCall(func() (any, error) { return e.s.StoreFor(e.ctx, f.id) })
-	requireWaiting(t, "StoreFor waits for the offload's section", frameStoreFor, frameGetWaitHeld)
+	requireGetWaitsHeld(t, "StoreFor waits for the offload's section", frameStoreFor)
 	sweep.release()
 
 	require.NoError(t, recv(t, offloaded, "the offload"))
@@ -617,6 +619,17 @@ func requireWaiting(t *testing.T, what string, frames ...string) {
 	require.Eventually(t, func() bool {
 		return slices.ContainsFunc(goroutineStacks(), func(g string) bool {
 			return !slices.ContainsFunc(frames, func(f string) bool { return !strings.Contains(g, f) })
+		})
+	}, lifecycleTimeout, time.Millisecond, what)
+}
+
+// requireGetWaitsHeld waits until a goroutine running frame waits in a
+// Get for an id a section holds, not for a load.
+func requireGetWaitsHeld(t *testing.T, what, frame string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(goroutineStacks(), func(g string) bool {
+			return strings.Contains(g, frame) && strings.Contains(g, frameGetSlow) && !strings.Contains(g, frameGetFlight)
 		})
 	}, lifecycleTimeout, time.Millisecond, what)
 }

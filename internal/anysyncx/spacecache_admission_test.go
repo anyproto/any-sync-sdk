@@ -3,6 +3,8 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -107,8 +109,8 @@ func (s testSpace) pushRequest() *spacesyncproto.SpacePushRequest {
 	}}
 }
 
-// joinCtx closes joined when ocache reads its Done: the caller has found
-// or created the cache entry and waits on that one load.
+// joinCtx closes joined when the cache first reads its Done: the caller
+// is about to wait for the key, and may not have joined a load yet.
 type joinCtx struct {
 	context.Context
 	once   sync.Once
@@ -122,6 +124,16 @@ func (c *joinCtx) Done() <-chan struct{} {
 
 func newJoinCtx(ctx context.Context) *joinCtx {
 	return &joinCtx{Context: ctx, joined: make(chan struct{})}
+}
+
+// requireJoined waits until n goroutines wait on a load of the cache.
+func requireJoined(t *testing.T, n int) {
+	t.Helper()
+	buf := make([]byte, 4<<20)
+	require.Eventually(t, func() bool {
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		return strings.Count(stacks, "ocache2.(*Cache[...]).waitFlight(") >= n
+	}, 10*time.Second, time.Millisecond, "the callers join the load")
 }
 
 func newOfflineApp(t *testing.T) *App {
@@ -317,21 +329,13 @@ func TestLoadSpace_ConcurrentCallersShareVerdict(t *testing.T) {
 				err error
 			}
 			results := make(chan result, callers)
-			ctxs := make([]*joinCtx, callers)
-			for i := range ctxs {
-				ctxs[i] = newJoinCtx(ctx)
-				go func(c *joinCtx) {
-					h, err := a.GetSpace(c, sp.id)
+			for range callers {
+				go func() {
+					h, err := a.GetSpace(ctx, sp.id)
 					results <- result{h, err}
-				}(ctxs[i])
+				}()
 			}
-			for _, c := range ctxs {
-				select {
-				case <-c.joined:
-				case <-time.After(10 * time.Second):
-					require.FailNow(t, "a caller never joined the load")
-				}
-			}
+			requireJoined(t, callers)
 			close(release)
 
 			var handles []SpaceHandle

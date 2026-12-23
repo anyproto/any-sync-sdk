@@ -361,7 +361,7 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 	}()
 	select {
 	case <-stopped:
-		t.Fatal("Close returned while a rebuild was still in flight")
+		require.FailNow(t, "Close returned while a rebuild was still in flight")
 	case <-time.After(50 * time.Millisecond):
 	}
 
@@ -369,7 +369,7 @@ func TestReindex_CloseWaitsForSweep(t *testing.T) {
 	select {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not return after the rebuild finished")
+		require.FailNow(t, "Close did not return after the rebuild finished")
 	}
 
 	// Documented "safe to call multiple times" — and two shutdown paths

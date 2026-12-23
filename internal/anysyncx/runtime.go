@@ -85,9 +85,9 @@ type spaceRuntime struct {
 	cancel context.CancelFunc
 	// ready closes when the runtime is published.
 	ready chan struct{}
-	// closing is set by a closer before it takes the runtime out of the
-	// cache: GetSpace refuses the id from then on instead of waiting
-	// for a close that may wait for the caller.
+	// closing is set when the close starts, or the App's: GetSpace
+	// refuses the id from then on instead of waiting for a close that
+	// may wait for the caller.
 	closing atomic.Bool
 
 	mu       sync.Mutex

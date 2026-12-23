@@ -1088,7 +1088,8 @@ func (s *Store) runSweepTask(sweeperCtx context.Context, objectId string) {
 	s.Release(objectId)
 }
 
-// stopSweep cancels this store's queued/in-flight sweep work and waits for any active load to finish.
+// stopSweep cancels this store's queued and in-flight sweep work. A
+// load the sweep started may still run; closeCache waits for it.
 func (s *Store) stopSweep() {
 	s.sweepMu.Lock()
 	s.sweepClosed = true

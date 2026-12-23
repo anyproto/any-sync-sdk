@@ -303,6 +303,7 @@ func newGlobalFixture(t *testing.T, cfg config.GlobalP2P) *globalFixture {
 	g.pool = fx.pool
 	g.dialer = fx.pool
 	g.publishDebounce = 50 * time.Millisecond
+	g.relayChangeDebounce = 50 * time.Millisecond
 	g.subscribe = func(spaceId string, h KVHandler) func() {
 		fx.mu.Lock()
 		fx.handlers[spaceId] = h
@@ -1396,6 +1397,7 @@ func TestGlobalReopenTwoRelaysSettlesWithoutChurn(t *testing.T) {
 	t.Run("pending publish waits for settled ticket", func(t *testing.T) {
 		fx := newGlobalFixture(t, config.GlobalP2P{})
 		fx.g.publishDebounce = 250 * time.Millisecond
+		fx.g.relayChangeDebounce = 250 * time.Millisecond
 		tickA := mintTicket(t, fx.self.peerId, "https://relay-de.test")
 		tickB := mintTicket(t, fx.self.peerId, "https://relay-fr.test")
 
@@ -1434,6 +1436,7 @@ func TestGlobalReopenTwoRelaysSettlesWithoutChurn(t *testing.T) {
 	t.Run("return through far relay back to near relay writes nothing", func(t *testing.T) {
 		fx := newGlobalFixture(t, config.GlobalP2P{})
 		fx.g.publishDebounce = publishDebounce
+		fx.g.relayChangeDebounce = relayChangeDebounce
 		far := mintTicket(t, fx.self.peerId, "https://relay-de.test")
 		near := mintTicket(t, fx.self.peerId, "https://relay-fr.test")
 

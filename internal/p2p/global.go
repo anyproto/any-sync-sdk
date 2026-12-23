@@ -159,8 +159,10 @@ type Global struct {
 	dialer       globalDialer
 	subscribe    KVSubscriber
 	now          func() time.Time
-	// publishDebounce coalesces ticket changes before republishing.
-	publishDebounce time.Duration
+	// publishDebounce coalesces ticket changes before republishing;
+	// relayChangeDebounce waits for go-iroh's relay measurement to settle.
+	publishDebounce     time.Duration
+	relayChangeDebounce time.Duration
 
 	mu     sync.Mutex
 	spaces map[string]*globalSpace
@@ -201,19 +203,20 @@ type Global struct {
 // NewGlobal builds the layer; zero budget fields take their defaults.
 func NewGlobal(cfg config.GlobalP2P, selfPeerId, selfIdentity string, store *PeerStore, status *StatusBook, book *AddrBook) *Global {
 	g := &Global{
-		cfg:             cfg.WithDefaults(),
-		selfPeerId:      selfPeerId,
-		selfIdentity:    selfIdentity,
-		store:           store,
-		status:          status,
-		book:            book,
-		now:             time.Now,
-		publishDebounce: publishDebounce,
-		spaces:          map[string]*globalSpace{},
-		live:            map[string]peer.Peer{},
-		pending:         map[string]time.Time{},
-		tasks:           make(chan task, taskQueueSize),
-		publishWake:     make(chan struct{}, 1),
+		cfg:                 cfg.WithDefaults(),
+		selfPeerId:          selfPeerId,
+		selfIdentity:        selfIdentity,
+		store:               store,
+		status:              status,
+		book:                book,
+		now:                 time.Now,
+		publishDebounce:     publishDebounce,
+		relayChangeDebounce: relayChangeDebounce,
+		spaces:              map[string]*globalSpace{},
+		live:                map[string]peer.Peer{},
+		pending:             map[string]time.Time{},
+		tasks:               make(chan task, taskQueueSize),
+		publishWake:         make(chan struct{}, 1),
 	}
 	g.conn = newConnector(g)
 	return g
@@ -382,13 +385,6 @@ func (g *Global) schedulePublish() {
 	case g.publishWake <- struct{}{}:
 	default:
 	}
-}
-
-func (g *Global) changeDebounce() time.Duration {
-	if g.publishDebounce != publishDebounce {
-		return g.publishDebounce
-	}
-	return relayChangeDebounce
 }
 
 // ConnectorPaused reports whether the global connector is background-paused.
@@ -892,7 +888,7 @@ func (g *Global) watchTicket(initialTicket string) {
 			}
 		default:
 			if resetTimer || !pending {
-				arm(g.changeDebounce(), true)
+				arm(g.relayChangeDebounce, true)
 			}
 		}
 	}

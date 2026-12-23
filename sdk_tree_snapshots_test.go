@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/query"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -165,6 +168,29 @@ func (d *tsDevice) conversation() {
 	}
 }
 
+// eraseAuthors blanks the authors of the object's stored messages, as an
+// SDK that can't replay tree snapshots leaves them.
+func (d *tsDevice) eraseAuthors(objectId string) {
+	d.t.Helper()
+	d.updateRows(objectId+"_"+tsMessages, nil, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Set("by", a.NewString(""))
+		return v, true, nil
+	}))
+}
+
+// updateRows changes rows of the closed device's database.
+func (d *tsDevice) updateRows(collection string, filter query.Filter, mod query.Modifier) {
+	d.t.Helper()
+	db, err := anystore.Open(d.ctx, filepath.Join(d.dataDir, "sdk.db"), nil)
+	require.NoError(d.t, err)
+	defer func() { require.NoError(d.t, db.Close()) }()
+	coll, err := db.OpenCollection(d.ctx, collection)
+	require.NoError(d.t, err)
+	res, err := coll.Find(filter).Update(d.ctx, mod)
+	require.NoError(d.t, err)
+	require.NotZero(d.t, res.Modified)
+}
+
 // A replay over tree snapshots rebuilds the rows it built live: authors,
 // author-gated edits and deletes, and the object's creation time.
 func TestTreeSnapshots_ReplayRebuildsTheSameRows(t *testing.T) {
@@ -224,4 +250,39 @@ func TestTreeSnapshots_HistoryReachesTheRoot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, dbg.TreeLen, posts)
 	assert.Greater(t, dbg.Snapshots, 2)
+}
+
+// Rows an older SDK built from a tree with snapshots are rebuilt once per
+// space; an object without snapshots keeps its rows.
+func TestTreeSnapshots_RowsOfAnOlderSDKAreRebuiltOnce(t *testing.T) {
+	tsSnapshotEvery(t, 4)
+	d := newTSDevice(t)
+	short, err := d.sp.Objects().Create(d.ctx, space.CreateObjectOpts{Type: tsType})
+	require.NoError(t, err)
+	long := d.chat
+	d.chat = short
+	shortId := d.post("short")
+	d.chat = long
+	d.conversation()
+	live := d.messages()
+	require.Len(t, live, 7)
+
+	asOlderSDK := query.ModifyFunc(func(_ *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Del("sr")
+		return v, true, nil
+	})
+	d.reopen(func() {
+		d.eraseAuthors(long)
+		d.eraseAuthors(short)
+		d.updateRows("_meta", query.Key{Path: []string{"id"}, Filter: query.NewComp(query.CompOpEq, "space:"+d.spaceId)}, asOlderSDK)
+	})
+	assert.Equal(t, live, d.messages())
+	d.chat = short
+	assert.Equal(t, "short by ", d.messages()[shortId], "no snapshot, no rebuild")
+	d.chat = long
+
+	d.reopen(func() { d.eraseAuthors(long) })
+	for id, text := range d.messages() {
+		assert.Regexp(t, " by $", text, "the pass runs once: %s", id)
+	}
 }

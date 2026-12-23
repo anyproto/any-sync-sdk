@@ -61,6 +61,10 @@ const (
 	// consumer uses to detect a renumbered applySeq axis and full-reindex.
 	metaGenerationKey = "gen"
 
+	// metaSnapshotRowsKey on the `space:<id>` row records that
+	// MarkSnapshotRowsStale ran for the space.
+	metaSnapshotRowsKey = "sr"
+
 	collParentMetaPrefix = "cp:"
 	collParentField      = "p"
 	collParentDirtyField = "d"
@@ -539,6 +543,60 @@ func BackfillApplySeq(ctx context.Context, coll anystore.Collection, spaceId str
 		return fmt.Errorf("crdt: applyseq backfill flag: %w", err)
 	}
 	return nil
+}
+
+// SnapshotRowsMarked reports whether MarkSnapshotRowsStale ran for spaceId.
+func SnapshotRowsMarked(ctx context.Context, coll anystore.Collection, spaceId string) (bool, error) {
+	doc, err := coll.FindId(ctx, SpaceMetaKey(spaceId))
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return doc.Value().GetBool(metaSnapshotRowsKey), nil
+}
+
+// MarkSnapshotRowsStale marks every dataset of objectIds for a rebuild, by
+// storing handler version 0, and records on the space's row that it ran. An
+// SDK that replays only a tree's loaded part builds rows of a tree with
+// snapshots without authors; the ones it left are rebuilt once.
+func MarkSnapshotRowsStale(ctx context.Context, db anystore.DB, spaceId string, objectIds []string) error {
+	coll, err := db.Collection(ctx, MetaCollectionName)
+	if err != nil {
+		return fmt.Errorf("crdt: open %s: %w", MetaCollectionName, err)
+	}
+	stale := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		hv := v.GetObject(metaHandlerVersionsKey)
+		if hv == nil || v.GetBool(metaDeletedKey) {
+			return v, false, nil
+		}
+		zero := a.NewObject()
+		hv.Visit(func(name []byte, _ *anyenc.Value) {
+			zero.Set(string(name), a.NewNumberInt(0))
+		})
+		v.Set(metaHandlerVersionsKey, zero)
+		return v, true, nil
+	})
+	marked := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Set(metaSnapshotRowsKey, a.NewTrue())
+		return v, true, nil
+	})
+	tx, err := db.WriteTx(ctx)
+	if err != nil {
+		return fmt.Errorf("crdt: begin snapshot rows tx: %w", err)
+	}
+	for _, id := range objectIds {
+		if _, err = coll.UpdateId(tx.Context(), id, stale); err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
+			_ = tx.Rollback()
+			return fmt.Errorf("crdt: mark snapshot rows of %s: %w", id, err)
+		}
+	}
+	if _, err = coll.UpsertId(tx.Context(), SpaceMetaKey(spaceId), marked); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("crdt: record snapshot rows check: %w", err)
+	}
+	return tx.Commit()
 }
 
 // HandlerVersions returns a map of dataset→version from the Controller's

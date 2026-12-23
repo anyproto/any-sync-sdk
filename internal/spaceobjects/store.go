@@ -834,6 +834,9 @@ func NewStore(cfg StoreConfig) *Store {
 			s.readMat = newReadMaterializer(s)
 		}
 	}
+	if err := s.markSnapshotRows(context.Background()); err != nil {
+		storeLog.Warn("mark rows of trees with snapshots", zap.String("spaceId", s.spaceId), zap.Error(err))
+	}
 	s.cache = ocache2.New(s.load, ocache2.Options{TTL: objectCacheTTL, GCPeriod: objectCacheGC})
 	s.passCond = sync.NewCond(&s.passStateMu)
 	s.initCollectionParents(context.Background())

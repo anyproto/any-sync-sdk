@@ -166,28 +166,14 @@ func (s *Service) OnFileJobChange(job status.Job, _ bool) {
 
 // SpaceFiles is the gc.RowResolver bulk surface: fileId → durable for
 // every live file row of the space, one pass over its payloads
-// objects. An unloadable space is an error — GC retains on it.
+// objects. An unloadable space, unresolved tree, read failure, or active
+// apply gap is an error so GC retains cached files conservatively.
 func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]bool, error) {
 	impl, err := s.implFor(ctx, spaceId)
 	if err != nil {
 		return nil, err
 	}
-	pa := impl.PayloadsInternal()
-	objIds, err := impl.store.TreeIdsByChangeType(ctx, payloads.ChangeType)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]bool{}
-	for _, objId := range objIds {
-		rows, err := pa.listRowsIn(ctx, objId)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range rows {
-			out[row.Id] = row.NetworkSign != ""
-		}
-	}
-	return out, nil
+	return spaceFilesFromImpl(ctx, impl)
 }
 
 // ResolveIntent is the gc.RowResolver heal hook: the live rows of
@@ -255,4 +241,33 @@ func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileSt
 		}
 	}
 	return st, nil
+}
+
+func spaceFilesFromImpl(ctx context.Context, impl *spaceImpl) (map[string]bool, error) {
+	pa := impl.PayloadsInternal()
+	insp, err := impl.store.InspectTreeIdsByChangeType(ctx, payloads.ChangeType)
+	if err != nil {
+		return nil, err
+	}
+	if len(insp.Unresolved) > 0 {
+		return nil, fmt.Errorf("files: space %s has %d unresolved trees", impl.id, len(insp.Unresolved))
+	}
+	out := make(map[string]bool)
+	for _, t := range insp.Materialized {
+		rows, err := pa.listRowsIn(ctx, t.TreeId)
+		if err != nil {
+			return nil, err
+		}
+		hasGap, err := impl.store.HasObjectApplyGap(ctx, t.TreeId)
+		if err != nil {
+			return nil, err
+		}
+		if hasGap {
+			return nil, fmt.Errorf("files: space %s payloads tree %s has an unapplied change gap", impl.id, t.TreeId)
+		}
+		for _, row := range rows {
+			out[row.Id] = row.NetworkSign != ""
+		}
+	}
+	return out, nil
 }

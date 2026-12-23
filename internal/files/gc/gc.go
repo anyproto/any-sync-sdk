@@ -20,7 +20,9 @@ package gc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +65,90 @@ type RowResolver interface {
 // (wired to the files work queue; nil in tests that don't care).
 type Enqueue func(ctx context.Context, spaceId, fileId string) error
 
+// BlockedSpacesError reports spaces whose live file rows could not be resolved
+// during a cache reclamation pass. Cached bytes in those spaces were retained;
+// any returned freed byte count still reflects bytes reclaimed from healthy
+// spaces.
+type BlockedSpacesError struct {
+	SpaceIds []string
+}
+
+func (e *BlockedSpacesError) Error() string {
+	return fmt.Sprintf("files gc: retained cached files for %d unresolvable spaces: %s",
+		len(e.SpaceIds), strings.Join(e.SpaceIds, ", "))
+}
+
+type rowsEntry struct {
+	files map[string]bool
+	err   error
+}
+
+// rowsCache memoizes SpaceFiles per GC run (one lookup per space per pass,
+// caching both successes and failures so a broken space is neither retried nor
+// logged per CAR).
+type rowsCache struct {
+	rows RowResolver
+	m    map[string]rowsEntry
+}
+
+func (c *rowsCache) space(ctx context.Context, spaceId string) (map[string]bool, error) {
+	if entry, ok := c.m[spaceId]; ok {
+		return entry.files, entry.err
+	}
+	files, err := c.rows.SpaceFiles(ctx, spaceId)
+	if ctx.Err() != nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, ctx.Err()
+	}
+	c.m[spaceId] = rowsEntry{files: files, err: err}
+	if err != nil {
+		log.Warn("space files unavailable; retaining cached files",
+			zap.String("spaceId", spaceId), zap.Error(err))
+	}
+	return files, err
+}
+
+func (c *rowsCache) blockedError() error {
+	var blocked []string
+	for spaceId, entry := range c.m {
+		if entry.err != nil {
+			blocked = append(blocked, spaceId)
+		}
+	}
+	if len(blocked) == 0 {
+		return nil
+	}
+	slices.Sort(blocked)
+	return &BlockedSpacesError{SpaceIds: blocked}
+}
+
+func newRowsCache(rows RowResolver) *rowsCache {
+	return &rowsCache{rows: rows, m: make(map[string]rowsEntry)}
+}
+
+// evictAction is one planned reclamation (collected while streaming,
+// applied after the iteration closes — no writes under an open iter).
+type evictAction struct {
+	seenRefs   []string
+	spaceId    string
+	root       cid.Cid
+	size       int64
+	referenced bool // live durable refs remain → offload; none → delete
+}
+
+// sweepAction is one planned safety-GC mutation.
+type sweepAction struct {
+	seenRefs  []string
+	deadRefs  []string // refs whose rows are gone → prune
+	intents   []store.Intent
+	spaceId   string
+	root      cid.Cid
+	remove    bool // unreferenced past grace → delete the CAR + row
+	stalePart bool // durable partial past TTL → offload
+}
+
 // Service owns cache accounting, the budget sweep and the safety GC.
 // One per SDK.
 type Service struct {
@@ -79,29 +165,6 @@ type Service struct {
 // periodic sweep only when the embedder configured a cadence.
 func New(st *store.Store, rows RowResolver, enqueue Enqueue) *Service {
 	return &Service{store: st, rows: rows, enqueue: enqueue}
-}
-
-// rowsCache memoizes SpaceFiles per GC run (one listing per space per
-// pass, however many CARs the pass touches).
-type rowsCache struct {
-	rows RowResolver
-	m    map[string]map[string]bool
-}
-
-func newRowsCache(rows RowResolver) *rowsCache {
-	return &rowsCache{rows: rows, m: map[string]map[string]bool{}}
-}
-
-func (c *rowsCache) space(ctx context.Context, spaceId string) (map[string]bool, error) {
-	if files, ok := c.m[spaceId]; ok {
-		return files, nil
-	}
-	files, err := c.rows.SpaceFiles(ctx, spaceId)
-	if err != nil {
-		return nil, err
-	}
-	c.m[spaceId] = files
-	return files, nil
 }
 
 // Run starts the periodic safety sweep at the given cadence. No-op
@@ -149,21 +212,13 @@ func (s *Service) CacheSize(ctx context.Context) (int64, error) {
 	return total, err
 }
 
-// evictAction is one planned reclamation (collected while streaming,
-// applied after the iteration closes — no writes under an open iter).
-type evictAction struct {
-	seenRefs   []string
-	spaceId    string
-	root       cid.Cid
-	size       int64
-	referenced bool // live durable refs remain → offload; none → delete
-}
-
 // FreeUp drops local bytes until at least want bytes are reclaimed,
 // least-recently-used first, touching only CARs that are safe to drop
 // (every live ref durable → offload; no live refs → delete). Returns
 // the bytes actually freed — less than want when nothing else is
-// evictable.
+// evictable — together with a *BlockedSpacesError when any consulted
+// space could not be resolved (freed still reflects bytes reclaimed
+// from healthy spaces).
 func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err error) {
 	var (
 		planned    int64
@@ -189,7 +244,13 @@ func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err erro
 			return 0, ctx.Err()
 		}
 		evictable, referenced, rerr := s.classify(ctx, cache, info)
-		if rerr != nil || !evictable {
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			continue
+		}
+		if !evictable {
 			continue
 		}
 		if !referenced {
@@ -218,7 +279,7 @@ func (s *Service) FreeUp(ctx context.Context, want int64) (freed int64, err erro
 		}
 		freed += s.applyEvict(ctx, a, now)
 	}
-	return freed, nil
+	return freed, cache.blockedError()
 }
 
 func (s *Service) applyEvict(ctx context.Context, a evictAction, now time.Time) int64 {
@@ -249,17 +310,6 @@ func (s *Service) applyEvict(ctx context.Context, a evictAction, now time.Time) 
 	return a.size
 }
 
-// sweepAction is one planned safety-GC mutation.
-type sweepAction struct {
-	seenRefs  []string
-	deadRefs  []string // refs whose rows are gone → prune
-	intents   []store.Intent
-	spaceId   string
-	root      cid.Cid
-	remove    bool // unreferenced past grace → delete the CAR + row
-	stalePart bool // durable partial past TTL → offload
-}
-
 // Sweep is the automatic safety pass: prune refs whose rows are gone,
 // delete CARs unreferenced past the grace period, and drop stale
 // durable partials past the TTL. Never touches referenced complete
@@ -285,6 +335,9 @@ func (s *Service) Sweep(ctx context.Context) error {
 		}
 		files, rerr := cache.space(ctx, info.SpaceId)
 		if rerr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			continue // conservative: unresolvable space retains
 		}
 		var (

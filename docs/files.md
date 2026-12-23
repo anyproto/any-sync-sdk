@@ -243,7 +243,9 @@ unreferenced; the only copy of a not-yet-durable file is never dropped.
   `ErrFileNotBackedUp` unless durable; inline files are a no-op. Content
   shared through dedup is offloaded for every row that uses it.
 - `SDK.FreeUpFileCache(bytes)` — LRU sweep toward a byte target; returns
-  what was actually freed.
+  what was actually freed. If any consulted space cannot be resolved, its
+  cached files are retained and `*FileCacheBlockedError` is returned
+  alongside the bytes freed from healthy spaces.
 - `SDK.SweepFileCache` — safety pass: prune refs of deleted rows, delete
   CARs unreferenced for 24 h, offload partials of durable files untouched
   for 7 days. Runs periodically only when `config.Files.GCInterval > 0`.

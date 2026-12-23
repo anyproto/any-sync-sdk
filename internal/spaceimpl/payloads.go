@@ -370,7 +370,7 @@ func (p *PayloadsAPI) GetRow(ctx context.Context, ownerId, fileId string) (paylo
 // resolved — the bare-fileId lookup path scans objects without knowing
 // the owner). space.ErrNotFound for a missing or tombstoned row.
 func (p *PayloadsAPI) getRowIn(ctx context.Context, payloadsObjId, fileId string) (payloads.Row, error) {
-	coll, _, err := resolveCollection(ctx, p.s.store, payloadsObjId, payloads.Dataset)
+	coll, ctrl, err := resolveCollection(ctx, p.s.store, payloadsObjId, payloads.Dataset)
 	if err != nil {
 		return payloads.Row{}, err
 	}
@@ -378,8 +378,18 @@ func (p *PayloadsAPI) getRowIn(ctx context.Context, payloadsObjId, fileId string
 		return payloads.Row{}, space.ErrNotFound
 	}
 	doc, err := coll.FindId(ctx, fileId)
+	if errors.Is(err, anystore.ErrCollectionClosed) && ctrl != nil {
+		coll, err = ctrl.ReopenCollection(ctx, payloads.Dataset)
+		if err != nil {
+			return payloads.Row{}, err
+		}
+		if coll == nil {
+			return payloads.Row{}, space.ErrNotFound
+		}
+		doc, err = coll.FindId(ctx, fileId)
+	}
 	if err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) {
+		if errors.Is(err, anystore.ErrDocNotFound) || isCollectionNotFound(err) {
 			return payloads.Row{}, space.ErrNotFound
 		}
 		return payloads.Row{}, err
@@ -445,6 +455,8 @@ func (p *PayloadsAPI) findRow(ctx context.Context, fileId string) (payloads.Row,
 	}
 	kv := p.s.parent.filesStore()
 	if kv != nil {
+		// The KV index is a local lookup cache; on read error, fall through to
+		// the strict payloads tree scan below so intact rows stay readable.
 		if objId, ok, err := kv.GetKV(ctx, fileIndexKey(p.s.id, fileId)); err == nil && ok {
 			// A fileId lives in one payloads object, and deletion is
 			// final: the entry has no further use, and the scan is
@@ -470,21 +482,24 @@ func (p *PayloadsAPI) findRow(ctx context.Context, fileId string) (payloads.Row,
 			_ = kv.DeleteKV(ctx, fileIndexKey(p.s.id, fileId))
 		}
 	}
-	objIds, err := p.s.store.TreeIdsByChangeType(ctx, payloads.ChangeType)
+	insp, err := p.s.store.InspectTreeIdsByChangeType(ctx, payloads.ChangeType)
 	if err != nil {
 		return payloads.Row{}, err
 	}
-	for _, objId := range objIds {
-		row, err := p.getRowIn(ctx, objId, fileId)
+	for _, t := range insp.Materialized {
+		row, err := p.getRowIn(ctx, t.TreeId, fileId)
 		if err == nil {
 			if kv != nil {
-				_ = kv.SetKV(ctx, fileIndexKey(p.s.id, fileId), objId)
+				_ = kv.SetKV(ctx, fileIndexKey(p.s.id, fileId), t.TreeId)
 			}
 			return row, nil
 		}
 		if !errors.Is(err, space.ErrNotFound) {
 			return payloads.Row{}, err
 		}
+	}
+	if len(insp.Unresolved) > 0 {
+		return payloads.Row{}, fmt.Errorf("payloads: %d unresolved trees while searching for %s", len(insp.Unresolved), fileId)
 	}
 	return payloads.Row{}, space.ErrNotFound
 }

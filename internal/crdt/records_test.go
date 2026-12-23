@@ -44,3 +44,37 @@ func TestListRecords_EndedContextIsAnError(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, ctrl.Records(ended, "notes"))
 }
+
+func TestLookupStoredAndListRecords_ReopenClosedHandle(t *testing.T) {
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "reopen.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	ctrl, err := NewController(ctx, "obj-reopen", db,
+		HandlerReg{Name: "notes", Handler: DefaultHandler{}, Schema: dynSchema})
+	require.NoError(t, err)
+	a := &anyenc.Arena{}
+	_, err = ctrl.ApplyChangeWithResult(ctx, Change{
+		Dataset:     "notes",
+		DataVersion: "v1",
+		VersionId:   "a000000001",
+		AddSeq:      1,
+		Records:     []RecordChange{{Id: "r1", Upsert: true, Ops: []Op{setOp(a, "v", "ok")}}},
+	})
+	require.NoError(t, err)
+
+	// Close the cached handle directly while keeping it in ctrl.collections so
+	// OpenForRead returns a closed handle and triggers the reopen path.
+	coll, err := ctrl.OpenForRead(ctx, "notes")
+	require.NoError(t, err)
+	require.NotNil(t, coll)
+	require.NoError(t, coll.Close())
+
+	v, err := ctrl.LookupStored(ctx, "notes", "r1")
+	require.NoError(t, err, "LookupStored must reopen a closed handle")
+	require.NotNil(t, v)
+	assert.Equal(t, "ok", v.GetString("v"))
+
+	rows, err := ctrl.ListRecords(ctx, "notes")
+	require.NoError(t, err, "ListRecords must reopen a closed handle")
+	require.Len(t, rows, 1)
+}

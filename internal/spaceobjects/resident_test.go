@@ -213,3 +213,25 @@ func TestReindexSweep_SkipsReleaseForAnObjectThatDeclinedToClose(t *testing.T) {
 	requireRecv(t, swept, "the sweep")
 	assert.Empty(t, releasedIds(f.st))
 }
+
+// HasObjectApplyGap waits for an Object that declines to close rather than
+// reporting no gap while the eviction is in flight.
+func TestHasObjectApplyGap_WaitsForDeclinedEviction(t *testing.T) {
+	f := newEvictFixture(t, nil)
+
+	f.tree.Lock()
+	finish := f.declineEviction(t)
+	var (
+		hasGap bool
+		gapErr error
+	)
+	checked := f.start(t, func() {
+		hasGap, gapErr = f.st.HasObjectApplyGap(f.ctx, evictedId)
+	})
+	f.st.gaps.Set(evictedId, true)
+	finish()
+	f.tree.Unlock()
+	requireRecv(t, checked, "HasObjectApplyGap")
+	require.NoError(t, gapErr)
+	assert.True(t, hasGap)
+}

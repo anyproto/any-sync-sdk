@@ -15,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/debugstat"
+	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/auth/authclient"
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/commonspace"
@@ -51,6 +52,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/config"
 	"github.com/anyproto/any-sync-sdk/internal/files/filep2p"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 	"github.com/anyproto/any-sync-sdk/internal/p2p"
 	"github.com/anyproto/any-sync-sdk/internal/p2p/account"
 	"github.com/anyproto/any-sync-sdk/internal/syncstatus"
@@ -186,6 +188,8 @@ type App struct {
 	lastCoordDeniedRefresh atomic.Int64
 	lastManualAuthRefresh  atomic.Int64
 }
+
+var appLog = logger.NewNamed("anysyncx.app")
 
 // componentWrap, when set, may replace the coordinator client, the node
 // client and the joining client as New registers them. Test seam: a
@@ -538,6 +542,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	if err := a.Start(ctx); err != nil {
 		return nil, fmt.Errorf("anysyncx: app start: %w", err)
 	}
+	logAppStat("any-sync start", a.StartStat())
 	presence.refreshNodes(out.nodeConf)
 
 	out.coord = a.MustComponent(coordinatorclient.CName).(coordinatorclient.CoordinatorClient)
@@ -636,22 +641,29 @@ var ErrSpaceClosing = errors.New("anysyncx: space is closing")
 // cache is closed first so per-space goroutines wind down before the
 // app's components; the space stores close last.
 func (a *App) Close(ctx context.Context) error {
+	steps := logx.NewSteps(appLog, "any-sync close")
 	a.StopReconnect()
 	if a.storage != nil {
 		a.storage.cancelOpens()
 	}
 	a.StopAuthObserver()
 	a.CloseSyncJobs()
+	steps.Step("sync jobs", nil)
 	if a.spaceCache != nil {
 		a.sync.markAllClosing()
-		a.closeSpaceCache()
+		steps.Step("spaces", a.closeSpaceCache())
 	}
 	if a.syncStatus != nil {
 		a.syncStatus.Close()
+		steps.Step("sync status", nil)
 	}
 	err := a.a.Close(ctx)
+	steps.Step("components", err)
+	logAppStat("any-sync components closed", a.a.StopStat())
 	if a.storage != nil {
-		a.storage.closeAll()
+		stores, slowestId, slowest := a.storage.closeAll()
+		steps.Step("space stores", nil, zap.Int("stores", stores),
+			zap.String("slowestSpaceId", slowestId), zap.Duration("slowest", slowest))
 	}
 	return err
 }
@@ -2077,4 +2089,11 @@ func tryEveryAt(last *atomic.Int64, now int64, interval time.Duration) bool {
 			return true
 		}
 	}
+}
+
+// logAppStat logs the total and the slowest components of an any-sync
+// app start or close.
+func logAppStat(msg string, stat app.Stat) {
+	appLog.Info(msg, zap.Duration("dur", time.Duration(stat.SpentMsTotal)*time.Millisecond),
+		zap.String("slowest", logx.Slowest(logx.Millis(stat.SpentMsPerComp), 5)))
 }

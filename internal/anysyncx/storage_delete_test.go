@@ -158,7 +158,7 @@ func TestStorageProviderDeleteStore_ClosedProvider(t *testing.T) {
 func TestStorageProviderSeed(t *testing.T) {
 	ctx := context.Background()
 	p := newTestProvider(t)
-	t.Cleanup(p.closeAll)
+	t.Cleanup(func() { p.closeAll() })
 	changes := countSetChanges(p)
 
 	const missingId = "space.seed.missing"

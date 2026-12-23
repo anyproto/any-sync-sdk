@@ -355,7 +355,7 @@ func hasAddSeqIndex(t *testing.T, db anystorev1.DB) bool {
 func TestStorageProviderEnsureAddSeqIndex(t *testing.T) {
 	ctx := context.Background()
 	p := newTestProvider(t)
-	t.Cleanup(p.closeAll)
+	t.Cleanup(func() { p.closeAll() })
 
 	// CreateSpaceStorage ensures (t, q, o) on a freshly created space store.
 	const createdId = "space.created"
@@ -433,7 +433,7 @@ func TestStorageProviderEnsureAddSeqIndex(t *testing.T) {
 func TestStorageProviderEnsureAddSeqIndex_IgnoresCallerCtxCancel(t *testing.T) {
 	ctx := context.Background()
 	p := newTestProvider(t)
-	t.Cleanup(p.closeAll)
+	t.Cleanup(func() { p.closeAll() })
 
 	const id = "space.cancel.caller"
 	rawDB, err := anystorev1.Open(ctx, p.dbPath(id), p.anyStoreConfig())
@@ -610,7 +610,7 @@ func TestAppClose_CancelsIndexBuildBeforeSpaceCacheClose(t *testing.T) {
 func TestStorageProviderEnsureAddSeqIndex_ErrorIsNonFatal(t *testing.T) {
 	ctx := context.Background()
 	p := newTestProvider(t)
-	t.Cleanup(p.closeAll)
+	t.Cleanup(func() { p.closeAll() })
 
 	prev := ensureAddSeqIndexFn
 	ensureAddSeqIndexFn = func(context.Context, anystorev1.DB) error {
@@ -634,7 +634,7 @@ func TestStorageProviderEnsureAddSeqIndex_ErrorIsNonFatal(t *testing.T) {
 
 	// CreateSpaceStorage must also preserve the created DB file when cancelOpens aborts index creation.
 	p2 := newTestProvider(t)
-	t.Cleanup(p2.closeAll)
+	t.Cleanup(func() { p2.closeAll() })
 	ensureAddSeqIndexFn = func(idxCtx context.Context, _ anystorev1.DB) error {
 		p2.cancelOpens()
 		return idxCtx.Err()

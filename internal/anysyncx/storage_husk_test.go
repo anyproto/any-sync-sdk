@@ -264,7 +264,7 @@ func TestStorageHusk_KilledCreateLeavesNoCollection(t *testing.T) {
 func TestStorageHusk_WaitRemovesHusk(t *testing.T) {
 	ctx := context.Background()
 	p := newTestProvider(t)
-	t.Cleanup(p.closeAll)
+	t.Cleanup(func() { p.closeAll() })
 	changes := countSetChanges(p)
 	const id = "space.husk"
 	path := p.dbPath(id)
@@ -381,7 +381,7 @@ func TestStorageHusk_OpenedNothingCreated(t *testing.T) {
 func TestStorageHusk_RealStoreIsKept(t *testing.T) {
 	ctx := context.Background()
 	p := newTestProvider(t)
-	t.Cleanup(p.closeAll)
+	t.Cleanup(func() { p.closeAll() })
 	changes := countSetChanges(p)
 
 	const cleanId = "space.real.clean"
@@ -461,7 +461,7 @@ func TestStorageHusk_BrokenStoreIsKept(t *testing.T) {
 func TestStorageHusk_ZeroByteFile(t *testing.T) {
 	ctx := context.Background()
 	p := newTestProvider(t)
-	t.Cleanup(p.closeAll)
+	t.Cleanup(func() { p.closeAll() })
 	const id = "space.empty"
 	path := p.dbPath(id)
 	require.NoError(t, os.WriteFile(path, nil, 0o600))

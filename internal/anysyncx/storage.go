@@ -425,6 +425,9 @@ func (s *storageProvider) release(e *storeEntry) error {
 	s.mu.Unlock()
 
 	err := e.db.Close()
+	if err != nil {
+		storageLog.Warn("release: space store close", zap.String("spaceId", e.id), zap.Error(err))
+	}
 
 	s.mu.Lock()
 	if s.stores[e.id] == e {
@@ -543,8 +546,9 @@ func (s *storageProvider) deleteStore(ctx context.Context, id string) error {
 
 // closeAll closes every open store and refuses later opens. It runs
 // after the any-sync app has closed: the p2p server and the pool close
-// last and can open a store until then.
-func (s *storageProvider) closeAll() {
+// last and can open a store until then. It reports the stores it closed
+// and the slowest one.
+func (s *storageProvider) closeAll() (closed int, slowestId string, slowest time.Duration) {
 	s.mu.Lock()
 	s.closed = true
 	entries := make([]*storeEntry, 0, len(s.stores))
@@ -577,10 +581,16 @@ func (s *storageProvider) closeAll() {
 			storageLog.Warn("close: space store still held",
 				zap.String("spaceId", e.id), zap.Int("refs", refs))
 		}
+		start := time.Now()
 		if err := e.db.Close(); err != nil {
 			storageLog.Warn("close: space store", zap.String("spaceId", e.id), zap.Error(err))
 		}
+		closed++
+		if d := time.Since(start); d > slowest {
+			slowestId, slowest = e.id, d
+		}
 	}
+	return closed, slowestId, slowest
 }
 
 // isHusk reports a db that holds no collection. A space create commits

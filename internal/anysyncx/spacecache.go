@@ -529,7 +529,8 @@ const closeSpacesWorkers = 8
 var loadCancelWait = 5 * time.Second
 
 // CloseSpaces closes every loaded space but keep, several at a time,
-// cancels the loads in flight, and returns the first error.
+// cancels the loads in flight, logs the count and the slowest close, and
+// returns the first error.
 func (a *App) CloseSpaces(ctx context.Context, keep string) error {
 	if a.spaceCache == nil {
 		return nil
@@ -544,9 +545,12 @@ func (a *App) CloseSpaces(ctx context.Context, keep string) error {
 	slices.Sort(ids)
 	ids = slices.DeleteFunc(slices.Compact(ids), func(id string) bool { return id == keep })
 	var (
-		mu    sync.Mutex
-		first error
+		mu        sync.Mutex
+		first     error
+		slowestId string
+		slowest   time.Duration
 	)
+	start := time.Now()
 	eachOf(ids, closeSpacesWorkers, func(id string) {
 		evictCtx := ctx
 		if slices.Contains(loading, id) {
@@ -554,7 +558,13 @@ func (a *App) CloseSpaces(ctx context.Context, keep string) error {
 			evictCtx, cancel = context.WithTimeout(ctx, loadCancelWait)
 			defer cancel()
 		}
+		spaceStart := time.Now()
 		err := a.EvictSpace(evictCtx, id)
+		mu.Lock()
+		if d := time.Since(spaceStart); d > slowest {
+			slowestId, slowest = id, d
+		}
+		mu.Unlock()
 		if err == nil {
 			return
 		}
@@ -568,6 +578,10 @@ func (a *App) CloseSpaces(ctx context.Context, keep string) error {
 		}
 		mu.Unlock()
 	})
+	if len(ids) > 0 {
+		cacheLog.Info("close spaces", zap.Int("spaces", len(ids)), zap.Duration("dur", time.Since(start)),
+			zap.String("slowestSpaceId", slowestId), zap.Duration("slowest", slowest))
+	}
 	return first
 }
 
@@ -584,13 +598,14 @@ func (a *App) EvictSpace(ctx context.Context, id string) error {
 
 const spaceCacheCloseTimeout = 30 * time.Second
 
-func (a *App) closeSpaceCache() {
+// closeSpaceCache closes every space, then the cache. Its error names a
+// space close that failed or, with ocache2.ErrIncomplete, spaces still
+// closing at the timeout.
+func (a *App) closeSpaceCache() error {
 	// The timeout is for a load that ignores its cancel: the storage must
 	// not close under a loaded space, however long its close takes.
-	_ = a.CloseSpaces(context.Background(), "")
+	err := a.CloseSpaces(context.Background(), "")
 	ctx, cancel := context.WithTimeout(context.Background(), spaceCacheCloseTimeout)
 	defer cancel()
-	if errors.Is(a.spaceCache.Close(ctx), ocache2.ErrIncomplete) {
-		cacheLog.Warn("close: spaces still closing")
-	}
+	return errors.Join(err, a.spaceCache.Close(ctx))
 }

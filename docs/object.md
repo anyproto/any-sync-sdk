@@ -110,9 +110,9 @@ Callers never open or close objects. The SDK loads trees on demand into a
 per-space cache and closes them after one idle minute.
 
 A read of an object that is not loaded needs only its stored rows: when they
-hold every change on this device, queries, aggregations and live queries leave
-the tree closed, and none of them waits for a load that another call started. A
-write loads the tree, and so does a
+hold every change on this device, queries, aggregations, live queries and a
+`Derive` with nothing to attach leave the tree closed, and none of them waits
+for a load that another call started. A write loads the tree, and so does a
 read of rows that lack a change, wait for a rebuild or were never built.
 
 ### Deletion

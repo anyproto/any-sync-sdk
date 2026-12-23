@@ -120,3 +120,20 @@ func TestTreelessReads_LeaveTheObjectUnloaded(t *testing.T) {
 	}
 	assert.NoError(t, res.Sub.Err())
 }
+
+func TestTreelessReads_DeriveLoadsOnlyToWrite(t *testing.T) {
+	f := newTreelessFixture(t)
+
+	id, err := f.derive()
+	require.NoError(t, err)
+	assert.Equal(t, f.objId, id)
+	assert.False(t, f.loaded(t), "nothing to change")
+
+	id, err = f.derive(f.collId)
+	require.NoError(t, err)
+	assert.Equal(t, f.objId, id)
+	assert.True(t, f.loaded(t), "a new collection is a write")
+	row, err := f.sp.Objects().Get(f.ctx, f.objId)
+	require.NoError(t, err)
+	assert.Contains(t, row.String(), f.collId)
+}

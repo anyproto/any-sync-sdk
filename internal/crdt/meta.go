@@ -640,6 +640,7 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 		c.upgradeVersions = make(map[string]int)
 	}
 	c.refreshUnsatisfiedUV()
+	c.rowsPurged = row.Deleted
 	if !row.Deleted && (row.ReindexPending || len(row.ReindexLeaves) > 0) {
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
@@ -655,6 +656,10 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	}
 	return row.HandlerVersions, nil
 }
+
+// RowsPurged reports whether the object's rows were purged by its deletion
+// when the Controller was built.
+func (c *Controller) RowsPurged() bool { return c.rowsPurged }
 
 // LoadSpaceMaxAddSeq reads the persisted space-level head-store
 // watermark — the lower bound of "we've already replayed any-sync

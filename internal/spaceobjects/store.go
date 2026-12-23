@@ -230,6 +230,10 @@ type Store struct {
 	// see partial state.
 	cache *objectCache
 
+	// readers holds the read-only controllers of objects that are not in
+	// cache. See reads.go.
+	readers *readerCache
+
 	// released holds the ids the sync job released; the release loop
 	// closes each Object once it has gone releaseIdle without a Get.
 	// See release.go.
@@ -838,6 +842,7 @@ func NewStore(cfg StoreConfig) *Store {
 		storeLog.Warn("mark rows of trees with snapshots", zap.String("spaceId", s.spaceId), zap.Error(err))
 	}
 	s.cache = ocache2.New(s.load, ocache2.Options{TTL: objectCacheTTL, GCPeriod: objectCacheGC})
+	s.readers = ocache2.New(s.openReader, ocache2.Options{TTL: objectCacheTTL, GCPeriod: objectCacheGC})
 	s.passCond = sync.NewCond(&s.passStateMu)
 	s.initCollectionParents(context.Background())
 	s.drainer = newDrainer(s)
@@ -863,6 +868,7 @@ func (s *Store) Close() error {
 	if s.cache != nil {
 		s.closeCache()
 	}
+	s.closeReaders()
 	s.closeCollectionPasses()
 	if s.engine != nil {
 		_ = s.engine.Close()
@@ -1503,21 +1509,14 @@ func (s *Store) SelfIdentity() string { return s.selfIdentity }
 // demand-driven: cost lands only on the first touch per object, never
 // as a fleet-wide sweep on schema apply.
 func (s *Store) EnsureDatasetRegistered(ctx context.Context, objectId, dataset string) {
-	if _, static := s.dataVersions[dataset]; static {
-		return
-	}
-	ds, known := s.catalog.lookup(dataset)
-	if !known {
+	if !s.runtimeDataset(dataset) {
 		return
 	}
 	obj, err := s.resident(ctx, objectId)
 	if err != nil || obj == nil {
 		return // not resident: the next load registers it naturally
 	}
-	if obj.Controller() == nil {
-		return
-	}
-	if ctrl := obj.Controller(); ctrl.HasDataset(dataset) && ctrl.DatasetSchemaRev(dataset) == ds.SchemaRev {
+	if obj.Controller() == nil || s.registrationCurrent(obj.Controller(), dataset) {
 		return
 	}
 	s.Drop(objectId)
@@ -1565,7 +1564,7 @@ func (s *Store) controllerStaleFor(ctrl *crdt.Controller, dataset string) bool {
 // the space-level service can reuse it for restore-time bumping.
 func (s *Store) Allocator() *object.VersionAllocator { return s.alloc }
 
-// Drop evicts the cached *object.Object for objectId. Used after
+// Drop evicts the cached *object.Object for objectId, and its reader. Used after
 // any-sync DeleteTree fires (so a subsequent Get rebuilds or fails
 // with the appropriate any-sync deletion error) and by the
 // cold-restore catch-up pass to release Objects ASAP.
@@ -1576,6 +1575,7 @@ func (s *Store) Allocator() *object.VersionAllocator { return s.alloc }
 // it never reuses.
 func (s *Store) Drop(objectId string) {
 	_, _, _ = s.cache.Section(context.Background(), objectId, ocache2.Exclusive, nil)
+	_ = s.dropReader(context.Background(), objectId)
 }
 
 // PutTreeFromPayload binds a tree delivered by a remote peer.

@@ -212,9 +212,10 @@ func TestObjectStamps_UnreadableStampCarriesSource(t *testing.T) {
 func TestStore_RebuildingHidesTheObject(t *testing.T) {
 	s := &Store{}
 	assert.False(t, s.Rebuilding("o1"))
-	s.beginLoad("o1", loadFlagRebuilding)
+	ls := s.beginLoad("o1")
+	ls.addFlags(loadFlagRebuilding)
 	assert.True(t, s.Rebuilding("o1"))
 	assert.Nil(t, s.PeekLoaded("o1"))
-	s.endLoad("o1")
+	s.endLoad("o1", ls)
 	assert.False(t, s.Rebuilding("o1"))
 }

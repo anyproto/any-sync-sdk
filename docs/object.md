@@ -109,6 +109,12 @@ re-derives without it.
 Callers never open or close objects. The SDK loads trees on demand into a
 per-space cache and closes them after one idle minute.
 
+A read of an object that is not loaded needs only its stored rows: when they
+hold every change on this device, queries, aggregations and live queries leave
+the tree closed, and none of them waits for a load that another call started. A
+write loads the tree, and so does a
+read of rows that lack a change, wait for a rebuild or were never built.
+
 ### Deletion
 
 - **Local delete.** `Objects().Delete` records the deletion in the space's
@@ -122,8 +128,8 @@ per-space cache and closes them after one idle minute.
 - **No SDK tombstone.** The objects row is removed; any-sync's deleted-tree
   record is the durable fact. `Objects().Get` consults it and returns
   `ErrObjectDeleted` for a deleted object, `ErrNotFound` for an unknown id.
-- **Every other per-object operation** opens the object's tree, and a
-  deleted or unknown id has none: both return `ErrObjectNotFound`. Match
+- **Every other per-object operation** returns `ErrObjectNotFound` for a
+  deleted or unknown id: neither has a tree to open. Match
   that sentinel, not any-sync's `treestorage.ErrUnknownTreeId` /
   `spacestorage.ErrTreeStorageAlreadyDeleted`, which stay in the error
   chain as storage internals. `Subscribe` differs for an unknown object:

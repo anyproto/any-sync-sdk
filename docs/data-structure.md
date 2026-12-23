@@ -598,7 +598,8 @@ an open question.
   What a re-read finds arrives in an event of its own, with no
   `VersionId` and no ops, after the own event of the change behind
   it; a per-object re-read goes through the object the apply ran on,
-  so a replay that fires while the object loads refills too. While a
+  so a replay that fires while the object loads refills too, and never
+  loads the object. While a
   load rebuilds the object's rows from the tree, storage is not
   final: re-reads are deferred at no cost (a windowed subscription
   retries on every change), and once the rebuild ends every window on

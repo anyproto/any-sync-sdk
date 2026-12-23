@@ -494,6 +494,16 @@ func ReadReindexLocalLeaves(ctx context.Context, db anystore.DB, objectId string
 	return readReindexLocalInColl(ctx, coll, objectId)
 }
 
+// HasReindexLocalLeaves reports whether objectId has local-leaf chunks waiting in _reindex_local.
+func HasReindexLocalLeaves(ctx context.Context, db anystore.DB, objectId string) (bool, error) {
+	coll, err := openReindexLocalForWrite(ctx, db, false)
+	if err != nil || coll == nil {
+		return false, err
+	}
+	n, err := coll.Find(reindexLocalObjectFilter(objectId)).Limit(1).Count(ctx)
+	return n > 0, err
+}
+
 func readReindexLocalInColl(ctx context.Context, coll anystore.Collection, objectId string) ([]LocalLeaf, error) {
 	iter, err := coll.Find(reindexLocalObjectFilter(objectId)).Sort(IdField).Iter(ctx)
 	if err != nil {

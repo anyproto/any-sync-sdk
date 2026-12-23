@@ -353,10 +353,11 @@ re-seeds.
 
 Seeding applies when every statically registered tracked dataset uses
 `ReadSeedAtFirstSight`, the zero value of `Seed`; one `ReadSeedAllUnread`
-dataset among them turns it off for the whole space. Datasets declared at runtime are not consulted, and
-a space that tracks only those is never seeded. On an object's first tracked
-load it checks the account's published frontiers first (the tech space
-usually syncs before other spaces' trees):
+dataset among them turns it off for the whole space. Datasets declared at
+runtime are not consulted, and a space that tracks only those is never
+seeded. On an object's first tracked load it checks the account's
+published frontiers first (the tech space usually syncs before other
+spaces' trees):
 
 - **Frontiers published:** the restore tracks history normally and the
   published frontiers merge in, so a fresh device lands on the account's

@@ -50,15 +50,16 @@ IndexSeeded(ctx context.Context) bool
   metadata row is already present locally (no network needed), or a
   head-sync call returns without error and the space reads converged.
   Either a comparison made in this round with a connected responsible
-  peer left nothing to read, with no tree parked or syncing; or, unless
-  the space is `PlanRequired`, a responsible peer confirmed heads in this
-  run, nothing is pending and a peer is connected. The second exit covers spaces with no metadata row,
-  such as one-to-one spaces, which never seed one; an absent object after
-  convergence is a valid answer. While the account has no sync-write grant
-  and no direct peer is connected, every responsible node answering that it
-  does not hold the space also ends the wait. The wait repeats rounds until
-  `ctx` ends or the space is closed, so an offline device with no local
-  index keeps waiting.
+  peer left nothing to read, with no tree parked or syncing; or, when the
+  account has a sync-write grant for the space, a responsible peer
+  confirmed heads in this run, nothing is pending and a peer is connected.
+  The second exit covers spaces with no metadata row, such as one-to-one
+  spaces, which never seed one; an absent object after convergence is a
+  valid answer. While the account has no sync-write grant and no direct
+  peer is connected, every responsible node answering that it does not
+  hold the space also ends the wait. The wait repeats rounds until `ctx`
+  ends or the space is closed, so an offline device with no local index
+  keeps waiting.
 - `IndexSeeded` is the first exit as a probe: it reports whether the
   metadata row is in this device's storage and runs no sync round. True
   does not prove that the creator's index is here: an owner's device also

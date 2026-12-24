@@ -382,6 +382,14 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		_ = db.Close()
 		return nil, fmt.Errorf("anysyncsdk: %w", err)
 	}
+	isSpaceDeleted := func(ctx context.Context, spaceId string) bool {
+		if spaceId == "" || spaceId == tsp.SpaceId() {
+			return false
+		}
+		rec, ok, err := tsp.Lookup(ctx, spaceId)
+		return err == nil && ok && rec.IsDeleted() && !rec.JoinEnded()
+	}
+	filesStore.SetSpaceDeletedFn(isSpaceDeleted)
 	// Orphan-collection GC: drop CRDT collections whose owner space /
 	// object no longer exists — heals interrupted offloads and
 	// historical purge leaks. Deliberately synchronous, unlike the

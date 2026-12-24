@@ -215,7 +215,7 @@ func (r *takeoverReader) Close() error {
 // device cannot write the receipt.
 func (s *spaceImpl) scheduleTakeover(ctx context.Context, row payloads.Row) {
 	q := s.parent.fqueue
-	if q == nil || row.Inline() || row.NetworkSign != "" {
+	if q == nil || s.store.Closed() || row.Inline() || row.NetworkSign != "" {
 		return
 	}
 	if _, pending, err := q.Get(ctx, status.KindDurable, s.id, row.Id); err != nil || pending {

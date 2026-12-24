@@ -879,3 +879,58 @@ func TestOffloadIfGuardsStateAccessAndRefs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, freed)
 }
+
+func TestCreateSparse_RefusesDeletedSpaceAndCancelledCtx(t *testing.T) {
+	ctx := context.Background()
+	srcStore := newStore(t)
+	plain, key := testPayload(t, 100_000)
+	src := addFile(t, srcStore, plain, key, "f1")
+	h, err := srcStore.Open(ctx, spaceId, src.Root)
+	require.NoError(t, err)
+	carBytes, err := io.ReadAll(io.NewSectionReader(h, 0, src.Size))
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+
+	dst := newStore(t)
+	dst.SetSpaceDeletedFn(func(c context.Context, sp string) bool { return c.Err() == nil && sp == "sp-deleted" })
+
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = dst.CreateSparse(cancelledCtx, "sp-live", carBytes[:4096], carBytes[len(carBytes)-256:], "f1")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, dst.HasSpaceDir("sp-live"))
+
+	_, err = dst.CreateSparse(ctx, "sp-deleted", carBytes[:4096], carBytes[len(carBytes)-256:], "f1")
+	require.ErrorIs(t, err, ErrSpaceDeleted)
+	assert.False(t, dst.HasSpaceDir("sp-deleted"))
+
+	// Cancelled ctx on a deleted space must not bypass the check and
+	// recreate <root>/<deletedSpaceId> during Build.Finalize.
+	b, err := dst.NewBuild(ctx, "sp-deleted")
+	require.NoError(t, err)
+	ct, err := crypt.NewEncryptReader(key, bytes.NewReader(plain))
+	require.NoError(t, err)
+	node, err := fileservice.NewFileHandler(b.Blockstore()).AddFile(ctx, ct)
+	require.NoError(t, err)
+	_, err = b.Finalize(cancelledCtx, node.Cid(), "f-cancelled")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.False(t, dst.HasSpaceDir("sp-deleted"))
+}
+
+func TestHasSpaceData_RowWithoutDir(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	plain, key := testPayload(t, 100_000)
+	info := addFile(t, s, plain, key, "f1")
+	require.NoError(t, os.RemoveAll(filepath.Join(s.root, spaceId)))
+	assert.False(t, s.HasSpaceDir(spaceId))
+	has, err := s.HasSpaceData(ctx, spaceId)
+	require.NoError(t, err)
+	assert.True(t, has)
+	require.NoError(t, s.DeleteSpace(ctx, spaceId))
+	has, err = s.HasSpaceData(ctx, spaceId)
+	require.NoError(t, err)
+	assert.False(t, has)
+	_, err = s.Info(ctx, spaceId, info.Root)
+	require.ErrorIs(t, err, ErrNotFound)
+}

@@ -444,10 +444,10 @@ func TestQueueRunnerNilAfterJobContextEndedKeepsJob(t *testing.T) {
 	require.NoError(t, q.Enqueue(ctx, KindDurable, "sp1", "f1"))
 	<-started
 	q.mu.Lock()
-	cancel := q.running[id]
+	rj := q.running[id]
 	q.mu.Unlock()
-	require.NotNil(t, cancel)
-	cancel()
+	require.NotNil(t, rj)
+	rj.cancel()
 	waitFor(t, func() bool {
 		q.mu.Lock()
 		defer q.mu.Unlock()
@@ -1304,4 +1304,111 @@ func TestQueue_WakePlanRequired_PerJobBaselinesAndSerializedWakes(t *testing.T) 
 		assert.True(t, hasWritable, "monotonic nextSpaceGen must prevent Phase 3 from deleting newly re-inserted spaceWritable via ABA")
 		assert.Greater(t, gen, uint64(1))
 	})
+}
+
+func TestQueue_RemoveSpaceDrainsRunningAndTimesOut(t *testing.T) {
+	t.Run("drains_even_after_doc_removed", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		db, err := anystore.Open(ctx, filepath.Join(dir, "q.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		cancelled := make(chan struct{})
+		q, err := NewQueue(ctx, db, func(rctx context.Context, _ Job) error {
+			close(started)
+			<-rctx.Done()
+			close(cancelled)
+			<-release
+			return rctx.Err()
+		}, nil)
+		require.NoError(t, err)
+		q.Run()
+		unblock := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(q.Close)
+		t.Cleanup(unblock)
+
+		require.NoError(t, q.Enqueue(ctx, KindPin, "sp1", "f1"))
+		<-started
+		// Remove doc first so ListSpace is empty while the worker still runs.
+		require.NoError(t, q.Remove(ctx, KindPin, "sp1", "f1"))
+		<-cancelled
+
+		done := make(chan error, 1)
+		go func() { done <- q.RemoveSpace(context.WithoutCancel(ctx), "sp1") }()
+
+		select {
+		case err := <-done:
+			require.FailNow(t, "RemoveSpace returned while worker still running", "err=%v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblock()
+		require.NoError(t, <-done)
+	})
+
+	t.Run("bounded_timeout_for_stuck_runner", func(t *testing.T) {
+		orig := removeSpaceDrainTimeout
+		removeSpaceDrainTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { removeSpaceDrainTimeout = orig })
+
+		ctx := context.Background()
+		dir := t.TempDir()
+		db, err := anystore.Open(ctx, filepath.Join(dir, "q.db"), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+
+		started := make(chan struct{})
+		unstick := make(chan struct{})
+		q, err := NewQueue(ctx, db, func(_ context.Context, _ Job) error {
+			close(started)
+			<-unstick
+			return errors.New("stuck")
+		}, nil)
+		require.NoError(t, err)
+		q.Run()
+		t.Cleanup(func() {
+			close(unstick)
+			q.Close()
+		})
+
+		require.NoError(t, q.Enqueue(ctx, KindPin, "sp-stuck", "f1"))
+		<-started
+
+		err = q.RemoveSpace(context.WithoutCancel(ctx), "sp-stuck")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
+
+func TestQueue_RejectsOpenTx(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := anystore.Open(ctx, filepath.Join(dir, "q.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	q, err := NewQueue(ctx, db, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+
+	rtx, err := db.ReadTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = rtx.Commit() }()
+	enqErr := q.Enqueue(rtx.Context(), KindDurable, "sp1", "f1")
+	remErr := q.Remove(rtx.Context(), KindDurable, "sp1", "f1")
+	_, kerr := q.KickJob(rtx.Context(), KindDurable, "sp1", "f1")
+	remSpErr := q.RemoveSpace(rtx.Context(), "sp1")
+	require.NoError(t, rtx.Commit())
+	require.ErrorIs(t, enqErr, ErrReadTxContext)
+	require.ErrorIs(t, remErr, ErrReadTxContext)
+	require.ErrorIs(t, kerr, ErrReadTxContext)
+	require.ErrorIs(t, remSpErr, ErrReadTxContext)
+
+	wtx, err := db.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = wtx.Rollback() }()
+	wErr := q.Enqueue(wtx.Context(), KindDurable, "sp1", "f1")
+	require.NoError(t, wtx.Rollback())
+	require.ErrorIs(t, wErr, ErrWriteTxContext)
 }

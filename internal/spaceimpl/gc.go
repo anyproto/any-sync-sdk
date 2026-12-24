@@ -169,6 +169,14 @@ func (s *Service) sweepOrphans(ctx context.Context, liveSpaces, deadSpaces map[s
 		if perr := crdt.PurgeSpaceReindexLocal(ctx, s.db, spaceId, nil); perr != nil {
 			gcLog.Warn("purge space reindex local", zap.String("spaceId", spaceId), zap.Error(perr))
 		}
+		if s.fstore != nil {
+			hasData, herr := s.fstore.HasSpaceData(ctx, spaceId)
+			if herr != nil || hasData {
+				if perr := s.fstore.DeleteSpace(ctx, spaceId); perr != nil {
+					gcLog.Warn("purge space files", zap.String("spaceId", spaceId), zap.Error(perr))
+				}
+			}
+		}
 	}
 
 	deadObjects, err := s.deadObjects(ctx, metaColl, owned, keptSpaces)

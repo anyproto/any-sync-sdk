@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -269,4 +270,63 @@ func TestSDK_FreeUpWithMissingSpaceStore(t *testing.T) {
 	size, err := sdk.FileCacheSize(ctx)
 	require.NoError(t, err)
 	assert.Positive(t, size)
+}
+
+func TestSDK_DeletedSpaceFilesGoAtStart(t *testing.T) {
+	dataDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sdk, err := Open(ctx, offlineConfig(t, dataDir), wmProvider(t, dataDir))
+	require.NoError(t, err)
+
+	gone, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Gone"})
+	require.NoError(t, err)
+	goneRowOnly, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "GoneRowOnly"})
+	require.NoError(t, err)
+	live, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Live"})
+	require.NoError(t, err)
+	require.NoError(t, sdk.Spaces().Delete(ctx, gone.Id()))
+	require.NoError(t, sdk.Spaces().Delete(ctx, goneRowOnly.Id()))
+
+	// A job queued for a deleted space is dropped when it runs.
+	require.NoError(t, sdk.filesQueue.Enqueue(ctx, status.KindPin, gone.Id(), "late-file"))
+	require.Eventually(t, func() bool {
+		jobs, err := sdk.filesQueue.ListSpace(ctx, gone.Id())
+		return err == nil && len(jobs) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Plant a row-only files_local orphan (no space dir on disk) for goneRowOnly.
+	filesColl, err := sdk.db.OpenCollection(ctx, filestore.FilesCollection)
+	require.NoError(t, err)
+	var a anyenc.Arena
+	doc := a.NewObject()
+	doc.Set("id", a.NewString(goneRowOnly.Id()+"/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"))
+	doc.Set("sp", a.NewString(goneRowOnly.Id()))
+	doc.Set("root", a.NewString("bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"))
+	doc.Set("st", a.NewString(filestore.StateComplete))
+	doc.Set("sz", a.NewNumberFloat64(4096))
+	doc.Set("la", a.NewNumberInt(1))
+	require.NoError(t, filesColl.UpsertOne(ctx, doc))
+
+	var root string
+	require.NoError(t, filepath.WalkDir(dataDir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.IsDir() && d.Name() == "files" {
+			root = p
+		}
+		return nil
+	}))
+	require.NotEmpty(t, root)
+	for _, id := range []string{gone.Id(), live.Id()} {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, id, "xx"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, id, "xx", "late.car"), []byte("x"), 0o644))
+	}
+	require.NoError(t, sdk.Close())
+
+	sdk, err = Open(ctx, offlineConfig(t, dataDir), wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+	require.NoDirExists(t, filepath.Join(root, gone.Id()))
+	require.DirExists(t, filepath.Join(root, live.Id()))
+	_, err = sdk.FreeUpFileCache(ctx, 1<<30)
+	require.NoError(t, err, "row-only orphan for deleted space must be swept at startup")
 }

@@ -202,7 +202,7 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string) (offl
 			fileCleanupErr = errors.Join(fileCleanupErr, fmt.Errorf("drop file jobs: %w", err))
 		}
 	}
-	if s.fstore != nil {
+	if s.fstore != nil && fileCleanupErr == nil {
 		if err := s.fstore.DeleteSpace(cleanupCtx, spaceId); err != nil {
 			offloadLog.Warn("delete file store", zap.String("spaceId", spaceId), zap.Error(err))
 			fileCleanupErr = errors.Join(fileCleanupErr, fmt.Errorf("delete file store: %w", err))

@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -77,6 +78,9 @@ var (
 	// failed verification). The fetch path resolves it and calls
 	// Handle.WriteBlock.
 	ErrBlockMissing = errors.New("filestore: block missing")
+	// ErrSpaceDeleted — the space carries a deletion tombstone and cannot
+	// accept new files.
+	ErrSpaceDeleted = errors.New("filestore: space is deleted")
 )
 
 // Unreferenced names a stored file that DeleteUnreferenced may remove.
@@ -103,12 +107,14 @@ type OffloadCond struct {
 
 // Store is the local payload store. Safe for concurrent use.
 type Store struct {
-	root  string
-	db    anystore.DB
-	files anystore.Collection
-	dedup anystore.Collection
-	kv    anystore.Collection
-	rows  *rowRegistry
+	root           string
+	db             anystore.DB
+	files          anystore.Collection
+	dedup          anystore.Collection
+	kv             anystore.Collection
+	rows           *rowRegistry
+	deletedMu      sync.RWMutex
+	isSpaceDeleted func(ctx context.Context, spaceId string) bool
 }
 
 // New opens (creating if needed) the store rooted at rootDir with
@@ -478,6 +484,53 @@ func (s *Store) OffloadIf(ctx context.Context, c OffloadCond) (freed int64, err 
 		return nil
 	})
 	return freed, err
+}
+
+// SetSpaceDeletedFn wires a positive-tombstone check used by Build.Finalize
+// and CreateSparse to refuse new files for deleted spaces without blocking
+// foreign avatar spaces.
+func (s *Store) SetSpaceDeletedFn(fn func(ctx context.Context, spaceId string) bool) {
+	s.deletedMu.Lock()
+	s.isSpaceDeleted = fn
+	s.deletedMu.Unlock()
+}
+
+func (s *Store) spaceDeleted(ctx context.Context, spaceId string) bool {
+	s.deletedMu.RLock()
+	fn := s.isSpaceDeleted
+	s.deletedMu.RUnlock()
+	return fn != nil && fn(ctx, spaceId)
+}
+
+func (s *Store) refuseWrite(ctx context.Context, spaceId string) error {
+	if s.spaceDeleted(ctx, spaceId) {
+		return ErrSpaceDeleted
+	}
+	return ctx.Err()
+}
+
+// HasSpaceDir reports whether spaceId has a files directory on disk.
+func (s *Store) HasSpaceDir(spaceId string) bool {
+	_, err := os.Stat(filepath.Join(s.root, spaceId))
+	return err == nil
+}
+
+// HasSpaceData reports whether spaceId has either a files directory on disk
+// or any metadata row in files_local.
+func (s *Store) HasSpaceData(ctx context.Context, spaceId string) (bool, error) {
+	if s.HasSpaceDir(spaceId) {
+		return true, nil
+	}
+	filter := query.Key{Path: []string{fieldSpaceId}, Filter: query.NewComp(query.CompOpEq, spaceId)}
+	iter, err := s.files.Find(filter).Limit(1).Iter(ctx)
+	if err != nil {
+		return false, err
+	}
+	has := iter.Next()
+	if err = errors.Join(iter.Err(), iter.Close()); err != nil {
+		return false, err
+	}
+	return has, nil
 }
 
 // DeleteSpace drops every row and the whole per-space directory.

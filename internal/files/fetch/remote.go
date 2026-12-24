@@ -46,8 +46,10 @@ type remoteCar struct {
 
 	mu  sync.Mutex
 	url string
-	// resolved is nil until resolve is asked and closed once it answers.
-	resolved chan struct{}
+	// resolved is nil until resolve is asked and closed once it answers;
+	// resolvedTo is its answer, empty when it failed.
+	resolved   chan struct{}
+	resolvedTo string
 }
 
 // readRange fetches [off, off+length). A short read only happens at
@@ -80,40 +82,40 @@ func (r *remoteCar) ReadProbe(ctx context.Context) (head []byte, total int64, er
 	}
 }
 
-// get performs one Range GET on the reader's current URL. On the
-// reader's first gone answer it asks resolve for another URL and repeats
-// the request there at once. A resolved URL that answers gone, as a
-// signed one does once it expires, sends the reader back to the public
-// URL.
+// get performs one Range GET on the reader's current URL. On a gone
+// answer from the public URL it asks resolve, once per reader, and
+// repeats the request at once on the URL it returns. A resolved URL
+// that fails for any reason, as a signed one does once it expires,
+// sends the reader back to the public URL.
 func (r *remoteCar) get(ctx context.Context, off, length int64) (data []byte, total int64, err error) {
 	target := r.currentURL()
 	data, total, err = r.getFrom(ctx, target, off, length)
-	if !errors.Is(err, ErrRemoteGone) {
+	if err == nil || ctx.Err() != nil {
 		return data, total, err
 	}
-	next, ok := r.backToPublic(target)
-	if !ok {
-		next, ok = r.resolvedURL(ctx, target)
+	if target != r.public {
+		r.backToPublic(target)
+		return r.getFrom(ctx, r.public, off, length)
 	}
+	if !errors.Is(err, ErrRemoteGone) {
+		return nil, 0, err
+	}
+	next, ok := r.resolvedURL(ctx)
 	if !ok {
 		return nil, 0, err
 	}
-	return r.getFrom(ctx, next, off, length)
-}
-
-// backToPublic returns the public URL when failed is a resolved one,
-// and makes it the reader's URL unless a concurrent read already moved
-// it.
-func (r *remoteCar) backToPublic(failed string) (string, bool) {
-	if failed == r.public {
-		return "", false
+	// The request for a URL may have put the object back at the public
+	// one, so an answer naming that URL is repeated too.
+	data, total, rerr := r.getFrom(ctx, next, off, length)
+	if rerr == nil {
+		return data, total, nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.url == failed {
-		r.url = r.public
+	r.backToPublic(next)
+	if ctx.Err() != nil {
+		return nil, 0, rerr
 	}
-	return r.public, true
+	// The public answer stands: the probe retries on it.
+	return nil, 0, err
 }
 
 func (r *remoteCar) currentURL() string {
@@ -122,39 +124,57 @@ func (r *remoteCar) currentURL() string {
 	return r.url
 }
 
-// resolvedURL returns the URL to repeat a request on after failed
-// answered gone, and false when there is none. resolve runs at most once
-// per reader: a concurrent read that also met gone waits for that answer
-// and reuses it. A failed resolve leaves the reader on its URL.
-func (r *remoteCar) resolvedURL(ctx context.Context, failed string) (string, bool) {
+// backToPublic makes the public URL the reader's URL again after the
+// resolved URL failed, and retires that URL: the reader does not go
+// back to it.
+func (r *remoteCar) backToPublic(failed string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.url == failed {
+		r.url = r.public
+	}
+	if r.resolvedTo == failed {
+		r.resolvedTo = ""
+	}
+}
+
+// resolvedURL returns the URL resolve gave this reader and makes it the
+// reader's URL; false when there is no resolver or it failed. resolve
+// runs once per reader, detached from the read that started it: every
+// read that meets gone waits for the one answer, each under its own
+// context.
+func (r *remoteCar) resolvedURL(ctx context.Context) (string, bool) {
 	if r.resolve == nil {
 		return "", false
 	}
 	r.mu.Lock()
 	answered := r.resolved
-	first := answered == nil
-	if first {
+	if answered == nil {
 		answered = make(chan struct{})
 		r.resolved = answered
+		go r.runResolve(context.WithoutCancel(ctx), answered)
 	}
 	r.mu.Unlock()
-	if first {
-		next, err := r.resolve(ctx)
-		r.mu.Lock()
-		if err == nil && next != "" {
-			r.url = next
-		}
-		r.mu.Unlock()
-		close(answered)
-	} else {
-		select {
-		case <-answered:
-		case <-ctx.Done():
-			return "", false
-		}
+	select {
+	case <-answered:
+	case <-ctx.Done():
+		return "", false
 	}
-	next := r.currentURL()
-	return next, next != failed
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.resolvedTo, r.resolvedTo != ""
+}
+
+// runResolve asks resolve and records its answer.
+func (r *remoteCar) runResolve(ctx context.Context, answered chan struct{}) {
+	defer close(answered)
+	next, err := r.resolve(ctx)
+	if err != nil || next == "" {
+		return
+	}
+	r.mu.Lock()
+	r.resolvedTo, r.url = next, next
+	r.mu.Unlock()
 }
 
 // getFrom performs one Range GET on target. total is parsed from
@@ -163,13 +183,18 @@ func (r *remoteCar) resolvedURL(ctx context.Context, failed string) (string, boo
 func (r *remoteCar) getFrom(ctx context.Context, target string, off, length int64) (data []byte, total int64, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, 0, err
+		// The cause quotes the URL, signature included.
+		return nil, 0, fmt.Errorf("filefetch: GET %s: malformed url", withoutQuery(target))
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+length-1))
 	resp, err := r.hc.Do(req)
 	if err != nil {
 		if ue := (*url.Error)(nil); errors.As(err, &ue) {
 			ue.URL = withoutQuery(ue.URL)
+		}
+		if target != r.public && ctx.Err() == nil && !networkFailure(err) {
+			// The cause may quote a redirect of the signed URL.
+			return nil, 0, fmt.Errorf("filefetch: GET %s: request failed", withoutQuery(target))
 		}
 		return nil, 0, unreachable(ctx, err)
 	}
@@ -196,6 +221,10 @@ func (r *remoteCar) getFrom(ctx context.Context, target string, off, length int6
 	default:
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			return nil, 0, fmt.Errorf("%w: public read answered %d", ErrNotAvailable, resp.StatusCode)
+		}
+		if target != r.public {
+			// The body of a signed request may echo its URL.
+			return nil, 0, fmt.Errorf("filefetch: GET %s: %d", withoutQuery(target), resp.StatusCode)
 		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return nil, 0, fmt.Errorf("filefetch: GET %s: %d %s", withoutQuery(target), resp.StatusCode, string(msg))

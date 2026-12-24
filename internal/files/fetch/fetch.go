@@ -44,9 +44,9 @@ var ErrNotAvailable = fmt.Errorf("filefetch: %w", space.ErrFileNotAvailable)
 // SDK wires a persisted-cache provider over the broker Info RPC.
 type BaseURL func(ctx context.Context) (string, error)
 
-// resolveTimeout bounds one URLResolver call: a node that does not
-// answer leaves the read to the public URL's retries.
-var resolveTimeout = 15 * time.Second
+// resolveTimeout bounds one URLResolver call, the walk over the file
+// nodes included: past it the read is left to the public URL's retries.
+var resolveTimeout = 30 * time.Second
 
 // URLResolver returns a URL the object can be read from when its public
 // URL reports it gone. The SDK wires the broker's RequestDownload RPC.

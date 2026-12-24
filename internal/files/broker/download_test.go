@@ -4,8 +4,11 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	anyauth "github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotov2"
+	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotov2/fileprotov2err"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,14 +18,24 @@ import (
 // requested root; a nil result leaves the root out of the response.
 type downloadFileNode struct {
 	fileprotov2.DRPCFileV2UnimplementedServer
-	result  func(rootCid []byte) *fileprotov2.RequestDownloadResult
+	result func(rootCid []byte) *fileprotov2.RequestDownloadResult
+	// rpcErr fails the whole call; silent holds it until the caller gives up.
+	rpcErr  error
+	silent  bool
 	calls   atomic.Int32
 	spaceId atomic.Value
 }
 
-func (n *downloadFileNode) RequestDownload(_ context.Context, req *fileprotov2.RequestDownloadRequest) (*fileprotov2.RequestDownloadResponse, error) {
+func (n *downloadFileNode) RequestDownload(ctx context.Context, req *fileprotov2.RequestDownloadRequest) (*fileprotov2.RequestDownloadResponse, error) {
 	n.calls.Add(1)
 	n.spaceId.Store(req.GetSpaceId())
+	if n.silent {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if n.rpcErr != nil {
+		return nil, n.rpcErr
+	}
 	resp := &fileprotov2.RequestDownloadResponse{}
 	for _, rootCid := range req.GetRootCids() {
 		if res := n.result(rootCid); res != nil {
@@ -84,13 +97,41 @@ func TestClient_RequestDownload(t *testing.T) {
 		assert.Zero(t, n2.calls.Load(), "an item outcome is final: the next node is not asked")
 	})
 
-	t.Run("a refused item is an error and no write denial", func(t *testing.T) {
+	t.Run("a refused item is an error", func(t *testing.T) {
 		cl := downloadFleet(t, &downloadFileNode{result: downloadCode(fileprotov2.ErrCode_ErrForbidden)})
+		_, err := cl.RequestDownload(ctx, "space-1", root)
+		require.ErrorContains(t, err, fileprotov2.ErrCode_ErrForbidden.String())
+	})
+
+	t.Run("a grant refusal is no write denial", func(t *testing.T) {
+		cl := downloadFleet(t, &downloadFileNode{rpcErr: fileprotov2err.ErrWriteGrantDenied})
 		var denied atomic.Int32
 		cl.SetOnWriteDenied(func(string, string) { denied.Add(1) })
 		_, err := cl.RequestDownload(ctx, "space-1", root)
-		require.ErrorContains(t, err, fileprotov2.ErrCode_ErrForbidden.String())
+		require.True(t, anyauth.IsGrantDenied(err))
 		assert.Zero(t, denied.Load())
+	})
+
+	t.Run("a node that does not answer passes the turn", func(t *testing.T) {
+		prev := downloadNodeTimeout
+		downloadNodeTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { downloadNodeTimeout = prev })
+		n1 := &downloadFileNode{silent: true}
+		n2 := &downloadFileNode{result: downloadURL(signed)}
+		url, err := downloadFleet(t, n1, n2).RequestDownload(ctx, "space-1", root)
+		require.NoError(t, err)
+		assert.Equal(t, signed, url)
+		assert.EqualValues(t, 1, n1.calls.Load())
+	})
+
+	t.Run("a caller that gives up ends the walk", func(t *testing.T) {
+		n1 := &downloadFileNode{silent: true}
+		n2 := &downloadFileNode{result: downloadURL(signed)}
+		callCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		_, err := downloadFleet(t, n1, n2).RequestDownload(callCtx, "space-1", root)
+		require.Error(t, err)
+		assert.Zero(t, n2.calls.Load())
 	})
 
 	t.Run("a misrouted item passes the turn", func(t *testing.T) {

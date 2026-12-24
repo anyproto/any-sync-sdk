@@ -167,9 +167,11 @@ fails the `Read` there. Content resolves through a source ladder:
    network's fileV2 nodes and cached; `config.Files.PublicReadBaseUrl`
    overrides it for deployments that front the object store themselves.
    When that URL answers 404 or 403, the SDK asks a fileV2 node for a
-   signed URL of the object (`RequestDownload`) and continues the read
-   there at once. An open or a background fetch asks at most once; when
-   the signed URL stops answering, the read returns to the public URL.
+   URL of the object (`RequestDownload`) and repeats the read there at
+   once. An open or a background fetch asks at most once, and each node
+   has 8 s to answer before the next one is asked. A URL from the node
+   that fails, for any reason, sends the read back to the public URL
+   and is not used again.
    When the node refuses, as it does for a caller that is not a member
    of the space, or does not know the object, the first read of the
    object retries the public URL five times, 2 s apart, and then fails.

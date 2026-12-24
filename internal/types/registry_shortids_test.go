@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 )
 
@@ -103,4 +104,62 @@ func TestLiveRegistry_LatestShortId(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "sB", got)
 	})
+}
+
+// closingDB closes the next handles it opens, as another holder of the
+// shared handle does.
+type closingDB struct {
+	anystore.DB
+	closes int
+}
+
+func (d *closingDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	coll, err := d.DB.OpenCollection(ctx, name)
+	if err == nil && d.closes > 0 {
+		d.closes--
+		err = coll.Close()
+	}
+	return coll, err
+}
+
+// A handle closed under a lookup is reopened; one that keeps closing is an
+// error, not an absent id.
+func TestLiveRegistry_ReopensAClosedCollection(t *testing.T) {
+	ctx := context.Background()
+	inner, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "t.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inner.Close() })
+	insertShortId(t, ctx, inner, "typeT", "sA", "v001")
+	props, err := inner.Collection(ctx, "typeT_properties")
+	require.NoError(t, err)
+	a := &anyenc.Arena{}
+	def := a.NewObject()
+	def.Set("id", a.NewString("p1"))
+	def.Set("kind", a.NewString("string"))
+	require.NoError(t, props.UpsertOne(ctx, def))
+	db := &closingDB{DB: inner}
+	r := types.NewLiveRegistry(db, nil)
+
+	db.closes = 2
+	known, err := r.KnownShortId(ctx, "typeT", "sA")
+	require.NoError(t, err)
+	assert.True(t, known)
+	db.closes = 2
+	latest, err := r.LatestShortId(ctx, "typeT")
+	require.NoError(t, err)
+	assert.Equal(t, "sA", latest)
+	db.closes = 2
+	kind, ok := r.LookupKind("typeT", "p1")
+	assert.True(t, ok)
+	assert.Equal(t, schema.KindString, kind)
+	db.closes = 2
+	all, ok := r.PropsOf("typeT")
+	assert.True(t, ok)
+	assert.Len(t, all, 1)
+
+	db.closes = 100
+	_, err = r.KnownShortId(ctx, "typeT", "sA")
+	assert.ErrorIs(t, err, anystore.ErrCollectionClosed)
+	_, err = r.LatestShortId(ctx, "typeT")
+	assert.ErrorIs(t, err, anystore.ErrCollectionClosed)
 }

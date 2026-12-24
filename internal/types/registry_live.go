@@ -6,7 +6,6 @@ import (
 	"fmt"
 
 	anystore "github.com/anyproto/any-store/v2"
-	"github.com/anyproto/any-store/v2/anyenc"
 
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 )
@@ -64,22 +63,16 @@ func (r *LiveRegistry) LookupKind(typeId, propId string) (schema.Kind, bool) {
 		return schema.KindUnknown, false
 	}
 	ctx := context.Background()
-	coll, err := r.openCollection(ctx, typeId, "properties")
-	if err != nil {
-		// ErrCollectionNotFound means no writer has touched this
-		// type's `properties` dataset yet — treat as "unknown".
-		return schema.KindUnknown, false
-	}
-	doc, err := coll.FindId(ctx, propId)
-	if err != nil {
-		return schema.KindUnknown, false
-	}
-	v := doc.Value()
-	if v == nil {
-		return schema.KindUnknown, false
-	}
-	label := v.GetString("kind")
-	if label == "" {
+	var label string
+	err := r.readCollection(ctx, typeId, "properties", func(coll anystore.Collection) error {
+		doc, err := coll.FindId(ctx, propId)
+		if err != nil {
+			return err
+		}
+		label = doc.Value().GetString("kind")
+		return nil
+	})
+	if err != nil || label == "" {
 		return schema.KindUnknown, false
 	}
 	return schema.ParseKind(label)
@@ -100,8 +93,7 @@ func (r *LiveRegistry) TypeKnown(typeId string) bool {
 	if r.db == nil {
 		return false
 	}
-	_, err := r.openCollection(context.Background(), typeId, "properties")
-	return err == nil
+	return r.readCollection(context.Background(), typeId, "properties", func(anystore.Collection) error { return nil }) == nil
 }
 
 // PropsOf returns the declared properties of typeId — from the static
@@ -123,41 +115,12 @@ func (r *LiveRegistry) PropsOf(typeId string) ([]PropInfo, bool) {
 		return nil, false
 	}
 	ctx := context.Background()
-	coll, err := r.openCollection(ctx, typeId, "properties")
-	if err != nil {
-		return nil, false
-	}
-	iter, err := coll.Find(nil).Iter(ctx)
-	if err != nil {
-		return nil, false
-	}
-	defer iter.Close()
 	var out []PropInfo
-	for iter.Next() {
-		doc, derr := iter.Doc()
-		if derr != nil {
-			return nil, false
-		}
-		v := doc.Value()
-		if v == nil {
-			continue
-		}
-		kind, ok := schema.ParseKind(v.GetString("kind"))
-		if !ok {
-			continue
-		}
-		// Absent / unparsable scope reads as the zero value, which
-		// EffectiveScope normalizes to ScopeSynced — pre-scope
-		// definitions keep their historical behavior.
-		scope, _ := schema.ParseScope(v.GetString("scope"))
-		out = append(out, PropInfo{
-			Id:    v.GetString("id"),
-			Name:  v.GetString("name"),
-			Kind:  kind,
-			Scope: scope,
-		})
-	}
-	if iter.Err() != nil {
+	err := r.readCollection(ctx, typeId, "properties", func(coll anystore.Collection) (err error) {
+		out, err = readProps(ctx, coll)
+		return err
+	})
+	if err != nil {
 		return nil, false
 	}
 	return out, true
@@ -171,15 +134,12 @@ func (r *LiveRegistry) KnownShortId(ctx context.Context, typeId, shortId string)
 	if r == nil || r.db == nil {
 		return false, nil
 	}
-	coll, err := r.openCollection(ctx, typeId, "shortIds")
+	err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) error {
+		_, err := coll.FindId(ctx, shortId)
+		return err
+	})
 	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return false, nil
-		}
-		return false, err
-	}
-	if _, err := coll.FindId(ctx, shortId); err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) {
+		if errors.Is(err, anystore.ErrDocNotFound) || collectionAbsent(err) {
 			return false, nil
 		}
 		return false, err
@@ -198,16 +158,82 @@ func (r *LiveRegistry) LatestShortId(ctx context.Context, typeId string) (string
 	if r == nil || r.db == nil {
 		return "", nil
 	}
-	coll, err := r.openCollection(ctx, typeId, "shortIds")
+	var latest string
+	err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) (err error) {
+		latest, err = readLatestId(ctx, coll)
+		return err
+	})
 	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
+		if collectionAbsent(err) {
 			return "", nil
 		}
-		return "", err
+		return "", fmt.Errorf("types: latest shortId: %w", err)
 	}
+	return latest, nil
+}
+
+// readAttempts bounds the reopens of a collection that keeps closing.
+const readAttempts = 5
+
+// readCollection runs read over the named per-type-object collection,
+// without creating it: ErrCollectionNotFound means no writer has made the
+// dataset yet. The handle is shared with the type object's own reads and
+// closes with them; read then runs again over a reopened one.
+func (r *LiveRegistry) readCollection(ctx context.Context, typeId, dataset string, read func(anystore.Collection) error) error {
+	for attempt := 1; ; attempt++ {
+		coll, err := r.db.OpenCollection(ctx, typeId+"_"+dataset)
+		if err == nil {
+			err = read(coll)
+		}
+		closed := errors.Is(err, anystore.ErrCollectionClosed) || errors.Is(err, anystore.ErrCollectionClosedDuringOpen)
+		if !closed || attempt == readAttempts {
+			return err
+		}
+	}
+}
+
+// collectionAbsent reports that no writer has made the collection. A closed
+// handle's error wraps ErrCollectionNotFound and is not one.
+func collectionAbsent(err error) bool {
+	return errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed)
+}
+
+// readProps returns the property definitions a type's collection holds.
+func readProps(ctx context.Context, coll anystore.Collection) (out []PropInfo, err error) {
+	iter, err := coll.Find(nil).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	for iter.Next() {
+		doc, err := iter.Doc()
+		if err != nil {
+			return nil, err
+		}
+		v := doc.Value()
+		kind, ok := schema.ParseKind(v.GetString("kind"))
+		if !ok {
+			continue
+		}
+		// Absent / unparsable scope reads as the zero value, which
+		// EffectiveScope normalizes to ScopeSynced — pre-scope
+		// definitions keep their historical behavior.
+		scope, _ := schema.ParseScope(v.GetString("scope"))
+		out = append(out, PropInfo{
+			Id:    v.GetString("id"),
+			Name:  v.GetString("name"),
+			Kind:  kind,
+			Scope: scope,
+		})
+	}
+	return out, iter.Err()
+}
+
+// readLatestId returns the id of the record created last, "" when there is none.
+func readLatestId(ctx context.Context, coll anystore.Collection) (string, error) {
 	iter, err := coll.Find(nil).Sort("-_ver.id").Limit(1).Iter(ctx)
 	if err != nil {
-		return "", fmt.Errorf("types: latest shortId iter: %w", err)
+		return "", err
 	}
 	defer iter.Close()
 	if !iter.Next() {
@@ -217,21 +243,7 @@ func (r *LiveRegistry) LatestShortId(ctx context.Context, typeId string) (string
 	if err != nil {
 		return "", err
 	}
-	v := doc.Value()
-	if v == nil || v.Type() != anyenc.TypeObject {
-		return "", nil
-	}
-	return v.GetString("id"), nil
-}
-
-// openCollection opens the named per-type-object collection without
-// creating it. Returns anystore.ErrCollectionNotFound when no writer
-// has materialised the dataset yet — callers treat that as "no rows".
-// Using OpenCollection (not Collection) is what keeps reads from
-// leaking empty collections for built-in or unwritten types (e.g.
-// the virtual `any` type that contributes no real datasets).
-func (r *LiveRegistry) openCollection(ctx context.Context, typeId, dataset string) (anystore.Collection, error) {
-	return r.db.OpenCollection(ctx, typeId+"_"+dataset)
+	return doc.Value().GetString("id"), nil
 }
 
 // Compile-time check that LiveRegistry satisfies Registry.

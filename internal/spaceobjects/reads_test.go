@@ -302,7 +302,11 @@ func TestReadController_WaitsForALoadThatRepairs(t *testing.T) {
 		<-release
 		return nil
 	})
-	go func() { _, _ = f.st.Get(f.env.ctx, f.objectId) }()
+	loaded := make(chan error, 1)
+	go func() {
+		_, err := f.st.Get(f.env.ctx, f.objectId)
+		loaded <- err
+	}()
 	requireRecv(t, entered, "the tree open")
 	got := make(chan *crdt.Controller, 1)
 	go func() {
@@ -316,6 +320,7 @@ func TestReadController_WaitsForALoadThatRepairs(t *testing.T) {
 	}
 	close(release)
 	assert.Equal(t, ltExpectedTexts(readFixtureChanges), f.texts(requireRecv(t, got, "the read")))
+	require.NoError(t, requireRecv(t, loaded, "the load"))
 }
 
 // The object's load closes the reader's handles before it opens its own.

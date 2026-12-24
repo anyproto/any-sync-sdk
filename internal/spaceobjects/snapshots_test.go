@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/stretchr/testify/assert"
@@ -131,4 +132,35 @@ func TestTreeSnapshots_ParkedChangesBelowTheSnapshotApply(t *testing.T) {
 	assert.Equal(t, ltTexts(t, w.state(objectId).rows), ltTexts(t, r.state(objectId).rows))
 	applies, _ := b.probe.snapshot()
 	assert.Equal(t, ltSorted(ids), slices.Sorted(maps.Keys(applies)))
+	assert.Zero(t, b.probe.unsigned, "each change keeps its author and parents")
+}
+
+// The one-time repair marks the objects whose tree loads from a snapshot, and
+// leaves a deleted one to its purge.
+func TestTreeSnapshots_RepairMarksLiveTreesWithSnapshots(t *testing.T) {
+	snapshotEvery(t, 4)
+	e := newLoadEnv(t, "a")
+	s := e.open(t, "live", 1)
+	live, _ := s.createWithHistory(10)
+	deleted, _ := s.createWithHistory(10)
+	short, _ := s.createWithHistory(2)
+	status := headstorage.DeletedStatusQueued
+	require.NoError(t, s.st.cs.Storage().HeadStorage().UpdateEntry(e.ctx, headstorage.HeadsUpdate{Id: deleted, DeletedStatus: &status}))
+	meta, err := s.st.metaCollection(e.ctx)
+	require.NoError(t, err)
+	version := func(objectId string) int {
+		row, ok, err := crdt.ReadMetaRow(e.ctx, meta, objectId)
+		require.NoError(t, err)
+		require.True(t, ok)
+		return row.HandlerVersions[ltDataset]
+	}
+	done, err := crdt.SnapshotRowsMarked(e.ctx, meta, e.spaceId)
+	require.NoError(t, err)
+	require.True(t, done, "opening the store ran the pass")
+	require.NoError(t, meta.DeleteId(e.ctx, crdt.SpaceMetaKey(e.spaceId)))
+
+	require.NoError(t, s.st.markSnapshotRows(e.ctx))
+	assert.Zero(t, version(live))
+	assert.Equal(t, 1, version(deleted))
+	assert.Equal(t, 1, version(short))
 }

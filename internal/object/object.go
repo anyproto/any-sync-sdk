@@ -1712,11 +1712,11 @@ func (o *Object) Replaying() bool { return o.replaying }
 type replayItem struct {
 	changeId  string
 	orderId   string
-	addSeq    uint64
-	timestamp int64
 	creator   string
 	prevIds   []string
 	raw       []byte
+	addSeq    uint64
+	timestamp int64
 }
 
 // SnapshotInterval is the loaded-tree length at which a local write also

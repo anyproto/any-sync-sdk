@@ -3,6 +3,7 @@ package anysyncsdk
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -106,7 +107,7 @@ func TestTreelessReads_LeaveTheObjectUnloaded(t *testing.T) {
 	require.True(t, f.loaded(t))
 	view := map[string]struct{}{"r1": {}, "r2": {}, "r3": {}}
 	want := map[string]struct{}{"r2": {}, "r3": {}, "r4": {}}
-	for !assert.ObjectsAreEqual(want, view) {
+	for !maps.Equal(want, view) {
 		evs, err := res.Sub.Events().Wait(f.ctx)
 		require.NoError(t, err, "view %v, sub err %v", view, res.Sub.Err())
 		for _, ev := range evs {

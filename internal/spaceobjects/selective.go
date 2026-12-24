@@ -192,6 +192,7 @@ func (s *Store) recordSkippedTree(ctx context.Context, treeId string, root *tree
 	if err := hs.UpdateEntry(ctx, update); err != nil {
 		return fmt.Errorf("spaceobjects: write stub heads entry: %w", err)
 	}
+	s.treeTerminal(treeId)
 	return nil
 }
 

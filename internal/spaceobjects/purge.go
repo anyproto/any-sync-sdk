@@ -192,6 +192,7 @@ func (s *Store) purgeObject(ctx context.Context, objectId string) error {
 func (s *Store) purgeObjectResult(ctx context.Context, objectId string) (purgeResult, error) {
 	// A purged object has nothing left to catch up.
 	s.gaps.Set(objectId, false)
+	s.treeTerminal(objectId)
 	coll, err := s.SharedObjects(ctx)
 	if err != nil {
 		return purgeResult{}, fmt.Errorf("spaceobjects: purge open shared objects %s: %w", objectId, err)
@@ -427,6 +428,7 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 		if s.gaps != nil {
 			s.gaps.Set(id, false)
 		}
+		s.treeTerminal(id)
 		s.markCachedDeleted(ctx, id)
 	}
 	if s.applySeqs != nil {

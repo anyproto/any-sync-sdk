@@ -146,15 +146,15 @@ type Object struct {
 	// watermark past the unapplied change. Cleared by a replay that
 	// runs to the end. Guarded by tree.Lock.
 	applyGap bool
+	// deleted is set by MarkDeleted under tree.Lock before the store
+	// purges the object's projection. Every write entry point checks
+	// it, so no apply can land between the purge and the eviction.
+	deleted bool
 	// catchUpWait is the pause after the last failed CatchUp and
 	// catchUpAt its end; both are zero without one since the gap
 	// appeared. Guarded by tree.Lock.
 	catchUpWait time.Duration
 	catchUpAt   time.Time
-	// deleted is set by MarkDeleted under tree.Lock before the store
-	// purges the object's projection. Every write entry point checks
-	// it, so no apply can land between the purge and the eviction.
-	deleted bool
 }
 
 // Config carries the dependencies object.New wires onto a new

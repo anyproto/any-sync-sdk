@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -20,6 +21,13 @@ import (
 )
 
 var offloadLog = logger.NewNamed("sdk.spaceoffload")
+
+// flushBusyWait bounds an offload's wait for a checkpoint of the SDK db
+// that is already running. Var: test seam.
+var flushBusyWait = 5 * time.Second
+
+// flushBusyPoll is the pause between two attempts of that wait.
+const flushBusyPoll = 10 * time.Millisecond
 
 // OffloadSpace tears down all local state for spaceId — in-memory
 // watchers and the Store, the cached any-sync space, every SDK CRDT
@@ -229,11 +237,30 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string) (offl
 // under the same add sequences.
 func (s *Service) deleteSpaceStorage(ctx context.Context, spaceId string) error {
 	if s.db != nil {
-		if err := s.db.Flush(ctx, 0, anystore.FlushModeCheckpointFull); err != nil {
+		if err := s.flushProjection(ctx); err != nil {
 			return fmt.Errorf("flush projection: %w", err)
 		}
 	}
 	return s.app.DeleteSpaceStorage(ctx, spaceId)
+}
+
+// flushProjection checkpoints the SDK db. The db runs one checkpoint at a
+// time and refuses another with ErrBusy at once, so one that meets a
+// different space's offload or the db's own flush is repeated for up to
+// flushBusyWait.
+func (s *Service) flushProjection(ctx context.Context) error {
+	deadline := time.Now().Add(flushBusyWait)
+	for {
+		err := s.db.Flush(ctx, 0, anystore.FlushModeCheckpointFull)
+		if !errors.Is(err, anystore.ErrBusy) || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %w", ctx.Err(), err)
+		case <-time.After(flushBusyPoll):
+		}
+	}
 }
 
 // dropSpaceCollections deletes every any-store collection belonging to

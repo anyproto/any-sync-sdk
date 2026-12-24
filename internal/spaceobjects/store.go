@@ -1897,9 +1897,6 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 		}
 		rootCh, err := ts.Root(ctx)
 		if err != nil {
-			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrDocNotFound) {
-				continue
-			}
 			return nil, fmt.Errorf("spaceobjects: read tree root %s: %w", id, err)
 		}
 		root, err := parseVerifiedRoot(rootCh.RawTreeChangeWithId())
@@ -1914,10 +1911,12 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 }
 
 // InspectTreeIdsByChangeType classifies every non-deleted, non-system head
-// entry in the space. Materialized trees matching changeType are returned
-// together with their local replay watermark state; entries that cannot be
-// proven to be deleted or a different tree type are returned in Unresolved.
-func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType string) (space.PayloadsInspection, error) {
+// entry in the space, plus non-deleted _meta rows absent from head storage that
+// still carry a payloads dataset collection. Materialized trees matching
+// changeType are returned together with their local replay watermark state;
+// entries that cannot be proven to be deleted or a different tree type are
+// returned in Unresolved.
+func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType string) (insp space.PayloadsInspection, err error) {
 	if s.cs == nil {
 		return space.PayloadsInspection{}, errNoSpace
 	}
@@ -1927,13 +1926,34 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 	}
 	excluded := s.systemTreeIds(ctx, st)
 
+	var (
+		metaColl   anystore.Collection
+		metaOpened bool
+		metaIds    []string
+	)
+	if s.db != nil {
+		coll, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
+		if err == nil {
+			metaColl = coll
+			metaOpened = true
+			metaIds, err = crdt.SpaceMetaObjectIds(ctx, coll, s.spaceId)
+		} else if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
+			err = nil
+		}
+		if err != nil {
+			return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: list _meta: %w", err)
+		}
+	}
+
 	type headCandidate struct {
 		heads      []string
 		id         string
 		lastAddSeq uint64
 	}
 	var candidates []headCandidate
+	inHeads := make(map[string]struct{}, len(metaIds))
 	if err := st.HeadStorage().IterateEntries(ctx, headstorage.IterOpts{}, func(e headstorage.HeadsEntry) (bool, error) {
+		inHeads[e.Id] = struct{}{}
 		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted {
 			return true, nil
 		}
@@ -1949,15 +1969,20 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 	}); err != nil {
 		return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: iterate heads entries: %w", err)
 	}
+	// The default listing skips deleted entries; read them second so any tree
+	// deleted between the two passes appears in one of them.
+	if err := st.HeadStorage().IterateEntries(ctx, headstorage.IterOpts{Deleted: true}, func(e headstorage.HeadsEntry) (bool, error) {
+		inHeads[e.Id] = struct{}{}
+		return true, nil
+	}); err != nil {
+		return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: iterate deleted heads entries: %w", err)
+	}
 
 	var (
 		skiplistColl   anystore.Collection
 		skiplistOpened bool
-		metaColl       anystore.Collection
-		metaOpened     bool
 		collNames      map[string]struct{}
 		collNamesReady bool
-		insp           space.PayloadsInspection
 	)
 	isSkippedOtherType := func(id string) (bool, error) {
 		if s.db == nil {
@@ -2071,17 +2096,6 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 		}
 		rootCh, err := ts.Root(ctx)
 		if err != nil {
-			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrDocNotFound) {
-				deleted, derr := s.TreeDeleted(ctx, cand.id)
-				if derr != nil {
-					return space.PayloadsInspection{}, derr
-				}
-				if deleted {
-					continue
-				}
-				insp.Unresolved = append(insp.Unresolved, cand.id)
-				continue
-			}
 			return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: read tree root %s: %w", cand.id, err)
 		}
 		raw := rootCh.RawTreeChangeWithId()
@@ -2109,6 +2123,28 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 			ReindexPending:   metaRow.ReindexPending,
 			ReplayWindowOpen: metaRow.Window != nil,
 		})
+	}
+	for _, id := range metaIds {
+		if _, ok := inHeads[id]; ok {
+			continue
+		}
+		if _, ok := excluded[id]; ok {
+			continue
+		}
+		row, found, err := readMeta(id)
+		if err != nil {
+			return space.PayloadsInspection{}, err
+		}
+		if !found || row.Deleted {
+			continue
+		}
+		has, err := hasDatasetColl(id)
+		if err != nil {
+			return space.PayloadsInspection{}, err
+		}
+		if has {
+			insp.Unresolved = append(insp.Unresolved, id)
+		}
 	}
 	return insp, nil
 }

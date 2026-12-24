@@ -117,10 +117,12 @@ type Files interface {
 
 	// List returns the space's files as typed infos. Opts.ObjectId
 	// restricts to one object's files (the fast path — one indexed
-	// lookup). The unfiltered listing walks every file in the space:
-	// fine for human-scale spaces, but a consumer tracking a very
-	// large space should page with Opts.Limit or drive Query/Changes
-	// instead of re-listing.
+	// lookup). The unfiltered listing walks materialized payloads trees
+	// only (skipping unreadable or unresolved trees so healthy files
+	// stay visible; use PayloadsInspector.InspectObjects when
+	// completeness matters): fine for human-scale spaces, but a consumer
+	// tracking a very large space should page with Opts.Limit or drive
+	// Query/Changes instead of re-listing.
 	List(ctx context.Context, opts FileListOpts) ([]FileInfo, error)
 
 	// Query returns the generic query surface (filter / sort /

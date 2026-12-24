@@ -169,18 +169,26 @@ func (s *Service) OnFileJobChange(job status.Job, _ bool) {
 // objects. An unloadable space, unresolved tree, read failure, or active
 // apply gap is an error so GC retains cached files conservatively.
 func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]bool, error) {
-	impl, err := s.implFor(ctx, spaceId)
+	impl, err := s.localImplFor(ctx, spaceId)
 	if err != nil {
 		return nil, err
 	}
 	return spaceFilesFromImpl(ctx, impl)
 }
 
+func (s *Service) localImplFor(ctx context.Context, spaceId string) (*spaceImpl, error) {
+	isTech := s.tsp != nil && spaceId == s.tsp.SpaceId()
+	if s.app != nil && !isTech && !s.app.SpaceExists(spaceId) {
+		return nil, fmt.Errorf("files: space %s is not stored on this device", spaceId)
+	}
+	return s.implFor(ctx, spaceId)
+}
+
 // ResolveIntent is the gc.RowResolver heal hook: the live rows of
 // ownerId whose rootCid is root (the attach crash window left them
 // without their CAR ref).
 func (s *Service) ResolveIntent(ctx context.Context, spaceId, ownerId string, root cid.Cid) ([]string, error) {
-	impl, err := s.implFor(ctx, spaceId)
+	impl, err := s.localImplFor(ctx, spaceId)
 	if err != nil {
 		return nil, err
 	}

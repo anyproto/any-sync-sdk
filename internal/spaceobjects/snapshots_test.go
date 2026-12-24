@@ -54,6 +54,23 @@ func (e *loadEnv) forkedSnapshots(t *testing.T, objectId string) (snapshots, for
 	return snapshots, forked
 }
 
+// requireOrderedBelowRoot checks that every stored change missing from the
+// loaded tree is ordered before the tree's root, and counts them.
+func (e *loadEnv) requireOrderedBelowRoot(t *testing.T, tree objecttree.ObjectTree) (below int) {
+	t.Helper()
+	tree.Lock()
+	defer tree.Unlock()
+	err := e.treeStorage(t, tree.Id()).GetAfterOrder(e.ctx, "", func(_ context.Context, sc objecttree.StorageChange) (bool, error) {
+		if !tree.HasChanges(sc.Id) {
+			below++
+			require.Less(t, sc.OrderId, tree.Root().OrderId)
+		}
+		return true, nil
+	})
+	require.NoError(t, err)
+	return below
+}
+
 // Two devices write at the same time, snapshots included, and exchange their
 // trees in a random pattern. Both end with the same rows, and a replay of
 // either tree rebuilds them.
@@ -61,7 +78,7 @@ func TestTreeSnapshots_ConcurrentWritersConverge(t *testing.T) {
 	snapshotEvery(t, 4)
 	envs := []*loadEnv{newLoadEnv(t, "a"), newLoadEnv(t, "b")}
 	sessions := []*loadSession{envs[0].open(t, "live", 1), envs[1].open(t, "live", 1)}
-	var snapshots, forked int
+	var snapshots, forked, below int
 	for seed := range int64(12) {
 		rnd := rand.New(rand.NewSource(seed))
 		objectId, _ := sessions[0].createWithHistory(1)
@@ -84,6 +101,9 @@ func TestTreeSnapshots_ConcurrentWritersConverge(t *testing.T) {
 				sessions[i].st.Drop(objectId)
 				objs[i] = sessions[i].get(objectId)
 			}
+			for i, e := range envs {
+				below += e.requireOrderedBelowRoot(t, objs[i].Tree())
+			}
 		}
 		send(0)
 		send(1)
@@ -102,6 +122,7 @@ func TestTreeSnapshots_ConcurrentWritersConverge(t *testing.T) {
 	}
 	assert.Greater(t, snapshots, 12)
 	assert.Greater(t, forked, 2, "some snapshots were written concurrently")
+	assert.Positive(t, below, "some trees were loaded from a snapshot")
 }
 
 // Changes a device parked because it lacked their dataset apply once it has

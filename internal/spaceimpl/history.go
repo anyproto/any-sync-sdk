@@ -60,8 +60,9 @@ func (h *historyAPI) viewParams(ctx context.Context, objectId string) (*object.O
 // requireVersion returns ErrVersionNotFound for a version the local tree
 // does not hold, instead of an opaque tree-build failure. A tree loaded
 // from a snapshot has its older versions in storage; one loaded from its
-// root has every version in memory. A stored change without an order is not
-// part of the tree: a change before it is missing.
+// root has every version in memory. Those older versions are ordered before
+// the snapshot; any other stored change is not part of the tree, because a
+// change before it is missing.
 func requireVersion(ctx context.Context, tree objecttree.ObjectTree, version space.Version) error {
 	tree.Lock()
 	defer tree.Unlock()
@@ -78,7 +79,7 @@ func requireVersion(ctx context.Context, tree objecttree.ObjectTree, version spa
 			if err != nil {
 				return fmt.Errorf("history: read version %s: %w", version, err)
 			}
-			if ch.OrderId != "" {
+			if ch.OrderId != "" && ch.OrderId < root.OrderId {
 				return nil
 			}
 		}
@@ -426,7 +427,7 @@ func mapHistoryErr(err error) error {
 		return fmt.Errorf("%w: %v", space.ErrViewTooLarge, err)
 	case errors.Is(err, history.ErrHistoryTruncated):
 		return fmt.Errorf("%w: %v", space.ErrHistoryTruncated, err)
-	case errors.Is(err, history.ErrVersionNotFound):
+	case errors.Is(err, history.ErrVersionNotFound), errors.Is(err, objecttree.ErrNoChangeInTree):
 		return fmt.Errorf("%w: %v", space.ErrVersionNotFound, err)
 	default:
 		return err

@@ -202,6 +202,11 @@ func (s *Service) addBound(ctx context.Context, reg Registrar, spaceId, ownerId 
 		len(donor.Enc.Key) == 0 || !bytes.Equal(donor.Enc.SHA256, sp.SHA256()) {
 		return Result{}, false, nil
 	}
+	// Refresh donor access time so Sweep's UnreferencedGrace protects this
+	// intent marker even when binding onto an old donor CAR.
+	if err = s.store.Touch(ctx, spaceId, ref.Root); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, false, err
+	}
 	// Same crash-window guard as addFull: the row must never exist
 	// without its CAR ref (the donor's ref alone dies with the donor).
 	marker := store.IntentKey(spaceId, ref.Root, newAttachId())
@@ -336,7 +341,7 @@ func (s *Service) dropUnregistered(ctx context.Context, spaceId string, root cid
 	if err := s.store.DeleteKV(ctx, marker); err != nil {
 		return
 	}
-	_ = s.store.Delete(ctx, spaceId, root)
+	_, _ = s.store.DeleteUnreferenced(ctx, store.Unreferenced{SpaceId: spaceId, Root: root})
 }
 
 // DriveDurable drives an already registered row to a verified receipt

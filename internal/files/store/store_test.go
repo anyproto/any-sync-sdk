@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-sync/commonfile/fileservice"
@@ -725,4 +726,156 @@ func TestOffloadRemovalFailureKeepsFile(t *testing.T) {
 	require.Equal(t, StateOffload, got.State)
 	_, err = os.Stat(s.carPath(spaceId, info.Root))
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestDeleteUnreferencedGuardsRefsIntentsAndAccess(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	plain, key := testPayload(t, 64_000)
+	info := addFile(t, s, plain, key, "f1")
+
+	// Live ref outside DeadRefs keeps the file.
+	freed, err := s.DeleteUnreferenced(ctx, Unreferenced{SpaceId: spaceId, Root: info.Root})
+	require.NoError(t, err)
+	assert.Zero(t, freed)
+	_, err = s.Info(ctx, spaceId, info.Root)
+	require.NoError(t, err)
+
+	// Access at or after IdleBefore keeps the file even when all refs are dead.
+	freed, err = s.DeleteUnreferenced(ctx, Unreferenced{
+		SpaceId:    spaceId,
+		Root:       info.Root,
+		DeadRefs:   []string{"f1"},
+		IdleBefore: info.LastAccess,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, freed)
+
+	// An attach intent keeps the file even with zero IdleBefore.
+	marker := IntentKey(spaceId, info.Root, "att1")
+	require.NoError(t, s.SetKV(ctx, marker, "owner1"))
+	freed, err = s.DeleteUnreferenced(ctx, Unreferenced{
+		SpaceId:  spaceId,
+		Root:     info.Root,
+		DeadRefs: []string{"f1"},
+	})
+	require.NoError(t, err)
+	assert.Zero(t, freed)
+	require.NoError(t, s.DeleteKV(ctx, marker))
+
+	// Removal failure keeps row and bytes intact.
+	release := holdCarRemoval(t, s, info.Root)
+	freed, err = s.DeleteUnreferenced(ctx, Unreferenced{
+		SpaceId:  spaceId,
+		Root:     info.Root,
+		DeadRefs: []string{"f1"},
+	})
+	release()
+	require.Error(t, err)
+	assert.Zero(t, freed)
+	got, err := s.Info(ctx, spaceId, info.Root)
+	require.NoError(t, err)
+	assert.Equal(t, StateComplete, got.State)
+
+	// With only dead refs and no intents, DeleteUnreferenced removes CAR and row.
+	freed, err = s.DeleteUnreferenced(ctx, Unreferenced{
+		SpaceId:  spaceId,
+		Root:     info.Root,
+		DeadRefs: []string{"f1"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, info.Size, freed)
+	_, err = s.Info(ctx, spaceId, info.Root)
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestOffloadIfGuardsStateAccessAndRefs(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	plain, key := testPayload(t, 64_000)
+	info := addFile(t, s, plain, key, "f1")
+
+	// ExpectedState mismatch keeps local bytes.
+	freed, err := s.OffloadIf(ctx, OffloadCond{
+		SpaceId:       spaceId,
+		Root:          info.Root,
+		SeenRefs:      []string{"f1"},
+		ExpectedState: StatePartial,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, freed)
+
+	// Unexpected ref keeps local bytes.
+	freed, err = s.OffloadIf(ctx, OffloadCond{
+		SpaceId:       spaceId,
+		Root:          info.Root,
+		SeenRefs:      nil,
+		ExpectedState: StateComplete,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, freed)
+
+	// Access after NotAccessedAfter keeps local bytes.
+	freed, err = s.OffloadIf(ctx, OffloadCond{
+		SpaceId:          spaceId,
+		Root:             info.Root,
+		SeenRefs:         []string{"f1"},
+		NotAccessedAfter: info.LastAccess.Add(-time.Second),
+		ExpectedState:    StateComplete,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, freed)
+
+	// An unseen attach intent keeps local bytes.
+	marker := IntentKey(spaceId, info.Root, "att1")
+	require.NoError(t, s.SetKV(ctx, marker, "owner1"))
+	freed, err = s.OffloadIf(ctx, OffloadCond{
+		SpaceId:          spaceId,
+		Root:             info.Root,
+		SeenRefs:         []string{"f1"},
+		NotAccessedAfter: info.LastAccess,
+		ExpectedState:    StateComplete,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, freed)
+
+	// Removal failure rolls back without flipping state to offloaded.
+	seen := []Intent{{Key: marker, OwnerId: "owner1"}}
+	release := holdCarRemoval(t, s, info.Root)
+	freed, err = s.OffloadIf(ctx, OffloadCond{
+		SpaceId:          spaceId,
+		Root:             info.Root,
+		SeenRefs:         []string{"f1"},
+		SeenIntents:      seen,
+		NotAccessedAfter: info.LastAccess,
+		ExpectedState:    StateComplete,
+	})
+	release()
+	require.Error(t, err)
+	assert.Zero(t, freed)
+	got, err := s.Info(ctx, spaceId, info.Root)
+	require.NoError(t, err)
+	assert.Equal(t, StateComplete, got.State)
+
+	// Matching condition with SeenIntents offloads once; second call returns 0.
+	freed, err = s.OffloadIf(ctx, OffloadCond{
+		SpaceId:          spaceId,
+		Root:             info.Root,
+		SeenRefs:         []string{"f1"},
+		SeenIntents:      seen,
+		NotAccessedAfter: info.LastAccess,
+		ExpectedState:    StateComplete,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, info.Size, freed)
+	require.NoError(t, s.DeleteKV(ctx, marker))
+
+	freed, err = s.OffloadIf(ctx, OffloadCond{
+		SpaceId:       spaceId,
+		Root:          info.Root,
+		SeenRefs:      []string{"f1"},
+		ExpectedState: StateComplete,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, freed)
 }

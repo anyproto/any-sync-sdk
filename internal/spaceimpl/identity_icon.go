@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/files/fetch"
+	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -138,7 +139,7 @@ func (s *Service) releaseIdentityIcon(ctx context.Context, identity, spaceId, ro
 	if err != nil || remaining > 0 {
 		return
 	}
-	if err := st.Delete(ctx, spaceId, root); err != nil {
+	if _, err := st.DeleteUnreferenced(ctx, filestore.Unreferenced{SpaceId: spaceId, Root: root}); err != nil {
 		filesLog.Warn("release identity icon", zap.String("identity", identity), zap.Error(err))
 	}
 }

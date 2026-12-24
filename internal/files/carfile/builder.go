@@ -2,7 +2,9 @@ package carfile
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -66,7 +68,7 @@ func (b *Builder) Finalize(ctx context.Context, root cid.Cid) error {
 	if err := carv2.ReplaceRootsInFile(b.path, []cid.Cid{root}); err != nil {
 		return fmt.Errorf("carfile: set root: %w", err)
 	}
-	return nil
+	return syncFile(b.path)
 }
 
 // Discard abandons the build and releases the file handle; the caller
@@ -76,4 +78,12 @@ func (b *Builder) Discard() {
 		b.done = true
 		b.bs.Discard()
 	}
+}
+
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }

@@ -1233,14 +1233,16 @@ func (o *Object) ColdRestore(ctx context.Context) error {
 // CatchUp closes the apply gap of an open Object: it replays the stored
 // changes a halted apply left above the watermark. It does nothing
 //
+//   - when ctx is over: such a replay cannot finish;
 //   - while the tree lock is taken: the holder may be an apply whose
 //     hook asked for this Object, so CatchUp never waits, and one replay
 //     runs at a time;
 //   - during the pause after a failed CatchUp, which grows by retry with
 //     each failure and ends with the gap: it bounds the replays of an
-//     object that keeps failing, however many callers ask.
+//     object that keeps failing, however many callers ask. A replay cut
+//     short by ctx is no failure of the object and starts no pause.
 func (o *Object) CatchUp(ctx context.Context, retry RetryPause) error {
-	if o.tree == nil || !o.tree.TryLock() {
+	if ctx.Err() != nil || o.tree == nil || !o.tree.TryLock() {
 		return nil
 	}
 	defer o.tree.Unlock()
@@ -1248,7 +1250,7 @@ func (o *Object) CatchUp(ctx context.Context, retry RetryPause) error {
 		return nil
 	}
 	err := o.replayLocked(ctx, o.tree)
-	if err != nil {
+	if err != nil && ctx.Err() == nil {
 		o.catchUpWait = retry.next(o.catchUpWait)
 		o.catchUpAt = time.Now().Add(o.catchUpWait)
 	}

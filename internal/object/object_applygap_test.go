@@ -309,6 +309,38 @@ func TestCatchUp_PausesAfterFailures(t *testing.T) {
 	requireRecords(t, o, map[string]string{"rec-in": "peer"})
 }
 
+// A replay the caller's own context prevents or cuts short is no failed
+// CatchUp: it keeps the gap and starts no pause.
+func TestCatchUp_AnEndedContextIsNoFailure(t *testing.T) {
+	o, tree := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+	storedInbound(t, o, tree, "ch-in", 5, setRecord(t, "rec-in", "name", "peer"))
+	o.applyGap = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	applies := 0
+	o.ctrl.SetApplyHook(func(context.Context, *crdt.Change, []string, *crdt.ApplyResult) error {
+		applies++
+		cancel()
+		return nil
+	})
+	retry := RetryPause{Min: time.Hour, Max: time.Hour}
+	requireGapped := func() {
+		t.Helper()
+		require.Equal(t, 1, applies)
+		assert.True(t, o.applyGap)
+		assert.Zero(t, o.catchUpWait)
+		assert.True(t, o.catchUpAt.IsZero())
+	}
+	require.ErrorIs(t, o.CatchUp(ctx, retry), context.Canceled)
+	requireGapped()
+	require.NoError(t, o.CatchUp(ctx, retry), "the context is over")
+	requireGapped()
+
+	require.NoError(t, o.CatchUp(context.Background(), retry))
+	assert.False(t, o.applyGap)
+	requireRecords(t, o, map[string]string{"rec-in": "peer"})
+}
+
 // A catch-up leaves alone an Object without a gap, a closed or deleted
 // one, and one whose tree is locked.
 func TestCatchUp_DoesNothing(t *testing.T) {

@@ -131,6 +131,41 @@ func TestGet_FailedCatchUpPauses(t *testing.T) {
 	assert.True(t, g.st.gaps.Has(g.id))
 }
 
+// A caller whose context is over, or ends during the replay, leaves the
+// object gapped without a pause: the next Get replays it.
+func TestGet_AnEndedContextDoesNotPauseTheCatchUp(t *testing.T) {
+	setGapRetry(t, time.Hour)
+	t.Run("before the catch-up", func(t *testing.T) {
+		g := newGappedObject(t)
+		g.failing.Store(false)
+		ctx, cancel := context.WithDeadline(g.env.ctx, time.Now().Add(-time.Second))
+		defer cancel()
+		before := g.applies.Load()
+		obj, err := g.st.Get(ctx, g.id)
+		require.NoError(t, err)
+		require.Same(t, g.obj, obj)
+		assert.Equal(t, before, g.applies.Load(), "no replay starts")
+
+		g.getResident()
+		g.requireCaughtUp()
+	})
+	t.Run("during the replay", func(t *testing.T) {
+		g := newGappedObject(t)
+		g.failing.Store(false)
+		ctx, cancel := context.WithCancel(g.env.ctx)
+		defer cancel()
+		g.onApply = cancel
+		before := g.applies.Load()
+		_, err := g.st.Get(ctx, g.id)
+		require.NoError(t, err)
+		require.Greater(t, g.applies.Load(), before, "the replay starts")
+		require.True(t, g.st.gaps.Has(g.id), "and does not finish")
+
+		g.getResident()
+		g.requireCaughtUp()
+	})
+}
+
 // The replay of a catch-up can ask for its own object, as an apply hook
 // does, and so can other readers: they get the Object at once, and one
 // replay runs.

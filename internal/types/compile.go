@@ -15,6 +15,8 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 
+	"github.com/anyproto/any-sync-sdk/internal/anyencx"
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 )
 
@@ -266,28 +268,21 @@ func DatasetHeadKey(ctx context.Context, db anystore.DB, typeId, defId string) (
 	if db == nil || defId == "" {
 		return "", nil
 	}
-	coll, err := db.OpenCollection(ctx, typeId+"_datasets")
-	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return "", nil
+	var key string
+	_, err := crdt.ReadCollection(ctx, db, typeId+"_datasets", func(coll anystore.Collection) error {
+		doc, err := coll.FindId(ctx, defId)
+		if err != nil {
+			return err
 		}
+		if v := doc.Value(); liveDef(v) && v.GetString("def") == "dataset" {
+			key = v.GetString("key")
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
 		return "", err
 	}
-	doc, err := coll.FindId(ctx, defId)
-	if err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) {
-			return "", nil
-		}
-		return "", err
-	}
-	v := doc.Value()
-	if v == nil || v.Type() != anyenc.TypeObject || v.Get("_deletedAt") != nil {
-		return "", nil
-	}
-	if string(v.GetStringBytes("def")) != "dataset" {
-		return "", nil
-	}
-	return string(v.GetStringBytes("key")), nil
+	return key, nil
 }
 
 // DatasetHeadIds lists the live head record ids declaring key on the
@@ -304,39 +299,52 @@ func PartIds(ctx context.Context, db anystore.DB, typeId, key string) ([]string,
 }
 
 func liveDefIds(ctx context.Context, db anystore.DB, typeId, def, key string) ([]string, error) {
-	if db == nil {
-		return nil, nil
-	}
-	coll, err := db.OpenCollection(ctx, typeId+"_datasets")
+	defs, _, err := readDefs(ctx, db, typeId)
 	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	iter, err := coll.Find(nil).Iter(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("types: dataset defs iter: %w", err)
-	}
-	defer iter.Close()
 	var out []string
-	for iter.Next() {
-		doc, derr := iter.Doc()
-		if derr != nil {
-			return nil, derr
-		}
-		v := doc.Value()
-		if v == nil || v.Type() != anyenc.TypeObject || v.Get("_deletedAt") != nil {
-			continue
-		}
+	for _, v := range defs {
 		if v.GetString("def") == def && v.GetString("key") == key {
 			out = append(out, v.GetString("id"))
 		}
 	}
-	if iter.Err() != nil {
-		return nil, iter.Err()
-	}
 	return out, nil
+}
+
+// readDefs returns the live part, dataset, field and index definitions of the
+// type object; found is false when it has no datasets collection.
+func readDefs(ctx context.Context, db anystore.DB, typeId string) (defs []*anyenc.Value, found bool, err error) {
+	if db == nil {
+		return nil, false, nil
+	}
+	found, err = crdt.ReadCollection(ctx, db, typeId+"_datasets", func(coll anystore.Collection) error {
+		defs = nil
+		iter, err := coll.Find(nil).Iter(ctx)
+		if err != nil {
+			return err
+		}
+		defer iter.Close()
+		for iter.Next() {
+			doc, err := iter.Doc()
+			if err != nil {
+				return err
+			}
+			if v := doc.Value(); liveDef(v) {
+				defs = append(defs, anyencx.Clone(v))
+			}
+		}
+		return iter.Err()
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("types: dataset defs of %s: %w", typeId, err)
+	}
+	return defs, found, nil
+}
+
+// liveDef reports whether v is a definition that is not deleted.
+func liveDef(v *anyenc.Value) bool {
+	return v != nil && v.Type() == anyenc.TypeObject && v.Get("_deletedAt") == nil
 }
 
 // CompileDatasetDefs is the flat dataset view of CompileTypeParts —
@@ -447,36 +455,17 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 	if modules == nil {
 		modules = NewModules()
 	}
-	coll, err := db.OpenCollection(ctx, typeId+"_datasets")
-	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return nil, nil
-		}
+	defs, found, err := readDefs(ctx, db, typeId)
+	if err != nil || !found {
 		return nil, err
 	}
-	iter, err := coll.Find(nil).Iter(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("types: dataset defs iter: %w", err)
-	}
-	defer iter.Close()
 
 	var parts []*partRec
 	var heads []*headRec
 	var fields []*fieldRec
 	var indexes []*indexRec
 
-	for iter.Next() {
-		doc, derr := iter.Doc()
-		if derr != nil {
-			return nil, derr
-		}
-		v := doc.Value()
-		if v == nil || v.Type() != anyenc.TypeObject {
-			continue
-		}
-		if v.Get("_deletedAt") != nil {
-			continue
-		}
+	for _, v := range defs {
 		created := v.GetString("_ver", "id")
 		switch v.GetString("def") {
 		case "part":
@@ -586,9 +575,6 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 			}
 			indexes = append(indexes, &indexRec{id: v.GetString("id"), headId: headId, created: created, index: idx})
 		}
-	}
-	if iter.Err() != nil {
-		return nil, iter.Err()
 	}
 	if len(parts) == 0 {
 		return &CompiledType{}, nil

@@ -502,39 +502,39 @@ func (s *Store) readBundleTypes(ctx context.Context) map[string]string {
 	if len(s.datasetVersions) == 0 || s.db == nil || s.bundleIndexId == "" {
 		return nil
 	}
-	coll, err := s.db.OpenCollection(ctx, s.bundleIndexId+"_"+spaceindex.BundlesDataset)
-	if err != nil {
-		return nil
-	}
-	iter, err := coll.Find(nil).Iter(ctx)
-	if err != nil {
-		return nil
-	}
-	defer iter.Close()
-	out := make(map[string]string)
-	for iter.Next() {
-		doc, derr := iter.Doc()
-		if derr != nil {
-			return out
+	var out map[string]string
+	_, err := s.ReadObjectCollection(ctx, s.bundleIndexId, spaceindex.BundlesDataset, func(coll anystore.Collection) error {
+		out = make(map[string]string)
+		iter, err := coll.Find(nil).Iter(ctx)
+		if err != nil {
+			return err
 		}
-		v := doc.Value()
-		if v == nil {
-			continue
-		}
-		bundleId := v.GetString(crdt.IdField)
-		if bundleId == "" {
-			continue
-		}
-		if rootId := v.GetString(spaceindex.FieldBundleRootId); rootId != "" {
-			out[rootId] = bundleId
-		}
-		for _, r := range v.GetArray(spaceindex.FieldBundleRoots) {
-			if rid := r.GetString(); rid != "" {
-				if _, exists := out[rid]; !exists {
-					out[rid] = bundleId
+		defer iter.Close()
+		for iter.Next() {
+			doc, err := iter.Doc()
+			if err != nil {
+				return err
+			}
+			v := doc.Value()
+			bundleId := v.GetString(crdt.IdField)
+			if bundleId == "" {
+				continue
+			}
+			if rootId := v.GetString(spaceindex.FieldBundleRootId); rootId != "" {
+				out[rootId] = bundleId
+			}
+			for _, r := range v.GetArray(spaceindex.FieldBundleRoots) {
+				if rid := r.GetString(); rid != "" {
+					if _, exists := out[rid]; !exists {
+						out[rid] = bundleId
+					}
 				}
 			}
 		}
+		return iter.Err()
+	})
+	if err != nil {
+		storeLog.Warn("bundle types: read", zap.String("spaceId", s.spaceId), zap.Error(err))
 	}
 	return out
 }

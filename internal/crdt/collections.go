@@ -660,3 +660,27 @@ func (c *Controller) ListRecords(ctx context.Context, dataset string) (out []*an
 func isCollectionNotFound(err error) bool {
 	return errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed)
 }
+
+// readAttempts bounds the reopens of a collection that keeps closing.
+const readAttempts = 5
+
+// ReadCollection runs read over the named collection; found is false, and
+// read does not run, when nothing has created it yet. Everyone who opens a
+// collection gets the same handle, so another reader or an eviction may close
+// it under read, which then runs again from its start over a reopened one.
+func ReadCollection(ctx context.Context, db anystore.DB, name string, read func(anystore.Collection) error) (found bool, err error) {
+	for attempt := 1; ; attempt++ {
+		var coll anystore.Collection
+		if coll, err = db.OpenCollection(ctx, name); err == nil {
+			err = read(coll)
+		}
+		closed := errors.Is(err, anystore.ErrCollectionClosed) || errors.Is(err, anystore.ErrCollectionClosedDuringOpen)
+		if closed && attempt < readAttempts && ctx.Err() == nil {
+			continue
+		}
+		if isCollectionNotFound(err) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+}

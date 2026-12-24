@@ -107,17 +107,20 @@ func TestLiveRegistry_LatestShortId(t *testing.T) {
 }
 
 // closingDB closes the next handles it opens, as another holder of the
-// shared handle does.
+// shared handle does; duringOpen closes them before the open returns.
 type closingDB struct {
 	anystore.DB
-	closes int
+	closes     int
+	duringOpen bool
 }
 
 func (d *closingDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
 	coll, err := d.DB.OpenCollection(ctx, name)
 	if err == nil && d.closes > 0 {
 		d.closes--
-		err = coll.Close()
+		if err = coll.Close(); err == nil && d.duringOpen {
+			return nil, anystore.ErrCollectionClosedDuringOpen
+		}
 	}
 	return coll, err
 }
@@ -137,29 +140,58 @@ func TestLiveRegistry_ReopensAClosedCollection(t *testing.T) {
 	def.Set("id", a.NewString("p1"))
 	def.Set("kind", a.NewString("string"))
 	require.NoError(t, props.UpsertOne(ctx, def))
-	db := &closingDB{DB: inner}
-	r := types.NewLiveRegistry(db, nil)
-
-	db.closes = 2
-	known, err := r.KnownShortId(ctx, "typeT", "sA")
+	part := a.NewObject()
+	part.Set("id", a.NewString("d1"))
+	part.Set("def", a.NewString("part"))
+	part.Set("key", a.NewString("main"))
+	defs, err := inner.Collection(ctx, "typeT_datasets")
 	require.NoError(t, err)
-	assert.True(t, known)
-	db.closes = 2
-	latest, err := r.LatestShortId(ctx, "typeT")
-	require.NoError(t, err)
-	assert.Equal(t, "sA", latest)
-	db.closes = 2
-	kind, ok := r.LookupKind("typeT", "p1")
-	assert.True(t, ok)
-	assert.Equal(t, schema.KindString, kind)
-	db.closes = 2
-	all, ok := r.PropsOf("typeT")
-	assert.True(t, ok)
-	assert.Len(t, all, 1)
+	require.NoError(t, defs.UpsertOne(ctx, part))
 
-	db.closes = 100
-	_, err = r.KnownShortId(ctx, "typeT", "sA")
-	assert.ErrorIs(t, err, anystore.ErrCollectionClosed)
-	_, err = r.LatestShortId(ctx, "typeT")
-	assert.ErrorIs(t, err, anystore.ErrCollectionClosed)
+	for _, duringOpen := range []bool{false, true} {
+		db := &closingDB{DB: inner, duringOpen: duringOpen}
+		r := types.NewLiveRegistry(db, nil)
+
+		db.closes = 2
+		known, err := r.KnownShortId(ctx, "typeT", "sA")
+		require.NoError(t, err)
+		assert.True(t, known)
+		db.closes = 2
+		latest, err := r.LatestShortId(ctx, "typeT")
+		require.NoError(t, err)
+		assert.Equal(t, "sA", latest)
+		db.closes = 2
+		kind, ok := r.LookupKind("typeT", "p1")
+		assert.True(t, ok)
+		assert.Equal(t, schema.KindString, kind)
+		db.closes = 2
+		all, ok := r.PropsOf("typeT")
+		assert.True(t, ok)
+		assert.Len(t, all, 1)
+		db.closes = 2
+		assert.True(t, r.TypeKnown("typeT"))
+		db.closes = 2
+		ct, err := types.CompileTypeParts(ctx, db, "typeT", nil)
+		require.NoError(t, err)
+		assert.Len(t, ct.Parts, 1)
+		db.closes = 2
+		parts, err := types.PartIds(ctx, db, "typeT", "main")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"d1"}, parts)
+
+		db.closes = 100
+		_, err = r.KnownShortId(ctx, "typeT", "sA")
+		assert.Error(t, err)
+		_, err = r.LatestShortId(ctx, "typeT")
+		assert.Error(t, err)
+		_, err = types.CompileTypeParts(ctx, db, "typeT", nil)
+		assert.Error(t, err)
+
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+		db.closes = 100
+		_, err = r.KnownShortId(ended, "typeT", "sA")
+		assert.Error(t, err)
+		assert.GreaterOrEqual(t, db.closes, 99, "an ended context stops the retries")
+	}
 }

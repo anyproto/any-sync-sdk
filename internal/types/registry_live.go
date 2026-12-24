@@ -7,6 +7,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 )
 
@@ -64,7 +65,7 @@ func (r *LiveRegistry) LookupKind(typeId, propId string) (schema.Kind, bool) {
 	}
 	ctx := context.Background()
 	var label string
-	err := r.readCollection(ctx, typeId, "properties", func(coll anystore.Collection) error {
+	_, err := r.readCollection(ctx, typeId, "properties", func(coll anystore.Collection) error {
 		doc, err := coll.FindId(ctx, propId)
 		if err != nil {
 			return err
@@ -93,7 +94,8 @@ func (r *LiveRegistry) TypeKnown(typeId string) bool {
 	if r.db == nil {
 		return false
 	}
-	return r.readCollection(context.Background(), typeId, "properties", func(anystore.Collection) error { return nil }) == nil
+	found, err := r.readCollection(context.Background(), typeId, "properties", func(anystore.Collection) error { return nil })
+	return err == nil && found
 }
 
 // PropsOf returns the declared properties of typeId — from the static
@@ -116,11 +118,11 @@ func (r *LiveRegistry) PropsOf(typeId string) ([]PropInfo, bool) {
 	}
 	ctx := context.Background()
 	var out []PropInfo
-	err := r.readCollection(ctx, typeId, "properties", func(coll anystore.Collection) (err error) {
+	found, err := r.readCollection(ctx, typeId, "properties", func(coll anystore.Collection) (err error) {
 		out, err = readProps(ctx, coll)
 		return err
 	})
-	if err != nil {
+	if err != nil || !found {
 		return nil, false
 	}
 	return out, true
@@ -134,17 +136,14 @@ func (r *LiveRegistry) KnownShortId(ctx context.Context, typeId, shortId string)
 	if r == nil || r.db == nil {
 		return false, nil
 	}
-	err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) error {
+	known, err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) error {
 		_, err := coll.FindId(ctx, shortId)
 		return err
 	})
-	if err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) || collectionAbsent(err) {
-			return false, nil
-		}
-		return false, err
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return false, nil
 	}
-	return true, nil
+	return known, err
 }
 
 // LatestShortId returns the lexicographically-greatest `_ver.id` from
@@ -159,43 +158,20 @@ func (r *LiveRegistry) LatestShortId(ctx context.Context, typeId string) (string
 		return "", nil
 	}
 	var latest string
-	err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) (err error) {
+	_, err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) (err error) {
 		latest, err = readLatestId(ctx, coll)
 		return err
 	})
 	if err != nil {
-		if collectionAbsent(err) {
-			return "", nil
-		}
 		return "", fmt.Errorf("types: latest shortId: %w", err)
 	}
 	return latest, nil
 }
 
-// readAttempts bounds the reopens of a collection that keeps closing.
-const readAttempts = 5
-
-// readCollection runs read over the named per-type-object collection,
-// without creating it: ErrCollectionNotFound means no writer has made the
-// dataset yet. The handle is shared with the type object's own reads and
-// closes with them; read then runs again over a reopened one.
-func (r *LiveRegistry) readCollection(ctx context.Context, typeId, dataset string, read func(anystore.Collection) error) error {
-	for attempt := 1; ; attempt++ {
-		coll, err := r.db.OpenCollection(ctx, typeId+"_"+dataset)
-		if err == nil {
-			err = read(coll)
-		}
-		closed := errors.Is(err, anystore.ErrCollectionClosed) || errors.Is(err, anystore.ErrCollectionClosedDuringOpen)
-		if !closed || attempt == readAttempts {
-			return err
-		}
-	}
-}
-
-// collectionAbsent reports that no writer has made the collection. A closed
-// handle's error wraps ErrCollectionNotFound and is not one.
-func collectionAbsent(err error) bool {
-	return errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed)
+// readCollection reads the named per-type-object collection; found is false
+// when no writer has made the dataset yet.
+func (r *LiveRegistry) readCollection(ctx context.Context, typeId, dataset string, read func(anystore.Collection) error) (found bool, err error) {
+	return crdt.ReadCollection(ctx, r.db, typeId+"_"+dataset, read)
 }
 
 // readProps returns the property definitions a type's collection holds.

@@ -1328,6 +1328,11 @@ func (s *Store) OpenObjectCollection(ctx context.Context, objectId, dataset stri
 	return s.db.OpenCollection(ctx, objectId+"_"+dataset)
 }
 
+// ReadObjectCollection is crdt.ReadCollection over OpenObjectCollection.
+func (s *Store) ReadObjectCollection(ctx context.Context, objectId, dataset string, read func(anystore.Collection) error) (found bool, err error) {
+	return crdt.ReadCollection(ctx, s.db, objectId+"_"+dataset, read)
+}
+
 // keyedCollection returns the per-space collection of a shared dataset
 // — `<spaceId>_<dataset>` — opening it on first call. Every object's
 // records of the dataset live there, under `<objectId>/<recordId>`;

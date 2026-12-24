@@ -244,6 +244,13 @@ func (j *syncJob) wait(ctx context.Context, items []*syncItem) error {
 	return nil
 }
 
+// isClosed reports a job that takes no more rounds.
+func (j *syncJob) isClosed() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.closed
+}
+
 // count reports the queued trees, the ones in flight included.
 func (j *syncJob) count() int {
 	j.mu.Lock()

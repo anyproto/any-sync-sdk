@@ -152,14 +152,15 @@ func (a *App) responsibleNodeIds(spaceId string) []string {
 
 // LocalSyncState reads spaceId's tree counters, Syncing before Parked:
 // a tree is parked before it stops counting as syncing. ApplyGaps is
-// the upper layer's to add.
+// the upper layer's to add. A space whose sync job is closed is not
+// Loaded: its rounds drop the trees they have not reached.
 func (a *App) LocalSyncState(spaceId string) space.LocalSyncState {
 	r, _ := a.resident(spaceId)
 	a.syncersMu.Lock()
 	ts := a.syncers[spaceId]
 	p := a.parked[spaceId]
 	a.syncersMu.Unlock()
-	st := space.LocalSyncState{Loaded: r != nil && ts != nil}
+	st := space.LocalSyncState{Loaded: r != nil && ts != nil && !ts.job.isClosed()}
 	if ts != nil {
 		st.Syncing = ts.syncingCount()
 	}

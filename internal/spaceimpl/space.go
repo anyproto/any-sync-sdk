@@ -192,7 +192,8 @@ func (s *spaceImpl) RunSyncRound(ctx context.Context, quorum space.SyncQuorum) e
 }
 
 // LocalSyncState reads the space's counters, the tree counters before
-// the apply gaps: a tree's gap is recorded before the tree leaves them.
+// the apply gaps: a failed replay records its gap before its tree
+// leaves them.
 func (s *spaceImpl) LocalSyncState() space.LocalSyncState {
 	st := s.app.LocalSyncState(s.id)
 	st.ApplyGaps = s.parent.ApplyGapCount(s.id)

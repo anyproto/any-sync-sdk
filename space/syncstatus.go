@@ -117,14 +117,17 @@ func (q SyncQuorum) Required(nodes int) int {
 	}
 }
 
-// LocalSyncState is one reading of what a space still has to fetch,
-// replay or apply. The counters are read in the order Syncing, Parked,
-// ApplyGaps: a tree leaves a counter only after it entered the next, so
-// a reading never misses a tree that moves between them.
+// LocalSyncState is one reading of the work the space's sync rounds
+// hold. The counters are read in the order Syncing, Parked, ApplyGaps:
+// a tree a round holds leaves a counter only after it entered the next,
+// so a reading never misses one that moves between them.
 //
-// A zero reading does not cover a changed tree whose pull is still in
-// flight: only a later sync round that names nothing confirms it
-// (SyncCompleteness.RunSyncRound).
+// A zero reading is not proof that every stored change is applied. It
+// does not cover a changed tree whose pull is still in flight, a change
+// that arrived outside a round and is being replayed, or a tree stored
+// before a crash and not replayed since. A later sync round that names
+// nothing confirms what is stored (SyncCompleteness.RunSyncRound); the
+// projection has its own check (PayloadsTreeInfo.Complete).
 type LocalSyncState struct {
 	// Syncing counts the trees a sync round holds: named by a diff and
 	// not yet fetched, replayed or parked.
@@ -140,19 +143,22 @@ type LocalSyncState struct {
 	Loaded bool
 }
 
-// Settled reports a loaded space with nothing left to fetch, replay or
-// apply.
+// Settled reports a loaded space whose sync rounds hold nothing.
 func (s LocalSyncState) Settled() bool {
 	return s.Loaded && s.Syncing == 0 && s.Parked == 0 && s.ApplyGaps == 0
 }
 
-// SyncCompleteness is implemented by spaces that can prove they hold
-// and have applied everything their sync nodes store. Reached by a type
-// assertion on Space.
+// SyncCompleteness is implemented by spaces that can prove their local
+// storage holds every object tree their sync nodes store. Reached by a
+// type assertion on Space.
+//
+// It proves what is stored, not what is applied: a caller that acts on
+// the rows of the stored trees also checks the projection after the
+// round (PayloadsInspector.InspectObjects, PayloadsTreeInfo.Complete).
 type SyncCompleteness interface {
 	// RunSyncRound compares the space with its responsible sync nodes
-	// and returns nil only if the quorum answered, every node that
-	// answered named no new and no changed tree, and the space is
+	// and returns nil only if the quorum took part, every node that
+	// took part named no new and no changed tree, and the space is
 	// settled afterwards. A tree the round had to fetch or pull fails
 	// it: the next round confirms.
 	RunSyncRound(ctx context.Context, quorum SyncQuorum) error

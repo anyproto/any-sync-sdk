@@ -813,9 +813,12 @@ func (t *treeSyncerAdapter) pendingCount() int { return t.parked.count() }
 // syncingCount reports the trees queued on the sync job, plus the ones
 // a round has named and not yet handed over or handled inline: a
 // fetched tree is in storage before its replay ends, so until then it
-// is as unmaterialized as a parked one.
+// is as unmaterialized as a parked one. The round's own count is read
+// first: a round queues its trees on the job before it stops counting
+// them.
 func (t *treeSyncerAdapter) syncingCount() int {
-	return t.job.count() + int(t.syncing.Load())
+	held := int(t.syncing.Load())
+	return held + t.job.count()
 }
 
 // parkedMissing reports whether id is parked as missing locally: its

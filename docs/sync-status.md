@@ -132,9 +132,9 @@ otherwise `Unknown`.
 ## Sync completeness
 
 `SpaceSyncStatus` is a display state. A caller that acts on "this device
-holds and has applied everything the sync nodes store" — a server-side
-indexer that deletes what no object references — uses
-`space.SyncCompleteness`, reached by a type assertion on `Space`:
+stores every object tree the sync nodes store" — a server-side indexer
+that deletes what no object references — uses `space.SyncCompleteness`,
+reached by a type assertion on `Space`:
 
 ```go
 sc := sp.(space.SyncCompleteness)
@@ -166,17 +166,23 @@ these hold:
 | `Parked` | trees that may be in storage without being in the projection |
 | `ApplyGaps` | objects with a stored change that may be unapplied |
 
-The counters are read in that order. A tree enters the next counter
-before it leaves the previous one, so a reading never misses a tree
-that moves between them. A tree counts as `Syncing` from the moment a
-round receives its diff.
+The counters are read in that order. A tree a round holds enters the
+next counter before it leaves the previous one, so a reading never
+misses one that moves between them. A tree counts as `Syncing` from the
+moment a round receives its diff. A space whose sync job is closed is
+not `Loaded`.
+
+The counters cover the work of sync rounds only. They are zero while a
+change that arrived outside a round is being replayed, and for a tree
+that was stored before a crash and has not been replayed since.
 
 The round compares object trees. The ACL and the key-value store sync
 on their own and are not part of the result.
 
-`RunSyncRound` proves what is stored; `PayloadsInspector.InspectObjects`
-proves what is projected (`PayloadsTreeInfo.Complete`). A caller that
-needs both runs the round first.
+`RunSyncRound` proves what is stored. It does not prove that a stored
+change is applied: `PayloadsInspector.InspectObjects` does, per payloads
+tree (`PayloadsTreeInfo.Complete`). A caller that acts on rows runs the
+round first and the inspection after it, and requires both.
 
 ## Components
 

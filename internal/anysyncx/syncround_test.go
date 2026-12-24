@@ -132,16 +132,14 @@ func (p *flightPool) Get(ctx context.Context, id string) (peer.Peer, error) {
 // once, returns the reachable ones and reports the others as failed.
 func TestRoundDialsEveryNodeInParallel(t *testing.T) {
 	m := newTestManager([]string{"n1", "n2", "n3"}, &fakeLocalPeers{ids: []string{"local1"}}, nil)
-	f := newFlight(3, 5*time.Second)
-	m.pool = &flightPool{
-		fakePool: &fakePool{peers: map[string]peer.Peer{
-			"n1":     fakePeer{id: "n1"},
-			"n3":     fakePeer{id: "n3"},
-			"local1": fakePeer{id: "local1"},
-		}},
-		f: f,
-	}
+	reachable := &fakePool{peers: map[string]peer.Peer{
+		"n1":     fakePeer{id: "n1"},
+		"n3":     fakePeer{id: "n3"},
+		"local1": fakePeer{id: "local1"},
+	}}
 	for _, quorum := range []space.SyncQuorum{space.SyncQuorumMajority, space.SyncQuorumAll} {
+		f := newFlight(3, 5*time.Second)
+		m.pool = &flightPool{fakePool: reachable, f: f}
 		c := newSyncRoundCollector(quorum)
 		peers, err := m.GetResponsiblePeers(withSyncRound(context.Background(), c))
 		require.NoError(t, err)
@@ -311,43 +309,104 @@ func TestSyncingCountCoversTheWholeRound(t *testing.T) {
 }
 
 // A reader that takes Syncing before Parked never finds a failing tree
-// in neither: the tree is parked before it stops counting as syncing.
+// in neither: the tree is parked before it stops counting as syncing,
+// and a round queues its trees on the job before it stops counting
+// them.
 func TestLocalSyncStateNeverMissesATreeBeingParked(t *testing.T) {
-	reg := &scriptedRegistry{fail: map[string]error{}}
-	for _, id := range backlog(50) {
-		reg.fail[id] = errors.New("boom")
+	const trees = 50
+	boom := errors.New("boom")
+	failAll := func() map[string]error {
+		fail := map[string]error{}
+		for _, id := range backlog(trees) {
+			fail[id] = boom
+		}
+		return fail
 	}
-	a := &App{
-		sync:    newSpaceSyncHandler(),
-		syncers: map[string]*treeSyncerAdapter{},
-		parked:  map[string]*parkedSet{},
-	}
-	ts := newTreeSyncer("space1", reg, nil)
-	ts.parked = a.parkedFor("space1")
-	require.True(t, a.registerTreeSyncer("space1", ts))
-	publishSpace(a.sync, &fakeResumeSpace{id: "space1"})
+	for name, build := range map[string]func(t *testing.T, started *atomic.Bool) *treeSyncerAdapter{
+		"inline": func(_ *testing.T, started *atomic.Bool) *treeSyncerAdapter {
+			reg := &scriptedRegistry{fail: failAll()}
+			reg.onGet = func(context.Context, string) { started.Store(true) }
+			return newTreeSyncer("space1", reg, nil)
+		},
+		"sync job": func(t *testing.T, started *atomic.Bool) *treeSyncerAdapter {
+			f := &scriptedFetcher{fail: failAll()}
+			f.onFetch = func(context.Context, string) { started.Store(true) }
+			return jobSyncer(t, &scriptedRegistry{}, f)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := &App{
+				sync:    newSpaceSyncHandler(),
+				syncers: map[string]*treeSyncerAdapter{},
+				parked:  map[string]*parkedSet{},
+			}
+			var started, done atomic.Bool
+			ts := build(t, &started)
+			ts.parked = a.parkedFor("space1")
+			require.True(t, a.registerTreeSyncer("space1", ts))
+			publishSpace(a.sync, &fakeResumeSpace{id: "space1"})
 
-	var started, done atomic.Bool
-	reg.onGet = func(context.Context, string) { started.Store(true) }
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer done.Store(true)
+				_ = ts.SyncAll(context.Background(), fakePeer{id: "n1"}, nil, backlog(trees))
+			}()
+			for !done.Load() {
+				if !started.Load() {
+					continue
+				}
+				st := a.LocalSyncState("space1")
+				require.True(t, st.Loaded)
+				require.Positive(t, st.Syncing+st.Parked, "a tree of the round is in no counter")
+			}
+			wg.Wait()
+			st := a.LocalSyncState("space1")
+			assert.Zero(t, st.Syncing)
+			assert.Equal(t, trees, st.Parked)
+		})
+	}
+}
+
+// A round hands its trees to the sync job before it stops counting
+// them, and the count reads the round's share first: no reading between
+// the two finds the trees in neither.
+func TestSyncingCountAcrossTheHandoffToTheJob(t *testing.T) {
+	hold := make(chan struct{})
+	f := &scriptedFetcher{onFetch: func(context.Context, string) { <-hold }}
+	ts := jobSyncer(t, &scriptedRegistry{}, f)
+	var done atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer done.Store(true)
-		_ = ts.SyncAll(context.Background(), fakePeer{id: "n1"}, nil, backlog(50))
-	}()
-	for !done.Load() {
-		if !started.Load() {
-			continue
+		for range 2000 {
+			ctx, cancel := context.WithCancel(context.Background())
+			round := make(chan struct{})
+			go func() {
+				defer close(round)
+				_ = ts.SyncAll(ctx, fakePeer{id: "n1"}, nil, []string{"a"})
+			}()
+			// The tree stays queued behind the held fetch: from the
+			// first non-zero reading on, every reading is non-zero.
+			for ts.syncingCount() == 0 {
+			}
+			for range 50 {
+				if ts.syncingCount() == 0 {
+					t.Error("a queued tree is in no counter")
+				}
+			}
+			hold <- struct{}{}
+			cancel()
+			<-round
+			for ts.job.count() > 0 {
+			}
 		}
-		st := a.LocalSyncState("space1")
-		require.True(t, st.Loaded)
-		require.Positive(t, st.Syncing+st.Parked, "a tree of the round is in no counter")
-	}
+	}()
 	wg.Wait()
-	st := a.LocalSyncState("space1")
-	assert.Zero(t, st.Syncing)
-	assert.Equal(t, 50, st.Parked)
+	close(hold)
 }
 
 // The counters of a space that is not loaded, or is closing, say
@@ -378,6 +437,12 @@ func TestLocalSyncStateLoaded(t *testing.T) {
 	st = a.LocalSyncState("space1")
 	assert.False(t, st.Loaded, "closing")
 	assert.False(t, st.Settled())
+
+	// The SDK closes the sync jobs before the runtimes.
+	rt.closing.Store(false)
+	require.True(t, a.LocalSyncState("space1").Loaded)
+	a.CloseSyncJobs()
+	assert.False(t, a.LocalSyncState("space1").Loaded, "sync job closed")
 }
 
 // peerDiff is what a peer's diff names in a roundSpace.
@@ -410,9 +475,8 @@ func (s *roundSpace) SyncHeads(ctx context.Context) error {
 		if d.skip {
 			continue
 		}
-		if err = s.ts.SyncAll(ctx, p, d.existing, d.missing); err != nil {
-			return err
-		}
+		// The diff syncer logs a peer's error and goes on.
+		_ = s.ts.SyncAll(ctx, p, d.existing, d.missing)
 	}
 	return nil
 }

@@ -146,6 +146,11 @@ type Object struct {
 	// watermark past the unapplied change. Cleared by a replay that
 	// runs to the end. Guarded by tree.Lock.
 	applyGap bool
+	// catchUpWait is the pause after the last failed CatchUp and
+	// catchUpAt its end; both are zero without one since the gap
+	// appeared. Guarded by tree.Lock.
+	catchUpWait time.Duration
+	catchUpAt   time.Time
 	// deleted is set by MarkDeleted under tree.Lock before the store
 	// purges the object's projection. Every write entry point checks
 	// it, so no apply can land between the purge and the eviction.
@@ -700,6 +705,9 @@ func (o *Object) setApplyGap(gap bool) {
 		return
 	}
 	o.applyGap = gap
+	if !gap {
+		o.catchUpWait, o.catchUpAt = 0, time.Time{}
+	}
 	if o.onGap != nil {
 		o.onGap(gap)
 	}
@@ -1222,6 +1230,31 @@ func (o *Object) ColdRestore(ctx context.Context) error {
 	return o.replayLocked(ctx, o.tree)
 }
 
+// CatchUp closes the apply gap of an open Object: it replays the stored
+// changes a halted apply left above the watermark. It does nothing
+//
+//   - while the tree lock is taken: the holder may be an apply whose
+//     hook asked for this Object, so CatchUp never waits, and one replay
+//     runs at a time;
+//   - during the pause after a failed CatchUp, which grows by retry with
+//     each failure and ends with the gap: it bounds the replays of an
+//     object that keeps failing, however many callers ask.
+func (o *Object) CatchUp(ctx context.Context, retry RetryPause) error {
+	if o.tree == nil || !o.tree.TryLock() {
+		return nil
+	}
+	defer o.tree.Unlock()
+	if !o.applyGap || !o.ctrl.ReplayReady() || o.ctrl.ReindexPending() || time.Now().Before(o.catchUpAt) {
+		return nil
+	}
+	err := o.replayLocked(ctx, o.tree)
+	if err != nil {
+		o.catchUpWait = retry.next(o.catchUpWait)
+		o.catchUpAt = time.Now().Add(o.catchUpWait)
+	}
+	return err
+}
+
 // replayLocked walks any-sync changes with AddSeq >
 // controller.MaxAddSeq, decoding each payload, stamping its VersionId
 // from any-sync's StorageChange.OrderId, and applying through the
@@ -1729,6 +1762,15 @@ type replayItem struct {
 	addSeq    uint64
 	timestamp int64
 	raw       []byte
+}
+
+// RetryPause is the pause after a failed attempt: Min after the first,
+// doubled by each further one up to Max.
+type RetryPause struct{ Min, Max time.Duration }
+
+// next is the pause that follows prev, zero before the first failure.
+func (r RetryPause) next(prev time.Duration) time.Duration {
+	return max(r.Min, min(2*prev, r.Max))
 }
 
 // headsMoved reports whether the tree's heads differ from before: a

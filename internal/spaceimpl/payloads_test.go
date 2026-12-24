@@ -1,12 +1,17 @@
 package spaceimpl
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/payloads"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
+	"github.com/anyproto/any-sync-sdk/internal/techspace"
 )
 
 // TestPayloadsDeriveOpts_SignedOwnerUnchanged pins the signed-owner
@@ -61,4 +66,42 @@ func TestPayloadsDeriveOpts_PerOwnerDistinct(t *testing.T) {
 	derived := payloadsDeriveOpts("bafyownerA", true)
 	assert.NotEqual(t, signed.ParentId, derived.ParentId)
 	assert.NotEqual(t, signed.ChangePayload, derived.ChangePayload)
+}
+
+// Reading the rows of a loaded payloads object with an unapplied change
+// applies it and settles the space: the reader does not wait for the
+// object to leave the cache.
+func TestPayloadsListRows_ClosesTheApplyGapOfALoadedObject(t *testing.T) {
+	e := newLifecycleEnv(t, "payloads-gap")
+	sp, a := e.load(t, e.addSpace(t, techspace.SpaceIndexRecord{}))
+	_, ownerId := seedObject(t, e.ctx, sp)
+	api := &PayloadsAPI{s: sp, keys: &aclKeyProvider{s: sp}}
+	register := func() (string, string, error) {
+		return api.RegisterFile(e.ctx, ownerId, RegisterFileOpts{Size: 1, Enc: payloads.EncPayload{Inline: []byte("x")}})
+	}
+	first, objId, err := register()
+	require.NoError(t, err)
+
+	obj, err := a.store.Get(e.ctx, objId)
+	require.NoError(t, err)
+	failed := false
+	obj.Controller().SetApplyHook(func(context.Context, *crdt.Change, []string, *crdt.ApplyResult) error {
+		if !failed {
+			failed = true
+			return errors.New("disk")
+		}
+		return nil
+	})
+	_, _, err = register()
+	require.ErrorContains(t, err, "disk")
+	require.Equal(t, 1, sp.LocalSyncState().ApplyGaps)
+
+	rows, err := sp.Payloads().ListRows(e.ctx, objId)
+	require.NoError(t, err)
+	require.Len(t, rows, 2, "the stored change is applied")
+	assert.Contains(t, []string{rows[0].FileId, rows[1].FileId}, first)
+	assert.Zero(t, sp.LocalSyncState().ApplyGaps)
+	same, err := a.store.Get(e.ctx, objId)
+	require.NoError(t, err)
+	assert.Same(t, obj, same, "the object stayed loaded")
 }

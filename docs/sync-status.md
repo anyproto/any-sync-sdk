@@ -177,6 +177,12 @@ The counters cover the work of sync rounds only. They are zero while a
 change that arrived outside a round is being replayed, and for a tree
 that was stored before a crash and has not been replayed since.
 
+An apply gap closes when the object's stored changes replay: on its next
+inbound change, on its next local write, or on a read that opens it, such
+as `PayloadsView.ListRows`. When the replay of a loaded object keeps
+failing, its reads repeat it after a pause that grows from a second to a
+minute.
+
 The round compares object trees. The ACL and the key-value store sync
 on their own and are not part of the result.
 

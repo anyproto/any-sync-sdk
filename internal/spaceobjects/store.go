@@ -467,7 +467,27 @@ func (s *Store) get(ctx context.Context, objectId string, payload *treestorage.T
 		return nil, false, err
 	}
 	s.touchReleased(objectId)
+	s.catchUpGap(ctx, objectId, obj)
 	return obj, false, nil
+}
+
+// gapRetryMin is the pause after an object's first failed catch-up; it
+// doubles up to objectCacheTTL. Var: test seam.
+var gapRetryMin = time.Second
+
+// catchUpGap replays the unapplied changes of a resident object in the
+// gap set. Only a load does so otherwise, and every Get puts the eviction
+// before that load off by another TTL. The Get returns the Object
+// whatever the replay ends with: the gap stays recorded.
+func (s *Store) catchUpGap(ctx context.Context, objectId string, obj *object.Object) {
+	if !s.gaps.Has(objectId) {
+		return
+	}
+	err := obj.CatchUp(ctx, object.RetryPause{Min: gapRetryMin, Max: objectCacheTTL})
+	if err != nil && ctx.Err() == nil {
+		storeLog.Warn("apply gap: catch-up failed",
+			zap.String("spaceId", s.spaceId), zap.String("objectId", objectId), zap.Error(err))
+	}
 }
 
 // remoteLoadTimeout bounds the fetch of a tree the storage does not

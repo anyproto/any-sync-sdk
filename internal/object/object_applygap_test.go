@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
@@ -269,4 +270,61 @@ func TestColdRestore_ClosesSeededGap(t *testing.T) {
 	assert.False(t, o.applyGap)
 	assert.Equal(t, []bool{false}, gaps)
 	requireRecords(t, o, map[string]string{"rec-in": "peer"})
+}
+
+// A catch-up that keeps failing pauses twice as long after each failure,
+// up to the maximum, and does nothing during the pause. The replay that
+// closes the gap resets the pause.
+func TestCatchUp_PausesAfterFailures(t *testing.T) {
+	o, tree := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+	storedInbound(t, o, tree, "ch-in", 5, setRecord(t, "rec-in", "name", "peer"))
+	failing, applies := true, 0
+	o.ctrl.SetApplyHook(func(context.Context, *crdt.Change, []string, *crdt.ApplyResult) error {
+		applies++
+		if failing {
+			return errors.New("disk")
+		}
+		return nil
+	})
+	ctx := context.Background()
+	require.Error(t, o.Update(tree))
+	require.Equal(t, 1, applies)
+
+	retry := RetryPause{Min: time.Hour, Max: 3 * time.Hour}
+	for i, want := range []time.Duration{time.Hour, 2 * time.Hour, 3 * time.Hour, 3 * time.Hour} {
+		require.ErrorContains(t, o.CatchUp(ctx, retry), "disk")
+		assert.Equal(t, want, o.catchUpWait)
+		assert.WithinRange(t, o.catchUpAt, time.Now().Add(want-time.Minute), time.Now().Add(want))
+		assert.True(t, o.applyGap)
+		require.NoError(t, o.CatchUp(ctx, retry), "paused")
+		assert.Equal(t, i+2, applies, "one apply per pause")
+		o.catchUpAt = time.Now() // the pause ends
+	}
+
+	failing = false
+	require.NoError(t, o.CatchUp(ctx, retry))
+	assert.False(t, o.applyGap)
+	assert.Zero(t, o.catchUpWait)
+	assert.True(t, o.catchUpAt.IsZero())
+	requireRecords(t, o, map[string]string{"rec-in": "peer"})
+}
+
+// A catch-up leaves alone an Object without a gap, a closed or deleted
+// one, and one whose tree is locked.
+func TestCatchUp_DoesNothing(t *testing.T) {
+	for name, disable := range map[string]func(*Object, *fakeLocalWriteTree){
+		"no gap":  func(o *Object, _ *fakeLocalWriteTree) { o.applyGap = false },
+		"closed":  func(o *Object, _ *fakeLocalWriteTree) { o.closed = true },
+		"deleted": func(o *Object, _ *fakeLocalWriteTree) { o.MarkDeleted() },
+		"locked":  func(_ *Object, tree *fakeLocalWriteTree) { tree.Lock() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, tree := newLocalWriteFixture(t, "blocks", &crdt.DefaultHandler{})
+			storedInbound(t, o, tree, "ch-in", 5, setRecord(t, "rec-in", "name", "peer"))
+			o.applyGap = true
+			disable(o, tree)
+			require.NoError(t, o.CatchUp(context.Background(), RetryPause{}))
+			assert.Zero(t, o.ctrl.MaxAddSeq())
+		})
+	}
 }

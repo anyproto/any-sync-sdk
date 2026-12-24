@@ -720,6 +720,26 @@ func TestOffloadSpace_WaitsForARunningCheckpoint(t *testing.T) {
 		require.ErrorIs(t, e.s.OffloadSpace(e.ctx, id), anystore.ErrBusy)
 		assert.True(t, e.s.app.SpaceExists(id), "storage is the retry gate")
 	})
+	t.Run("the service closes", func(t *testing.T) {
+		restore := flushBusyWait
+		flushBusyWait = time.Hour
+		t.Cleanup(func() { flushBusyWait = restore })
+		e := newLifecycleEnv(t, "offload-closing")
+		id := e.addSpace(t, techspace.SpaceIndexRecord{})
+		e.load(t, id)
+		flushes := 0
+		probeFlush(t, e, func(anystore.FlushMode) error {
+			if flushes++; flushes == 2 {
+				e.s.StopLoads()
+			}
+			return busy
+		})
+		offloaded := make(chan error, 1)
+		go func() { offloaded <- e.s.OffloadSpace(e.ctx, id) }()
+		require.ErrorIs(t, recv(t, offloaded, "the offload"), anystore.ErrBusy)
+		assert.Equal(t, 2, flushes)
+		assert.True(t, e.s.app.SpaceExists(id), "storage is the retry gate")
+	})
 	t.Run("the caller leaves", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		s := &Service{db: &flushProbeDB{onFlush: func(anystore.FlushMode) error {

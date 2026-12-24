@@ -247,12 +247,13 @@ func (s *Service) deleteSpaceStorage(ctx context.Context, spaceId string) error 
 // flushProjection checkpoints the SDK db. The db runs one checkpoint at a
 // time and refuses another with ErrBusy at once, so one that meets a
 // different space's offload or the db's own flush is repeated for up to
-// flushBusyWait.
+// flushBusyWait, or until the service closes: the space's storage stays,
+// and the next offload repeats the flush.
 func (s *Service) flushProjection(ctx context.Context) error {
 	deadline := time.Now().Add(flushBusyWait)
 	for {
 		err := s.db.Flush(ctx, 0, anystore.FlushModeCheckpointFull)
-		if !errors.Is(err, anystore.ErrBusy) || time.Now().After(deadline) {
+		if !errors.Is(err, anystore.ErrBusy) || time.Now().After(deadline) || s.isClosing() {
 			return err
 		}
 		select {

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	syncnet "github.com/anyproto/any-sync/net"
@@ -29,15 +30,24 @@ var (
 	promotionDelay   = 2 * time.Second
 )
 
-// ErrRemoteGone — the object is not (or not yet) readable at its
-// public URL.
+// ErrRemoteGone — the object is not (or not yet) readable at its URL.
 var ErrRemoteGone = errors.New("filefetch: object not available at public url")
 
 // remoteCar range-reads one CARv2 object over HTTP. The object is
 // immutable and content-addressed, so responses need no validators.
+// Safe for concurrent use.
 type remoteCar struct {
-	hc  *http.Client
+	hc *http.Client
+	// resolve returns another URL for the object; nil means none.
+	resolve func(ctx context.Context) (string, error)
+
+	// public is the object's public URL; url is the one in use.
+	public string
+
+	mu  sync.Mutex
 	url string
+	// resolved is nil until resolve is asked and closed once it answers.
+	resolved chan struct{}
 }
 
 // readRange fetches [off, off+length). A short read only happens at
@@ -55,7 +65,7 @@ func (r *remoteCar) ReadRange(ctx context.Context, off, length int64) ([]byte, e
 }
 
 // readProbe fetches the head range and the total object size, retrying
-// through the staging→blob promotion window on 404.
+// through the staging→blob promotion window on a gone answer.
 func (r *remoteCar) ReadProbe(ctx context.Context) (head []byte, total int64, err error) {
 	for attempt := 0; ; attempt++ {
 		head, total, err = r.get(ctx, 0, headProbeLen)
@@ -70,16 +80,97 @@ func (r *remoteCar) ReadProbe(ctx context.Context) (head []byte, total int64, er
 	}
 }
 
-// get performs one Range GET. total is parsed from Content-Range when
-// the server answers 206 (a 200 means the whole object fit the range).
+// get performs one Range GET on the reader's current URL. On the
+// reader's first gone answer it asks resolve for another URL and repeats
+// the request there at once. A resolved URL that answers gone, as a
+// signed one does once it expires, sends the reader back to the public
+// URL.
 func (r *remoteCar) get(ctx context.Context, off, length int64) (data []byte, total int64, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.url, nil)
+	target := r.currentURL()
+	data, total, err = r.getFrom(ctx, target, off, length)
+	if !errors.Is(err, ErrRemoteGone) {
+		return data, total, err
+	}
+	next, ok := r.backToPublic(target)
+	if !ok {
+		next, ok = r.resolvedURL(ctx, target)
+	}
+	if !ok {
+		return nil, 0, err
+	}
+	return r.getFrom(ctx, next, off, length)
+}
+
+// backToPublic returns the public URL when failed is a resolved one,
+// and makes it the reader's URL unless a concurrent read already moved
+// it.
+func (r *remoteCar) backToPublic(failed string) (string, bool) {
+	if failed == r.public {
+		return "", false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.url == failed {
+		r.url = r.public
+	}
+	return r.public, true
+}
+
+func (r *remoteCar) currentURL() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.url
+}
+
+// resolvedURL returns the URL to repeat a request on after failed
+// answered gone, and false when there is none. resolve runs at most once
+// per reader: a concurrent read that also met gone waits for that answer
+// and reuses it. A failed resolve leaves the reader on its URL.
+func (r *remoteCar) resolvedURL(ctx context.Context, failed string) (string, bool) {
+	if r.resolve == nil {
+		return "", false
+	}
+	r.mu.Lock()
+	answered := r.resolved
+	first := answered == nil
+	if first {
+		answered = make(chan struct{})
+		r.resolved = answered
+	}
+	r.mu.Unlock()
+	if first {
+		next, err := r.resolve(ctx)
+		r.mu.Lock()
+		if err == nil && next != "" {
+			r.url = next
+		}
+		r.mu.Unlock()
+		close(answered)
+	} else {
+		select {
+		case <-answered:
+		case <-ctx.Done():
+			return "", false
+		}
+	}
+	next := r.currentURL()
+	return next, next != failed
+}
+
+// getFrom performs one Range GET on target. total is parsed from
+// Content-Range when the server answers 206 (a 200 means the whole
+// object fit the range).
+func (r *remoteCar) getFrom(ctx context.Context, target string, off, length int64) (data []byte, total int64, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, off+length-1))
 	resp, err := r.hc.Do(req)
 	if err != nil {
+		if ue := (*url.Error)(nil); errors.As(err, &ue) {
+			ue.URL = withoutQuery(ue.URL)
+		}
 		return nil, 0, unreachable(ctx, err)
 	}
 	defer resp.Body.Close()
@@ -91,7 +182,7 @@ func (r *remoteCar) get(ctx context.Context, off, length int64) (data []byte, to
 		// whole object.
 		total = parseContentRangeTotal(resp.Header.Get("Content-Range"))
 		if total <= 0 {
-			return nil, 0, fmt.Errorf("filefetch: GET %s: 206 without a parseable Content-Range", r.url)
+			return nil, 0, fmt.Errorf("filefetch: GET %s: 206 without a parseable Content-Range", withoutQuery(target))
 		}
 	case http.StatusOK:
 		// Whole-object answer (server ignored Range): only acceptable
@@ -101,13 +192,13 @@ func (r *remoteCar) get(ctx context.Context, off, length int64) (data []byte, to
 		}
 		total = resp.ContentLength
 	case http.StatusNotFound, http.StatusForbidden:
-		return nil, 0, fmt.Errorf("%w: %s (%d)", ErrRemoteGone, r.url, resp.StatusCode)
+		return nil, 0, fmt.Errorf("%w: %s (%d)", ErrRemoteGone, withoutQuery(target), resp.StatusCode)
 	default:
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			return nil, 0, fmt.Errorf("%w: public read answered %d", ErrNotAvailable, resp.StatusCode)
 		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, 0, fmt.Errorf("filefetch: GET %s: %d %s", r.url, resp.StatusCode, string(msg))
+		return nil, 0, fmt.Errorf("filefetch: GET %s: %d %s", withoutQuery(target), resp.StatusCode, string(msg))
 	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, length))
 	if err != nil {
@@ -117,6 +208,13 @@ func (r *remoteCar) get(ctx context.Context, off, length int64) (data []byte, to
 		total = off + int64(len(data))
 	}
 	return data, total, nil
+}
+
+// withoutQuery is target as an error may show it: a signed URL carries
+// its credential in the query.
+func withoutQuery(target string) string {
+	base, _, _ := strings.Cut(target, "?")
+	return base
 }
 
 // parseContentRangeTotal extracts the total size from

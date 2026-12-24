@@ -9,6 +9,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -131,6 +132,47 @@ func (c *Client) RequestSign(ctx context.Context, spaceId string, rootCids [][]b
 		return err
 	})
 	return resp, err
+}
+
+// RequestDownload returns a signed GET URL for one stored root. A node
+// that reports the root as not its own passes the turn to the next one;
+// any other per-item outcome is the error.
+func (c *Client) RequestDownload(ctx context.Context, spaceId string, root cid.Cid) (url string, err error) {
+	rootCid := root.Bytes()
+	// No spaceId for do: a refused read is not a write denial.
+	err = c.do(ctx, "", func(cl fileprotov2.DRPCFileV2Client) error {
+		resp, rpcErr := cl.RequestDownload(ctx, &fileprotov2.RequestDownloadRequest{SpaceId: spaceId, RootCids: [][]byte{rootCid}})
+		if rpcErr != nil {
+			return rpcErr
+		}
+		download, code := downloadOf(resp, rootCid)
+		switch code {
+		case fileprotov2.ErrCode_Ok:
+			url = download.GetUrl()
+			return nil
+		case fileprotov2.ErrCode_ErrNotResponsible:
+			return fileprotov2err.ErrNotResponsible
+		default:
+			return fmt.Errorf("filebroker: request download %s: %s", root, code)
+		}
+	})
+	return url, err
+}
+
+// downloadOf picks rootCid's result out of a RequestDownload response.
+// An Ok result with no URL, and a root the node left out, are no answer.
+func downloadOf(resp *fileprotov2.RequestDownloadResponse, rootCid []byte) (*fileprotov2.SignedDownload, fileprotov2.ErrCode) {
+	i := slices.IndexFunc(resp.GetResults(), func(res *fileprotov2.RequestDownloadResult) bool {
+		return bytes.Equal(res.GetRootCid(), rootCid)
+	})
+	if i < 0 {
+		return nil, fileprotov2.ErrCode_ErrUnexpected
+	}
+	res := resp.GetResults()[i]
+	if res.GetCode() == fileprotov2.ErrCode_Ok && res.GetDownload().GetUrl() == "" {
+		return nil, fileprotov2.ErrCode_ErrUnexpected
+	}
+	return res.GetDownload(), res.GetCode()
 }
 
 // SpaceInfo fetches quota state for a batch of spaces.

@@ -1,0 +1,353 @@
+package fetch
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ipfs/go-cid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const signedQuery = "sig=secret"
+
+// goneServer is a public read that answers every request with status
+// while gone is set, and serves car otherwise.
+type goneServer struct {
+	url      string
+	gone     atomic.Bool
+	requests atomic.Int64
+}
+
+func newGoneServer(t *testing.T, status int, car []byte) *goneServer {
+	t.Helper()
+	g := &goneServer{}
+	g.gone.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.requests.Add(1)
+		if g.gone.Load() {
+			http.Error(w, "gone", status)
+			return
+		}
+		http.ServeContent(w, r, "", time.Unix(0, 0), bytes.NewReader(car))
+	}))
+	t.Cleanup(srv.Close)
+	g.url = srv.URL
+	return g
+}
+
+// serveSigned is the object store behind a signed URL: a path unlike
+// the public one, readable only with the signature in the query. A nil
+// car answers 404.
+func serveSigned(t *testing.T, car []byte) (signedURL string, requests *atomic.Int64) {
+	t.Helper()
+	requests = &atomic.Int64{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path != "/bucket/object" || r.URL.RawQuery != signedQuery || car == nil {
+			http.NotFound(w, r)
+			return
+		}
+		http.ServeContent(w, r, "", time.Unix(0, 0), bytes.NewReader(car))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/bucket/object?" + signedQuery, requests
+}
+
+// fakeResolver is a URLResolver with a fixed answer.
+type fakeResolver struct {
+	url   string
+	err   error
+	calls atomic.Int64
+
+	spaceId string
+	root    cid.Cid
+}
+
+func (f *fakeResolver) resolve(_ context.Context, spaceId string, root cid.Cid) (string, error) {
+	f.calls.Add(1)
+	f.spaceId, f.root = spaceId, root
+	return f.url, f.err
+}
+
+// countingTransport counts the requests that got an answer.
+type countingTransport struct{ answered atomic.Int64 }
+
+func (c *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	c.answered.Add(1)
+	return resp, err
+}
+
+func shrinkPromotionDelay(t *testing.T) {
+	t.Helper()
+	restore := promotionDelay
+	promotionDelay = 10 * time.Millisecond
+	t.Cleanup(func() { promotionDelay = restore })
+}
+
+// A gone public object is read from the resolver's URL at once, with no
+// promotion wait.
+func TestGonePublicObjectReadsFromResolvedURL(t *testing.T) {
+	ctx := context.Background()
+	car, root, key, plain := buildSource(t, 3_200_000)
+
+	for name, status := range map[string]int{"404": http.StatusNotFound, "403": http.StatusForbidden} {
+		t.Run(name, func(t *testing.T) {
+			public := newGoneServer(t, status, car)
+			signedURL, signedRequests := serveSigned(t, car)
+			res := &fakeResolver{url: signedURL}
+			svc := New(newStore(t), staticBase(public.url))
+			svc.SetURLResolver(res.resolve)
+
+			start := time.Now()
+			f, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+			require.NoError(t, err)
+			got, err := io.ReadAll(f)
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+			elapsed := time.Since(start)
+
+			assert.True(t, bytes.Equal(plain, got), "plaintext round-trip")
+			assert.EqualValues(t, 1, res.calls.Load())
+			assert.Equal(t, spaceId, res.spaceId)
+			assert.True(t, root.Equals(res.root))
+			assert.Less(t, elapsed, promotionDelay, "the resolved read must not wait out a promotion retry")
+			assert.EqualValues(t, 1, public.requests.Load(), "the reader stays on the resolved url")
+			assert.Greater(t, signedRequests.Load(), int64(1))
+		})
+	}
+}
+
+// An object that goes missing under an open file is resolved by the
+// range read that meets it.
+func TestGoneMidReadResolves(t *testing.T) {
+	ctx := context.Background()
+	car, root, key, plain := buildSource(t, 3_200_000)
+	public := newGoneServer(t, http.StatusNotFound, car)
+	public.gone.Store(false)
+	signedURL, _ := serveSigned(t, car)
+	res := &fakeResolver{url: signedURL}
+	svc := New(newStore(t), staticBase(public.url))
+	svc.SetURLResolver(res.resolve)
+
+	f, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+	require.NoError(t, err)
+	require.Zero(t, res.calls.Load())
+	public.gone.Store(true)
+	got, err := io.ReadAll(f)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	assert.True(t, bytes.Equal(plain, got), "plaintext round-trip")
+	assert.EqualValues(t, 1, res.calls.Load())
+}
+
+// A resolver that fails, or that is not set, leaves the promotion
+// retries and ErrRemoteGone as they are.
+func TestGonePublicObjectWithoutResolvedURL(t *testing.T) {
+	shrinkPromotionDelay(t)
+	ctx := context.Background()
+	_, root, key, _ := buildSource(t, 100_000)
+	wantRequests := int64(promotionRetries + 1)
+
+	for name, status := range map[string]int{"404": http.StatusNotFound, "403": http.StatusForbidden} {
+		t.Run("resolver fails/"+name, func(t *testing.T) {
+			public := newGoneServer(t, status, nil)
+			res := &fakeResolver{err: errors.New("forbidden")}
+			svc := New(newStore(t), staticBase(public.url))
+			svc.SetURLResolver(res.resolve)
+
+			_, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+			require.ErrorIs(t, err, ErrRemoteGone)
+			assert.EqualValues(t, 1, res.calls.Load())
+			assert.Equal(t, wantRequests, public.requests.Load())
+		})
+
+		t.Run("no resolver/"+name, func(t *testing.T) {
+			public := newGoneServer(t, status, nil)
+			svc := New(newStore(t), staticBase(public.url))
+
+			_, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+			require.ErrorIs(t, err, ErrRemoteGone)
+			assert.Equal(t, wantRequests, public.requests.Load())
+		})
+	}
+}
+
+// A resolved URL that is gone too is retried like the public one, and
+// its query stays out of the error.
+func TestResolvedURLGone(t *testing.T) {
+	shrinkPromotionDelay(t)
+	ctx := context.Background()
+	_, root, key, _ := buildSource(t, 100_000)
+	public := newGoneServer(t, http.StatusNotFound, nil)
+	signedURL, signedRequests := serveSigned(t, nil)
+	res := &fakeResolver{url: signedURL}
+	svc := New(newStore(t), staticBase(public.url))
+	svc.SetURLResolver(res.resolve)
+
+	_, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+	require.ErrorIs(t, err, ErrRemoteGone)
+	assert.NotContains(t, err.Error(), signedQuery)
+	assert.EqualValues(t, 1, res.calls.Load())
+	assert.EqualValues(t, 2, signedRequests.Load(), "asked once more before the reader returns to the public url")
+	assert.EqualValues(t, promotionRetries+1, public.requests.Load())
+}
+
+// A signed URL that stops answering sends the open file back to the
+// public URL, where the object is by then.
+func TestExpiredResolvedURLReturnsToPublic(t *testing.T) {
+	ctx := context.Background()
+	car, root, key, plain := buildSource(t, 3_200_000)
+	public := newGoneServer(t, http.StatusNotFound, car)
+	var expired atomic.Bool
+	signed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if expired.Load() {
+			http.Error(w, "expired", http.StatusForbidden)
+			return
+		}
+		http.ServeContent(w, r, "", time.Unix(0, 0), bytes.NewReader(car))
+	}))
+	t.Cleanup(signed.Close)
+	res := &fakeResolver{url: signed.URL + "/bucket/object?" + signedQuery}
+	svc := New(newStore(t), staticBase(public.url))
+	svc.SetURLResolver(res.resolve)
+
+	f, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+	require.NoError(t, err)
+	expired.Store(true)
+	public.gone.Store(false)
+	got, err := io.ReadAll(f)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	assert.True(t, bytes.Equal(plain, got), "plaintext round-trip")
+	assert.EqualValues(t, 1, res.calls.Load())
+}
+
+// A signed URL that cannot be reached keeps its query out of the error.
+func TestUnreachableResolvedURLHidesQuery(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL + "/bucket/object?" + signedQuery
+	dead.Close()
+
+	rc := &remoteCar{hc: http.DefaultClient, public: deadURL, url: deadURL}
+	_, err := rc.ReadRange(context.Background(), 0, 16)
+	require.ErrorIs(t, err, ErrNotAvailable)
+	assert.Contains(t, err.Error(), "/bucket/object")
+	assert.NotContains(t, err.Error(), signedQuery)
+}
+
+// Concurrent reads that all meet a gone object share one resolve.
+func TestConcurrentGoneReadsResolveOnce(t *testing.T) {
+	const readers = 8
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	body := bytes.Repeat([]byte("0123456789abcdef"), 64)
+	signedURL, _ := serveSigned(t, body)
+
+	// Every reader is refused before the resolver answers.
+	var (
+		refused    atomic.Int64
+		allRefused = make(chan struct{})
+	)
+	public := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+		if refused.Add(1) == readers {
+			close(allRefused)
+		}
+	}))
+	t.Cleanup(public.Close)
+
+	var calls atomic.Int64
+	rc := &remoteCar{hc: http.DefaultClient, public: public.URL, url: public.URL, resolve: func(ctx context.Context) (string, error) {
+		calls.Add(1)
+		select {
+		case <-allRefused:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		return signedURL, nil
+	}}
+
+	var (
+		wg   sync.WaitGroup
+		errs [readers]error
+		data [readers][]byte
+	)
+	for i := range readers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				data[i], errs[i] = rc.ReadRange(ctx, int64(i), 16)
+				return
+			}
+			var head []byte
+			head, _, errs[i] = rc.ReadProbe(ctx)
+			if len(head) >= i+16 {
+				data[i] = head[i : i+16]
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i := range readers {
+		require.NoError(t, errs[i])
+		assert.Equal(t, body[i:i+16], data[i])
+	}
+	assert.EqualValues(t, 1, calls.Load())
+	assert.EqualValues(t, readers, refused.Load(), "the reader stays on the resolved url")
+}
+
+// A read that gives up while another read's resolve is in flight ends
+// with the gone answer it already has.
+func TestCancelledReadDoesNotWaitForResolve(t *testing.T) {
+	public := newGoneServer(t, http.StatusNotFound, nil)
+	release := make(chan struct{})
+	resolving := make(chan struct{})
+	var calls atomic.Int64
+	transport := &countingTransport{}
+	rc := &remoteCar{hc: &http.Client{Transport: transport}, public: public.url, url: public.url, resolve: func(context.Context) (string, error) {
+		if calls.Add(1) == 1 {
+			close(resolving)
+		}
+		<-release
+		return "", errors.New("forbidden")
+	}}
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := rc.ReadRange(context.Background(), 0, 16)
+		first <- err
+	}()
+	<-resolving
+
+	ctx, cancel := context.WithCancel(context.Background())
+	second := make(chan error, 1)
+	go func() {
+		_, err := rc.ReadRange(ctx, 0, 16)
+		second <- err
+	}()
+	// The second read has its gone answer and parks behind the first's
+	// resolve.
+	require.Eventually(t, func() bool { return transport.answered.Load() == 2 }, 5*time.Second, 5*time.Millisecond)
+	cancel()
+	select {
+	case err := <-second:
+		require.ErrorIs(t, err, ErrRemoteGone)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "a cancelled read waited for the resolve")
+	}
+
+	close(release)
+	require.ErrorIs(t, <-first, ErrRemoteGone)
+	assert.EqualValues(t, 1, calls.Load())
+}

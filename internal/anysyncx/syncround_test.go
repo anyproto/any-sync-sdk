@@ -445,6 +445,50 @@ func TestLocalSyncStateLoaded(t *testing.T) {
 	assert.False(t, a.LocalSyncState("space1").Loaded, "sync job closed")
 }
 
+// Loaded is read after the counters: a space that closes, or reloads
+// under another tree syncer, while they are being read is not Loaded.
+func TestLocalSyncStateReadsLoadedLast(t *testing.T) {
+	newApp := func(t *testing.T) (*App, *spaceRuntime) {
+		a := &App{
+			sync:    newSpaceSyncHandler(),
+			syncers: map[string]*treeSyncerAdapter{},
+			parked:  map[string]*parkedSet{},
+		}
+		rt := newSpaceRuntime(nil, "space1")
+		rt.cs = &fakeResumeSpace{id: "space1"}
+		a.sync.put(rt)
+		close(rt.ready)
+		require.True(t, a.registerTreeSyncer("space1", newTreeSyncer("space1", &scriptedRegistry{}, nil)))
+		require.True(t, a.LocalSyncState("space1").Settled())
+		return a, rt
+	}
+	for name, during := range map[string]func(a *App, rt *spaceRuntime){
+		"runtime closes":  func(_ *App, rt *spaceRuntime) { rt.closing.Store(true) },
+		"sync job closes": func(a *App, _ *spaceRuntime) { a.CloseSyncJobs() },
+		"space reloads": func(a *App, _ *spaceRuntime) {
+			a.syncersMu.Lock()
+			a.syncers["space1"] = newTreeSyncer("space1", &scriptedRegistry{}, nil)
+			a.syncersMu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, rt := newApp(t)
+			st := a.LocalSyncStateWith("space1", func() int {
+				during(a, rt)
+				return 0
+			})
+			assert.False(t, st.Loaded)
+			assert.False(t, st.Settled())
+		})
+	}
+
+	a, _ := newApp(t)
+	st := a.LocalSyncStateWith("space1", func() int { return 2 })
+	assert.True(t, st.Loaded)
+	assert.Equal(t, 2, st.ApplyGaps)
+	assert.False(t, st.Settled())
+}
+
 // peerDiff is what a peer's diff names in a roundSpace.
 type peerDiff struct {
 	existing, missing []string

@@ -99,6 +99,14 @@ func syncRoundFrom(ctx context.Context) *syncRoundCollector {
 	return c
 }
 
+// syncRoundSpec is one sync round: the space, the quorum and the call
+// that runs its head sync.
+type syncRoundSpec struct {
+	syncHeads func(ctx context.Context) error
+	spaceId   string
+	quorum    space.SyncQuorum
+}
+
 // RunSyncRound compares spaceId with its responsible sync nodes and
 // returns nil only if the quorum answered, every node that answered
 // named no tree to sync, and no tree is syncing or parked afterwards.
@@ -109,14 +117,6 @@ func (a *App) RunSyncRound(ctx context.Context, spaceId string, quorum space.Syn
 		return err
 	}
 	return a.syncRound(ctx, syncRoundSpec{spaceId: spaceId, quorum: quorum, syncHeads: h.SyncHeads})
-}
-
-// syncRoundSpec is one sync round: the space, the quorum and the call
-// that runs its head sync.
-type syncRoundSpec struct {
-	syncHeads func(ctx context.Context) error
-	spaceId   string
-	quorum    space.SyncQuorum
 }
 
 func (a *App) syncRound(ctx context.Context, spec syncRoundSpec) error {
@@ -150,24 +150,46 @@ func (a *App) responsibleNodeIds(spaceId string) []string {
 	return ids
 }
 
-// LocalSyncState reads spaceId's tree counters, Syncing before Parked:
-// a tree is parked before it stops counting as syncing. ApplyGaps is
-// the upper layer's to add. A space whose sync job is closed is not
-// Loaded: its rounds drop the trees they have not reached.
+// LocalSyncState reads spaceId's tree counters; ApplyGaps is zero.
 func (a *App) LocalSyncState(spaceId string) space.LocalSyncState {
-	r, _ := a.resident(spaceId)
+	return a.LocalSyncStateWith(spaceId, nil)
+}
+
+// LocalSyncStateWith reads spaceId's counters in the order a tree moves
+// through them: Syncing, Parked, applyGaps (the upper layer's count,
+// nil for none), Loaded last. A tree is parked before it stops counting
+// as syncing, and a closing space closes its sync job before its rounds
+// drop the trees they have not reached, so a reading across either step
+// is not settled. Loaded needs the syncer the counters were read from to
+// be the space's current one, with its job open.
+func (a *App) LocalSyncStateWith(spaceId string, applyGaps func() int) (st space.LocalSyncState) {
 	a.syncersMu.Lock()
 	ts := a.syncers[spaceId]
 	p := a.parked[spaceId]
 	a.syncersMu.Unlock()
-	st := space.LocalSyncState{Loaded: r != nil && ts != nil && !ts.job.isClosed()}
 	if ts != nil {
 		st.Syncing = ts.syncingCount()
 	}
 	if p != nil {
 		st.Parked = p.count()
 	}
+	if applyGaps != nil {
+		st.ApplyGaps = applyGaps()
+	}
+	st.Loaded = ts != nil && a.syncLoaded(spaceId, ts)
 	return st
+}
+
+// syncLoaded reports that spaceId is resident and not closing, ts is
+// still its tree syncer and the sync job is open.
+func (a *App) syncLoaded(spaceId string, ts *treeSyncerAdapter) bool {
+	if r, _ := a.resident(spaceId); r == nil {
+		return false
+	}
+	a.syncersMu.Lock()
+	current := a.syncers[spaceId]
+	a.syncersMu.Unlock()
+	return current == ts && !ts.job.isClosed()
 }
 
 // roundNodePeers connects to every responsible node at once for a round

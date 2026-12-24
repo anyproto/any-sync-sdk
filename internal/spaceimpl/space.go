@@ -192,12 +192,11 @@ func (s *spaceImpl) RunSyncRound(ctx context.Context, quorum space.SyncQuorum) e
 }
 
 // LocalSyncState reads the space's counters, the tree counters before
-// the apply gaps: a failed replay records its gap before its tree
-// leaves them.
+// the apply gaps and Loaded last: a failed replay records its gap
+// before its tree leaves the tree counters, and an offload closes the
+// space before it drops the gaps.
 func (s *spaceImpl) LocalSyncState() space.LocalSyncState {
-	st := s.app.LocalSyncState(s.id)
-	st.ApplyGaps = s.parent.ApplyGapCount(s.id)
-	return st
+	return s.app.LocalSyncStateWith(s.id, func() int { return s.parent.ApplyGapCount(s.id) })
 }
 
 // TreeHeads reads the space frontier straight from any-sync's

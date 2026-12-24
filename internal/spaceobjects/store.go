@@ -2315,36 +2315,6 @@ func (s *Store) parkedByObject(ctx context.Context) (map[string]parkedChanges, e
 	return out, iter.Err()
 }
 
-// maxStoredAddSeq returns the highest add-seq among treeId's attached non-root
-// changes, the set a replay walks; 0 when the tree has none.
-func maxStoredAddSeq(txCtx context.Context, changes anystorev1.Collection, treeId, rootOrderId string) (uint64, error) {
-	iter, err := maxStoredAddSeqQuery(changes, treeId, rootOrderId).Iter(txCtx)
-	if err != nil {
-		return 0, err
-	}
-	defer iter.Close()
-	if !iter.Next() {
-		return 0, iter.Err()
-	}
-	doc, err := iter.Doc()
-	if err != nil {
-		return 0, err
-	}
-	return uint64(doc.Value().GetInt(objecttree.AddSeqKey)), nil
-}
-
-// maxStoredAddSeqQuery is one reverse probe of the changes collection's
-// (tree, add-seq, order) index. The order bound leaves out the root and the
-// unattached rows, which carry no order id.
-func maxStoredAddSeqQuery(changes anystorev1.Collection, treeId, rootOrderId string) anystorev1.Query {
-	filter := queryv1.And{
-		queryv1.Key{Path: []string{objecttree.TreeKey}, Filter: queryv1.NewComp(queryv1.CompOpEq, treeId)},
-		queryv1.Key{Path: []string{objecttree.AddSeqKey}, Filter: queryv1.NewComp(queryv1.CompOpGt, 0)},
-		queryv1.Key{Path: []string{objecttree.OrderKey}, Filter: queryv1.NewComp(queryv1.CompOpGt, rootOrderId)},
-	}
-	return changes.Find(filter).Sort("-" + objecttree.AddSeqKey).Limit(1)
-}
-
 // treeTerminal reports a tree that will never be materialized here.
 func (s *Store) treeTerminal(treeId string) {
 	if s.onTreeTerminal != nil {
@@ -3229,4 +3199,34 @@ func (s *Store) isPassMemberLive(ctx context.Context, coll anystore.Collection, 
 		return false
 	}
 	return true
+}
+
+// maxStoredAddSeq returns the highest add-seq among treeId's attached non-root
+// changes, the set a replay walks; 0 when the tree has none.
+func maxStoredAddSeq(txCtx context.Context, changes anystorev1.Collection, treeId, rootOrderId string) (uint64, error) {
+	iter, err := maxStoredAddSeqQuery(changes, treeId, rootOrderId).Iter(txCtx)
+	if err != nil {
+		return 0, err
+	}
+	defer iter.Close()
+	if !iter.Next() {
+		return 0, iter.Err()
+	}
+	doc, err := iter.Doc()
+	if err != nil {
+		return 0, err
+	}
+	return uint64(doc.Value().GetInt(objecttree.AddSeqKey)), nil
+}
+
+// maxStoredAddSeqQuery is one reverse probe of the changes collection's
+// (tree, add-seq, order) index. The order bound leaves out the root and the
+// unattached rows, which carry no order id.
+func maxStoredAddSeqQuery(changes anystorev1.Collection, treeId, rootOrderId string) anystorev1.Query {
+	filter := queryv1.And{
+		queryv1.Key{Path: []string{objecttree.TreeKey}, Filter: queryv1.NewComp(queryv1.CompOpEq, treeId)},
+		queryv1.Key{Path: []string{objecttree.AddSeqKey}, Filter: queryv1.NewComp(queryv1.CompOpGt, 0)},
+		queryv1.Key{Path: []string{objecttree.OrderKey}, Filter: queryv1.NewComp(queryv1.CompOpGt, rootOrderId)},
+	}
+	return changes.Find(filter).Sort("-" + objecttree.AddSeqKey).Limit(1)
 }

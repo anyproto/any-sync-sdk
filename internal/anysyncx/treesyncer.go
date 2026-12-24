@@ -390,7 +390,7 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 		}
 		t.record(PeerRoundOutcome{
 			StartedAt:   startedAt,
-			Err:         err,
+			Err:         cmp.Or(err, closing),
 			PeerId:      p.Id(),
 			Round:       spec.round,
 			New:         len(spec.missing),

@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/syncstatus"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -253,6 +254,7 @@ func TestSyncRoundCutShortByAClosingJob(t *testing.T) {
 		stats := ts.Stats()
 		require.Len(t, stats, 1)
 		assert.False(t, stats[0].ReadSettled)
+		assert.Equal(t, ErrSpaceClosing.Error(), stats[0].LastErr)
 	}
 	t.Run("waiting for an earlier round's tree", func(t *testing.T) {
 		fetching := make(chan struct{})
@@ -293,6 +295,31 @@ func TestSyncRoundCutShortByAClosingJob(t *testing.T) {
 		assert.Len(t, reg.got(), 1, "the round stops at the close")
 		check(t, ts, c)
 	})
+}
+
+// Only a compared round that ran to its end with an empty diff marks the
+// trees of the space's sync status synced: the status outlives the
+// runtime, so a round cut short by a closing job leaves it alone.
+func TestClosingRoundLeavesTheSyncStatus(t *testing.T) {
+	reg := &scriptedRegistry{}
+	svc := syncstatus.NewService()
+	svc.SetNodeIdsFn(func(string) []string { return []string{"n1"} })
+	svc.SetPeerCountsFn(func(string) (int, int, int) { return 1, 0, 0 })
+	a := &App{syncStatus: svc, parked: map[string]*parkedSet{}, tree: &treeManagerAdapter{registry: reg}}
+	tracker := svc.For("space1")
+	tracker.HeadsChange("local", []string{"h1"})
+
+	ts := a.buildTreeSyncerForSpace("space1")
+	ts.parked.trees["parked"] = parkedTree{}
+	reg.onGet = func(context.Context, string) { ts.job.abort() }
+	require.NoError(t, ts.SyncAll(context.Background(), fakePeer{id: "n1"}, nil, nil))
+	require.Equal(t, []string{"parked"}, reg.got())
+	assert.Equal(t, 1, tracker.PendingCount(), "the cut-short round swept the status")
+
+	reg.onGet = nil
+	ts = a.buildTreeSyncerForSpace("space1")
+	require.NoError(t, ts.SyncAll(context.Background(), fakePeer{id: "n1"}, nil, nil))
+	assert.Zero(t, tracker.PendingCount(), "a finished round sweeps it")
 }
 
 // countingRegistry records the syncing count each time the syncer asks

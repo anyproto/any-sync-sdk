@@ -177,6 +177,28 @@ func (s *spaceImpl) SyncHeads(ctx context.Context) error {
 	return s.app.SyncHeads(ctx, s.id)
 }
 
+var _ space.SyncCompleteness = (*spaceImpl)(nil)
+
+// RunSyncRound compares the space with its responsible sync nodes; see
+// space.SyncCompleteness.
+func (s *spaceImpl) RunSyncRound(ctx context.Context, quorum space.SyncQuorum) error {
+	if err := s.app.RunSyncRound(ctx, s.id, quorum); err != nil {
+		return err
+	}
+	if st := s.LocalSyncState(); !st.Settled() {
+		return fmt.Errorf("%w: %+v", space.ErrSyncRoundIncomplete, st)
+	}
+	return nil
+}
+
+// LocalSyncState reads the space's counters, the tree counters before
+// the apply gaps: a tree's gap is recorded before the tree leaves them.
+func (s *spaceImpl) LocalSyncState() space.LocalSyncState {
+	st := s.app.LocalSyncState(s.id)
+	st.ApplyGaps = s.parent.ApplyGapCount(s.id)
+	return st
+}
+
 // TreeHeads reads the space frontier straight from any-sync's
 // headstorage: one entry per live (non-deleted) tree — materialized
 // trees and heads-only selective-sync stubs alike, system trees

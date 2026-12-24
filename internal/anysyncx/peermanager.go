@@ -24,6 +24,7 @@ import (
 	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync-sdk/internal/p2p"
+	"github.com/anyproto/any-sync-sdk/space"
 )
 
 var pmLog = logger.NewNamed("anysyncx.peermanager")
@@ -625,6 +626,9 @@ func (m *spacePeerManager) Name() string { return peermanager.CName }
 // ticks). The node error only surfaces when there is nobody at all to
 // sync with.
 func (m *spacePeerManager) GetResponsiblePeers(ctx context.Context) ([]peer.Peer, error) {
+	if c := syncRoundFrom(ctx); c != nil && c.quorum != space.SyncQuorumOne {
+		return m.roundNodePeers(ctx, c)
+	}
 	var (
 		peers   []peer.Peer
 		nodeErr error

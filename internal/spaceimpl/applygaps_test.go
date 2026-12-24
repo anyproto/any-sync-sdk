@@ -24,3 +24,20 @@ func TestService_GapSetLifecycle(t *testing.T) {
 	assert.Equal(t, 0, s.ApplyGapCount("sp"))
 	assert.NotSame(t, g, s.gapSetFor("sp"), "an offloaded space starts over")
 }
+
+// A closed space keeps a gap set that holds a gap for its next load and
+// leaves no empty one behind.
+func TestService_PruneGapSet(t *testing.T) {
+	s := &Service{gapSets: map[string]*spaceobjects.GapSet{}}
+	s.gapSetFor("empty")
+	held := s.gapSetFor("held")
+	held.Set("obj", true)
+
+	s.pruneGapSet("empty")
+	s.pruneGapSet("held")
+	s.pruneGapSet("never")
+
+	assert.NotContains(t, s.gapSets, "empty")
+	assert.Same(t, held, s.gapSetFor("held"))
+	assert.Equal(t, 1, s.ApplyGapCount("held"))
+}

@@ -129,6 +129,55 @@ first download a space can read `Synced` before all of it is here.
 is not a selective-sync stub) and a zero-diff round has been seen,
 otherwise `Unknown`.
 
+## Sync completeness
+
+`SpaceSyncStatus` is a display state. A caller that acts on "this device
+holds and has applied everything the sync nodes store" — a server-side
+indexer that deletes what no object references — uses
+`space.SyncCompleteness`, reached by a type assertion on `Space`:
+
+```go
+sc := sp.(space.SyncCompleteness)
+if err := sc.RunSyncRound(ctx, space.SyncQuorumAll); err != nil {
+    // errors.Is(err, space.ErrSyncRoundIncomplete): not proven, try later
+}
+```
+
+`RunSyncRound` runs one head-sync round and returns nil only when all of
+these hold:
+
+- The quorum of the space's responsible sync nodes took part.
+  `SyncQuorumOne` uses the usual single node; `SyncQuorumMajority` and
+  `SyncQuorumAll` dial every responsible node in parallel. A node that
+  cannot be dialed, or whose comparison fails, takes no part.
+- Every node that took part named no new and no changed tree. Trees
+  that selective sync declines, and trees deleted on this device, do
+  not count. A round that fetched or pulled a tree fails: the pull is
+  asynchronous, so only the next round confirms it.
+- The set of responsible nodes is the same before and after the round.
+- `LocalSyncState().Settled()` holds after the round.
+
+`LocalSyncState` is one reading of the space's counters:
+
+| Field | Meaning |
+|---|---|
+| `Loaded` | the space is loaded and not closing; otherwise the counters say nothing |
+| `Syncing` | trees a round named and has not yet fetched, replayed or parked |
+| `Parked` | trees that may be in storage without being in the projection |
+| `ApplyGaps` | objects with a stored change that may be unapplied |
+
+The counters are read in that order. A tree enters the next counter
+before it leaves the previous one, so a reading never misses a tree
+that moves between them. A tree counts as `Syncing` from the moment a
+round receives its diff.
+
+The round compares object trees. The ACL and the key-value store sync
+on their own and are not part of the result.
+
+`RunSyncRound` proves what is stored; `PayloadsInspector.InspectObjects`
+proves what is projected (`PayloadsTreeInfo.Complete`). A caller that
+needs both runs the round first.
+
 ## Components
 
 `internal/syncstatus`:

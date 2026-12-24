@@ -317,6 +317,7 @@ func (a *spaceAttachment) Close(drained bool) error {
 	if drained {
 		a.s.saveWatermark(a)
 	}
+	a.s.pruneGapSet(a.id)
 	return err
 }
 

@@ -4,17 +4,21 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
+	"github.com/ipfs/go-cid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/files/carfile"
 	"github.com/anyproto/any-sync-sdk/internal/files/gc"
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
@@ -347,4 +351,73 @@ func TestSDK_AdvertiseFnFailsClosedOnLookupError(t *testing.T) {
 	// Once techspace closes, Lookup fails and advertising must fail closed.
 	require.NoError(t, sdk.Close())
 	assert.False(t, shouldAdvertiseSpace(sdk.tsp, sp.Id()))
+}
+
+func TestSDK_ConcurrentDeleteOffloadAndFileWork(t *testing.T) {
+	dataDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sdk, err := Open(ctx, offlineConfig(t, dataDir), wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+
+	sp, files := createSpaceWithFiles(t, ctx, sdk, 1)
+	f := files[0]
+	rootCid, err := cid.Decode(f.RootCid)
+	require.NoError(t, err)
+
+	// Capture a valid CAR header + index before deletion to test CreateSparse
+	// against both the deleted space and a foreign contact-avatar space.
+	sdkFilesStore, ok := sdk.account.limitsKV.(*filestore.Store)
+	require.True(t, ok)
+	h, err := sdkFilesStore.Open(ctx, sp.Id(), rootCid)
+	require.NoError(t, err)
+	info, err := sdkFilesStore.Info(ctx, sp.Id(), rootCid)
+	require.NoError(t, err)
+	carBytes, err := io.ReadAll(io.NewSectionReader(h, 0, info.Size))
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	hdr, err := carfile.ParseHeader(carBytes[:4096])
+	require.NoError(t, err)
+	headRange, indexRange := carBytes[:4096], carBytes[hdr.IndexOffset:]
+
+	// Open a takeoverReader before Delete so Close races offloadSpaceStorage.
+	rd, err := sp.Files().Open(ctx, f.FileId, space.VariantOriginal)
+	require.NoError(t, err)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var delErr error
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		<-start
+		delErr = sdk.Spaces().Delete(ctx, sp.Id())
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_ = rd.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_ = sdk.spaces.RunFileJob(ctx, status.Job{Kind: status.KindDurable, SpaceId: sp.Id(), FileId: f.FileId})
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_ = sdk.filesQueue.Enqueue(ctx, status.KindPin, sp.Id(), f.FileId)
+	}()
+	close(start)
+	wg.Wait()
+	require.NoError(t, delErr)
+
+	// Post-delete: deleted space rejects CreateSparse, while a
+	// foreign contact-avatar tech space (!ok in tsp.Lookup) is still allowed.
+	const foreignAvatarSpace = "bafyreia756bc7zleehqtrlusiluqayvwobzhj5qzvuy4gbfkfzbezm6wsy.9"
+	_, err = sdkFilesStore.CreateSparse(ctx, sp.Id(), headRange, indexRange, f.FileId)
+	require.ErrorIs(t, err, filestore.ErrSpaceDeleted)
+	_, err = sdkFilesStore.CreateSparse(ctx, foreignAvatarSpace, headRange, indexRange, "identity/contact-1")
+	require.NoError(t, err)
 }

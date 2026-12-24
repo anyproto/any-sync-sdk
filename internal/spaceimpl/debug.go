@@ -139,7 +139,13 @@ type treeStats struct {
 func wholeTreeStats(tree objecttree.ObjectTree) (stats treeStats, err error) {
 	var whole objecttree.ReadableObjectTree = tree
 	if root := tree.Root(); root != nil && root.Id != tree.Id() {
-		if whole, err = buildTree(tree, nil); err != nil {
+		whole, err = objecttree.BuildNonVerifiableHistoryTree(objecttree.HistoryTreeParams{
+			Storage:        tree.Storage(),
+			AclList:        tree.AclList(),
+			FromRoot:       true,
+			BuildEmptyData: true,
+		})
+		if err != nil {
 			return stats, err
 		}
 	}

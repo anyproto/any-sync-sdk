@@ -60,8 +60,8 @@ func (h *historyAPI) viewParams(ctx context.Context, objectId string) (*object.O
 // requireVersion returns ErrVersionNotFound for a version the local tree
 // does not hold, instead of an opaque tree-build failure. A tree loaded
 // from a snapshot has its older versions in storage; one loaded from its
-// root has every version in memory, and a row found only in storage is not
-// part of it.
+// root has every version in memory. A stored change without an order is not
+// part of the tree: a change before it is missing.
 func requireVersion(ctx context.Context, tree objecttree.ObjectTree, version space.Version) error {
 	tree.Lock()
 	defer tree.Unlock()
@@ -74,7 +74,13 @@ func requireVersion(ctx context.Context, tree objecttree.ObjectTree, version spa
 			return fmt.Errorf("history: look up version %s: %w", version, err)
 		}
 		if has {
-			return nil
+			ch, err := tree.Storage().Get(ctx, version)
+			if err != nil {
+				return fmt.Errorf("history: read version %s: %w", version, err)
+			}
+			if ch.OrderId != "" {
+				return nil
+			}
 		}
 	}
 	return fmt.Errorf("%w: %s", space.ErrVersionNotFound, version)
@@ -92,11 +98,6 @@ func requireVersion(ctx context.Context, tree objecttree.ObjectTree, version spa
 func buildTreeLocked(tree objecttree.ObjectTree, heads []string) (objecttree.HistoryTree, error) {
 	tree.Lock()
 	defer tree.Unlock()
-	return buildTree(tree, heads)
-}
-
-// buildTree is buildTreeLocked for a caller that holds the tree's lock.
-func buildTree(tree objecttree.ObjectTree, heads []string) (objecttree.HistoryTree, error) {
 	return objecttree.BuildNonVerifiableHistoryTree(objecttree.HistoryTreeParams{
 		Storage:         tree.Storage(),
 		AclList:         tree.AclList(),

@@ -1916,45 +1916,6 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 	return out, nil
 }
 
-// storedRoot classifies a head entry by its stored root change.
-type storedRoot uint8
-
-const (
-	// storedRootMissing marks an entry with no stored root: a heads-only stub.
-	storedRootMissing storedRoot = iota
-	// storedRootUnverified marks an entry whose stored root fails verification.
-	storedRootUnverified
-	// storedRootMatch marks an entry whose root carries the inspected change type.
-	storedRootMatch
-)
-
-// storedTree is one non-deleted, non-system head entry of a storage snapshot.
-type storedTree struct {
-	heads           []string
-	id              string
-	lastAddSeq      uint64
-	maxStoredAddSeq uint64
-	root            storedRoot
-}
-
-// storageSnapshot is what one any-sync read transaction holds for an
-// inspection; trees of another change type are left out.
-type storageSnapshot struct {
-	trees []storedTree
-	// metaIds lists the space's _meta rows as they were before the
-	// storage read.
-	metaIds       []string
-	inHeads       map[string]struct{}
-	excluded      map[string]struct{}
-	maxLastAddSeq uint64
-}
-
-// parkedChanges summarizes one object's rows of the detached collection.
-type parkedChanges struct {
-	oldestSec int64
-	count     int
-}
-
 // InspectTreeIdsByChangeType classifies every non-deleted, non-system head
 // entry in the space, plus non-deleted _meta rows absent from head storage that
 // still carry a payloads dataset collection. Materialized trees matching
@@ -2199,8 +2160,12 @@ func (s *Store) inspectProjection(ctx context.Context, snap storageSnapshot, cha
 			if merr != nil {
 				return insp, merr
 			}
+			// Deleted after the storage read.
+			if metaFound && metaRow.Deleted {
+				continue
+			}
 			health := space.ObjectHealth{ObjectId: tree.id}
-			if metaFound && !metaRow.Deleted {
+			if metaFound {
 				health.UpgradeMarks = crdt.UnsatisfiedUpgradeMarks(metaRow.UpgradeVersions, spec.ProtoVersion, spec.FormatVersions)
 			}
 			if p, ok := parked[tree.id]; ok {
@@ -2283,10 +2248,9 @@ func (s *Store) openExisting(ctx context.Context, name string) (anystore.Collect
 // parkedByObject counts the space's parked changes per object in one scan of
 // the detached collection.
 func (s *Store) parkedByObject(ctx context.Context) (map[string]parkedChanges, error) {
-	if s.db == nil {
-		return nil, nil
-	}
-	detColl, _, err := s.detachedIfExistsWithCache(ctx, false)
+	// Opened by name, not through the cached handle: a transaction of ctx
+	// older than the collection has nothing parked, and the handle fails in it.
+	detColl, err := s.openExisting(ctx, s.spaceId+"_"+DetachedCollection)
 	if err != nil || detColl == nil {
 		return nil, err
 	}
@@ -3199,6 +3163,45 @@ func (s *Store) isPassMemberLive(ctx context.Context, coll anystore.Collection, 
 		return false
 	}
 	return true
+}
+
+// storedRoot classifies a head entry by its stored root change.
+type storedRoot uint8
+
+const (
+	// storedRootMissing marks an entry with no stored root: a heads-only stub.
+	storedRootMissing storedRoot = iota
+	// storedRootUnverified marks an entry whose stored root fails verification.
+	storedRootUnverified
+	// storedRootMatch marks an entry whose root carries the inspected change type.
+	storedRootMatch
+)
+
+// storedTree is one non-deleted, non-system head entry of a storage snapshot.
+type storedTree struct {
+	heads           []string
+	id              string
+	lastAddSeq      uint64
+	maxStoredAddSeq uint64
+	root            storedRoot
+}
+
+// storageSnapshot is what one any-sync read transaction holds for an
+// inspection; trees of another change type are left out.
+type storageSnapshot struct {
+	trees []storedTree
+	// metaIds lists the space's _meta rows as they were before the
+	// storage read.
+	metaIds       []string
+	inHeads       map[string]struct{}
+	excluded      map[string]struct{}
+	maxLastAddSeq uint64
+}
+
+// parkedChanges summarizes one object's rows of the detached collection.
+type parkedChanges struct {
+	oldestSec int64
+	count     int
 }
 
 // maxStoredAddSeq returns the highest add-seq among treeId's attached non-root

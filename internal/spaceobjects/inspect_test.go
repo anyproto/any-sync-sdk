@@ -251,6 +251,52 @@ func TestInspect_HealthFromDetached(t *testing.T) {
 	assert.False(t, marked.Complete())
 }
 
+// A projection read that opened before the space's first parked change finds
+// nothing parked: the collection is not in its snapshot.
+func TestInspect_FirstParkDuringTheProjectionRead(t *testing.T) {
+	env := newLoadEnv(t, "d1")
+	s := env.open(t, "sdk", 1)
+	objectId, _ := s.createWithHistory(1)
+
+	tx, err := s.db.ReadTx(env.ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Commit() }()
+	// The first read pins the snapshot.
+	_, _, err = s.st.CommittedWatermark(tx.Context())
+	require.NoError(t, err)
+	require.NoError(t, s.st.Park(env.ctx, DetachedRow{ChangeId: "parked", SpaceId: env.spaceId, ObjectId: objectId, Payload: []byte{1}}))
+
+	parked, err := s.st.parkedByObject(tx.Context())
+	require.NoError(t, err)
+	assert.Empty(t, parked)
+	assert.Equal(t, 1, s.inspectTree(objectId).Health.ParkedCount, "a later inspection counts it")
+}
+
+// A tree deleted between the storage and the projection read is left out: its
+// rows are gone, and so is what made it incomplete.
+func TestInspect_TreeDeletedBetweenTheReads(t *testing.T) {
+	env := newLoadEnv(t, "d1")
+	s := env.open(t, "sdk", 1)
+	deletedId, _ := s.createWithHistory(2)
+	keptId, _ := s.createWithHistory(1)
+	require.NoError(t, s.st.Park(env.ctx, DetachedRow{ChangeId: "parked", SpaceId: env.spaceId, ObjectId: deletedId, Payload: []byte{1}}))
+	require.False(t, s.inspectTree(deletedId).Complete())
+
+	snap, err := s.st.inspectStorage(env.ctx, env.space(t).Storage(), ltChangeType)
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(snap.trees, func(tree storedTree) bool { return tree.id == deletedId }))
+	require.NoError(t, s.st.DeleteTree(env.ctx, deletedId))
+	insp, err := s.st.inspectProjection(env.ctx, snap, ltChangeType)
+	require.NoError(t, err)
+
+	ids := make([]string, 0, len(insp.Materialized))
+	for _, info := range insp.Materialized {
+		ids = append(ids, info.TreeId)
+	}
+	assert.Equal(t, []string{keptId}, ids)
+	assert.Empty(t, insp.Unresolved)
+}
+
 // A trailing change with an empty payload applies nothing and still moves
 // the watermark to its add-seq.
 func TestInspect_EmptyTrailingChangeCompletes(t *testing.T) {

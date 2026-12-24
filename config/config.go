@@ -89,6 +89,15 @@ type Storage struct {
 
 	// AnyStore is a reserved hook for per-DB tuning. v1: leave zero.
 	AnyStore AnyStoreTuning
+
+	// DurableSpaceCommits makes every commit to a space's sync storage
+	// reach the disk before it returns. By default a commit is synced
+	// at the next checkpoint, so a power loss can drop the last ones:
+	// the space re-syncs them, but an object replayed past a dropped
+	// change can miss the change stored in its place, with nothing to
+	// show for it. A server that deletes data on the strength of
+	// PayloadsTreeInfo.Complete sets this; clients leave it false.
+	DurableSpaceCommits bool `yaml:"durableSpaceCommits"`
 }
 
 // StorageTopology selects the dbRouter policy.

@@ -42,9 +42,14 @@ type PayloadsInspector interface {
 // Heads, LastAddSeq and MaxStoredAddSeq) is read in one transaction;
 // projection state (Generation, MaxApplySeq and each tree's MaxAddSeq, flags
 // and Health) is read in a second one that starts after the first ends. A
-// change is stored before it is projected, so a tree that reports Complete
-// has every change stored at the first step projected; a concurrent write can
+// change is stored before it is replayed, so a tree that reports Complete
+// has every change stored at the first step replayed; a concurrent write can
 // only make a tree report incomplete.
+//
+// The proof holds while the space's sync storage keeps every commit the
+// projection was built from. A storage file that lost its last commits, to a
+// power loss without config.Storage.DurableSpaceCommits or to a restored
+// backup, can reuse their add sequences for other changes.
 type PayloadsInspection struct {
 	Materialized []PayloadsTreeInfo
 	Unresolved   []string
@@ -79,7 +84,9 @@ type PayloadsTreeInfo struct {
 	Stale bool
 }
 
-// Complete reports that every stored change of the tree is projected.
+// Complete reports that every stored change of the tree has been replayed:
+// applied to the rows, or skipped for good as undecodable or not addressed to
+// a dataset the store projects.
 func (t PayloadsTreeInfo) Complete() bool {
 	return t.MaxAddSeq >= t.MaxStoredAddSeq &&
 		!t.ReindexPending &&

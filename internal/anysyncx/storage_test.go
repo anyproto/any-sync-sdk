@@ -11,6 +11,7 @@ import (
 	"time"
 
 	anystorev1 "github.com/anyproto/any-store"
+	"github.com/anyproto/any-store/anyenc"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/app/ocache2"
@@ -642,4 +643,22 @@ func TestStorageProviderEnsureAddSeqIndex_ErrorIsNonFatal(t *testing.T) {
 	_, err = p2.CreateSpaceStorage(ctx, makeTestSpaceCreatePayload(t, cancelCreateId))
 	require.ErrorIs(t, err, errStorageClosed)
 	assert.FileExists(t, p2.dbPath(cancelCreateId))
+}
+
+// A durable provider syncs a space store's WAL on every commit; the
+// default leaves it to checkpoints.
+func TestStorageProviderSynchronousLevel(t *testing.T) {
+	p := newTestProvider(t)
+	assert.Equal(t, "normal", p.anyStoreConfig().SQLiteConnectionOptions["synchronous"])
+	p.durable = true
+	assert.Equal(t, "full", p.anyStoreConfig().SQLiteConnectionOptions["synchronous"])
+
+	// The store opens and writes at that level.
+	ctx := context.Background()
+	db, err := anystorev1.Open(ctx, p.dbPath("space.durable"), p.anyStoreConfig())
+	require.NoError(t, err)
+	coll, err := db.Collection(ctx, "c")
+	require.NoError(t, err)
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"a"}`)))
+	require.NoError(t, db.Close())
 }

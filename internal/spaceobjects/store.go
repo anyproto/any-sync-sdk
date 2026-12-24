@@ -1964,9 +1964,10 @@ type parkedChanges struct {
 //
 // It reads any-sync storage in one transaction and the SDK db in a second one
 // that opens after the first ends. Storage commits a change before the SDK
-// projects it, so MaxAddSeq >= MaxStoredAddSeq with clean flags proves every
-// change stored at the first read is projected; a concurrent write can only
-// make a tree look incomplete.
+// replays it, so MaxAddSeq >= MaxStoredAddSeq with clean flags proves every
+// change stored at the first read is replayed; a concurrent write can only
+// make a tree look incomplete. Add sequences must not be reused: a storage
+// file that lost its last commits breaks the proof.
 func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType string) (insp space.PayloadsInspection, err error) {
 	if s.cs == nil {
 		return space.PayloadsInspection{}, errNoSpace

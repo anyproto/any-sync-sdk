@@ -228,6 +228,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	cfgAdapter := newConfig(cfg, nodeConf)
 	accountAdapter := newAccount(keys)
 	storage := newStorageProvider(cfg.Storage.DataDir)
+	storage.durable = cfg.Storage.DurableSpaceCommits
 	sync := newSpaceSyncHandler()
 	stream := newStreamHandler(sync)
 	tree := newTreeManager()

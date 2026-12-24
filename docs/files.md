@@ -293,10 +293,24 @@ two-step snapshot:
    `MaxApplySeq` and each tree's `MaxAddSeq`, `ReindexPending`,
    `ReplayWindowOpen`, `Stale` and `Health`.
 
-Storage commits a change before the SDK projects it, so
-`PayloadsTreeInfo.Complete()` proves that every change stored at step 1 is
-in the rows: `MaxAddSeq >= MaxStoredAddSeq` with no pending rebuild, open
+Storage commits a change before the SDK replays it, so
+`PayloadsTreeInfo.Complete()` proves that every change stored at step 1 has
+been replayed: `MaxAddSeq >= MaxStoredAddSeq` with no pending rebuild, open
 replay window, stale handler version, parked change or unsatisfied upgrade
-mark. A concurrent write can only make a tree report incomplete. `LastAddSeq`
-also moves when known changes are redelivered, so it is not the bound to
-compare `MaxAddSeq` with.
+mark. Replayed means applied to the rows, or skipped for good: a payload
+that does not decode and a change for a dataset the store does not project
+move the cursor without a row. A concurrent write can only make a tree
+report incomplete. `LastAddSeq` also moves when known changes are
+redelivered, so it is not the bound to compare `MaxAddSeq` with.
+
+The proof needs the sync storage to keep every commit the rows were built
+from: a storage file that loses its last commits reuses their add sequences
+for other changes, and a tree replayed past a lost change then reports
+complete without the change stored in its place. A reader that deletes data
+on this proof sets `config.Storage.DurableSpaceCommits`, which syncs every
+storage commit to disk, and does not run on a storage file restored from a
+backup older than its SDK db.
+
+A tree can stay incomplete for as long as its cause lasts: a change sealed
+with a read key the reader does not hold, a change for a type the reader
+does not sync, or a change of a protocol version the SDK does not support.

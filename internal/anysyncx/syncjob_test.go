@@ -14,6 +14,8 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -620,4 +622,141 @@ func TestSyncJob_ConcurrentPeersDuringHandleAndAddAfterClose(t *testing.T) {
 
 	require.NoError(t, ts.Close(context.Background()))
 	require.NoError(t, ts.SyncAll(context.Background(), fakePeer{id: "peer3"}, nil, []string{"late-1"}))
+}
+
+func TestSyncJob_ReSnapshotsCoalescedPeersOnHandleAndMaterialize(t *testing.T) {
+	t.Run("handle_pings_peer_coalesced_while_busy", func(t *testing.T) {
+		inGet := make(chan struct{})
+		releaseGet := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(releaseGet) })
+		changed := &pingTree{}
+		reg := &scriptedRegistry{
+			trees: map[string]objecttree.ObjectTree{"c1": changed},
+			has:   map[string]bool{"c1": true},
+			onGet: func(_ context.Context, _ string) {
+				close(inGet)
+				<-releaseGet
+			},
+		}
+		ts := jobSyncer(t, reg, &scriptedFetcher{})
+		t.Cleanup(unblock)
+
+		done1 := make(chan error, 1)
+		go func() { done1 <- ts.SyncAll(context.Background(), fakePeer{id: "peer1"}, []string{"c1"}, nil) }()
+		<-inGet
+
+		done2 := make(chan error, 1)
+		go func() { done2 <- ts.SyncAll(context.Background(), fakePeer{id: "peer2"}, []string{"c1"}, nil) }()
+		require.Eventually(t, func() bool {
+			ts.job.mu.Lock()
+			defer ts.job.mu.Unlock()
+			it := ts.job.items["c1"]
+			return it != nil && len(it.peers) == 2
+		}, 5*time.Second, time.Millisecond)
+
+		unblock()
+		require.NoError(t, <-done1)
+		require.NoError(t, <-done2)
+		assert.Equal(t, int64(2), changed.pings.Load())
+	})
+
+	t.Run("handle_pings_peer_coalesced_during_synced", func(t *testing.T) {
+		inPing := make(chan struct{})
+		releasePing := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(releasePing) })
+		var first sync.Once
+		changed := &blockingPingTree{
+			pingTree: &pingTree{},
+			onPing: func(_ peer.Peer) {
+				first.Do(func() {
+					close(inPing)
+					<-releasePing
+				})
+			},
+		}
+		reg := &scriptedRegistry{
+			trees: map[string]objecttree.ObjectTree{"c1": changed},
+			has:   map[string]bool{"c1": true},
+		}
+		ts := jobSyncer(t, reg, &scriptedFetcher{})
+		t.Cleanup(unblock)
+
+		done1 := make(chan error, 1)
+		go func() { done1 <- ts.SyncAll(context.Background(), fakePeer{id: "peer1"}, []string{"c1"}, nil) }()
+		<-inPing
+
+		done2 := make(chan error, 1)
+		go func() { done2 <- ts.SyncAll(context.Background(), fakePeer{id: "peer2"}, []string{"c1"}, nil) }()
+		require.Eventually(t, func() bool {
+			ts.job.mu.Lock()
+			defer ts.job.mu.Unlock()
+			it := ts.job.items["c1"]
+			return it != nil && len(it.peers) == 2
+		}, 5*time.Second, time.Millisecond)
+
+		unblock()
+		require.NoError(t, <-done1)
+		require.NoError(t, <-done2)
+		assert.Equal(t, int64(2), changed.pings.Load(), "peer coalesced during SyncWithPeer must still be pinged")
+	})
+
+	t.Run("materialize_pings_local_coalesced_peer_and_skips_fetched_tree", func(t *testing.T) {
+		inLocalGet := make(chan struct{})
+		releaseLocalGet := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(releaseLocalGet) })
+		localTree := &pingTree{}
+		fetchedTree := &pingTree{}
+		reg := &scriptedRegistry{
+			trees: map[string]objecttree.ObjectTree{"loc1": localTree, "m1": fetchedTree},
+			onGet: func(_ context.Context, id string) {
+				if id == "loc1" {
+					close(inLocalGet)
+					<-releaseLocalGet
+				}
+			},
+		}
+		f := &scriptedFetcher{local: map[string]bool{"loc1": true}}
+		ts := jobSyncer(t, reg, f)
+		t.Cleanup(unblock)
+
+		done1 := make(chan error, 1)
+		go func() {
+			done1 <- ts.SyncAll(context.Background(), fakePeer{id: "peer1"}, nil, []string{"loc1", "m1"})
+		}()
+		<-inLocalGet
+
+		done2 := make(chan error, 1)
+		go func() {
+			done2 <- ts.SyncAll(context.Background(), fakePeer{id: "peer2"}, nil, []string{"loc1", "m1"})
+		}()
+		require.Eventually(t, func() bool {
+			ts.job.mu.Lock()
+			defer ts.job.mu.Unlock()
+			it := ts.job.items["loc1"]
+			return it != nil && len(it.peers) == 2
+		}, 5*time.Second, time.Millisecond)
+
+		unblock()
+		require.NoError(t, <-done1)
+		require.NoError(t, <-done2)
+
+		assert.Equal(t, int64(2), localTree.pings.Load(), "local tree must ping peer coalesced during materialize")
+		assert.Zero(t, fetchedTree.pings.Load(), "fetched tree must not ping extra peers")
+		reg.mu.Lock()
+		released := slices.Clone(reg.released)
+		reg.mu.Unlock()
+		assert.Contains(t, released, "m1", "fetched tree must still be released")
+	})
+}
+
+type blockingPingTree struct {
+	*pingTree
+	onPing func(peer.Peer)
+}
+
+func (b *blockingPingTree) SyncWithPeer(ctx context.Context, p peer.Peer) error {
+	if b.onPing != nil {
+		b.onPing(p)
+	}
+	return b.pingTree.SyncWithPeer(ctx, p)
 }

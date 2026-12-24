@@ -215,12 +215,25 @@ func (s *Service) offloadSpaceStorage(ctx context.Context, spaceId string) (offl
 	// Remove the any-sync per-space DB file LAST, only when both the CRDT
 	// sweep and file cleanup succeeded: the file is the retry gate.
 	if s.app != nil && sweepErr == nil && fileCleanupErr == nil {
-		if err := s.app.DeleteSpaceStorage(cleanupCtx, spaceId); err != nil {
+		if err := s.deleteSpaceStorage(cleanupCtx, spaceId); err != nil {
 			offloadLog.Warn("delete storage", zap.String("spaceId", spaceId), zap.Error(err))
 			offloadErr = fmt.Errorf("spaceimpl: OffloadSpace %s: delete storage: %w", spaceId, err)
 		}
 	}
 	return offloadErr
+}
+
+// deleteSpaceStorage deletes spaceId's any-sync DB once the swept
+// projection is on disk. Projection cursors that outlive the storage
+// they were built from would skip the changes a new storage file stores
+// under the same add sequences.
+func (s *Service) deleteSpaceStorage(ctx context.Context, spaceId string) error {
+	if s.db != nil {
+		if err := s.db.Flush(ctx, 0, anystore.FlushModeCheckpointFull); err != nil {
+			return fmt.Errorf("flush projection: %w", err)
+		}
+	}
+	return s.app.DeleteSpaceStorage(ctx, spaceId)
 }
 
 // dropSpaceCollections deletes every any-store collection belonging to

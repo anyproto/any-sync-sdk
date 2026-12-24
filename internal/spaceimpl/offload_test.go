@@ -2,6 +2,7 @@ package spaceimpl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -628,4 +629,47 @@ func TestOffloadSpaceStorage_SkipsDeleteSpaceWhenRemoveSpaceFails(t *testing.T) 
 	require.NoError(t, gerr)
 	assert.True(t, ok, "fstore.DeleteSpace must not run when fqueue.RemoveSpace fails")
 	assert.Equal(t, "obj1", val)
+}
+
+// flushProbeDB is an SDK db whose Flush runs onFlush first.
+type flushProbeDB struct {
+	anystore.DB
+	onFlush func(mode anystore.FlushMode) error
+}
+
+func (d *flushProbeDB) Flush(ctx context.Context, waitIdle time.Duration, mode anystore.FlushMode) error {
+	if err := d.onFlush(mode); err != nil {
+		return err
+	}
+	return d.DB.Flush(ctx, waitIdle, mode)
+}
+
+// An offload checkpoints the swept projection before it deletes the
+// space's storage, and keeps the storage when the checkpoint fails.
+func TestOffloadSpace_FlushesTheProjectionBeforeDeletingStorage(t *testing.T) {
+	e := newLifecycleEnv(t, "offload-flush")
+	id := e.addSpace(t, techspace.SpaceIndexRecord{})
+	e.load(t, id)
+
+	var (
+		modes         []anystore.FlushMode
+		storedAtFlush []bool
+		flushErr      = errors.New("checkpoint failed")
+	)
+	raw := e.s.db
+	e.s.db = &flushProbeDB{DB: raw, onFlush: func(mode anystore.FlushMode) error {
+		modes = append(modes, mode)
+		storedAtFlush = append(storedAtFlush, e.s.app.SpaceExists(id))
+		return flushErr
+	}}
+	t.Cleanup(func() { e.s.db = raw })
+
+	require.ErrorIs(t, e.s.OffloadSpace(e.ctx, id), flushErr)
+	assert.True(t, e.s.app.SpaceExists(id), "storage is the retry gate")
+
+	flushErr = nil
+	require.NoError(t, e.s.OffloadSpace(e.ctx, id))
+	assert.False(t, e.s.app.SpaceExists(id))
+	assert.Equal(t, []anystore.FlushMode{anystore.FlushModeCheckpointFull, anystore.FlushModeCheckpointFull}, modes)
+	assert.Equal(t, []bool{true, true}, storedAtFlush)
 }

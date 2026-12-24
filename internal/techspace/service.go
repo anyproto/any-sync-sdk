@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -946,15 +947,15 @@ func (s *Service) RemoveSpaceFromIdentities(ctx context.Context, spaceId string)
 	if err != nil {
 		return err
 	}
+	var errs error
 	for _, rec := range recs {
-		for _, id := range rec.SpaceIds {
-			if id == spaceId {
-				_ = s.RemoveIdentitySpace(ctx, rec.Identity, spaceId)
-				break
+		if slices.Contains(rec.SpaceIds, spaceId) {
+			if rerr := s.RemoveIdentitySpace(ctx, rec.Identity, spaceId); rerr != nil {
+				errs = errors.Join(errs, rerr)
 			}
 		}
 	}
-	return nil
+	return errs
 }
 
 // GetInboxCursor returns the SYNCED account-wide coordinator-inbox read

@@ -68,6 +68,10 @@ func (b *Build) Finalize(ctx context.Context, root cid.Cid, refs ...string) (Inf
 		b.cleanup()
 		return Info{}, err
 	}
+	if err := b.s.refuseWrite(ctx, b.spaceId); err != nil {
+		b.cleanup()
+		return Info{}, err
+	}
 
 	final := b.s.carPath(b.spaceId, root)
 	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
@@ -161,6 +165,9 @@ func (b *Build) cleanup() {
 func (s *Store) CreateSparse(ctx context.Context, spaceId string, head, index []byte, refs ...string) (Info, error) {
 	probe, err := carfile.PeekRoot(head)
 	if err != nil {
+		return Info{}, err
+	}
+	if err := s.refuseWrite(ctx, spaceId); err != nil {
 		return Info{}, err
 	}
 	id := rowId(spaceId, probe)

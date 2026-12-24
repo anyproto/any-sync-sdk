@@ -26,6 +26,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/anyproto/any-sync-sdk/internal/files/crypt"
+	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	"github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/payloads"
 )
@@ -78,10 +79,6 @@ type Registrar interface {
 type Enqueuer interface {
 	Enqueue(ctx context.Context, kind, spaceId, fileId string) error
 }
-
-// KindDurable is the drive-toward-durable job kind (mirrors the queue
-// package constant; declared here so upload does not import it).
-const KindDurable = "durable"
 
 // RegisterOpts mirrors the payloads registration input.
 type RegisterOpts struct {
@@ -151,6 +148,9 @@ func (s *Service) SetCanWriteFn(fn func(spaceId string) bool) { s.canWrite = fn 
 // network; Result.Durable is true only for an inline file or one bound
 // to an already durable donor.
 func (s *Service) Add(ctx context.Context, reg Registrar, spaceId, ownerId string, r io.Reader, opts AddOpts) (Result, error) {
+	if err := status.RejectOpenTx(ctx); err != nil {
+		return Result{}, err
+	}
 	sp, err := fillSpool(s.store.TmpDir(), s.memSpool, r)
 	if err != nil {
 		return Result{}, fmt.Errorf("fileupload: spool: %w", err)
@@ -202,6 +202,11 @@ func (s *Service) addBound(ctx context.Context, reg Registrar, spaceId, ownerId 
 		len(donor.Enc.Key) == 0 || !bytes.Equal(donor.Enc.SHA256, sp.SHA256()) {
 		return Result{}, false, nil
 	}
+	// Refresh donor access time so Sweep's UnreferencedGrace protects this
+	// intent marker even when binding onto an old donor CAR.
+	if err = s.store.Touch(ctx, spaceId, ref.Root); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return Result{}, false, err
+	}
 	// Same crash-window guard as addFull: the row must never exist
 	// without its CAR ref (the donor's ref alone dies with the donor).
 	marker := store.IntentKey(spaceId, ref.Root, newAttachId())
@@ -235,7 +240,7 @@ func (s *Service) addBound(ctx context.Context, reg Registrar, spaceId, ownerId 
 	if !durable && s.queue != nil {
 		// The donor's pending job signs only the donor's row; a row
 		// bound to a not-yet-durable donor needs its own drive.
-		if err = s.queue.Enqueue(ctx, KindDurable, spaceId, fileId); err != nil {
+		if err = s.queue.Enqueue(ctx, status.KindDurable, spaceId, fileId); err != nil {
 			return Result{}, false, err
 		}
 	}
@@ -317,7 +322,7 @@ func (s *Service) addFull(ctx context.Context, reg Registrar, spaceId, ownerId s
 
 	// The persisted job owns the durable phase; Enqueue wakes the worker.
 	if s.queue != nil {
-		if err = s.queue.Enqueue(ctx, KindDurable, spaceId, fileId); err != nil {
+		if err = s.queue.Enqueue(ctx, status.KindDurable, spaceId, fileId); err != nil {
 			return Result{}, err
 		}
 	}
@@ -336,7 +341,7 @@ func (s *Service) dropUnregistered(ctx context.Context, spaceId string, root cid
 	if err := s.store.DeleteKV(ctx, marker); err != nil {
 		return
 	}
-	_ = s.store.Delete(ctx, spaceId, root)
+	_, _ = s.store.DeleteUnreferenced(ctx, store.Unreferenced{SpaceId: spaceId, Root: root})
 }
 
 // DriveDurable drives an already registered row to a verified receipt

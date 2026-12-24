@@ -266,11 +266,7 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	// devices come from the account record). Wired before tsp.Open loads
 	// the tech space, so its load publishes nothing.
 	app.SetAdvertiseFn(func(spaceId string) bool {
-		if spaceId == tsp.SpaceId() {
-			return false
-		}
-		rec, ok := tsp.Get(context.Background(), spaceId)
-		return !ok || rec.P2PAdvertise
+		return shouldAdvertiseSpace(tsp, spaceId)
 	})
 
 	// Push notifications: the push node is a direct out-of-band
@@ -382,6 +378,14 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 		_ = db.Close()
 		return nil, fmt.Errorf("anysyncsdk: %w", err)
 	}
+	isSpaceDeleted := func(ctx context.Context, spaceId string) bool {
+		if spaceId == "" || spaceId == tsp.SpaceId() {
+			return false
+		}
+		rec, ok, err := tsp.Lookup(ctx, spaceId)
+		return err == nil && ok && rec.IsDeleted() && !rec.JoinEnded()
+	}
+	filesStore.SetSpaceDeletedFn(isSpaceDeleted)
 	// Orphan-collection GC: drop CRDT collections whose owner space /
 	// object no longer exists — heals interrupted offloads and
 	// historical purge leaks. Deliberately synchronous, unlike the
@@ -1950,4 +1954,12 @@ func (a *accountImpl) syncPush() bool {
 // Idempotent: the first call wins.
 func InitPageBuffer() {
 	anystore.InitPageBuffer(4096, (1<<27)/4096)
+}
+
+func shouldAdvertiseSpace(tsp *techspace.Service, spaceId string) bool {
+	if spaceId == tsp.SpaceId() {
+		return false
+	}
+	rec, ok, err := tsp.Lookup(context.Background(), spaceId)
+	return err == nil && (!ok || rec.P2PAdvertise)
 }

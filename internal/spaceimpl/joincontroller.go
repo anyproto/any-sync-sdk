@@ -358,7 +358,17 @@ func (s *Service) loadAcceptedInvite(ctx context.Context, spaceId string) {
 	backoff := time.Second
 	const maxBackoff = 20 * time.Second
 	for {
-		rec, ok := s.tsp.Get(ctx, spaceId)
+		rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+		if err != nil {
+			joinLog.Warn("accepted invite: read row", zap.String("spaceId", spaceId), zap.Error(err))
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*3/2, maxBackoff)
+			continue
+		}
 		if !ok {
 			return
 		}
@@ -539,9 +549,9 @@ func (s *Service) loadJoinedSpace(ctx context.Context, spaceId string) {
 // The stored ACL head goes with the flip: the request it vouched for is
 // over.
 func (s *Service) flipJoinActive(ctx context.Context, spaceId string) error {
-	rec, ok := s.tsp.Get(ctx, spaceId)
-	if !ok {
-		return nil
+	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
+	if err != nil || !ok {
+		return err
 	}
 	switch rec.RemoteStatus {
 	case techspace.StatusDeleted, techspace.OneToOneDeletedStatus, techspace.GuestDeletedRemoteStatus:

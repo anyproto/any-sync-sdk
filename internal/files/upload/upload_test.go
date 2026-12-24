@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/files/carfile"
+	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	"github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/payloads"
 	"github.com/anyproto/any-sync-sdk/space"
@@ -649,4 +650,35 @@ func TestDriveDurable_AdoptsSiblingReceiptWhilePlanGated(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorIs(t, s.DriveDurable(ctx, reg, spaceId, "owner3", fresh.FileId), ErrPlanRequired)
 	assert.Equal(t, 1, br.uploads)
+}
+
+func TestAddRejectsOpenTransactionsUpfront(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := anystore.Open(ctx, filepath.Join(dir, "meta.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	st, err := store.New(ctx, filepath.Join(dir, "files"), db)
+	require.NoError(t, err)
+	s := New(st, &fakeBroker{})
+	reg := newFakeRegistrar()
+
+	wtx, err := db.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = wtx.Rollback() }()
+	_, err = s.Add(wtx.Context(), reg, spaceId, "owner1", bytes.NewReader(testContent(64_000)), AddOpts{Name: "w.bin"})
+	require.NoError(t, wtx.Rollback())
+	require.ErrorIs(t, err, status.ErrWriteTxContext)
+
+	rtx, err := db.ReadTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = rtx.Commit() }()
+	_, err = s.Add(rtx.Context(), reg, spaceId, "owner1", bytes.NewReader(testContent(64_000)), AddOpts{Name: "r.bin"})
+	require.NoError(t, rtx.Commit())
+	require.ErrorIs(t, err, status.ErrReadTxContext)
+
+	assert.Empty(t, reg.rows, "rejected Add must not register any payloads row")
+	infos, err := st.ListSpace(ctx, spaceId)
+	require.NoError(t, err)
+	assert.Empty(t, infos, "rejected Add must not write any CAR")
 }

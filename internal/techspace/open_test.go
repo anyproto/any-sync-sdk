@@ -12,13 +12,17 @@ import (
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/config"
+	"github.com/anyproto/any-sync-sdk/internal/accountvalues"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 )
 
 // openTimeout bounds an Open or Close that runs on local storage only.
@@ -276,4 +280,63 @@ func TestOpen_HooksWithoutTechAttachment(t *testing.T) {
 
 	e.app.SetSpaceHooks(tsp)
 	require.NoError(t, tsp.Open(e.ctx), "an Open over the right hooks loads the tech space again")
+}
+
+func TestDropAccountValues_SkipsUnmaterializedCarrier(t *testing.T) {
+	e := newOpenEnv(t)
+	tsp := e.service(t)
+	require.NoError(t, tsp.Open(e.ctx))
+
+	const targetSpace = "unloaded-space.1"
+	carrierId, err := tsp.store.DeriveId(e.ctx, spaceobjects.DeriveOpts{
+		ChangePayload: []byte(accountvalues.DeriveSeed(targetSpace)),
+	})
+	require.NoError(t, err)
+
+	// Dropping a space whose carrier was never derived must not materialize one.
+	require.NoError(t, tsp.DropAccountValues(e.ctx, targetSpace))
+	entry, err := tsp.store.TreeEntry(e.ctx, carrierId)
+	require.NoError(t, err)
+	assert.False(t, entry.Present, "DropAccountValues must not derive a missing carrier")
+
+	// Once materialized, DropAccountValues deletes the carrier tree.
+	arena := &anyenc.Arena{}
+	_, err = tsp.WriteAccountValues(e.ctx, targetSpace, crdt.RecordChange{
+		Id:     "obj1/properties/k",
+		Upsert: true,
+		Ops:    []crdt.Op{{Type: crdt.OpSet, Path: []string{"v"}, Payload: arena.NewString("val")}},
+	})
+	require.NoError(t, err)
+	entry, err = tsp.store.TreeEntry(e.ctx, carrierId)
+	require.NoError(t, err)
+	require.True(t, entry.Present)
+	require.False(t, entry.Deleted)
+
+	require.NoError(t, tsp.DropAccountValues(e.ctx, targetSpace))
+	tsp.avMu.Lock()
+	_, stillCached := tsp.avIds[targetSpace]
+	tsp.avMu.Unlock()
+	assert.False(t, stillCached, "DropAccountValues must evict cached carrier id")
+	assert.Nil(t, tsp.store.PeekLoaded(carrierId), "DropAccountValues must drop the materialized carrier object")
+
+	// Retrying DropAccountValues after dropping a materialized carrier must stay idempotent.
+	require.NoError(t, tsp.DropAccountValues(e.ctx, targetSpace))
+}
+
+func TestRemoveSpaceFromIdentities_PropagatesError(t *testing.T) {
+	e := newOpenEnv(t)
+	tsp := e.service(t)
+	require.NoError(t, tsp.Open(e.ctx))
+
+	const targetSpace = "sp-ident.1"
+	require.NoError(t, tsp.AddIdentitySpace(e.ctx, "alice", targetSpace))
+
+	// A ReadTx lets ListIdentities read alice's sighting while forcing
+	// RemoveIdentitySpace's LocalSet write to fail.
+	rtx, err := e.db.ReadTx(e.ctx)
+	require.NoError(t, err)
+	defer func() { _ = rtx.Commit() }()
+	err = tsp.RemoveSpaceFromIdentities(rtx.Context(), targetSpace)
+	require.NoError(t, rtx.Commit())
+	require.Error(t, err, "RemoveSpaceFromIdentities must propagate RemoveIdentitySpace errors")
 }

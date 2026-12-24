@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	mrand "math/rand"
 	"path/filepath"
 	"sync"
@@ -33,18 +34,25 @@ type fakeRows struct {
 	intents      map[string][]string // ownerId/rootCid → resolvable fileIds
 	onResolve    func()              // runs inside ResolveIntent when set
 	onSpaceFiles func()              // runs inside SpaceFiles when set
+	st           *store.Store
+	byRoot       map[string]RootRows
 }
 
-func (f *fakeRows) SpaceFiles(_ context.Context, _ string) (map[string]bool, error) {
+func (f *fakeRows) SpaceFiles(_ context.Context, spId string) (map[string]RootRows, error) {
 	if f.onSpaceFiles != nil {
 		f.onSpaceFiles()
 	}
-	out := map[string]bool{}
+	rows := map[string]bool{}
 	for id, e := range f.m {
 		if e.exists {
-			out[id] = e.durable
+			rows[id] = e.durable
 		}
 	}
+	out := map[string]RootRows{}
+	if f.st != nil {
+		out = rootsOf(f.st, spId, rows)
+	}
+	maps.Copy(out, f.byRoot)
 	return out, nil
 }
 
@@ -53,6 +61,28 @@ func (f *fakeRows) ResolveIntent(_ context.Context, _ string, ownerId string, ro
 		f.onResolve()
 	}
 	return f.intents[ownerId+"/"+root.String()], nil
+}
+
+func rootsOf(st *store.Store, spId string, rows map[string]bool) map[string]RootRows {
+	out := map[string]RootRows{}
+	infos, err := st.ListSpace(context.Background(), spId)
+	if err != nil {
+		panic(err)
+	}
+	for _, info := range infos {
+		r, ok := RootRows{Durable: true}, false
+		for _, ref := range info.Refs {
+			if durable, live := rows[ref]; live {
+				r.FileIds = append(r.FileIds, ref)
+				r.Durable = r.Durable && durable
+				ok = true
+			}
+		}
+		if ok {
+			out[info.Root.String()] = r
+		}
+	}
+	return out
 }
 
 func intentsOf(t *testing.T, st *store.Store, root cid.Cid) []store.Intent {
@@ -135,7 +165,7 @@ func TestCacheSize(t *testing.T) {
 	st := newStore(t)
 	a := addFile(t, st, 100_000, "fa")
 	b := addFile(t, st, 200_000, "fb")
-	svc := New(st, &fakeRows{m: map[string]rowFact{}}, nil)
+	svc := New(st, &fakeRows{st: st, m: map[string]rowFact{}}, nil)
 
 	total, err := svc.CacheSize(ctx)
 	require.NoError(t, err)
@@ -153,7 +183,7 @@ func TestFreeUpLRUOrder(t *testing.T) {
 	old := addFile(t, st, 120_000, "fold")
 	time.Sleep(1100 * time.Millisecond) // last-access granularity is seconds
 	fresh := addFile(t, st, 120_000, "ffresh")
-	rows := &fakeRows{m: map[string]rowFact{
+	rows := &fakeRows{st: st, m: map[string]rowFact{
 		"fold":   {durable: true, exists: true},
 		"ffresh": {durable: true, exists: true},
 	}}
@@ -170,7 +200,7 @@ func TestFreeUpRetainsNotDurable(t *testing.T) {
 	ctx := context.Background()
 	st := newStore(t)
 	info := addFile(t, st, 90_000, "f1")
-	svc := New(st, &fakeRows{m: map[string]rowFact{"f1": {durable: false, exists: true}}}, nil)
+	svc := New(st, &fakeRows{st: st, m: map[string]rowFact{"f1": {durable: false, exists: true}}}, nil)
 
 	freed, err := svc.FreeUp(ctx, 1<<30)
 	require.NoError(t, err)
@@ -182,7 +212,7 @@ func TestFreeUpUnreferenced(t *testing.T) {
 	ctx := context.Background()
 	st := newStore(t)
 	info := addFile(t, st, 80_000, "fgone")
-	rows := &fakeRows{m: map[string]rowFact{}} // row deleted
+	rows := &fakeRows{st: st, m: map[string]rowFact{}} // row deleted
 
 	// Fresh unreferenced CARs survive (an Attach may be mid-flight).
 	setClocks(t, time.Hour, StalePartialTTL)
@@ -221,7 +251,8 @@ func TestSweepIntentHealsCrashOrphan(t *testing.T) {
 	// marker present, row exists but unreferenced and unqueued.
 	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "a1"), "owner1"))
 	rows := &fakeRows{
-		m:       map[string]rowFact{"fhealed": {durable: false, exists: true}},
+		st:      st,
+		byRoot:  map[string]RootRows{info.Root.String(): {FileIds: []string{"fhealed"}}},
 		intents: map[string][]string{"owner1/" + info.Root.String(): {"fhealed"}},
 	}
 	var enqueued []string
@@ -252,7 +283,7 @@ func TestSweepIntentWithoutRowDeletes(t *testing.T) {
 	// The crash preceded the row write: marker with nothing to heal.
 	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "a1"), "owner1"))
 	setClocks(t, -time.Second, StalePartialTTL)
-	svc := New(st, &fakeRows{m: map[string]rowFact{}}, nil)
+	svc := New(st, &fakeRows{st: st, m: map[string]rowFact{}}, nil)
 	require.NoError(t, svc.Sweep(ctx))
 
 	assert.Equal(t, "gone", stateOf(t, st, info.Root))
@@ -267,7 +298,7 @@ func TestSweepIntentKeepsRootMarkedMeanwhile(t *testing.T) {
 	info := addOrphanCar(t, st, 90_000)
 	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "stale"), "gone"))
 	fresh := store.IntentKey(spaceId, info.Root, "fresh")
-	rows := &fakeRows{m: map[string]rowFact{}, onResolve: func() {
+	rows := &fakeRows{st: st, m: map[string]rowFact{}, onResolve: func() {
 		require.NoError(t, st.SetKV(ctx, fresh, "owner2"))
 	}}
 	setClocks(t, -time.Second, StalePartialTTL)
@@ -289,7 +320,8 @@ func TestSweepIntentsHealEveryOwner(t *testing.T) {
 	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "aL"), "ownerL"))
 	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "aB"), "ownerB"))
 	rows := &fakeRows{
-		m:       map[string]rowFact{"fL": {exists: true}},
+		st:      st,
+		byRoot:  map[string]RootRows{info.Root.String(): {FileIds: []string{"fL"}}},
 		intents: map[string][]string{"ownerL/" + info.Root.String(): {"fL"}},
 	}
 	setClocks(t, -time.Second, StalePartialTTL)
@@ -316,7 +348,8 @@ func TestSweepIntentRelinksEveryRowOfOwner(t *testing.T) {
 	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "a1"), "owner1"))
 	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "a2"), "owner1"))
 	rows := &fakeRows{
-		m:       map[string]rowFact{"f1": {exists: true}, "f2": {exists: true}},
+		st:      st,
+		byRoot:  map[string]RootRows{info.Root.String(): {FileIds: []string{"f1", "f2"}}},
 		intents: map[string][]string{"owner1/" + info.Root.String(): {"f1", "f2"}},
 	}
 	setClocks(t, -time.Second, StalePartialTTL)
@@ -336,7 +369,8 @@ func TestSweepIntentHealsBareRootMarker(t *testing.T) {
 	bare := "intent/" + spaceId + "/" + info.Root.String()
 	require.NoError(t, st.SetKV(ctx, bare, "owner1"))
 	rows := &fakeRows{
-		m:       map[string]rowFact{"f1": {exists: true}},
+		st:      st,
+		byRoot:  map[string]RootRows{info.Root.String(): {FileIds: []string{"f1"}}},
 		intents: map[string][]string{"owner1/" + info.Root.String(): {"f1"}},
 	}
 	setClocks(t, -time.Second, StalePartialTTL)
@@ -356,7 +390,7 @@ func TestFreeUpRetainsIntentMarked(t *testing.T) {
 	info := addOrphanCar(t, st, 90_000)
 	require.NoError(t, st.SetKV(ctx, store.IntentKey(spaceId, info.Root, "a1"), "owner1"))
 	setClocks(t, -time.Second, StalePartialTTL) // even past grace
-	svc := New(st, &fakeRows{m: map[string]rowFact{}}, nil)
+	svc := New(st, &fakeRows{st: st, m: map[string]rowFact{}}, nil)
 
 	freed, err := svc.FreeUp(ctx, 1<<30)
 	require.NoError(t, err)
@@ -369,7 +403,7 @@ func TestSweepStalePartialRequiresAllRefsDurable(t *testing.T) {
 	st := newStore(t)
 	part := addPartial(t, st, 130_000, "fsigned")
 	require.NoError(t, st.AddRefs(ctx, spaceId, part.Root, "funsigned"))
-	rows := &fakeRows{m: map[string]rowFact{
+	rows := &fakeRows{st: st, m: map[string]rowFact{
 		"fsigned":   {durable: true, exists: true},
 		"funsigned": {durable: false, exists: true}, // e.g. a BIND row not yet driven
 	}}
@@ -394,7 +428,7 @@ func TestSweep(t *testing.T) {
 	// pinnedPart: NOT durable partial — retained whatever its age.
 	pinnedPart := addPartial(t, st, 140_000, "fpinned")
 
-	rows := &fakeRows{m: map[string]rowFact{
+	rows := &fakeRows{st: st, m: map[string]rowFact{
 		"flive":   {durable: true, exists: true},
 		"fstale":  {durable: true, exists: true},
 		"fpinned": {durable: false, exists: true},
@@ -431,7 +465,8 @@ func TestFreeUpAndSweep_SingleReadSlotAndConcurrentSweeps(t *testing.T) {
 	setClocks(t, -time.Second, StalePartialTTL)
 
 	rows := &fakeRows{
-		m:       map[string]rowFact{"f1": {durable: false, exists: true}},
+		st:      st,
+		byRoot:  map[string]RootRows{info.Root.String(): {FileIds: []string{"f1"}}},
 		intents: map[string][]string{"owner1/" + info.Root.String(): {"f1"}},
 	}
 	svc := New(st, rows, nil)
@@ -469,7 +504,8 @@ func TestSweep_HealEnqueueCallbackCanReenterFreeUp(t *testing.T) {
 	setClocks(t, -time.Second, StalePartialTTL)
 
 	rows := &fakeRows{
-		m:       map[string]rowFact{"f1": {durable: false, exists: true}},
+		st:      st,
+		byRoot:  map[string]RootRows{info.Root.String(): {FileIds: []string{"f1"}}},
 		intents: map[string][]string{"owner1/" + info.Root.String(): {"f1"}},
 	}
 	var svc *Service
@@ -495,7 +531,8 @@ func TestSweep_SpaceFilesCallbackCanReenterFreeUp(t *testing.T) {
 	var svc *Service
 	var reentered bool
 	rows := &fakeRows{
-		m: map[string]rowFact{"f1": {durable: true, exists: true}},
+		st: st,
+		m:  map[string]rowFact{"f1": {durable: true, exists: true}},
 	}
 	rows.onSpaceFiles = func() {
 		if !reentered {
@@ -523,9 +560,10 @@ type multiSpaceRows struct {
 	errBySp map[string]error
 	files   map[string]map[string]bool
 	onCall  func(spId string)
+	st      *store.Store
 }
 
-func (r *multiSpaceRows) SpaceFiles(_ context.Context, spId string) (map[string]bool, error) {
+func (r *multiSpaceRows) SpaceFiles(_ context.Context, spId string) (map[string]RootRows, error) {
 	r.mu.Lock()
 	r.calls[spId]++
 	err := r.errBySp[spId]
@@ -538,7 +576,7 @@ func (r *multiSpaceRows) SpaceFiles(_ context.Context, spId string) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	return files, nil
+	return rootsOf(r.st, spId, files), nil
 }
 
 func (r *multiSpaceRows) ResolveIntent(context.Context, string, string, cid.Cid) ([]string, error) {
@@ -582,6 +620,7 @@ func TestSweepAndFreeUp_FailingSpaceMemoizedAndBlockedError(t *testing.T) {
 	goodB := addFileInSpace(t, st, goodSpace, 20_480, 5002, "good-b")
 
 	rows := &multiSpaceRows{
+		st:      st,
 		calls:   make(map[string]int),
 		errBySp: map[string]error{badSpace: errors.New("indeterminate space state")},
 		files: map[string]map[string]bool{
@@ -634,7 +673,8 @@ func TestSweep_CanceledContextDuringSpaceFilesFailsClosed(t *testing.T) {
 	// returning (files, nil), rowsCache must return (nil, ctx.Err()) and never (nil, nil).
 	cancelCtx, cancelDirect := context.WithCancel(context.Background())
 	directRows := &fakeRows{
-		m: map[string]rowFact{"live-ref": {durable: false, exists: true}},
+		st: st,
+		m:  map[string]rowFact{"live-ref": {durable: false, exists: true}},
 		onSpaceFiles: func() {
 			cancelDirect()
 		},
@@ -648,6 +688,7 @@ func TestSweep_CanceledContextDuringSpaceFilesFailsClosed(t *testing.T) {
 	// ctx.Err() without treating space 2 as empty or deleting/pruning space 2's CAR.
 	ctx, cancel := context.WithCancel(context.Background())
 	rows := &multiSpaceRows{
+		st:    st,
 		calls: make(map[string]int),
 		files: map[string]map[string]bool{
 			firstSpace:  {},

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
 )
@@ -509,6 +510,38 @@ func (j *syncJob) finish(it *syncItem) {
 	close(it.done)
 }
 
+// settleItem settles a resolved tree. For local/changed trees (!fetched), it
+// drains every peer coalesced onto it — including peers arriving while
+// SyncWithPeer runs — and atomically finishes the item under j.mu so no
+// coalesced round wakes without being pinged.
+func (j *syncJob) settleItem(passCtx context.Context, it *syncItem, tree objecttree.ObjectTree, fetched bool) {
+	if fetched {
+		j.mu.Lock()
+		p := it.peer
+		j.mu.Unlock()
+		j.t.synced(passCtx, p, nil, it.id, tree, true)
+		return
+	}
+	pinged := 0
+	for {
+		j.mu.Lock()
+		if pinged >= len(it.peers) || passCtx.Err() != nil {
+			if !it.finished {
+				it.finished = true
+				delete(j.items, it.id)
+				close(it.done)
+			}
+			j.mu.Unlock()
+			return
+		}
+		p := it.peer
+		batch := slices.Clone(it.peers[pinged:])
+		pinged = len(it.peers)
+		j.mu.Unlock()
+		j.t.synced(passCtx, p, batch, it.id, tree, false)
+	}
+}
+
 // handle syncs one tree in one step, the way a round did on its own:
 // fetched when missing, loaded and pinged otherwise.
 func (j *syncJob) handle(passCtx context.Context, it *syncItem, ps *passState) {
@@ -530,7 +563,7 @@ func (j *syncJob) handle(passCtx context.Context, it *syncItem, ps *passState) {
 	if res.storeClosed != nil {
 		ps.noteClosed(res.storeClosed)
 	} else if res.tree != nil {
-		j.t.synced(passCtx, snap.peer, snap.peers, it.id, res.tree, res.fetched)
+		j.settleItem(passCtx, it, res.tree, res.fetched)
 	}
 	j.finish(it)
 }
@@ -604,8 +637,9 @@ func (j *syncJob) materialize(passCtx context.Context, it *syncItem, release boo
 		return
 	}
 	t.recovered(snap.peer.Id(), it.id)
-	t.synced(passCtx, snap.peer, snap.peers, it.id, tree, !snap.local)
-	if release && !snap.local {
+	fetched := !snap.local
+	j.settleItem(passCtx, it, tree, fetched)
+	if release && fetched {
 		t.registry.ReleaseTree(t.spaceId, it.id)
 	}
 	j.finish(it)

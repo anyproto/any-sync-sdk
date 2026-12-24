@@ -161,7 +161,10 @@ func (s *Service) childTarget(ctx context.Context, op, spaceId string) (rec tech
 	if spaceId == s.tsp.SpaceId() {
 		return rec, false, notChild
 	}
-	rec, held = s.tsp.Get(ctx, spaceId)
+	rec, held, err = s.tsp.Lookup(ctx, spaceId)
+	if err != nil {
+		return rec, false, fmt.Errorf("spaceimpl: %s: space %q: read row: %w", op, spaceId, err)
+	}
 	if held && rec.Type != "" && !IsChild(rec) {
 		return rec, held, notChild
 	}

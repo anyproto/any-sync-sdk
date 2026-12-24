@@ -14,6 +14,7 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
 	"github.com/anyproto/any-sync-sdk/internal/files/broker"
+	"github.com/anyproto/any-sync-sdk/internal/files/gc"
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/files/upload"
@@ -164,23 +165,31 @@ func (s *Service) OnFileJobChange(job status.Job, _ bool) {
 	s.fileStatusSubs.dispatch(job.SpaceId, st)
 }
 
-// SpaceFiles is the gc.RowResolver bulk surface: fileId → durable for
-// every live file row of the space, one pass over its payloads
-// objects. An unloadable space, unresolved tree, read failure, or active
-// apply gap is an error so GC retains cached files conservatively.
-func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]bool, error) {
-	impl, err := s.implFor(ctx, spaceId)
+// SpaceFiles is the gc.RowResolver bulk surface: live file rows of the
+// space grouped by rootCid, one pass over its payloads objects. An
+// unloadable space, unresolved tree, read failure, or active apply gap
+// is an error so GC retains cached files conservatively.
+func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]gc.RootRows, error) {
+	impl, err := s.localImplFor(ctx, spaceId)
 	if err != nil {
 		return nil, err
 	}
 	return spaceFilesFromImpl(ctx, impl)
 }
 
+func (s *Service) localImplFor(ctx context.Context, spaceId string) (*spaceImpl, error) {
+	isTech := s.tsp != nil && spaceId == s.tsp.SpaceId()
+	if s.app != nil && !isTech && !s.app.SpaceExists(spaceId) {
+		return nil, fmt.Errorf("files: space %s is not stored on this device", spaceId)
+	}
+	return s.implFor(ctx, spaceId)
+}
+
 // ResolveIntent is the gc.RowResolver heal hook: the live rows of
 // ownerId whose rootCid is root (the attach crash window left them
 // without their CAR ref).
 func (s *Service) ResolveIntent(ctx context.Context, spaceId, ownerId string, root cid.Cid) ([]string, error) {
-	impl, err := s.implFor(ctx, spaceId)
+	impl, err := s.localImplFor(ctx, spaceId)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +252,7 @@ func (s *spaceImpl) fileStatus(ctx context.Context, fileId string) (space.FileSt
 	return st, nil
 }
 
-func spaceFilesFromImpl(ctx context.Context, impl *spaceImpl) (map[string]bool, error) {
+func spaceFilesFromImpl(ctx context.Context, impl *spaceImpl) (map[string]gc.RootRows, error) {
 	pa := impl.PayloadsInternal()
 	insp, err := impl.store.InspectTreeIdsByChangeType(ctx, payloads.ChangeType)
 	if err != nil {
@@ -252,7 +261,7 @@ func spaceFilesFromImpl(ctx context.Context, impl *spaceImpl) (map[string]bool, 
 	if len(insp.Unresolved) > 0 {
 		return nil, fmt.Errorf("files: space %s has %d unresolved trees", impl.id, len(insp.Unresolved))
 	}
-	out := make(map[string]bool)
+	out := make(map[string]gc.RootRows)
 	for _, t := range insp.Materialized {
 		rows, err := pa.listRowsIn(ctx, t.TreeId)
 		if err != nil {
@@ -266,7 +275,13 @@ func spaceFilesFromImpl(ctx context.Context, impl *spaceImpl) (map[string]bool, 
 			return nil, fmt.Errorf("files: space %s payloads tree %s has an unapplied change gap", impl.id, t.TreeId)
 		}
 		for _, row := range rows {
-			out[row.Id] = row.NetworkSign != ""
+			if row.Inline() || row.RootCid == "" {
+				continue
+			}
+			r, ok := out[row.RootCid]
+			r.FileIds = append(r.FileIds, row.Id)
+			r.Durable = (r.Durable || !ok) && row.NetworkSign != ""
+			out[row.RootCid] = r
 		}
 	}
 	return out, nil

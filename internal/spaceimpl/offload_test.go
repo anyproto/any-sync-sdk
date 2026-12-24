@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
+	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
@@ -596,4 +597,35 @@ func TestOffloadSpaceAndEvict_RejectMalformedSpaceIds(t *testing.T) {
 		require.ErrorIs(t, s.OffloadSpace(ctx, bad), space.ErrBadSpaceId, "OffloadSpace(%q)", bad)
 		require.ErrorIs(t, s.Evict(ctx, bad), space.ErrBadSpaceId, "Evict(%q)", bad)
 	}
+}
+
+func TestOffloadSpaceStorage_SkipsDeleteSpaceWhenRemoveSpaceFails(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	db, err := anystore.Open(ctx, filepath.Join(dir, "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	qdb, err := anystore.Open(ctx, filepath.Join(dir, "closed-queue.db"), nil)
+	require.NoError(t, err)
+	q, err := status.NewQueue(ctx, qdb, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(q.Close)
+	require.NoError(t, qdb.Close()) // force RemoveSpace ListSpace error
+
+	fstore, err := filestore.New(ctx, filepath.Join(dir, "files"), db)
+	require.NoError(t, err)
+
+	const spId = "spaceA.1"
+	require.NoError(t, fstore.SetKV(ctx, filestore.FileIndexKey(spId, "f1"), "obj1"))
+
+	s := &Service{db: db, fqueue: q, fstore: fstore}
+	err = s.offloadSpaceStorage(ctx, spId)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "drop file jobs")
+
+	val, ok, gerr := fstore.GetKV(ctx, filestore.FileIndexKey(spId, "f1"))
+	require.NoError(t, gerr)
+	assert.True(t, ok, "fstore.DeleteSpace must not run when fqueue.RemoveSpace fails")
+	assert.Equal(t, "obj1", val)
 }

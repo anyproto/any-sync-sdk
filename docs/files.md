@@ -117,11 +117,12 @@ any reason (the owner was deleted during the upload, the space key is
 unavailable, the context ended), no row references the new CAR, so it
 and its marker are dropped; a bound upload drops only its marker, the
 CAR being the donor's. A failure in the write itself keeps both for the
-sweep. For a root no live row references, the sweep keeps the CAR while
-any marker remains and re-links every row of each marking owner that
-holds the root; when no marking owner has such a row (its owner was
-deleted since, or the crash preceded the row), the markers and the CAR
-go.
+sweep. When a root still carries a marker past the grace window — whether
+or not a live row already references the root — the sweep re-links and
+re-queues every row of each marking owner that holds the root, then clears
+the markers; when no marking owner has such a row (its owner was deleted
+since, or the crash preceded the row) and no other live row references the
+root, the orphaned CAR is deleted as well.
 
 ## Background work
 

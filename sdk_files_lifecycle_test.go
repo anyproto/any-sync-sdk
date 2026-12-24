@@ -330,3 +330,21 @@ func TestSDK_DeletedSpaceFilesGoAtStart(t *testing.T) {
 	_, err = sdk.FreeUpFileCache(ctx, 1<<30)
 	require.NoError(t, err, "row-only orphan for deleted space must be swept at startup")
 }
+
+func TestSDK_AdvertiseFnFailsClosedOnLookupError(t *testing.T) {
+	dataDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sdk, err := Open(ctx, offlineConfig(t, dataDir), wmProvider(t, dataDir))
+	require.NoError(t, err)
+
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Adv"})
+	require.NoError(t, err)
+	assert.False(t, shouldAdvertiseSpace(sdk.tsp, sdk.tsp.SpaceId()))
+	assert.True(t, shouldAdvertiseSpace(sdk.tsp, sp.Id()))
+	assert.True(t, shouldAdvertiseSpace(sdk.tsp, "unknown-space.1"))
+
+	// Once techspace closes, Lookup fails and advertising must fail closed.
+	require.NoError(t, sdk.Close())
+	assert.False(t, shouldAdvertiseSpace(sdk.tsp, sp.Id()))
+}

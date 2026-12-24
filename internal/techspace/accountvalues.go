@@ -14,6 +14,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 
 	"github.com/anyproto/any-sync-sdk/internal/accountvalues"
 	"github.com/anyproto/any-sync-sdk/internal/anyencx"
@@ -180,12 +181,37 @@ func (s *Service) DeleteAccountValuesForObject(ctx context.Context, targetSpaceI
 // any-sync forbids deleting derived trees, because delete and re-derive
 // give the same id a fresh history. The call is best-effort.
 func (s *Service) DropAccountValues(ctx context.Context, targetSpaceId string) error {
-	obj, err := s.AccountValuesObject(ctx, targetSpaceId)
+	if !s.open.Load() {
+		return errors.New("techspace: service not open")
+	}
+	if targetSpaceId == "" {
+		return errors.New("techspace: targetSpaceId required")
+	}
+	s.avMu.Lock()
+	id, cached := s.avIds[targetSpaceId]
+	s.avMu.Unlock()
+	if !cached {
+		var err error
+		id, err = s.store.DeriveId(ctx, spaceobjects.DeriveOpts{
+			ChangePayload: []byte(accountvalues.DeriveSeed(targetSpaceId)),
+		})
+		if err != nil {
+			return fmt.Errorf("techspace: derive account-values carrier id for %s: %w", targetSpaceId, err)
+		}
+	}
+	entry, err := s.store.TreeEntry(ctx, id)
 	if err != nil {
 		return err
 	}
-	if err := s.store.DeleteTree(ctx, obj.Id()); err != nil {
-		return err
+	if entry.Present && !entry.Deleted {
+		if err := s.store.DeleteTree(ctx, id); err != nil {
+			if !errors.Is(err, treestorage.ErrUnknownTreeId) {
+				return err
+			}
+			if merr := s.store.MarkTreeDeleted(ctx, id); merr != nil {
+				return merr
+			}
+		}
 	}
 	s.avMu.Lock()
 	delete(s.avIds, targetSpaceId)

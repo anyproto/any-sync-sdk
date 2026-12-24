@@ -37,21 +37,56 @@ type PayloadsInspector interface {
 	InspectObjects(ctx context.Context) (PayloadsInspection, error)
 }
 
-// PayloadsInspection is the result of PayloadsInspector.InspectObjects.
+// PayloadsInspection is the result of PayloadsInspector.InspectObjects: an
+// ordered two-step snapshot. Storage state (MaxLastAddSeq and each tree's
+// Heads, LastAddSeq and MaxStoredAddSeq) is read in one transaction;
+// projection state (Generation, MaxApplySeq and each tree's MaxAddSeq, flags
+// and Health) is read in a second one that starts after the first ends. A
+// change is stored before it is projected, so a tree that reports Complete
+// has every change stored at the first step projected; a concurrent write can
+// only make a tree report incomplete.
 type PayloadsInspection struct {
 	Materialized []PayloadsTreeInfo
 	Unresolved   []string
+	// Generation is the store's rebuild epoch; MaxApplySeq compares only
+	// within one Generation.
+	Generation string
+	// MaxApplySeq is the space's highest committed apply sequence.
+	MaxApplySeq uint64
+	// MaxLastAddSeq is the highest LastAddSeq across the space's head entries.
+	MaxLastAddSeq uint64
 }
 
 // PayloadsTreeInfo describes one materialized payloads tree and its local
 // replay-watermark state.
 type PayloadsTreeInfo struct {
-	Heads            []string
-	TreeId           string
-	LastAddSeq       uint64
-	MaxAddSeq        uint64
+	Heads  []string
+	TreeId string
+	// Health carries the tree's unsatisfied upgrade marks and parked changes.
+	Health ObjectHealth
+	// LastAddSeq is the add sequence of the tree's last storage write. A
+	// redelivery of known changes moves it without storing a change.
+	LastAddSeq uint64
+	// MaxAddSeq is the add sequence the projection has replayed up to.
+	MaxAddSeq uint64
+	// MaxStoredAddSeq is the highest add sequence among the tree's stored,
+	// attached, non-root changes; 0 for a root-only tree.
+	MaxStoredAddSeq  uint64
 	ReindexPending   bool
 	ReplayWindowOpen bool
+	// Stale reports that the projection was built by handler, format or
+	// protocol versions other than the running ones and awaits a rebuild.
+	Stale bool
+}
+
+// Complete reports that every stored change of the tree is projected.
+func (t PayloadsTreeInfo) Complete() bool {
+	return t.MaxAddSeq >= t.MaxStoredAddSeq &&
+		!t.ReindexPending &&
+		!t.ReplayWindowOpen &&
+		!t.Stale &&
+		t.Health.ParkedCount == 0 &&
+		!t.Health.NeedsClientUpgrade()
 }
 
 // PayloadRow is the cleartext (broker) view of one payloads record —

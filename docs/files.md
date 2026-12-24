@@ -277,3 +277,24 @@ the space key, such as the filenode-v2 broker running headless with
 selective sync: `ListObjects` returns payloads objects classified by their
 signed root change type, `ListRows` returns one object's rows with the
 sealed secrets withheld.
+
+The view also implements `PayloadsInspector`, the completeness check for a
+reader that indexes every payloads object. `InspectObjects` lists the
+materialized payloads trees with their watermarks, and in `Unresolved` the
+head entries it cannot prove to be another tree type. It is an ordered
+two-step snapshot:
+
+1. One any-sync storage transaction reads `MaxLastAddSeq`, the head entries
+   and each tree's `MaxStoredAddSeq`: the highest add sequence among its
+   stored, attached, non-root changes, 0 for a root-only tree.
+2. One SDK-db transaction, opened after the first ends, reads `Generation`,
+   `MaxApplySeq` and each tree's `MaxAddSeq`, `ReindexPending`,
+   `ReplayWindowOpen`, `Stale` and `Health`.
+
+Storage commits a change before the SDK projects it, so
+`PayloadsTreeInfo.Complete()` proves that every change stored at step 1 is
+in the rows: `MaxAddSeq >= MaxStoredAddSeq` with no pending rebuild, open
+replay window, stale handler version, parked change or unsatisfied upgrade
+mark. A concurrent write can only make a tree report incomplete. `LastAddSeq`
+also moves when known changes are redelivered, so it is not the bound to
+compare `MaxAddSeq` with.

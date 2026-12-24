@@ -862,20 +862,29 @@ func StaleObjects(ctx context.Context, coll anystore.Collection, spaceId string,
 	})
 }
 
-// StaleObjectsWithSpec lists objects in spaceId needing rebuild from hv mismatch, repaired uv marks, or interrupted rebuild state.
-func StaleObjectsWithSpec(ctx context.Context, coll anystore.Collection, spaceId string, spec StaleSpec) (out []string, err error) {
+// IsMetaRowStale reports whether row's materialized rows were built by handler, format or protocol versions other than spec's.
+func IsMetaRowStale(row MetaRow, spec StaleSpec) bool {
 	protoVer := spec.ProtoVersion
 	if protoVer <= 0 {
 		protoVer = SupportedProtoVersion
 	}
+	return len(StaleUpgradeMarks(row.UpgradeVersions, protoVer, spec.FormatVersions)) > 0 ||
+		len(staleDatasets(row.HandlerVersions, spec.HandlerVersions)) > 0
+}
+
+// StaleObjectsWithSpec lists objects in spaceId needing rebuild from hv mismatch, repaired uv marks, or interrupted rebuild state.
+func StaleObjectsWithSpec(ctx context.Context, coll anystore.Collection, spaceId string, spec StaleSpec) (out []string, err error) {
 	filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
 	iter, err := coll.Find(filter).Iter(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("crdt: stale-objects iter: %w", err)
 	}
 	defer iter.Close()
-	stored := make(map[string]int, 8)
-	storedUV := make(map[string]int, 4)
+	// One row's version maps, reused across the scan.
+	versions := MetaRow{
+		HandlerVersions: make(map[string]int, 8),
+		UpgradeVersions: make(map[string]int, 4),
+	}
 	for iter.Next() {
 		doc, derr := iter.Doc()
 		if derr != nil {
@@ -889,21 +898,11 @@ func StaleObjectsWithSpec(ctx context.Context, coll anystore.Collection, spaceId
 			out = append(out, v.GetString(IdField))
 			continue
 		}
-		if uv := v.Get(metaUpgradeVersionsKey); uv != nil && uv.Type() == anyenc.TypeObject {
-			clear(storedUV)
-			decodeHandlerVersionsInto(uv, storedUV)
-			if len(StaleUpgradeMarks(storedUV, protoVer, spec.FormatVersions)) > 0 {
-				out = append(out, v.GetString(IdField))
-				continue
-			}
-		}
-		hv := v.Get(metaHandlerVersionsKey)
-		if hv == nil || hv.Type() != anyenc.TypeObject {
-			continue
-		}
-		clear(stored)
-		decodeHandlerVersionsInto(hv, stored)
-		if len(staleDatasets(stored, spec.HandlerVersions)) > 0 {
+		clear(versions.HandlerVersions)
+		clear(versions.UpgradeVersions)
+		decodeHandlerVersionsInto(v.Get(metaHandlerVersionsKey), versions.HandlerVersions)
+		decodeHandlerVersionsInto(v.Get(metaUpgradeVersionsKey), versions.UpgradeVersions)
+		if IsMetaRowStale(versions, spec) {
 			out = append(out, v.GetString(IdField))
 		}
 	}

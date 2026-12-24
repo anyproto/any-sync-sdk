@@ -1232,7 +1232,8 @@ func (o *Object) ColdRestore(ctx context.Context) error {
 //
 // Skips the root change (objectId == change.Id) — it carries no CRDT
 // payload, just the tree header. Non-CRDT data types (e.g. settings
-// changes injected by any-sync itself) decode-fail and skip silently.
+// changes injected by any-sync itself) and empty payloads decode-fail
+// and skip silently: no op is applied and the cursor moves past them.
 //
 // Uses tree.IterateAfterAddSeq so any-sync handles ReadKeyId-based
 // decryption for us — going through the bare storage and reading
@@ -1271,9 +1272,11 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 
 	convert := func(ch *objecttree.Change, decrypted []byte) (any, error) {
 		// root has no CRDT payload by construction.
-		if ch.Id == rootId || len(decrypted) == 0 {
+		if ch.Id == rootId {
 			return nil, nil
 		}
+		// An empty payload stays an item: it decodes to no change, and
+		// skipping it moves the cursor past its add-seq.
 		// any-sync reuses `decrypted` across iterations.
 		return &replayItem{raw: slices.Clone(decrypted)}, nil
 	}

@@ -240,6 +240,9 @@ func TestSyncRoundReportsWhatTheDiffNamed(t *testing.T) {
 		c := newSyncRoundCollector(space.SyncQuorumOne)
 		require.NoError(t, ts.SyncAll(withSyncRound(ctx, c), fakePeer{id: "n1"}, nil, nil))
 		assert.ErrorIs(t, c.peers["n1"].err, context.Canceled)
+		stats := ts.Stats()
+		require.Len(t, stats, 1)
+		assert.Equal(t, context.Canceled.Error(), stats[0].LastErr)
 	})
 }
 
@@ -299,8 +302,9 @@ func TestSyncRoundCutShortByAClosingJob(t *testing.T) {
 
 // Only a compared round that ran to its end with an empty diff marks the
 // trees of the space's sync status synced: the status outlives the
-// runtime, so a round cut short by a closing job leaves it alone.
-func TestClosingRoundLeavesTheSyncStatus(t *testing.T) {
+// runtime, so a round cut short by a closing job or by the end of its
+// context leaves it alone.
+func TestCutShortRoundLeavesTheSyncStatus(t *testing.T) {
 	reg := &scriptedRegistry{}
 	svc := syncstatus.NewService()
 	svc.SetNodeIdsFn(func(string) []string { return []string{"n1"} })
@@ -314,7 +318,16 @@ func TestClosingRoundLeavesTheSyncStatus(t *testing.T) {
 	reg.onGet = func(context.Context, string) { ts.job.abort() }
 	require.NoError(t, ts.SyncAll(context.Background(), fakePeer{id: "n1"}, nil, nil))
 	require.Equal(t, []string{"parked"}, reg.got())
-	assert.Equal(t, 1, tracker.PendingCount(), "the cut-short round swept the status")
+	assert.Equal(t, 1, tracker.PendingCount(), "the round of a closing job swept the status")
+
+	ts = a.buildTreeSyncerForSpace("space1")
+	ts.parked.trees["parked"] = parkedTree{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg.onGet = func(context.Context, string) { cancel() }
+	require.NoError(t, ts.SyncAll(ctx, fakePeer{id: "n1"}, nil, nil))
+	require.Equal(t, []string{"parked", "parked"}, reg.got())
+	assert.Equal(t, 1, tracker.PendingCount(), "the round of an ended context swept the status")
 
 	reg.onGet = nil
 	ts = a.buildTreeSyncerForSpace("space1")

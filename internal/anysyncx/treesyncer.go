@@ -378,19 +378,21 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 	defer func() {
 		t.syncing.Add(-held)
 		// A job that closes under the round ends the round's wait or its
-		// inline pass early, without an error.
+		// inline pass early, without an error; the end of the round's
+		// context does so to the inline pass.
 		var closing error
 		if t.job.isClosed() {
 			closing = ErrSpaceClosing
 		}
+		roundErr := cmp.Or(err, closing, ctx.Err())
 		if coll != nil {
-			res := peerRound{peerId: p.Id(), err: cmp.Or(err, closing, ctx.Err()), compared: spec.compared}
+			res := peerRound{peerId: p.Id(), err: roundErr, compared: spec.compared}
 			res.unsettled = len(named) + spec.withheld - settled
 			coll.record(res)
 		}
 		t.record(PeerRoundOutcome{
 			StartedAt:   startedAt,
-			Err:         cmp.Or(err, closing),
+			Err:         roundErr,
 			PeerId:      p.Id(),
 			Round:       spec.round,
 			New:         len(spec.missing),

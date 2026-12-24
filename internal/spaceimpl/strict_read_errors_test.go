@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/files/gc"
 	"github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/payloads"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
@@ -203,7 +204,10 @@ func TestPayloads_InspectFindRowAndSpaceFilesStrictErrors(t *testing.T) {
 	// spaceFilesFromImpl succeeds on healthy space and reports the registered row.
 	files, err := spaceFilesFromImpl(ctx, s)
 	require.NoError(t, err)
-	assert.Equal(t, map[string]bool{fileId: false}, files)
+	require.Len(t, files, 1)
+	for _, r := range files {
+		assert.Equal(t, gc.RootRows{FileIds: []string{fileId}}, r)
+	}
 
 	// spaceFilesFromImpl returns an indeterminate error when an object apply gap is present.
 	gaps := spaceobjects.NewGapSet()
@@ -310,4 +314,54 @@ func TestAggregateAndPayloads_ReopenClosedHandleAndKVFallback(t *testing.T) {
 	gotRow, err = pa.FindRow(ctx, fileId)
 	require.NoError(t, err, "findRow must fall through KV cache error to strict scan")
 	assert.Equal(t, fileId, gotRow.Id)
+}
+
+func TestSpaceFilesFromImpl_InlineAndMultiRowDurability(t *testing.T) {
+	ctx := context.Background()
+	s, ownerId := newOfflineSpace(t)
+	s.parent = &Service{}
+	pa := s.PayloadsInternal()
+
+	// Inline row has no RootCid and must be excluded from SpaceFiles.
+	_, _, err := pa.RegisterFile(ctx, ownerId, RegisterFileOpts{
+		Size: 4,
+		Enc:  payloads.EncPayload{Name: "inline.txt", Inline: []byte("tiny")},
+	})
+	require.NoError(t, err)
+
+	const sharedRoot = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+	f1, _, err := pa.RegisterFile(ctx, ownerId, RegisterFileOpts{
+		RootCid:     sharedRoot,
+		Size:        128,
+		NetworkSign: "sig-1",
+		Enc:         payloads.EncPayload{Name: "a.bin"},
+	})
+	require.NoError(t, err)
+	f2, _, err := pa.RegisterFile(ctx, ownerId, RegisterFileOpts{
+		RootCid:     sharedRoot,
+		Size:        128,
+		NetworkSign: "sig-2",
+		Enc:         payloads.EncPayload{Name: "b.bin"},
+	})
+	require.NoError(t, err)
+
+	files, err := spaceFilesFromImpl(ctx, s)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	assert.True(t, files[sharedRoot].Durable)
+	assert.ElementsMatch(t, []string{f1, f2}, files[sharedRoot].FileIds)
+
+	// One unsigned row sharing the same rootCid makes the root non-durable.
+	f3, _, err := pa.RegisterFile(ctx, ownerId, RegisterFileOpts{
+		RootCid: sharedRoot,
+		Size:    128,
+		Enc:     payloads.EncPayload{Name: "c.bin"},
+	})
+	require.NoError(t, err)
+
+	files, err = spaceFilesFromImpl(ctx, s)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	assert.False(t, files[sharedRoot].Durable)
+	assert.ElementsMatch(t, []string{f1, f2, f3}, files[sharedRoot].FileIds)
 }

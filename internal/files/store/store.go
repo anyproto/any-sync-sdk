@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -76,16 +78,43 @@ var (
 	// failed verification). The fetch path resolves it and calls
 	// Handle.WriteBlock.
 	ErrBlockMissing = errors.New("filestore: block missing")
+	// ErrSpaceDeleted — the space carries a deletion tombstone and cannot
+	// accept new files.
+	ErrSpaceDeleted = errors.New("filestore: space is deleted")
 )
+
+// Unreferenced names a stored file that DeleteUnreferenced may remove.
+type Unreferenced struct {
+	SpaceId string
+	Root    cid.Cid
+	// DeadRefs are refs already known to have no live row; any other ref keeps
+	// the file.
+	DeadRefs []string
+	// IdleBefore keeps a file accessed at or after it when non-zero.
+	IdleBefore time.Time
+}
+
+// OffloadCond describes the state a stored file must still match for OffloadIf
+// to drop its local bytes.
+type OffloadCond struct {
+	SpaceId          string
+	Root             cid.Cid
+	SeenRefs         []string
+	SeenIntents      []Intent
+	NotAccessedAfter time.Time
+	ExpectedState    string
+}
 
 // Store is the local payload store. Safe for concurrent use.
 type Store struct {
-	root  string
-	db    anystore.DB
-	files anystore.Collection
-	dedup anystore.Collection
-	kv    anystore.Collection
-	rows  *rowRegistry
+	root           string
+	db             anystore.DB
+	files          anystore.Collection
+	dedup          anystore.Collection
+	kv             anystore.Collection
+	rows           *rowRegistry
+	deletedMu      sync.RWMutex
+	isSpaceDeleted func(ctx context.Context, spaceId string) bool
 }
 
 // New opens (creating if needed) the store rooted at rootDir with
@@ -352,6 +381,158 @@ func (s *Store) Delete(ctx context.Context, spaceId string, root cid.Cid) error 
 	})
 }
 
+// DeleteUnreferenced removes the file and its row unless a ref outside
+// DeadRefs, an attach intent, or an access at or after IdleBefore holds it.
+// Checks and deletion share one write transaction under the row lock.
+func (s *Store) DeleteUnreferenced(ctx context.Context, u Unreferenced) (freed int64, err error) {
+	id := rowId(u.SpaceId, u.Root)
+	err = s.withRow(id, func(rs *rowState) error {
+		tx, err := s.db.WriteTx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		txCtx := tx.Context()
+		info, err := s.Info(txCtx, u.SpaceId, u.Root)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if (!u.IdleBefore.IsZero() && !info.LastAccess.Before(u.IdleBefore)) ||
+			slices.ContainsFunc(info.Refs, func(ref string) bool {
+				return !slices.Contains(u.DeadRefs, ref)
+			}) {
+			return nil
+		}
+		intents, err := s.Intents(txCtx, u.SpaceId, u.Root)
+		if err != nil || len(intents) > 0 {
+			return err
+		}
+		if err = removeCar(s.carPath(u.SpaceId, u.Root)); err != nil {
+			return err
+		}
+		if err = s.files.DeleteId(txCtx, id); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		rs.state, rs.have, rs.loaded = stateGone, nil, true
+		if info.State == StateComplete || info.State == StatePartial {
+			freed = info.Size
+		}
+		return nil
+	})
+	return freed, err
+}
+
+// OffloadIf drops local bytes and flips the row to StateOffload when the row
+// still holds bytes, matches ExpectedState (when non-empty), was not accessed
+// after NotAccessedAfter (when non-zero), and carries no ref outside SeenRefs
+// and no attach intent outside SeenIntents. Checks and update share one write
+// transaction under the row lock.
+func (s *Store) OffloadIf(ctx context.Context, c OffloadCond) (freed int64, err error) {
+	id := rowId(c.SpaceId, c.Root)
+	err = s.withRow(id, func(rs *rowState) error {
+		tx, err := s.db.WriteTx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		txCtx := tx.Context()
+		info, err := s.Info(txCtx, c.SpaceId, c.Root)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.State != StateComplete && info.State != StatePartial {
+			return nil
+		}
+		if c.ExpectedState != "" && info.State != c.ExpectedState {
+			return nil
+		}
+		if (!c.NotAccessedAfter.IsZero() && info.LastAccess.After(c.NotAccessedAfter)) ||
+			slices.ContainsFunc(info.Refs, func(ref string) bool {
+				return !slices.Contains(c.SeenRefs, ref)
+			}) {
+			return nil
+		}
+		intents, err := s.Intents(txCtx, c.SpaceId, c.Root)
+		if err != nil || slices.ContainsFunc(intents, func(in Intent) bool {
+			return !slices.Contains(c.SeenIntents, in)
+		}) {
+			return err
+		}
+		if err = removeCar(s.carPath(c.SpaceId, c.Root)); err != nil {
+			return err
+		}
+		if err = s.updateExisting(txCtx, id, func(a *anyenc.Arena, v *anyenc.Value) {
+			v.Set(fieldState, a.NewString(StateOffload))
+			v.Del(fieldHave)
+		}); err != nil {
+			return err
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		rs.state, rs.have, rs.loaded = StateOffload, nil, true
+		freed = info.Size
+		return nil
+	})
+	return freed, err
+}
+
+// SetSpaceDeletedFn wires a positive-tombstone check used by Build.Finalize
+// and CreateSparse to refuse new files for deleted spaces without blocking
+// foreign avatar spaces.
+func (s *Store) SetSpaceDeletedFn(fn func(ctx context.Context, spaceId string) bool) {
+	s.deletedMu.Lock()
+	s.isSpaceDeleted = fn
+	s.deletedMu.Unlock()
+}
+
+func (s *Store) spaceDeleted(ctx context.Context, spaceId string) bool {
+	s.deletedMu.RLock()
+	fn := s.isSpaceDeleted
+	s.deletedMu.RUnlock()
+	return fn != nil && fn(ctx, spaceId)
+}
+
+func (s *Store) refuseWrite(ctx context.Context, spaceId string) error {
+	if s.spaceDeleted(ctx, spaceId) {
+		return ErrSpaceDeleted
+	}
+	return ctx.Err()
+}
+
+// HasSpaceDir reports whether spaceId has a files directory on disk.
+func (s *Store) HasSpaceDir(spaceId string) bool {
+	_, err := os.Stat(filepath.Join(s.root, spaceId))
+	return err == nil
+}
+
+// HasSpaceData reports whether spaceId has either a files directory on disk
+// or any metadata row in files_local.
+func (s *Store) HasSpaceData(ctx context.Context, spaceId string) (bool, error) {
+	if s.HasSpaceDir(spaceId) {
+		return true, nil
+	}
+	filter := query.Key{Path: []string{fieldSpaceId}, Filter: query.NewComp(query.CompOpEq, spaceId)}
+	iter, err := s.files.Find(filter).Limit(1).Iter(ctx)
+	if err != nil {
+		return false, err
+	}
+	has := iter.Next()
+	if err = errors.Join(iter.Err(), iter.Close()); err != nil {
+		return false, err
+	}
+	return has, nil
+}
+
 // DeleteSpace drops every row and the whole per-space directory.
 func (s *Store) DeleteSpace(ctx context.Context, spaceId string) error {
 	for _, coll := range []anystore.Collection{s.files, s.dedup} {
@@ -573,6 +754,46 @@ func (s *Store) Intents(ctx context.Context, spaceId string, root cid.Cid) ([]In
 		if key == bare || strings.HasPrefix(key, under) {
 			out = append(out, Intent{Key: key, OwnerId: string(v.GetStringBytes("v"))})
 		}
+	}
+	if err = errors.Join(iter.Err(), iter.Close()); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// AllIntents lists every attach-intent marker across all spaces, grouped by
+// "<spaceId>/<rootCid>".
+func (s *Store) AllIntents(ctx context.Context) (map[string][]Intent, error) {
+	iter, err := s.kv.Find(idRange("intent/", "intent0")).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string][]Intent
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			iter.Close()
+			return nil, derr
+		}
+		v := doc.Value()
+		key := string(v.GetStringBytes(idField))
+		rest, ok := strings.CutPrefix(key, "intent/")
+		if !ok {
+			continue
+		}
+		sp, tail, ok := strings.Cut(rest, "/")
+		if !ok || sp == "" || tail == "" {
+			continue
+		}
+		rootStr, _, _ := strings.Cut(tail, "/")
+		if rootStr == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]Intent)
+		}
+		rid := sp + "/" + rootStr
+		out[rid] = append(out[rid], Intent{Key: key, OwnerId: string(v.GetStringBytes("v"))})
 	}
 	if err = errors.Join(iter.Err(), iter.Close()); err != nil {
 		return nil, err

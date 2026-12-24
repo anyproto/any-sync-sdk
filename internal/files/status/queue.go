@@ -71,8 +71,16 @@ var ErrNoFileNodes = errors.New("filestatus: no file nodes in the network")
 var ErrSpaceBlocked = errors.New("filestatus: space is offloading")
 
 // ErrWriteTxContext refuses queue mutations called inside an open any-store
-// WriteTx so q.mu and the DB writer lock maintain a strict q.mu -> WriteTx order.
+// WriteTx so q.mu and the DB writer lock maintain a strict q.mu -> WriteTx
+// order. Note that q.mu is held across sdk.db writes, so BlockSpace and
+// short-deadline queue calls wait while the DB writer is busy.
 var ErrWriteTxContext = errors.New("filestatus: context carries an open write transaction")
+
+// ErrReadTxContext refuses queue mutations called inside an open any-store
+// ReadTx so callers fail before doing work that cannot commit.
+var ErrReadTxContext = errors.New("filestatus: context carries an open read transaction")
+
+var removeSpaceDrainTimeout = 5 * time.Second
 
 // Runner executes one job. Success removes the job; ErrLimited parks
 // it on the slow cadence; ErrNoFileNodes parks it uncounted; any other
@@ -111,8 +119,15 @@ var triedJobs = query.Key{Path: []string{fieldLastErr}, Filter: query.NewComp(qu
 type claimedJob struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
+	done    chan struct{}
 	job     Job
 	wakeSeq uint64
+}
+
+type runningJob struct {
+	spaceId string
+	cancel  context.CancelFunc
+	done    chan struct{}
 }
 
 type jobTrack struct {
@@ -142,7 +157,7 @@ type Queue struct {
 
 	wakeMu          sync.Mutex
 	mu              sync.Mutex
-	running         map[string]context.CancelFunc // job id → cancel of its attempt
+	running         map[string]*runningJob // job id → active attempt
 	blocked         map[string]int
 	canWrite        func(spaceId string) bool
 	spaceWritable   map[string]bool
@@ -325,7 +340,7 @@ func (q *Queue) EnqueueDelayed(ctx context.Context, kind, spaceId, fileId string
 // upsert validates the job identity, applies mod, and notifies. Shared
 // by Enqueue / EnqueueDelayed.
 func (q *Queue) upsert(ctx context.Context, job *Job, mod query.ModifyFunc) error {
-	if err := rejectWriteTx(ctx); err != nil {
+	if err := RejectOpenTx(ctx); err != nil {
 		return err
 	}
 	if job.Kind != KindDurable && job.Kind != KindPin {
@@ -360,18 +375,18 @@ func (q *Queue) upsert(ctx context.Context, job *Job, mod query.ModifyFunc) erro
 // Remove drops a job (its work became unnecessary — e.g. the file was
 // deleted) and cancels its attempt when one is running.
 func (q *Queue) Remove(ctx context.Context, kind, spaceId, fileId string) error {
-	if err := rejectWriteTx(ctx); err != nil {
+	if err := RejectOpenTx(ctx); err != nil {
 		return err
 	}
 	job := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}
 	id := job.id()
 	q.mu.Lock()
+	if rj := q.running[id]; rj != nil {
+		rj.cancel()
+	}
 	err := q.coll.DeleteId(ctx, id)
 	delete(q.jobTracks, id)
 	q.nextJobGen++
-	if cancel := q.running[id]; cancel != nil {
-		cancel()
-	}
 	q.mu.Unlock()
 	if err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
 		return err
@@ -397,7 +412,7 @@ func (q *Queue) Get(ctx context.Context, kind, spaceId, fileId string) (Job, boo
 // KickJob makes one job due immediately (manual retry) and wakes the
 // worker. False when no such job is pending.
 func (q *Queue) KickJob(ctx context.Context, kind, spaceId, fileId string) (bool, error) {
-	if err := rejectWriteTx(ctx); err != nil {
+	if err := RejectOpenTx(ctx); err != nil {
 		return false, err
 	}
 	id := Job{Kind: kind, SpaceId: spaceId, FileId: fileId}.id()
@@ -635,10 +650,11 @@ func (q *Queue) WakePlanRequired(canWrite func(spaceId string) bool) {
 	}
 }
 
-// RemoveSpace drops every pending job of a space (space deletion —
-// nothing left to drive).
+// RemoveSpace drops every pending job of a space, cancels every running
+// attempt for it (including jobs already removed from the queue), and waits
+// for those workers to exit up to a bounded timeout.
 func (q *Queue) RemoveSpace(ctx context.Context, spaceId string) error {
-	if err := rejectWriteTx(ctx); err != nil {
+	if err := RejectOpenTx(ctx); err != nil {
 		return err
 	}
 	jobs, err := q.ListSpace(ctx, spaceId)
@@ -650,13 +666,32 @@ func (q *Queue) RemoveSpace(ctx context.Context, spaceId string) error {
 			return err
 		}
 	}
+	var wait []chan struct{}
 	q.mu.Lock()
+	for _, rj := range q.running {
+		if rj.spaceId == spaceId {
+			rj.cancel()
+			wait = append(wait, rj.done)
+		}
+	}
 	delete(q.spaceWritable, spaceId)
 	if q.spaceClaims[spaceId] == 0 {
 		delete(q.spaceWakeSeq, spaceId)
 		delete(q.spaceGen, spaceId)
 	}
 	q.mu.Unlock()
+	if len(wait) == 0 {
+		return nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, removeSpaceDrainTimeout)
+	defer cancel()
+	for _, done := range wait {
+		select {
+		case <-done:
+		case <-waitCtx.Done():
+			return waitCtx.Err()
+		}
+	}
 	return nil
 }
 
@@ -736,6 +771,7 @@ func (q *Queue) dispatchDue() {
 				}
 			}
 			q.mu.Unlock()
+			close(claimed.done)
 			<-q.slots
 			q.Kick()
 		}()
@@ -760,7 +796,8 @@ func (q *Queue) claimNextDue() (claimedJob, bool) {
 		return claimedJob{}, false
 	}
 	ctx, cancel := context.WithTimeout(q.ctx, jobTimeout(job.Kind))
-	q.running[job.id()] = cancel
+	done := make(chan struct{})
+	q.running[job.id()] = &runningJob{spaceId: job.SpaceId, cancel: cancel, done: done}
 	q.lastKind = job.Kind
 	var wakeSeq uint64
 	if job.Kind == KindDurable {
@@ -774,7 +811,7 @@ func (q *Queue) claimNextDue() (claimedJob, bool) {
 		wakeSeq = q.spaceWakeSeq[job.SpaceId]
 		q.spaceWakeSeq[job.SpaceId] = wakeSeq
 	}
-	return claimedJob{ctx: ctx, cancel: cancel, job: job, wakeSeq: wakeSeq}, true
+	return claimedJob{ctx: ctx, cancel: cancel, done: done, job: job, wakeSeq: wakeSeq}, true
 }
 
 func (q *Queue) pickDueLocked() (Job, bool) {
@@ -978,7 +1015,7 @@ func NewQueue(ctx context.Context, db anystore.DB, runner Runner, onChange OnCha
 		onChange:      onChange,
 		kick:          make(chan struct{}, 1),
 		slots:         make(chan struct{}, workers),
-		running:       map[string]context.CancelFunc{},
+		running:       map[string]*runningJob{},
 		blocked:       map[string]int{},
 		spaceWritable: map[string]bool{},
 		spaceGen:      map[string]uint64{},
@@ -1022,11 +1059,14 @@ func jobTimeout(kind string) time.Duration {
 	return pinTimeout
 }
 
-func rejectWriteTx(ctx context.Context) error {
-	if tx, ok := anystore.TxFromContext(ctx); ok {
-		if _, isWrite := tx.(anystore.WriteTx); isWrite && !tx.Done() {
+// RejectOpenTx returns ErrWriteTxContext or ErrReadTxContext when ctx carries
+// an open any-store transaction.
+func RejectOpenTx(ctx context.Context) error {
+	if tx, ok := anystore.TxFromContext(ctx); ok && !tx.Done() {
+		if _, isWrite := tx.(anystore.WriteTx); isWrite {
 			return ErrWriteTxContext
 		}
+		return ErrReadTxContext
 	}
 	return nil
 }

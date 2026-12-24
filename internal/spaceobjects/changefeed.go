@@ -27,10 +27,12 @@ type ObjectChange struct {
 
 // SubscribeChanges registers cb on the change-index feed; it fires once
 // per applied change in this space with (objectId, applySeq). cb runs
-// synchronously on the apply or collection-reparent pass path — keep it
-// small or hand off, and never synchronously write the object whose change
-// is in progress (including the collection being reparented) or close the
-// space/store. The returned cancel is idempotent.
+// synchronously on the apply or collection-reparent pass path while
+// holding the applying tree's lock — keep it small or hand off, and
+// never synchronously read or write the object whose change is in
+// progress (including the collection being reparented), invoke
+// SweepFileCache/FreeUpFileCache, or close the space/store. The
+// returned cancel is idempotent.
 //
 // The feed is best-effort live notification, not a durable queue: a
 // consumer that misses events (crash, slow cb, was offline) recovers by

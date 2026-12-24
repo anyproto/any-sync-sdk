@@ -78,12 +78,19 @@ func (f *fakeResolver) resolve(_ context.Context, spaceId string, root cid.Cid) 
 	return f.url, f.err
 }
 
-// countingTransport counts the requests that got an answer.
-type countingTransport struct{ answered atomic.Int64 }
+// countingTransport counts the requests that got an answer; onAnswer,
+// when set, runs before the client sees each.
+type countingTransport struct {
+	onAnswer func()
+	answered atomic.Int64
+}
 
 func (c *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := http.DefaultTransport.RoundTrip(req)
 	c.answered.Add(1)
+	if c.onAnswer != nil {
+		c.onAnswer()
+	}
 	return resp, err
 }
 
@@ -108,20 +115,17 @@ func TestGonePublicObjectReadsFromResolvedURL(t *testing.T) {
 			svc := New(newStore(t), staticBase(public.url))
 			svc.SetURLResolver(res.resolve)
 
-			start := time.Now()
 			f, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
 			require.NoError(t, err)
 			got, err := io.ReadAll(f)
 			require.NoError(t, err)
 			require.NoError(t, f.Close())
-			elapsed := time.Since(start)
 
 			assert.True(t, bytes.Equal(plain, got), "plaintext round-trip")
 			assert.EqualValues(t, 1, res.calls.Load())
 			assert.Equal(t, spaceId, res.spaceId)
 			assert.True(t, root.Equals(res.root))
-			assert.Less(t, elapsed, promotionDelay, "the resolved read must not wait out a promotion retry")
-			assert.EqualValues(t, 1, public.requests.Load(), "the reader stays on the resolved url")
+			assert.EqualValues(t, 1, public.requests.Load(), "no promotion retry: the reader stays on the resolved url")
 			assert.Greater(t, signedRequests.Load(), int64(1))
 		})
 	}
@@ -352,6 +356,83 @@ func TestCancelledReadDoesNotWaitForResolve(t *testing.T) {
 	assert.EqualValues(t, 1, calls.Load())
 }
 
+// A read that gives up while the resolved URL answers does not retire that
+// URL: the reader's other reads go on using it.
+func TestCancelledReadKeepsTheResolvedURL(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789abcdef"), 4)
+	public := newGoneServer(t, http.StatusNotFound, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var requests atomic.Int64
+	signed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			cancel()
+			<-r.Context().Done()
+			return
+		}
+		http.ServeContent(w, r, "", time.Unix(0, 0), bytes.NewReader(body))
+	}))
+	t.Cleanup(signed.Close)
+	var calls atomic.Int64
+	rc := &remoteCar{hc: http.DefaultClient, public: public.url, url: public.url, resolve: func(context.Context) (string, error) {
+		calls.Add(1)
+		return signed.URL + "/bucket/object?" + signedQuery, nil
+	}}
+
+	_, err := rc.ReadRange(ctx, 0, 16)
+	require.ErrorIs(t, err, context.Canceled)
+	data, err := rc.ReadRange(context.Background(), 0, 16)
+	require.NoError(t, err)
+	assert.Equal(t, body[:16], data)
+	assert.EqualValues(t, 1, calls.Load())
+	assert.EqualValues(t, 1, public.requests.Load())
+}
+
+// A signed URL that redirects is followed without a Referer: the host it
+// leads to does not get the signature.
+func TestSignedRedirectSendsNoReferer(t *testing.T) {
+	ctx := context.Background()
+	car, root, key, plain := buildSource(t, 100_000)
+	var requests, referers atomic.Int64
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Referer() != "" {
+			referers.Add(1)
+		}
+		http.ServeContent(w, r, "", time.Unix(0, 0), bytes.NewReader(car))
+	}))
+	t.Cleanup(other.Close)
+	signed := httptest.NewServer(http.RedirectHandler(other.URL+"/object", http.StatusTemporaryRedirect))
+	t.Cleanup(signed.Close)
+	public := newGoneServer(t, http.StatusNotFound, nil)
+	res := &fakeResolver{url: signed.URL + "/bucket/object?" + signedQuery}
+	svc := New(newStore(t), staticBase(public.url))
+	svc.SetURLResolver(res.resolve)
+
+	f, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
+	require.NoError(t, err)
+	got, err := io.ReadAll(f)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	assert.True(t, bytes.Equal(plain, got), "plaintext round-trip")
+	assert.Positive(t, requests.Load())
+	assert.Zero(t, referers.Load())
+}
+
+// A URL that only ever redirects fails after net/http's usual limit.
+func TestRedirectLoopEnds(t *testing.T) {
+	var requests atomic.Int64
+	loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Redirect(w, r, r.URL.String(), http.StatusFound)
+	}))
+	t.Cleanup(loop.Close)
+	rc := &remoteCar{hc: New(newStore(t), staticBase("")).hc, public: loop.URL}
+	_, _, err := rc.getFrom(context.Background(), loop.URL, 0, 16)
+	require.ErrorContains(t, err, "redirects")
+	assert.EqualValues(t, maxRedirects, requests.Load())
+}
+
 // A resolved URL that cannot serve the object does not take the place
 // of the public URL: an object still in its promotion window is read
 // from the public URL once it appears there.
@@ -435,6 +516,9 @@ func TestFailingResolvedURLReturnsToPublic(t *testing.T) {
 // A node that answers with the public URL has put the object back
 // there: the read repeats on it at once, without a promotion wait.
 func TestResolvedToPublicURLRepeatsAtOnce(t *testing.T) {
+	restore := promotionRetries
+	promotionRetries = 0
+	t.Cleanup(func() { promotionRetries = restore })
 	ctx := context.Background()
 	car, root, key, plain := buildSource(t, 100_000)
 	public := newGoneServer(t, http.StatusNotFound, car)
@@ -446,14 +530,12 @@ func TestResolvedToPublicURLRepeatsAtOnce(t *testing.T) {
 		return blobURL(public.url, spaceId, root), nil
 	})
 
-	start := time.Now()
 	f, err := svc.Open(ctx, Object{SpaceId: spaceId, Root: root, Durable: true}, key, "file1")
 	require.NoError(t, err)
 	got, err := io.ReadAll(f)
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 	assert.True(t, bytes.Equal(plain, got), "plaintext round-trip")
-	assert.Less(t, time.Since(start), promotionDelay)
 	assert.EqualValues(t, 1, calls.Load())
 }
 
@@ -482,6 +564,14 @@ func TestSignedQueryStaysOutOfErrors(t *testing.T) {
 			assert.NotContains(t, err.Error(), signedQuery)
 		})
 	}
+	t.Run("redirect of a read that gives up", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		transport := &countingTransport{onAnswer: cancel}
+		rc := &remoteCar{hc: &http.Client{Transport: transport}, public: "http://public.invalid/blob/object"}
+		_, _, err := rc.getFrom(ctx, echo.URL+"/redirect?"+signedQuery, 0, 16)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NotContains(t, err.Error(), signedQuery)
+	})
 }
 
 // The resolve does not end with the read that started it: a read that

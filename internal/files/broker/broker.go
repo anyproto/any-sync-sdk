@@ -101,23 +101,20 @@ func (c *Client) doEach(ctx context.Context, call fleetCall, fn func(ctx context
 		if err == nil {
 			return nil
 		}
-		lastErr = err
-		if !dialed {
-			continue
-		}
-		if call.spaceId != "" && anyauth.IsGrantDenied(err) {
+		if dialed && call.spaceId != "" && anyauth.IsGrantDenied(err) {
 			if c.onWriteDenied != nil {
 				c.onWriteDenied(peerId, call.spaceId)
 			}
 			return err
 		}
-		if errors.Is(rpcerr.Unwrap(err), fileprotov2err.ErrNotResponsible) {
-			continue
+		passes := !dialed ||
+			errors.Is(rpcerr.Unwrap(err), fileprotov2err.ErrNotResponsible) ||
+			call.perNode > 0 && errors.Is(err, context.DeadlineExceeded)
+		// A caller that gave up has no next node.
+		if !passes || ctx.Err() != nil {
+			return err
 		}
-		if call.perNode > 0 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			continue
-		}
-		return err
+		lastErr = err
 	}
 	return lastErr
 }
@@ -194,22 +191,6 @@ func (c *Client) RequestDownload(ctx context.Context, spaceId string, root cid.C
 		}
 	})
 	return url, err
-}
-
-// downloadOf picks rootCid's result out of a RequestDownload response.
-// An Ok result with no URL, and a root the node left out, are no answer.
-func downloadOf(resp *fileprotov2.RequestDownloadResponse, rootCid []byte) (*fileprotov2.SignedDownload, fileprotov2.ErrCode) {
-	i := slices.IndexFunc(resp.GetResults(), func(res *fileprotov2.RequestDownloadResult) bool {
-		return bytes.Equal(res.GetRootCid(), rootCid)
-	})
-	if i < 0 {
-		return nil, fileprotov2.ErrCode_ErrUnexpected
-	}
-	res := resp.GetResults()[i]
-	if res.GetCode() == fileprotov2.ErrCode_Ok && res.GetDownload().GetUrl() == "" {
-		return nil, fileprotov2.ErrCode_ErrUnexpected
-	}
-	return res.GetDownload(), res.GetCode()
 }
 
 // SpaceInfo fetches quota state for a batch of spaces.
@@ -460,4 +441,20 @@ func (c *Client) VerifyReceipt(rcpt *fileprotov2.NetworkSignReceipt, spaceId str
 		ObjectSize:    objectSize,
 		FileNetworkId: c.fileNetworkId(),
 	})
+}
+
+// downloadOf picks rootCid's result out of a RequestDownload response.
+// An Ok result with no URL, and a root the node left out, are no answer.
+func downloadOf(resp *fileprotov2.RequestDownloadResponse, rootCid []byte) (*fileprotov2.SignedDownload, fileprotov2.ErrCode) {
+	i := slices.IndexFunc(resp.GetResults(), func(res *fileprotov2.RequestDownloadResult) bool {
+		return bytes.Equal(res.GetRootCid(), rootCid)
+	})
+	if i < 0 {
+		return nil, fileprotov2.ErrCode_ErrUnexpected
+	}
+	res := resp.GetResults()[i]
+	if res.GetCode() == fileprotov2.ErrCode_Ok && res.GetDownload().GetUrl() == "" {
+		return nil, fileprotov2.ErrCode_ErrUnexpected
+	}
+	return res.GetDownload(), res.GetCode()
 }

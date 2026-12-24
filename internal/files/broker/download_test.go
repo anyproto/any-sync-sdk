@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -9,6 +10,8 @@ import (
 	anyauth "github.com/anyproto/any-sync/auth"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotov2"
 	"github.com/anyproto/any-sync/commonfile/fileproto/fileprotov2/fileprotov2err"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -61,7 +64,7 @@ func downloadURL(url string) func([]byte) *fileprotov2.RequestDownloadResult {
 func downloadFleet(t *testing.T, nodes ...*downloadFileNode) *Client {
 	t.Helper()
 	ctx := context.Background()
-	pool := rpctest.NewTestPool()
+	tp := rpctest.NewTestPool()
 	ids := make([]string, len(nodes))
 	for i, node := range nodes {
 		srv := rpctest.NewTestServer()
@@ -69,10 +72,74 @@ func downloadFleet(t *testing.T, nodes ...*downloadFileNode) *Client {
 		p, err := srv.Dial("file-" + string(rune('a'+i)))
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = p.Close() })
-		require.NoError(t, pool.AddPeer(ctx, p))
+		require.NoError(t, tp.AddPeer(ctx, p))
 		ids[i] = p.Id()
 	}
-	return New(pool, func() []string { return ids }, "net-1", func() string { return "fnet-1" })
+	return New(tp, func() []string { return ids }, "net-1", func() string { return "fnet-1" })
+}
+
+// lookupPool records the peers a client looks up; onGet, when set, fails
+// the lookup.
+type lookupPool struct {
+	pool.Pool
+	onGet func() error
+	asked []string
+}
+
+func (p *lookupPool) Get(ctx context.Context, id string) (peer.Peer, error) {
+	p.asked = append(p.asked, id)
+	if p.onGet != nil {
+		return nil, p.onGet()
+	}
+	return p.Pool.Get(ctx, id)
+}
+
+// A caller that gives up during a node's turn ends the walk, whatever the
+// node's outcome was.
+func TestClient_CallerGivesUpDuringATurn(t *testing.T) {
+	type nodeCall = func(context.Context, fileprotov2.DRPCFileV2Client) error
+	// walk runs a call over two connected nodes with a context its nodes
+	// end.
+	walk := func(t *testing.T, build func(cancel func(), p *lookupPool) nodeCall) (asked int, denied int, err error) {
+		cl := downloadFleet(t, &downloadFileNode{}, &downloadFileNode{})
+		p := &lookupPool{Pool: cl.pool}
+		cl.pool = p
+		cl.SetOnWriteDenied(func(string, string) { denied++ })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		err = cl.doEach(ctx, fleetCall{spaceId: "space-1", perNode: time.Minute}, build(cancel, p))
+		return len(p.asked), denied, err
+	}
+	t.Run("no dial", func(t *testing.T) {
+		dialErr := errors.New("dial")
+		asked, _, err := walk(t, func(cancel func(), p *lookupPool) nodeCall {
+			p.onGet = func() error { cancel(); return dialErr }
+			return nil
+		})
+		require.ErrorIs(t, err, dialErr)
+		assert.Equal(t, 1, asked)
+	})
+	t.Run("not responsible", func(t *testing.T) {
+		asked, _, err := walk(t, func(cancel func(), _ *lookupPool) nodeCall {
+			return func(context.Context, fileprotov2.DRPCFileV2Client) error {
+				cancel()
+				return fileprotov2err.ErrNotResponsible
+			}
+		})
+		require.ErrorIs(t, err, fileprotov2err.ErrNotResponsible)
+		assert.Equal(t, 1, asked)
+	})
+	t.Run("a grant refusal is reported all the same", func(t *testing.T) {
+		asked, denied, err := walk(t, func(cancel func(), _ *lookupPool) nodeCall {
+			return func(context.Context, fileprotov2.DRPCFileV2Client) error {
+				cancel()
+				return fileprotov2err.ErrWriteGrantDenied
+			}
+		})
+		require.True(t, anyauth.IsGrantDenied(err))
+		assert.Equal(t, 1, asked)
+		assert.Equal(t, 1, denied)
+	})
 }
 
 func TestClient_RequestDownload(t *testing.T) {

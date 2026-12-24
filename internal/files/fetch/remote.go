@@ -1,6 +1,7 @@
 package fetch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,12 @@ var (
 
 // ErrRemoteGone — the object is not (or not yet) readable at its URL.
 var ErrRemoteGone = errors.New("filefetch: object not available at public url")
+
+// errRequestFailed stands for a cause that may quote a signed URL.
+var errRequestFailed = errors.New("request failed")
+
+// maxRedirects is net/http's own limit, which a CheckRedirect replaces.
+const maxRedirects = 10
 
 // remoteCar range-reads one CARv2 object over HTTP. The object is
 // immutable and content-addressed, so responses need no validators.
@@ -110,10 +117,11 @@ func (r *remoteCar) get(ctx context.Context, off, length int64) (data []byte, to
 	if rerr == nil {
 		return data, total, nil
 	}
-	r.backToPublic(next)
 	if ctx.Err() != nil {
+		// The read gave up, not the URL: the reader's other reads keep it.
 		return nil, 0, rerr
 	}
+	r.backToPublic(next)
 	// The public answer stands: the probe retries on it.
 	return nil, 0, err
 }
@@ -192,9 +200,10 @@ func (r *remoteCar) getFrom(ctx context.Context, target string, off, length int6
 		if ue := (*url.Error)(nil); errors.As(err, &ue) {
 			ue.URL = withoutQuery(ue.URL)
 		}
-		if target != r.public && ctx.Err() == nil && !networkFailure(err) {
+		if target != r.public && !networkFailure(err) {
 			// The cause may quote a redirect of the signed URL.
-			return nil, 0, fmt.Errorf("filefetch: GET %s: request failed", withoutQuery(target))
+			cause := cmp.Or(ctx.Err(), errRequestFailed)
+			return nil, 0, fmt.Errorf("filefetch: GET %s: %w", withoutQuery(target), cause)
 		}
 		return nil, 0, unreachable(ctx, err)
 	}
@@ -237,6 +246,16 @@ func (r *remoteCar) getFrom(ctx context.Context, target string, off, length int6
 		total = off + int64(len(data))
 	}
 	return data, total, nil
+}
+
+// withoutReferer follows a redirect without telling its target the URL it
+// came from: a signed one carries its credential in the query.
+func withoutReferer(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	req.Header.Del("Referer")
+	return nil
 }
 
 // withoutQuery is target as an error may show it: a signed URL carries

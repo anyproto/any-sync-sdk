@@ -63,7 +63,7 @@ type Service struct {
 
 // New builds the Service over the local store and the base-URL source.
 func New(st *store.Store, base BaseURL) *Service {
-	return &Service{store: st, base: base, hc: http.DefaultClient}
+	return &Service{store: st, base: base, hc: &http.Client{CheckRedirect: withoutReferer}}
 }
 
 // SetPeer wires the LAN p2p source, consulted before the public GET.

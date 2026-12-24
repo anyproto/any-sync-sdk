@@ -559,8 +559,8 @@ func SnapshotRowsMarked(ctx context.Context, coll anystore.Collection, spaceId s
 
 // MarkSnapshotRowsStale marks every dataset of objectIds for a rebuild, by
 // storing handler version 0, and records on the space's row that it ran. An
-// SDK that replays only a tree's loaded part builds rows of a tree with
-// snapshots without authors; the ones it left are rebuilt once.
+// SDK that looks authors up in the loaded tree alone builds the rows of a tree
+// with snapshots without them; the rows it left are rebuilt once.
 func MarkSnapshotRowsStale(ctx context.Context, db anystore.DB, spaceId string, objectIds []string) error {
 	coll, err := db.Collection(ctx, MetaCollectionName)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -241,6 +242,59 @@ func TestSyncRoundReportsWhatTheDiffNamed(t *testing.T) {
 	})
 }
 
+// A job that closes under a round leaves trees unhandled: the round is
+// neither clean nor read-settled, even when its own diff named nothing.
+func TestSyncRoundCutShortByAClosingJob(t *testing.T) {
+	check := func(t *testing.T, ts *treeSyncerAdapter, c *syncRoundCollector) {
+		t.Helper()
+		assert.ErrorIs(t, c.peers["n1"].err, ErrSpaceClosing)
+		assert.False(t, c.peers["n1"].clean())
+		require.ErrorIs(t, c.verdict([]string{"n1"}), space.ErrSyncRoundIncomplete)
+		stats := ts.Stats()
+		require.Len(t, stats, 1)
+		assert.False(t, stats[0].ReadSettled)
+	}
+	t.Run("waiting for an earlier round's tree", func(t *testing.T) {
+		fetching := make(chan struct{})
+		f := &scriptedFetcher{onFetch: func(ctx context.Context, _ string) {
+			close(fetching)
+			<-ctx.Done()
+		}}
+		ts := jobSyncer(t, &scriptedRegistry{}, f)
+		earlier, cancel := context.WithCancel(context.Background())
+		earlierDone := make(chan error, 1)
+		go func() { earlierDone <- ts.SyncAll(earlier, fakePeer{id: "n2"}, nil, []string{"a"}) }()
+		<-fetching
+		cancel()
+		require.ErrorIs(t, <-earlierDone, context.Canceled)
+		ts.statsMu.Lock()
+		clear(ts.stats)
+		ts.statsMu.Unlock()
+
+		c := newSyncRoundCollector(space.SyncQuorumOne)
+		done := make(chan error, 1)
+		go func() { done <- ts.SyncAll(withSyncRound(context.Background(), c), fakePeer{id: "n1"}, nil, nil) }()
+		require.Eventually(t, func() bool {
+			ts.job.mu.Lock()
+			defer ts.job.mu.Unlock()
+			return ts.job.roundActive == 1
+		}, 5*time.Second, time.Millisecond)
+		ts.job.abort()
+		require.NoError(t, <-done)
+		check(t, ts, c)
+	})
+	t.Run("inline, on a parked tree", func(t *testing.T) {
+		reg := &scriptedRegistry{}
+		ts := newTreeSyncer("space1", reg, nil)
+		ts.parked.trees["a"], ts.parked.trees["b"] = parkedTree{}, parkedTree{}
+		reg.onGet = func(context.Context, string) { ts.job.abort() }
+		c := newSyncRoundCollector(space.SyncQuorumOne)
+		require.NoError(t, ts.SyncAll(withSyncRound(context.Background(), c), fakePeer{id: "n1"}, nil, nil))
+		assert.Len(t, reg.got(), 1, "the round stops at the close")
+		check(t, ts, c)
+	})
+}
+
 // countingRegistry records the syncing count each time the syncer asks
 // which sync path to take and each time it loads a tree.
 type countingRegistry struct {
@@ -322,15 +376,15 @@ func TestLocalSyncStateNeverMissesATreeBeingParked(t *testing.T) {
 		}
 		return fail
 	}
-	for name, build := range map[string]func(t *testing.T, started *atomic.Bool) *treeSyncerAdapter{
-		"inline": func(_ *testing.T, started *atomic.Bool) *treeSyncerAdapter {
+	for name, build := range map[string]func(t *testing.T, onTree func()) *treeSyncerAdapter{
+		"inline": func(_ *testing.T, onTree func()) *treeSyncerAdapter {
 			reg := &scriptedRegistry{fail: failAll()}
-			reg.onGet = func(context.Context, string) { started.Store(true) }
+			reg.onGet = func(context.Context, string) { onTree() }
 			return newTreeSyncer("space1", reg, nil)
 		},
-		"sync job": func(t *testing.T, started *atomic.Bool) *treeSyncerAdapter {
+		"sync job": func(t *testing.T, onTree func()) *treeSyncerAdapter {
 			f := &scriptedFetcher{fail: failAll()}
-			f.onFetch = func(context.Context, string) { started.Store(true) }
+			f.onFetch = func(context.Context, string) { onTree() }
 			return jobSyncer(t, &scriptedRegistry{}, f)
 		},
 	} {
@@ -340,29 +394,33 @@ func TestLocalSyncStateNeverMissesATreeBeingParked(t *testing.T) {
 				syncers: map[string]*treeSyncerAdapter{},
 				parked:  map[string]*parkedSet{},
 			}
-			var started, done atomic.Bool
-			ts := build(t, &started)
+			// The first tree waits for one reading taken with it in flight.
+			inFlight, sampled := make(chan struct{}), make(chan struct{})
+			ts := build(t, sync.OnceFunc(func() {
+				close(inFlight)
+				<-sampled
+			}))
 			ts.parked = a.parkedFor("space1")
 			require.True(t, a.registerTreeSyncer("space1", ts))
 			publishSpace(a.sync, &fakeResumeSpace{id: "space1"})
 
-			var wg sync.WaitGroup
-			wg.Add(1)
+			var done atomic.Bool
 			go func() {
-				defer wg.Done()
 				defer done.Store(true)
 				_ = ts.SyncAll(context.Background(), fakePeer{id: "n1"}, nil, backlog(trees))
 			}()
-			for !done.Load() {
-				if !started.Load() {
-					continue
-				}
-				st := a.LocalSyncState("space1")
+			<-inFlight
+			st := a.LocalSyncState("space1")
+			close(sampled)
+			for {
 				require.True(t, st.Loaded)
 				require.Positive(t, st.Syncing+st.Parked, "a tree of the round is in no counter")
+				if done.Load() {
+					break
+				}
+				st = a.LocalSyncState("space1")
 			}
-			wg.Wait()
-			st := a.LocalSyncState("space1")
+			st = a.LocalSyncState("space1")
 			assert.Zero(t, st.Syncing)
 			assert.Equal(t, trees, st.Parked)
 		})
@@ -376,36 +434,30 @@ func TestSyncingCountAcrossTheHandoffToTheJob(t *testing.T) {
 	hold := make(chan struct{})
 	f := &scriptedFetcher{onFetch: func(context.Context, string) { <-hold }}
 	ts := jobSyncer(t, &scriptedRegistry{}, f)
-	var done atomic.Bool
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		defer done.Store(true)
-		for range 2000 {
-			ctx, cancel := context.WithCancel(context.Background())
-			round := make(chan struct{})
-			go func() {
-				defer close(round)
-				_ = ts.SyncAll(ctx, fakePeer{id: "n1"}, nil, []string{"a"})
-			}()
-			// The tree stays queued behind the held fetch: from the
-			// first non-zero reading on, every reading is non-zero.
-			for ts.syncingCount() == 0 {
-			}
-			for range 50 {
-				if ts.syncingCount() == 0 {
-					t.Error("a queued tree is in no counter")
-				}
-			}
-			hold <- struct{}{}
-			cancel()
-			<-round
-			for ts.job.count() > 0 {
-			}
+	for range 2000 {
+		ctx, cancel := context.WithCancel(context.Background())
+		round := make(chan struct{})
+		go func() {
+			defer close(round)
+			_ = ts.SyncAll(ctx, fakePeer{id: "n1"}, nil, []string{"a"})
+		}()
+		// The tree stays queued behind the held fetch: from the first
+		// non-zero reading on, every reading is non-zero. The loop spins:
+		// a pause would step over the handoff.
+		for ts.syncingCount() == 0 {
 		}
-	}()
-	wg.Wait()
+		lowest := 1
+		for range 50 {
+			lowest = min(lowest, ts.syncingCount())
+		}
+		hold <- struct{}{}
+		cancel()
+		<-round
+		for ts.job.count() > 0 {
+			runtime.Gosched()
+		}
+		require.Equal(t, 1, lowest, "a queued tree is in no counter")
+	}
 	close(hold)
 }
 
@@ -505,6 +557,8 @@ type roundSpace struct {
 	pm   *spacePeerManager
 	ts   *treeSyncerAdapter
 	diff map[string]peerDiff
+	// after runs once every peer was compared.
+	after func()
 }
 
 func (s *roundSpace) Id() string { return s.id }
@@ -521,6 +575,9 @@ func (s *roundSpace) SyncHeads(ctx context.Context) error {
 		}
 		// The diff syncer logs a peer's error and goes on.
 		_ = s.ts.SyncAll(ctx, p, d.existing, d.missing)
+	}
+	if s.after != nil {
+		s.after()
 	}
 	return nil
 }
@@ -550,11 +607,25 @@ func newRoundFixture(t *testing.T, nodes []string, reachable ...string) *roundFi
 	ts.parked = a.parkedFor("space1")
 	require.True(t, a.registerTreeSyncer("space1", ts))
 	sp := &roundSpace{id: "space1", pm: m, ts: ts, diff: map[string]peerDiff{}}
-	return &roundFixture{a: a, sp: sp, rt: publishSpace(a.sync, sp), reg: reg}
+	rt := publishSpace(a.sync, sp)
+	rt.ts = ts
+	return &roundFixture{a: a, sp: sp, rt: rt, reg: reg}
 }
 
 func (f *roundFixture) run(quorum space.SyncQuorum) error {
-	return f.a.syncRound(context.Background(), syncRoundSpec{spaceId: "space1", quorum: quorum, syncHeads: f.rt.SyncHeads})
+	return f.a.syncRound(context.Background(), syncRoundSpec{rt: f.rt, quorum: quorum})
+}
+
+// reload replaces the space's runtime with a fresh one that compared
+// nothing.
+func (f *roundFixture) reload(t *testing.T) {
+	t.Helper()
+	f.sp.ts.job.close()
+	f.a.unregisterTreeSyncer("space1", f.sp.ts)
+	ts := newTreeSyncer("space1", f.reg, nil)
+	ts.parked = f.a.parkedFor("space1")
+	require.True(t, f.a.registerTreeSyncer("space1", ts))
+	publishSpace(f.a.sync, &roundSpace{id: "space1", pm: f.sp.pm, ts: ts}).ts = ts
 }
 
 func TestRunSyncRound(t *testing.T) {
@@ -615,6 +686,20 @@ func TestRunSyncRound(t *testing.T) {
 		f := newRoundFixture(t, nodes, nodes...)
 		f.sp.ts.job.abort()
 		require.ErrorIs(t, f.run(space.SyncQuorumAll), space.ErrSyncRoundIncomplete)
+	})
+	t.Run("space reloaded after the comparison", func(t *testing.T) {
+		f := newRoundFixture(t, nodes, nodes...)
+		f.sp.after = func() { f.reload(t) }
+		require.ErrorIs(t, f.run(space.SyncQuorumAll), space.ErrSyncRoundIncomplete)
+		assert.True(t, f.a.LocalSyncState("space1").Settled(), "the new runtime alone looks settled")
+	})
+	t.Run("apply gaps", func(t *testing.T) {
+		f := newRoundFixture(t, nodes, nodes...)
+		gaps := 1
+		spec := syncRoundSpec{rt: f.rt, applyGaps: func() int { return gaps }, quorum: space.SyncQuorumAll}
+		require.ErrorIs(t, f.a.syncRound(context.Background(), spec), space.ErrSyncRoundIncomplete)
+		gaps = 0
+		require.NoError(t, f.a.syncRound(context.Background(), spec))
 	})
 }
 

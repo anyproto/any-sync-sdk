@@ -99,43 +99,51 @@ func syncRoundFrom(ctx context.Context) *syncRoundCollector {
 	return c
 }
 
-// syncRoundSpec is one sync round: the space, the quorum and the call
-// that runs its head sync.
+// syncRoundSpec is one sync round: the runtime it runs on, the quorum and
+// the upper layer's count of apply gaps (nil for none).
 type syncRoundSpec struct {
-	syncHeads func(ctx context.Context) error
-	spaceId   string
+	rt        *spaceRuntime
+	applyGaps func() int
 	quorum    space.SyncQuorum
 }
 
 // RunSyncRound compares spaceId with its responsible sync nodes and
 // returns nil only if the quorum answered, every node that answered
-// named no tree to sync, and no tree is syncing or parked afterwards.
-// The set of responsible nodes must be the same before and after.
-func (a *App) RunSyncRound(ctx context.Context, spaceId string, quorum space.SyncQuorum) error {
+// named no tree to sync, and the space is settled afterwards, applyGaps
+// included. The runtime the round ran on must still be the space's
+// runtime, and the set of responsible nodes the same as before.
+func (a *App) RunSyncRound(ctx context.Context, spaceId string, quorum space.SyncQuorum, applyGaps func() int) error {
 	h, err := a.GetSpace(ctx, spaceId)
 	if err != nil {
 		return err
 	}
-	return a.syncRound(ctx, syncRoundSpec{spaceId: spaceId, quorum: quorum, syncHeads: h.SyncHeads})
+	rt, ok := h.(*spaceRuntime)
+	if !ok {
+		return fmt.Errorf("%w: no runtime", space.ErrSyncRoundIncomplete)
+	}
+	return a.syncRound(ctx, syncRoundSpec{rt: rt, applyGaps: applyGaps, quorum: quorum})
 }
 
 func (a *App) syncRound(ctx context.Context, spec syncRoundSpec) error {
-	nodeIds := a.responsibleNodeIds(spec.spaceId)
+	spaceId := spec.rt.id
+	nodeIds := a.responsibleNodeIds(spaceId)
 	if len(nodeIds) == 0 {
 		return fmt.Errorf("%w: no responsible nodes", space.ErrSyncRoundIncomplete)
 	}
 	coll := newSyncRoundCollector(spec.quorum)
-	if err := spec.syncHeads(withSyncRound(ctx, coll)); err != nil {
+	if err := spec.rt.SyncHeads(withSyncRound(ctx, coll)); err != nil {
 		return err
 	}
-	if !slices.Equal(nodeIds, a.responsibleNodeIds(spec.spaceId)) {
+	if !slices.Equal(nodeIds, a.responsibleNodeIds(spaceId)) {
 		return fmt.Errorf("%w: responsible nodes changed", space.ErrSyncRoundIncomplete)
 	}
 	if err := coll.verdict(nodeIds); err != nil {
 		return err
 	}
-	if st := a.LocalSyncState(spec.spaceId); !st.Loaded || st.Syncing > 0 || st.Parked > 0 {
-		return fmt.Errorf("%w: loaded=%t syncing=%d parked=%d", space.ErrSyncRoundIncomplete, st.Loaded, st.Syncing, st.Parked)
+	// Read for the syncer that ran the round: a space reloaded meanwhile
+	// has one that compared nothing, over storage that may be another.
+	if st := a.syncerState(spaceId, spec.rt.ts, spec.applyGaps); !st.Settled() {
+		return fmt.Errorf("%w: %+v", space.ErrSyncRoundIncomplete, st)
 	}
 	return nil
 }
@@ -162,17 +170,20 @@ func (a *App) LocalSyncState(spaceId string) space.LocalSyncState {
 // drop the trees they have not reached, so a reading across either step
 // is not settled. Loaded needs the syncer the counters were read from to
 // be the space's current one, with its job open.
-func (a *App) LocalSyncStateWith(spaceId string, applyGaps func() int) (st space.LocalSyncState) {
+func (a *App) LocalSyncStateWith(spaceId string, applyGaps func() int) space.LocalSyncState {
 	a.syncersMu.Lock()
 	ts := a.syncers[spaceId]
-	p := a.parked[spaceId]
 	a.syncersMu.Unlock()
+	return a.syncerState(spaceId, ts, applyGaps)
+}
+
+// syncerState is LocalSyncStateWith for the tree syncer ts: Loaded only
+// while ts is the space's current one.
+func (a *App) syncerState(spaceId string, ts *treeSyncerAdapter, applyGaps func() int) (st space.LocalSyncState) {
 	if ts != nil {
 		st.Syncing = ts.syncingCount()
 	}
-	if p != nil {
-		st.Parked = p.count()
-	}
+	st.Parked = a.ParkedTreeCount(spaceId)
 	if applyGaps != nil {
 		st.ApplyGaps = applyGaps()
 	}

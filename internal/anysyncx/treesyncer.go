@@ -375,10 +375,14 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 	held := int64(len(named))
 	t.syncing.Add(held)
 	settled := 0
-	// closing: the syncer stopped taking rounds; only a collector hears of it.
-	var closing error
 	defer func() {
 		t.syncing.Add(-held)
+		// A job that closes under the round ends the round's wait or its
+		// inline pass early, without an error.
+		var closing error
+		if t.job.isClosed() {
+			closing = ErrSpaceClosing
+		}
 		if coll != nil {
 			res := peerRound{peerId: p.Id(), err: cmp.Or(err, closing, ctx.Err()), compared: spec.compared}
 			res.unsettled = len(named) + spec.withheld - settled
@@ -392,7 +396,7 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 			New:         len(spec.missing),
 			Changed:     len(spec.existing) + spec.withheld,
 			Compared:    spec.compared,
-			ReadSettled: spec.readSettled,
+			ReadSettled: spec.readSettled && closing == nil,
 			Gated:       spec.gated,
 		})
 	}()
@@ -401,7 +405,6 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 	}
 	if t.fetcher == nil || t.registry.PullFirstTypes(t.spaceId) == nil {
 		if !t.job.enterInline() {
-			closing = ErrSpaceClosing
 			return nil
 		}
 		defer t.job.leaveInline()
@@ -421,21 +424,6 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 	t.syncing.Add(-held)
 	held = 0
 	return t.job.wait(ctx, items)
-}
-
-// namedIds returns the ids of the lists, each once.
-func namedIds(lists ...[]string) map[string]struct{} {
-	n := 0
-	for _, ids := range lists {
-		n += len(ids)
-	}
-	out := make(map[string]struct{}, n)
-	for _, ids := range lists {
-		for _, id := range ids {
-			out[id] = struct{}{}
-		}
-	}
-	return out
 }
 
 // syncInline syncs a round's trees within the round, one at a time, in
@@ -1044,6 +1032,21 @@ func (t *treeSyncerAdapter) Stats() []PeerSyncSnapshot {
 			s.LastComparedAt = time.Time{}
 		}
 		out = append(out, s)
+	}
+	return out
+}
+
+// namedIds returns the ids of the lists, each once.
+func namedIds(lists ...[]string) map[string]struct{} {
+	n := 0
+	for _, ids := range lists {
+		n += len(ids)
+	}
+	out := make(map[string]struct{}, n)
+	for _, ids := range lists {
+		for _, id := range ids {
+			out[id] = struct{}{}
+		}
 	}
 	return out
 }

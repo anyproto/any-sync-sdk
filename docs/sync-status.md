@@ -155,7 +155,8 @@ these hold:
   not count. A round that fetched or pulled a tree fails: the pull is
   asynchronous, so only the next round confirms it.
 - The set of responsible nodes is the same before and after the round.
-- `LocalSyncState().Settled()` holds after the round.
+- `LocalSyncState().Settled()` holds after the round, for the same load
+  of the space the round ran on.
 
 `LocalSyncState` is one reading of the space's counters:
 

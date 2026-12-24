@@ -73,6 +73,9 @@ func (l *peerLimits) sweepLocked() {
 	maps.DeleteFunc(l.peers, func(_ string, pl *peerLimit) bool { return pl.fresh() })
 }
 
+// peerSlot is one acquired slot of a peer's budget.
+type peerSlot struct{ epoch uint64 }
+
 type peerLimit struct {
 	mu sync.Mutex
 	// width is how many requests may be in flight; inUse how many are.
@@ -93,9 +96,6 @@ func (l *peerLimit) fresh() bool {
 	defer l.mu.Unlock()
 	return l.inUse == 0 && l.width == peerLimitMax
 }
-
-// peerSlot is one acquired slot of a peer's budget.
-type peerSlot struct{ epoch uint64 }
 
 // acquire takes a slot, waiting for one while the budget is spent; a
 // first request may take a reserved slot beyond the width.

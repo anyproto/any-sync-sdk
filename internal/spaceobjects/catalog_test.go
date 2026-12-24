@@ -616,6 +616,8 @@ func TestCatalog_DatasetVersionsOverridesBundleAndXKey(t *testing.T) {
 	storeV1 := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
 	versV1, err := storeV1.handlerVersions()
 	require.NoError(t, err)
+	ctrlV1, err := storeV1.newController(ctx, "obj")
+	require.NoError(t, err)
 	require.NoError(t, storeV1.Close())
 
 	metaColl, err := db.Collection(ctx, crdt.MetaCollectionName)
@@ -638,6 +640,11 @@ func TestCatalog_DatasetVersionsOverridesBundleAndXKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, versV1[favColl], versV2[favColl], "bundle id override bumps only favorites dataset")
 	assert.Equal(t, versV1[otherColl], versV2[otherColl], "unrelated runtime dataset keeps its version")
+	assert.False(t, storeV2.registrationCurrent(ctrlV1, favColl), "reads through a controller of the old version stop")
+	assert.True(t, storeV2.registrationCurrent(ctrlV1, otherColl))
+	ctrlV2, err := storeV2.newController(ctx, "obj")
+	require.NoError(t, err)
+	assert.True(t, storeV2.registrationCurrent(ctrlV2, favColl))
 
 	stale, err := crdt.StaleObjects(ctx, metaColl, "spaceA", versV2)
 	require.NoError(t, err)

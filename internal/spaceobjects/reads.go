@@ -251,11 +251,7 @@ func (s *Store) runtimeDataset(dataset string) bool {
 // registrationCurrent reports whether ctrl carries the dataset's current
 // registration. Only a runtime dataset can have a newer one.
 func (s *Store) registrationCurrent(ctrl *crdt.Controller, dataset string) bool {
-	if _, static := s.dataVersions[dataset]; static {
-		return true
-	}
-	ds, known := s.catalog.lookup(dataset)
-	return !known || (ctrl.HasDataset(dataset) && ctrl.DatasetSchemaRev(dataset) == ds.SchemaRev)
+	return !s.runtimeDataset(dataset) || !s.controllerStaleFor(ctrl, dataset)
 }
 
 // pollCache waits before the next look at the object cache.

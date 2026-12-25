@@ -240,20 +240,17 @@ func (t *typesAPI) writePropertyDefs(ctx context.Context, typeId string, recs ..
 // definition keeps its id, which is how a bundle's adopt path tells
 // "never declared" from "removed".
 func (t *typesAPI) propertyDefExists(ctx context.Context, typeId, propId string) (bool, error) {
-	coll, err := t.parent.store.OpenObjectCollection(ctx, typeId, typetype.DatasetPropertyDefs)
+	found, err := t.parent.store.ReadObjectCollection(ctx, typeId, typetype.DatasetPropertyDefs, func(coll anystore.Collection) error {
+		_, err := coll.FindId(ctx, propId)
+		return err
+	})
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return false, nil
+	}
 	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("typesAPI: open defs %s: %w", typeId, err)
+		return false, fmt.Errorf("typesAPI: find def %s of %s: %w", propId, typeId, err)
 	}
-	if _, err := coll.FindId(ctx, propId); err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("typesAPI: find def %s: %w", propId, err)
-	}
-	return true, nil
+	return found, nil
 }
 
 // builtInAnyTypeInfo describes the synthetic `any` type — present in
@@ -704,32 +701,27 @@ func (t *typesAPI) Properties(ctx context.Context, typeId string) ([]space.Prope
 	if rc, ok := t.findRegisteredCollection(typeId); ok {
 		return registeredPropertyDecls(rc.Properties), nil
 	}
-	coll, err := t.parent.store.OpenObjectCollection(ctx, typeId, typetype.DatasetPropertyDefs)
-	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("typesAPI: open defs %s: %w", typeId, err)
-	}
-	iter, err := coll.Find(nil).Iter(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("typesAPI: iter defs: %w", err)
-	}
-	defer iter.Close()
 	var out []space.PropertyDef
-	for iter.Next() {
-		doc, err := iter.Doc()
+	_, err := t.parent.store.ReadObjectCollection(ctx, typeId, typetype.DatasetPropertyDefs, func(coll anystore.Collection) error {
+		out = nil
+		iter, err := coll.Find(nil).Iter(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("typesAPI: doc: %w", err)
+			return err
 		}
-		v := doc.Value()
-		if v == nil || v.Get(crdt.DeletedAtField) != nil {
-			continue
+		defer iter.Close()
+		for iter.Next() {
+			doc, err := iter.Doc()
+			if err != nil {
+				return err
+			}
+			if v := doc.Value(); v != nil && v.Get(crdt.DeletedAtField) == nil {
+				out = append(out, decodePropertyDef(v))
+			}
 		}
-		out = append(out, decodePropertyDef(v))
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("typesAPI: iter err: %w", err)
+		return iter.Err()
+	})
+	if err != nil {
+		return nil, fmt.Errorf("typesAPI: defs of %s: %w", typeId, err)
 	}
 	return out, nil
 }
@@ -1052,25 +1044,25 @@ func (t *typesAPI) PatchProperty(ctx context.Context, typeId, propId string, pat
 // findPropertyDef reads one property definition off the type's defs
 // dataset. Returns space.ErrNotFound for unknown ids or tombstones.
 func (t *typesAPI) findPropertyDef(ctx context.Context, typeId, propId string) (space.PropertyDef, error) {
-	coll, err := t.parent.store.OpenObjectCollection(ctx, typeId, typetype.DatasetPropertyDefs)
-	if err != nil {
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return space.PropertyDef{}, space.ErrNotFound
+	var def *space.PropertyDef
+	_, err := t.parent.store.ReadObjectCollection(ctx, typeId, typetype.DatasetPropertyDefs, func(coll anystore.Collection) error {
+		doc, err := coll.FindId(ctx, propId)
+		if err != nil {
+			return err
 		}
-		return space.PropertyDef{}, fmt.Errorf("typesAPI: open defs %s: %w", typeId, err)
-	}
-	doc, err := coll.FindId(ctx, propId)
-	if err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) {
-			return space.PropertyDef{}, space.ErrNotFound
+		if v := doc.Value(); v != nil && v.Get(crdt.DeletedAtField) == nil {
+			d := decodePropertyDef(v)
+			def = &d
 		}
-		return space.PropertyDef{}, fmt.Errorf("typesAPI: find def %s: %w", propId, err)
+		return nil
+	})
+	if err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
+		return space.PropertyDef{}, fmt.Errorf("typesAPI: find def %s of %s: %w", propId, typeId, err)
 	}
-	v := doc.Value()
-	if v == nil || v.Get(crdt.DeletedAtField) != nil {
+	if def == nil {
 		return space.PropertyDef{}, space.ErrNotFound
 	}
-	return decodePropertyDef(v), nil
+	return *def, nil
 }
 
 // encodeXFormat converts a descriptor bag for the record payload: one

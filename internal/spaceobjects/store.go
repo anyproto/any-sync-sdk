@@ -231,6 +231,10 @@ type Store struct {
 	// see partial state.
 	cache *objectCache
 
+	// readers holds the read-only controllers of objects that are not in
+	// cache. See reads.go.
+	readers *readerCache
+
 	// released holds the ids the sync job released; the release loop
 	// closes each Object once it has gone releaseIdle without a Get.
 	// See release.go.
@@ -860,7 +864,11 @@ func NewStore(cfg StoreConfig) *Store {
 			s.readMat = newReadMaterializer(s)
 		}
 	}
+	if err := s.markSnapshotRows(context.Background()); err != nil {
+		storeLog.Warn("mark rows of trees with snapshots", zap.String("spaceId", s.spaceId), zap.Error(err))
+	}
 	s.cache = ocache2.New(s.load, ocache2.Options{TTL: objectCacheTTL, GCPeriod: objectCacheGC})
+	s.readers = ocache2.New(s.openReader, ocache2.Options{TTL: objectCacheTTL, GCPeriod: objectCacheGC})
 	s.passCond = sync.NewCond(&s.passStateMu)
 	s.initCollectionParents(context.Background())
 	s.drainer = newDrainer(s)
@@ -886,6 +894,7 @@ func (s *Store) Close() error {
 	if s.cache != nil {
 		s.closeCache()
 	}
+	s.closeReaders()
 	s.closeCollectionPasses()
 	if s.engine != nil {
 		_ = s.engine.Close()
@@ -1345,6 +1354,11 @@ func (s *Store) OpenObjectCollection(ctx context.Context, objectId, dataset stri
 	return s.db.OpenCollection(ctx, objectId+"_"+dataset)
 }
 
+// ReadObjectCollection is crdt.ReadCollection over OpenObjectCollection.
+func (s *Store) ReadObjectCollection(ctx context.Context, objectId, dataset string, read func(anystore.Collection) error) (found bool, err error) {
+	return crdt.ReadCollection(ctx, s.db, objectId+"_"+dataset, read)
+}
+
 // keyedCollection returns the per-space collection of a shared dataset
 // — `<spaceId>_<dataset>` — opening it on first call. Every object's
 // records of the dataset live there, under `<objectId>/<recordId>`;
@@ -1526,21 +1540,14 @@ func (s *Store) SelfIdentity() string { return s.selfIdentity }
 // demand-driven: cost lands only on the first touch per object, never
 // as a fleet-wide sweep on schema apply.
 func (s *Store) EnsureDatasetRegistered(ctx context.Context, objectId, dataset string) {
-	if _, static := s.dataVersions[dataset]; static {
-		return
-	}
-	ds, known := s.catalog.lookup(dataset)
-	if !known {
+	if !s.runtimeDataset(dataset) {
 		return
 	}
 	obj, err := s.resident(ctx, objectId)
 	if err != nil || obj == nil {
 		return // not resident: the next load registers it naturally
 	}
-	if obj.Controller() == nil {
-		return
-	}
-	if ctrl := obj.Controller(); ctrl.HasDataset(dataset) && ctrl.DatasetSchemaRev(dataset) == ds.SchemaRev {
+	if obj.Controller() == nil || s.registrationCurrent(obj.Controller(), dataset) {
 		return
 	}
 	s.Drop(objectId)
@@ -1588,7 +1595,7 @@ func (s *Store) controllerStaleFor(ctrl *crdt.Controller, dataset string) bool {
 // the space-level service can reuse it for restore-time bumping.
 func (s *Store) Allocator() *object.VersionAllocator { return s.alloc }
 
-// Drop evicts the cached *object.Object for objectId. Used after
+// Drop evicts the cached *object.Object for objectId, and its reader. Used after
 // any-sync DeleteTree fires (so a subsequent Get rebuilds or fails
 // with the appropriate any-sync deletion error) and by the
 // cold-restore catch-up pass to release Objects ASAP.
@@ -1599,6 +1606,7 @@ func (s *Store) Allocator() *object.VersionAllocator { return s.alloc }
 // it never reuses.
 func (s *Store) Drop(objectId string) {
 	_, _, _ = s.cache.Section(context.Background(), objectId, ocache2.Exclusive, nil)
+	_ = s.dropReader(context.Background(), objectId)
 }
 
 // PutTreeFromPayload binds a tree delivered by a remote peer.
@@ -1838,7 +1846,7 @@ func (s *Store) Create(ctx context.Context, opts CreateOpts) (*object.Object, er
 		Seed:          seed,
 		// Timestamp is the creation moment baked into the immutable
 		// root change. SystemPropertiesHandler reads it back via
-		// tree.Root().Timestamp to auto-stamp `createdAt` on the
+		// the tree's stored root to auto-stamp `createdAt` on the
 		// object's row at first property write — without setting it
 		// here, the root carries 0 and the auto-stamp is silently
 		// skipped (see properties.stampAutoFields).

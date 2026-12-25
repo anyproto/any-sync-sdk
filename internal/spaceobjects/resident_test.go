@@ -85,7 +85,8 @@ func (f *evictFixture) start(t *testing.T, call func()) (done chan struct{}) {
 		}
 		stacks := string(buf[:runtime.Stack(buf, true)])
 		return strings.Contains(stacks, "ocache2.(*Cache[...]).waitTicketHead(") ||
-			strings.Contains(stacks, "ocache2.(*Cache[...]).getSlow(")
+			strings.Contains(stacks, "ocache2.(*Cache[...]).getSlow(") ||
+			strings.Contains(stacks, "spaceobjects.pollCache(")
 	}, 10*time.Second, time.Millisecond, "the call neither ended nor waits for the key")
 	return done
 }

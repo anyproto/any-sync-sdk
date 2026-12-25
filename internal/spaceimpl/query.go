@@ -128,24 +128,50 @@ func sharedSource(store *spaceobjects.Store, coll anystore.Collection, filter qu
 	}
 }
 
-// objectSource reads a per-object window through the object the apply
-// ran on (source) or the loaded instance, without loading, waiting or
-// keeping either. No instance, or one without the dataset: the refill
-// fails. A rebuilding object: the refill is deferred.
-func objectSource(store *spaceobjects.Store, objectId, dataset string, filter query.Filter) refillSource {
+// objectWindow is a live query over one object's dataset. ctrl is the
+// controller its first read went through; nil when there was no object.
+type objectWindow struct {
+	ctrl     *crdt.Controller
+	filter   query.Filter
+	objectId string
+	dataset  string
+}
+
+// controller returns what a refill reads the window through: the object the
+// apply ran on (source), the loaded instance, else the window's own
+// controller, which opens the collection by name once its handles closed.
+// nil when none carries the dataset.
+func (w objectWindow) controller(store *spaceobjects.Store, source any) *crdt.Controller {
+	if obj, _ := source.(*object.Object); obj != nil && obj.Controller() != nil && obj.Controller().ObjectId() == w.objectId {
+		return w.carrying(obj.Controller())
+	}
+	if obj := store.PeekLoaded(w.objectId); obj != nil {
+		return w.carrying(obj.Controller())
+	}
+	if store.RowsBroken(w.objectId) {
+		return nil
+	}
+	return w.carrying(w.ctrl)
+}
+
+func (w objectWindow) carrying(ctrl *crdt.Controller) *crdt.Controller {
+	if ctrl == nil || !ctrl.HasDataset(w.dataset) {
+		return nil
+	}
+	return ctrl
+}
+
+// objectSource reads a per-object window without loading the object or
+// waiting for it. No controller to read through: the refill fails. A
+// rebuilding object: the refill is deferred.
+func objectSource(store *spaceobjects.Store, w objectWindow) refillSource {
+	objectId, dataset := w.objectId, w.dataset
 	return func(txCtx context.Context, source any) (refillTarget, error) {
 		if store.Rebuilding(objectId) {
 			return refillTarget{}, errRefillRebuilding
 		}
-		obj, _ := source.(*object.Object)
-		if obj == nil || obj.Controller() == nil || obj.Controller().ObjectId() != objectId {
-			obj = store.PeekLoaded(objectId)
-		}
-		if obj == nil {
-			return refillTarget{}, errRefillNoObject
-		}
-		ctrl := obj.Controller()
-		if !ctrl.HasDataset(dataset) {
+		ctrl := w.controller(store, source)
+		if ctrl == nil {
 			return refillTarget{}, errRefillNoObject
 		}
 		coll, err := ctrl.PeekCollection(txCtx, dataset)
@@ -158,7 +184,7 @@ func objectSource(store *spaceobjects.Store, objectId, dataset string, filter qu
 		rows := objectRows(ctrl, objectId, dataset)
 		return refillTarget{
 			coll:       coll,
-			filter:     withoutTombstones(scopedFilter(rows, filter)),
+			filter:     withoutTombstones(scopedFilter(rows, w.filter)),
 			stored:     withoutTombstones(rows),
 			rebuilding: func() bool { return store.Rebuilding(objectId) },
 			reopen: func(ctx context.Context) (anystore.Collection, error) {
@@ -300,7 +326,7 @@ func ObjectRefill(store *spaceobjects.Store, objectId, dataset string) subscribe
 	return newRefill(refillSpec{
 		ctx:    ctx,
 		store:  store,
-		source: objectSource(store, objectId, dataset, nil),
+		source: objectSource(store, objectWindow{objectId: objectId, dataset: dataset}),
 	})
 }
 
@@ -611,11 +637,11 @@ func (q *queryImpl) totalWithin(ctx context.Context, coll anystore.Collection, c
 // counts in it once the lock is released, so Total describes exactly
 // the rows the snapshot read while applies run on.
 //
-// The object is resolved BEFORE the engine lock. Store.Get can load
-// the object, and a load replays stored changes through Engine.OnApply,
-// which takes the same lock: a load started (or joined) from inside the
-// snapshot callback deadlocks the engine, and with it every apply in
-// the space. Under the fence only the collection lookup, the snapshot
+// The controller is resolved BEFORE the engine lock. ReadController can
+// load the object, and a load replays stored changes through
+// Engine.OnApply, which takes the same lock: a load started (or joined)
+// from inside the snapshot callback deadlocks the engine, and with it
+// every apply in the space. Under the fence only the collection lookup, the snapshot
 // read and the registration run — and the lookup peeks
 // (Controller.PeekCollection): the first open of a dataset collection
 // ensures its indexes in a write transaction, and that transaction
@@ -650,7 +676,7 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 
 	var (
 		sharedColl anystore.Collection
-		obj        *object.Object
+		ctrl       *crdt.Controller
 		err        error
 	)
 	if scope.Shared {
@@ -662,17 +688,16 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 			return nil, err
 		}
 	} else {
-		q.store.EnsureDatasetRegistered(ctx, q.objectId, q.dataset)
 		// A missing object is an empty initial, whatever the dataset:
 		// no controller says which datasets it carries. The engine
 		// still registers the sub; if the object lands later, its
 		// events flow in — same as a not-yet-materialised dataset.
-		obj, err = q.store.Get(ctx, q.objectId)
+		ctrl, err = q.store.ReadController(ctx, q.objectId, q.dataset)
 		if err != nil && !errors.Is(err, treestorage.ErrUnknownTreeId) {
 			return nil, fmt.Errorf("query: %w", err)
 		}
-		if obj != nil {
-			if err = checkDataset(q.store, obj.Controller(), q.dataset); err != nil {
+		if ctrl != nil {
+			if err = checkDataset(q.store, ctrl, q.dataset); err != nil {
 				return nil, err
 			}
 			// Warm the controller's handle outside the fence: the first
@@ -680,30 +705,30 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 			// write tx. Under the fence the lookup is then a map hit; a
 			// collection that appears in between is peeked without
 			// that write.
-			if _, oerr := obj.Controller().OpenForRead(ctx, q.dataset); oerr != nil && !errors.Is(oerr, anystore.ErrCollectionClosed) {
+			if _, oerr := ctrl.OpenForRead(ctx, q.dataset); oerr != nil && !errors.Is(oerr, anystore.ErrCollectionClosed) {
 				return nil, fmt.Errorf("query: %w", oerr)
 			}
-			q.rows = objectRows(obj.Controller(), q.objectId, q.dataset)
+			q.rows = objectRows(ctrl, q.objectId, q.dataset)
 		}
 	}
 	// The tombstone-skip clause is part of the filter, so the engine's
 	// live-path evaluation rejects tombstoned post-states the same way
 	// the snapshot read does.
 	combined := withoutTombstones(q.scoped())
-	// collection resolves the dataset's collection from the already
-	// resident owner; nil means nothing materialised yet. peek selects
-	// Controller.PeekCollection for the read under engine.mu, where
-	// every apply in the space waits: a collection that appeared since
-	// the warm-up is opened without the write transaction that ensures
-	// its indexes. No object load and no DAG apply there either.
+	// peekCollection resolves the dataset's collection through ctrl; nil
+	// means nothing materialised yet. It peeks because the read runs under
+	// engine.mu, where every apply in the space waits: a collection that
+	// appeared since the warm-up is opened without the write transaction
+	// that ensures its indexes. No object load and no DAG apply there
+	// either.
 	peekCollection := func(txCtx context.Context) (anystore.Collection, error) {
 		if scope.Shared || scope.AllObjects {
 			return sharedColl, nil
 		}
-		if obj == nil {
+		if ctrl == nil {
 			return nil, nil
 		}
-		return obj.Controller().PeekCollection(txCtx, q.dataset)
+		return ctrl.PeekCollection(txCtx, q.dataset)
 	}
 
 	q.store.WarmWatermark(ctx)
@@ -730,7 +755,7 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 	if scope.Shared || scope.AllObjects {
 		source = sharedSource(q.store, sharedColl, combined)
 	} else {
-		source = objectSource(q.store, q.objectId, q.dataset, q.filter)
+		source = objectSource(q.store, objectWindow{ctrl: ctrl, filter: q.filter, objectId: q.objectId, dataset: q.dataset})
 	}
 	cfg := subscribe.SubConfig{
 		Scope:       scope,
@@ -784,8 +809,8 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 			})
 		}
 		rerr := runRead(coll)
-		if errors.Is(rerr, anystore.ErrCollectionClosed) && yielded == 0 && obj != nil {
-			reopened, oerr := obj.Controller().ReopenCollection(txCtx, q.dataset)
+		if errors.Is(rerr, anystore.ErrCollectionClosed) && yielded == 0 && ctrl != nil {
+			reopened, oerr := ctrl.ReopenCollection(txCtx, q.dataset)
 			if oerr != nil {
 				return oerr
 			}
@@ -822,8 +847,8 @@ func (q *queryImpl) Subscribe(ctx context.Context, opts space.QueryOpts) (*space
 				asked = int(q.limit) + 1
 			}
 			totalCount, countErr = q.totalWithin(snapshotTx.Context(), snapshotColl, combined, asked, yielded)
-			if errors.Is(countErr, anystore.ErrCollectionClosed) && obj != nil {
-				reopened, oerr := obj.Controller().ReopenCollection(snapshotTx.Context(), q.dataset)
+			if errors.Is(countErr, anystore.ErrCollectionClosed) && ctrl != nil {
+				reopened, oerr := ctrl.ReopenCollection(snapshotTx.Context(), q.dataset)
 				if oerr != nil {
 					countErr = oerr
 				} else if reopened == nil {
@@ -1043,15 +1068,10 @@ func resolveCollection(ctx context.Context, store *spaceobjects.Store, objectId,
 		coll, err = store.SharedObjects(ctx)
 		return coll, nil, err
 	}
-	// A resident controller built before a runtime dataset was defined
-	// doesn't know its collection; reload it so a just-defined dataset
-	// reads back real rows instead of silently empty results.
-	store.EnsureDatasetRegistered(ctx, objectId, dataset)
-	obj, err := store.Get(ctx, objectId)
+	ctrl, err = store.ReadController(ctx, objectId, dataset)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query: %w", err)
 	}
-	ctrl = obj.Controller()
 	if err := checkDataset(store, ctrl, dataset); err != nil {
 		return nil, nil, err
 	}

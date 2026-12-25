@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -559,7 +560,9 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 		chunk := make([]ClaimedChange, actualEnd-start)
 		for i := range chunk {
 			chunk[i] = items[start+i]
-			o.stampObjectMeta(&chunk[i].Change)
+			if sErr := o.stampObjectMeta(&chunk[i].Change); sErr != nil {
+				return committedTotal, sErr
+			}
 		}
 		var deferred []deferredAfterApply
 		chunkApplied := 0
@@ -680,7 +683,9 @@ func (o *Object) applyWithOptionsLocked(ctx context.Context, ch crdt.Change, opt
 	if ch.VersionId == "" {
 		return crdt.ApplyResult{}, false, errors.New("object: applyDecodedLocked requires pre-stamped VersionId (any-sync OrderId)")
 	}
-	o.stampObjectMeta(&ch)
+	if err = o.stampObjectMeta(&ch); err != nil {
+		return crdt.ApplyResult{}, false, err
+	}
 	res, applied, err = o.ctrl.ApplyChangeWithOptions(ctx, ch, opts)
 	if err != nil || !applied {
 		return res, applied, err
@@ -713,66 +718,43 @@ func (o *Object) setApplyGap(gap bool) {
 	}
 }
 
-// stampObjectMeta fills ch.ObjectAuthor / ObjectCreatedAt from the
-// tree's root change, and ch.Creator from the per-change signer.
+// stampObjectMeta fills what the change's envelope and the object's root tell
+// a handler: ch.ObjectAuthor and ch.ObjectCreatedAt (stampRootMeta), and
+// ch.Creator and ch.PrevIds from the change itself. Creator is the signer of
+// this change; in a shared object it differs from ObjectAuthor.
 //
-// ObjectAuthor / ObjectCreatedAt are constant across every change in
-// a tree (the root is immutable + signed), so handlers that
-// auto-stamp record-level fields like `author` and `createdAt` can
-// rely on them regardless of which specific change is being applied.
-//
-// Creator comes from THIS change's any-sync envelope (the signer of
-// the individual change, not the tree root) — looked up via
-// tree.GetChange(ch.ChangeId). For the root change Creator and
-// ObjectAuthor coincide; for subsequent changes in shared / multi-
-// author objects they diverge.
-//
-// No-op when the tree isn't wired (tests / pre-bind drains), when
-// the root has no Identity attached (derived trees in some flows),
-// or when the change is not yet attached to the tree (hand-built
-// changes in tests).
-func (o *Object) stampObjectMeta(ch *crdt.Change) {
-	o.stampObjectMetaFromTree(ch, o.tree)
-}
-
-// stampObjectMetaFromTree is the tree-explicit form of stampObjectMeta.
-// Used by replayLocked when a tree-bound listener fires before
-// SetTree has wired o.tree — the tree is in hand via the listener
-// callback, but the Object hasn't been promoted to "the tree owner"
-// yet. Without this path, replays during the build phase find
-// o.tree == nil and silently skip Creator stamping, producing
-// records whose author is missing on every joiner.
-func (o *Object) stampObjectMetaFromTree(ch *crdt.Change, tree objecttree.ObjectTree) {
-	if tree == nil {
-		return
+// A change the tree does not have (hand-built in tests) keeps what it came
+// with. Any other failed lookup is an error: applied without its creator, the
+// change would lose its author and the edits only the author may make.
+func (o *Object) stampObjectMeta(ch *crdt.Change) error {
+	if o.tree == nil || o.tree.UnmarshalledHeader() == nil {
+		return nil
 	}
-	root := tree.Root()
-	if root == nil {
-		return
+	stampRootMeta(ch, o.tree)
+	if (ch.Creator != "" && ch.PrevIds != nil) || ch.ChangeId == "" {
+		return nil
 	}
-	if ch.ObjectCreatedAt == 0 {
-		ch.ObjectCreatedAt = root.Timestamp
+	tc, err := treeChange(o.tree, ch.ChangeId)
+	if err != nil {
+		return fmt.Errorf("object: author of change %s: %w", ch.ChangeId, err)
 	}
-	if ch.ObjectAuthor == "" && root.Identity != nil {
-		ch.ObjectAuthor = root.Identity.Account()
+	if tc == nil {
+		return nil
 	}
-	if (ch.Creator == "" || ch.PrevIds == nil) && ch.ChangeId != "" {
-		if tc, err := tree.GetChange(ch.ChangeId); err == nil && tc != nil {
-			if ch.Creator == "" && tc.Identity != nil {
-				ch.Creator = tc.Identity.Account()
-			}
-			if ch.PrevIds == nil {
-				ch.PrevIds = tc.PreviousIds
-			}
-		}
+	if ch.Creator == "" && tc.Identity != nil {
+		ch.Creator = tc.Identity.Account()
 	}
+	if ch.PrevIds == nil {
+		ch.PrevIds = tc.PreviousIds
+	}
+	return nil
 }
 
 // plaintextSpecFor resolves the object's plaintext class from the
 // tree root's ChangeType. The tree is passed explicitly (not read from
 // o.tree) because inbound replay may fire from the synctree build
 // listener before o.tree is wired — same reason as
-// stampObjectMetaFromTree. Returns nil for regular encrypted objects,
+// stampRootMeta. Returns nil for regular encrypted objects,
 // a nil tree, or a root without change info (defensive: an
 // unresolvable root must never silently downgrade to plaintext).
 func (o *Object) plaintextSpecFor(tree objecttree.ObjectTree) *PlaintextSpec {
@@ -1006,6 +988,7 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		ShouldBeEncrypted: spec == nil,
 		DataType:          dataType,
 		Timestamp:         ch.Timestamp,
+		IsSnapshot:        snapshotDue(o.tree),
 	})
 	if err != nil {
 		if headsMoved(headsBefore, o.tree.Heads()) {
@@ -1330,6 +1313,10 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		item.orderId = ch.OrderId
 		item.addSeq = ch.AddSeq
 		item.timestamp = ch.Timestamp
+		item.prevIds = ch.PreviousIds
+		if ch.Identity != nil {
+			item.creator = ch.Identity.Account()
+		}
 		batch = append(batch, item)
 		return true
 	}
@@ -1352,8 +1339,10 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		decoded.AddSeq = item.addSeq
 		decoded.Timestamp = item.timestamp
 		decoded.VersionId = crdt.VersionId(item.orderId)
+		decoded.Creator = item.creator
+		decoded.PrevIds = item.prevIds
 		if decoded.ProtoVersion <= crdt.SupportedProtoVersion && checkPlaintextDataset(spec, decoded.Dataset) == nil {
-			o.stampObjectMetaFromTree(&decoded, tree)
+			stampRootMeta(&decoded, tree)
 			if o.warmGate != nil {
 				o.warmGate(ctx, &decoded)
 			}
@@ -1761,9 +1750,58 @@ func (o *Object) Replaying() bool { return o.replaying }
 type replayItem struct {
 	changeId  string
 	orderId   string
+	creator   string
+	prevIds   []string
+	raw       []byte
 	addSeq    uint64
 	timestamp int64
-	raw       []byte
+}
+
+// SnapshotInterval is the loaded-tree length at which a local write also
+// becomes a tree snapshot: later loads and full syncs start from it. Zero,
+// the default, writes none.
+var SnapshotInterval atomic.Int64
+
+// stampRootMeta fills ch.ObjectAuthor and ch.ObjectCreatedAt, the same for
+// every change of the object, from its root. The tree is passed in because a
+// replay may run before the Object owns it. A derived root has no author.
+func stampRootMeta(ch *crdt.Change, tree objecttree.ObjectTree) {
+	// Not tree.Root(): the loaded tree starts at its last common snapshot.
+	root := tree.UnmarshalledHeader()
+	if root == nil {
+		return
+	}
+	if ch.ObjectCreatedAt == 0 {
+		ch.ObjectCreatedAt = root.Timestamp
+	}
+	if ch.ObjectAuthor == "" && root.Identity != nil {
+		ch.ObjectAuthor = root.Identity.Account()
+	}
+}
+
+// treeChange returns the change with id, without its payload, or nil when the
+// tree does not have it. A change below the snapshot the tree is loaded from
+// is read from storage; the caller holds the tree's lock.
+func treeChange(tree objecttree.ObjectTree, id string) (*objecttree.Change, error) {
+	ch, err := tree.GetChange(id)
+	if !errors.Is(err, objecttree.ErrNoChangeInTree) {
+		return ch, err
+	}
+	ctx := context.Background()
+	if has, err := tree.Storage().Has(ctx, id); err != nil || !has {
+		return nil, err
+	}
+	stored, err := tree.Storage().Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	builder := objecttree.NewEmptyDataChangeBuilder(crypto.NewKeyStorage(), tree.Header())
+	return builder.Unmarshall(stored.RawTreeChangeWithId(), false)
+}
+
+func snapshotDue(tree objecttree.ObjectTree) bool {
+	n := SnapshotInterval.Load()
+	return n > 0 && int64(tree.Len()) >= n
 }
 
 // RetryPause is the pause after a failed attempt: Min after the first,

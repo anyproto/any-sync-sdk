@@ -1,6 +1,9 @@
 package spaceobjects
 
-import "sync/atomic"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 const (
 	loadFlagRebuilding uint32 = 1 << iota
@@ -12,6 +15,20 @@ const (
 
 type loadState struct {
 	flags atomic.Uint32
+	// reader serves reads while the tree loads; nil when the stored rows
+	// need the load.
+	reader atomic.Pointer[rowReader]
+	// decided closes once reader is set or known to stay nil.
+	decided chan struct{}
+	decide  sync.Once
+}
+
+// publish settles what reads that arrive during the load go through.
+func (ls *loadState) publish(r *rowReader) {
+	ls.decide.Do(func() {
+		ls.reader.Store(r)
+		close(ls.decided)
+	})
 }
 
 func (ls *loadState) addFlags(mask uint32) {
@@ -32,15 +49,15 @@ func (ls *loadState) clearFlags(mask uint32) {
 	}
 }
 
-func (s *Store) beginLoad(objectId string, flags uint32) *loadState {
-	ls := &loadState{}
-	ls.flags.Store(flags)
+func (s *Store) beginLoad(objectId string) *loadState {
+	ls := &loadState{decided: make(chan struct{})}
 	s.loads.Store(objectId, ls)
 	return ls
 }
 
-func (s *Store) endLoad(objectId string) {
+func (s *Store) endLoad(objectId string, ls *loadState) {
 	s.loads.Delete(objectId)
+	ls.publish(nil)
 }
 
 func (s *Store) hasLoadFlag(objectId string, flag uint32) bool {

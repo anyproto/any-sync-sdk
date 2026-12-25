@@ -45,6 +45,11 @@ object never wrote has no stored version and never triggers a rebuild. A
 stored version for a dataset the Controller does not register is ignored,
 because a replay would not reproduce those rows.
 
+An SDK that looks up a change's author in the loaded tree alone builds wrong
+rows from a tree with snapshots. When a space's store first opens, every object whose
+tree is loaded from a snapshot gets stored version 0 for its datasets, which
+no handler registers, so its rows are rebuilt once.
+
 The comparison is per (object, dataset); the rebuild is per object, because
 one tree carries every dataset of the object and a replay re-applies all of
 it.

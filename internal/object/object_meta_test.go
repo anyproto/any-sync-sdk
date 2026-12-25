@@ -1,10 +1,12 @@
 package object
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,16 +23,39 @@ type fakeTree struct {
 	id      string
 	root    *objecttree.Change
 	changes map[string]*objecttree.Change
+	header  *treechangeproto.RawTreeChangeWithId
+	stored  objecttree.Storage
 }
 
-func (f *fakeTree) Id() string               { return f.id }
-func (f *fakeTree) Heads() []string          { return []string{f.id} }
-func (f *fakeTree) Root() *objecttree.Change { return f.root }
+func (f *fakeTree) Id() string                             { return f.id }
+func (f *fakeTree) Heads() []string                        { return []string{f.id} }
+func (f *fakeTree) UnmarshalledHeader() *objecttree.Change { return f.root }
 func (f *fakeTree) GetChange(id string) (*objecttree.Change, error) {
 	if c, ok := f.changes[id]; ok {
 		return c, nil
 	}
-	return nil, errors.New("not found")
+	return nil, objecttree.ErrNoChangeInTree
+}
+func (f *fakeTree) Header() *treechangeproto.RawTreeChangeWithId { return f.header }
+func (f *fakeTree) Storage() objecttree.Storage                  { return f.stored }
+
+// fakeStorage holds the changes a tree has below its loaded snapshot.
+type fakeStorage struct {
+	objecttree.Storage
+	changes map[string]objecttree.StorageChange
+	err     error // fails every read
+}
+
+func (f *fakeStorage) Has(_ context.Context, id string) (bool, error) {
+	_, ok := f.changes[id]
+	return ok, f.err
+}
+
+func (f *fakeStorage) Get(_ context.Context, id string) (objecttree.StorageChange, error) {
+	if c, ok := f.changes[id]; ok {
+		return c, nil
+	}
+	return objecttree.StorageChange{}, errors.New("not found")
 }
 
 func mustGenKey(t *testing.T) crypto.PubKey {
@@ -68,7 +93,7 @@ func TestStampObjectMeta_PeerChange(t *testing.T) {
 	o := &Object{tree: tree}
 	ch := crdt.Change{ChangeId: "ch-peer"}
 
-	o.stampObjectMeta(&ch)
+	require.NoError(t, o.stampObjectMeta(&ch))
 
 	assert.Equal(t, authorKey.Account(), ch.ObjectAuthor, "ObjectAuthor must be the root signer")
 	assert.Equal(t, peerKey.Account(), ch.Creator, "Creator must be the per-change signer")
@@ -96,7 +121,7 @@ func TestStampObjectMeta_RootChange(t *testing.T) {
 	o := &Object{tree: tree}
 	ch := crdt.Change{ChangeId: "root-id"}
 
-	o.stampObjectMeta(&ch)
+	require.NoError(t, o.stampObjectMeta(&ch))
 
 	assert.Equal(t, authorKey.Account(), ch.ObjectAuthor)
 	assert.Equal(t, authorKey.Account(), ch.Creator)
@@ -128,7 +153,7 @@ func TestStampObjectMeta_LocalWrite(t *testing.T) {
 	o := &Object{tree: tree}
 	ch := crdt.Change{ChangeId: "ch-local"}
 
-	o.stampObjectMeta(&ch)
+	require.NoError(t, o.stampObjectMeta(&ch))
 
 	assert.Equal(t, localKey.Account(), ch.Creator)
 	assert.Equal(t, localKey.Account(), ch.ObjectAuthor)
@@ -140,7 +165,7 @@ func TestStampObjectMeta_NoTree(t *testing.T) {
 	o := &Object{}
 	ch := crdt.Change{ChangeId: "ch-x"}
 
-	o.stampObjectMeta(&ch)
+	require.NoError(t, o.stampObjectMeta(&ch))
 
 	assert.Empty(t, ch.Creator)
 	assert.Empty(t, ch.ObjectAuthor)
@@ -161,11 +186,12 @@ func TestStampObjectMeta_ChangeNotInTree(t *testing.T) {
 		id:      "obj-1",
 		root:    root,
 		changes: map[string]*objecttree.Change{},
+		stored:  &fakeStorage{},
 	}
 	o := &Object{tree: tree}
 	ch := crdt.Change{ChangeId: "ch-missing"}
 
-	o.stampObjectMeta(&ch)
+	require.NoError(t, o.stampObjectMeta(&ch))
 
 	assert.Empty(t, ch.Creator)
 	assert.Equal(t, authorKey.Account(), ch.ObjectAuthor)
@@ -203,9 +229,49 @@ func TestStampObjectMeta_PreservesPrestamped(t *testing.T) {
 		ObjectCreatedAt: 999,
 	}
 
-	o.stampObjectMeta(&ch)
+	require.NoError(t, o.stampObjectMeta(&ch))
 
 	assert.Equal(t, "preset-creator", ch.Creator)
 	assert.Equal(t, "preset-author", ch.ObjectAuthor)
 	assert.Equal(t, int64(999), ch.ObjectCreatedAt)
+}
+
+// A change below the snapshot the tree is loaded from (a parked change
+// drained later) keeps its signer and parents: they come from storage.
+func TestStampObjectMeta_ChangeBelowTheLoadedSnapshot(t *testing.T) {
+	authorKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	peerKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	root, header, err := objecttree.NewChangeBuilder(crypto.NewKeyStorage(), nil).BuildRoot(objecttree.InitialContent{
+		PrivKey: authorKey, SpaceId: "space", ChangeType: "type", Timestamp: 1700000000,
+	})
+	require.NoError(t, err)
+	_, raw, err := objecttree.NewChangeBuilder(crypto.NewKeyStorage(), header).Build(objecttree.BuilderContent{
+		TreeHeadIds: []string{"parent-a", "parent-b"}, SnapshotBaseId: header.Id, PrivKey: peerKey, Content: []byte("payload"), Unencrypted: true,
+	})
+	require.NoError(t, err)
+	tree := &fakeTree{id: header.Id, root: root, header: header, stored: &fakeStorage{
+		changes: map[string]objecttree.StorageChange{raw.Id: {Id: raw.Id, RawChange: raw.RawChange}},
+	}}
+	ch := crdt.Change{ChangeId: raw.Id}
+
+	require.NoError(t, (&Object{tree: tree}).stampObjectMeta(&ch))
+
+	assert.Equal(t, peerKey.GetPublic().Account(), ch.Creator)
+	assert.Equal(t, []string{"parent-a", "parent-b"}, ch.PrevIds)
+	assert.Equal(t, authorKey.GetPublic().Account(), ch.ObjectAuthor)
+	assert.Equal(t, int64(1700000000), ch.ObjectCreatedAt)
+}
+
+// A change whose author can't be read is not applied as one without an author.
+func TestStampObjectMeta_FailedLookup(t *testing.T) {
+	failed := errors.New("read failed")
+	tree := &fakeTree{id: "obj-1", root: &objecttree.Change{Id: "obj-1"}, stored: &fakeStorage{err: failed}}
+	ch := crdt.Change{ChangeId: "ch", VersionId: "v1"}
+
+	assert.ErrorIs(t, (&Object{tree: tree}).stampObjectMeta(&ch), failed)
+	_, applied, err := (&Object{tree: tree}).applyWithOptionsLocked(context.Background(), ch, crdt.ApplyOptions{})
+	assert.ErrorIs(t, err, failed)
+	assert.False(t, applied)
 }

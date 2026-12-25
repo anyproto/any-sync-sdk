@@ -19,8 +19,8 @@ type Version = string
 // History-surface errors.
 var (
 	// ErrHistoryTruncated — the causal past starts before the locally
-	// stored history. Nothing returns it: the SDK writes no tree
-	// snapshots (docs/version-history.md §9).
+	// stored history. Nothing returns it: the full history is local
+	// (docs/version-history.md §9).
 	ErrHistoryTruncated = errors.New("space: history: earlier changes not available on this device")
 	// ErrViewTooLarge — the requested cut materializes more state than
 	// a view may hold; narrow the scope (dataset / record).
@@ -94,8 +94,8 @@ type ChangeMeta struct {
 	Dataset   string
 	TraceIds  []string
 	Touched   []TouchedRecord
-	// Truncated is always false: the SDK writes no tree snapshots, so the
-	// full history is local (docs/version-history.md §9).
+	// Truncated is always false: the full history is local
+	// (docs/version-history.md §9).
 	Truncated bool
 	GroupSize int // 1 unless coalesced
 }

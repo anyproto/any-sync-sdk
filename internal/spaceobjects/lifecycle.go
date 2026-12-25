@@ -79,6 +79,12 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if s.cs == nil {
 		return nil, errNoSpace
 	}
+	ls := s.beginLoad(objectId)
+	defer s.endLoad(objectId, ls)
+	// A reader's handles are the ones the object is about to use.
+	if err = s.dropReader(ctx, objectId); err != nil {
+		return nil, err
+	}
 	ctrlStart := time.Now()
 	ctrl, err := s.newController(ctx, objectId)
 	ctrlDur = time.Since(ctrlStart)
@@ -97,17 +103,14 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	// Rebuilds skip read tracking (readState survives the wipe and re-projects after);
 	// in-flight rebuilds also mark rebuilding up front before any seed probe.
 	firstRestore = ctrl.MaxAddSeq() == 0 || rebuilding
-	var initFlags uint32
 	if pending {
-		initFlags |= loadFlagRebuilding | loadFlagSkipReadTrack
+		ls.addFlags(loadFlagRebuilding | loadFlagSkipReadTrack)
 	} else if len(stale) > 0 {
-		initFlags |= loadFlagSkipReadTrack
+		ls.addFlags(loadFlagSkipReadTrack)
 	}
 	if firstRestore {
-		initFlags |= loadFlagSkipHistory
+		ls.addFlags(loadFlagSkipHistory)
 	}
-	ls := s.beginLoad(objectId, initFlags)
-	defer s.endLoad(objectId)
 
 	seedPending := false
 	var publishedSets [][]string
@@ -122,6 +125,14 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 				ls.clearFlags(loadFlagSkipReadTrack)
 			}
 		}
+	}
+
+	// Opening the tree is the slow part. Reads go on through ctrl meanwhile
+	// when the rows are already current.
+	if last, ok := s.storedHead(ctx, objectId); ok && last <= ctrl.MaxAddSeq() && s.rowsComplete(ctx, ctrl) {
+		ls.publish(&rowReader{ctrl: ctrl, maxAddSeq: ctrl.MaxAddSeq()})
+	} else {
+		ls.publish(nil)
 	}
 
 	gate := s.gateFor(objectId, ctrl)
@@ -164,6 +175,11 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		return tree, openErr
 	})
 	if err != nil {
+		// No object owns the handles that reads opened meanwhile.
+		ls.reader.Store(nil)
+		if cErr := ctrl.CloseOwnedCollections(); cErr != nil {
+			storeLog.Warn("close handles of a failed load", zap.String("objectId", objectId), zap.Error(cErr))
+		}
 		gone := treeDeleted(err) || errors.Is(err, space.ErrObjectNotFound)
 		switch {
 		case s.gaps == nil:
@@ -179,6 +195,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	closeOnErr := true
 	defer func() {
 		if closeOnErr {
+			ls.reader.Store(nil)
 			hasGap := obj.HasApplyGap()
 			_ = obj.Close()
 			if rebuilding && !wasGapped && !ctrl.ReindexPending() && !hasGap && s.gaps != nil &&

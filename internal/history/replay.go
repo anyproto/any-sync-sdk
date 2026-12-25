@@ -176,6 +176,7 @@ func BuildView(ctx context.Context, p ViewParams) (*View, error) {
 			AclList:         p.Acl,
 			Heads:           p.Heads,
 			IncludeBeforeId: true,
+			FromRoot:        true,
 		})
 		if err != nil {
 			return nil, mapTreeErr(err)
@@ -438,6 +439,8 @@ func mapTreeErr(err error) error {
 		return nil
 	case errors.Is(err, objecttree.ErrLoadBeforeRoot):
 		return fmt.Errorf("%w: %v", ErrHistoryTruncated, err)
+	case errors.Is(err, objecttree.ErrNoChangeInTree):
+		return fmt.Errorf("%w: %v", ErrVersionNotFound, err)
 	default:
 		return fmt.Errorf("history: build history tree: %w", err)
 	}

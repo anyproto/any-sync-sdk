@@ -167,6 +167,18 @@ func TestE2E_AccountIcon_ContactFetch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, before, cdn.Requests(), "a cached avatar is not refetched")
 
+	// Freed: the cached avatar goes, and the next open fetches it again.
+	freed, err := joiner.FreeUpFileCache(ctx, 1<<30)
+	require.NoError(t, err)
+	assert.Positive(t, freed)
+	rd, err = joiner.Identities().OpenIcon(ctx, ownerId)
+	require.NoError(t, err)
+	got, err = io.ReadAll(rd)
+	require.NoError(t, rd.Close())
+	require.NoError(t, err)
+	assert.Equal(t, icon, got)
+	assert.Greater(t, cdn.Requests(), before, "a freed avatar is fetched again")
+
 	// A second device of the owner (same account key, its own device
 	// key): it syncs the profile row and then the avatar's file row,
 	// serves the avatar itself, and its boot republish must not drop

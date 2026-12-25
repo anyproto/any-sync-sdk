@@ -325,6 +325,9 @@ func Open(ctx context.Context, cfg config.Config, provider auth.Provider) (*SDK,
 	filesUpload.SetCanWriteFn(canWriteFile)
 	filesUpload.SetQueue(filesQueue)
 	filesFetch := fetch.New(filesStore, baseURL)
+	// A public object that reports gone is asked for from the fileV2
+	// fleet; with no file nodes the request fails and the read stays gone.
+	filesFetch.SetURLResolver(filesBroker.RequestDownload)
 	// P2P files: serve our stored CAR objects to LAN peers and
 	// prefer a LAN peer over the public GET when fetching. Rides the
 	// existing p2p toggle; the peer store + DRPC server come from the app.

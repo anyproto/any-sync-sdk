@@ -166,6 +166,15 @@ fails the `Read` there. Content resolves through a source ladder:
    for durable files only. The base URL is resolved once from the
    network's fileV2 nodes and cached; `config.Files.PublicReadBaseUrl`
    overrides it for deployments that front the object store themselves.
+   When that URL answers 404 or 403, the SDK asks a fileV2 node for a
+   URL of the object (`RequestDownload`) and repeats the read there at
+   once. An open or a background fetch asks at most once, and each node
+   has 8 s to answer before the next one is asked. A URL from the node
+   that fails, for any reason, sends the read back to the public URL
+   and is not used again.
+   When the node refuses, as it does for a caller that is not a member
+   of the space, or does not know the object, the first read of the
+   object retries the public URL five times, 2 s apart, and then fails.
 
 Every fetched block is verified and persisted into a sparse local CAR,
 so streaming, seeking and interrupted reads accrete toward a complete
@@ -270,3 +279,38 @@ the space key, such as the filenode-v2 broker running headless with
 selective sync: `ListObjects` returns payloads objects classified by their
 signed root change type, `ListRows` returns one object's rows with the
 sealed secrets withheld.
+
+The view also implements `PayloadsInspector`, the completeness check for a
+reader that indexes every payloads object. `InspectObjects` lists the
+materialized payloads trees with their watermarks, and in `Unresolved` the
+head entries it cannot prove to be another tree type. It is an ordered
+two-step snapshot:
+
+1. One any-sync storage transaction reads `MaxLastAddSeq`, the head entries
+   and each tree's `MaxStoredAddSeq`: the highest add sequence among its
+   stored, attached, non-root changes, 0 for a root-only tree.
+2. One SDK-db transaction, opened after the first ends, reads `Generation`,
+   `MaxApplySeq` and each tree's `MaxAddSeq`, `ReindexPending`,
+   `ReplayWindowOpen`, `Stale` and `Health`.
+
+Storage commits a change before the SDK replays it, so
+`PayloadsTreeInfo.Complete()` proves that every change stored at step 1 has
+been replayed: `MaxAddSeq >= MaxStoredAddSeq` with no pending rebuild, open
+replay window, stale handler version, parked change or unsatisfied upgrade
+mark. Replayed means applied to the rows, or skipped for good: a payload
+that does not decode and a change for a dataset the store does not project
+move the cursor without a row. A concurrent write can only make a tree
+report incomplete. `LastAddSeq` also moves when known changes are
+redelivered, so it is not the bound to compare `MaxAddSeq` with.
+
+The proof needs the sync storage to keep every commit the rows were built
+from: a storage file that loses its last commits reuses their add sequences
+for other changes, and a tree replayed past a lost change then reports
+complete without the change stored in its place. A reader that deletes data
+on this proof sets `config.Storage.DurableSpaceCommits`, which syncs every
+storage commit to disk, and does not run on a storage file restored from a
+backup older than its SDK db.
+
+A tree can stay incomplete for as long as its cause lasts: a change sealed
+with a read key the reader does not hold, a change for a type the reader
+does not sync, or a change of a protocol version the SDK does not support.

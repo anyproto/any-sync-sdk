@@ -27,6 +27,7 @@ import (
 	"time"
 
 	anystorev1 "github.com/anyproto/any-store"
+	queryv1 "github.com/anyproto/any-store/query"
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
@@ -332,14 +333,16 @@ type Store struct {
 	readMat      *readMaterializer
 
 	// Background re-index sweep state coordinated with the shared mb sweeper.
-	sweeper      *ReindexSweeper
-	ownsSweeper  bool
-	sweepMu      sync.Mutex
-	sweepCtx     context.Context
-	sweepCancel  context.CancelFunc
-	sweepActive  sync.WaitGroup
-	sweepStarted bool
-	sweepClosed  bool
+	sweeper *ReindexSweeper
+	// onTreeTerminal is StoreConfig.OnTreeTerminal; nil when unset.
+	onTreeTerminal func(treeId string)
+	ownsSweeper    bool
+	sweepMu        sync.Mutex
+	sweepCtx       context.Context
+	sweepCancel    context.CancelFunc
+	sweepActive    sync.WaitGroup
+	sweepStarted   bool
+	sweepClosed    bool
 	// datasetVersions holds per-dataset runtime handler version overrides.
 	datasetVersions map[string]int
 	// gaps holds the ids of objects whose stored changes may sit above
@@ -468,7 +471,27 @@ func (s *Store) get(ctx context.Context, objectId string, payload *treestorage.T
 		return nil, false, err
 	}
 	s.touchReleased(objectId)
+	s.catchUpGap(ctx, objectId, obj)
 	return obj, false, nil
+}
+
+// gapRetryMin is the pause after an object's first failed catch-up; it
+// doubles up to objectCacheTTL. Var: test seam.
+var gapRetryMin = time.Second
+
+// catchUpGap replays the unapplied changes of a resident object in the
+// gap set. Only a load does so otherwise, and every Get puts the eviction
+// before that load off by another TTL. The Get returns the Object
+// whatever the replay ends with: the gap stays recorded.
+func (s *Store) catchUpGap(ctx context.Context, objectId string, obj *object.Object) {
+	if !s.gaps.Has(objectId) {
+		return
+	}
+	err := obj.CatchUp(ctx, object.RetryPause{Min: gapRetryMin, Max: objectCacheTTL})
+	if err != nil && ctx.Err() == nil {
+		storeLog.Warn("apply gap: catch-up failed",
+			zap.String("spaceId", s.spaceId), zap.String("objectId", objectId), zap.Error(err))
+	}
 }
 
 // remoteLoadTimeout bounds the fetch of a tree the storage does not
@@ -538,6 +561,8 @@ type StoreConfig struct {
 
 	// DatasetVersions overrides consumer handler versions for named runtime datasets, bundle ids, or type xkeys.
 	DatasetVersions map[string]int
+	// OnTreeTerminal runs for a tree that will never be materialized here: purged, or declined by selective sync.
+	OnTreeTerminal func(treeId string)
 
 	// BundleIndexId overrides the object id holding the bundles dataset when different from spaceIndex (tech space).
 	BundleIndexId string
@@ -687,6 +712,7 @@ func NewStore(cfg StoreConfig) *Store {
 		disableHistory:       cfg.DisableHistory,
 		accountScopedUpgrade: cfg.AccountScopedUpgrade,
 		sweeper:              cfg.Sweeper,
+		onTreeTerminal:       cfg.OnTreeTerminal,
 	}
 	if len(cfg.DatasetVersions) > 0 {
 		s.datasetVersions = maps.Clone(cfg.DatasetVersions)
@@ -1924,6 +1950,13 @@ func (s *Store) TreeIdsByChangeType(ctx context.Context, changeType string) ([]s
 // changeType are returned together with their local replay watermark state;
 // entries that cannot be proven to be deleted or a different tree type are
 // returned in Unresolved.
+//
+// It reads any-sync storage in one transaction and the SDK db in a second one
+// that opens after the first ends. Storage commits a change before the SDK
+// replays it, so MaxAddSeq >= MaxStoredAddSeq with clean flags proves every
+// change stored at the first read is replayed; a concurrent write can only
+// make a tree look incomplete. Add sequences must not be reused: a storage
+// file that lost its last commits breaks the proof.
 func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType string) (insp space.PayloadsInspection, err error) {
 	if s.cs == nil {
 		return space.PayloadsInspection{}, errNoSpace
@@ -1932,127 +1965,185 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 	if st == nil {
 		return space.PayloadsInspection{}, errors.New("spaceobjects: space storage unavailable")
 	}
-	excluded := s.systemTreeIds(ctx, st)
-
-	var (
-		metaColl   anystore.Collection
-		metaOpened bool
-		metaIds    []string
-	)
-	if s.db != nil {
-		coll, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
-		if err == nil {
-			metaColl = coll
-			metaOpened = true
-			metaIds, err = crdt.SpaceMetaObjectIds(ctx, coll, s.spaceId)
-		} else if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
-			err = nil
-		}
-		if err != nil {
-			return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: list _meta: %w", err)
-		}
+	// Listed before the storage read: a tree is stored before it is
+	// projected, so every row listed here has its head entry in the
+	// snapshot, and a tree created during the inspection is left out.
+	metaIds, err := s.spaceMetaIds(ctx)
+	if err != nil {
+		return space.PayloadsInspection{}, err
 	}
-
-	type headCandidate struct {
-		heads      []string
-		id         string
-		lastAddSeq uint64
+	snap, err := s.inspectStorage(ctx, st, changeType)
+	if err != nil {
+		return space.PayloadsInspection{}, err
 	}
-	var candidates []headCandidate
-	inHeads := make(map[string]struct{}, len(metaIds))
-	if err := st.HeadStorage().IterateEntries(ctx, headstorage.IterOpts{}, func(e headstorage.HeadsEntry) (bool, error) {
-		inHeads[e.Id] = struct{}{}
+	snap.metaIds = metaIds
+	if insp, err = s.inspectProjection(ctx, snap, changeType); err != nil {
+		return space.PayloadsInspection{}, err
+	}
+	return insp, nil
+}
+
+// inspectStorage reads the space's head entries, their roots and each
+// changeType tree's highest stored add-seq in one any-sync read transaction.
+func (s *Store) inspectStorage(ctx context.Context, st spacestorage.SpaceStorage, changeType string) (snap storageSnapshot, err error) {
+	tx, err := st.AnyStore().ReadTx(ctx)
+	if err != nil {
+		return storageSnapshot{}, fmt.Errorf("spaceobjects: storage read tx: %w", err)
+	}
+	defer func() { _ = tx.Commit() }()
+	txCtx := tx.Context()
+	hs := st.HeadStorage()
+
+	// The transaction's first read pins the snapshot all later ones see.
+	if snap.maxLastAddSeq, err = hs.MaxLastAddSeq(txCtx); err != nil {
+		return storageSnapshot{}, fmt.Errorf("spaceobjects: max last add seq: %w", err)
+	}
+	snap.excluded = s.systemTreeIds(txCtx, st)
+	snap.inHeads = make(map[string]struct{})
+	if err = hs.IterateEntries(txCtx, headstorage.IterOpts{}, func(e headstorage.HeadsEntry) (bool, error) {
+		snap.inHeads[e.Id] = struct{}{}
 		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted {
 			return true, nil
 		}
-		if _, skip := excluded[e.Id]; skip {
+		if _, skip := snap.excluded[e.Id]; skip {
 			return true, nil
 		}
-		candidates = append(candidates, headCandidate{
+		snap.trees = append(snap.trees, storedTree{
 			heads:      slices.Clone(e.Heads),
 			id:         e.Id,
 			lastAddSeq: e.LastAddSeq,
 		})
 		return true, nil
 	}); err != nil {
-		return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: iterate heads entries: %w", err)
+		return storageSnapshot{}, fmt.Errorf("spaceobjects: iterate heads entries: %w", err)
 	}
-	// The default listing skips deleted entries; read them second so any tree
-	// deleted between the two passes appears in one of them.
-	if err := st.HeadStorage().IterateEntries(ctx, headstorage.IterOpts{Deleted: true}, func(e headstorage.HeadsEntry) (bool, error) {
-		inHeads[e.Id] = struct{}{}
+	// The default listing skips deleted entries.
+	if err = hs.IterateEntries(txCtx, headstorage.IterOpts{Deleted: true}, func(e headstorage.HeadsEntry) (bool, error) {
+		snap.inHeads[e.Id] = struct{}{}
 		return true, nil
 	}); err != nil {
-		return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: iterate deleted heads entries: %w", err)
+		return storageSnapshot{}, fmt.Errorf("spaceobjects: iterate deleted heads entries: %w", err)
 	}
 
-	var (
-		skiplistColl   anystore.Collection
-		skiplistOpened bool
-		collNames      map[string]struct{}
-		collNamesReady bool
-	)
-	isSkippedOtherType := func(id string) (bool, error) {
-		if s.db == nil {
-			return false, nil
-		}
-		if !skiplistOpened {
-			skiplistOpened = true
-			coll, err := s.db.OpenCollection(ctx, s.spaceId+"_"+skiplistDataset)
-			if err != nil {
-				if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
-					return false, nil
-				}
-				return false, fmt.Errorf("spaceobjects: open skiplist: %w", err)
+	var changes anystorev1.Collection
+	kept := snap.trees[:0]
+	for _, tree := range snap.trees {
+		ts, terr := st.TreeStorage(txCtx, tree.id)
+		if terr != nil {
+			if errors.Is(terr, treestorage.ErrUnknownTreeId) || errors.Is(terr, anystorev1.ErrCollectionNotFound) {
+				tree.root = storedRootMissing
+				kept = append(kept, tree)
+				continue
 			}
-			skiplistColl = coll
+			return storageSnapshot{}, fmt.Errorf("spaceobjects: open tree storage %s: %w", tree.id, terr)
 		}
-		if skiplistColl == nil {
+		rootCh, rerr := ts.Root(txCtx)
+		if rerr != nil {
+			return storageSnapshot{}, fmt.Errorf("spaceobjects: read tree root %s: %w", tree.id, rerr)
+		}
+		raw := rootCh.RawTreeChangeWithId()
+		if raw == nil || raw.GetId() != tree.id {
+			tree.root = storedRootUnverified
+			kept = append(kept, tree)
+			continue
+		}
+		root, perr := parseVerifiedRoot(raw)
+		if perr != nil {
+			tree.root = storedRootUnverified
+			kept = append(kept, tree)
+			continue
+		}
+		if root.ChangeType != changeType {
+			continue
+		}
+		tree.root = storedRootMatch
+		if tree.lastAddSeq > 0 {
+			if changes == nil {
+				if changes, err = st.AnyStore().OpenCollection(txCtx, objecttree.CollName); err != nil {
+					return storageSnapshot{}, fmt.Errorf("spaceobjects: open changes: %w", err)
+				}
+			}
+			if tree.maxStoredAddSeq, err = maxStoredAddSeq(txCtx, changes, tree.id, rootCh.OrderId); err != nil {
+				return storageSnapshot{}, fmt.Errorf("spaceobjects: max stored add seq %s: %w", tree.id, err)
+			}
+		}
+		kept = append(kept, tree)
+	}
+	snap.trees = kept
+	return snap, nil
+}
+
+// inspectProjection reads, in one SDK-db read transaction, how far the SDK
+// has projected the trees of snap. Everything that may write or create runs
+// before the transaction opens; inside it collections are only opened.
+func (s *Store) inspectProjection(ctx context.Context, snap storageSnapshot, changeType string) (insp space.PayloadsInspection, err error) {
+	insp.MaxLastAddSeq = snap.maxLastAddSeq
+	spec, err := s.staleSpec()
+	if err != nil {
+		return insp, err
+	}
+	txCtx := ctx
+	if s.db != nil {
+		s.WarmWatermark(ctx)
+		tx, terr := s.db.ReadTx(ctx)
+		if terr != nil {
+			return insp, fmt.Errorf("spaceobjects: sdk read tx: %w", terr)
+		}
+		defer func() { _ = tx.Commit() }()
+		txCtx = tx.Context()
+		if insp.Generation, insp.MaxApplySeq, err = s.CommittedWatermark(txCtx); err != nil {
+			return insp, fmt.Errorf("spaceobjects: committed watermark: %w", err)
+		}
+	}
+	metaColl, err := s.openExisting(txCtx, crdt.MetaCollectionName)
+	if err != nil {
+		return insp, fmt.Errorf("spaceobjects: open _meta: %w", err)
+	}
+	skiplist, err := s.openExisting(txCtx, s.spaceId+"_"+skiplistDataset)
+	if err != nil {
+		return insp, fmt.Errorf("spaceobjects: open skiplist: %w", err)
+	}
+	parked, err := s.parkedByObject(txCtx)
+	if err != nil {
+		return insp, fmt.Errorf("spaceobjects: scan detached: %w", err)
+	}
+	readMeta := func(id string) (crdt.MetaRow, bool, error) {
+		if metaColl == nil {
+			return crdt.MetaRow{}, false, nil
+		}
+		row, found, rerr := crdt.ReadMetaRow(txCtx, metaColl, id)
+		if rerr != nil {
+			return crdt.MetaRow{}, false, fmt.Errorf("spaceobjects: read _meta %s: %w", id, rerr)
+		}
+		return row, found, nil
+	}
+	isSkippedOtherType := func(id string) (bool, error) {
+		if skiplist == nil {
 			return false, nil
 		}
-		doc, err := skiplistColl.FindId(ctx, id)
-		if err != nil {
-			if errors.Is(err, anystore.ErrDocNotFound) {
+		doc, ferr := skiplist.FindId(txCtx, id)
+		if ferr != nil {
+			if errors.Is(ferr, anystore.ErrDocNotFound) {
 				return false, nil
 			}
-			return false, fmt.Errorf("spaceobjects: read skiplist %s: %w", id, err)
+			return false, fmt.Errorf("spaceobjects: read skiplist %s: %w", id, ferr)
 		}
 		tv := doc.Value().Get(skiplistTypeKey)
 		return tv != nil && tv.Type() == anyenc.TypeString && string(tv.GetStringBytes()) != changeType, nil
 	}
-	readMeta := func(id string) (crdt.MetaRow, bool, error) {
-		if s.db == nil {
-			return crdt.MetaRow{}, false, nil
-		}
-		if !metaOpened {
-			metaOpened = true
-			coll, err := s.db.OpenCollection(ctx, crdt.MetaCollectionName)
-			if err != nil {
-				if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
-					return crdt.MetaRow{}, false, nil
-				}
-				return crdt.MetaRow{}, false, fmt.Errorf("spaceobjects: open _meta: %w", err)
-			}
-			metaColl = coll
-		}
-		if metaColl == nil {
-			return crdt.MetaRow{}, false, nil
-		}
-		row, found, err := crdt.ReadMetaRow(ctx, metaColl, id)
-		if err != nil {
-			return crdt.MetaRow{}, false, fmt.Errorf("spaceobjects: read _meta %s: %w", id, err)
-		}
-		return row, found, nil
-	}
+	var (
+		collNames      map[string]struct{}
+		collNamesReady bool
+	)
 	hasDatasetColl := func(id string) (bool, error) {
 		if s.db == nil {
 			return false, nil
 		}
 		if !collNamesReady {
 			collNamesReady = true
-			names, err := s.db.GetCollectionNames(ctx)
-			if err != nil {
-				return false, fmt.Errorf("spaceobjects: list collections: %w", err)
+			names, nerr := s.db.GetCollectionNames(txCtx)
+			if nerr != nil {
+				return false, fmt.Errorf("spaceobjects: list collections: %w", nerr)
 			}
 			collNames = make(map[string]struct{}, len(names))
 			for _, name := range names {
@@ -2063,98 +2154,164 @@ func (s *Store) InspectTreeIdsByChangeType(ctx context.Context, changeType strin
 		return ok, nil
 	}
 
-	for _, cand := range candidates {
-		ts, err := st.TreeStorage(ctx, cand.id)
-		if err != nil {
-			if errors.Is(err, treestorage.ErrUnknownTreeId) || errors.Is(err, anystorev1.ErrCollectionNotFound) {
-				skippedOther, serr := isSkippedOtherType(cand.id)
-				if serr != nil {
-					return space.PayloadsInspection{}, serr
-				}
-				if skippedOther {
-					continue
-				}
-				deleted, derr := s.TreeDeleted(ctx, cand.id)
-				if derr != nil {
-					return space.PayloadsInspection{}, derr
-				}
-				if deleted {
-					continue
-				}
-				metaRow, metaFound, merr := readMeta(cand.id)
-				if merr != nil {
-					return space.PayloadsInspection{}, merr
-				}
-				if metaFound && metaRow.Deleted {
-					continue
-				}
-				if !s.SelectiveMode() && !metaFound {
-					hasColl, cerr := hasDatasetColl(cand.id)
-					if cerr != nil {
-						return space.PayloadsInspection{}, cerr
-					}
-					if !hasColl {
-						continue
-					}
-				}
-				insp.Unresolved = append(insp.Unresolved, cand.id)
+	for _, tree := range snap.trees {
+		switch tree.root {
+		case storedRootUnverified:
+			insp.Unresolved = append(insp.Unresolved, tree.id)
+		case storedRootMissing:
+			skippedOther, serr := isSkippedOtherType(tree.id)
+			if serr != nil {
+				return insp, serr
+			}
+			if skippedOther {
 				continue
 			}
-			return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: open tree storage %s: %w", cand.id, err)
+			metaRow, metaFound, merr := readMeta(tree.id)
+			if merr != nil {
+				return insp, merr
+			}
+			if metaFound && metaRow.Deleted {
+				continue
+			}
+			if !s.SelectiveMode() && !metaFound {
+				hasColl, cerr := hasDatasetColl(tree.id)
+				if cerr != nil {
+					return insp, cerr
+				}
+				if !hasColl {
+					continue
+				}
+			}
+			insp.Unresolved = append(insp.Unresolved, tree.id)
+		case storedRootMatch:
+			metaRow, metaFound, merr := readMeta(tree.id)
+			if merr != nil {
+				return insp, merr
+			}
+			// Deleted after the storage read.
+			if metaFound && metaRow.Deleted {
+				continue
+			}
+			health := space.ObjectHealth{ObjectId: tree.id}
+			if metaFound {
+				health.UpgradeMarks = crdt.UnsatisfiedUpgradeMarks(metaRow.UpgradeVersions, spec.ProtoVersion, spec.FormatVersions)
+			}
+			if p, ok := parked[tree.id]; ok {
+				health.ParkedCount = p.count
+				if p.oldestSec > 0 {
+					health.OldestParkedAt = time.Unix(p.oldestSec, 0).UTC()
+				}
+			}
+			insp.Materialized = append(insp.Materialized, space.PayloadsTreeInfo{
+				Heads:            tree.heads,
+				TreeId:           tree.id,
+				Health:           health,
+				LastAddSeq:       tree.lastAddSeq,
+				MaxAddSeq:        metaRow.MaxAddSeq,
+				MaxStoredAddSeq:  tree.maxStoredAddSeq,
+				ReindexPending:   metaRow.ReindexPending,
+				ReplayWindowOpen: metaRow.Window != nil,
+				Stale:            metaFound && crdt.IsMetaRowStale(metaRow, spec),
+			})
 		}
-		rootCh, err := ts.Root(ctx)
-		if err != nil {
-			return space.PayloadsInspection{}, fmt.Errorf("spaceobjects: read tree root %s: %w", cand.id, err)
-		}
-		raw := rootCh.RawTreeChangeWithId()
-		if raw == nil || raw.GetId() != cand.id {
-			insp.Unresolved = append(insp.Unresolved, cand.id)
-			continue
-		}
-		root, err := parseVerifiedRoot(raw)
-		if err != nil {
-			insp.Unresolved = append(insp.Unresolved, cand.id)
-			continue
-		}
-		if root.ChangeType != changeType {
-			continue
-		}
-		metaRow, _, err := readMeta(cand.id)
-		if err != nil {
-			return space.PayloadsInspection{}, err
-		}
-		insp.Materialized = append(insp.Materialized, space.PayloadsTreeInfo{
-			Heads:            cand.heads,
-			TreeId:           cand.id,
-			LastAddSeq:       cand.lastAddSeq,
-			MaxAddSeq:        metaRow.MaxAddSeq,
-			ReindexPending:   metaRow.ReindexPending,
-			ReplayWindowOpen: metaRow.Window != nil,
-		})
 	}
-	for _, id := range metaIds {
-		if _, ok := inHeads[id]; ok {
+	for _, id := range snap.metaIds {
+		if _, ok := snap.inHeads[id]; ok {
 			continue
 		}
-		if _, ok := excluded[id]; ok {
+		if _, ok := snap.excluded[id]; ok {
 			continue
 		}
-		row, found, err := readMeta(id)
-		if err != nil {
-			return space.PayloadsInspection{}, err
+		row, found, rerr := readMeta(id)
+		if rerr != nil {
+			return insp, rerr
 		}
 		if !found || row.Deleted {
 			continue
 		}
-		has, err := hasDatasetColl(id)
-		if err != nil {
-			return space.PayloadsInspection{}, err
+		has, herr := hasDatasetColl(id)
+		if herr != nil {
+			return insp, herr
 		}
 		if has {
 			insp.Unresolved = append(insp.Unresolved, id)
 		}
 	}
 	return insp, nil
+}
+
+// spaceMetaIds lists the object ids of the space's _meta rows; nil when the
+// db is absent or holds no _meta collection.
+func (s *Store) spaceMetaIds(ctx context.Context) ([]string, error) {
+	metaColl, err := s.openExisting(ctx, crdt.MetaCollectionName)
+	if err != nil {
+		return nil, fmt.Errorf("spaceobjects: open _meta: %w", err)
+	}
+	if metaColl == nil {
+		return nil, nil
+	}
+	ids, err := crdt.SpaceMetaObjectIds(ctx, metaColl, s.spaceId)
+	if err != nil {
+		return nil, fmt.Errorf("spaceobjects: list _meta: %w", err)
+	}
+	return ids, nil
+}
+
+// openExisting opens a collection of the SDK db without creating it; nil when
+// the db is absent or holds no such collection.
+func (s *Store) openExisting(ctx context.Context, name string) (anystore.Collection, error) {
+	if s.db == nil {
+		return nil, nil
+	}
+	coll, err := s.db.OpenCollection(ctx, name)
+	if err != nil {
+		if errors.Is(err, anystore.ErrCollectionNotFound) && !errors.Is(err, anystore.ErrCollectionClosed) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return coll, nil
+}
+
+// parkedByObject counts the space's parked changes per object in one scan of
+// the detached collection.
+func (s *Store) parkedByObject(ctx context.Context) (map[string]parkedChanges, error) {
+	// Opened by name, not through the cached handle: a transaction of ctx
+	// older than the collection has nothing parked, and the handle fails in it.
+	detColl, err := s.openExisting(ctx, s.spaceId+"_"+DetachedCollection)
+	if err != nil || detColl == nil {
+		return nil, err
+	}
+	iter, err := detColl.Find(nil).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	out := make(map[string]parkedChanges)
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, derr
+		}
+		v := doc.Value()
+		if v == nil {
+			continue
+		}
+		p := out[v.GetString("objectId")]
+		p.count++
+		if ts := int64(v.GetFloat64("timestamp")); ts > 0 && (p.oldestSec == 0 || ts < p.oldestSec) {
+			p.oldestSec = ts
+		}
+		out[v.GetString("objectId")] = p
+	}
+	return out, iter.Err()
+}
+
+// treeTerminal reports a tree that will never be materialized here.
+func (s *Store) treeTerminal(treeId string) {
+	if s.onTreeTerminal != nil {
+		s.onTreeTerminal(treeId)
+	}
 }
 
 func (s *Store) systemTreeIds(ctx context.Context, st spacestorage.SpaceStorage) map[string]struct{} {
@@ -3034,4 +3191,73 @@ func (s *Store) isPassMemberLive(ctx context.Context, coll anystore.Collection, 
 		return false
 	}
 	return true
+}
+
+// storedRoot classifies a head entry by its stored root change.
+type storedRoot uint8
+
+const (
+	// storedRootMissing marks an entry with no stored root: a heads-only stub.
+	storedRootMissing storedRoot = iota
+	// storedRootUnverified marks an entry whose stored root fails verification.
+	storedRootUnverified
+	// storedRootMatch marks an entry whose root carries the inspected change type.
+	storedRootMatch
+)
+
+// storedTree is one non-deleted, non-system head entry of a storage snapshot.
+type storedTree struct {
+	heads           []string
+	id              string
+	lastAddSeq      uint64
+	maxStoredAddSeq uint64
+	root            storedRoot
+}
+
+// storageSnapshot is what one any-sync read transaction holds for an
+// inspection; trees of another change type are left out.
+type storageSnapshot struct {
+	trees []storedTree
+	// metaIds lists the space's _meta rows as they were before the
+	// storage read.
+	metaIds       []string
+	inHeads       map[string]struct{}
+	excluded      map[string]struct{}
+	maxLastAddSeq uint64
+}
+
+// parkedChanges summarizes one object's rows of the detached collection.
+type parkedChanges struct {
+	oldestSec int64
+	count     int
+}
+
+// maxStoredAddSeq returns the highest add-seq among treeId's attached non-root
+// changes, the set a replay walks; 0 when the tree has none.
+func maxStoredAddSeq(txCtx context.Context, changes anystorev1.Collection, treeId, rootOrderId string) (uint64, error) {
+	iter, err := maxStoredAddSeqQuery(changes, treeId, rootOrderId).Iter(txCtx)
+	if err != nil {
+		return 0, err
+	}
+	defer iter.Close()
+	if !iter.Next() {
+		return 0, iter.Err()
+	}
+	doc, err := iter.Doc()
+	if err != nil {
+		return 0, err
+	}
+	return uint64(doc.Value().GetInt(objecttree.AddSeqKey)), nil
+}
+
+// maxStoredAddSeqQuery is one reverse probe of the changes collection's
+// (tree, add-seq, order) index. The order bound leaves out the root and the
+// unattached rows, which carry no order id.
+func maxStoredAddSeqQuery(changes anystorev1.Collection, treeId, rootOrderId string) anystorev1.Query {
+	filter := queryv1.And{
+		queryv1.Key{Path: []string{objecttree.TreeKey}, Filter: queryv1.NewComp(queryv1.CompOpEq, treeId)},
+		queryv1.Key{Path: []string{objecttree.AddSeqKey}, Filter: queryv1.NewComp(queryv1.CompOpGt, 0)},
+		queryv1.Key{Path: []string{objecttree.OrderKey}, Filter: queryv1.NewComp(queryv1.CompOpGt, rootOrderId)},
+	}
+	return changes.Find(filter).Sort("-" + objecttree.AddSeqKey).Limit(1)
 }

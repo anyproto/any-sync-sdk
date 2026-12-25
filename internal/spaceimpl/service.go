@@ -358,6 +358,16 @@ func (s *Service) gapSetFor(spaceId string) *spaceobjects.GapSet {
 	return g
 }
 
+// pruneGapSet forgets spaceId's gap set when it is empty: a closed
+// space with no gap has nothing to carry to its next load.
+func (s *Service) pruneGapSet(spaceId string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if g := s.gapSets[spaceId]; g != nil && g.Count() == 0 {
+		delete(s.gapSets, spaceId)
+	}
+}
+
 // dropGapSet forgets spaceId's gap set: the space's state is gone.
 func (s *Service) dropGapSet(spaceId string) {
 	s.mu.Lock()

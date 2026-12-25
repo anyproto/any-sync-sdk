@@ -2,6 +2,7 @@ package spaceimpl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/files/status"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/readstate"
@@ -628,4 +630,122 @@ func TestOffloadSpaceStorage_SkipsDeleteSpaceWhenRemoveSpaceFails(t *testing.T) 
 	require.NoError(t, gerr)
 	assert.True(t, ok, "fstore.DeleteSpace must not run when fqueue.RemoveSpace fails")
 	assert.Equal(t, "obj1", val)
+}
+
+// flushProbeDB is an SDK db whose Flush runs onFlush first.
+type flushProbeDB struct {
+	anystore.DB
+	onFlush func(mode anystore.FlushMode) error
+}
+
+func (d *flushProbeDB) Flush(ctx context.Context, waitIdle time.Duration, mode anystore.FlushMode) error {
+	if err := d.onFlush(mode); err != nil {
+		return err
+	}
+	return d.DB.Flush(ctx, waitIdle, mode)
+}
+
+// probeFlush makes e's SDK db run onFlush before every flush.
+func probeFlush(t *testing.T, e *lifecycleEnv, onFlush func(mode anystore.FlushMode) error) {
+	t.Helper()
+	raw := e.s.db
+	e.s.db = &flushProbeDB{DB: raw, onFlush: onFlush}
+	t.Cleanup(func() { e.s.db = raw })
+}
+
+// An offload checkpoints the swept projection before it deletes the
+// space's storage, and keeps the storage when the checkpoint fails.
+func TestOffloadSpace_FlushesTheProjectionBeforeDeletingStorage(t *testing.T) {
+	e := newLifecycleEnv(t, "offload-flush")
+	id := e.addSpace(t, techspace.SpaceIndexRecord{})
+	e.load(t, id)
+
+	db := e.s.db
+	meta := mustColl(t, e.ctx, db, crdt.MetaCollectionName)
+	objects := id + "_" + spaceobjects.SpaceObjectsCollection
+	seedDoc(t, e.ctx, mustColl(t, e.ctx, db, objects), "obj")
+	require.NoError(t, crdt.WriteMetaRow(e.ctx, meta, crdt.MetaWrite{ObjectId: "obj", SpaceId: id, MaxAddSeq: 1}))
+
+	flushErr := errors.New("checkpoint failed")
+	flushes := 0
+	probeFlush(t, e, func(mode anystore.FlushMode) error {
+		flushes++
+		assert.Equal(t, anystore.FlushModeCheckpointFull, mode)
+		assert.True(t, e.s.app.SpaceExists(id), "the storage goes after the flush")
+		names, err := db.GetCollectionNames(e.ctx)
+		assert.NoError(t, err)
+		assert.NotContains(t, names, objects, "the sweep comes before the flush")
+		rows, err := crdt.SpaceMetaObjectIds(e.ctx, meta, id)
+		assert.NoError(t, err)
+		assert.Empty(t, rows, "the sweep comes before the flush")
+		return flushErr
+	})
+
+	require.ErrorIs(t, e.s.OffloadSpace(e.ctx, id), flushErr)
+	assert.True(t, e.s.app.SpaceExists(id), "storage is the retry gate")
+
+	flushErr = nil
+	require.NoError(t, e.s.OffloadSpace(e.ctx, id))
+	assert.False(t, e.s.app.SpaceExists(id))
+	assert.Equal(t, 2, flushes)
+}
+
+// A checkpoint that is refused because another one runs is repeated, for a
+// bounded time.
+func TestOffloadSpace_WaitsForARunningCheckpoint(t *testing.T) {
+	busy := fmt.Errorf("force flush failed: %w", anystore.ErrBusy)
+	t.Run("it ends", func(t *testing.T) {
+		e := newLifecycleEnv(t, "offload-busy")
+		id := e.addSpace(t, techspace.SpaceIndexRecord{})
+		e.load(t, id)
+		flushes := 0
+		probeFlush(t, e, func(anystore.FlushMode) error {
+			if flushes++; flushes < 3 {
+				return busy
+			}
+			return nil
+		})
+		require.NoError(t, e.s.OffloadSpace(e.ctx, id))
+		assert.False(t, e.s.app.SpaceExists(id))
+		assert.Equal(t, 3, flushes)
+	})
+	t.Run("it does not end", func(t *testing.T) {
+		restore := flushBusyWait
+		flushBusyWait = 30 * time.Millisecond
+		t.Cleanup(func() { flushBusyWait = restore })
+		e := newLifecycleEnv(t, "offload-stuck")
+		id := e.addSpace(t, techspace.SpaceIndexRecord{})
+		e.load(t, id)
+		probeFlush(t, e, func(anystore.FlushMode) error { return busy })
+		require.ErrorIs(t, e.s.OffloadSpace(e.ctx, id), anystore.ErrBusy)
+		assert.True(t, e.s.app.SpaceExists(id), "storage is the retry gate")
+	})
+	t.Run("the service closes", func(t *testing.T) {
+		restore := flushBusyWait
+		flushBusyWait = time.Hour
+		t.Cleanup(func() { flushBusyWait = restore })
+		e := newLifecycleEnv(t, "offload-closing")
+		id := e.addSpace(t, techspace.SpaceIndexRecord{})
+		e.load(t, id)
+		flushes := 0
+		probeFlush(t, e, func(anystore.FlushMode) error {
+			if flushes++; flushes == 2 {
+				e.s.StopLoads()
+			}
+			return busy
+		})
+		offloaded := make(chan error, 1)
+		go func() { offloaded <- e.s.OffloadSpace(e.ctx, id) }()
+		require.ErrorIs(t, recv(t, offloaded, "the offload"), anystore.ErrBusy)
+		assert.Equal(t, 2, flushes)
+		assert.True(t, e.s.app.SpaceExists(id), "storage is the retry gate")
+	})
+	t.Run("the caller leaves", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &Service{db: &flushProbeDB{onFlush: func(anystore.FlushMode) error {
+			cancel()
+			return busy
+		}}}
+		require.ErrorIs(t, s.flushProjection(ctx), context.Canceled)
+	})
 }

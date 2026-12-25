@@ -3,6 +3,7 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -53,11 +54,27 @@ func (l *peerLimits) of(peerId string) *peerLimit {
 	defer l.mu.Unlock()
 	pl := l.peers[peerId]
 	if pl == nil {
+		if len(l.peers) >= maxPeerLimits {
+			l.sweepLocked()
+		}
 		pl = &peerLimit{width: peerLimitMax, changed: make(chan struct{})}
 		l.peers[peerId] = pl
 	}
 	return pl
 }
+
+// maxPeerLimits is the number of budgets past which the idle ones are
+// swept.
+const maxPeerLimits = 256
+
+// sweepLocked drops the budgets that hold nothing to remember: no
+// request in flight and the full width.
+func (l *peerLimits) sweepLocked() {
+	maps.DeleteFunc(l.peers, func(_ string, pl *peerLimit) bool { return pl.fresh() })
+}
+
+// peerSlot is one acquired slot of a peer's budget.
+type peerSlot struct{ epoch uint64 }
 
 type peerLimit struct {
 	mu sync.Mutex
@@ -73,8 +90,12 @@ type peerLimit struct {
 	changed chan struct{}
 }
 
-// peerSlot is one acquired slot of a peer's budget.
-type peerSlot struct{ epoch uint64 }
+// fresh reports a budget in the state a new one starts in.
+func (l *peerLimit) fresh() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.inUse == 0 && l.width == peerLimitMax
+}
 
 // acquire takes a slot, waiting for one while the budget is spent; a
 // first request may take a reserved slot beyond the width.

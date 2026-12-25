@@ -1,6 +1,10 @@
 package space
 
-import "time"
+import (
+	"context"
+	"errors"
+	"time"
+)
 
 // SyncState is the high-level state of a space or single object. Used
 // in both SpaceSyncStatus.State and ObjectSyncStatus.State.
@@ -81,6 +85,85 @@ func (s P2PState) String() string {
 	default:
 		return "unknown"
 	}
+}
+
+// ErrSyncRoundIncomplete is a sync round that does not prove the space
+// complete: a node did not answer, named a tree to sync, or the space
+// is not settled.
+var ErrSyncRoundIncomplete = errors.New("space: sync round incomplete")
+
+// SyncQuorum is how many of a space's responsible sync nodes a sync
+// round must compare with.
+type SyncQuorum int
+
+const (
+	// SyncQuorumOne compares with one responsible node.
+	SyncQuorumOne SyncQuorum = iota
+	// SyncQuorumMajority compares with more than half of them.
+	SyncQuorumMajority
+	// SyncQuorumAll compares with every one.
+	SyncQuorumAll
+)
+
+// Required returns how many of nodes responsible nodes the quorum needs.
+func (q SyncQuorum) Required(nodes int) int {
+	switch q {
+	case SyncQuorumAll:
+		return nodes
+	case SyncQuorumMajority:
+		return nodes/2 + 1
+	default:
+		return min(nodes, 1)
+	}
+}
+
+// LocalSyncState is one reading of the work the space's sync rounds
+// hold. The counters are read in the order Syncing, Parked, ApplyGaps:
+// a tree a round holds leaves a counter only after it entered the next,
+// so a reading never misses one that moves between them.
+//
+// A zero reading is not proof that every stored change is applied. It
+// does not cover a changed tree whose pull is still in flight, a change
+// that arrived outside a round and is being replayed, or a tree stored
+// before a crash and not replayed since. A later sync round that names
+// nothing confirms what is stored (SyncCompleteness.RunSyncRound); the
+// projection has its own check (PayloadsTreeInfo.Complete).
+type LocalSyncState struct {
+	// Syncing counts the trees a sync round holds: named by a diff and
+	// not yet fetched, replayed or parked.
+	Syncing int
+	// Parked counts the trees that may be in storage without being in
+	// the projection.
+	Parked int
+	// ApplyGaps counts the objects with a stored change that may be
+	// unapplied.
+	ApplyGaps int
+	// Loaded reports that the space is loaded and not closing. The
+	// counters of a space that is not loaded say nothing.
+	Loaded bool
+}
+
+// Settled reports a loaded space whose sync rounds hold nothing.
+func (s LocalSyncState) Settled() bool {
+	return s.Loaded && s.Syncing == 0 && s.Parked == 0 && s.ApplyGaps == 0
+}
+
+// SyncCompleteness is implemented by spaces that can prove their local
+// storage holds every object tree their sync nodes store. Reached by a
+// type assertion on Space.
+//
+// It proves what is stored, not what is applied: a caller that acts on
+// the rows of the stored trees also checks the projection after the
+// round (PayloadsInspector.InspectObjects, PayloadsTreeInfo.Complete).
+type SyncCompleteness interface {
+	// RunSyncRound compares the space with its responsible sync nodes
+	// and returns nil only if the quorum took part, every node that
+	// took part named no new and no changed tree, and the space is
+	// settled afterwards. A tree the round had to fetch or pull fails
+	// it: the next round confirms.
+	RunSyncRound(ctx context.Context, quorum SyncQuorum) error
+	// LocalSyncState reads the space's counters.
+	LocalSyncState() LocalSyncState
 }
 
 // SpaceSyncStatus is the per-space rolled-up sync state. Returned by

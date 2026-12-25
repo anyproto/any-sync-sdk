@@ -89,6 +89,7 @@ func (a *spaceAttachment) buildStore(ctx context.Context) error {
 		SelectiveTypes:  selectiveTypes,
 		Sweeper:         s.sweeper,
 		DatasetVersions: dsVersions,
+		OnTreeTerminal:  a.clearParkedTree,
 	})
 	a.store = st
 	st.SetGapSet(s.gapSetFor(a.id))
@@ -317,6 +318,7 @@ func (a *spaceAttachment) Close(drained bool) error {
 	if drained {
 		a.s.saveWatermark(a)
 	}
+	a.s.pruneGapSet(a.id)
 	return err
 }
 
@@ -386,6 +388,13 @@ func (a *spaceAttachment) PullFirst(ctx context.Context) []string {
 	ids = append(ids, a.s.rowStrings(ctx, objects, spaceobjects.LiveTypeRowsFilter, rowId)...)
 	ids = append(ids, a.s.rowStrings(ctx, objects, spaceobjects.LiveCollectionRowsFilter, rowId)...)
 	return ids
+}
+
+// clearParkedTree unparks a tree the Store will never materialize.
+func (a *spaceAttachment) clearParkedTree(treeId string) {
+	if a.s.app != nil {
+		a.s.app.ClearParkedTree(a.id, treeId)
+	}
 }
 
 // PullFirstTypes lists the root changeTypes the sync job materializes

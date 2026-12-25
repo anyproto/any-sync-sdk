@@ -6,9 +6,10 @@
 // Downloads are public-read first (SYN-32): for a durable file the
 // object URL is {publicReadBaseUrl}/blob/{spaceId}/{rootCid}, built
 // offline from the cached base; there is no per-file broker
-// round-trip. Every fetched block is cid-verified and persisted into
-// the local sparse CARv2 before use, so streaming, seeking and
-// interrupted downloads all accrete toward a complete local copy.
+// round-trip unless that URL reports the object gone (URLResolver).
+// Every fetched block is cid-verified and persisted into the local
+// sparse CARv2 before use, so streaming, seeking and interrupted
+// downloads all accrete toward a complete local copy.
 package fetch
 
 import (
@@ -18,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ipfs/go-cid"
 
@@ -42,22 +44,36 @@ var ErrNotAvailable = fmt.Errorf("filefetch: %w", space.ErrFileNotAvailable)
 // SDK wires a persisted-cache provider over the broker Info RPC.
 type BaseURL func(ctx context.Context) (string, error)
 
+// resolveTimeout bounds one URLResolver call, the walk over the file
+// nodes included: past it the read is left to the public URL's retries.
+var resolveTimeout = 30 * time.Second
+
+// URLResolver returns a URL the object can be read from when its public
+// URL reports it gone. The SDK wires the broker's RequestDownload RPC.
+type URLResolver func(ctx context.Context, spaceId string, root cid.Cid) (string, error)
+
 // Service is the download orchestrator. One per SDK.
 type Service struct {
-	store *store.Store
-	base  BaseURL
-	peer  PeerSource // nil until SYN-24
-	hc    *http.Client
+	store   *store.Store
+	base    BaseURL
+	peer    PeerSource // nil until SYN-24
+	resolve URLResolver
+	hc      *http.Client
 }
 
 // New builds the Service over the local store and the base-URL source.
 func New(st *store.Store, base BaseURL) *Service {
-	return &Service{store: st, base: base, hc: http.DefaultClient}
+	return &Service{store: st, base: base, hc: &http.Client{CheckRedirect: withoutReferer}}
 }
 
 // SetPeer wires the LAN p2p source, consulted before the public GET.
 // Call once during SDK boot; nil leaves fetches public-read only.
 func (s *Service) SetPeer(p PeerSource) { s.peer = p }
+
+// SetURLResolver wires the fallback for a public object that reports
+// gone: each object reader asks it once, then reads from the URL it
+// returns. Call once during SDK boot; nil leaves a gone object gone.
+func (s *Service) SetURLResolver(r URLResolver) { s.resolve = r }
 
 // Object names one stored file for a fetch.
 type Object struct {
@@ -295,7 +311,16 @@ func (s *Service) httpSource(ctx context.Context, obj Object) (*remoteCar, error
 	if base == "" {
 		return nil, fmt.Errorf("%w: network advertises no public read base", ErrNotAvailable)
 	}
-	return &remoteCar{hc: s.hc, url: blobURL(base, obj.SpaceId, obj.Root)}, nil
+	public := blobURL(base, obj.SpaceId, obj.Root)
+	rc := &remoteCar{hc: s.hc, public: public, url: public}
+	if s.resolve != nil {
+		rc.resolve = func(ctx context.Context) (string, error) {
+			ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+			defer cancel()
+			return s.resolve(ctx, obj.SpaceId, obj.Root)
+		}
+	}
+	return rc, nil
 }
 
 // blobURL is the public object address: {base}/blob/{spaceId}/{rootCid}.

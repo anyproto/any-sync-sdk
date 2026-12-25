@@ -129,6 +129,68 @@ first download a space can read `Synced` before all of it is here.
 is not a selective-sync stub) and a zero-diff round has been seen,
 otherwise `Unknown`.
 
+## Sync completeness
+
+`SpaceSyncStatus` is a display state. A caller that acts on "this device
+stores every object tree the sync nodes store" — a server-side indexer
+that deletes what no object references — uses `space.SyncCompleteness`,
+reached by a type assertion on `Space`:
+
+```go
+sc := sp.(space.SyncCompleteness)
+if err := sc.RunSyncRound(ctx, space.SyncQuorumAll); err != nil {
+    // errors.Is(err, space.ErrSyncRoundIncomplete): not proven, try later
+}
+```
+
+`RunSyncRound` runs one head-sync round and returns nil only when all of
+these hold:
+
+- The quorum of the space's responsible sync nodes took part.
+  `SyncQuorumOne` uses the usual single node; `SyncQuorumMajority` and
+  `SyncQuorumAll` dial every responsible node in parallel. A node that
+  cannot be dialed, or whose comparison fails, takes no part.
+- Every node that took part named no new and no changed tree. Trees
+  that selective sync declines, and trees deleted on this device, do
+  not count. A round that fetched or pulled a tree fails: the pull is
+  asynchronous, so only the next round confirms it.
+- The set of responsible nodes is the same before and after the round.
+- `LocalSyncState().Settled()` holds after the round, for the same load
+  of the space the round ran on.
+
+`LocalSyncState` is one reading of the space's counters:
+
+| Field | Meaning |
+|---|---|
+| `Loaded` | the space is loaded and not closing; otherwise the counters say nothing |
+| `Syncing` | trees a round named and has not yet fetched, replayed or parked |
+| `Parked` | trees that may be in storage without being in the projection |
+| `ApplyGaps` | objects with a stored change that may be unapplied |
+
+The counters are read in that order. A tree a round holds enters the
+next counter before it leaves the previous one, so a reading never
+misses one that moves between them. A tree counts as `Syncing` from the
+moment a round receives its diff. A space whose sync job is closed is
+not `Loaded`.
+
+The counters cover the work of sync rounds only. They are zero while a
+change that arrived outside a round is being replayed, and for a tree
+that was stored before a crash and has not been replayed since.
+
+An apply gap closes when the object's stored changes replay: on its next
+inbound change, on its next local write, or on a read that opens it, such
+as `PayloadsView.ListRows`. When the replay of a loaded object keeps
+failing, its reads repeat it after a pause that grows from a second to a
+minute.
+
+The round compares object trees. The ACL and the key-value store sync
+on their own and are not part of the result.
+
+`RunSyncRound` proves what is stored. It does not prove that a stored
+change is applied: `PayloadsInspector.InspectObjects` does, per payloads
+tree (`PayloadsTreeInfo.Complete`). A caller that acts on rows runs the
+round first and the inspection after it, and requires both.
+
 ## Components
 
 `internal/syncstatus`:

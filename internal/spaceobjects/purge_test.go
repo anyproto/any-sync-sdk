@@ -432,3 +432,19 @@ func TestPurgeAndDrop_ARepeatSkipsTheReclaim(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, changed, 1, "announced once")
 }
+
+// A purge reports every tree it is asked for as terminal, the ones
+// never materialized here included: a sync retry parked for one has
+// nothing left to wait for.
+func TestPurge_ReportsTerminalTrees(t *testing.T) {
+	ctx, s := purgeStore(t)
+	var terminal []string
+	s.onTreeTerminal = func(treeId string) { terminal = append(terminal, treeId) }
+	writeObjectRow(t, ctx, s, "live")
+	require.NoError(t, s.EnsureApplySeq(ctx))
+
+	require.NoError(t, s.purgeObject(ctx, "live"))
+	require.NoError(t, s.PurgeObjects(ctx, []string{"base", "never"}))
+
+	assert.Equal(t, []string{"live", "base", "never"}, terminal)
+}

@@ -130,3 +130,26 @@ func TestPeerLimitReservesASlotForFirstRequests(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded, "one reserved slot")
 	l.release(slot, false)
 }
+
+// Past maxPeerLimits the budgets that hold nothing are dropped: one with
+// a request in flight or a narrowed width stays.
+func TestPeerLimitsSweepIdleBudgets(t *testing.T) {
+	l := newPeerLimits()
+	busy := l.of("busy")
+	slot, err := busy.acquire(context.Background(), false)
+	require.NoError(t, err)
+	narrowed := l.of("narrowed")
+	s, err := narrowed.acquire(context.Background(), false)
+	require.NoError(t, err)
+	narrowed.release(s, true)
+	for i := range maxPeerLimits {
+		l.of(fmt.Sprintf("p%03d", i))
+	}
+	l.mu.Lock()
+	n := len(l.peers)
+	l.mu.Unlock()
+	require.Less(t, n, maxPeerLimits)
+	require.Same(t, busy, l.of("busy"))
+	require.Same(t, narrowed, l.of("narrowed"))
+	busy.release(slot, false)
+}

@@ -228,6 +228,7 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	cfgAdapter := newConfig(cfg, nodeConf)
 	accountAdapter := newAccount(keys)
 	storage := newStorageProvider(cfg.Storage.DataDir)
+	storage.durable = cfg.Storage.DurableSpaceCommits
 	sync := newSpaceSyncHandler()
 	stream := newStreamHandler(sync)
 	tree := newTreeManager()
@@ -1554,6 +1555,7 @@ func (a *App) buildTreeSyncerForSpace(spaceId string) *treeSyncerAdapter {
 	ts = newTreeSyncer(spaceId, a.tree.registry, onRound)
 	ts.parked = a.parkedFor(spaceId)
 	ts.limits = a.treeLimits
+	ts.keepPeer = func(peerId string) bool { return a.isKnownSyncPeer(spaceId, peerId) }
 	if a.pushGate != nil && !a.IsLocalOnly(spaceId) {
 		ts.allowPush = func(peerId string) bool {
 			return a.pushGate.AllowPush(peerId, spaceId)
@@ -1592,6 +1594,20 @@ func (a *App) parkedFor(spaceId string) *parkedSet {
 	return p
 }
 
+// ClearParkedTree unparks a tree that has nothing left to retry: it was
+// deleted, or selective sync declined it.
+func (a *App) ClearParkedTree(spaceId, treeId string) {
+	a.syncersMu.Lock()
+	p := a.parked[spaceId]
+	a.syncersMu.Unlock()
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	delete(p.trees, treeId)
+	p.mu.Unlock()
+}
+
 // ForgetParked drops spaceId's parked trees: its storage is gone.
 func (a *App) ForgetParked(spaceId string) {
 	a.syncersMu.Lock()
@@ -1599,10 +1615,15 @@ func (a *App) ForgetParked(spaceId string) {
 	a.syncersMu.Unlock()
 }
 
+// unregisterTreeSyncer forgets a closed space's syncer, and its parked
+// set once it is empty: the next load starts a new one.
 func (a *App) unregisterTreeSyncer(spaceId string, ts *treeSyncerAdapter) {
 	a.syncersMu.Lock()
 	if a.syncers[spaceId] == ts {
 		delete(a.syncers, spaceId)
+		if p := a.parked[spaceId]; p != nil && p == ts.parked && p.count() == 0 {
+			delete(a.parked, spaceId)
+		}
 	}
 	a.syncersMu.Unlock()
 }
@@ -1640,7 +1661,9 @@ func (a *App) ReadConvergedSince(spaceId string, since time.Time) bool {
 	if a.CanWrite(authproto.Permission_SyncWrite, spaceId) && a.syncStatus.Converged(spaceId) {
 		return true
 	}
-	if a.ParkedTreeCount(spaceId) > 0 || a.SyncingTreeCount(spaceId) > 0 {
+	// Syncing is read before Parked: a tree is parked before it stops
+	// counting as syncing.
+	if a.SyncingTreeCount(spaceId) > 0 || a.ParkedTreeCount(spaceId) > 0 {
 		return false
 	}
 	return slices.ContainsFunc(a.PeerSyncStats(spaceId), func(p PeerSyncSnapshot) bool {
@@ -1666,8 +1689,8 @@ func (a *App) ReadConvergedOrMissing(ctx context.Context, spaceId string, since 
 		st.State == space.SyncStateError ||
 		st.NetworkPeers == 0 ||
 		a.hasDirectReadPeer(spaceId, since, st) ||
-		a.ParkedTreeCount(spaceId) > 0 ||
 		a.SyncingTreeCount(spaceId) > 0 ||
+		a.ParkedTreeCount(spaceId) > 0 ||
 		a.CanWrite(authproto.Permission_SyncWrite, spaceId) ||
 		a.hasRecordedNodeRound(spaceId) ||
 		a.nodes == nil {
@@ -1712,6 +1735,25 @@ func (a *App) hasRecordedNodeRound(spaceId string) bool {
 			p.LastErr == "" &&
 			(a.nodeConf == nil || slices.Contains(a.nodeConf.NodeIds(spaceId), p.PeerId))
 	})
+}
+
+// isKnownSyncPeer reports a peer spaceId may sync with again: a
+// responsible node, a recorded local or global peer, or any peer with a
+// live connection.
+func (a *App) isKnownSyncPeer(spaceId, peerId string) bool {
+	if a.nodeConf == nil || a.a == nil {
+		return true
+	}
+	if slices.Contains(a.nodeConf.NodeIds(spaceId), peerId) {
+		return true
+	}
+	if a.peerStore != nil &&
+		(slices.Contains(a.peerStore.LocalPeerIds(spaceId), peerId) ||
+			slices.Contains(a.peerStore.GlobalPeerIds(spaceId), peerId)) {
+		return true
+	}
+	pl, ok := a.a.Component(pool.CName).(pool.Pool)
+	return ok && pickNow(pl, peerId)
 }
 
 func (a *App) isLiveResponsiblePeer(spaceId, peerId string) bool {

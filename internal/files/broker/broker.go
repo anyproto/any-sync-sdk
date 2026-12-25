@@ -9,6 +9,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -35,6 +36,16 @@ var ErrPutStalled = errors.New("filebroker: presigned PUT stalled")
 // ErrNoFileNodes — the network configuration lists no fileV2 nodes;
 // files can be registered but never made durable.
 var ErrNoFileNodes = errors.New("filebroker: no fileV2 nodes in network config")
+
+// fleetCall is how one call walks the fleet.
+type fleetCall struct {
+	// spaceId, when set, reports a grant refusal for the space to
+	// onWriteDenied.
+	spaceId string
+	// perNode, when set, bounds each node's turn, the dial included: a
+	// node that does not answer in time passes the turn.
+	perNode time.Duration
+}
 
 // Client speaks fileprotov2 to the network's fileV2 fleet. Safe for
 // concurrent use.
@@ -73,36 +84,56 @@ func (c *Client) NetworkId() string { return c.networkId }
 // any other RPC error is final (auth / malformed — another peer would
 // answer the same).
 func (c *Client) do(ctx context.Context, spaceId string, fn func(cl fileprotov2.DRPCFileV2Client) error) error {
+	return c.doEach(ctx, fleetCall{spaceId: spaceId}, func(_ context.Context, cl fileprotov2.DRPCFileV2Client) error {
+		return fn(cl)
+	})
+}
+
+// doEach is do with a context per node.
+func (c *Client) doEach(ctx context.Context, call fleetCall, fn func(ctx context.Context, cl fileprotov2.DRPCFileV2Client) error) error {
 	peers := c.peers()
 	if len(peers) == 0 {
 		return ErrNoFileNodes
 	}
 	var lastErr error
 	for _, peerId := range peers {
-		pr, err := c.pool.Get(ctx, peerId)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		err = pr.DoDrpc(ctx, func(conn drpc.Conn) error {
-			return fn(fileprotov2.NewDRPCFileV2Client(conn))
-		})
+		dialed, err := c.callNode(ctx, peerId, call.perNode, fn)
 		if err == nil {
 			return nil
 		}
-		lastErr = err
-		if spaceId != "" && anyauth.IsGrantDenied(err) {
+		if dialed && call.spaceId != "" && anyauth.IsGrantDenied(err) {
 			if c.onWriteDenied != nil {
-				c.onWriteDenied(peerId, spaceId)
+				c.onWriteDenied(peerId, call.spaceId)
 			}
 			return err
 		}
-		if errors.Is(rpcerr.Unwrap(err), fileprotov2err.ErrNotResponsible) {
-			continue
+		passes := !dialed ||
+			errors.Is(rpcerr.Unwrap(err), fileprotov2err.ErrNotResponsible) ||
+			call.perNode > 0 && errors.Is(err, context.DeadlineExceeded)
+		// A caller that gave up has no next node.
+		if !passes || ctx.Err() != nil {
+			return err
 		}
-		return err
+		lastErr = err
 	}
 	return lastErr
+}
+
+// callNode runs fn on one node. dialed is false when the node could not
+// be reached.
+func (c *Client) callNode(ctx context.Context, peerId string, perNode time.Duration, fn func(ctx context.Context, cl fileprotov2.DRPCFileV2Client) error) (dialed bool, err error) {
+	if perNode > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, perNode)
+		defer cancel()
+	}
+	pr, err := c.pool.Get(ctx, peerId)
+	if err != nil {
+		return false, err
+	}
+	return true, pr.DoDrpc(ctx, func(conn drpc.Conn) error {
+		return fn(ctx, fileprotov2.NewDRPCFileV2Client(conn))
+	})
 }
 
 // Info fetches the node-level metadata (publicReadBaseUrl et al) from
@@ -131,6 +162,35 @@ func (c *Client) RequestSign(ctx context.Context, spaceId string, rootCids [][]b
 		return err
 	})
 	return resp, err
+}
+
+// downloadNodeTimeout bounds one node's turn in RequestDownload: a read
+// waits on the answer, so a node that is down must not use up the walk.
+var downloadNodeTimeout = 8 * time.Second
+
+// RequestDownload returns a signed GET URL for one stored root. A node
+// that reports the root as not its own passes the turn to the next one;
+// any other per-item outcome is the error.
+func (c *Client) RequestDownload(ctx context.Context, spaceId string, root cid.Cid) (url string, err error) {
+	rootCid := root.Bytes()
+	// No spaceId for the walk: a refused read is not a write denial.
+	err = c.doEach(ctx, fleetCall{perNode: downloadNodeTimeout}, func(ctx context.Context, cl fileprotov2.DRPCFileV2Client) error {
+		resp, rpcErr := cl.RequestDownload(ctx, &fileprotov2.RequestDownloadRequest{SpaceId: spaceId, RootCids: [][]byte{rootCid}})
+		if rpcErr != nil {
+			return rpcErr
+		}
+		download, code := downloadOf(resp, rootCid)
+		switch code {
+		case fileprotov2.ErrCode_Ok:
+			url = download.GetUrl()
+			return nil
+		case fileprotov2.ErrCode_ErrNotResponsible:
+			return fileprotov2err.ErrNotResponsible
+		default:
+			return fmt.Errorf("filebroker: request download %s: %s", root, code)
+		}
+	})
+	return url, err
 }
 
 // SpaceInfo fetches quota state for a batch of spaces.
@@ -381,4 +441,20 @@ func (c *Client) VerifyReceipt(rcpt *fileprotov2.NetworkSignReceipt, spaceId str
 		ObjectSize:    objectSize,
 		FileNetworkId: c.fileNetworkId(),
 	})
+}
+
+// downloadOf picks rootCid's result out of a RequestDownload response.
+// An Ok result with no URL, and a root the node left out, are no answer.
+func downloadOf(resp *fileprotov2.RequestDownloadResponse, rootCid []byte) (*fileprotov2.SignedDownload, fileprotov2.ErrCode) {
+	i := slices.IndexFunc(resp.GetResults(), func(res *fileprotov2.RequestDownloadResult) bool {
+		return bytes.Equal(res.GetRootCid(), rootCid)
+	})
+	if i < 0 {
+		return nil, fileprotov2.ErrCode_ErrUnexpected
+	}
+	res := resp.GetResults()[i]
+	if res.GetCode() == fileprotov2.ErrCode_Ok && res.GetDownload().GetUrl() == "" {
+		return nil, fileprotov2.ErrCode_ErrUnexpected
+	}
+	return res.GetDownload(), res.GetCode()
 }

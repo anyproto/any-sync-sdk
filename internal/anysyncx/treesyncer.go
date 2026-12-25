@@ -1,8 +1,10 @@
 package anysyncx
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -162,6 +164,9 @@ type syncOneResult struct {
 	storeClosed error
 	fetched     bool
 	handled     bool
+	// settled: nothing of the tree is left to sync, as it is not selected
+	// for sync or was deleted on this device.
+	settled bool
 }
 
 type inlineRound struct {
@@ -169,6 +174,10 @@ type inlineRound struct {
 	peer      peer.Peer
 	existing  []string
 	missing   []string
+	// named holds the ids of existing and missing, each once. The round
+	// counts them as syncing from its start; syncInline releases each as
+	// it is handled.
+	named map[string]struct{}
 }
 
 type roundSpec struct {
@@ -208,9 +217,12 @@ type treeSyncerAdapter struct {
 	// parked holds the tree ids whose GetTree failed during a SyncAll
 	// round; see parkedSet. The App keeps one per space across reloads.
 	parked *parkedSet
-	// syncing counts the trees a round syncs inline right now; see
-	// syncingCount.
+	// syncing counts the trees a round has named and not yet handed to
+	// the job or handled inline; see syncingCount.
 	syncing atomic.Int64
+	// keepPeer reports a peer whose per-peer rows are worth keeping: a
+	// responsible node or a known direct peer. nil keeps every row.
+	keepPeer func(peerId string) bool
 
 	// limits is the request budget this adapter's fetches take from,
 	// per peer and shared with every other space's adapter.
@@ -349,20 +361,44 @@ func (t *treeSyncerAdapter) SyncUnchanged(ctx context.Context, p peer.Peer, roun
 
 func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec roundSpec) (err error) {
 	startedAt := t.nowTime()
+	coll := syncRoundFrom(ctx)
 	if !t.job.enterRound() {
+		if coll != nil {
+			coll.record(peerRound{peerId: p.Id(), err: ErrSpaceClosing})
+		}
 		return nil
 	}
 	defer t.job.leaveRound()
+	named := namedIds(spec.existing, spec.missing)
+	// Counted before the registry is asked anything: a reader never
+	// finds a named tree in no counter.
+	held := int64(len(named))
+	t.syncing.Add(held)
+	settled := 0
 	defer func() {
+		t.syncing.Add(-held)
+		// A job that closes under the round ends the round's wait or its
+		// inline pass early, without an error; the end of the round's
+		// context does so to the inline pass.
+		var closing error
+		if t.job.isClosed() {
+			closing = ErrSpaceClosing
+		}
+		roundErr := cmp.Or(err, closing, ctx.Err())
+		if coll != nil {
+			res := peerRound{peerId: p.Id(), err: roundErr, compared: spec.compared}
+			res.unsettled = len(named) + spec.withheld - settled
+			coll.record(res)
+		}
 		t.record(PeerRoundOutcome{
 			StartedAt:   startedAt,
-			Err:         err,
+			Err:         roundErr,
 			PeerId:      p.Id(),
 			Round:       spec.round,
 			New:         len(spec.missing),
 			Changed:     len(spec.existing) + spec.withheld,
 			Compared:    spec.compared,
-			ReadSettled: spec.readSettled,
+			ReadSettled: spec.readSettled && closing == nil,
 			Gated:       spec.gated,
 		})
 	}()
@@ -374,26 +410,38 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 			return nil
 		}
 		defer t.job.leaveInline()
-		t.syncInline(ctx, inlineRound{
+		// syncInline releases the named trees one by one.
+		held = 0
+		settled = t.syncInline(ctx, inlineRound{
 			activeCtx: t.job.ctx,
 			peer:      p,
 			existing:  spec.existing,
 			missing:   spec.missing,
+			named:     named,
 		})
 		return nil
 	}
-	return t.job.wait(ctx, t.job.add(p, spec.existing, spec.missing, t.pendingIds()))
+	// The job counts its queue: the round's own count ends with the handoff.
+	items := t.job.add(p, spec.existing, spec.missing, t.pendingIds())
+	t.syncing.Add(-held)
+	held = 0
+	return t.job.wait(ctx, items)
 }
 
 // syncInline syncs a round's trees within the round, one at a time, in
 // groups: the trees the registry names first, the missing ones, the
 // changed ones, the retries. Once the round's context ends, unreached
 // trees are parked for the next round; once the syncer itself closes,
-// the round parks the tree it is on and exits.
-func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
+// the round parks the tree it is on and exits. It reports how many of
+// the named trees needed no sync.
+func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) (settled int) {
 	roundCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(r.activeCtx, cancel)
+	// A named tree counts as syncing until it is handled; the ones the
+	// round never reaches are released when it returns.
+	left := int64(len(r.named))
 	defer func() {
+		t.syncing.Add(-left)
 		stop()
 		cancel()
 	}()
@@ -417,16 +465,31 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 			}
 			seen[id] = struct{}{}
 			_, wasMissing := isMissing[id]
+			_, named := r.named[id]
+			// done ends the tree's time in the syncing count, after it was
+			// parked where it had to be.
+			done := func() {
+				if named {
+					left--
+				}
+				t.syncing.Add(-1)
+			}
+			if !named {
+				t.syncing.Add(1)
+			}
 			if t.isBackedOff(id, t.nowTime()) {
 				t.markPending(id, wasMissing)
+				done()
 				continue
 			}
 			if storeClosedErr != nil {
 				t.failPending(id, wasMissing, storeClosedErr)
+				done()
 				continue
 			}
 			if roundCtx.Err() != nil {
 				if t.job.ctx.Err() != nil {
+					done()
 					stopped = true
 					return
 				}
@@ -434,9 +497,9 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 				// the next round instead of burning through the rest
 				// with guaranteed failures.
 				t.markPending(id, wasMissing)
+				done()
 				continue
 			}
-			t.syncing.Add(1)
 			res := t.syncOne(roundCtx, r.peer, id, syncOneOpts{
 				mayFetch: wasMissing || t.parkedMissing(id),
 				first:    first,
@@ -446,7 +509,7 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 				// in storage without being in the projection.
 				t.markPending(id, wasMissing)
 				if t.job.ctx.Err() != nil {
-					t.syncing.Add(-1)
+					done()
 					stopped = true
 					return
 				}
@@ -454,8 +517,10 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 				storeClosedErr = res.storeClosed
 			} else if res.tree != nil {
 				t.synced(roundCtx, r.peer, []peer.Peer{r.peer}, id, res.tree, res.fetched)
+			} else if res.settled && named {
+				settled++
 			}
-			t.syncing.Add(-1)
+			done()
 		}
 	}
 	// Asked again after an answer was handled: handling the first (the
@@ -470,6 +535,7 @@ func (t *treeSyncerAdapter) syncInline(ctx context.Context, r inlineRound) {
 	handle(r.missing, false)
 	handle(r.existing, false)
 	handle(pending, false)
+	return settled
 }
 
 // syncOne resolves one tree through the registry, which fetches it
@@ -499,10 +565,10 @@ func (t *treeSyncerAdapter) syncOne(ctx context.Context, p peer.Peer, id string,
 				zap.String("spaceId", t.spaceId), zap.String("treeId", id),
 				zap.String("peerId", p.Id()))
 		}
-		return syncOneResult{handled: true}
+		return syncOneResult{handled: true, settled: true}
 	case treeGone(err):
 		t.gone(p.Id(), id)
-		return syncOneResult{handled: true}
+		return syncOneResult{handled: true, settled: true}
 	case err != nil:
 		if ctx.Err() != nil {
 			return syncOneResult{}
@@ -734,11 +800,15 @@ func (t *treeSyncerAdapter) pendingIds() []string {
 // pendingCount reports the parked-set size.
 func (t *treeSyncerAdapter) pendingCount() int { return t.parked.count() }
 
-// syncingCount reports the trees queued on the sync job or syncing
-// inline right now: a fetched tree is in storage before its replay ends,
-// so until then it is as unmaterialized as a parked one.
+// syncingCount reports the trees queued on the sync job, plus the ones
+// a round has named and not yet handed over or handled inline: a
+// fetched tree is in storage before its replay ends, so until then it
+// is as unmaterialized as a parked one. The round's own count is read
+// first: a round queues its trees on the job before it stops counting
+// them.
 func (t *treeSyncerAdapter) syncingCount() int {
-	return t.job.count() + int(t.syncing.Load())
+	held := int(t.syncing.Load())
+	return held + t.job.count()
 }
 
 // parkedMissing reports whether id is parked as missing locally: its
@@ -896,10 +966,45 @@ func (t *treeSyncerAdapter) record(out PeerRoundOutcome) {
 		snap.LastErr = out.Err.Error()
 	}
 	t.stats[out.PeerId] = snap
+	t.pruneStatsLocked(out.PeerId)
 	t.statsMu.Unlock()
 	if t.onRound != nil {
 		t.onRound(out)
 	}
+}
+
+// maxPeerStats caps the peers the syncer keeps rows for.
+const maxPeerStats = 64
+
+// pruneStatsLocked drops the rows of peers keepPeer no longer names,
+// then the least recently synced rows over maxPeerStats. current, the
+// peer just recorded, stays.
+func (t *treeSyncerAdapter) pruneStatsLocked(current string) {
+	if t.keepPeer != nil {
+		for id := range t.stats {
+			if id != current && !t.keepPeer(id) {
+				t.dropPeerLocked(id)
+			}
+		}
+	}
+	if len(t.stats) <= maxPeerStats {
+		return
+	}
+	rows := slices.SortedFunc(maps.Values(t.stats), func(a, b PeerSyncSnapshot) int {
+		return a.LastSyncAt.Compare(b.LastSyncAt)
+	})
+	for _, row := range rows[:len(rows)-maxPeerStats] {
+		if row.PeerId != current {
+			t.dropPeerLocked(row.PeerId)
+		}
+	}
+}
+
+func (t *treeSyncerAdapter) dropPeerLocked(peerId string) {
+	delete(t.stats, peerId)
+	delete(t.withheld, peerId)
+	delete(t.gatedMaxRound, peerId)
+	delete(t.peerSeq, peerId)
 }
 
 func (t *treeSyncerAdapter) isCurrentRound(out PeerRoundOutcome) bool {
@@ -914,8 +1019,8 @@ func (t *treeSyncerAdapter) isCurrentRound(out PeerRoundOutcome) bool {
 	return true
 }
 
-// Stats returns a copy of the per-peer snapshot map. Cheap; map
-// is bounded by the responsible-peer set (1–3 in practice).
+// Stats returns a copy of the per-peer snapshot map. Cheap: the map
+// holds at most maxPeerStats rows.
 func (t *treeSyncerAdapter) Stats() []PeerSyncSnapshot {
 	t.statsMu.Lock()
 	defer t.statsMu.Unlock()
@@ -929,6 +1034,21 @@ func (t *treeSyncerAdapter) Stats() []PeerSyncSnapshot {
 			s.LastComparedAt = time.Time{}
 		}
 		out = append(out, s)
+	}
+	return out
+}
+
+// namedIds returns the ids of the lists, each once.
+func namedIds(lists ...[]string) map[string]struct{} {
+	n := 0
+	for _, ids := range lists {
+		n += len(ids)
+	}
+	out := make(map[string]struct{}, n)
+	for _, ids := range lists {
+		for _, id := range ids {
+			out[id] = struct{}{}
+		}
 	}
 	return out
 }

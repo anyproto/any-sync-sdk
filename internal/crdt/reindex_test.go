@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -209,6 +210,55 @@ func TestReindex_StaleObjectsScan(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"stale"}, ids,
 		"only this space's live objects with a version mismatch")
+}
+
+func TestIsMetaRowStale(t *testing.T) {
+	spec := StaleSpec{
+		HandlerVersions: map[string]int{"blocks": 2},
+		FormatVersions:  map[string]int{"blocks": 3},
+		ProtoVersion:    SupportedProtoVersion,
+	}
+	tests := []struct {
+		name string
+		row  MetaRow
+		want bool
+	}{
+		{name: "nothing stored"},
+		{name: "current handler version", row: MetaRow{HandlerVersions: map[string]int{"blocks": 2}}},
+		{name: "older handler version", row: MetaRow{HandlerVersions: map[string]int{"blocks": 1}}, want: true},
+		{name: "unregistered dataset", row: MetaRow{HandlerVersions: map[string]int{"chat": 1}}},
+		{name: "format mark now satisfied", row: MetaRow{UpgradeVersions: map[string]int{"blocks": 2}}, want: true},
+		{name: "format mark still unsatisfied", row: MetaRow{UpgradeVersions: map[string]int{"blocks": 3}}},
+		{name: "proto mark now satisfied", row: MetaRow{UpgradeVersions: map[string]int{ProtoUpgradeKey: SupportedProtoVersion - 1}}, want: true},
+		{name: "proto mark still unsatisfied", row: MetaRow{UpgradeVersions: map[string]int{ProtoUpgradeKey: SupportedProtoVersion}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsMetaRowStale(tt.row, spec))
+		})
+	}
+
+	t.Run("zero proto version means the supported one", func(t *testing.T) {
+		row := MetaRow{UpgradeVersions: map[string]int{ProtoUpgradeKey: SupportedProtoVersion - 1}}
+		assert.True(t, IsMetaRowStale(row, StaleSpec{}))
+	})
+
+	t.Run("agrees with the scan over stored rows", func(t *testing.T) {
+		_, coll := openMetaColl(t)
+		require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "fresh", SpaceId: "spaceA", MaxAddSeq: 1, HandlerVersions: map[string]int{"blocks": 2}}))
+		require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "stale", SpaceId: "spaceA", MaxAddSeq: 1, HandlerVersions: map[string]int{"blocks": 1}}))
+		require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{ObjectId: "marked", SpaceId: "spaceA", MaxAddSeq: 1, UpgradeMarks: map[string]int{"blocks": 2}}))
+
+		ids, err := StaleObjectsWithSpec(ctx, coll, "spaceA", spec)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{"stale", "marked"}, ids)
+		for _, id := range []string{"fresh", "stale", "marked"} {
+			row, found, err := ReadMetaRow(ctx, coll, id)
+			require.NoError(t, err)
+			require.True(t, found)
+			assert.Equal(t, slices.Contains(ids, id), IsMetaRowStale(row, spec), id)
+		}
+	})
 }
 
 // stampSecs reads a derived timestamp leaf as unix seconds, asserting it

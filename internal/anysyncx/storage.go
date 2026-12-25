@@ -49,6 +49,9 @@ var ensureAddSeqIndexFn = spacestorage.EnsureAddSeqIndex
 // Windows, and a clean shutdown leaves the durability sentinel dirty.
 type storageProvider struct {
 	root string
+	// durable syncs every commit of a space store to disk; see
+	// config.Storage.DurableSpaceCommits.
+	durable bool
 
 	closeCtx    context.Context
 	closeCancel context.CancelFunc
@@ -190,8 +193,9 @@ func (s *storageProvider) tmpDir() string {
 // Tuning mirrors anytype-heart's production space-store profile. A
 // device runs many space DBs at once, so per-DB read connections are
 // capped instead of scaling with NumCPU. Commit-time fsync is relaxed
-// to checkpoint-time (synchronous=normal): losing the last local
-// commits on power loss is acceptable because space state re-syncs.
+// to checkpoint-time (synchronous=normal) unless the provider is
+// durable: losing the last local commits on power loss is acceptable
+// for a client because space state re-syncs.
 // No sentinel: every mobile exit is a kill, so a dirty sentinel would
 // make each open run `PRAGMA quick_check` over the whole store — ~6 s
 // for a 160 MB space on a phone — for damage a process kill cannot
@@ -209,7 +213,7 @@ func (s *storageProvider) anyStoreConfig() *anystorev1.Config {
 			// The value is interpolated into "PRAGMA %s = %s" verbatim;
 			// paths must be single-quoted (embedded quotes doubled).
 			"temp_store_directory": "'" + strings.ReplaceAll(s.tmpDir(), "'", "''") + "'",
-			"synchronous":          "normal",
+			"synchronous":          s.synchronous(),
 			"wal_autocheckpoint":   "10000",
 		},
 		Durability: anystorev1.DurabilityConfig{
@@ -219,6 +223,15 @@ func (s *storageProvider) anyStoreConfig() *anystorev1.Config {
 			Sentinel:  false,
 		},
 	}
+}
+
+// synchronous is the SQLite synchronous level of a space store: "full"
+// syncs the WAL on every commit, "normal" at checkpoints only.
+func (s *storageProvider) synchronous() string {
+	if s.durable {
+		return "full"
+	}
+	return "normal"
 }
 
 func (s *storageProvider) Name() string { return spacestorage.CName }

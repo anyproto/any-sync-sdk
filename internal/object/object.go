@@ -151,6 +151,11 @@ type Object struct {
 	// purges the object's projection. Every write entry point checks
 	// it, so no apply can land between the purge and the eviction.
 	deleted bool
+	// catchUpWait is the pause after the last failed CatchUp and
+	// catchUpAt its end; both are zero without one since the gap
+	// appeared. Guarded by tree.Lock.
+	catchUpWait time.Duration
+	catchUpAt   time.Time
 }
 
 // Config carries the dependencies object.New wires onto a new
@@ -705,6 +710,9 @@ func (o *Object) setApplyGap(gap bool) {
 		return
 	}
 	o.applyGap = gap
+	if !gap {
+		o.catchUpWait, o.catchUpAt = 0, time.Time{}
+	}
 	if o.onGap != nil {
 		o.onGap(gap)
 	}
@@ -1205,6 +1213,33 @@ func (o *Object) ColdRestore(ctx context.Context) error {
 	return o.replayLocked(ctx, o.tree)
 }
 
+// CatchUp closes the apply gap of an open Object: it replays the stored
+// changes a halted apply left above the watermark. It does nothing
+//
+//   - when ctx is over: such a replay cannot finish;
+//   - while the tree lock is taken: the holder may be an apply whose
+//     hook asked for this Object, so CatchUp never waits, and one replay
+//     runs at a time;
+//   - during the pause after a failed CatchUp, which grows by retry with
+//     each failure and ends with the gap: it bounds the replays of an
+//     object that keeps failing, however many callers ask. A replay cut
+//     short by ctx is no failure of the object and starts no pause.
+func (o *Object) CatchUp(ctx context.Context, retry RetryPause) error {
+	if ctx.Err() != nil || o.tree == nil || !o.tree.TryLock() {
+		return nil
+	}
+	defer o.tree.Unlock()
+	if !o.applyGap || !o.ctrl.ReplayReady() || o.ctrl.ReindexPending() || time.Now().Before(o.catchUpAt) {
+		return nil
+	}
+	err := o.replayLocked(ctx, o.tree)
+	if err != nil && ctx.Err() == nil {
+		o.catchUpWait = retry.next(o.catchUpWait)
+		o.catchUpAt = time.Now().Add(o.catchUpWait)
+	}
+	return err
+}
+
 // replayLocked walks any-sync changes with AddSeq >
 // controller.MaxAddSeq, decoding each payload, stamping its VersionId
 // from any-sync's StorageChange.OrderId, and applying through the
@@ -1215,7 +1250,8 @@ func (o *Object) ColdRestore(ctx context.Context) error {
 //
 // Skips the root change (objectId == change.Id) — it carries no CRDT
 // payload, just the tree header. Non-CRDT data types (e.g. settings
-// changes injected by any-sync itself) decode-fail and skip silently.
+// changes injected by any-sync itself) and empty payloads decode-fail
+// and skip silently: no op is applied and the cursor moves past them.
 //
 // Uses tree.IterateAfterAddSeq so any-sync handles ReadKeyId-based
 // decryption for us — going through the bare storage and reading
@@ -1254,9 +1290,11 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 
 	convert := func(ch *objecttree.Change, decrypted []byte) (any, error) {
 		// root has no CRDT payload by construction.
-		if ch.Id == rootId || len(decrypted) == 0 {
+		if ch.Id == rootId {
 			return nil, nil
 		}
+		// An empty payload stays an item: it decodes to no change, and
+		// skipping it moves the cursor past its add-seq.
 		// any-sync reuses `decrypted` across iterations.
 		return &replayItem{raw: slices.Clone(decrypted)}, nil
 	}
@@ -1764,6 +1802,15 @@ func treeChange(tree objecttree.ObjectTree, id string) (*objecttree.Change, erro
 func snapshotDue(tree objecttree.ObjectTree) bool {
 	n := SnapshotInterval.Load()
 	return n > 0 && int64(tree.Len()) >= n
+}
+
+// RetryPause is the pause after a failed attempt: Min after the first,
+// doubled by each further one up to Max.
+type RetryPause struct{ Min, Max time.Duration }
+
+// next is the pause that follows prev, zero before the first failure.
+func (r RetryPause) next(prev time.Duration) time.Duration {
+	return max(r.Min, min(2*prev, r.Max))
 }
 
 // headsMoved reports whether the tree's heads differ from before: a

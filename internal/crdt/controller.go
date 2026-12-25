@@ -189,7 +189,9 @@ type Controller struct {
 	// reindexWiped records that wipeMaterialized finished on this rebuild.
 	reindexPending bool
 	reindexWiped   bool
-	reindexLeaves  []LocalLeaf
+	// rowsPurged is set when _meta records the object's rows as purged.
+	rowsPurged    bool
+	reindexLeaves []LocalLeaf
 
 	// collMu guards collections. Per-object collections are opened
 	// lazily — on first write via db.Collection (creates), on read via

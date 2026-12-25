@@ -30,10 +30,10 @@ func decodeConvert(codec *object.Codec, rootId string) objecttree.ChangeConvertF
 	}
 }
 
-// rootMeta extracts the object-constant envelope fields from the tree
-// root: ObjectAuthor (root signer) and ObjectCreatedAt.
+// rootMeta extracts the object-constant envelope fields from the
+// object's root change: ObjectAuthor (root signer) and ObjectCreatedAt.
 func rootMeta(tree objecttree.ReadableObjectTree) (author string, createdAt int64) {
-	root := tree.Root()
+	root := tree.UnmarshalledHeader()
 	if root == nil {
 		return "", 0
 	}

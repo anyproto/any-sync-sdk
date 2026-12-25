@@ -91,6 +91,7 @@ func RecordAt(ctx context.Context, p RecordAtParams) (*anyenc.Value, error) {
 			AclList:         p.Acl,
 			Heads:           []string{p.Version},
 			IncludeBeforeId: true,
+			FromRoot:        true,
 		})
 		if err != nil {
 			return nil, mapTreeErr(err)

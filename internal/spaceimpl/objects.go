@@ -265,6 +265,9 @@ func (o *objectService) Derive(ctx context.Context, opts space.DeriveObjectOpts)
 			return "", fmt.Errorf("%w (%d)", space.ErrTooManyCollections, properties.MaxDirectCollections)
 		}
 	}
+	if id, ok := o.derivedAsAsked(ctx, derive, opts); ok {
+		return id, nil
+	}
 	obj, err := o.parent.store.Derive(ctx, derive)
 	if err != nil {
 		return "", err
@@ -288,6 +291,18 @@ func (o *objectService) Derive(ctx context.Context, opts space.DeriveObjectOpts)
 		}
 	}
 	return objectId, nil
+}
+
+// derivedAsAsked returns the id of an object that is already derived here
+// and has the wanted membership, without loading it. Anything else is left
+// to the load.
+func (o *objectService) derivedAsAsked(ctx context.Context, derive spaceobjects.DeriveOpts, opts space.DeriveObjectOpts) (objectId string, ok bool) {
+	id, err := o.parent.store.DeriveId(ctx, derive)
+	if err != nil || !o.parent.store.RowsCurrent(ctx, id) {
+		return "", false
+	}
+	setType, missing, err := o.missingMembers(ctx, id, opts.Type, opts.Collections)
+	return id, err == nil && setType == "" && len(missing) == 0
 }
 
 // missingMembers compares the wanted membership against the object's

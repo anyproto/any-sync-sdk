@@ -61,6 +61,10 @@ const (
 	// consumer uses to detect a renumbered applySeq axis and full-reindex.
 	metaGenerationKey = "gen"
 
+	// metaSnapshotRowsKey on the `space:<id>` row records that
+	// MarkSnapshotRowsStale ran for the space.
+	metaSnapshotRowsKey = "sr"
+
 	collParentMetaPrefix = "cp:"
 	collParentField      = "p"
 	collParentDirtyField = "d"
@@ -541,6 +545,60 @@ func BackfillApplySeq(ctx context.Context, coll anystore.Collection, spaceId str
 	return nil
 }
 
+// SnapshotRowsMarked reports whether MarkSnapshotRowsStale ran for spaceId.
+func SnapshotRowsMarked(ctx context.Context, coll anystore.Collection, spaceId string) (bool, error) {
+	doc, err := coll.FindId(ctx, SpaceMetaKey(spaceId))
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return doc.Value().GetBool(metaSnapshotRowsKey), nil
+}
+
+// MarkSnapshotRowsStale marks every dataset of objectIds for a rebuild, by
+// storing handler version 0, and records on the space's row that it ran. An
+// SDK that looks authors up in the loaded tree alone builds the rows of a tree
+// with snapshots without them; the rows it left are rebuilt once.
+func MarkSnapshotRowsStale(ctx context.Context, db anystore.DB, spaceId string, objectIds []string) error {
+	coll, err := db.Collection(ctx, MetaCollectionName)
+	if err != nil {
+		return fmt.Errorf("crdt: open %s: %w", MetaCollectionName, err)
+	}
+	stale := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		hv := v.GetObject(metaHandlerVersionsKey)
+		if hv == nil || v.GetBool(metaDeletedKey) {
+			return v, false, nil
+		}
+		zero := a.NewObject()
+		hv.Visit(func(name []byte, _ *anyenc.Value) {
+			zero.Set(string(name), a.NewNumberInt(0))
+		})
+		v.Set(metaHandlerVersionsKey, zero)
+		return v, true, nil
+	})
+	marked := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Set(metaSnapshotRowsKey, a.NewTrue())
+		return v, true, nil
+	})
+	tx, err := db.WriteTx(ctx)
+	if err != nil {
+		return fmt.Errorf("crdt: begin snapshot rows tx: %w", err)
+	}
+	for _, id := range objectIds {
+		if _, err = coll.UpdateId(tx.Context(), id, stale); err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
+			_ = tx.Rollback()
+			return fmt.Errorf("crdt: mark snapshot rows of %s: %w", id, err)
+		}
+	}
+	if _, err = coll.UpsertId(tx.Context(), SpaceMetaKey(spaceId), marked); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("crdt: record snapshot rows check: %w", err)
+	}
+	return tx.Commit()
+}
+
 // HandlerVersions returns a map of dataset→version from the Controller's
 // registered handlers.
 func (c *Controller) HandlerVersions() map[string]int {
@@ -582,6 +640,7 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 		c.upgradeVersions = make(map[string]int)
 	}
 	c.refreshUnsatisfiedUV()
+	c.rowsPurged = row.Deleted
 	if !row.Deleted && (row.ReindexPending || len(row.ReindexLeaves) > 0) {
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
@@ -597,6 +656,10 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	}
 	return row.HandlerVersions, nil
 }
+
+// RowsPurged reports whether the object's rows were purged by its deletion
+// when the Controller was built.
+func (c *Controller) RowsPurged() bool { return c.rowsPurged }
 
 // LoadSpaceMaxAddSeq reads the persisted space-level head-store
 // watermark — the lower bound of "we've already replayed any-sync

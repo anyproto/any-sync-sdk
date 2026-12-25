@@ -57,6 +57,7 @@ type ltProbe struct {
 	mu        sync.Mutex
 	applies   map[string]int
 	total     int
+	unsigned  int // applies without the change's author or parents
 	stopAfter int
 	cancel    context.CancelFunc
 	sample    func()
@@ -70,6 +71,9 @@ func (p *ltProbe) note(ch *crdt.Change) {
 	defer p.mu.Unlock()
 	p.applies[ch.ChangeId]++
 	p.total++
+	if ch.Creator == "" || len(ch.PrevIds) == 0 {
+		p.unsigned++
+	}
 	if p.sample != nil {
 		p.sample()
 	}
@@ -83,7 +87,7 @@ func (p *ltProbe) reset(stopAfter int, cancel context.CancelFunc) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.applies = map[string]int{}
-	p.total = 0
+	p.total, p.unsigned = 0, 0
 	p.stopAfter = stopAfter
 	p.cancel = cancel
 }
@@ -228,11 +232,17 @@ type loadSession struct {
 // open starts a store over the named database at the given handler version.
 func (e *loadEnv) open(t *testing.T, name string, version int) *loadSession {
 	t.Helper()
+	return e.openTypes(t, name, ltTypes(version, e.probe))
+}
+
+// openTypes starts a store over the named database with the given types.
+func (e *loadEnv) openTypes(t *testing.T, name string, types []handler.Type) *loadSession {
+	t.Helper()
 	db, err := anystore.Open(e.ctx, filepath.Join(e.dir, name+".db"), nil)
 	require.NoError(t, err)
 	st := NewStore(StoreConfig{
 		Space: e.space(t), DB: db, SignKey: e.signKey, SpaceId: e.spaceId,
-		Alloc: object.NewVersionAllocator(""), ExtTypes: ltTypes(version, e.probe),
+		Alloc: object.NewVersionAllocator(""), ExtTypes: types,
 	})
 	require.NoError(t, st.EnsureApplySeq(e.ctx))
 	var once sync.Once

@@ -62,6 +62,7 @@ func DiffRange(ctx context.Context, p ViewParams, baseHeads []string, version Ve
 			AclList:         p.Acl,
 			Heads:           []string{version},
 			IncludeBeforeId: true,
+			FromRoot:        true,
 		})
 		if err != nil {
 			return DiffResult{}, mapTreeErr(err)

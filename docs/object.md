@@ -109,6 +109,12 @@ re-derives without it.
 Callers never open or close objects. The SDK loads trees on demand into a
 per-space cache and closes them after one idle minute.
 
+A read of an object that is not loaded needs only its stored rows: when they
+hold every change on this device, queries, aggregations, live queries and a
+`Derive` with nothing to attach leave the tree closed, and none of them waits
+for a load that another call started. A write loads the tree, and so does a
+read of rows that lack a change, wait for a rebuild or were never built.
+
 ### Deletion
 
 - **Local delete.** `Objects().Delete` records the deletion in the space's
@@ -122,8 +128,8 @@ per-space cache and closes them after one idle minute.
 - **No SDK tombstone.** The objects row is removed; any-sync's deleted-tree
   record is the durable fact. `Objects().Get` consults it and returns
   `ErrObjectDeleted` for a deleted object, `ErrNotFound` for an unknown id.
-- **Every other per-object operation** opens the object's tree, and a
-  deleted or unknown id has none: both return `ErrObjectNotFound`. Match
+- **Every other per-object operation** returns `ErrObjectNotFound` for a
+  deleted or unknown id: neither has a tree to open. Match
   that sentinel, not any-sync's `treestorage.ErrUnknownTreeId` /
   `spacestorage.ErrTreeStorageAlreadyDeleted`, which stay in the error
   chain as storage internals. `Subscribe` differs for an unknown object:
@@ -135,12 +141,16 @@ per-space cache and closes them after one idle minute.
 
 ## Snapshots
 
-The SDK writes no snapshot changes; the root is each tree's only snapshot.
-The CRDT doesn't need snapshots, because any-store holds the materialized
-state. Snapshots would only shorten any-sync's sync and load paths, and when
-to write them is an open question (below). Old changes stay in any-sync
-storage, where version history reads them
-(docs/version-history.md).
+A snapshot is an ordinary change flagged as the point from which any-sync
+loads the tree and answers full sync requests. It carries no state, because
+any-store holds the materialized rows, and it removes nothing: older changes
+stay in any-sync storage, where replays and version history read them
+(docs/version-history.md). So a loaded tree may hold only the changes since
+its last common snapshot; code that needs the object's root or an older
+change must not look in the loaded tree alone.
+
+The SDK reads trees with snapshots and writes none; when to write them is an
+open question (below).
 
 ## Sync and conflicts
 

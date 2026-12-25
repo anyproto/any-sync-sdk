@@ -14,6 +14,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/cheggaaa/mb/v3"
 	"go.uber.org/zap"
 
@@ -985,6 +986,39 @@ func (s *Store) enqueueObjectForSweep(objectId string) {
 	sweeper := s.sweeper
 	s.sweepMu.Unlock()
 	sweeper.enqueue(reindexTask{store: s, objectId: objectId})
+}
+
+// markSnapshotRows marks the objects whose tree loads from a snapshot for a
+// rebuild, once per space and before any object loads: their rows may come
+// from an SDK that can't replay such a tree. An error leaves the pass to
+// the next open.
+func (s *Store) markSnapshotRows(ctx context.Context) error {
+	if s.cs == nil || s.db == nil {
+		return nil
+	}
+	st := s.cs.Storage()
+	if st == nil {
+		return nil
+	}
+	coll, err := s.metaCollection(ctx)
+	if err != nil {
+		return err
+	}
+	if done, err := crdt.SnapshotRowsMarked(ctx, coll, s.spaceId); err != nil || done {
+		return err
+	}
+	var ids []string
+	err = st.HeadStorage().IterateEntries(ctx, headstorage.IterOpts{}, func(e headstorage.HeadsEntry) (bool, error) {
+		// A heads-only entry has no common snapshot.
+		if e.CommonSnapshot != "" && e.CommonSnapshot != e.Id {
+			ids = append(ids, e.Id)
+		}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	return crdt.MarkSnapshotRowsStale(ctx, s.db, s.spaceId, ids)
 }
 
 // StartReindexSweep schedules background rebuilds for stale objects in this store via the mb sweeper.

@@ -18,7 +18,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/files/carfile"
 	"github.com/anyproto/any-sync-sdk/internal/files/crypt"
+	"github.com/anyproto/any-sync-sdk/internal/files/gc"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
@@ -110,4 +112,57 @@ func TestSDK_FreeUpFileCacheDropsContactAvatar(t *testing.T) {
 	size, err = sdk.FileCacheSize(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, freed, size)
+}
+
+// Only a space the account neither lists nor stores is foreign: an avatar cached
+// under a listed space without a store is kept and reported.
+func TestSDK_ListedSpaceIsNotForeign(t *testing.T) {
+	const (
+		listed  = "bafyreibls6gvs7tnqnbci2hvum3apmggkuqicuidkg2iwmivk47kqxride.1ufw88v1uozle"
+		foreign = "bafyreibls6gvs7tnqnbci2hvum3apmggkuqicuidkg2iwmivk47kqxride.2ufw88v1uozle"
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	dataDir := t.TempDir()
+	sdk, err := Open(ctx, offlineConfig(t, dataDir), wmProvider(t, dataDir))
+	require.NoError(t, err)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = sdk.Close()
+		}
+	}()
+	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+		Id: listed, Type: space.SpaceTypeAny, SpaceType: space.SpaceTypeAny, RemoteStatus: techspace.StatusActive,
+	})
+	require.NoError(t, err)
+
+	car, _, _ := buildAvatarObject(t, ctx, listed, bytes.Repeat([]byte("a"), 80<<10))
+	hdr, err := carfile.ParseHeader(car[:4096])
+	require.NoError(t, err)
+	st, ok := sdk.account.limitsKV.(*filestore.Store)
+	require.True(t, ok)
+	_, err = st.CreateSparse(ctx, listed, car[:hdr.IndexOffset], car[hdr.IndexOffset:], "identity/contact")
+	require.NoError(t, err)
+	size, err := sdk.FileCacheSize(ctx)
+	require.NoError(t, err)
+	require.Positive(t, size)
+
+	_, err = sdk.spaces.SpaceFiles(ctx, foreign)
+	require.ErrorIs(t, err, gc.ErrForeignSpace)
+	freed, err := sdk.FreeUpFileCache(ctx, 1<<30)
+	var blocked *FileCacheBlockedError
+	require.ErrorAs(t, err, &blocked)
+	assert.Equal(t, []string{listed}, blocked.SpaceIds)
+	assert.Zero(t, freed)
+	left, err := sdk.FileCacheSize(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, size, left)
+
+	// A lookup that fails says nothing about the space.
+	closed = true
+	require.NoError(t, sdk.Close())
+	_, err = sdk.spaces.SpaceFiles(ctx, foreign)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, gc.ErrForeignSpace)
 }

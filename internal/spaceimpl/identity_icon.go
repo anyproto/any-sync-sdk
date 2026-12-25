@@ -18,9 +18,10 @@ import (
 // Contact avatars. A resolved profile names the avatar's ciphertext by
 // (space, rootCid) and carries its file key; the bytes are fetched
 // through the same ladder as any file — local cache, LAN peer, public
-// read — under a ref named after the identity, so the cached CAR
-// outlives any single read and is released only when the profile moves
-// to another avatar (or none). The owner's space is never joined.
+// read — under a ref named after the identity. The ref outlives any
+// single read and is released only when the profile moves to another
+// avatar (or none); the bytes are cache. The owner's space is never
+// joined.
 
 // identityIconRef is the local-store ref an identity's avatar is held
 // under. Not a fileId: no file row names it. FreeUp drops its bytes as a

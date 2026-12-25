@@ -7,9 +7,10 @@
 // files past a TTL.
 //
 // The safety rule everywhere: bytes are dropped ONLY when they are
-// refetchable (a referencing row carries a network receipt) or
-// unreferenced. Received-not-durable bytes are retained regardless of
-// budget — dropping them could strand the only copy.
+// refetchable (a referencing row carries a network receipt, or the file
+// is a contact's avatar) or unreferenced. Received-not-durable bytes are
+// retained regardless of budget — dropping them could strand the only
+// copy.
 //
 // Scale contract: the cache can hold hundreds of thousands of files,
 // so every pass STREAMS the metadata (IterateAll/IterateLRU) and never

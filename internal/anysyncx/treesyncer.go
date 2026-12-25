@@ -27,6 +27,8 @@ import (
 	commonsync "github.com/anyproto/any-sync/commonspace/sync"
 	"github.com/anyproto/any-sync/net/peer"
 	"go.uber.org/zap"
+
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 )
 
 var tsLog = logger.NewNamed("anysyncx.treesyncer")
@@ -217,6 +219,10 @@ type treeSyncerAdapter struct {
 	// parked holds the tree ids whose GetTree failed during a SyncAll
 	// round; see parkedSet. The App keeps one per space across reloads.
 	parked *parkedSet
+	// noKeyLog and busyLog hold the parked-tree lines to one a minute:
+	// the retry sweep parks the same trees every round.
+	noKeyLog logx.Every
+	busyLog  logx.Every
 	// syncing counts the trees a round has named and not yet handed to
 	// the job or handled inline; see syncingCount.
 	syncing atomic.Int64
@@ -626,14 +632,17 @@ func (t *treeSyncerAdapter) logParked(peerId, id string, err error) {
 	case errors.Is(err, list.ErrNoReadKey):
 		// Expected long-lived state, not a failure: the tree's
 		// changes are stored but this account holds no read key
-		// yet (access pending or revoked). Park quietly — the
-		// retry sweep runs every round, and recovery logs
-		// "parked tree recovered" once the key arrives.
-		t.log.Debug("tree parked: no read key", fields...)
+		// yet (access pending or revoked). Recovery logs "parked
+		// tree recovered" once the key arrives.
+		if held, ok := t.noKeyLog.Allow(); ok {
+			t.log.Info("tree parked: no read key", append(fields, logx.Held(held))...)
+		}
 	case peerBusy(err):
 		// The peer is still turning requests away after the
 		// retries; nothing is wrong with the tree.
-		t.log.Debug("tree parked: peer busy", append(fields, zap.Error(err))...)
+		if held, ok := t.busyLog.Allow(); ok {
+			t.log.Info("tree parked: peer busy", append(fields, logx.Held(held), zap.Error(err))...)
+		}
 	default:
 		t.log.Warn("tree sync failed; parked for retry", append(fields, zap.Error(err))...)
 	}
@@ -659,15 +668,9 @@ func (t *treeSyncerAdapter) reportFetched(peerId, id string, tree objecttree.Obj
 	t.onFetched(peerId, id, heads)
 }
 
-// logPass logs what a pass of the sync job did: Debug for a few trees,
-// Info for a backlog.
+// logPass logs what a pass of the sync job did.
 func (t *treeSyncerAdapter) logPass(msg string, n int, start time.Time, fields ...zap.Field) {
-	fields = append(fields, zap.String("spaceId", t.spaceId), zap.Int("trees", n), zap.Duration("dur", time.Since(start)))
-	if n >= 50 {
-		t.log.Info(msg, fields...)
-	} else {
-		t.log.Debug(msg, fields...)
-	}
+	t.log.Info(msg, append(fields, zap.String("spaceId", t.spaceId), zap.Int("trees", n), zap.Duration("dur", time.Since(start)))...)
 }
 
 // askPeer runs ask under a slot of peerId's request budget, shared with

@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/config"
+	"github.com/anyproto/any-sync-sdk/internal/logx"
 	sdkp2p "github.com/anyproto/any-sync-sdk/p2p"
 )
 
@@ -647,11 +648,14 @@ func (c *connector) dial(ctx context.Context, peerId string, ttl time.Duration, 
 	c.mu.Unlock()
 	if ok {
 		log.Info("global peer connected", zap.String("peerId", peerId))
-	} else {
-		log.Debug("global peer dial failed", zap.String("peerId", peerId), zap.Int("failures", rec.Failures), zap.Error(err))
+	} else if held, allow := dialFailLog.Allow(peerId); allow {
+		log.Warn("global peer dial failed", zap.String("peerId", peerId), zap.Int("failures", rec.Failures), logx.Held(held), zap.Error(err))
 	}
 	return ok
 }
+
+// dialFailLog holds dial failures to one line a minute per peer.
+var dialFailLog logx.EveryKey
 
 // errRefusedAfterHandshake is a dial the peer closed within
 // refusedWindow of success: its handshake filter turned us down.

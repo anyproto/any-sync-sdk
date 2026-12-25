@@ -237,8 +237,9 @@ The CAR is byte-identical to the uploaded object. Hot metadata
 blob bytes never enter the DB. Space deletion is one recursive remove.
 
 Reclamation is embedder-driven. The rule everywhere: bytes are dropped
-only when refetchable (a referencing row carries a receipt) or
-unreferenced; the only copy of a not-yet-durable file is never dropped.
+only when refetchable (a referencing row carries a receipt, or the file
+is a contact's avatar) or unreferenced; the only copy of a
+not-yet-durable file is never dropped.
 
 - `Files().Offload(fileId)` — drop one file's local bytes.
   `ErrFileNotBackedUp` unless durable; inline files are a no-op. Content

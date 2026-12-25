@@ -47,12 +47,19 @@ var (
 	StalePartialTTL = 7 * 24 * time.Hour
 )
 
+// AvatarRefPrefix starts the ref a contact's cached avatar is held under.
+const AvatarRefPrefix = "identity/"
+
+// ErrForeignSpace is returned by RowResolver.SpaceFiles for a space the account
+// neither lists nor stores: no file row of it can exist on this device.
+var ErrForeignSpace = errors.New("files gc: space does not belong to the account")
+
 // RowResolver is the space layer's row surface for GC. Conservative
 // errors (space not loadable) make the passes retain.
 type RowResolver interface {
 	// SpaceFiles returns live file rows grouped by rootCid in one pass over the
 	// space's payloads objects. Live rows decide liveness and durability; stored
-	// CAR refs do not.
+	// CAR refs do not. ErrForeignSpace marks a space that has no rows to read.
 	SpaceFiles(ctx context.Context, spaceId string) (map[string]RootRows, error)
 	// ResolveIntent lists the live rows of ownerId whose rootCid is
 	// root — the heal for the attach crash window (row written, ref/job
@@ -90,10 +97,11 @@ type rowsEntry struct {
 
 // rowsCache memoizes SpaceFiles per GC run (one lookup per space per pass,
 // caching both successes and failures so a broken space is neither retried nor
-// logged per CAR).
+// logged per CAR) and collects the spaces whose files were retained for it.
 type rowsCache struct {
-	rows RowResolver
-	m    map[string]rowsEntry
+	rows    RowResolver
+	m       map[string]rowsEntry
+	blocked []string
 }
 
 func (c *rowsCache) space(ctx context.Context, spaceId string) (map[string]RootRows, error) {
@@ -108,25 +116,25 @@ func (c *rowsCache) space(ctx context.Context, spaceId string) (map[string]RootR
 		return nil, ctx.Err()
 	}
 	c.m[spaceId] = rowsEntry{files: files, err: err}
-	if err != nil {
-		log.Warn("space files unavailable; retaining cached files",
-			zap.String("spaceId", spaceId), zap.Error(err))
-	}
 	return files, err
 }
 
-func (c *rowsCache) blockedError() error {
-	var blocked []string
-	for spaceId, entry := range c.m {
-		if entry.err != nil {
-			blocked = append(blocked, spaceId)
-		}
+// block records a space whose files are retained because of err.
+func (c *rowsCache) block(spaceId string, err error) {
+	if slices.Contains(c.blocked, spaceId) {
+		return
 	}
-	if len(blocked) == 0 {
+	c.blocked = append(c.blocked, spaceId)
+	log.Warn("space files unavailable; retaining cached files",
+		zap.String("spaceId", spaceId), zap.Error(err))
+}
+
+func (c *rowsCache) blockedError() error {
+	if len(c.blocked) == 0 {
 		return nil
 	}
-	slices.Sort(blocked)
-	return &BlockedSpacesError{SpaceIds: blocked}
+	slices.Sort(c.blocked)
+	return &BlockedSpacesError{SpaceIds: c.blocked}
 }
 
 func newRowsCache(rows RowResolver) *rowsCache {
@@ -345,7 +353,16 @@ func (s *Service) Sweep(ctx context.Context) error {
 
 func (s *Service) usage(ctx context.Context, cache *rowsCache, info store.Info) (use usage, err error) {
 	roots, err := cache.space(ctx, info.SpaceId)
+	if errors.Is(err, ErrForeignSpace) && !slices.ContainsFunc(info.Refs, notAvatarRef) {
+		// Only a contact's avatar comes from a foreign space, and it is
+		// published once backed up.
+		held := len(info.Refs) > 0
+		return usage{live: held, durable: held}, nil
+	}
 	if err != nil {
+		if ctx.Err() == nil {
+			cache.block(info.SpaceId, err)
+		}
 		return usage{}, err
 	}
 	rows, live := roots[info.Root.String()]
@@ -466,6 +483,8 @@ func (s *Service) healIntents(ctx context.Context, act action, now time.Time) {
 		}
 	}
 }
+
+func notAvatarRef(ref string) bool { return !strings.HasPrefix(ref, AvatarRefPrefix) }
 
 func hasBytes(info store.Info) bool {
 	return info.State == store.StateComplete || info.State == store.StatePartial

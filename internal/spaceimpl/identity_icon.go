@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/files/fetch"
+	"github.com/anyproto/any-sync-sdk/internal/files/gc"
 	filestore "github.com/anyproto/any-sync-sdk/internal/files/store"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
@@ -22,9 +23,9 @@ import (
 // to another avatar (or none). The owner's space is never joined.
 
 // identityIconRef is the local-store ref an identity's avatar is held
-// under. Not a fileId: the safety sweep retains rows of a space it
-// cannot resolve, so the release below is the one reclaim path.
-func identityIconRef(identity string) string { return "identity/" + identity }
+// under. Not a fileId: no file row names it. FreeUp drops its bytes as a
+// backed-up file's; the release below drops the ref.
+func identityIconRef(identity string) string { return gc.AvatarRefPrefix + identity }
 
 // setIdentityProfile writes a contact's resolved profile through to the
 // directory and releases the cached bytes of an avatar it no longer

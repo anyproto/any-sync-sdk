@@ -711,3 +711,72 @@ func TestSweep_CanceledContextDuringSpaceFilesFailsClosed(t *testing.T) {
 	_, gerr = st.Info(context.Background(), firstCar.SpaceId, firstCar.Root)
 	require.NoError(t, gerr)
 }
+
+// A contact's avatar lives in the contact's own space, which has no rows here.
+func TestFreeUp_ForeignSpaceAvatars(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	setClocks(t, -time.Second, -time.Second)
+
+	const (
+		foreign = "space.foreign"
+		mixed   = "space.foreignfile"
+		failing = "space.failing"
+		own     = "space.own"
+	)
+	avatar := addFileInSpace(t, st, foreign, 4096, 1, AvatarRefPrefix+"contact")
+	unheld := addFileInSpace(t, st, foreign, 5000, 2, AvatarRefPrefix+"former")
+	_, err := st.RemoveRef(ctx, foreign, unheld.Root, AvatarRefPrefix+"former")
+	require.NoError(t, err)
+	file := addFileInSpace(t, st, mixed, 6000, 3, "file-1")
+	unread := addFileInSpace(t, st, failing, 7000, 4, AvatarRefPrefix+"contact")
+	// A profile may name a space of this account: its row decides.
+	pending := addFileInSpace(t, st, own, 8000, 5, AvatarRefPrefix+"contact")
+
+	rows := &multiSpaceRows{
+		st:    st,
+		calls: make(map[string]int),
+		errBySp: map[string]error{
+			foreign: fmt.Errorf("wrapped: %w", ErrForeignSpace),
+			mixed:   ErrForeignSpace,
+			failing: errors.New("read failed"),
+		},
+		files: map[string]map[string]bool{own: {AvatarRefPrefix + "contact": false}},
+	}
+	svc := New(st, rows, nil)
+
+	freed, err := svc.FreeUp(ctx, 1<<30)
+	var blocked *BlockedSpacesError
+	require.ErrorAs(t, err, &blocked)
+	assert.Equal(t, []string{failing, mixed}, blocked.SpaceIds, "a space with avatars only is not blocked")
+	assert.Equal(t, avatar.Size+unheld.Size, freed)
+
+	cur, err := st.Info(ctx, foreign, avatar.Root)
+	require.NoError(t, err)
+	assert.Equal(t, store.StateOffload, cur.State)
+	assert.Equal(t, []string{AvatarRefPrefix + "contact"}, cur.Refs, "the ref outlives the bytes")
+	_, err = st.Info(ctx, foreign, unheld.Root)
+	assert.ErrorIs(t, err, store.ErrNotFound)
+	for _, kept := range []store.Info{file, unread, pending} {
+		cur, err = st.Info(ctx, kept.SpaceId, kept.Root)
+		require.NoError(t, err)
+		assert.Equal(t, store.StateComplete, cur.State, kept.SpaceId)
+	}
+}
+
+func TestSweep_KeepsForeignSpaceAvatar(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	setClocks(t, -time.Second, -time.Second)
+	avatar := addFileInSpace(t, st, "space.foreign", 4096, 1, AvatarRefPrefix+"contact")
+	rows := &multiSpaceRows{
+		st:      st,
+		calls:   make(map[string]int),
+		errBySp: map[string]error{"space.foreign": ErrForeignSpace},
+	}
+	require.NoError(t, New(st, rows, nil).Sweep(ctx))
+	cur, err := st.Info(ctx, "space.foreign", avatar.Root)
+	require.NoError(t, err)
+	assert.Equal(t, store.StateComplete, cur.State)
+	assert.Equal(t, avatar.Refs, cur.Refs)
+}

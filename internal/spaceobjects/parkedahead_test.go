@@ -230,8 +230,8 @@ func TestParkedBefore_RemovalDuringTheRead(t *testing.T) {
 				f.store.parkedAhead.removed("o1")
 			}
 			var wg sync.WaitGroup
-			for range 2 {
-				wg.Go(func() { _, _, _ = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false) })
+			for _, id := range []string{"o1", "o2"} {
+				wg.Go(func() { _, _, _ = f.store.parkedBefore(ctx, id, changeAt("notes", "b"), false) })
 			}
 			wg.Go(func() { assert.NoError(t, f.store.Unpark(ctx, "o1", "c1")) })
 			wg.Wait()

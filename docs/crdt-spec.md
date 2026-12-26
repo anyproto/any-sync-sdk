@@ -864,7 +864,7 @@ Device B: $inc(views, 1) at v31
 ```
 Both apply in either order: `views = previous + 2`, `_ver.views` untouched.
 
-A `$inc` never applies before the change that created its record: the DAG delivers ancestors first, and the apply gate holds a received `$inc` back while that change is parked (§17).
+A received `$inc` never applies before the change that created its record: the DAG delivers ancestors first, and the apply gate holds it back while that change is parked (§17).
 
 ### 15.6 Concurrent `$incGated` (not convergent)
 

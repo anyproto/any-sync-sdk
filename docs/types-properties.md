@@ -183,7 +183,7 @@ One per space, `<spaceId>__detached`:
   orderId:   string,                   // any-sync orderId, reused as VersionId on replay
   timestamp: number,
   payload:   binary,                   // wire-format change bytes
-  pending:   ["typeId:shortId", ...],  // missing pairs, plus all of its own and those of the changes it waits behind; can be empty
+  pending:   ["typeId:shortId", ...],  // missing pairs; behind an earlier parked change, all of its own and that change's; can be empty
   dataset:   string
 }
 ```

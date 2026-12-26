@@ -113,6 +113,9 @@ type RemovedRecord struct {
 //     (promoted/displaced rows).
 //  2. Snapshot / refill ordering: compare ApplySeq only when StoreEpoch matches;
 //     if StoreEpoch changes, treat the local store as rebuilt and resubscribe.
+//     An event of an `objects` row that a collection member pass rewrote after
+//     the change committed carries the stored row and reports that row's
+//     ApplySeq; its VersionId, and ChangeId when it has one, stay the change's.
 //  3. Per-path optimistic rebase: compare field versions via record._ver, never
 //     whole-event VersionId.
 //

@@ -131,6 +131,7 @@ type Object struct {
 	// synchandler-driven Update) must NOT try to re-lock.
 	tree objecttree.ObjectTree
 
+	batchApplySeq     uint64
 	spaceId           string
 	closed            bool
 	batchNotifyMore   bool
@@ -642,7 +643,11 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 
 func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAfterApply) {
 	o.pendingParentSync = false
+	for i := range deferred {
+		o.batchApplySeq = max(o.batchApplySeq, deferred[i].res.ApplySeq)
+	}
 	defer func() {
+		o.batchApplySeq = 0
 		o.batchNotifyMore = false
 		o.pendingParentSync = false
 	}()
@@ -650,6 +655,14 @@ func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAft
 		o.batchNotifyMore = i+1 < len(deferred)
 		o.afterApply(ctx, o, &deferred[i].ch, &deferred[i].res)
 	}
+}
+
+// BatchApplySeq is the highest apply sequence of the committed chunk being notified, 0 outside one.
+func (o *Object) BatchApplySeq() uint64 {
+	if o == nil {
+		return 0
+	}
+	return o.batchApplySeq
 }
 
 // DeferOrConsumeParentSync defers collection-parent synchronization while later notifications in a committed chunk remain, returning true once on the chunk's final notification.

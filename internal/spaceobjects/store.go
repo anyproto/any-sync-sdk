@@ -212,6 +212,9 @@ type Store struct {
 	passCond            *sync.Cond
 	passActive          int
 	passClosed          bool
+	// memberPassMaxSeq is the highest apply sequence a collection member
+	// pass took: a shared-row event captured below it may be outdated.
+	memberPassMaxSeq atomic.Uint64
 
 	// catalog is the runtime dataset snapshot compiled from type
 	// objects' `datasets` records. Readers
@@ -2986,6 +2989,7 @@ func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectio
 						return nil, false, nErr
 					}
 					rowSeq = seq
+					s.raiseMemberPassMaxSeq(seq)
 					v.Set(crdt.ApplySeqField, a.NewNumberInt(int(seq)))
 				}
 				if captureDocs && s.engine.MayMatch(properties.Dataset, mid) {
@@ -3051,6 +3055,15 @@ func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectio
 			if !isLast && s.CollectionParent(collectionId) != targetParent {
 				return
 			}
+		}
+	}
+}
+
+func (s *Store) raiseMemberPassMaxSeq(seq uint64) {
+	for {
+		cur := s.memberPassMaxSeq.Load()
+		if seq <= cur || s.memberPassMaxSeq.CompareAndSwap(cur, seq) {
+			return
 		}
 	}
 }

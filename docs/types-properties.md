@@ -135,8 +135,9 @@ applies it. Local writes skip it.
 3. A change waits behind any parked change of the same object and dataset
    with a lower `orderId`, whichever records the two name. It can depend on
    that change: a strict modify lands nothing before the create of its
-   record, and a `$inc` before it is overwritten by it. The parked change's
-   missing pairs count as its own.
+   record, and a `$inc` before it is overwritten by it. It waits for the
+   parked change's pairs and for all of its own, which a rebuild of their
+   owner can take away again.
 4. Nothing to wait for and a current registration: the change applies.
    Values under a deleted owner are shed at apply.
 5. Nothing to wait for, and the dataset is registered nowhere because its
@@ -182,7 +183,7 @@ One per space, `<spaceId>__detached`:
   orderId:   string,                   // any-sync orderId, reused as VersionId on replay
   timestamp: number,
   payload:   binary,                   // wire-format change bytes
-  pending:   ["typeId:shortId", ...],  // missing pairs, those of the parked changes it waits behind included; empty when parked for a registration
+  pending:   ["typeId:shortId", ...],  // missing pairs, plus all of its own and those of the changes it waits behind; can be empty
   dataset:   string
 }
 ```

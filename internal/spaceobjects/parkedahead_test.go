@@ -2,6 +2,7 @@ package spaceobjects
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -91,6 +92,43 @@ func TestGateDeletedDefinition_HeldChangeDrainsWhenDefinitionPurged(t *testing.T
 	assert.Equal(t, "Buy bread", f.memberRow().GetString(anytype.TypeId, "name"))
 }
 
+// A held change drains when its own definitions are here, also when one that was
+// here as it parked is being rebuilt.
+func TestGate_HeldChangeKeepsItsOwnDefinitions(t *testing.T) {
+	const other = "typeUCOther"
+	a := &anyenc.Arena{}
+	defs, create, _ := behindParkedSteps()
+	step := func(tree, id string, ch crdt.Change) ucStep {
+		ch.ChangeId, ch.Timestamp = tree+"/"+id, 1_700_000_100
+		return ucStep{tree: tree, label: id, ch: ch}
+	}
+	edit := func(id, typeId, propId, defId string) ucStep {
+		return step(create.tree, id, ucRow(create.tree, ucPair(typeId, defId), false,
+			crdt.Op{Type: crdt.OpSet, Path: []string{typeId, propId}, Payload: a.NewString("edited")}))
+	}
+	otherType := step(other, "type", ucTypeRow(other))
+	otherDef := step(other, "def", ucPropDef(ucPropS2, "ps2", ""))
+
+	d := newUCDev(t, "d", nil)
+	for _, s := range []ucStep{defs[0], defs[1], create,
+		edit("parked", other, ucPropS2, otherDef.ch.ChangeId), edit("held", ucTypeId, ucPropS, defs[1].ch.ChangeId)} {
+		d.deliver(s)
+	}
+	require.Len(t, countDetached(t, d.ctx, d.st), 2)
+
+	// The rebuild of the type has dropped its definitions, not replayed them.
+	for _, ds := range []string{"properties", "shortIds"} {
+		d.st.dropCollectionByName(d.ctx, ucTypeId+"_"+ds)
+	}
+	d.deliver(otherType)
+	d.deliver(otherDef)
+	d.drain()
+	d.reindex(ucTypeId)
+	d.drain()
+	assert.Empty(t, countDetached(t, d.ctx, d.st))
+	assert.Equal(t, "edited", d.rawRow(create.tree).GetString(ucTypeId, ucPropS))
+}
+
 func pairOf(typeId string) types.DataVersionPair {
 	return types.DataVersionPair{TypeId: typeId, ShortId: "s"}
 }
@@ -132,10 +170,11 @@ func TestParkedBefore(t *testing.T) {
 	require.NoError(t, f.store.Park(ctx, parkedRow("c9", "o3", "a")))
 	check("o3", "notes", "b", true)
 
-	require.NoError(t, f.store.Unpark(ctx, "c1"))
+	require.NoError(t, f.store.Unpark(ctx, "o1", "c1"))
 	check("o1", "notes", "c", true, x)
 	require.NoError(t, f.store.UnparkObject(ctx, "o1"))
 	check("o1", "notes", "z", false)
+	assert.NotContains(t, f.store.parkedAhead.objects, "o1")
 
 	// The next session starts from the stored rows.
 	f.open()
@@ -176,4 +215,48 @@ func TestParkedBefore_RemovalRolledBack(t *testing.T) {
 	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
 	require.NoError(t, err)
 	assert.True(t, held, "back after the rollback")
+}
+
+// A row removed while the object's rows are read does not hold later changes.
+func TestParkedBefore_RemovalDuringTheRead(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	for _, reopen := range []bool{true, false} {
+		for range 100 {
+			require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "a")))
+			if reopen {
+				f.open()
+			} else {
+				f.store.parkedAhead.removed("o1")
+			}
+			var wg sync.WaitGroup
+			for range 2 {
+				wg.Go(func() { _, _, _ = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false) })
+			}
+			wg.Go(func() { assert.NoError(t, f.store.Unpark(ctx, "o1", "c1")) })
+			wg.Wait()
+			held, _, err := f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+			require.NoError(t, err)
+			require.False(t, held, "reopen=%v", reopen)
+		}
+	}
+}
+
+// The rows are read before a batch, not for each of its changes.
+func TestWarmGate_ReadsParkedRows(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "a")))
+	require.NoError(t, f.store.Park(ctx, parkedRow("c2", "o1", "b")))
+	require.NoError(t, f.store.Unpark(ctx, "o1", "c1"))
+	ch := changeAt("notes", "c")
+	ch.ObjectId = "o1"
+	f.store.warmGateFor(nil)(ctx, ch)
+
+	coll, err := f.store.Detached(ctx)
+	require.NoError(t, err)
+	require.NoError(t, unparkInColl(ctx, coll, "c2")) // behind the Store's back
+	held, _, err := f.store.parkedBefore(ctx, "o1", ch, true)
+	require.NoError(t, err)
+	assert.True(t, held)
 }

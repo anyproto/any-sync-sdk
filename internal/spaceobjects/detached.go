@@ -132,13 +132,13 @@ func parkInColl(ctx context.Context, coll anystore.Collection, row DetachedRow) 
 	return coll.UpsertOne(ctx, doc)
 }
 
-// Unpark removes the parked change with the given id.
-func (s *Store) Unpark(ctx context.Context, changeId string) error {
+// Unpark removes the parked change of objectId with the given id.
+func (s *Store) Unpark(ctx context.Context, objectId, changeId string) error {
 	coll, err := s.Detached(ctx)
 	if err != nil {
 		return err
 	}
-	defer s.parkedAhead.removedAny()
+	defer s.parkedAhead.removed(objectId)
 	return unparkInColl(ctx, coll, changeId)
 }
 

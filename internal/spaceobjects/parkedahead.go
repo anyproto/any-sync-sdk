@@ -58,16 +58,20 @@ type parkedAhead struct {
 	objects map[string]parkedObject // nil value: its rows must be read
 }
 
-func (p *parkedAhead) add(row DetachedRow) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *parkedAhead) set(objectId string, obj parkedObject) {
 	if p.objects == nil {
 		p.objects = map[string]parkedObject{}
 	}
+	p.objects[objectId] = obj
+}
+
+func (p *parkedAhead) add(row DetachedRow) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	obj, ok := p.objects[row.ObjectId]
 	if !ok {
 		obj = parkedObject{}
-		p.objects[row.ObjectId] = obj
+		p.set(row.ObjectId, obj)
 	}
 	if obj != nil {
 		obj.add(row)
@@ -77,8 +81,9 @@ func (p *parkedAhead) add(row DetachedRow) {
 func (p *parkedAhead) removed(objectId string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.objects[objectId]; ok {
-		p.objects[objectId] = nil
+	// The first load may have read the row already.
+	if _, ok := p.objects[objectId]; ok || !p.loaded {
+		p.set(objectId, nil)
 	}
 }
 
@@ -120,7 +125,7 @@ func (s *Store) parkedBefore(ctx context.Context, objectId string, ch *crdt.Chan
 	return held, waits, nil
 }
 
-// loadParkedAhead finds the objects with rows of earlier sessions, once.
+// loadParkedAhead reads the rows of earlier sessions on the first call.
 func (s *Store) loadParkedAhead(ctx context.Context) error {
 	p := &s.parkedAhead
 	p.mu.Lock()
@@ -134,13 +139,23 @@ func (s *Store) loadParkedAhead(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	objects := map[string]parkedObject{}
+	for _, row := range rows {
+		if objects[row.ObjectId] == nil {
+			objects[row.ObjectId] = parkedObject{}
+		}
+		objects[row.ObjectId].add(row)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.objects == nil {
-		p.objects = map[string]parkedObject{}
+	if p.loaded {
+		return nil
 	}
-	for _, row := range rows {
-		p.objects[row.ObjectId] = nil
+	for id, obj := range objects {
+		if _, ok := p.objects[id]; ok { // its rows changed since they were read
+			obj = nil
+		}
+		p.set(id, obj)
 	}
 	p.loaded = true
 	return nil

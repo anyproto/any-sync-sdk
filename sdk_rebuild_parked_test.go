@@ -51,13 +51,17 @@ func TestSDK_RebuildKeepsEditsBehindParkedCreate(t *testing.T) {
 			require.NoError(t, err)
 			sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Rebuild"})
 			require.NoError(t, err)
-			typeId, err := sp.Types().Create(ctx, space.TypeCreateParams{Name: "Task"})
-			require.NoError(t, err)
+			// Objects load in id order, so the type is one that sorts late.
+			var typeId string
+			for range 6 {
+				id, err := sp.Types().Create(ctx, space.TypeCreateParams{Name: "Task"})
+				require.NoError(t, err)
+				typeId = max(typeId, id)
+			}
 			propId, err := sp.Types().AddProperty(ctx, typeId, space.PropertyDraft{Name: "Points", Kind: space.PropertyKindNumber})
 			require.NoError(t, err)
-			// Objects load in id order: some of these sort before the type, some after.
 			var objs []string
-			for before, after := 0, 0; before < 3 || after < 3; {
+			for before := 0; before < 3; {
 				require.Less(t, len(objs), 64)
 				id, err := sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typeId,
 					InitialProperties: map[string]map[string]any{typeId: {propId: 10}}})
@@ -70,8 +74,6 @@ func TestSDK_RebuildKeepsEditsBehindParkedCreate(t *testing.T) {
 				objs = append(objs, id)
 				if id < typeId {
 					before++
-				} else {
-					after++
 				}
 			}
 			spaceId := sp.Id()

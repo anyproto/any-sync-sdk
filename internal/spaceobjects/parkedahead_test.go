@@ -198,6 +198,23 @@ func TestParkedBefore_ReadsStorageOnce(t *testing.T) {
 	assert.False(t, held)
 }
 
+// The first load reads the rows of all objects, so none is read on its own.
+func TestParkedBefore_FirstLoadKeepsAllRows(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "a")))
+	require.NoError(t, f.store.Park(ctx, parkedRow("c2", "o2", "a")))
+	f.open()
+	for _, id := range []string{"o1", "o2"} {
+		held, _, err := f.store.parkedBefore(ctx, id, changeAt("notes", "b"), false)
+		require.NoError(t, err)
+		assert.True(t, held)
+		coll, err := f.store.Detached(ctx)
+		require.NoError(t, err)
+		_ = unparkInColl(ctx, coll, "c2") // behind the Store's back
+	}
+}
+
 // A removal that is rolled back leaves the row parked, also for later changes.
 func TestParkedBefore_RemovalRolledBack(t *testing.T) {
 	ctx := context.Background()

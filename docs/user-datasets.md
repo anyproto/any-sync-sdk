@@ -488,14 +488,18 @@ declaring type:
 
 - the creating shortId of every live head of the dataset (concurrent
   declarations of one key leave several);
-- the creating shortId of every stamped field, written or not, since a
-  stamp is derived on every write;
+- the creating shortIds of every stamped field, written or not, since a
+  stamp is derived on every write. A field key declared more than once
+  counts as stamped when any of its live records declares a stamp, and
+  every one of them is named: a peer that holds only the stamped record
+  stamps by it. An additive field of a dynamic dataset stamps nowhere
+  and is named only when written;
 - the shortIds of the type's dataset-definition removals: a removed field
   changes what a write must satisfy (a required field, a constraint on a
   dynamic dataset, a stamp). Every removal of the type counts, index
   removals included: one pair per removing change, for good;
-- the creating shortId of each field the change writes (a delete writes
-  none);
+- the creating shortIds of each field the change writes: one per live
+  record of its key (a delete writes none);
 - the type's latest shortId.
 
 All but the latest are compiled into the dataset's catalog entry

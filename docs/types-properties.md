@@ -51,18 +51,20 @@ the pairs from the change itself, at every synced write site:
 | Bundle root install that seeds `RootProperties` | per seeded owner: its latest shortId and the creating shortId of each seeded property |
 | `Properties().Set` (synced route), `Modify` and `ModifyMany` on `objects` | per owner written under: its latest shortId and the creating shortId of each property written |
 | Membership writes (`SetType`, `AttachCollection`, `DetachCollection`, `Derive`), type and collection metadata, account-scope property writes | empty |
-| Write (`Modify`, `ModifyMany`, `Upsert`) to a runtime namespaced dataset | the declaring type's latest shortId; the creating shortIds of the dataset's live heads and stamped fields; the shortIds of the type's dataset-definition removals, index removals included; the creating shortId of each field written |
+| Write (`Modify`, `ModifyMany`, `Upsert`) to a runtime namespaced dataset (`<typeId>_<key>`, served by `records` or by a registered module) | the declaring type's latest shortId; the creating shortIds of the dataset's live heads and stamped fields; the shortIds of the type's dataset-definition removals, index removals included; the creating shortIds of each field written |
 | Delete on a runtime namespaced dataset | as a write, without written fields |
-| Static / module / built-in / definition datasets | empty, unless the registration's own `DataVersion` holds pairs |
+| Static, built-in and definition datasets; a module's canonical collection | empty, unless the registration's own `DataVersion` holds pairs |
 
-The owners and properties of an `objects` change are read from its ops:
-the op paths and the keys of multi-field `$set` / `$unset` payloads, over
-every record. A static owner (`any`, a registered type, a module
-namespace) has no shortIds and contributes no pair, so a change that
-writes no runtime property is empty.
+The owners and properties of an `objects` change are read from its ops,
+over every record: the op paths, the keys of multi-field `$set` / `$unset`
+payloads, and the keys of an object a `$set` writes as a whole namespace.
+A `$unset` of a whole namespace names its owner only. A static owner
+(`any`, a registered type, a module namespace) has no shortIds and
+contributes no pair, so a change that names no runtime owner is empty.
 
 The creating shortId of a property or field is the shortId of the change
-that created its record (§ Known-shortIds set). A property with no
+that created its record (§ Known-shortIds set); a field key two devices
+declare while apart has one per live record. A property with no
 definition contributes only its owner's latest. For a runtime dataset the
 pairs other than the latest are compiled into the store's catalog with the
 dataset's schema, so a write reads no definition collection for them.
@@ -116,9 +118,10 @@ greatest `_ver.id`. Property and dataset-definition rows share one stream.
 The row of the change that created a definition normally carries the
 record's `_ver.id` (index `idx__ver_id`): that row is the definition's
 creating shortId, whichever position the definition has in its change. An
-upsert the handler refuses can still lower the marker of a record that
-already exists, to a version no shortIds row carries, and then only the
-latest shortId stands for the definition.
+upsert that projected no shortIds row (one the handler refuses, or one
+that edits a record instead of creating it) can still lower the marker of
+a record that already exists, to a version no shortIds row carries, and
+then only the latest shortId stands for the definition.
 
 VersionIds are local to a replica and concurrent changes have no common
 order, so the latest shortId on a writer says nothing about a definition

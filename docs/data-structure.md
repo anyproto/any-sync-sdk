@@ -530,8 +530,7 @@ at their write boundary.
   owner's latest shortId besides the definitions of the props it
   touches. A write to a stable `propX` whose owner's latest shortId was
   minted by an unrelated `propY` addition parks on a peer that has not
-  received that addition. It converges once delivered; naming only the
-  definitions written would remove the dependency.
+  received that addition, and applies once it is delivered.
 - **Value scans match orphans.** "Clients ignore unknowns" covers
   rendering, not queries: `find({"{deadPropId}": x})` can match orphan
   data. A fix would be a query-layer filter, not a storage change.

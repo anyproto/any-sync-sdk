@@ -120,6 +120,12 @@ func TestLocalWrite_AbsentRecordInABatch(t *testing.T) {
 	d := newAWDevices(t)
 	_, err := d.a.LocalWrite(d.envA.ctx, awChange(crdt.RecordChange{Id: "old", Upsert: true, Ops: []crdt.Op{awSet("pinned", "p")}}))
 	require.NoError(t, err)
+	// The other device has the two records that this one lacks.
+	_, err = d.b.LocalWrite(d.envB.ctx, awChange(
+		crdt.RecordChange{Id: "gone", Upsert: true, Ops: []crdt.Op{awSet("text", "theirs")}},
+		crdt.RecordChange{Id: "never", Upsert: true, Ops: []crdt.Op{awSet("text", "theirs")}},
+	))
+	require.NoError(t, err)
 
 	res, err := d.a.LocalWrite(d.envA.ctx, awChange(
 		crdt.RecordChange{Id: "gone", Ops: []crdt.Op{awSet("text", "x")}},
@@ -147,7 +153,7 @@ func TestLocalWrite_AbsentRecordInABatch(t *testing.T) {
 	} {
 		assert.Equal(t, "b", get("new").GetString("text"))
 		assert.NotNil(t, get("old").Get(crdt.DeletedAtField))
-		assert.Nil(t, get("gone"))
-		assert.Nil(t, get("never"))
+		assert.Equal(t, "theirs", get("gone").GetString("text"))
+		assert.Equal(t, "theirs", get("never").GetString("text"))
 	}
 }

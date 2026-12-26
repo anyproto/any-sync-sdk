@@ -107,8 +107,8 @@ type ModifyBatch struct {
 // object, or the plain record id; a "/" anywhere else is
 // ErrRecordIdOfAnotherObject.
 //
-// Upsert: false (default) = strict update-if-exists — modifies on an
-// absent record are silent no-ops. true = create-or-update; the
+// Upsert: false (default) = strict update-if-exists — a modify of an
+// absent record is rejected. true = create-or-update; the
 // record is auto-created if absent. Tombstones stay sticky in both
 // modes.
 type RecordModify struct {
@@ -196,8 +196,8 @@ type DeleteBatch struct {
 //     success or a hard error per their policy.
 //     The exception is a record refused because it does not exist on
 //     this device: the change leaves it out. When that is every
-//     record, nothing is written: VersionId, ChangeId and ApplySeq
-//     are empty.
+//     record of a synced write, nothing is written: VersionId, ChangeId
+//     and ApplySeq are empty.
 //   - ApplySeq is the per-space apply sequence stamped on records or shared
 //     `objects` rows mutated by this write (0 when nothing mutated in
 //     storage — e.g. zero-landed writes when no `objects` row stamp advanced,

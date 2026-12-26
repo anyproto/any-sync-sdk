@@ -701,7 +701,7 @@ type ModifyResult struct {
 - Records are strict by default; `RecordModify.Upsert` creates absent records. A typical create is one multi-field `$set` with `Upsert: true`.
 - `Modify` returns once any-sync has committed the change locally, online or not.
 - `RecordIds[i]` is the resolved id. Empty ids become `base58(xxh3-64(ChangeId))`, with `:<index>` from the second empty id on (§3.3). Type and property creates read their id from `RecordIds[0]`.
-- `Rejections` lists what didn't apply. The change still committed, without the records refused for want of their record (§3.3).
+- `Rejections` lists what didn't apply. The change still committed, without the records refused because this device doesn't have them; if that is all of them, there is no change (§3.3).
 - `Delete` writes sticky tombstones for `RecordIds`, including ids with no local record unless the handler refuses that delete (§3.3).
 - `ScopeLocal` writes device-local fields on existing records without a DAG change (§9.1).
 
@@ -716,7 +716,7 @@ Properties().Set(ctx, objectId, ownerId, patch) (ModifyResult, error)  // ownerI
 All keys in a patch must share one scope, because routes commit independently and can't roll back together; mixed-scope patches are rejected. `synced` properties go through the object's CRDT, `account` properties through the tech-space carrier record, `local` properties through `Object.LocalSet`. The returned `VersionId` is in the domain of the route that wrote.
 
 ### 12.2 Batches
-One `ModifyBatch` is one change on one dataset of one object, with any number of records. `ModifyMany` takes several batches for the same object, possibly on different datasets: it validates all of them first and writes none if any fails, then writes one change per batch in input order. There is no cross-object atomicity. `Space.Upsert(UpsertBatch)` is the schema-driven bulk ingest ([user-datasets.md](user-datasets.md)).
+One `ModifyBatch` is one change on one dataset of one object, with any number of records. `ModifyMany` takes several batches for the same object, possibly on different datasets: it validates all of them first and writes none if any fails, then writes one change per batch in input order (none for a batch whose records are all absent here, §3.3). There is no cross-object atomicity. `Space.Upsert(UpsertBatch)` is the schema-driven bulk ingest ([user-datasets.md](user-datasets.md)).
 
 ---
 

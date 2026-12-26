@@ -107,6 +107,11 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		ls.addFlags(loadFlagRebuilding | loadFlagSkipReadTrack)
 	} else if len(stale) > 0 {
 		ls.addFlags(loadFlagSkipReadTrack)
+		if s.readState != nil {
+			if ls.firstApply, err = s.firstApplyBefore(ctx, objectId, ctrl); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if firstRestore {
 		ls.addFlags(loadFlagSkipHistory)
@@ -121,6 +126,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			if len(publishedSets) == 0 {
 				// First-sight seed covers everything restored; skip per-change tracking.
 				ls.addFlags(loadFlagSkipReadTrack)
+				ls.firstApply = nil
 			} else {
 				ls.clearFlags(loadFlagSkipReadTrack)
 			}

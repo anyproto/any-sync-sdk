@@ -158,7 +158,7 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 		if rt == nil || rt.Classify == nil || !ch.IsSynced() || ch.ChangeId == "" {
 			return nil
 		}
-		if s.hasLoadFlag(ch.ObjectId, loadFlagSkipReadTrack) {
+		if s.skipsReadTrack(ch) {
 			return nil
 		}
 		rejected := rejectedOps(res)

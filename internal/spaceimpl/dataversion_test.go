@@ -5,7 +5,9 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -23,20 +25,21 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
+	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// definitionRaceRounds is how often a test repeats a race between two concurrent
-// definitions: which of them a device holds as the latest depends on
-// their change ids.
-const definitionRaceRounds = 8
-
-// maxRaceRounds bounds a race repeated until one chosen definition is
-// the latest: each round is an even chance.
+// maxRaceRounds bounds a race between two concurrent definitions,
+// repeated until a chosen one is the writer's latest: which of them
+// that is depends on their change ids, an even chance each round.
 const maxRaceRounds = 64
+
+// neverLatest is the failure of a race no round of which went the
+// chosen way.
+const neverLatest = "the other device's definition was never the writer's latest"
 
 // dvDevice is one device of an account, offline: its own storage and
 // store over the account's derived space. Trees move between devices
@@ -213,6 +216,25 @@ func (d *dvDevice) record(objectId, dataset, recordId string, fields ...string) 
 	return out
 }
 
+// recordJSON is record for fields of any kind: each value as JSON, ""
+// for a field the record lacks.
+func (d *dvDevice) recordJSON(objectId, dataset, recordId string, fields ...string) []string {
+	d.t.Helper()
+	obj, err := d.sp.store.Get(d.ctx, objectId)
+	require.NoError(d.t, err)
+	rec := obj.Controller().Get(d.ctx, dataset, recordId)
+	if rec == nil || rec.Get(crdt.DeletedAtField) != nil {
+		return nil
+	}
+	out := make([]string, len(fields))
+	for i, f := range fields {
+		if v := rec.Get(f); v != nil {
+			out[i] = v.String()
+		}
+	}
+	return out
+}
+
 // settle drains d's parked changes and checks that d and from hold the
 // same heads of every listed tree.
 func (d *dvDevice) settle(from *dvDevice, ids ...string) {
@@ -316,6 +338,27 @@ func (d *dvDevice) creators(ownerId string) map[string]string {
 	return out
 }
 
+// atWriteGate runs the n-th step when a write asks the write gate for
+// the n-th time: after that write loaded its object, before it locks
+// the tree. A nil step passes, and so do the writes a step makes.
+func (d *dvDevice) atWriteGate(steps ...func()) {
+	d.t.Helper()
+	var asked atomic.Int32
+	var inStep atomic.Bool
+	d.sp.store.SetGlobalGate(func() error {
+		if inStep.Load() {
+			return nil
+		}
+		if n := int(asked.Add(1)) - 1; n < len(steps) && steps[n] != nil {
+			inStep.Store(true)
+			defer inStep.Store(false)
+			steps[n]()
+		}
+		return nil
+	})
+	d.t.Cleanup(func() { d.sp.store.SetGlobalGate(nil) })
+}
+
 // pairsFor pairs the owner with each distinct shortId.
 func pairsFor(ownerId string, shortIds ...string) []types.DataVersionPair {
 	var out []types.DataVersionPair
@@ -339,10 +382,31 @@ func objectsBatch(objectId string, ops ...space.Op) space.ModifyBatch {
 	}
 }
 
+// logType creates a type with one records dataset, `log`, declaring
+// fields, and returns the type, the dataset's collection and its head.
+func logType(t *testing.T, d *dvDevice, fields ...space.DatasetFieldDraft) (typeId, dataset, headId string) {
+	t.Helper()
+	return logTypeOf(t, d, space.DatasetDraft{Fields: fields})
+}
+
+// logTypeOf is logType for a draft: its key and id rule are set here.
+func logTypeOf(t *testing.T, d *dvDevice, draft space.DatasetDraft) (typeId, dataset, headId string) {
+	t.Helper()
+	typeId, err := d.sp.Types().Create(d.ctx, space.TypeCreateParams{Name: "Task"})
+	require.NoError(t, err)
+	draft.Key, draft.IdRule = "log", space.IdUser
+	_, err = d.sp.Types().AddPart(d.ctx, typeId, space.PartDraft{Key: "log", Datasets: []space.DatasetDraft{draft}})
+	require.NoError(t, err)
+	defs, err := d.sp.Types().Datasets(d.ctx, typeId)
+	require.NoError(t, err)
+	require.Len(t, defs, 1)
+	return typeId, defs[0].Collection, defs[0].Id
+}
+
 // Two devices add a property to one type while apart. A third holds one
 // of the definitions when it receives values written with both: every
-// value lands once the other definition arrives, whichever of the two
-// the writer held as its latest.
+// value lands once the other definition arrives. The race repeats
+// until the definition the third device holds is the writer's latest.
 func TestDataVersion_ConcurrentPropertiesGateTheirValues(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -355,7 +419,7 @@ func TestDataVersion_ConcurrentPropertiesGateTheirValues(t *testing.T) {
 			devs := dvDevices(t, "a", "b", "c")
 			a, b, c := devs[0], devs[1], devs[2]
 			ctx := a.ctx
-			for range definitionRaceRounds {
+			for range maxRaceRounds {
 				typ, err := a.sp.Types().Create(ctx, space.TypeCreateParams{Name: "Task"})
 				require.NoError(t, err)
 				b.pull(a, typ)
@@ -372,10 +436,12 @@ func TestDataVersion_ConcurrentPropertiesGateTheirValues(t *testing.T) {
 				}
 				two, err := c.sp.Types().AddProperty(ctx, typ, space.PropertyDraft{Name: "Two", Kind: space.PropertyKindString})
 				require.NoError(t, err)
+				byC := c.headShortId(typ)
 				if tc.concurrent {
 					b.pull(c, typ) // B holds Two, not One.
 				}
 				a.pull(c, typ) // A holds both.
+				otherIsLatest := a.latestShortId(typ) == byC
 
 				created, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{
 					Type:              typ,
@@ -399,7 +465,11 @@ func TestDataVersion_ConcurrentPropertiesGateTheirValues(t *testing.T) {
 					assert.Equal(t, "one", b.prop(id, typ, one), "object %s", id)
 				}
 				assert.Equal(t, "two", b.prop(created, typ, two))
+				if otherIsLatest {
+					return
+				}
 			}
+			require.Fail(t, neverLatest)
 		})
 	}
 }
@@ -410,7 +480,7 @@ func TestDataVersion_ConcurrentDatasetFieldsGateTheirValues(t *testing.T) {
 	devs := dvDevices(t, "a", "b", "c")
 	a, b, c := devs[0], devs[1], devs[2]
 	ctx := a.ctx
-	for range definitionRaceRounds {
+	for range maxRaceRounds {
 		typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
 		b.pull(a, typ)
 		c.pull(a, typ)
@@ -420,8 +490,10 @@ func TestDataVersion_ConcurrentDatasetFieldsGateTheirValues(t *testing.T) {
 		require.NoError(t, err)
 		_, err = c.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{Key: "two", Kind: space.PropertyKindString})
 		require.NoError(t, err)
+		byC := c.headShortId(typ)
 		b.pull(c, typ)
 		a.pull(c, typ)
+		otherIsLatest := a.latestShortId(typ) == byC
 
 		res, err := a.sp.Modify(ctx, space.ModifyBatch{ObjectId: obj, Dataset: ds, Records: []space.RecordModify{{
 			Id: "r1", Upsert: true, Ops: []space.Op{
@@ -445,23 +517,11 @@ func TestDataVersion_ConcurrentDatasetFieldsGateTheirValues(t *testing.T) {
 			assert.Equal(t, []string{"t", "1", "2"}, d.record(obj, ds, "r1", "title", "one", "two"))
 			assert.Equal(t, []string{"t", "1"}, d.record(obj, ds, "r2", "title", "one"))
 		}
+		if otherIsLatest {
+			return
+		}
 	}
-}
-
-// logType creates a type with one records dataset, `log`, declaring
-// fields, and returns the type, the dataset's collection and its head.
-func logType(t *testing.T, d *dvDevice, fields ...space.DatasetFieldDraft) (typeId, dataset, headId string) {
-	t.Helper()
-	typeId, err := d.sp.Types().Create(d.ctx, space.TypeCreateParams{Name: "Task"})
-	require.NoError(t, err)
-	_, err = d.sp.Types().AddPart(d.ctx, typeId, space.PartDraft{Key: "log", Datasets: []space.DatasetDraft{{
-		Key: "log", IdRule: space.IdUser, Fields: fields,
-	}}})
-	require.NoError(t, err)
-	defs, err := d.sp.Types().Datasets(d.ctx, typeId)
-	require.NoError(t, err)
-	require.Len(t, defs, 1)
-	return typeId, defs[0].Collection, defs[0].Id
+	require.Fail(t, neverLatest)
 }
 
 // A Modify on the objects row that files an object in a collection and
@@ -674,6 +734,7 @@ func TestDataVersion_ObjectsChangeNamesItsProperties(t *testing.T) {
 
 	many, err := a.sp.ModifyMany(ctx, []space.ModifyBatch{objectsBatch(bare, setOp(typ, p2, "z"))})
 	require.NoError(t, err)
+	require.Len(t, many, 1)
 	require.Empty(t, many[0].Rejections)
 	pending, parked = probe.lastParked(a, bare)
 	require.Equal(t, 4, parked)
@@ -784,8 +845,8 @@ func TestDataVersion_BundleDeclaredPropertiesGateTheirValues(t *testing.T) {
 	draft := func(key string) space.PropertyDraft {
 		return space.PropertyDraft{Name: key, XKey: key, Kind: space.PropertyKindString}
 	}
-	for round := range definitionRaceRounds {
-		id := "tasks" + string(rune('a'+round))
+	for round := range maxRaceRounds {
+		id := "tasks" + strconv.Itoa(round)
 		request := func(keys ...string) space.EnsureBundleRequest {
 			req := space.EnsureBundleRequest{Id: id + "/v1", Name: id, XKey: id}
 			for _, key := range keys {
@@ -810,8 +871,10 @@ func TestDataVersion_BundleDeclaredPropertiesGateTheirValues(t *testing.T) {
 		require.Equal(t, gained, created[p4])
 		_, err = c.sp.Types().AddProperty(ctx, root, space.PropertyDraft{Name: "Extra", Kind: space.PropertyKindString})
 		require.NoError(t, err)
+		byC := c.headShortId(root)
 		b.pull(c, root)
 		a.pull(c, root)
+		otherIsLatest := a.latestShortId(root) == byC
 
 		obj, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{
 			Type: root, InitialProperties: map[string]map[string]any{root: {p4: "four"}},
@@ -825,7 +888,11 @@ func TestDataVersion_BundleDeclaredPropertiesGateTheirValues(t *testing.T) {
 		b.settle(a, obj, root)
 		require.Equal(t, "four", a.prop(obj, root, p4))
 		assert.Equal(t, "four", b.prop(obj, root, p4))
+		if otherIsLatest {
+			return
+		}
 	}
+	require.Fail(t, neverLatest)
 }
 
 // Two devices declare the same bundle property while apart: one record,
@@ -863,11 +930,16 @@ func TestDataVersion_PropertyDeclaredTwiceKeepsACreatingShortId(t *testing.T) {
 	for _, d := range []*dvDevice{a, c} {
 		assert.Contains(t, []string{byA, byC}, d.creators(root)[p2])
 	}
+	// A later definition is the latest, so the stamp names p2 on its own.
+	_, err = a.sp.Types().AddProperty(ctx, root, space.PropertyDraft{Name: "Later", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	latest := a.headShortId(root)
 
 	obj, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{
 		Type: root, InitialProperties: map[string]map[string]any{root: {p2: "two"}},
 	})
 	require.NoError(t, err)
+	assert.ElementsMatch(t, pairsFor(root, a.creators(root)[p2], latest), a.lastDataVersion(obj))
 	b.pull(a, obj)
 	b.pull(a, root)
 	b.settle(a, obj, root)
@@ -927,7 +999,130 @@ func TestDataVersion_BundleRootNamesItsSeededProperties(t *testing.T) {
 		assert.Equal(t, "seed", b.prop(root, typ, seededProp))
 		return
 	}
-	require.Fail(t, "the other device's property was never the latest")
+	require.Fail(t, neverLatest)
+}
+
+// A bundle root installed with no seeded value names no definition,
+// whatever it is filed under: a device holding none of them applies it.
+func TestDataVersion_BundleRootWithoutSeededValuesNamesNothing(t *testing.T) {
+	devs := dvDevices(t, "a", "probe")
+	a, probe := devs[0], devs[1]
+	ctx := a.ctx
+	shelf, err := a.sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "Shelf"})
+	require.NoError(t, err)
+	_, err = a.sp.Collections().AddProperty(ctx, shelf, space.PropertyDraft{Name: "Slot", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	typ, err := a.sp.Types().Create(ctx, space.TypeCreateParams{Name: "Board"})
+	require.NoError(t, err)
+	_, err = a.sp.Types().AddProperty(ctx, typ, space.PropertyDraft{Name: "Title", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	require.NotEmpty(t, a.latestShortId(shelf))
+	require.NotEmpty(t, a.latestShortId(typ))
+
+	bundle, installed, err := a.sp.Bundles().Ensure(ctx, space.EnsureBundleRequest{
+		Id: "board/v1", Name: "Board", DerivedRoot: true, RootType: typ, RootCollections: []string{shelf},
+	})
+	require.NoError(t, err)
+	require.True(t, installed)
+	root := bundle.RootId
+
+	assert.Empty(t, a.lastDataVersion(root))
+	_, parked := probe.lastParked(a, root)
+	assert.Zero(t, parked)
+	row, err := probe.sp.Objects().Get(ctx, root)
+	require.NoError(t, err)
+	assert.Equal(t, typ, row.GetString(anytype.TypeId, anytype.FieldType))
+}
+
+// A copy names the definitions of every value and record it carries:
+// those of its type, of the collection it is filed under and of a
+// collection it inherits from, and of its type's dataset. One device
+// adds a property to the inherited collection while another adds one of
+// its own; a third holds only the latter when the copy arrives.
+func TestDataVersion_CopyNamesTheDefinitionsOfWhatItCarries(t *testing.T) {
+	devs := dvDevices(t, "a", "b", "c", "probe")
+	a, b, c, probe := devs[0], devs[1], devs[2], devs[3]
+	ctx := a.ctx
+	text := func(name string) space.PropertyDraft {
+		return space.PropertyDraft{Name: name, Kind: space.PropertyKindString}
+	}
+	for range maxRaceRounds {
+		shelf, err := a.sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "Shelf"})
+		require.NoError(t, err)
+		slot, err := a.sp.Collections().AddProperty(ctx, shelf, text("Slot"))
+		require.NoError(t, err)
+		box, err := a.sp.Collections().Create(ctx, space.CollectionCreateParams{Name: "Box", ParentId: shelf})
+		require.NoError(t, err)
+		label, err := a.sp.Collections().AddProperty(ctx, box, text("Label"))
+		require.NoError(t, err)
+		typ, ds, _ := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+		status, err := a.sp.Types().AddProperty(ctx, typ, text("Status"))
+		require.NoError(t, err)
+		for _, d := range []*dvDevice{b, c} {
+			for _, id := range []string{shelf, box, typ} {
+				d.pull(a, id)
+			}
+		}
+		src, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{
+			Type: typ, Collections: []string{box},
+			InitialProperties: map[string]map[string]any{box: {label: "l"}, shelf: {slot: "s"}, typ: {status: "open"}},
+		})
+		require.NoError(t, err)
+		ures, err := a.sp.Upsert(ctx, space.UpsertBatch{ObjectId: src, Dataset: ds, Records: []space.UpsertRecord{{
+			Id: "r1", Fields: map[string]any{"title": "t"},
+		}}})
+		require.NoError(t, err)
+		require.Empty(t, ures.Rejections)
+
+		extra, err := a.sp.Collections().AddProperty(ctx, shelf, text("Extra"))
+		require.NoError(t, err)
+		extraBy := a.headShortId(shelf)
+		res, err := a.sp.Properties().Set(ctx, src, shelf, map[string]any{extra: "e"})
+		require.NoError(t, err)
+		require.Empty(t, res.Rejections)
+		_, err = c.sp.Collections().AddProperty(ctx, shelf, text("Other"))
+		require.NoError(t, err)
+		byC := c.headShortId(shelf)
+		b.pull(c, shelf) // B holds Other, not Extra.
+		a.pull(c, shelf)
+		otherIsLatest := a.latestShortId(shelf) == byC
+
+		dup, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{From: src})
+		require.NoError(t, err)
+		values := func(d *dvDevice) []string {
+			return []string{d.prop(dup, box, label), d.prop(dup, shelf, slot), d.prop(dup, shelf, extra), d.prop(dup, typ, status)}
+		}
+		require.Equal(t, []string{"l", "s", "e", "open"}, values(a))
+		require.Equal(t, []string{"t"}, a.record(dup, ds, "r1", "title"))
+
+		// A device with none of the definitions waits for all a change names.
+		probe.pull(a, dup)
+		rows := probe.parkedRows(dup)
+		require.Len(t, rows, 2)
+		assert.ElementsMatch(t, slices.Concat(
+			pairsFor(box, a.creators(box)[label], a.latestShortId(box)),
+			pairsFor(shelf, a.creators(shelf)[slot], extraBy, a.latestShortId(shelf)),
+			pairsFor(typ, a.creators(typ)[status], a.latestShortId(typ)),
+		), rows[0].Pending, "the values")
+		compiled, ok := a.sp.store.RuntimeDataset(ds)
+		require.True(t, ok)
+		assert.ElementsMatch(t,
+			pairsFor(typ, slices.Concat(compiled.ShortIds, compiled.FieldShortIds["title"], []string{a.latestShortId(typ)})...),
+			rows[1].Pending, "the records")
+
+		b.pull(a, dup)
+		rows = b.parkedRows(dup)
+		require.Len(t, rows, 1)
+		assert.Equal(t, pairsFor(shelf, extraBy), rows[0].Pending)
+		b.pull(a, shelf)
+		b.settle(a, dup, shelf)
+		assert.Equal(t, values(a), values(b))
+		assert.Equal(t, []string{"t"}, b.record(dup, ds, "r1", "title"))
+		if otherIsLatest {
+			return
+		}
+	}
+	require.Fail(t, neverLatest)
 }
 
 // A change to a runtime dataset names what every reader of it must
@@ -997,65 +1192,123 @@ func TestDataVersion_DatasetChangeNamesHeadsFieldsAndRemovals(t *testing.T) {
 }
 
 // One device changes what a write to a dataset must satisfy, by
-// removing a required field or by adding a stamped one, while another
-// adds an unrelated field. A record written against the result waits,
-// on a device that holds only the unrelated field, for the change it
-// depends on.
+// removing a required or a stamped field or by adding a stamped one,
+// while another adds an unrelated field. A record written against the
+// result waits, on a device that holds only the unrelated field, for
+// the change it depends on.
 func TestDataVersion_DatasetWriteWaitsForRemovalsAndStampedFields(t *testing.T) {
+	removeField := func(key string) func(t *testing.T, a *dvDevice, typ, headId string) {
+		return func(t *testing.T, a *dvDevice, typ, _ string) {
+			defs, err := a.sp.Types().Datasets(a.ctx, typ)
+			require.NoError(t, err)
+			i := slices.IndexFunc(defs[0].Fields, func(f space.DatasetFieldDef) bool { return f.Key == key })
+			require.GreaterOrEqual(t, i, 0)
+			require.NoError(t, a.sp.Types().RemoveDatasetField(a.ctx, typ, defs[0].Fields[i].Id))
+		}
+	}
+	addStamp := func(key string, stamp space.Stamp) func(t *testing.T, a *dvDevice, typ, headId string) {
+		return func(t *testing.T, a *dvDevice, typ, headId string) {
+			_, err := a.sp.Types().AddDatasetField(a.ctx, typ, headId, space.DatasetFieldDraft{Key: key, Stamp: stamp})
+			require.NoError(t, err)
+		}
+	}
+	title := space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString, MutableBy: space.MutableByAnyone}
+	doomed := space.DatasetFieldDraft{Key: "doomed", Kind: space.PropertyKindString, Required: true}
 	for _, tc := range []struct {
-		name   string
-		change func(t *testing.T, a *dvDevice, typ, headId string)
-		fields []string
+		name    string
+		dataset space.DatasetDraft
+		change  func(t *testing.T, a *dvDevice, typ, headId string)
+		// update writes to a record that exists before the change.
+		update bool
+		// stamped is the field the write stamps on the writer.
+		stamped string
+		fields  []string
 	}{
 		{
-			name: "a required field removed",
-			change: func(t *testing.T, a *dvDevice, typ, headId string) {
-				defs, err := a.sp.Types().Datasets(a.ctx, typ)
-				require.NoError(t, err)
-				i := slices.IndexFunc(defs[0].Fields, func(f space.DatasetFieldDef) bool { return f.Key == "doomed" })
-				require.GreaterOrEqual(t, i, 0)
-				require.NoError(t, a.sp.Types().RemoveDatasetField(a.ctx, typ, defs[0].Fields[i].Id))
-			},
-			fields: []string{"title"},
+			name:    "a required field removed",
+			dataset: space.DatasetDraft{Fields: []space.DatasetFieldDraft{title, doomed}},
+			change:  removeField("doomed"),
+			fields:  []string{"title"},
 		},
 		{
-			name: "a stamped field added",
-			change: func(t *testing.T, a *dvDevice, typ, headId string) {
-				_, err := a.sp.Types().AddDatasetField(a.ctx, typ, headId, space.DatasetFieldDraft{Key: "by", Stamp: space.StampCreator})
-				require.NoError(t, err)
-			},
-			fields: []string{"title", "doomed", "by"},
+			name:    "a required field of a dynamic dataset removed",
+			dataset: space.DatasetDraft{Dynamic: true, Fields: []space.DatasetFieldDraft{title, doomed}},
+			change:  removeField("doomed"),
+			fields:  []string{"title"},
+		},
+		{
+			name:    "a stamped field removed",
+			dataset: space.DatasetDraft{Fields: []space.DatasetFieldDraft{title, {Key: "by", Stamp: space.StampCreator}}},
+			change:  removeField("by"),
+			fields:  []string{"title", "by"},
+		},
+		{
+			name:    "a creator stamp added",
+			dataset: space.DatasetDraft{Fields: []space.DatasetFieldDraft{title}},
+			change:  addStamp("by", space.StampCreator),
+			stamped: "by",
+			fields:  []string{"title", "by"},
+		},
+		{
+			name:    "a create-time stamp added",
+			dataset: space.DatasetDraft{Fields: []space.DatasetFieldDraft{title}},
+			change:  addStamp("at", space.StampCreateTime),
+			stamped: "at",
+			fields:  []string{"title", "at"},
+		},
+		{
+			name:    "a modify-time stamp added, an update",
+			dataset: space.DatasetDraft{Fields: []space.DatasetFieldDraft{title}},
+			change:  addStamp("changed", space.StampModifyTime),
+			update:  true,
+			stamped: "changed",
+			fields:  []string{"title", "changed"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			devs := dvDevices(t, "a", "b", "c")
 			a, b, c := devs[0], devs[1], devs[2]
 			ctx := a.ctx
-			for range definitionRaceRounds {
-				typ, ds, headId := logType(t, a,
-					space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString},
-					space.DatasetFieldDraft{Key: "doomed", Kind: space.PropertyKindString, Required: true},
-				)
+			upsert := func(obj, ds string) {
+				t.Helper()
+				ures, err := a.sp.Upsert(ctx, space.UpsertBatch{ObjectId: obj, Dataset: ds, Records: []space.UpsertRecord{{
+					Id: "r1", Fields: map[string]any{"title": "t"},
+				}}})
+				require.NoError(t, err)
+				require.Empty(t, ures.Rejections)
+			}
+			for range maxRaceRounds {
+				typ, ds, headId := logTypeOf(t, a, tc.dataset)
 				b.pull(a, typ)
 				c.pull(a, typ)
 				obj, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
 				require.NoError(t, err)
+				if tc.update {
+					upsert(obj, ds)
+				}
 				tc.change(t, a, typ, headId)
 				depends := a.headShortId(typ)
 				_, err = c.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{Key: "other", Kind: space.PropertyKindString})
 				require.NoError(t, err)
+				byC := c.headShortId(typ)
 				b.pull(c, typ)
 				a.pull(c, typ)
+				otherIsLatest := a.latestShortId(typ) == byC
 
-				values := map[string]any{"title": "t"}
-				if slices.Contains(tc.fields, "doomed") {
-					values["doomed"] = "d"
+				if tc.update {
+					res, err := a.sp.Modify(ctx, space.ModifyBatch{ObjectId: obj, Dataset: ds, Records: []space.RecordModify{{
+						Id: "r1", Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "t2"}},
+					}}})
+					require.NoError(t, err)
+					require.Empty(t, res.Rejections)
+				} else {
+					upsert(obj, ds)
 				}
-				ures, err := a.sp.Upsert(ctx, space.UpsertBatch{ObjectId: obj, Dataset: ds, Records: []space.UpsertRecord{{Id: "r1", Fields: values}}})
-				require.NoError(t, err)
-				require.Empty(t, ures.Rejections)
-				want := a.record(obj, ds, "r1", tc.fields...)
+				want := a.recordJSON(obj, ds, "r1", tc.fields...)
 				require.NotNil(t, want)
+				if tc.stamped != "" {
+					require.NotEmpty(t, want[slices.Index(tc.fields, tc.stamped)], "the writer stamps %s", tc.stamped)
+				}
 
 				b.pull(a, obj)
 				rows := b.parkedRows(obj)
@@ -1063,8 +1316,12 @@ func TestDataVersion_DatasetWriteWaitsForRemovalsAndStampedFields(t *testing.T) 
 				assert.Equal(t, pairsFor(typ, depends), rows[0].Pending)
 				b.pull(a, typ)
 				b.settle(a, obj, typ)
-				assert.Equal(t, want, b.record(obj, ds, "r1", tc.fields...))
+				assert.Equal(t, want, b.recordJSON(obj, ds, "r1", tc.fields...))
+				if otherIsLatest {
+					return
+				}
 			}
+			require.Fail(t, neverLatest)
 		})
 	}
 }
@@ -1122,7 +1379,285 @@ func TestDataVersion_DatasetWriteNamesEveryHead(t *testing.T) {
 		assert.Equal(t, []string{"t"}, b.record(obj, ds, "r1", "title"))
 		return
 	}
-	require.Fail(t, "the other device's head was never the latest")
+	require.Fail(t, neverLatest)
+}
+
+// A local write to a runtime dataset sets its value and adds no change
+// to the tree: it names no definition.
+func TestModify_LocalWriteToARuntimeDatasetAddsNoChange(t *testing.T) {
+	a := newDvDevice(t, "a")
+	ctx := a.ctx
+	typ, ds, _ := logType(t, a,
+		space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString},
+		space.DatasetFieldDraft{Key: "pin", Kind: space.PropertyKindString, Scope: space.ScopeLocal, MutableBy: space.MutableByAnyone},
+	)
+	obj, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+	require.NoError(t, err)
+	ures, err := a.sp.Upsert(ctx, space.UpsertBatch{ObjectId: obj, Dataset: ds, Records: []space.UpsertRecord{{
+		Id: "r1", Fields: map[string]any{"title": "t"},
+	}}})
+	require.NoError(t, err)
+	require.Empty(t, ures.Rejections)
+	heads, stamp := a.heads(obj), a.lastDataVersion(obj)
+	require.NotEmpty(t, stamp)
+
+	res, err := a.sp.Modify(ctx, space.ModifyBatch{ObjectId: obj, Dataset: ds, Scope: space.ScopeLocal, Records: []space.RecordModify{{
+		Id: "r1", Ops: []space.Op{{Type: space.OpSet, Path: "pin", Value: "top"}},
+	}}})
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+
+	assert.Empty(t, res.ChangeId)
+	assert.Equal(t, []string{"t", "top"}, a.record(obj, ds, "r1", "title", "pin"))
+	assert.Equal(t, heads, a.heads(obj))
+	assert.Equal(t, stamp, a.lastDataVersion(obj))
+}
+
+// A type carries its own records. A local write to a field that the
+// type's load applied is written by that field's definition.
+func TestModify_LocalWriteOnAFieldItsLoadApplied(t *testing.T) {
+	devs := dvDevices(t, "a", "c")
+	a, c := devs[0], devs[1]
+	ctx := a.ctx
+	typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+	ures, err := a.sp.Upsert(ctx, space.UpsertBatch{ObjectId: typ, Dataset: ds, Records: []space.UpsertRecord{{
+		Id: "r1", Fields: map[string]any{"title": "t"},
+	}}})
+	require.NoError(t, err)
+	require.Empty(t, ures.Rejections)
+	c.pull(a, typ)
+	_, err = c.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{
+		Key: "pin", Kind: space.PropertyKindString, Scope: space.ScopeLocal, MutableBy: space.MutableByAnyone,
+	})
+	require.NoError(t, err)
+	a.sp.store.Drop(typ)
+	a.storeOnly(c, typ)
+
+	res, err := a.sp.Modify(ctx, space.ModifyBatch{ObjectId: typ, Dataset: ds, Scope: space.ScopeLocal, Records: []space.RecordModify{{
+		Id: "r1", Ops: []space.Op{{Type: space.OpSet, Path: "pin", Value: "top"}},
+	}}})
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+	assert.Equal(t, []string{"t", "top"}, a.record(typ, ds, "r1", "title", "pin"))
+}
+
+// A local-scope write meets an eviction, and the reload applies the
+// definition of the field it writes: the retry writes on an object
+// loaded again for the dataset.
+func TestModify_LocalWriteRetryOnAFieldItsReloadApplied(t *testing.T) {
+	devs := dvDevices(t, "a", "c")
+	a, c := devs[0], devs[1]
+	ctx := a.ctx
+	typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+	_, err := a.sp.Upsert(ctx, space.UpsertBatch{ObjectId: typ, Dataset: ds, Records: []space.UpsertRecord{{
+		Id: "r1", Fields: map[string]any{"title": "t"},
+	}}})
+	require.NoError(t, err)
+	c.pull(a, typ)
+	_, err = c.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{
+		Key: "pin", Kind: space.PropertyKindString, Scope: space.ScopeLocal, MutableBy: space.MutableByAnyone,
+	})
+	require.NoError(t, err)
+	evicted, err := a.sp.store.GetCurrent(ctx, typ, ds)
+	require.NoError(t, err)
+	a.sp.store.Drop(typ)
+	a.storeOnly(c, typ)
+	change := crdt.Change{Dataset: ds, Records: []crdt.RecordChange{{Id: "r1", Ops: []crdt.Op{
+		{Type: crdt.OpSet, Path: []string{"pin"}, Payload: (&anyenc.Arena{}).NewString("top")},
+	}}}}
+
+	res, err := a.sp.localSetRetry(ctx, evicted, typ, change)
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+
+	assert.Equal(t, []string{"t", "top"}, a.record(typ, ds, "r1", "title", "pin"))
+}
+
+// ModifyMany writes one change per batch, each naming the definitions
+// of its own dataset.
+func TestDataVersion_ModifyManyStampsEveryBatch(t *testing.T) {
+	devs := dvDevices(t, "a", "c", "probe")
+	a, c, probe := devs[0], devs[1], devs[2]
+	ctx := a.ctx
+	typ, ds, _ := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+	status, err := a.sp.Types().AddProperty(ctx, typ, space.PropertyDraft{Name: "Status", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	_, err = a.sp.Types().AddProperty(ctx, typ, space.PropertyDraft{Name: "Later", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	latest := a.headShortId(typ)
+	obj, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+	require.NoError(t, err)
+	_, created := probe.lastParked(a, obj)
+	record := func(id string) space.ModifyBatch {
+		return space.ModifyBatch{ObjectId: obj, Dataset: ds, Records: []space.RecordModify{{
+			Id: id, Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: id}},
+		}}}
+	}
+
+	many, err := a.sp.ModifyMany(ctx, []space.ModifyBatch{record("r1"), objectsBatch(obj, setOp(typ, status, "open")), record("r2")})
+	require.NoError(t, err)
+	require.Len(t, many, 3)
+	for _, res := range many {
+		require.Empty(t, res.Rejections)
+	}
+
+	compiled, ok := a.sp.store.RuntimeDataset(ds)
+	require.True(t, ok)
+	ofRecord := pairsFor(typ, slices.Concat(compiled.ShortIds, compiled.FieldShortIds["title"], []string{latest})...)
+	probe.pull(a, obj)
+	rows := probe.parkedRows(obj)
+	require.Len(t, rows, created+3)
+	rows = rows[created:]
+	assert.ElementsMatch(t, ofRecord, rows[0].Pending)
+	assert.ElementsMatch(t, pairsFor(typ, a.creators(typ)[status], latest), rows[1].Pending)
+	assert.ElementsMatch(t, ofRecord, rows[2].Pending)
+
+	c.pull(a, typ)
+	c.pull(a, obj)
+	c.settle(a, obj, typ)
+	assert.Equal(t, "open", c.prop(obj, typ, status))
+	assert.Equal(t, []string{"r1"}, c.record(obj, ds, "r1", "title"))
+	assert.Equal(t, []string{"r2"}, c.record(obj, ds, "r2", "title"))
+}
+
+// A stamped field lands and the object is evicted while a call writes
+// its third batch. That batch is written on the reloaded object and
+// stamped again; the fourth, written on that object too, names the
+// field as well, so a peer applies it once it holds the field.
+func TestDataVersion_ModifyManyStampsBatchesWrittenAfterAReload(t *testing.T) {
+	devs := dvDevices(t, "a", "b")
+	a, b := devs[0], devs[1]
+	ctx := a.ctx
+	typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+	b.pull(a, typ)
+	id, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+	require.NoError(t, err)
+	recs := []string{"r1", "r2", "r3", "r4"}
+	batches := make([]space.ModifyBatch, len(recs))
+	for i, rec := range recs {
+		batches[i] = space.ModifyBatch{ObjectId: id, Dataset: ds, Records: []space.RecordModify{{
+			Id: rec, Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: rec}},
+		}}}
+	}
+	a.atWriteGate(nil, nil, func() {
+		_, err := a.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{Key: "by", Stamp: space.StampCreator})
+		require.NoError(t, err)
+		a.sp.store.Drop(id)
+	})
+
+	_, err = a.sp.ModifyMany(ctx, batches)
+	require.NoError(t, err)
+
+	b.pull(a, id)
+	require.Len(t, b.parkedRows(id), 2, "the batches written after the reload wait for the field")
+	b.pull(a, typ)
+	b.settle(a, id, typ)
+	for i, rec := range recs {
+		onA := a.record(id, ds, rec, "title", "by")
+		require.Len(t, onA, 2, rec)
+		assert.Equal(t, i >= 2, onA[1] != "", "%s: stamped only when written after the reload", rec)
+		assert.Equal(t, onA, b.record(id, ds, rec, "title", "by"), rec)
+	}
+}
+
+// A stamped field lands while a call writes its batches, after the
+// batch in flight was stamped. That batch is written without the field
+// and names none; every later batch is written on an object loaded
+// again for the field and names it, whether or not an eviction reloaded
+// the object before the field landed.
+func TestDataVersion_ModifyManyNamesAFieldLandedBetweenBatches(t *testing.T) {
+	for name, evictFirst := range map[string]bool{"no reload before": false, "after a reload": true} {
+		t.Run(name, func(t *testing.T) {
+			devs := dvDevices(t, "a", "b")
+			a, b := devs[0], devs[1]
+			ctx := a.ctx
+			typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+			b.pull(a, typ)
+			id, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+			require.NoError(t, err)
+			recs := []string{"r1", "r2", "r3"}
+			batches := make([]space.ModifyBatch, len(recs))
+			for i, rec := range recs {
+				batches[i] = space.ModifyBatch{ObjectId: id, Dataset: ds, Records: []space.RecordModify{{
+					Id: rec, Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: rec}},
+				}}}
+			}
+			// The second ask is the retry of the first batch after an
+			// eviction, the second batch without one.
+			var evict func()
+			stampedFrom := 2
+			if evictFirst {
+				evict = func() { a.sp.store.Drop(id) }
+				stampedFrom = 1
+			}
+			a.atWriteGate(evict, func() {
+				_, err := a.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{Key: "by", Stamp: space.StampCreator})
+				require.NoError(t, err)
+			})
+
+			_, err = a.sp.ModifyMany(ctx, batches)
+			require.NoError(t, err)
+
+			b.pull(a, id)
+			require.Len(t, b.parkedRows(id), len(recs)-stampedFrom, "the batches that name the field wait for it")
+			b.pull(a, typ)
+			b.settle(a, id, typ)
+			for i, rec := range recs {
+				onA := a.record(id, ds, rec, "title", "by")
+				require.Len(t, onA, 2, rec)
+				assert.Equal(t, i >= stampedFrom, onA[1] != "", "%s: stamped only when written after the field landed", rec)
+				assert.Equal(t, onA, b.record(id, ds, rec, "title", "by"), rec)
+			}
+		})
+	}
+}
+
+// A type carries records of two datasets. The first batch meets an
+// eviction and its reload applies a stamped field of the second
+// dataset: the object is current for the first dataset only. The second
+// batch is written on an object loaded again for its own dataset, and
+// names the field.
+func TestDataVersion_ModifyManyLoadsEachBatchCurrentForItsDataset(t *testing.T) {
+	devs := dvDevices(t, "a", "c")
+	a, c := devs[0], devs[1]
+	ctx := a.ctx
+	typ, ds1, _ := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+	_, err := a.sp.Types().AddPart(ctx, typ, space.PartDraft{Key: "log2", Datasets: []space.DatasetDraft{{
+		Key: "log2", IdRule: space.IdUser, Fields: []space.DatasetFieldDraft{{Key: "title", Kind: space.PropertyKindString}},
+	}}})
+	require.NoError(t, err)
+	defs, err := a.sp.Types().Datasets(ctx, typ)
+	require.NoError(t, err)
+	second := slices.IndexFunc(defs, func(d space.DatasetDef) bool { return d.Collection != ds1 })
+	require.GreaterOrEqual(t, second, 0)
+	ds2 := defs[second].Collection
+	c.pull(a, typ)
+	_, err = c.sp.Types().AddDatasetField(ctx, typ, defs[second].Id, space.DatasetFieldDraft{Key: "by", Stamp: space.StampCreator})
+	require.NoError(t, err)
+	stamped := c.headShortId(typ)
+	a.atWriteGate(func() {
+		a.sp.store.Drop(typ)
+		a.storeOnly(c, typ)
+	})
+	batch := func(ds, rec string) space.ModifyBatch {
+		return space.ModifyBatch{ObjectId: typ, Dataset: ds, Records: []space.RecordModify{{
+			Id: rec, Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: rec}},
+		}}}
+	}
+
+	many, err := a.sp.ModifyMany(ctx, []space.ModifyBatch{batch(ds1, "r1"), batch(ds2, "r2")})
+	require.NoError(t, err)
+	for _, res := range many {
+		require.Empty(t, res.Rejections)
+	}
+
+	assert.Contains(t, a.lastDataVersion(typ), types.DataVersionPair{TypeId: typ, ShortId: stamped})
+	want := a.record(typ, ds2, "r2", "title", "by")
+	require.Len(t, want, 2)
+	assert.NotEmpty(t, want[1], "the batch stamps by the field the reload applied")
+	c.pull(a, typ)
+	c.settle(a, typ)
+	assert.Equal(t, want, c.record(typ, ds2, "r2", "title", "by"))
 }
 
 // A write to a dataset no type declares fails with the unknown-dataset
@@ -1148,6 +1683,13 @@ func TestModify_UnknownDatasetFailsOnEveryRoute(t *testing.T) {
 	require.NoError(t, err)
 	batch.ObjectId, err = a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
 	require.NoError(t, err)
+	_, err = a.sp.ModifyMany(ctx, []space.ModifyBatch{batch})
+	require.ErrorIs(t, err, space.ErrDatasetUnknown)
+
+	// The dataset is checked before the values are encoded.
+	batch.Records[0].Ops[0].Value = make(chan int)
+	_, err = a.sp.Modify(ctx, batch)
+	require.ErrorIs(t, err, space.ErrDatasetUnknown)
 	_, err = a.sp.ModifyMany(ctx, []space.ModifyBatch{batch})
 	require.ErrorIs(t, err, space.ErrDatasetUnknown)
 }
@@ -1176,8 +1718,9 @@ func TestDataVersion_RetryNamesDefinitionsLandedMeanwhile(t *testing.T) {
 	a.sp.store.EnsureDatasetRegistered(ctx, id, ds)
 	_, err = obj.LocalWrite(ctx, change)
 	require.ErrorIs(t, err, object.ErrClosed)
-	_, err = a.sp.localWriteRetry(ctx, obj, id, change)
+	res, err := a.sp.localWriteRetry(ctx, obj, id, change)
 	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
 
 	b.pull(a, id)
 	rows := b.parkedRows(id)
@@ -1186,6 +1729,7 @@ func TestDataVersion_RetryNamesDefinitionsLandedMeanwhile(t *testing.T) {
 	b.pull(a, typ)
 	b.settle(a, id, typ)
 	want := a.record(id, ds, "r1", "title", "by")
+	require.Len(t, want, 2)
 	require.NotEmpty(t, want[1])
 	assert.Equal(t, want, b.record(id, ds, "r1", "title", "by"))
 }
@@ -1231,24 +1775,29 @@ func TestDataVersion_RetryNamesAPropertyLandedAfterAnEmptyStamp(t *testing.T) {
 	assert.Equal(t, "t", b.prop(id, typ, propId))
 }
 
-// A write is stamped once its object is loaded. A type carries its own
-// records, and its load applies the definitions its tree holds: the
-// write names the field that load brought in.
+// A type carries its own records, and its load applies the definitions
+// its tree holds. A write that follows names the field that load
+// brought in and applies by it, on the writer as on a peer.
 func TestDataVersion_WriteNamesDefinitionsItsLoadApplied(t *testing.T) {
+	upsert := space.RecordModify{Id: "r2", Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "t"}}}
 	for _, tc := range []struct {
-		name  string
-		write func(a *dvDevice, typ, ds string) error
+		name   string
+		write  func(a *dvDevice, typ, ds string) error
+		record string
 	}{
 		{"modify", func(a *dvDevice, typ, ds string) error {
-			_, err := a.sp.Modify(a.ctx, space.ModifyBatch{ObjectId: typ, Dataset: ds, Records: []space.RecordModify{{
-				Id: "r2", Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: "t"}},
-			}}})
+			res, err := a.sp.Modify(a.ctx, space.ModifyBatch{ObjectId: typ, Dataset: ds, Records: []space.RecordModify{upsert}})
+			require.Empty(a.t, res.Rejections)
 			return err
-		}},
+		}, "r2"},
+		{"modify many", func(a *dvDevice, typ, ds string) error {
+			_, err := a.sp.ModifyMany(a.ctx, []space.ModifyBatch{{ObjectId: typ, Dataset: ds, Records: []space.RecordModify{upsert}}})
+			return err
+		}, "r2"},
 		{"delete", func(a *dvDevice, typ, ds string) error {
 			_, err := a.sp.Delete(a.ctx, space.DeleteBatch{ObjectId: typ, Dataset: ds, RecordIds: []string{"r1"}})
 			return err
-		}},
+		}, "r1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			devs := dvDevices(t, "a", "c")
@@ -1272,8 +1821,105 @@ func TestDataVersion_WriteNamesDefinitionsItsLoadApplied(t *testing.T) {
 			require.NoError(t, tc.write(a, typ, ds))
 
 			assert.Contains(t, a.lastDataVersion(typ), types.DataVersionPair{TypeId: typ, ShortId: stamped})
+			want := a.record(typ, ds, tc.record, "title", "by")
+			if tc.record == "r2" {
+				require.Len(t, want, 2)
+				assert.NotEmpty(t, want[1], "the write stamps by the field its load applied")
+			}
+			c.pull(a, typ)
+			c.settle(a, typ)
+			assert.Equal(t, want, c.record(typ, ds, tc.record, "title", "by"))
 		})
 	}
+}
+
+// A write retried on a type that carries its own records applies by the
+// definitions its reload applied, on the writer as on a peer.
+func TestDataVersion_RetryAppliesByDefinitionsItsReloadApplied(t *testing.T) {
+	devs := dvDevices(t, "a", "c")
+	a, c := devs[0], devs[1]
+	ctx := a.ctx
+	typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+	c.pull(a, typ)
+	_, err := c.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{Key: "by", Stamp: space.StampCreator})
+	require.NoError(t, err)
+	stamped := c.headShortId(typ)
+	a.sp.store.EnsureDatasetRegistered(ctx, typ, ds)
+	obj, err := a.sp.store.Get(ctx, typ)
+	require.NoError(t, err)
+	change := crdt.Change{Dataset: ds, Records: []crdt.RecordChange{{Id: "r1", Upsert: true, Ops: []crdt.Op{
+		{Type: crdt.OpSet, Path: []string{"title"}, Payload: (&anyenc.Arena{}).NewString("t")},
+	}}}}
+	change.DataVersion, err = a.sp.store.DataVersionForChange(ctx, &change)
+	require.NoError(t, err)
+
+	a.sp.store.Drop(typ)
+	a.storeOnly(c, typ)
+	_, err = obj.LocalWrite(ctx, change)
+	require.ErrorIs(t, err, object.ErrClosed)
+	res, err := a.sp.localWriteRetry(ctx, obj, typ, change)
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+
+	assert.Contains(t, a.lastDataVersion(typ), types.DataVersionPair{TypeId: typ, ShortId: stamped})
+	want := a.record(typ, ds, "r1", "title", "by")
+	require.Len(t, want, 2)
+	assert.NotEmpty(t, want[1], "the write stamps by the field its reload applied")
+	c.pull(a, typ)
+	c.settle(a, typ)
+	assert.Equal(t, want, c.record(typ, ds, "r1", "title", "by"))
+}
+
+// A property write whose object is evicted between its load and its
+// write is written on the reloaded one.
+func TestPropertiesSet_RetriesOnAnEvictedObject(t *testing.T) {
+	a := newDvDevice(t, "a")
+	ctx := a.ctx
+	typ, err := a.sp.Types().Create(ctx, space.TypeCreateParams{Name: "Task"})
+	require.NoError(t, err)
+	propId, err := a.sp.Types().AddProperty(ctx, typ, space.PropertyDraft{Name: "Title", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	objId, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+	require.NoError(t, err)
+	evicted, err := a.sp.store.Get(ctx, objId)
+	require.NoError(t, err)
+	a.atWriteGate(func() { a.sp.store.Drop(objId) })
+
+	res, err := a.sp.Properties().Set(ctx, objId, typ, map[string]any{propId: "t"})
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+
+	live, err := a.sp.store.Get(ctx, objId)
+	require.NoError(t, err)
+	assert.NotSame(t, evicted, live)
+	assert.Equal(t, "t", a.prop(objId, typ, propId))
+}
+
+// A type carries values of its own properties. Properties().Set on a
+// type whose tree holds a property its row has not applied names that
+// property: the stamp is resolved once the type is loaded.
+func TestDataVersion_PropertiesSetNamesDefinitionsItsLoadApplied(t *testing.T) {
+	devs := dvDevices(t, "a", "c")
+	a, c := devs[0], devs[1]
+	ctx := a.ctx
+	typ, err := a.sp.Types().Create(ctx, space.TypeCreateParams{Name: "Task"})
+	require.NoError(t, err)
+	c.pull(a, typ)
+	propId, err := c.sp.Types().AddProperty(ctx, typ, space.PropertyDraft{Name: "Title", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	declared := c.headShortId(typ)
+	a.sp.store.Drop(typ)
+	a.storeOnly(c, typ)
+
+	res, err := a.sp.Properties().Set(ctx, typ, typ, map[string]any{propId: "t"})
+	require.NoError(t, err)
+	require.Empty(t, res.Rejections)
+
+	assert.Equal(t, pairsFor(typ, declared), a.lastDataVersion(typ))
+	assert.Equal(t, "t", a.prop(typ, typ, propId))
+	c.pull(a, typ)
+	c.settle(a, typ)
+	assert.Equal(t, "t", c.prop(typ, typ, propId))
 }
 
 // An upsert of several records names the fields of every record.
@@ -1376,4 +2022,53 @@ func TestDataVersion_DatasetWriteNamesNoPropertyRemoval(t *testing.T) {
 	compiled, ok := a.sp.store.RuntimeDataset(ds)
 	require.True(t, ok)
 	assert.Equal(t, []string{head}, compiled.ShortIds)
+}
+
+// Two devices declare one field key while apart, one of them as a
+// stamp. Where the plain declaration wins, a device that holds only the
+// stamped one would still derive the stamp: a write that does not name
+// the field names both declarations and waits there for the winner.
+func TestDataVersion_FieldDeclaredTwiceNamesAStampThatLost(t *testing.T) {
+	devs := dvDevices(t, "a", "b", "c")
+	a, b, c := devs[0], devs[1], devs[2]
+	ctx := a.ctx
+	for range maxRaceRounds {
+		typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+		b.pull(a, typ)
+		c.pull(a, typ)
+		_, err := a.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{Key: "by", Stamp: space.StampCreator})
+		require.NoError(t, err)
+		b.pull(a, typ) // B holds the stamped declaration only.
+		_, err = c.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{Key: "by", Kind: space.PropertyKindString})
+		require.NoError(t, err)
+		plain := c.headShortId(typ)
+		a.pull(c, typ)
+		compiled, ok := a.sp.store.RuntimeDataset(ds)
+		require.True(t, ok)
+		by := slices.IndexFunc(compiled.Schema.Fields, func(f schema.Field) bool { return f.Id == "by" })
+		require.GreaterOrEqual(t, by, 0)
+		if compiled.Schema.Fields[by].Stamp != schema.StampNone {
+			continue
+		}
+
+		obj, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+		require.NoError(t, err)
+		res, err := a.sp.Upsert(ctx, space.UpsertBatch{ObjectId: obj, Dataset: ds, Records: []space.UpsertRecord{{
+			Id: "r1", Fields: map[string]any{"title": "t"},
+		}}})
+		require.NoError(t, err)
+		require.Empty(t, res.Rejections)
+		want := a.record(obj, ds, "r1", "title", "by")
+		require.Equal(t, []string{"t", ""}, want)
+
+		b.pull(a, obj)
+		rows := b.parkedRows(obj)
+		require.Len(t, rows, 1)
+		assert.Equal(t, pairsFor(typ, plain), rows[0].Pending)
+		b.pull(c, typ)
+		b.settle(a, obj, typ)
+		assert.Equal(t, want, b.record(obj, ds, "r1", "title", "by"))
+		return
+	}
+	require.Fail(t, "the plain declaration never won")
 }

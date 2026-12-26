@@ -25,6 +25,7 @@ func gateStore(t *testing.T) (context.Context, *Store) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	t.Cleanup(func() { _ = store.Close() })
 	return ctx, store
 }
 
@@ -201,6 +202,15 @@ func TestGate_PairsOfOneOwnerShareALookup(t *testing.T) {
 		assert.Equal(t, []string{"typeU_shortIds", "typeT_shortIds"}, lookups.opened)
 	})
 
+	t.Run("a pair given twice waits once", func(t *testing.T) {
+		ctx, store := gateStore(t)
+		land(t, ctx, store)
+		twice := []types.DataVersionPair{want[0], {TypeId: "typeT", ShortId: "sA"}, want[0], want[1], want[1]}
+		missing, err := store.missingPairs(ctx, twice, true)
+		require.NoError(t, err)
+		assert.Equal(t, want, missing)
+	})
+
 	t.Run("the drain", func(t *testing.T) {
 		ctx, store := gateStore(t)
 		land(t, ctx, store)
@@ -244,8 +254,13 @@ func TestGate_ParkAsksForADrainWhenItsDefinitionsLanded(t *testing.T) {
 	// was never started keeps the requests countable.
 	gateStore := func(t *testing.T) (context.Context, *Store) {
 		ctx, store := gateStore(t)
-		store.drainer.Close()
+		require.NoError(t, store.drainer.Close())
 		store.drainer = newDrainer(store)
+		// Close waits for a worker; this one has none.
+		t.Cleanup(func() {
+			store.drainer.cancel()
+			store.drainer = nil
+		})
 		return ctx, store
 	}
 

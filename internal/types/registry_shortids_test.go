@@ -198,6 +198,28 @@ func TestLiveRegistry_KnownShortIds(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, ids, missing)
 	})
+	t.Run("no owner: none known, nothing opened", func(t *testing.T) {
+		assert.Equal(t, ids, known(t, "", ids...))
+		assert.Empty(t, db.opened)
+	})
+	t.Run("the result is a slice of its own", func(t *testing.T) {
+		failing := types.NewLiveRegistry(&closingDB{DB: inner, closes: 100}, nil)
+		for name, lookup := range map[string]func(in []string) []string{
+			"static type":   func(in []string) []string { return known(t, "any", in...) },
+			"no collection": func(in []string) []string { return known(t, "neverWritten", in...) },
+			"some unknown":  func(in []string) []string { return known(t, "typeT", in...) },
+			"failed read": func(in []string) []string {
+				missing, err := failing.KnownShortIds(ctx, "typeT", in)
+				require.Error(t, err)
+				return missing
+			},
+		} {
+			in := []string{"sY", "sZ"}
+			missing := lookup(in)
+			in[0], in[1] = "reused", "reused"
+			assert.Equal(t, []string{"sY", "sZ"}, missing, name)
+		}
+	})
 }
 
 // A static type's definitions are compiled in: no lookup opens a
@@ -240,7 +262,7 @@ func TestLiveRegistry_WriteShortIds(t *testing.T) {
 	db := &countingDB{DB: inner}
 	r := types.NewLiveRegistry(db, staticOverlay())
 	// One change (v001, shortId sA) created p1 and p2: its row names p1
-	// only. Later changes created p3 and p4; v005 removed a property.
+	// only. Later changes created p3, p4 and p5.
 	insertShortId(t, ctx, inner, defRow{"typeT", "sA", "v001"})
 	insertShortId(t, ctx, inner, defRow{"typeT", "sC", "v003"})
 	insertShortId(t, ctx, inner, defRow{"typeT", "sD", "v004"})
@@ -249,6 +271,7 @@ func TestLiveRegistry_WriteShortIds(t *testing.T) {
 	insertProperty(t, ctx, inner, defRow{"typeT", "p2", "v001"})
 	insertProperty(t, ctx, inner, defRow{"typeT", "p3", "v003"})
 	insertProperty(t, ctx, inner, defRow{"typeT", "p4", "v004"})
+	insertProperty(t, ctx, inner, defRow{"typeT", "p5", "v005"})
 	// A record whose creating version projected no shortIds row.
 	insertProperty(t, ctx, inner, defRow{"typeT", "pOrphan", "v002"})
 	written := func(t *testing.T, typeId string, propIds ...string) []string {
@@ -276,22 +299,32 @@ func TestLiveRegistry_WriteShortIds(t *testing.T) {
 	t.Run("a property with no definition, or no row, adds nothing", func(t *testing.T) {
 		assert.ElementsMatch(t, []string{"sE", "sD"}, written(t, "typeT", "pUnknown", "pOrphan", "p4"))
 	})
+	t.Run("a property the latest change created names it once", func(t *testing.T) {
+		assert.Equal(t, []string{"sE"}, written(t, "typeT", "p5"))
+		assert.ElementsMatch(t, []string{"sE", "sA"}, written(t, "typeT", "p5", "p1"))
+	})
 	t.Run("type with no collections: none", func(t *testing.T) {
 		assert.Empty(t, written(t, "neverWritten", "p1"))
+	})
+	t.Run("no owner: none, nothing opened", func(t *testing.T) {
+		assert.Empty(t, written(t, "", "p1"))
+		assert.Empty(t, db.opened)
 	})
 }
 
 // closingDB closes the next handles it opens, as another holder of the
-// shared handle does; duringOpen closes them before the open returns.
+// shared handle does; duringOpen closes them before the open returns,
+// and only names the one collection it closes.
 type closingDB struct {
 	anystore.DB
+	only       string
 	closes     int
 	duringOpen bool
 }
 
 func (d *closingDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
 	coll, err := d.DB.OpenCollection(ctx, name)
-	if err == nil && d.closes > 0 {
+	if err == nil && d.closes > 0 && (d.only == "" || d.only == name) {
 		d.closes--
 		if err = coll.Close(); err == nil && d.duringOpen {
 			return nil, anystore.ErrCollectionClosedDuringOpen
@@ -308,12 +341,16 @@ func TestLiveRegistry_ReopensAClosedCollection(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = inner.Close() })
 	insertShortId(t, ctx, inner, defRow{"typeT", "sA", "v001"})
+	insertShortId(t, ctx, inner, defRow{"typeT", "sB", "v002"})
 	props, err := inner.Collection(ctx, "typeT_properties")
 	require.NoError(t, err)
 	a := &anyenc.Arena{}
 	def := a.NewObject()
 	def.Set("id", a.NewString("p1"))
 	def.Set("kind", a.NewString("string"))
+	ver := a.NewObject()
+	ver.Set("id", a.NewString("v001"))
+	def.Set("_ver", ver)
 	require.NoError(t, props.UpsertOne(ctx, def))
 	part := a.NewObject()
 	part.Set("id", a.NewString("d1"))
@@ -334,8 +371,20 @@ func TestLiveRegistry_ReopensAClosedCollection(t *testing.T) {
 		db.closes = 2
 		latest, err := r.LatestShortId(ctx, "typeT")
 		require.NoError(t, err)
-		assert.Equal(t, "sA", latest)
+		assert.Equal(t, "sB", latest)
 		db.closes = 2
+		missing, err := r.KnownShortIds(ctx, "typeT", []string{"sA", "sZ", "sB"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"sZ"}, missing)
+		var written []string
+		for _, read := range []string{"typeT_properties", "typeT_shortIds"} {
+			db.only, db.closes = read, 2
+			written, err = r.WriteShortIds(ctx, "typeT", []string{"p1"})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{"sB", "sA"}, written, read)
+			assert.Zero(t, db.closes, read)
+		}
+		db.only, db.closes = "", 2
 		kind, ok := r.LookupKind("typeT", "p1")
 		assert.True(t, ok)
 		assert.Equal(t, schema.KindString, kind)
@@ -359,6 +408,16 @@ func TestLiveRegistry_ReopensAClosedCollection(t *testing.T) {
 		assert.Error(t, err)
 		_, err = r.LatestShortId(ctx, "typeT")
 		assert.Error(t, err)
+		missing, err = r.KnownShortIds(ctx, "typeT", []string{"sA", "sB"})
+		require.Error(t, err)
+		assert.Equal(t, []string{"sA", "sB"}, missing, "a failed lookup knows none")
+		for _, read := range []string{"typeT_properties", "typeT_shortIds"} {
+			db.only, db.closes = read, 100
+			written, err = r.WriteShortIds(ctx, "typeT", []string{"p1"})
+			require.Error(t, err, read)
+			assert.Empty(t, written, read)
+		}
+		db.only, db.closes = "", 100
 		_, err = types.CompileTypeParts(ctx, db, "typeT", nil)
 		assert.Error(t, err)
 

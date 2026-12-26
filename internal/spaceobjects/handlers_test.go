@@ -3,6 +3,7 @@ package spaceobjects
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -12,6 +13,8 @@ import (
 	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
+	"github.com/anyproto/any-sync-sdk/internal/types"
+	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
 // stubHandler is the minimal Handler used to exercise registration
@@ -266,6 +269,7 @@ func TestStore_DataVersionForChange_Registered(t *testing.T) {
 	}
 	require.NoError(t, ValidateExternalTypes(extTypes))
 	store := NewStore(StoreConfig{SpaceId: "spaceA", ExtTypes: extTypes})
+	t.Cleanup(func() { _ = store.Close() })
 	a := &anyenc.Arena{}
 	set := func(path ...string) []crdt.RecordChange {
 		return []crdt.RecordChange{{Id: "r1", Ops: []crdt.Op{{Type: crdt.OpSet, Path: path, Payload: a.NewString("x")}}}}
@@ -280,7 +284,48 @@ func TestStore_DataVersionForChange_Registered(t *testing.T) {
 	assert.Empty(t, v)
 
 	_, err = store.DataVersionForChange(ctx, &crdt.Change{Dataset: "nope", Records: set("title")})
-	assert.ErrorIs(t, err, ErrUnknownDataset)
+	require.ErrorIs(t, err, ErrUnknownDataset)
+}
+
+// landDefinition writes one row of a definition collection of typeId
+// with the version of the change that wrote it.
+func landDefinition(t *testing.T, ctx context.Context, store *Store, typeId, dataset string, row [2]string) {
+	t.Helper()
+	coll, err := store.db.Collection(ctx, types.CollectionName(typeId, dataset))
+	require.NoError(t, err)
+	require.NoError(t, coll.UpsertOne(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%q,"_ver":{"id":%q}}`, row[0], row[1]))))
+}
+
+// A change to the objects row names the properties a $set writes; an
+// $unset names its owner only, and an owner with no id names nothing.
+func TestStore_DataVersionForChange_ObjectsRow(t *testing.T) {
+	ctx, store := gateStore(t)
+	landDefinition(t, ctx, store, "typeT", typetype.ShortIdsDataset, [2]string{"sA", "v001"})
+	landDefinition(t, ctx, store, "typeT", typetype.ShortIdsDataset, [2]string{"sB", "v002"})
+	landDefinition(t, ctx, store, "typeT", typetype.DatasetPropertyDefs, [2]string{"p1", "v001"})
+	lookups := countLookups(store)
+	stamp := func(t *testing.T, op crdt.Op, extraOwners ...string) string {
+		t.Helper()
+		lookups.opened = nil
+		ch := &crdt.Change{Dataset: properties.Dataset, Records: []crdt.RecordChange{{Id: "obj-X", Ops: []crdt.Op{op}}}}
+		v, err := store.DataVersionForChange(ctx, ch, extraOwners...)
+		require.NoError(t, err)
+		return v
+	}
+	const latest, both = "typeT:sB", "typeT:sA;typeT:sB"
+	namespace := func() *anyenc.Value { return anyenc.MustParseJson(`{"p1":"x"}`) }
+	row := func() *anyenc.Value { return anyenc.MustParseJson(`{"typeT":{"p1":"x"}}`) }
+
+	assert.Equal(t, both, stamp(t, crdt.Op{Type: crdt.OpSet, Path: []string{"typeT"}, Payload: namespace()}))
+	assert.Equal(t, latest, stamp(t, crdt.Op{Type: crdt.OpUnset, Path: []string{"typeT"}, Payload: namespace()}))
+	assert.Equal(t, both, stamp(t, crdt.Op{Type: crdt.OpSet, Payload: row()}))
+	assert.Equal(t, latest, stamp(t, crdt.Op{Type: crdt.OpUnset, Payload: row()}))
+	assert.Equal(t, both, stamp(t, crdt.Op{Type: crdt.OpUnset, Path: []string{"typeT", "p1"}}))
+
+	assert.Equal(t, latest, stamp(t, crdt.Op{Type: crdt.OpSet, Path: []string{"typeT", "pUnknown"}, Payload: anyenc.MustParseJson(`"x"`)}, "", "typeT"))
+	assert.Equal(t, []string{"typeT_shortIds"}, lookups.opened, "an owner with no id opens nothing")
+	assert.Empty(t, stamp(t, crdt.Op{Type: crdt.OpSet, Payload: anyenc.MustParseJson(`{"":{"p1":"x"}}`)}))
+	assert.Empty(t, lookups.opened)
 }
 
 func TestStore_DatasetOwner(t *testing.T) {

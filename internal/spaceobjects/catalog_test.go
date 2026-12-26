@@ -529,6 +529,53 @@ func TestCatalog_ModuleCanonicalAndInstances(t *testing.T) {
 	assert.Empty(t, owners)
 }
 
+// A write to a module's dataset in a type's own collection names the
+// dataset's head, the removals of the type's dataset definitions and
+// the latest definition.
+func TestCatalog_NamespacedModuleDatasetNamesHeadsAndRemovals(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "mod-stamp.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	const typeId = "type-b"
+	seedTypeObject(t, ctx, db, "spaceA", typeId)
+	seedModuleDefs(t, ctx, db, typeId, "notes", "blocks", false, "b")
+	seedDatasetDefs(t, ctx, db, typeId, "log", "c")
+	ctrl, err := crdt.NewController(ctx, typeId, db,
+		crdt.HandlerReg{Name: typetype.DatasetDefs, Handler: typetype.DatasetDefsHandler{}, Schema: schema.Dataset{Dynamic: true}},
+		crdt.HandlerReg{Name: typetype.ShortIdsDataset, Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}},
+	)
+	require.NoError(t, err)
+	require.NoError(t, ctrl.ApplyChange(ctx, crdt.Change{
+		ObjectId: typeId, Dataset: typetype.DatasetDefs, ChangeId: "cd-remove-field",
+		VersionId: "c3", DataVersion: typetype.DatasetDefsHandlerVersion,
+		Records: []crdt.RecordChange{{Id: "field-" + typeId + "log", Ops: []crdt.Op{{Type: crdt.OpDelete}}}},
+	}))
+	require.NoError(t, ctrl.CloseOwnedCollections())
+	seedDatasetDefs(t, ctx, db, typeId, "extra", "d")
+
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA", Modules: []handler.Module{testModule()}})
+	t.Cleanup(func() { _ = store.Close() })
+	inst := types.CollectionName(typeId, "notes")
+	compiled, ok := store.RuntimeDataset(inst)
+	require.True(t, ok)
+	require.Equal(t, "blocks", compiled.Module)
+
+	head := crdt.DeriveRecordId("cd-head-" + typeId + "notes")
+	removal := crdt.DeriveRecordId("cd-remove-field")
+	latest := crdt.DeriveRecordId("cd-field-" + typeId + "extra")
+	assert.ElementsMatch(t, []string{head, removal}, compiled.ShortIds)
+	dv, err := store.DataVersionForChange(ctx, &crdt.Change{Dataset: inst, Records: []crdt.RecordChange{{
+		Id: "b1", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"text"}, Payload: anyenc.MustParseJson(`"x"`)}},
+	}}})
+	require.NoError(t, err)
+	pairs, err := types.ParseDataVersion(dv)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []types.DataVersionPair{
+		{TypeId: typeId, ShortId: head}, {TypeId: typeId, ShortId: removal}, {TypeId: typeId, ShortId: latest},
+	}, pairs)
+}
+
 func TestValidateExternalModules(t *testing.T) {
 	good := testModule()
 	canonicalOnly := testModule()

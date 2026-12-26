@@ -478,9 +478,9 @@ declarations reach them through a store-level **catalog**:
   When the definition applies, the catalog refreshes and the drainer
   wakes. A definition counts as present once its shortId row is
   stored, which is before its apply refreshes the catalog, so the
-  drain recompiles the types its ready rows waited for, each once,
-  and evicts exactly the parked objects' stale controllers before
-  replaying. Rows of a type that did not compile stay parked, and
+  drain recompiles the types its ready rows waited for and the types
+  that own their datasets, each once, and evicts exactly the parked
+  objects' stale controllers before replaying. Rows of a type that did not compile stay parked, and
   with them the other ready rows of their objects, which replay in
   tree order. Rows whose dataset is still unregistered are skipped
   before the payload decode. Stale-rev parks with no missing shortId

@@ -171,7 +171,7 @@ func (s *Store) catalogHasType(typeId string) bool {
 }
 
 // refreshType recompiles one type object's defs and swaps the snapshot;
-// it reports false when the compile failed. Called from afterApplyFor
+// it reports false when it swapped nothing. Called from afterApplyFor
 // when a `datasets` change applies, and from the drain path. Reads
 // committed collections via the DB directly — never through the object
 // cache (deadlock: afterApply may run inside a LoadFunc, see
@@ -191,6 +191,11 @@ func (s *Store) refreshType(ctx context.Context, typeId string) (ok bool) {
 	}
 	xkey := s.readTypeXKey(ctx, typeId)
 	bundles := s.readBundleTypes(ctx)
+	// Both reads answer an ended ctx with nothing.
+	if ctx.Err() != nil {
+		s.catalog.mu.Unlock()
+		return false
+	}
 	prev := s.catalog.snap.Load()
 	byType := make(map[string]*types.CompiledType, len(prev.byType)+1)
 	maps.Copy(byType, prev.byType)

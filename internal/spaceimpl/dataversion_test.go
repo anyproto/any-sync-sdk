@@ -1527,7 +1527,9 @@ func TestDataVersion_FieldsOfOneDeliveryReachARecordThatWaited(t *testing.T) {
 	devs := dvDevices(t, "a", "b")
 	a, b := devs[0], devs[1]
 	ctx := a.ctx
-	for round := range maxRaceRounds {
+	// A drain that replays by the old schema loses the value in about
+	// one round of four.
+	for round := range 24 {
 		typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
 		b.pull(a, typ)
 		for _, key := range []string{"one", "two"} {

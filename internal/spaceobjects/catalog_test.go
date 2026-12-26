@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -399,6 +400,88 @@ func TestDrain_CompilesNothingForRowsOfTheObjectsDataset(t *testing.T) {
 	assert.Zero(t, compiles)
 }
 
+// A change names two fields. Both are stored, the catalog holds the
+// first: the object's controller is behind the catalog and the change
+// parks waiting for no pair. The drain compiles the owner of the
+// change's dataset and replays by both fields.
+func TestDrain_ReplaysARowThatWaitedForNoPairByItsDatasetOwner(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "drain.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
+	dataset := types.CollectionName(catTypeId, "notes")
+	sp := newScriptSpace()
+	store := NewStore(StoreConfig{SpaceId: "spaceA", DB: db})
+	t.Cleanup(func() { _ = store.Close() })
+	// The drain below is the only one.
+	require.NoError(t, store.drainer.Close())
+	sp.serve(t, store)
+	tree := sp.tree("obj-one")
+	obj, err := store.Get(ctx, "obj-one")
+	require.NoError(t, err)
+	two := seedDatasetField(t, ctx, db, catTypeId, "notes", "two", "a3")
+	require.True(t, store.refreshType(ctx, catTypeId))
+	three := seedDatasetField(t, ctx, db, catTypeId, "notes", "three", "a4")
+	require.Equal(t, []string{"title", "two"}, fieldKeys(t, store, dataset), "the catalog lacks the second field")
+	tree.add(t, crdt.Change{
+		ChangeId: "c-r1", Dataset: dataset,
+		DataVersion: types.EncodeDataVersion([]types.DataVersionPair{{TypeId: catTypeId, ShortId: two}, {TypeId: catTypeId, ShortId: three}}),
+		Records: []crdt.RecordChange{{Id: "r1", Upsert: true, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Payload: anyenc.MustParseJson(`{"title":"t","two":"2","three":"3"}`)},
+		}}},
+	})
+	require.NoError(t, obj.Update(tree))
+	var pending []int
+	require.NoError(t, store.IterDetached(ctx, func(row DetachedRow) bool {
+		pending = append(pending, len(row.Pending))
+		return true
+	}))
+	require.Equal(t, []int{0}, pending)
+
+	require.NoError(t, store.Drain(ctx))
+
+	assert.Empty(t, countDetached(t, ctx, store))
+	obj, err = store.Get(ctx, "obj-one")
+	require.NoError(t, err)
+	rec := obj.Controller().Get(ctx, dataset, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "2", rec.GetString("two"))
+	assert.Equal(t, "3", rec.GetString("three"))
+}
+
+// A refresh whose ctx ends after its compile swaps nothing: the reads
+// that follow the compile answer an ended ctx with no key and no
+// bundles.
+func TestCatalog_RefreshWithAnEndedContextSwapsNothing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "refresh.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
+	dataset := types.CollectionName(catTypeId, "notes")
+	var armed atomic.Bool
+	store := NewStore(StoreConfig{SpaceId: "spaceA", DB: &openWatchDB{DB: db, onOpen: func(name string) error {
+		if name == "spaceA_"+SpaceObjectsCollection && armed.Load() {
+			cancel()
+		}
+		return nil
+	}}})
+	t.Cleanup(func() { _ = store.Close() })
+	seedDatasetField(t, ctx, db, catTypeId, "notes", "two", "a3")
+
+	armed.Store(true)
+	stored := store.refreshType(ctx, catTypeId)
+
+	assert.False(t, stored)
+	assert.Equal(t, []string{"title"}, fieldKeys(t, store, dataset))
+	assert.True(t, store.refreshType(context.Background(), catTypeId))
+	assert.Equal(t, []string{"title", "two"}, fieldKeys(t, store, dataset))
+}
+
 // A refresh that read a type's older definitions does not store them
 // over a refresh that read newer ones.
 func TestCatalog_RefreshKeepsTheNewerCompile(t *testing.T) {
@@ -428,7 +511,17 @@ func TestCatalog_RefreshKeepsTheNewerCompile(t *testing.T) {
 		defer close(older)
 		store.refreshType(ctx, catTypeId)
 	}()
-	<-reached
+	// A failed check below leaves no refresh stopped with the lock.
+	releaseOlder := sync.OnceFunc(func() { close(release) })
+	defer func() {
+		releaseOlder()
+		<-older
+	}()
+	select {
+	case <-reached:
+	case <-older:
+		require.FailNow(t, "the refresh did not read the type rows")
+	}
 	seedDatasetField(t, ctx, inner, catTypeId, "notes", "two", "a3")
 	go func() {
 		defer close(newer)
@@ -440,7 +533,7 @@ func TestCatalog_RefreshKeepsTheNewerCompile(t *testing.T) {
 	case <-newer:
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	releaseOlder()
 	<-older
 	<-newer
 

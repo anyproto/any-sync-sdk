@@ -865,20 +865,28 @@ func (s *Store) Drain(ctx context.Context) error {
 // object.
 func (s *Store) refreshPendingOwners(ctx context.Context, ready []DetachedRow) []DetachedRow {
 	var refreshed map[string]bool
+	refresh := func(typeId string) bool {
+		ok, done := refreshed[typeId]
+		if !done {
+			if refreshed == nil {
+				refreshed = make(map[string]bool)
+			}
+			ok = s.refreshType(ctx, typeId)
+			refreshed[typeId] = ok
+		}
+		return ok
+	}
 	compiled := func(row *DetachedRow) bool {
 		if row.Dataset == properties.Dataset {
 			return true
 		}
+		// A row parked behind a stale controller waited for no pair:
+		// its dataset's owner is recompiled too.
+		if ds, ok := s.catalog.lookup(row.Dataset); ok && !refresh(ds.TypeId) {
+			return false
+		}
 		for _, p := range row.Pending {
-			ok, done := refreshed[p.TypeId]
-			if !done {
-				if refreshed == nil {
-					refreshed = make(map[string]bool)
-				}
-				ok = s.refreshType(ctx, p.TypeId)
-				refreshed[p.TypeId] = ok
-			}
-			if !ok {
+			if !refresh(p.TypeId) {
 				return false
 			}
 		}

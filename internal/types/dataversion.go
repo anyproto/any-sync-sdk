@@ -46,7 +46,12 @@ func EncodeDataVersion(pairs []DataVersionPair) string {
 		})
 		pairs = slices.Compact(pairs)
 	}
+	size := 0
+	for _, p := range pairs {
+		size += len(p.TypeId) + len(p.ShortId) + 2
+	}
 	var b strings.Builder
+	b.Grow(size)
 	for _, p := range pairs {
 		if p.TypeId == "" || p.ShortId == "" {
 			continue

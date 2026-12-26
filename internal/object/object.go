@@ -1328,7 +1328,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		decodeErr error
 	}
 
-	// warm is false for a replay of a single change: its gate runs before its transaction opens.
+	// warm is false for a change known to be applied alone: its gate runs before its transaction opens.
 	prepareReplayItem := func(codec *Codec, item *replayItem, nextPos crdt.CursorPos, warm bool) preparedItem {
 		decoded, decodeErr := codec.Decode(item.raw)
 		if decodeErr != nil {
@@ -1517,7 +1517,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 			chunkRawLens := make([]int, 0, end-start)
 			for k := start; k < end; k++ {
 				c := AcquireCodec()
-				p := prepareReplayItem(c, items[k], positions[k], true)
+				p := prepareReplayItem(c, items[k], positions[k], end-start > 1)
 				prepared = append(prepared, p)
 				chunkCodecs = append(chunkCodecs, c)
 				chunkRawLens = append(chunkRawLens, len(items[k].raw))

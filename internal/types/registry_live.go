@@ -128,10 +128,9 @@ func (r *LiveRegistry) PropsOf(typeId string) ([]PropInfo, bool) {
 	return out, true
 }
 
-// KnownShortId reports whether the type's shortIds dataset has a
-// row with id = shortId. The shortId row itself is added or removed
-// by typetype.PropertyHandler on every "important" change to the
-// type's properties dataset. A static type has no shortIds.
+// KnownShortId reports whether the type's shortIds dataset has a row
+// with id = shortId. Rows are only added: one per change to the type's
+// property or dataset definitions. A static type has no shortIds.
 func (r *LiveRegistry) KnownShortId(ctx context.Context, typeId, shortId string) (bool, error) {
 	if !r.hasShortIds(typeId) {
 		return false, nil
@@ -147,33 +146,40 @@ func (r *LiveRegistry) KnownShortId(ctx context.Context, typeId, shortId string)
 }
 
 // KnownShortIds checks shortIds against the type's shortIds dataset in
-// one read and returns the ones it does not hold: nil when it holds
-// them all, every one of them for a static type or on an error.
+// one read and returns the ones it does not hold, in a slice of its
+// own: nil when it holds them all, every one of them for a static type
+// or on an error.
 func (r *LiveRegistry) KnownShortIds(ctx context.Context, typeId string, shortIds []string) (missing []string, err error) {
 	switch {
 	case len(shortIds) == 0:
 		return nil, nil
 	case !r.hasShortIds(typeId):
-		return shortIds, nil
+		return slices.Clone(shortIds), nil
 	case len(shortIds) == 1:
 		known, err := r.KnownShortId(ctx, typeId, shortIds[0])
 		if known {
 			return nil, nil
 		}
-		return shortIds, err
+		return slices.Clone(shortIds), err
 	}
-	var held []string
+	filter := idsFilter(idPath, shortIds)
+	held := make([]bool, len(shortIds))
 	_, err = r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) error {
-		held = held[:0]
-		return findValues(ctx, coll, idsFilter(idPath, shortIds), func(v *anyenc.Value) {
-			held = append(held, v.GetString("id"))
+		clear(held)
+		return findValues(ctx, coll, filter, func(v *anyenc.Value) {
+			id := v.GetStringBytes("id")
+			for i := range shortIds {
+				if string(id) == shortIds[i] {
+					held[i] = true
+				}
+			}
 		})
 	})
 	if err != nil {
-		return shortIds, err
+		return slices.Clone(shortIds), err
 	}
-	for _, id := range shortIds {
-		if !slices.Contains(held, id) {
+	for i, id := range shortIds {
+		if !held[i] {
 			missing = append(missing, id)
 		}
 	}
@@ -192,7 +198,7 @@ func (r *LiveRegistry) LatestShortId(ctx context.Context, typeId string) (string
 	}
 	var latest string
 	_, err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) (err error) {
-		latest, err = readLatestId(ctx, coll)
+		latest, _, err = readLatest(ctx, coll, "")
 		return err
 	})
 	if err != nil {
@@ -204,18 +210,20 @@ func (r *LiveRegistry) LatestShortId(ctx context.Context, typeId string) (string
 // WriteShortIds returns the shortIds a write of propIds under typeId
 // depends on: the type's latest, and the shortId of the change that
 // created each property. A property record carries the `_ver.id` of the
-// shortIds row its creating change projected, unless a refused upsert
-// lowered it; a property with no such row adds nothing. Empty for a
-// static type.
+// shortIds row its creating change projected, unless an upsert that
+// projected no shortIds row lowered it; a property with no such row adds
+// nothing. Empty for a static type.
 func (r *LiveRegistry) WriteShortIds(ctx context.Context, typeId string, propIds []string) ([]string, error) {
 	if !r.hasShortIds(typeId) {
 		return nil, nil
 	}
 	var created []string
 	if len(propIds) > 0 {
+		filter := idsFilter(idPath, propIds)
+		created = make([]string, 0, len(propIds))
 		_, err := r.readCollection(ctx, typeId, "properties", func(coll anystore.Collection) error {
 			created = created[:0]
-			return findValues(ctx, coll, idsFilter(idPath, propIds), func(v *anyenc.Value) {
+			return findValues(ctx, coll, filter, func(v *anyenc.Value) {
 				if ver := v.GetString("_ver", "id"); ver != "" && !slices.Contains(created, ver) {
 					created = append(created, ver)
 				}
@@ -225,21 +233,28 @@ func (r *LiveRegistry) WriteShortIds(ctx context.Context, typeId string, propIds
 			return nil, fmt.Errorf("types: property versions of %s: %w", typeId, err)
 		}
 	}
-	var out []string
+	out := make([]string, 0, 1+len(created))
 	_, err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) error {
 		out = out[:0]
-		latest, err := readLatestId(ctx, coll)
+		only := ""
+		if len(created) == 1 {
+			only = created[0]
+		}
+		latest, named, err := readLatest(ctx, coll, only)
 		if err != nil {
 			return err
 		}
 		if latest != "" {
 			out = append(out, latest)
 		}
-		if len(created) == 0 {
+		// The latest row is the only one to name.
+		if len(created) == 0 || named {
 			return nil
 		}
 		return findValues(ctx, coll, idsFilter(verIdPath, created), func(v *anyenc.Value) {
-			out = append(out, v.GetString("id"))
+			if id := v.GetString("id"); id != latest {
+				out = append(out, id)
+			}
 		})
 	})
 	if err != nil {
@@ -251,7 +266,7 @@ func (r *LiveRegistry) WriteShortIds(ctx context.Context, typeId string, propIds
 // hasShortIds reports whether typeId can have a shortIds dataset: a
 // static type's definitions are compiled in, so nothing is opened for it.
 func (r *LiveRegistry) hasShortIds(typeId string) bool {
-	if r == nil || r.db == nil {
+	if r == nil || r.db == nil || typeId == "" {
 		return false
 	}
 	_, static := r.static[typeId]
@@ -325,21 +340,23 @@ func readProps(ctx context.Context, coll anystore.Collection) (out []PropInfo, e
 	return out, iter.Err()
 }
 
-// readLatestId returns the id of the record created last, "" when there is none.
-func readLatestId(ctx context.Context, coll anystore.Collection) (string, error) {
+// readLatest returns the id of the record created last, "" when there
+// is none, and whether verId is its `_ver.id`.
+func readLatest(ctx context.Context, coll anystore.Collection, verId string) (id string, isVer bool, err error) {
 	iter, err := coll.Find(nil).Sort("-_ver.id").Limit(1).Iter(ctx)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer iter.Close()
 	if !iter.Next() {
-		return "", iter.Err()
+		return "", false, iter.Err()
 	}
 	doc, err := iter.Doc()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return doc.Value().GetString("id"), nil
+	v := doc.Value()
+	return v.GetString("id"), verId != "" && string(v.GetStringBytes("_ver", "id")) == verId, nil
 }
 
 // Compile-time check that LiveRegistry satisfies Registry.

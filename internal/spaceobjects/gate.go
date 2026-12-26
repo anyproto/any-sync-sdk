@@ -47,11 +47,8 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 			missing, err := s.missingPairs(ctx, pairs, true)
 			needDetached = err != nil || len(missing) > 0
 		}
-		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
-		if staleDataset {
-			if !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, true) {
-				return
-			}
+		if s.controllerStaleFor(ctrl, ch.Dataset) &&
+			(s.DatasetRegistered(ch.Dataset) || !s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, true)) {
 			needDetached = true
 		}
 		if needDetached {
@@ -875,7 +872,10 @@ func (s *Store) allPendingKnownMemo(ctx context.Context, pending []types.DataVer
 	}
 	if memo != nil {
 		for _, p := range unresolved {
-			memo[p] = !slices.Contains(missing, p)
+			memo[p] = true
+		}
+		for _, p := range missing {
+			memo[p] = false
 		}
 	}
 	return len(missing) == 0, nil
@@ -887,14 +887,14 @@ func (s *Store) allPendingKnownMemo(ctx context.Context, pending []types.DataVer
 // missing and is returned as err; with ctx done nothing is returned
 // but the error.
 func (s *Store) missingPairs(ctx context.Context, pairs []types.DataVersionPair, allowSpaceRead bool) (missing []types.DataVersionPair, err error) {
-	var buf [4]string
+	var buf [8]string
 	for i, p := range pairs {
 		if slices.ContainsFunc(pairs[:i], func(q types.DataVersionPair) bool { return q.TypeId == p.TypeId }) {
 			continue
 		}
 		ids := buf[:0]
 		for _, q := range pairs[i:] {
-			if q.TypeId == p.TypeId {
+			if q.TypeId == p.TypeId && !slices.Contains(ids, q.ShortId) {
 				ids = append(ids, q.ShortId)
 			}
 		}

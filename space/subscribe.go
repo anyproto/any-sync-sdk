@@ -115,7 +115,10 @@ type RemovedRecord struct {
 //     if StoreEpoch changes, treat the local store as rebuilt and resubscribe.
 //     An event of an `objects` row that a collection member pass rewrote after
 //     the change committed carries the stored row and reports that row's
-//     ApplySeq; its VersionId, and ChangeId when it has one, stay the change's.
+//     ApplySeq; its VersionId, and its ChangeId and TraceIds when it has them,
+//     stay the change's. An event of an `objects` change that finds its row
+//     deleted or purged by the time it is built reports the row as
+//     RemoveDeleted under its own ChangeId and ApplySeq.
 //  3. Per-path optimistic rebase: compare field versions via record._ver, never
 //     whole-event VersionId.
 //
@@ -133,7 +136,13 @@ type RemovedRecord struct {
 //     $addToSet of a present element or $pull of an absent element still writes
 //     an element _ver entry unless gated out by an equal or newer version, so it lands,
 //     allocates an ApplySeq, and emits an Updated event.
-//   - Events across distinct objects may arrive out of ApplySeq order.
+//   - Events across distinct objects may arrive out of ApplySeq order. On one
+//     object, an event that carries a row a member pass wrote reports the
+//     pass's ApplySeq, which can exceed the write's ModifyResult.ApplySeq and
+//     equal the pass event's own; a pass event sent after a newer write keeps
+//     the pass's ApplySeq while it carries the newer row. Compare ApplySeq
+//     with snapshot and refill watermarks only, never to deduplicate events
+//     or to match own writes.
 //   - Transport retries of $inc / $addToSet / $pull are not idempotent unless
 //     deduplicated by the caller.
 type SubscriptionEvent struct {
@@ -155,7 +164,8 @@ type SubscriptionEvent struct {
 // without re-materialising the whole record. Ops is empty on resync/delete
 // events (which carry no VersionId, though derived collection-pass updates
 // with empty VersionId still populate Ops), and for a record of a change the
-// engine could not read: Doc is then the state to take as a whole.
+// engine could not read: Doc is then the state to take as a whole. Ops can
+// omit modifiedAt / modifiedBy that Doc carries; take those two from Doc.
 type SubRecord struct {
 	Id  string
 	Doc *anyenc.Value

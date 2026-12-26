@@ -702,7 +702,7 @@ type ModifyResult struct {
 - `Modify` returns once any-sync has committed the change locally, online or not.
 - `RecordIds[i]` is the resolved id. Empty ids become `base58(xxh3-64(ChangeId))`, with `:<index>` from the second empty id on (§3.3). Type and property creates read their id from `RecordIds[0]`.
 - `Rejections` lists what didn't apply. The change still committed, without the records refused for want of their record (§3.3).
-- `Delete` writes sticky tombstones for `RecordIds`, including ids with no local record.
+- `Delete` writes sticky tombstones for `RecordIds`, including ids with no local record unless the handler refuses that delete (§3.3).
 - `ScopeLocal` writes device-local fields on existing records without a DAG change (§9.1).
 
 ### 12.1 Property-scope Writes

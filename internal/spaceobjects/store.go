@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1469,11 +1470,8 @@ func (s *Store) DataVersion(dataset string) (string, error) {
 	return v, nil
 }
 
-// DataVersionFor resolves the DataVersion stamp for any known dataset:
-// the static map for built-ins / config-registered datasets, and for
-// runtime datasets the owning type's latest shortId encoded as a
-// `typeId:shortId` pair — so peers gate the data change against the
-// writer's schema state (empty when the type has no shortId rows yet).
+// DataVersionFor resolves the DataVersion of a local-scope write, which
+// no peer receives.
 func (s *Store) DataVersionFor(ctx context.Context, dataset string) (string, error) {
 	if v, ok := s.dataVersions[dataset]; ok {
 		return v, nil
@@ -1490,6 +1488,130 @@ func (s *Store) DataVersionFor(ctx context.Context, dataset string) (string, err
 		return "", nil
 	}
 	return types.EncodeDataVersion([]types.DataVersionPair{{TypeId: ds.TypeId, ShortId: latest}}), nil
+}
+
+// DataVersionForChange resolves the DataVersion a synced change
+// carries: a pair for every definition a peer must hold to apply it as
+// this replica does. A shortId is unordered, so the latest one says
+// nothing about a definition another device added concurrently; each
+// definition written is named on its own.
+//
+//   - objects: per owner written, its latest shortId and the shortId of
+//     the change that created each property written. extraOwners adds
+//     the latest of owners the change names without writing under them.
+//   - runtime dataset: the dataset's shortIds (CompiledDataset.ShortIds),
+//     the declaring type's latest, and those of every field written.
+//   - any other dataset: its static DataVersion.
+func (s *Store) DataVersionForChange(ctx context.Context, ch *crdt.Change, extraOwners ...string) (string, error) {
+	if ch.Dataset == properties.Dataset {
+		return s.objectsDataVersion(ctx, ch, extraOwners)
+	}
+	if v, ok := s.dataVersions[ch.Dataset]; ok {
+		return v, nil
+	}
+	ds, ok := s.catalog.lookup(ch.Dataset)
+	if !ok {
+		return "", fmt.Errorf("%w: %q", ErrUnknownDataset, ch.Dataset)
+	}
+	latest, err := s.reg.LatestShortId(ctx, ds.TypeId)
+	if err != nil {
+		return "", err
+	}
+	pairs := make([]types.DataVersionPair, 0, 1+len(ds.ShortIds))
+	pairs = append(pairs, types.DataVersionPair{TypeId: ds.TypeId, ShortId: latest})
+	for _, id := range ds.ShortIds {
+		pairs = append(pairs, types.DataVersionPair{TypeId: ds.TypeId, ShortId: id})
+	}
+	if len(ds.FieldShortIds) > 0 {
+		var seen []string
+		for i := range ch.Records {
+			eachWrittenPath(ch.Records[i].Ops, func(field, _ string, _ *anyenc.Value) {
+				if slices.Contains(seen, field) {
+					return
+				}
+				seen = append(seen, field)
+				for _, id := range ds.FieldShortIds[field] {
+					pairs = append(pairs, types.DataVersionPair{TypeId: ds.TypeId, ShortId: id})
+				}
+			})
+		}
+	}
+	return types.EncodeDataVersion(pairs), nil
+}
+
+func (s *Store) objectsDataVersion(ctx context.Context, ch *crdt.Change, extraOwners []string) (string, error) {
+	type ownerProps struct {
+		id    string
+		props []string
+	}
+	owners := make([]ownerProps, 0, len(extraOwners)+1)
+	add := func(owner, prop string) {
+		i := slices.IndexFunc(owners, func(o ownerProps) bool { return o.id == owner })
+		if i < 0 {
+			i = len(owners)
+			owners = append(owners, ownerProps{id: owner})
+		}
+		if prop != "" && !slices.Contains(owners[i].props, prop) {
+			owners[i].props = append(owners[i].props, prop)
+		}
+	}
+	for _, owner := range extraOwners {
+		add(owner, "")
+	}
+	for i := range ch.Records {
+		eachWrittenPath(ch.Records[i].Ops, func(owner, prop string, whole *anyenc.Value) {
+			add(owner, prop)
+			if whole == nil {
+				return
+			}
+			// A whole namespace written as one object names a
+			// property per key.
+			if obj, err := whole.Object(); err == nil {
+				obj.Visit(func(k []byte, _ *anyenc.Value) { add(owner, string(k)) })
+			}
+		})
+	}
+	var pairs []types.DataVersionPair
+	for _, o := range owners {
+		ids, err := s.reg.WriteShortIds(ctx, o.id, o.props)
+		if err != nil {
+			return "", err
+		}
+		for _, id := range ids {
+			pairs = append(pairs, types.DataVersionPair{TypeId: o.id, ShortId: id})
+		}
+	}
+	return types.EncodeDataVersion(pairs), nil
+}
+
+// eachWrittenPath calls fn with the first two segments of every path
+// ops write: an op's own path, or a dotted key of a multi-field $set /
+// $unset payload. For a one-segment path second is "" and whole is the
+// value written there.
+func eachWrittenPath(ops []crdt.Op, fn func(first, second string, whole *anyenc.Value)) {
+	for i := range ops {
+		op := &ops[i]
+		switch {
+		case len(op.Path) >= 2:
+			fn(op.Path[0], op.Path[1], nil)
+		case len(op.Path) == 1:
+			fn(op.Path[0], "", op.Payload)
+		case op.Payload != nil && (op.Type == crdt.OpSet || op.Type == crdt.OpUnset):
+			obj, err := op.Payload.Object()
+			if err != nil {
+				continue
+			}
+			obj.Visit(func(k []byte, v *anyenc.Value) {
+				first, rest, dotted := strings.Cut(string(k), ".")
+				if !dotted {
+					fn(first, "", v)
+					return
+				}
+				second, _, _ := strings.Cut(rest, ".")
+				fn(first, second, nil)
+			})
+		}
+	}
 }
 
 // RuntimeDataset resolves a runtime dataset's compiled declaration by

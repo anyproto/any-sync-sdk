@@ -177,26 +177,22 @@ func (p *propertiesAPI) setSynced(ctx context.Context, objectId, typeId string, 
 		return space.ModifyResult{}, err
 	}
 
-	// DataVersion: the latest shortId for this typeId. Empty when the
-	// type has had no important changes (e.g. type with no
-	// properties yet) — the gate skips empty DataVersion writes.
-	dataVersion, err := dataVersionForType(ctx, p.parent.store.Registry(), typeId)
-	if err != nil {
+	change := crdt.Change{
+		Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{
+			Id:     objectId,
+			Upsert: true,
+			Ops:    ops,
+		}},
+	}
+	if change.DataVersion, err = p.parent.store.DataVersionForChange(ctx, &change); err != nil {
 		return space.ModifyResult{}, err
 	}
 	obj, err := p.parent.store.Get(ctx, objectId)
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
-	res, err := obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: dataVersion,
-		Records: []crdt.RecordChange{{
-			Id:     objectId,
-			Upsert: true,
-			Ops:    ops,
-		}},
-	})
+	res, err := obj.LocalWrite(ctx, change)
 	if err != nil {
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}
@@ -353,27 +349,6 @@ func validateRoutedPatch(typeId string, patch map[string]any, props []types.Prop
 		}
 	}
 	return nil
-}
-
-// dataVersionForType encodes a single-type DataVersion using the
-// registry's latest shortId. Empty registry / empty result yields
-// the legacy hardcoded handler version, which the gate treats as
-// "no schema constraint" and lets through.
-//
-// Used by the writer paths (Properties.Set synced route,
-// Objects.Create bootstrap) for the per-space `objects` dataset.
-func dataVersionForType(ctx context.Context, reg *types.LiveRegistry, typeId string) (string, error) {
-	if reg == nil || typeId == "" {
-		return "", nil
-	}
-	shortId, err := reg.LatestShortId(ctx, typeId)
-	if err != nil {
-		return "", fmt.Errorf("dataVersionForType: %w", err)
-	}
-	if shortId == "" {
-		return "", nil
-	}
-	return types.EncodeDataVersion([]types.DataVersionPair{{TypeId: typeId, ShortId: shortId}}), nil
 }
 
 // membershipWrite issues one membership op on the object's row —

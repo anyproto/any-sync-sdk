@@ -1150,31 +1150,24 @@ func (b *bundlesAPI) stampRoot(ctx context.Context, rootId string, req space.Ens
 		return nil
 	}
 
-	// The DataVersion pins the owners' schema state only when seeded
-	// values ride along, as a create with initial values would;
-	// membership and metadata alone stamp no constraint, so a peer
-	// behind on the definitions applies them rather than parking the
-	// root typeless.
-	dataVersion := ""
-	if seeded {
-		owners := make([]string, 0, 1+len(want.Collections))
-		if want.Type != "" {
-			owners = append(owners, want.Type)
-		}
-		owners = append(owners, want.Collections...)
-		if dataVersion, err = dataVersionForOwners(ctx, b.parent.store.Registry(), owners); err != nil {
-			return err
-		}
-	}
-	res, err := b.parent.localWriteRetry(ctx, obj, rootId, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: dataVersion,
+	change := crdt.Change{
+		Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{
 			Id:     rootId,
 			Upsert: true,
 			Ops:    ops,
 		}},
-	})
+	}
+	// The DataVersion names definitions only when seeded values ride
+	// along; membership and metadata alone stamp no constraint, so a
+	// peer behind on the definitions applies them rather than parking
+	// the root typeless.
+	if seeded {
+		if change.DataVersion, err = b.parent.store.DataVersionForChange(ctx, &change); err != nil {
+			return err
+		}
+	}
+	res, err := b.parent.localWriteRetry(ctx, obj, rootId, change)
 	if err != nil {
 		return wrapSlotErr(err)
 	}

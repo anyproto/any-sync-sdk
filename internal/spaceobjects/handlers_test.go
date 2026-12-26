@@ -5,10 +5,13 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync-sdk/handler"
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/properties"
 )
 
 // stubHandler is the minimal Handler used to exercise registration
@@ -249,6 +252,35 @@ func TestStore_DataVersion_External(t *testing.T) {
 	// Unknown dataset still errors.
 	_, err = store.DataVersion("nope")
 	assert.True(t, errors.Is(err, ErrUnknownDataset))
+}
+
+// A registered dataset keeps its label on every change, a change to the
+// objects row that writes under registered owners names nothing, and an
+// unknown dataset is refused.
+func TestStore_DataVersionForChange_Registered(t *testing.T) {
+	ctx := context.Background()
+	extTypes := []handler.Type{
+		{Id: "movie", Datasets: []handler.Dataset{
+			{Name: "scenes", DataVersion: "scenes-v3", Handler: stubHandler{}},
+		}},
+	}
+	require.NoError(t, ValidateExternalTypes(extTypes))
+	store := NewStore(StoreConfig{SpaceId: "spaceA", ExtTypes: extTypes})
+	a := &anyenc.Arena{}
+	set := func(path ...string) []crdt.RecordChange {
+		return []crdt.RecordChange{{Id: "r1", Ops: []crdt.Op{{Type: crdt.OpSet, Path: path, Payload: a.NewString("x")}}}}
+	}
+
+	v, err := store.DataVersionForChange(ctx, &crdt.Change{Dataset: "scenes", Records: set("title")}, "movie")
+	require.NoError(t, err)
+	assert.Equal(t, "scenes-v3", v)
+
+	v, err = store.DataVersionForChange(ctx, &crdt.Change{Dataset: properties.Dataset, Records: set("movie", "rating")}, "movie", "any")
+	require.NoError(t, err)
+	assert.Empty(t, v)
+
+	_, err = store.DataVersionForChange(ctx, &crdt.Change{Dataset: "nope", Records: set("title")})
+	assert.ErrorIs(t, err, ErrUnknownDataset)
 }
 
 func TestStore_DatasetOwner(t *testing.T) {

@@ -61,13 +61,13 @@ type CompiledDataset struct {
 	// FieldShortIds maps a field key to the shortIds of the changes
 	// that created its live records. Records datasets only.
 	FieldShortIds map[string][]string
-	// Indexes are the dataset's declared indexes in creation order,
-	// invalid ones included (flagged). Records datasets only.
-	Indexes []CompiledIndex
 	// Schema is the compiled declaration the generic schema handler
 	// enforces. Empty for a module-served dataset — the module owns the
 	// schema.
 	Schema schema.Dataset
+	// Indexes are the dataset's declared indexes in creation order,
+	// invalid ones included (flagged). Records datasets only.
+	Indexes []CompiledIndex
 	// Canonical is the head's stored marker: the dataset is its
 	// module's canonical collection instead of a namespaced one.
 	Canonical bool
@@ -368,7 +368,8 @@ func CompileDatasetDefs(ctx context.Context, db anystore.DB, typeId string, modu
 type shortIdRows struct {
 	// byVersion maps a row's `_ver.id` to its shortId. A definition
 	// record carries the `_ver.id` of the row its creating change
-	// projected, unless a refused upsert lowered it.
+	// projected, unless an upsert that projected no shortIds row
+	// lowered it.
 	byVersion map[string]string
 	// removals are the shortIds of dataset-definition removals.
 	removals []string
@@ -401,8 +402,11 @@ func readShortIdRows(ctx context.Context, db anystore.DB, typeId string) (rows s
 }
 
 func sortedUnique(ids []string) []string {
-	if len(ids) == 0 {
+	switch len(ids) {
+	case 0:
 		return nil
+	case 1:
+		return ids
 	}
 	slices.Sort(ids)
 	return slices.Compact(ids)
@@ -671,6 +675,7 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 	// Fields: attach to any live head of their group, dedup per group key.
 	fieldWinners := make(map[string]map[string]*fieldRec, len(groups)) // dataset key → field key → winner
 	fieldCreated := make(map[string]map[string][]string, len(groups))  // dataset key → field key → creation of every record
+	fieldStamped := make(map[string]map[string]bool, len(groups))      // dataset key → field key → a record declares a stamp
 	for _, f := range fields {
 		h, ok := headById[f.headId]
 		if !ok {
@@ -681,8 +686,12 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 			byKey = make(map[string]*fieldRec)
 			fieldWinners[h.key] = byKey
 			fieldCreated[h.key] = make(map[string][]string)
+			fieldStamped[h.key] = make(map[string]bool)
 		}
 		fieldCreated[h.key][f.field.Id] = append(fieldCreated[h.key][f.field.Id], f.created)
+		if f.field.Stamp != schema.StampNone {
+			fieldStamped[h.key][f.field.Id] = true
+		}
 		if w, dup := byKey[f.field.Id]; !dup || f.created < w.created {
 			byKey[f.field.Id] = f
 		}
@@ -803,7 +812,8 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 
 		// A peer that lacks one of the concurrent heads, or one of the
 		// removals, folds another declaration.
-		shortIds := slices.Clone(rows.removals)
+		shortIds := make([]string, 0, len(rows.removals)+len(hs))
+		shortIds = append(shortIds, rows.removals...)
 		for _, h := range hs {
 			shortIds = rows.appendCreated(shortIds, h.created)
 		}
@@ -841,7 +851,7 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 				}
 			}
 			compiled.FieldDefIds = fieldIds
-			if len(ds.Fields) > 0 {
+			if len(ds.Fields) > 0 && len(rows.byVersion) > 0 {
 				compiled.FieldShortIds = make(map[string][]string, len(ds.Fields))
 			}
 			for _, f := range ds.Fields {
@@ -854,8 +864,10 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 				}
 				compiled.FieldShortIds[f.Id] = ids
 				// A stamp is derived on a write that does not name
-				// its field.
-				if f.Stamp != schema.StampNone {
+				// its field, also by a peer that holds only a stamped
+				// declaration of a key another declaration wins. An
+				// additive field of a Dynamic dataset stamps nowhere.
+				if fieldStamped[key][f.Id] && !(ds.Dynamic && f.Additive) {
 					shortIds = append(shortIds, ids...)
 				}
 			}

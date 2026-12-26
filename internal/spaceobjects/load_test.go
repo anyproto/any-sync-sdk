@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -952,71 +956,240 @@ func TestLoad_RebuildLeavesTheParkedChangesOfOtherObjects(t *testing.T) {
 	assert.Len(t, countDetached(t, env.ctx, s.st), 1)
 }
 
-// A rebuild left in flight by a build that recorded no baseline classifies
-// nothing. A change that arrives once that rebuild has finished, before
-// its load returns, is a live change and is tracked.
-func TestLoad_ChangeAfterARebuildWithoutBaselineIsTracked(t *testing.T) {
-	untracked := func(version int, probe *ltProbe) []handler.Type {
-		types := ltTypes(version, probe)
-		types[0].Datasets[0].ReadTracking = nil
-		return types
+// builtTrees keeps the trees a store's loads built, by id.
+type builtTrees struct {
+	mu    sync.Mutex
+	trees map[string]objecttree.ObjectTree
+}
+
+func (b *builtTrees) of(id string) objecttree.ObjectTree {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.trees[id]
+}
+
+// watchedTreeSpace is a space that records the trees it builds.
+type watchedTreeSpace struct {
+	commonspace.Space
+	built *builtTrees
+}
+
+func (s watchedTreeSpace) TreeBuilder() objecttreebuilder.TreeBuilder {
+	return watchedTreeBuilder{TreeBuilder: s.Space.TreeBuilder(), built: s.built}
+}
+
+type watchedTreeBuilder struct {
+	objecttreebuilder.TreeBuilder
+	built *builtTrees
+}
+
+func (b watchedTreeBuilder) BuildTree(ctx context.Context, id string, opts objecttreebuilder.BuildTreeOpts) (objecttree.ObjectTree, error) {
+	tree, err := b.TreeBuilder.BuildTree(ctx, id, opts)
+	if err == nil {
+		b.built.mu.Lock()
+		b.built.trees[id] = tree
+		b.built.mu.Unlock()
 	}
+	return tree, err
+}
+
+// ltLate is an object the reader holds with read history, and one change
+// another device wrote on top of it that the reader has not received.
+type ltLate struct {
+	r        *loadEnv
+	objectId string
+	// before is the reader's unread entries; live is the late change.
+	before  []string
+	live    string
+	payload treestorage.TreeStorageCreatePayload
+}
+
+func newLTLate(t *testing.T) *ltLate {
+	t.Helper()
 	w, r := newLoadEnv(t, "w"), newLoadEnv(t, "r")
+	l := &ltLate{r: r}
 	s := r.open(t, "sdk", 1)
-	objectId, _ := s.createWithHistory(3)
-	seeded, before := s.readState(objectId)
+	l.objectId, _ = s.createWithHistory(3)
+	seeded, before := s.readState(l.objectId)
 	require.True(t, seeded)
-	base := r.treePayload(t, objectId)
+	l.before = before
+	base := r.treePayload(t, l.objectId)
 	s.close()
 	writer := w.open(t, "sdk", 1)
 	obj, err := writer.st.PutTreeFromPayload(w.ctx, base)
 	require.NoError(t, err)
 	w.deliver(t, obj, base)
-	live := writer.write(obj, "live", "late")
-	payload := w.treePayload(t, objectId)
+	l.live = writer.write(obj, "live", "late")
+	l.payload = w.treePayload(t, l.objectId)
+	return l
+}
 
-	s = r.openTypes(t, "sdk", untracked(2, r.probe))
-	s.cut(objectId, 2)
+// cutWithoutBaseline leaves the reader a rebuild in flight that a build
+// without read tracking started.
+func (l *ltLate) cutWithoutBaseline(t *testing.T) {
+	t.Helper()
+	types := ltTypes(2, l.r.probe)
+	types[0].Datasets[0].ReadTracking = nil
+	s := l.r.openTypes(t, "sdk", types)
+	s.cut(l.objectId, 2)
 	s.close()
+}
 
-	s = r.open(t, "sdk", 2)
-	var fired atomic.Bool
-	delivered := make(chan error, 1)
-	applied := func() bool {
-		coll, err := s.db.OpenCollection(r.ctx, objectId+"_"+ltDataset)
-		if err != nil {
-			return false
-		}
-		_, err = coll.FindId(r.ctx, "live")
-		return err == nil
+// deliver adds the late change to tree as sync does.
+func (l *ltLate) deliver(tree objecttree.ObjectTree) error {
+	_, err := tree.AddRawChanges(l.r.ctx, objecttree.RawChangesPayload{NewHeads: l.payload.Heads, RawChanges: l.payload.Changes})
+	return err
+}
+
+// applied reports whether the late change's row is committed.
+func (l *ltLate) applied(s *loadSession) bool {
+	coll, err := s.db.OpenCollection(l.r.ctx, l.objectId+"_"+ltDataset)
+	if err != nil {
+		return false
 	}
+	_, err = coll.FindId(l.r.ctx, "live")
+	return err == nil
+}
+
+// requireTracked checks that the reader applied the late change and holds
+// it unread next to the entries it had.
+func (l *ltLate) requireTracked(t *testing.T, s *loadSession) {
+	t.Helper()
+	require.True(t, l.applied(s), "the late change is applied")
+	_, unread := s.readState(l.objectId)
+	assert.ElementsMatch(t, append(slices.Clone(l.before), l.live), unread)
+}
+
+// A rebuild left in flight by a build that recorded no baseline classifies
+// nothing. A change that arrives once that rebuild has finished, before
+// its load returns, is a live change and is tracked.
+func TestLoad_ChangeAfterARebuildWithoutBaselineIsTracked(t *testing.T) {
+	l := newLTLate(t)
+	l.cutWithoutBaseline(t)
+
+	s := l.r.open(t, "sdk", 2)
+	var fired atomic.Bool
+	var deliverErr error
+	done, seen := make(chan struct{}), make(chan bool, 1)
 	none := func(func(string, *anyenc.Value)) error { return nil }
 	sub, err := s.st.engine.Subscribe(subscribe.SubConfig{
-		Scope: subscribe.Scope{ObjectId: objectId, Dataset: ltDataset},
+		Scope: subscribe.Scope{ObjectId: l.objectId, Dataset: ltDataset},
 		// The engine re-reads the object's windows at the end of the load.
 		Refill: func(source any) (subscribe.RefillRead, error) {
 			obj, _ := source.(*object.Object)
-			if ls := s.st.loadOf(objectId); obj != nil && ls != nil && ls.flags.Load()&loadFlagRebuilding == 0 && fired.CompareAndSwap(false, true) {
+			if ls := s.st.loadOf(l.objectId); obj != nil && ls != nil && ls.flags.Load()&loadFlagRebuilding == 0 && fired.CompareAndSwap(false, true) {
 				go func() {
+					defer close(done)
 					tree := obj.Tree()
 					tree.Lock()
 					defer tree.Unlock()
-					_, err := tree.AddRawChanges(r.ctx, objecttree.RawChangesPayload{NewHeads: payload.Heads, RawChanges: payload.Changes})
-					delivered <- err
+					deliverErr = l.deliver(tree)
 				}()
 				// The apply commits, then waits for the engine this read holds.
-				require.Eventually(t, applied, 10*time.Second, time.Millisecond)
+				deadline := time.Now().Add(10 * time.Second)
+				for !l.applied(s) && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				seen <- l.applied(s)
 			}
 			return subscribe.RefillRead{Rows: none, Close: func() {}}, nil
 		},
 	}, none)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sub.Close() })
-	s.get(objectId)
+	t.Cleanup(func() {
+		if fired.Load() {
+			<-done
+		}
+	})
+	s.get(l.objectId)
 	require.True(t, fired.Load())
-	require.NoError(t, <-delivered)
-	_, unread := s.readState(objectId)
-	assert.ElementsMatch(t, append(before, live), unread)
+	require.True(t, <-seen, "the change applies while the load's tail runs")
+	<-done
+	require.NoError(t, deliverErr)
+	l.requireTracked(t, s)
+}
+
+// The final stamp of a rebuild is written under the tree lock: a change
+// cannot apply between the replay and the stamp, where a rebuild without
+// a baseline would leave it untracked for good.
+func TestLoad_ChangeCannotApplyDuringTheFinalStampOfARebuild(t *testing.T) {
+	l := newLTLate(t)
+	l.cutWithoutBaseline(t)
+
+	s := l.r.open(t, "sdk", 2)
+	built := &builtTrees{trees: map[string]objecttree.ObjectTree{}}
+	s.st.cs = watchedTreeSpace{Space: s.st.cs, built: built}
+	p := &wipeProbeDB{DB: s.st.db}
+	s.st.db = p
+	replayed := func() bool {
+		coll, err := s.db.OpenCollection(l.r.ctx, l.objectId+"_"+ltDataset)
+		if err != nil {
+			return false
+		}
+		_, err = coll.FindId(l.r.ctx, ltRecords[2])
+		return err == nil
+	}
+	var fired atomic.Bool
+	var deliverErr error
+	// The first write after the replay that finds the tree lock free.
+	p.onWrite(func() {
+		tree := built.of(l.objectId)
+		if tree == nil || fired.Load() || !replayed() || !tree.TryLock() {
+			return
+		}
+		defer tree.Unlock()
+		fired.Store(true)
+		deliverErr = l.deliver(tree)
+	})
+	obj := s.get(l.objectId)
+	p.onWrite(nil)
+	if !fired.Load() {
+		l.r.deliver(t, obj, l.payload)
+	}
+	require.NoError(t, deliverErr)
+	l.requireTracked(t, s)
+}
+
+// A change that arrives while a rebuild rewinds and wipes waits for the
+// tree lock, is left to the replay and is tracked as the rebuild's
+// baseline says.
+func TestLoad_ChangeDuringTheWipeOfARebuildIsReplayed(t *testing.T) {
+	l := newLTLate(t)
+
+	s := l.r.open(t, "sdk", 2)
+	built := &builtTrees{trees: map[string]objecttree.ObjectTree{}}
+	s.st.cs = watchedTreeSpace{Space: s.st.cs, built: built}
+	p := &wipeProbeDB{DB: s.st.db}
+	s.st.db = p
+	var fired atomic.Bool
+	var deliverErr error
+	done := make(chan struct{})
+	// The rewind is the first write of the load.
+	p.onWrite(func() {
+		tree := built.of(l.objectId)
+		if tree == nil || !fired.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer close(done)
+			tree.Lock()
+			defer tree.Unlock()
+			deliverErr = l.deliver(tree)
+		}()
+	})
+	t.Cleanup(func() {
+		if fired.Load() {
+			<-done
+		}
+	})
+	s.get(l.objectId)
+	require.True(t, fired.Load())
+	<-done
+	require.NoError(t, deliverErr)
+	// A change stored after the replay is applied by the next Get.
+	s.get(l.objectId)
+	l.requireTracked(t, s)
 }
 
 // A purge of an object whose rebuild was cut removes what the rewind recorded.

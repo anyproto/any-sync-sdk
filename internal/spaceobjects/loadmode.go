@@ -71,6 +71,15 @@ func (ls *loadState) trackFromBaseline(b *crdt.ReindexBaseline) {
 	ls.clearFlags(loadFlagSkipReadTrack)
 }
 
+// rebuildDone ends the rebuild's modes: a change applied from here on is
+// live. A load that seeds the read state keeps its own mode.
+func (ls *loadState) rebuildDone() {
+	ls.clearFlags(loadFlagRebuilding)
+	if ls.flags.Load()&loadFlagSeedPending == 0 {
+		ls.clearFlags(loadFlagSkipReadTrack)
+	}
+}
+
 func (ls *loadState) noteUnread(dataset, version string, recordIds []string) {
 	if ls.unread == nil {
 		return

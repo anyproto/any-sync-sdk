@@ -156,7 +156,16 @@ func (s *Store) reindexFinish(ctx context.Context, obj *object.Object, ctrl *crd
 			return crdt.RemoveRebuildingDefinition(txCtx, metaColl, s.spaceId, ctrl.ObjectId())
 		}
 	}
-	if err := ctrl.PersistVersionsWith(ctx, deferred, unlist); err != nil {
+	// The stamp and the end of the rebuild's modes are one step for a
+	// change that arrives meanwhile: it waits for the tree lock.
+	tree := obj.Tree()
+	tree.Lock()
+	err := ctrl.PersistVersionsWith(ctx, deferred, unlist)
+	if ls := s.loadOf(ctrl.ObjectId()); err == nil && ls != nil {
+		ls.rebuildDone()
+	}
+	tree.Unlock()
+	if err != nil {
 		if s.gaps != nil {
 			s.gaps.Set(ctrl.ObjectId(), true)
 		}

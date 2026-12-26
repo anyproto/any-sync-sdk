@@ -222,7 +222,12 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	var reindexLeaves []localLeaf
 	if needWipe {
 		ls.addFlags(loadFlagRebuilding)
-		if reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale); err != nil {
+		// The tree lock keeps a change that arrives now out of the wipe.
+		tree := obj.Tree()
+		tree.Lock()
+		reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale)
+		tree.Unlock()
+		if err != nil {
 			return nil, err
 		}
 	} else if resume {
@@ -243,11 +248,6 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		if err := s.reindexFinish(ctx, obj, ctrl, reindexLeaves); err != nil {
 			return nil, err
 		}
-		ls.clearFlags(loadFlagRebuilding)
-		if !seedPending {
-			// A change that arrives before the load returns is live.
-			ls.clearFlags(loadFlagSkipReadTrack)
-		}
 		if s.gaps != nil && !obj.HasApplyGap() {
 			s.gaps.Set(objectId, false)
 		}
@@ -258,12 +258,15 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		s.restoreDeferredIfPresent(ctx, obj, objectId)
 	}
 	closeOnErr = false
-	// A live change can apply from here on: it holds the tree lock.
-	tree := obj.Tree()
-	tree.Lock()
-	applied := ctrl.MaxAddSeq() > 0
-	tree.Unlock()
-	if firstRestore && applied && !s.hasLoadFlag(objectId, loadFlagMarkedStale) {
+	markStale := firstRestore && !s.hasLoadFlag(objectId, loadFlagMarkedStale)
+	if markStale {
+		// A live change can apply from here on: it holds the tree lock.
+		tree := obj.Tree()
+		tree.Lock()
+		markStale = ctrl.MaxAddSeq() > 0
+		tree.Unlock()
+	}
+	if markStale {
 		if ix, ixErr := s.HistoryIndex(ctx); ixErr == nil {
 			if mErr := ix.MarkStale(ctx, objectId); mErr != nil {
 				storeLog.Warn("history: mark stale failed", zap.String("objectId", objectId), zap.Error(mErr))

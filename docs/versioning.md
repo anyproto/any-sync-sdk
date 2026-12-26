@@ -236,13 +236,20 @@ Object load (spaceobjects/reindex.go, spaceobjects/lifecycle.go::loadObject):
      change still ahead of this build re-records its `_meta.uv` mark)
   8. Restore the captured local values via LocalSet; stamp the current
      handler versions, clear the in-flight state and the baseline, and
-     unlist a definition object in one WriteTx (PersistVersionsWith)
+     unlist a definition object in one WriteTx (PersistVersionsWith),
+     under the tree lock
   9. Thaw a definition object: the registry reads its collections again,
      the catalog recompiles the type, the drainer replays what parked
 
 A load that finds the in-flight mark with versions already current skips
 4–6 and runs 7–8 from the persisted watermark.
 ```
+
+Steps 4–6 and the stamp of step 8 hold the tree lock, and a live change
+that reaches the object while its rebuild is pending is not applied by
+`Update`: it marks an apply gap, which the catch-up after the load
+replays as a live change. No change is applied between the replay and the
+stamp, so none escapes read tracking.
 
 ## Runtime dataset schemas
 

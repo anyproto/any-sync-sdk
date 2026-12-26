@@ -185,16 +185,18 @@ func (p *propertiesAPI) setSynced(ctx context.Context, objectId, typeId string, 
 			Ops:    ops,
 		}},
 	}
-	if change.DataVersion, err = p.parent.store.DataVersionForChange(ctx, &change); err != nil {
-		return space.ModifyResult{}, err
-	}
+	// Stamped once the object is loaded: a type that carries its own
+	// values applies its definitions in that load.
 	obj, err := p.parent.store.Get(ctx, objectId)
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
-	res, err := obj.LocalWrite(ctx, change)
+	if change.DataVersion, err = p.parent.store.DataVersionForChange(ctx, &change); err != nil {
+		return space.ModifyResult{}, err
+	}
+	res, err := p.parent.localWriteRetry(ctx, obj, objectId, change)
 	if err != nil {
-		return space.ModifyResult{}, wrapSlotErr(err)
+		return space.ModifyResult{}, err
 	}
 	return p.parent.modifyResult(ctx, res), nil
 }

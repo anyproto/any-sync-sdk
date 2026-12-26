@@ -672,18 +672,7 @@ func (s *Store) restoreLocalLeavesWith(ctx context.Context, obj *object.Object, 
 			retryable = append(retryable, allDatasetLeaves[dataset]...)
 			continue
 		}
-		dataVersion, err := s.DataVersionFor(ctx, dataset)
-		if err != nil {
-			retryable = append(retryable, allDatasetLeaves[dataset]...)
-			storeLog.Warn("reindex: resolve data version",
-				zap.String("objectId", obj.Id()), zap.String("dataset", dataset), zap.Error(err))
-			continue
-		}
-		res, err := localSet(ctx, crdt.Change{
-			Dataset:     dataset,
-			DataVersion: dataVersion,
-			Records:     records,
-		})
+		res, err := localSet(ctx, crdt.Change{Dataset: dataset, Records: records})
 		if err != nil {
 			retryable = append(retryable, allDatasetLeaves[dataset]...)
 			storeLog.Warn("reindex: restore local values",

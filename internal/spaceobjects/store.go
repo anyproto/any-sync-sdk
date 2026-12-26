@@ -1470,26 +1470,6 @@ func (s *Store) DataVersion(dataset string) (string, error) {
 	return v, nil
 }
 
-// DataVersionFor resolves the DataVersion of a local-scope write, which
-// no peer receives.
-func (s *Store) DataVersionFor(ctx context.Context, dataset string) (string, error) {
-	if v, ok := s.dataVersions[dataset]; ok {
-		return v, nil
-	}
-	ds, ok := s.catalog.lookup(dataset)
-	if !ok {
-		return "", fmt.Errorf("%w: %q", ErrUnknownDataset, dataset)
-	}
-	latest, err := s.reg.LatestShortId(ctx, ds.TypeId)
-	if err != nil {
-		return "", err
-	}
-	if latest == "" {
-		return "", nil
-	}
-	return types.EncodeDataVersion([]types.DataVersionPair{{TypeId: ds.TypeId, ShortId: latest}}), nil
-}
-
 // DataVersionForChange resolves the DataVersion a synced change
 // carries: a pair for every definition a peer must hold to apply it as
 // this replica does. A shortId is unordered, so the latest one says
@@ -1523,7 +1503,8 @@ func (s *Store) DataVersionForChange(ctx context.Context, ch *crdt.Change, extra
 		pairs = append(pairs, types.DataVersionPair{TypeId: ds.TypeId, ShortId: id})
 	}
 	if len(ds.FieldShortIds) > 0 {
-		var seen []string
+		var seenBuf [8]string
+		seen := seenBuf[:0]
 		for i := range ch.Records {
 			eachWrittenPath(ch.Records[i].Ops, func(field, _ string, _ *anyenc.Value) {
 				if slices.Contains(seen, field) {
@@ -1546,6 +1527,9 @@ func (s *Store) objectsDataVersion(ctx context.Context, ch *crdt.Change, extraOw
 	}
 	owners := make([]ownerProps, 0, len(extraOwners)+1)
 	add := func(owner, prop string) {
+		if owner == "" {
+			return
+		}
 		i := slices.IndexFunc(owners, func(o ownerProps) bool { return o.id == owner })
 		if i < 0 {
 			i = len(owners)
@@ -1571,7 +1555,7 @@ func (s *Store) objectsDataVersion(ctx context.Context, ch *crdt.Change, extraOw
 			}
 		})
 	}
-	var pairs []types.DataVersionPair
+	pairs := make([]types.DataVersionPair, 0, 2*len(owners))
 	for _, o := range owners {
 		ids, err := s.reg.WriteShortIds(ctx, o.id, o.props)
 		if err != nil {
@@ -1582,36 +1566,6 @@ func (s *Store) objectsDataVersion(ctx context.Context, ch *crdt.Change, extraOw
 		}
 	}
 	return types.EncodeDataVersion(pairs), nil
-}
-
-// eachWrittenPath calls fn with the first two segments of every path
-// ops write: an op's own path, or a dotted key of a multi-field $set /
-// $unset payload. For a one-segment path second is "" and whole is the
-// value written there.
-func eachWrittenPath(ops []crdt.Op, fn func(first, second string, whole *anyenc.Value)) {
-	for i := range ops {
-		op := &ops[i]
-		switch {
-		case len(op.Path) >= 2:
-			fn(op.Path[0], op.Path[1], nil)
-		case len(op.Path) == 1:
-			fn(op.Path[0], "", op.Payload)
-		case op.Payload != nil && (op.Type == crdt.OpSet || op.Type == crdt.OpUnset):
-			obj, err := op.Payload.Object()
-			if err != nil {
-				continue
-			}
-			obj.Visit(func(k []byte, v *anyenc.Value) {
-				first, rest, dotted := strings.Cut(string(k), ".")
-				if !dotted {
-					fn(first, "", v)
-					return
-				}
-				second, _, _ := strings.Cut(rest, ".")
-				fn(first, second, nil)
-			})
-		}
-	}
 }
 
 // RuntimeDataset resolves a runtime dataset's compiled declaration by
@@ -1673,6 +1627,19 @@ func (s *Store) EnsureDatasetRegistered(ctx context.Context, objectId, dataset s
 		return
 	}
 	s.Drop(objectId)
+}
+
+// GetCurrent is Get for a write to dataset. An object's controller is
+// built before its load replays the tree, so a load that applies a
+// definition of the dataset leaves it out of date: such an object is
+// loaded again, once.
+func (s *Store) GetCurrent(ctx context.Context, objectId, dataset string) (*object.Object, error) {
+	obj, err := s.Get(ctx, objectId)
+	if err != nil || obj.Controller() == nil || s.registrationCurrent(obj.Controller(), dataset) {
+		return obj, err
+	}
+	_ = s.cache.RemoveSame(context.Background(), objectId, obj)
+	return s.Get(ctx, objectId)
 }
 
 // DatasetRegistered reports whether the dataset is currently known to
@@ -3382,4 +3349,42 @@ func maxStoredAddSeqQuery(changes anystorev1.Collection, treeId, rootOrderId str
 		queryv1.Key{Path: []string{objecttree.OrderKey}, Filter: queryv1.NewComp(queryv1.CompOpGt, rootOrderId)},
 	}
 	return changes.Find(filter).Sort("-" + objecttree.AddSeqKey).Limit(1)
+}
+
+// eachWrittenPath calls fn with the first two segments of every path
+// ops write: an op's own path, or a dotted key of a multi-field $set /
+// $unset payload. For a one-segment path second is "" and whole is the
+// value a $set writes there.
+func eachWrittenPath(ops []crdt.Op, fn func(first, second string, whole *anyenc.Value)) {
+	for i := range ops {
+		op := &ops[i]
+		set := op.Type == crdt.OpSet
+		switch {
+		case len(op.Path) >= 2:
+			fn(op.Path[0], op.Path[1], nil)
+		case len(op.Path) == 1:
+			fn(op.Path[0], "", setValue(set, op.Payload))
+		case op.Payload != nil && (set || op.Type == crdt.OpUnset):
+			obj, err := op.Payload.Object()
+			if err != nil {
+				continue
+			}
+			obj.Visit(func(k []byte, v *anyenc.Value) {
+				first, rest, dotted := strings.Cut(string(k), ".")
+				if !dotted {
+					fn(first, "", setValue(set, v))
+					return
+				}
+				second, _, _ := strings.Cut(rest, ".")
+				fn(first, second, nil)
+			})
+		}
+	}
+}
+
+func setValue(set bool, v *anyenc.Value) *anyenc.Value {
+	if set {
+		return v
+	}
+	return nil
 }

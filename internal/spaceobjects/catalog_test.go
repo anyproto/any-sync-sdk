@@ -165,8 +165,8 @@ func TestCatalog_BootScanAndBuildRegs(t *testing.T) {
 	}
 	assert.True(t, found, "buildRegs must include the runtime dataset")
 
-	// DataVersionFor stamps the owning type's latest shortId.
-	dv, err := store.DataVersionFor(ctx, coll)
+	// A write names the owning type's latest shortId.
+	dv, err := store.DataVersionForChange(ctx, &crdt.Change{Dataset: coll})
 	require.NoError(t, err)
 	assert.Contains(t, dv, catTypeId+":")
 
@@ -449,7 +449,7 @@ func TestCatalog_ModuleCanonicalAndInstances(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, bh.inst.Canonical)
 	assert.Equal(t, "blocks_shared", bh.inst.Collection)
-	dv, err := store.DataVersionFor(ctx, "blocks_shared")
+	dv, err := store.DataVersionForChange(ctx, &crdt.Change{Dataset: "blocks_shared"})
 	require.NoError(t, err)
 	assert.Equal(t, "blocks-v1", dv)
 

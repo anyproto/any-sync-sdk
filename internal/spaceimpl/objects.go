@@ -432,7 +432,8 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 	if opts.Type != "" || len(opts.Collections) > 0 {
 		ops = append(ops, crdt.Op{Type: crdt.OpSet, Payload: membership})
 	}
-	for _, typeId := range uniqueOwners(opts) {
+	owners := uniqueOwners(opts)
+	for _, typeId := range owners {
 		kv := opts.InitialProperties[typeId]
 		if len(kv) == 0 {
 			continue
@@ -481,7 +482,7 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 	// Every owner the create names is stamped, with or without a value
 	// under it: the type, the collections, the InitialProperties keys.
 	var err error
-	if change.DataVersion, err = o.parent.store.DataVersionForChange(ctx, &change, uniqueOwners(opts)...); err != nil {
+	if change.DataVersion, err = o.parent.store.DataVersionForChange(ctx, &change, owners...); err != nil {
 		return space.ModifyResult{}, err
 	}
 	obj, err := o.parent.store.Get(ctx, objectId)

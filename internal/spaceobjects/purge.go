@@ -731,7 +731,9 @@ func (s *Store) dropObjectCollectionsNamed(ctx context.Context, objectId string,
 		if i <= 0 || name[:i] != objectId {
 			continue
 		}
-		s.dropCollectionByName(ctx, name)
+		if err := s.dropCollectionByName(ctx, name); err != nil {
+			storeLog.Warn("purge", zap.Error(err))
+		}
 	}
 }
 
@@ -746,26 +748,25 @@ func (s *Store) dropObjectCollectionsNamed(ctx context.Context, objectId string,
 // reopen resolves from the catalog: a live handle to drop, or a bare
 // ErrCollectionNotFound meaning the concurrent path already reclaimed
 // it (the goal state, not worth a warn).
-func (s *Store) dropCollectionByName(ctx context.Context, name string) {
+func (s *Store) dropCollectionByName(ctx context.Context, name string) error {
 	for attempt := 0; ; attempt++ {
 		coll, err := s.db.OpenCollection(ctx, name)
 		if err != nil {
-			if !errors.Is(err, anystore.ErrCollectionNotFound) {
-				storeLog.Warn("purge: open collection", zap.String("coll", name), zap.Error(err))
+			if errors.Is(err, anystore.ErrCollectionNotFound) {
+				return nil
 			}
-			return
+			return fmt.Errorf("open collection %s: %w", name, err)
 		}
 		err = coll.Drop(ctx)
 		if err == nil {
-			return
+			return nil
 		}
 		if errors.Is(err, anystore.ErrCollectionClosed) && attempt == 0 {
 			continue // reopen resolves: still on disk → drop; gone → silent
 		}
 		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return // already reclaimed by the concurrent deletion path
+			return nil // already reclaimed by the concurrent deletion path
 		}
-		storeLog.Warn("purge: drop collection", zap.String("coll", name), zap.Error(err))
-		return
+		return fmt.Errorf("drop collection %s: %w", name, err)
 	}
 }

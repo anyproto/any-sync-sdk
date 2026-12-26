@@ -580,7 +580,9 @@ func (s *Store) dropObjectCollectionsForReindex(ctx context.Context, objectId st
 	prefix := objectId + "_"
 	// The schema gate reads shortIds. Dropped first, a change that arrives
 	// during the wipe parks instead of losing its values.
-	s.dropCollectionByName(ctx, prefix+typetype.ShortIdsDataset)
+	if err := s.dropCollectionByName(ctx, prefix+typetype.ShortIdsDataset); err != nil {
+		return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
+	}
 	var preserved []string
 	for _, name := range names {
 		if !strings.HasPrefix(name, prefix) {
@@ -594,7 +596,9 @@ func (s *Store) dropObjectCollectionsForReindex(ctx context.Context, objectId st
 			preserved = append(preserved, ds)
 			continue
 		}
-		s.dropCollectionByName(ctx, name)
+		if err := s.dropCollectionByName(ctx, name); err != nil {
+			return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
+		}
 	}
 	return preserved, nil
 }

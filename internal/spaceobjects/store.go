@@ -2989,7 +2989,6 @@ func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectio
 						return nil, false, nErr
 					}
 					rowSeq = seq
-					s.raiseMemberPassMaxSeq(seq)
 					v.Set(crdt.ApplySeqField, a.NewNumberInt(int(seq)))
 				}
 				if captureDocs && s.engine.MayMatch(properties.Dataset, mid) {
@@ -3045,6 +3044,11 @@ func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectio
 		if len(updated) == 0 && !metaTouched {
 			_ = tx.Rollback()
 			continue
+		}
+		if len(updated) > 0 {
+			// Raised ahead of the commit: an event built once the rows are
+			// visible finds the mark above them.
+			s.raiseMemberPassMaxSeq(updated[len(updated)-1].seq)
 		}
 		if cErr := tx.Commit(); cErr != nil {
 			storeLog.Warn("collections: commit member refinalize failed", zap.Error(cErr))

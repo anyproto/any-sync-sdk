@@ -256,7 +256,9 @@ func (s *Store) afterApplyFor() object.AfterApply {
 					})
 				}
 			} else if res == nil {
-				s.flushObjectStampsDataset(ctx, obj, ch)
+				if len(ch.Records) > 0 {
+					s.flushObjectStampsDataset(ctx, obj, ch)
+				}
 				scope := subscribe.EventScope{Dataset: ch.Dataset, ObjectId: ch.ObjectId}
 				s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
 					rowIds, postValue := s.postValueFor(ctx, obj, ch, ids)
@@ -433,6 +435,22 @@ type stampEvent struct {
 	stamp      crdt.ObjectStamp
 }
 
+// postDocRead names one event's row: captured at commit, stored under rowId.
+// batchSeq is Object.BatchApplySeq of the event's apply unit.
+type postDocRead struct {
+	ctrl     *crdt.Controller
+	captured *anyenc.Value
+	dataset  string
+	rowId    string
+	batchSeq uint64
+}
+
+type resolvedRow struct {
+	row  *anyenc.Value
+	err  error
+	done bool
+}
+
 // dispatchObjectStamps emits shared-row stamps immediately on single writes, or coalesces them during replay batches.
 func (s *Store) dispatchObjectStamps(ctx context.Context, d stampDispatch) {
 	if len(d.stamps) == 0 || d.ctrl == nil {
@@ -589,130 +607,101 @@ func (s *Store) flushObjectStamps(ctx context.Context, ctrl *crdt.Controller, so
 
 func (s *Store) emitCoalescedStampEntries(ctx context.Context, b coalescedStampBatch) {
 	epoch := s.eventStoreEpoch(ctx)
-	for _, entry := range b.entries {
-		entry := entry
-		st := entry.stamp
+	for i := range b.entries {
+		entry := &b.entries[i]
+		st := &entry.stamp
 		scope := subscribe.EventScope{Dataset: st.Dataset, ObjectId: b.objectId}
 		s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
-			// Ahead of a change of another apply unit, with a member pass since
-			// the stamp, neither row fits: the captured one may lack the pass's
-			// write, the stored one holds the change ahead. No event is sent,
-			// and the change's own event reports the row.
+			// Ahead of a change of another apply unit a stamp is sent only with a
+			// captured row no member pass can have written after: storage holds
+			// the change ahead, and a captured row lacks a later pass's write.
+			// Otherwise no event is sent and the change's own event reports the
+			// row; its ops carry modifiedAt and modifiedBy only when the change
+			// stamps the row itself.
 			otherUnit := b.aheadOfChange && (b.batchSeq == 0 || entry.batchSeq != b.batchSeq)
-			if otherUnit && entry.applySeq < s.memberPassMaxSeq.Load() {
+			if otherUnit && (st.PostDoc == nil || s.memberPassMayFollow(st.Dataset, entry.applySeq)) {
 				return subscribe.Event{}, nil
 			}
 			row := st.PostDoc
 			var err error
 			switch {
 			case row == nil:
-				row, err = b.ctrl.Lookup(ctx, st.Dataset, st.RowId)
+				row, err = lookupLiveStored(ctx, b.ctrl, st.Dataset, st.RowId)
 			case otherUnit:
-				// No pass since the stamp by the mark read above: the captured
-				// row goes out as is. A second read could see a later pass.
+				// The mark was read once, above: a second read could see a later pass.
 			default:
 				row, err = s.resolvePostDoc(ctx, postDocRead{
-					ctrl: b.ctrl, captured: row, dataset: st.Dataset, rowId: st.RowId, batchSeq: b.batchSeq,
+					ctrl: b.ctrl, captured: row, dataset: st.Dataset, rowId: st.RowId, batchSeq: entry.batchSeq,
 				})
 			}
-			if err != nil {
-				pv := func(int) (*anyenc.Value, error) { return nil, err }
-				return s.buildObjectStampEvent(stampEvent{
-					source:     b.source,
-					spaceId:    s.spaceId,
-					objectId:   b.objectId,
-					versionId:  entry.versionId,
-					applySeq:   entry.applySeq,
-					storeEpoch: epoch,
-					stamp:      st,
-				}, pv), pv
-			}
-			if row == nil {
+			if row == nil && err == nil {
 				return subscribe.Event{}, nil
 			}
-			ops := make([]crdt.Op, 0, len(st.Ops))
-			for _, op := range st.Ops {
-				if len(op.Path) == 0 {
-					continue
-				}
-				if val := row.Get(op.Path...); val != nil {
-					ops = append(ops, crdt.Op{Type: crdt.OpSet, Path: op.Path, Payload: val})
-				} else {
-					ops = append(ops, crdt.Op{Type: crdt.OpUnset, Path: op.Path})
-				}
+			ev := stampEvent{
+				source:     b.source,
+				spaceId:    s.spaceId,
+				objectId:   b.objectId,
+				versionId:  entry.versionId,
+				applySeq:   entry.applySeq,
+				storeEpoch: epoch,
+				stamp:      *st,
 			}
-			if len(ops) == 0 {
-				return subscribe.Event{}, nil
+			if err == nil {
+				ev.stamp.Ops = stampOps(st.Ops, row)
+				if len(ev.stamp.Ops) == 0 {
+					return subscribe.Event{}, nil
+				}
+				ev.applySeq = carriedSeq(entry.applySeq, entry.batchSeq, row)
 			}
 			pv := func(i int) (*anyenc.Value, error) {
 				if i != 0 {
 					return nil, nil
 				}
-				return row, nil
+				return row, err
 			}
-			return s.buildObjectStampEvent(stampEvent{
-				source:     b.source,
-				spaceId:    s.spaceId,
-				objectId:   b.objectId,
-				versionId:  entry.versionId,
-				applySeq:   carriedSeq(entry.applySeq, b.batchSeq, row),
-				storeEpoch: epoch,
-				stamp:      crdt.ObjectStamp{Dataset: st.Dataset, RowId: st.RowId, Ops: ops},
-			}, pv), pv
+			return s.buildObjectStampEvent(ev, pv), pv
 		})
 	}
+}
+
+// memberPassMayFollow reports whether a collection member pass may have
+// written the dataset's row of an object after seq.
+func (s *Store) memberPassMayFollow(dataset string, seq uint64) bool {
+	return dataset == properties.Dataset && (s.applySeqs == nil || seq == 0 || seq < s.memberPassMaxSeq.Load())
 }
 
 // emitObjectStamp feeds the subscription engine one synthetic update carrying ev.stamp when scope matches.
 func (s *Store) emitObjectStamp(ctx context.Context, ctrl *crdt.Controller, ev stampEvent) {
-	if ev.stamp.PostDoc != nil {
-		scope := subscribe.EventScope{Dataset: ev.stamp.Dataset, ObjectId: ev.objectId}
-		s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
-			row, err := s.resolvePostDoc(ctx, postDocRead{
-				ctrl:     ctrl,
-				captured: ev.stamp.PostDoc,
-				dataset:  ev.stamp.Dataset,
-				rowId:    ev.stamp.RowId,
-				batchSeq: ev.batchSeq,
-			})
-			if row == nil && err == nil {
-				return subscribe.Event{}, nil
-			}
-			postValue := func(i int) (*anyenc.Value, error) {
-				if i != 0 {
-					return nil, nil
-				}
-				return row, err
-			}
-			ev.applySeq = carriedSeq(ev.applySeq, ev.batchSeq, row)
-			return s.buildObjectStampEvent(ev, postValue), postValue
-		})
-		return
-	}
-	var (
-		cached    *anyenc.Value
-		cachedErr error
-		loaded    bool
-	)
-	s.emitObjectStampWith(ev, func(i int) (*anyenc.Value, error) {
-		if i != 0 {
-			return nil, nil
-		}
-		if !loaded {
-			cached, cachedErr = ctrl.Lookup(ctx, ev.stamp.Dataset, ev.stamp.RowId)
-			loaded = true
-		}
-		return cached, cachedErr
-	})
-}
-
-func (s *Store) emitObjectStampWith(ev stampEvent, postValue subscribe.PostValueFn) {
 	scope := subscribe.EventScope{Dataset: ev.stamp.Dataset, ObjectId: ev.objectId}
 	s.engine.OnApplyLazy(scope, func() (subscribe.Event, subscribe.PostValueFn) {
-		if row, err := postValue(0); err == nil {
-			ev.applySeq = carriedSeq(ev.applySeq, ev.batchSeq, row)
+		captured := ev.stamp.PostDoc
+		var (
+			row *anyenc.Value
+			err error
+		)
+		if captured == nil {
+			row, err = lookupLiveStored(ctx, ctrl, ev.stamp.Dataset, ev.stamp.RowId)
+		} else {
+			row, err = s.resolvePostDoc(ctx, postDocRead{
+				ctrl: ctrl, captured: captured, dataset: ev.stamp.Dataset, rowId: ev.stamp.RowId, batchSeq: ev.batchSeq,
+			})
 		}
-		return s.buildObjectStampEvent(ev, postValue), postValue
+		if row == nil && err == nil {
+			return subscribe.Event{}, nil
+		}
+		out := ev
+		if err == nil && row != captured {
+			// The row sent is not the one the stamp's ops were taken from.
+			out.stamp.Ops = stampOps(expandStampOps(nil, ev.stamp.Ops), row)
+			out.applySeq = carriedSeq(ev.applySeq, ev.batchSeq, row)
+		}
+		pv := func(i int) (*anyenc.Value, error) {
+			if i != 0 {
+				return nil, nil
+			}
+			return row, err
+		}
+		return s.buildObjectStampEvent(out, pv), pv
 	})
 }
 
@@ -751,16 +740,6 @@ func (s *Store) afterReplayFor() object.AfterReplay {
 // object has no controller to read rows from.
 var errNoController = errors.New("spaceobjects: no controller for the post-apply read")
 
-// postDocRead names one event's row: captured at commit, stored under
-// rowId. batchSeq is the event's Object.BatchApplySeq.
-type postDocRead struct {
-	ctrl     *crdt.Controller
-	captured *anyenc.Value
-	dataset  string
-	rowId    string
-	batchSeq uint64
-}
-
 // resolvePostDoc returns the row an event carries: the captured one, or
 // the stored one when a collection member pass wrote the row after it.
 // (nil, nil) is a row that is gone. Runs under the engine's lock.
@@ -774,8 +753,9 @@ func (s *Store) resolvePostDoc(ctx context.Context, r postDocRead) (*anyenc.Valu
 	if ordered && seen >= s.memberPassMaxSeq.Load() {
 		return r.captured, nil
 	}
-	stored, err := r.ctrl.LookupStored(ctx, r.dataset, r.rowId)
-	if err != nil || stored == nil || stored.Get(crdt.DeletedAtField) != nil {
+	// The controller holds the objects collection: the read opens nothing under the engine's lock.
+	stored, err := lookupLiveStored(ctx, r.ctrl, r.dataset, r.rowId)
+	if err != nil || stored == nil {
 		return nil, err
 	}
 	if ordered && uint64(stored.GetInt(crdt.ApplySeqField)) <= seen {
@@ -784,29 +764,10 @@ func (s *Store) resolvePostDoc(ctx context.Context, r postDocRead) (*anyenc.Valu
 	return stored, nil
 }
 
-// carriedSeq is the apply sequence an event reports for the row it carries: the
-// row's own when that is above both seq, the event's, and batchSeq, the highest
-// of the chunk being notified; seq otherwise.
-func carriedSeq(seq, batchSeq uint64, row *anyenc.Value) uint64 {
-	if row == nil {
-		return seq
-	}
-	if rowSeq := uint64(row.GetInt(crdt.ApplySeqField)); rowSeq > max(seq, batchSeq) {
-		return rowSeq
-	}
-	return seq
-}
-
-type resolvedRow struct {
-	row  *anyenc.Value
-	err  error
-	done bool
-}
-
 // appliedPostValueFor reads each record's row once: the event's ops and every subscriber see the same row.
 func (s *Store) appliedPostValueFor(ctx context.Context, obj *object.Object, ch *crdt.Change, records []crdt.AppliedRecord) subscribe.PostValueFn {
 	if obj == nil || obj.Controller() == nil {
-		return func(int) (*anyenc.Value, error) { return nil, errNoController }
+		return noController
 	}
 	ctrl := obj.Controller()
 	batchSeq := obj.BatchApplySeq()
@@ -839,13 +800,11 @@ func (s *Store) appliedPostValueFor(ctx context.Context, obj *object.Object, ch 
 				ctrl: ctrl, captured: ar.PostDoc, dataset: ch.Dataset, rowId: ar.Id, batchSeq: batchSeq,
 			})
 		} else {
-			m.row, m.err = ctrl.LookupStored(ctx, ch.Dataset, ar.Id)
+			m.row, m.err = lookupLiveStored(ctx, ctrl, ch.Dataset, ar.Id)
 		}
 		if m.err != nil && !logged {
 			logged = true
-			storeLog.Warn("post-apply row read failed; live windows settle from storage or close",
-				zap.String("objectId", ch.ObjectId), zap.String("dataset", ch.Dataset),
-				zap.String("rowId", ar.Id), zap.Error(m.err))
+			logPostValueReadFailed(ch, ar.Id, m.err)
 		}
 		return m.row, m.err
 	}
@@ -874,7 +833,7 @@ func (s *Store) postValueFor(ctx context.Context, obj *object.Object, ch *crdt.C
 		// Nothing to read rows from: every record of the change is
 		// unreadable, and each window in scope settles from storage
 		// or closes.
-		return ids, func(int) (*anyenc.Value, error) { return nil, errNoController }
+		return ids, noController
 	}
 	ctrl := obj.Controller()
 	rowIds := ids
@@ -893,14 +852,12 @@ func (s *Store) postValueFor(ctx context.Context, obj *object.Object, ch *crdt.C
 		if rowId == "" {
 			return nil, nil
 		}
-		v, err := ctrl.LookupStored(ctx, ch.Dataset, rowId)
+		v, err := lookupLiveStored(ctx, ctrl, ch.Dataset, rowId)
 		if err != nil && !logged {
 			// One line per change: the event builder and every sub
 			// in scope read the same row.
 			logged = true
-			storeLog.Warn("post-apply row read failed; live windows settle from storage or close",
-				zap.String("objectId", ch.ObjectId), zap.String("dataset", ch.Dataset),
-				zap.String("rowId", rowId), zap.Error(err))
+			logPostValueReadFailed(ch, rowId, err)
 		}
 		return v, err
 	}
@@ -1433,4 +1390,52 @@ func hasCreationMarker(derived []crdt.Op) bool {
 		return op.Type == crdt.OpSet && len(op.Path) == 2 &&
 			op.Path[0] == crdt.VersionsKey && op.Path[1] == crdt.IdField
 	})
+}
+
+func noController(int) (*anyenc.Value, error) { return nil, errNoController }
+
+// lookupLiveStored reads the row stored under storeId for an event: (nil, nil)
+// when it is absent or a tombstone.
+func lookupLiveStored(ctx context.Context, ctrl *crdt.Controller, dataset, storeId string) (*anyenc.Value, error) {
+	v, err := ctrl.LookupStored(ctx, dataset, storeId)
+	if err != nil || v == nil || v.Get(crdt.DeletedAtField) != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func logPostValueReadFailed(ch *crdt.Change, rowId string, err error) {
+	storeLog.Warn("post-apply row read failed; live windows settle from storage or close",
+		zap.String("objectId", ch.ObjectId), zap.String("dataset", ch.Dataset),
+		zap.String("rowId", rowId), zap.Error(err))
+}
+
+// stampOps projects the paths of a stamp's ops from row: the value a path
+// holds, or its removal.
+func stampOps(ops []crdt.Op, row *anyenc.Value) []crdt.Op {
+	out := make([]crdt.Op, 0, len(ops))
+	for _, op := range ops {
+		if len(op.Path) == 0 {
+			continue
+		}
+		if val := row.Get(op.Path...); val != nil {
+			out = append(out, crdt.Op{Type: crdt.OpSet, Path: op.Path, Payload: val})
+		} else {
+			out = append(out, crdt.Op{Type: crdt.OpUnset, Path: op.Path})
+		}
+	}
+	return out
+}
+
+// carriedSeq is the apply sequence an event reports for the row it carries: the
+// row's own when the row was written after the event's apply unit, seq
+// otherwise. batchSeq is the unit's highest sequence in a chunk, 0 outside one.
+func carriedSeq(seq, batchSeq uint64, row *anyenc.Value) uint64 {
+	if row == nil || seq == 0 {
+		return seq
+	}
+	if rowSeq := uint64(row.GetInt(crdt.ApplySeqField)); rowSeq > max(seq, batchSeq) {
+		return rowSeq
+	}
+	return seq
 }

@@ -1,14 +1,17 @@
 package spaceobjects
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,12 +42,20 @@ var rowEventsUnderP = query.Key{
 	Filter: query.NewComp(query.CompOpEq, "P"),
 }
 
-// rowEventsDB reports the FindId calls on the collections a store opens and its commits.
+// rowEventsDB reports the FindId calls on the collections a store opens and its
+// commits, and fails the reads and updates a test picks.
 type rowEventsDB struct {
 	anystore.DB
 	onFind      atomic.Pointer[func()]
 	onCommit    atomic.Pointer[func()]
 	onCommitted atomic.Pointer[func()]
+	// onOuterCommit runs like onCommit, for a transaction that is not nested in another.
+	onOuterCommit atomic.Pointer[func()]
+	// failFind and failUpdate give the error of a FindId or an UpdateId of id, nil to let it through.
+	failFind   atomic.Pointer[func(id string) error]
+	failUpdate atomic.Pointer[func(id string) error]
+	// open counts the write transactions in progress: the outer one and those nested in it.
+	open atomic.Int32
 }
 
 func (d *rowEventsDB) Collection(ctx context.Context, name string, opts ...anystore.CollectionOptions) (anystore.Collection, error) {
@@ -68,12 +79,13 @@ func (d *rowEventsDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rowEventsTx{WriteTx: tx, d: d}, nil
+	return &rowEventsTx{WriteTx: tx, d: d, outer: d.open.Add(1) == 1}, nil
 }
 
 type rowEventsTx struct {
 	anystore.WriteTx
-	d *rowEventsDB
+	d     *rowEventsDB
+	outer bool
 }
 
 // Commit runs onCommit while the transaction is still open and onCommitted once it is not.
@@ -81,11 +93,20 @@ func (t *rowEventsTx) Commit() error {
 	if h := t.d.onCommit.Load(); h != nil {
 		(*h)()
 	}
+	if h := t.d.onOuterCommit.Load(); h != nil && t.outer {
+		(*h)()
+	}
 	err := t.WriteTx.Commit()
+	t.d.open.Add(-1)
 	if h := t.d.onCommitted.Load(); h != nil {
 		(*h)()
 	}
 	return err
+}
+
+func (t *rowEventsTx) Rollback() error {
+	t.d.open.Add(-1)
+	return t.WriteTx.Rollback()
 }
 
 type rowEventsColl struct {
@@ -97,7 +118,74 @@ func (c *rowEventsColl) FindId(ctx context.Context, id any) (anystore.Doc, error
 	if h := c.d.onFind.Load(); h != nil {
 		(*h)()
 	}
+	if h := c.d.failFind.Load(); h != nil {
+		if err := (*h)(fmt.Sprint(id)); err != nil {
+			return nil, err
+		}
+	}
 	return c.Collection.FindId(ctx, id)
+}
+
+func (c *rowEventsColl) UpdateId(ctx context.Context, id any, mod query.Modifier) (anystore.ModifyResult, error) {
+	if h := c.d.failUpdate.Load(); h != nil {
+		if err := (*h)(fmt.Sprint(id)); err != nil {
+			return anystore.ModifyResult{}, err
+		}
+	}
+	return c.Collection.UpdateId(ctx, id, mod)
+}
+
+// rowEventsApplied is one notified change of M and its apply sequence.
+type rowEventsApplied struct {
+	changeId string
+	seq      uint64
+}
+
+// rowEventsSnapshot is what a subscriber starts from: the ids it holds and the
+// committed apply sequence they were read at.
+type rowEventsSnapshot struct {
+	seq  uint64
+	held map[string]bool
+}
+
+// rowEventsPass is a member pass that stops ahead of its commit and again ahead
+// of its dispatch. A test that ends early releases it.
+type rowEventsPass struct {
+	t                                     *testing.T
+	atCommit, commit, committed, dispatch chan struct{}
+	released, done                        chan struct{}
+	release                               func()
+}
+
+// step resumes the pass when resume is set and waits for its next stop.
+func (p *rowEventsPass) step(resume, reached chan struct{}) {
+	p.t.Helper()
+	if resume != nil {
+		select {
+		case resume <- struct{}{}:
+		case <-p.done:
+			require.FailNow(p.t, "the pass ended ahead of its stop")
+		}
+	}
+	select {
+	case <-reached:
+	case <-p.done:
+		require.FailNow(p.t, "the pass ended ahead of its stop")
+	}
+}
+
+// commitNow lets the pass commit and returns once it stops ahead of its dispatch.
+func (p *rowEventsPass) commitNow() {
+	p.t.Helper()
+	p.step(p.commit, p.committed)
+}
+
+func (p *rowEventsPass) finish() {
+	select {
+	case p.dispatch <- struct{}{}:
+	case <-p.done:
+	}
+	<-p.done
 }
 
 // rowEventsEnv is a store on scripted trees: collections P and C, and M filed in C.
@@ -118,13 +206,12 @@ type rowEventsEnv struct {
 	applied []rowEventsApplied
 }
 
-// rowEventsApplied is one notified change of M and its apply sequence.
-type rowEventsApplied struct {
-	changeId string
-	seq      uint64
+func newRowEventsEnv(t *testing.T) *rowEventsEnv {
+	return buildRowEventsEnv(t, true)
 }
 
-func newRowEventsEnv(t *testing.T) *rowEventsEnv {
+// buildRowEventsEnv makes the store allocate apply sequences only when sequenced is set.
+func buildRowEventsEnv(t *testing.T, sequenced bool) *rowEventsEnv {
 	e := &rowEventsEnv{t: t, ctx: context.Background(), sp: newScriptSpace(), db: &rowEventsDB{}, seqs: map[string]uint64{}}
 	raw, err := anystore.Open(e.ctx, filepath.Join(t.TempDir(), "rows.db"), nil)
 	require.NoError(t, err)
@@ -136,7 +223,11 @@ func newRowEventsEnv(t *testing.T) *rowEventsEnv {
 			{Id: "text", Schema: schema.Leaf(schema.KindString), MutableBy: schema.MutableByAnyone},
 		}},
 	}}}}})
-	require.NoError(t, e.st.EnsureApplySeq(e.ctx))
+	if sequenced {
+		require.NoError(t, e.st.EnsureApplySeq(e.ctx))
+	} else {
+		e.st.applySeqs = nil
+	}
 	_ = e.st.cache.Close(e.ctx)
 	e.st.cache = stubCache(e.load)
 	t.Cleanup(func() { _ = e.st.Close() })
@@ -218,6 +309,18 @@ func (e *rowEventsEnv) beforeNotification(n int, f func()) {
 	e.between = arm
 }
 
+// beforeChunkCommit runs f once, inside the commit of the next chunk of changes,
+// while its transaction is open.
+func (e *rowEventsEnv) beforeChunkCommit(f func()) {
+	hook := func() {
+		if cpCalledFrom("RunBatch") {
+			e.db.onOuterCommit.Store(nil)
+			f()
+		}
+	}
+	e.db.onOuterCommit.Store(&hook)
+}
+
 // stageBatch stores notes record writes and one objects write per description as
 // M's next changes, and returns the call that delivers them as one replay.
 func (e *rowEventsEnv) stageBatch(notes int, descriptions ...string) (deliver func() error) {
@@ -234,6 +337,72 @@ func (e *rowEventsEnv) stageBatch(notes int, descriptions ...string) (deliver fu
 func (e *rowEventsEnv) direct(ch crdt.Change) crdt.Change {
 	ch.SpaceId, ch.ObjectId, ch.VersionId = e.st.spaceId, "M", crdt.VersionId(e.nextOrder())
 	return ch
+}
+
+// applyDirect returns the call that applies ch to M outside a replay.
+func (e *rowEventsEnv) applyDirect(ch crdt.Change) func() error {
+	e.t.Helper()
+	ch = e.direct(ch)
+	obj, err := e.st.Get(e.ctx, "M")
+	require.NoError(e.t, err)
+	return func() error { return obj.ApplyDecoded(e.ctx, ch) }
+}
+
+// claimedBatch returns the call that applies changes to M as one batch outside a replay.
+func (e *rowEventsEnv) claimedBatch(changes ...crdt.Change) func() error {
+	e.t.Helper()
+	obj, err := e.st.Get(e.ctx, "M")
+	require.NoError(e.t, err)
+	items := make([]object.ClaimedChange, len(changes))
+	for i, ch := range changes {
+		items[i].Change = e.direct(ch)
+	}
+	return func() error {
+		_, err := obj.ApplyClaimedBatch(e.ctx, items)
+		return err
+	}
+}
+
+// startPass runs pass on its own goroutine and returns once it stops ahead of its commit.
+func (e *rowEventsEnv) startPass(pass func() error) *rowEventsPass {
+	p := &rowEventsPass{
+		t: e.t, atCommit: make(chan struct{}), commit: make(chan struct{}), committed: make(chan struct{}),
+		dispatch: make(chan struct{}), released: make(chan struct{}), done: make(chan struct{}),
+	}
+	p.release = sync.OnceFunc(func() { close(p.released) })
+	stopAt := func(hook *atomic.Pointer[func()], reached, resume chan struct{}) {
+		stop := func() {
+			if !cpCalledFrom("refinalizeCollectionMembersLocked") {
+				return
+			}
+			hook.Store(nil)
+			select {
+			case reached <- struct{}{}:
+			case <-p.released:
+				return
+			}
+			select {
+			case <-resume:
+			case <-p.released:
+			}
+		}
+		hook.Store(&stop)
+	}
+	stopAt(&e.db.onCommit, p.atCommit, p.commit)
+	stopAt(&e.db.onCommitted, p.committed, p.dispatch)
+	go func() {
+		defer close(p.done)
+		assert.NoError(e.t, pass())
+	}()
+	// Runs ahead of the store's close, which waits for the pass.
+	e.t.Cleanup(func() {
+		e.db.onCommit.Store(nil)
+		e.db.onCommitted.Store(nil)
+		p.release()
+		<-p.done
+	})
+	p.step(nil, p.atCommit)
+	return p
 }
 
 func (e *rowEventsEnv) subscribe(scope subscribe.Scope, filter query.Filter) *subscribe.Sub {
@@ -263,27 +432,6 @@ func (e *rowEventsEnv) subscribe(scope subscribe.Scope, filter query.Filter) *su
 	require.NoError(e.t, err)
 	e.t.Cleanup(func() { _ = sub.Close() })
 	return sub
-}
-
-func (e *rowEventsEnv) underP() int {
-	e.t.Helper()
-	n, err := e.coll.Find(rowEventsUnderP).Count(e.ctx)
-	require.NoError(e.t, err)
-	return n
-}
-
-func (e *rowEventsEnv) storedRow(id string) *anyenc.Value {
-	e.t.Helper()
-	doc, err := e.coll.FindId(e.ctx, id)
-	require.NoError(e.t, err)
-	return anyencx.Clone(doc.Value())
-}
-
-// rowEventsSnapshot is what a subscriber starts from: the ids it holds and the
-// committed apply sequence they were read at.
-type rowEventsSnapshot struct {
-	seq  uint64
-	held map[string]bool
 }
 
 // subscribeAt opens a shared window on filter and returns the snapshot it starts from.
@@ -320,7 +468,20 @@ func (e *rowEventsEnv) subscribeAt(filter query.Filter) (sub *subscribe.Sub, sna
 	return sub, snap
 }
 
-// heldNow lists the ids storage holds under filter.
+func (e *rowEventsEnv) underP() int {
+	e.t.Helper()
+	n, err := e.coll.Find(rowEventsUnderP).Count(e.ctx)
+	require.NoError(e.t, err)
+	return n
+}
+
+func (e *rowEventsEnv) storedRow(id string) *anyenc.Value {
+	e.t.Helper()
+	doc, err := e.coll.FindId(e.ctx, id)
+	require.NoError(e.t, err)
+	return anyencx.Clone(doc.Value())
+}
+
 func (e *rowEventsEnv) heldNow(filter query.Filter) map[string]bool {
 	e.t.Helper()
 	held := map[string]bool{}
@@ -335,11 +496,12 @@ func (e *rowEventsEnv) heldNow(filter query.Filter) map[string]bool {
 	return held
 }
 
-// countResolveReads counts the stored-row reads the event path makes for a captured row.
-func (e *rowEventsEnv) countResolveReads() *atomic.Int64 {
+// countEventReads counts the rows read by id while an event of a change is built
+// or delivered. A member pass's own event always reads its row and is not counted.
+func (e *rowEventsEnv) countEventReads() *atomic.Int64 {
 	var n atomic.Int64
 	hook := func() {
-		if cpCalledFrom("resolvePostDoc") {
+		if cpCalledFrom("OnApplyLazy") && !cpCalledFrom("dispatchRefinalizedMembersLocked") {
 			n.Add(1)
 		}
 	}
@@ -348,55 +510,88 @@ func (e *rowEventsEnv) countResolveReads() *atomic.Int64 {
 	return &n
 }
 
-// rowEventsPass is a member pass that stops ahead of its commit and again ahead of its dispatch.
-type rowEventsPass struct {
-	atCommit, commit, committed, dispatch, done chan struct{}
-}
-
-// startPass runs pass on its own goroutine and returns once it stops ahead of its commit.
-func (e *rowEventsEnv) startPass(pass func() error) *rowEventsPass {
-	p := &rowEventsPass{
-		atCommit: make(chan struct{}), commit: make(chan struct{}), committed: make(chan struct{}),
-		dispatch: make(chan struct{}), done: make(chan struct{}),
-	}
-	stopAt := func(hook *atomic.Pointer[func()], reached, resume chan struct{}) {
-		stop := func() {
-			if cpCalledFrom("refinalizeCollectionMembersLocked") {
-				hook.Store(nil)
-				reached <- struct{}{}
-				<-resume
-			}
-		}
-		hook.Store(&stop)
-	}
-	stopAt(&e.db.onCommit, p.atCommit, p.commit)
-	stopAt(&e.db.onCommitted, p.committed, p.dispatch)
-	go func() {
-		defer close(p.done)
-		assert.NoError(e.t, pass())
-	}()
-	<-p.atCommit
-	return p
-}
-
-// commitNow lets the pass commit and returns once it stops ahead of its dispatch.
-func (p *rowEventsPass) commitNow() {
-	p.commit <- struct{}{}
-	<-p.committed
-}
-
-// finish lets the pass dispatch and waits for it.
-func (p *rowEventsPass) finish() {
-	p.dispatch <- struct{}{}
-	<-p.done
-}
-
-// seqOf is the apply sequence of M's notified change changeId.
 func (e *rowEventsEnv) seqOf(changeId string) uint64 {
 	e.t.Helper()
 	i := slices.IndexFunc(e.applied, func(a rowEventsApplied) bool { return a.changeId == changeId })
 	require.GreaterOrEqual(e.t, i, 0, "change %s was notified", changeId)
 	return e.applied[i].seq
+}
+
+// rowEventsMirror is a document kept by applying the ops of M's events.
+type rowEventsMirror struct {
+	a   anyenc.Arena
+	doc *anyenc.Value
+}
+
+func (m *rowEventsMirror) apply(ops []space.EventOp) {
+	for _, op := range ops {
+		if len(op.Path) > 0 {
+			m.put(op.Path, op.Type, op.Payload)
+			continue
+		}
+		fields, _ := op.Payload.Object()
+		fields.Visit(func(k []byte, v *anyenc.Value) {
+			m.put(strings.Split(string(k), "."), op.Type, v)
+		})
+	}
+}
+
+func (m *rowEventsMirror) put(path []string, typ crdt.OpType, v *anyenc.Value) {
+	at := m.doc
+	for _, seg := range path[:len(path)-1] {
+		next := at.Get(seg)
+		if next == nil {
+			if typ == crdt.OpUnset {
+				return
+			}
+			next = m.a.NewObject()
+			at.Set(seg, next)
+		}
+		at = next
+	}
+	if typ == crdt.OpUnset {
+		at.Del(path[len(path)-1])
+		return
+	}
+	at.Set(path[len(path)-1], anyencx.Clone(v))
+}
+
+// rowEventsRemoval is one removal of a row from a window and the event that reported it.
+type rowEventsRemoval struct {
+	changeId string
+	seq      uint64
+	reason   space.RemoveReason
+}
+
+func rowEventsDescribe(changeId, text string) crdt.Change {
+	a := &anyenc.Arena{}
+	return crdt.Change{
+		ChangeId: changeId, Dataset: properties.Dataset, FormatVersion: properties.FormatVersion, Timestamp: 1_700_000_050,
+		Records: []crdt.RecordChange{{Id: "M", Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{anytype.TypeId, "description"}, Payload: a.NewString(text)},
+		}}},
+	}
+}
+
+func rowEventsDelete(changeId string) crdt.Change {
+	return crdt.Change{
+		ChangeId: changeId, Dataset: properties.Dataset, FormatVersion: properties.FormatVersion, Timestamp: 1_700_000_060,
+		Records: []crdt.RecordChange{{Id: "M", Ops: []crdt.Op{{Type: crdt.OpDelete}}}},
+	}
+}
+
+func rowEventsNote(changeId string) crdt.Change {
+	a := &anyenc.Arena{}
+	return crdt.Change{
+		ChangeId: changeId, Dataset: rowEventsNotes, Timestamp: 1_700_000_050,
+		Records: []crdt.RecordChange{{Id: "n1", Upsert: true, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{"text"}, Payload: a.NewString("hi")},
+		}}},
+	}
+}
+
+func rowEventsDescriptionIs(v string) query.Filter {
+	return query.Key{Path: []string{anytype.TypeId, "description"}, Filter: query.NewComp(query.CompOpEq, v)}
 }
 
 // assertNoRowAboveItsEvent checks that no event reports an apply sequence below
@@ -415,27 +610,6 @@ func assertNoRowAboveItsEvent(t *testing.T, events []space.SubscriptionEvent) {
 	}
 }
 
-func rowEventsDescribe(changeId, text string) crdt.Change {
-	a := &anyenc.Arena{}
-	return crdt.Change{
-		ChangeId: changeId, Dataset: properties.Dataset, FormatVersion: properties.FormatVersion, Timestamp: 1_700_000_050,
-		Records: []crdt.RecordChange{{Id: "M", Ops: []crdt.Op{
-			{Type: crdt.OpSet, Path: []string{anytype.TypeId, "description"}, Payload: a.NewString(text)},
-		}}},
-	}
-}
-
-func rowEventsNote(changeId string) crdt.Change {
-	a := &anyenc.Arena{}
-	return crdt.Change{
-		ChangeId: changeId, Dataset: rowEventsNotes, Timestamp: 1_700_000_050,
-		Records: []crdt.RecordChange{{Id: "n1", Upsert: true, Ops: []crdt.Op{
-			{Type: crdt.OpSet, Path: []string{"text"}, Payload: a.NewString("hi")},
-		}}},
-	}
-}
-
-// heldAfter folds a window's events over the ids it held.
 func heldAfter(held map[string]bool, events []space.SubscriptionEvent) map[string]bool {
 	return heldAbove(held, events, 0)
 }
@@ -458,7 +632,6 @@ func heldAbove(held map[string]bool, events []space.SubscriptionEvent, seq uint6
 	return held
 }
 
-// updatedDescriptions lists any.description of every updated row, in event order.
 func updatedDescriptions(events []space.SubscriptionEvent) (out []string) {
 	for _, ev := range events {
 		for _, u := range ev.Updated {
@@ -468,7 +641,6 @@ func updatedDescriptions(events []space.SubscriptionEvent) (out []string) {
 	return out
 }
 
-// removalsOf counts the events that took id out of a window.
 func removalsOf(id string, events []space.SubscriptionEvent) (n int) {
 	for _, ev := range events {
 		for _, r := range ev.Removed {
@@ -478,13 +650,6 @@ func removalsOf(id string, events []space.SubscriptionEvent) (n int) {
 		}
 	}
 	return n
-}
-
-// rowEventsRemoval is one removal of a row from a window and the event that reported it.
-type rowEventsRemoval struct {
-	changeId string
-	seq      uint64
-	reason   space.RemoveReason
 }
 
 func removalsFrom(id string, events []space.SubscriptionEvent) (out []rowEventsRemoval) {
@@ -508,8 +673,32 @@ func stampEvents(events []space.SubscriptionEvent) (n int) {
 	return n
 }
 
-func rowEventsDescriptionIs(v string) query.Filter {
-	return query.Key{Path: []string{anytype.TypeId, "description"}, Filter: query.NewComp(query.CompOpEq, v)}
+// rowEventsFields renders the fields of a row that a change's ops carry: all but the `_` ones.
+func rowEventsFields(doc *anyenc.Value) map[string]string {
+	out := map[string]string{}
+	fields, _ := doc.Object()
+	fields.Visit(func(k []byte, v *anyenc.Value) {
+		if !strings.HasPrefix(string(k), "_") {
+			out[string(k)] = v.String()
+		}
+	})
+	return out
+}
+
+// goroutineBlockedIn reports whether a goroutine waits for a mutex inside fn.
+// buf holds the stacks and grows to fit them.
+func goroutineBlockedIn(fn string, buf *[]byte) bool {
+	n := runtime.Stack(*buf, true)
+	for n == len(*buf) {
+		*buf = make([]byte, 2*len(*buf))
+		n = runtime.Stack(*buf, true)
+	}
+	for _, g := range strings.Split(string((*buf)[:n]), "\n\n") {
+		if strings.Contains(g, fn) && strings.Contains(g, "sync.(*Mutex).Lock") {
+			return true
+		}
+	}
+	return false
 }
 
 // M commits a write, its collection moves under P, and only then M's own
@@ -530,10 +719,7 @@ func TestCollectionRowEvents_LiveWindowKeepsRowReparentedBehindOwnWrite(t *testi
 			return e.stage("M", rowEventsDescribe("M-own", "d"))
 		}},
 		{"record write outside a replay", func(e *rowEventsEnv) func() error {
-			ch := e.direct(rowEventsNote("M-own"))
-			obj, err := e.st.Get(e.ctx, "M")
-			require.NoError(e.t, err)
-			return func() error { return obj.ApplyDecoded(e.ctx, ch) }
+			return e.applyDirect(rowEventsNote("M-own"))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -579,7 +765,7 @@ func TestCollectionRowEvents_OpsMatchDocBehindAReparent(t *testing.T) {
 				continue
 			}
 			for _, op := range u.Ops {
-				if len(op.Path) != 2 || op.Path[0] != collectionsPath[0] || op.Path[1] != collectionsPath[1] {
+				if !slices.Equal(op.Path, collectionsPath) {
 					continue
 				}
 				opsSeen++
@@ -630,6 +816,114 @@ func TestCollectionRowEvents_BatchEventsKeepOwnRowsDuringUnrelatedPass(t *testin
 	assert.Equal(t, want, got)
 }
 
+// A pass of M's own collection commits and dispatches in the middle of the
+// notifications of M's chunk of 64 objects writes, all captured. The events
+// ahead of it keep their own rows; each event behind it reads storage once,
+// carries the pass's row and reports its sequence.
+func TestCollectionRowEvents_ChunkOvertakenByItsCollectionsPass(t *testing.T) {
+	const passAt = 20
+	for _, tc := range []struct {
+		name        string
+		from, to    string
+		collections []string
+	}{
+		{"M joins P", "", "P", []string{"C", "P"}},
+		{"M leaves P", "P", "", []string{"C"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRowEventsEnv(t)
+			if tc.from != "" {
+				e.deliver("C", cpSetParentChange("C", "C-in", tc.from))
+			}
+			every := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
+			underP, snap := e.subscribeAt(rowEventsUnderP)
+			reads := e.countEventReads()
+			descriptions := make([]string, object.ReplayBatchChunk)
+			for i := range descriptions {
+				descriptions[i] = fmt.Sprintf("d%d", i)
+			}
+			own := e.stageBatch(0, descriptions...)
+			pass := e.stage("C", cpSetParentChange("C", "C-move", tc.to))
+			e.beforeNotification(passAt, func() { assert.NoError(t, pass()) })
+			require.NoError(t, own())
+			require.Nil(t, e.between)
+			passSeq := e.st.memberPassMaxSeq.Load()
+			require.Greater(t, passSeq, e.seqOf(fmt.Sprintf("M-describe-%d", object.ReplayBatchChunk-1)), "the pass wrote after the chunk")
+
+			events := every.Events().GetAll()
+			var seqs []uint64
+			changes := 0
+			for _, ev := range events {
+				seqs = append(seqs, ev.ApplySeq)
+				if ev.VersionId == "" {
+					continue
+				}
+				require.Len(t, ev.Updated, 1)
+				doc := ev.Updated[0].Doc
+				if changes < passAt-1 {
+					assert.Equal(t, e.seqOf(ev.ChangeId), ev.ApplySeq, "change %s", ev.ChangeId)
+					assert.Equal(t, descriptions[changes], doc.GetString(anytype.TypeId, "description"))
+				} else {
+					assert.Equal(t, passSeq, ev.ApplySeq, "change %s", ev.ChangeId)
+					assert.Equal(t, passSeq, uint64(doc.GetInt(crdt.ApplySeqField)))
+					assert.Equal(t, tc.collections, cpRowStrings(doc, anytype.TypeId, anytype.FieldCollections))
+				}
+				changes++
+			}
+			assert.Equal(t, object.ReplayBatchChunk, changes)
+			assert.True(t, slices.IsSorted(seqs), "sequences never decrease: %v", seqs)
+			assert.EqualValues(t, object.ReplayBatchChunk-(passAt-1), reads.Load())
+			assertNoRowAboveItsEvent(t, events)
+			require.NoError(t, every.Err())
+
+			events = underP.Events().GetAll()
+			now := e.heldNow(rowEventsUnderP)
+			assert.Equal(t, now, heldAfter(snap.held, events), "every event")
+			assert.Equal(t, now, heldAbove(snap.held, events, snap.seq), "events above the snapshot's sequence")
+			require.NoError(t, underP.Err())
+		})
+	}
+}
+
+// M's chunk of objects writes and a reparent of its collection run concurrently,
+// with nothing ordering them. A window on P's members that opened before both
+// ends on what storage holds, for a consumer that applies every event and for
+// one that applies those above its snapshot's sequence.
+func TestCollectionRowEvents_ConcurrentReparentStress(t *testing.T) {
+	e := newRowEventsEnv(t)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for round := range 60 {
+		sub, snap := e.subscribeAt(rowEventsUnderP)
+		var own func() error
+		for i := range object.ReplayBatchChunk {
+			own = e.stage("M", rowEventsDescribe(fmt.Sprintf("M-%d-%d", round, i), fmt.Sprint(round, i)))
+		}
+		parent := ""
+		if round%2 == 0 {
+			parent = "P"
+		}
+		reparent := e.stage("C", cpSetParentChange("C", fmt.Sprintf("C-%d", round), parent))
+		delay := time.Duration(rng.IntN(3000)) * time.Microsecond
+		var wg sync.WaitGroup
+		wg.Go(func() { assert.NoError(t, own()) })
+		wg.Go(func() {
+			time.Sleep(delay)
+			assert.NoError(t, reparent())
+		})
+		wg.Wait()
+
+		events := sub.Events().GetAll()
+		now := e.heldNow(rowEventsUnderP)
+		require.Equal(t, round%2 == 0, now["M"], "round %d", round)
+		assert.Equal(t, now, heldAfter(snap.held, events), "round %d, every event", round)
+		assert.Equal(t, now, heldAbove(snap.held, events, snap.seq), "round %d, events above the snapshot's sequence", round)
+		// A pass's own event keeps the pass's sequence under a newer row.
+		assertNoRowAboveItsEvent(t, slices.DeleteFunc(events, func(ev space.SubscriptionEvent) bool { return ev.VersionId == "" }))
+		require.NoError(t, sub.Err())
+		require.NoError(t, sub.Close())
+	}
+}
+
 // M is under P. M's change commits, a window on P's members opens, and the pass
 // that takes M out of P commits but dispatches only after M's event. M's event
 // carries the stored row and reports that row's apply sequence. It keeps a
@@ -645,10 +939,7 @@ func TestCollectionRowEvents_EventBehindACommittedPassReportsTheRowSequence(t *t
 		return e.stage("M", rowEventsNote("M-own"))
 	}
 	directNote := func(e *rowEventsEnv) func() error {
-		ch := e.direct(rowEventsNote("M-own"))
-		obj, err := e.st.Get(e.ctx, "M")
-		require.NoError(e.t, err)
-		return func() error { return obj.ApplyDecoded(e.ctx, ch) }
+		return e.applyDirect(rowEventsNote("M-own"))
 	}
 	for _, tc := range []struct {
 		name string
@@ -732,6 +1023,7 @@ func TestCollectionRowEvents_EventOfAChunkKeepsItsSequenceOnTheChunksLastRow(t *
 	var sub *subscribe.Sub
 	e.between = func() { sub = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil) }
 	require.NoError(t, own())
+	require.NotNil(t, sub)
 
 	events := sub.Events().GetAll()
 	require.Equal(t, []string{"b", "b"}, updatedDescriptions(events))
@@ -745,13 +1037,11 @@ func TestCollectionRowEvents_EventOfAChunkKeepsItsSequenceOnTheChunksLastRow(t *
 // own apply sequence.
 func TestCollectionRowEvents_StampOfABatchKeepsItsSequenceOnTheBatchsLastRow(t *testing.T) {
 	e := newRowEventsEnv(t)
-	obj, err := e.st.Get(e.ctx, "M")
-	require.NoError(t, err)
-	items := []object.ClaimedChange{{Change: e.direct(rowEventsNote("M-first"))}, {Change: e.direct(rowEventsNote("M-second"))}}
+	own := e.claimedBatch(rowEventsNote("M-first"), rowEventsNote("M-second"))
 	var sub *subscribe.Sub
 	e.between = func() { sub = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil) }
-	_, err = obj.ApplyClaimedBatch(e.ctx, items)
-	require.NoError(t, err)
+	require.NoError(t, own())
+	require.NotNil(t, sub)
 
 	events := sub.Events().GetAll()
 	require.Len(t, events, 2)
@@ -780,12 +1070,7 @@ func TestCollectionRowEvents_BatchBehindACommittedPassKeepsSequenceOrder(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRowEventsEnv(t)
 			e.deliver("C", cpSetParentChange("C", "C-in", "P"))
-			obj, err := e.st.Get(e.ctx, "M")
-			require.NoError(t, err)
-			items := make([]object.ClaimedChange, len(tc.batch))
-			for i, ch := range tc.batch {
-				items[i].Change = e.direct(ch)
-			}
+			own := e.claimedBatch(tc.batch...)
 			away := e.stage("C", cpSetParentChange("C", "C-out", ""))
 			var (
 				pass  *rowEventsPass
@@ -799,8 +1084,7 @@ func TestCollectionRowEvents_BatchBehindACommittedPassKeepsSequenceOrder(t *test
 				late, snap = e.subscribeAt(rowEventsUnderP)
 				pass.commitNow()
 			}
-			_, err = obj.ApplyClaimedBatch(e.ctx, items)
-			require.NoError(t, err)
+			require.NoError(t, own())
 			require.Nil(t, e.between)
 			pass.finish()
 			passSeq := uint64(e.storedRow("M").GetInt(crdt.ApplySeqField))
@@ -826,42 +1110,125 @@ func TestCollectionRowEvents_BatchBehindACommittedPassKeepsSequenceOrder(t *test
 }
 
 // A window opens once M's first chunk of record writes is committed, so the
-// chunk's stamp has no captured row, and no member pass runs. Flushed ahead of
-// a single objects write, the stamp carries that write's row and reports its
-// apply sequence. Flushed ahead of a chunk of two, it carries the chunk's last
-// row and keeps its own sequence, below both of the chunk's events.
+// chunk's stamp has no captured row, and no member pass runs. Ahead of a change
+// of a later apply unit the stamp is not sent: storage holds that change, and
+// its own event takes M out of the window, under its change id and sequence. A
+// consumer that applies only the events above its snapshot's sequence ends on
+// what storage holds.
 func TestCollectionRowEvents_UncapturedStampAheadOfAnotherUnit(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		descriptions []string
-		// stampSeq names the change whose apply sequence the stamp's event reports.
-		stampSeq string
 	}{
-		{"a single objects write", []string{"a"}, "M-describe-0"},
-		{"a chunk of two objects writes", []string{"a", "b"}, fmt.Sprintf("M-note-%d", object.ReplayBatchChunk-1)},
+		{"a single objects write", []string{"a"}},
+		{"a chunk of two objects writes", []string{"a", "b"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRowEventsEnv(t)
+			e.deliver("M", rowEventsDescribe("M-before", "start"))
 			own := e.stageBatch(object.ReplayBatchChunk, tc.descriptions...)
-			var sub *subscribe.Sub
-			e.between = func() { sub = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil) }
+			var (
+				every, started *subscribe.Sub
+				snap           rowEventsSnapshot
+			)
+			e.between = func() {
+				every = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
+				started, snap = e.subscribeAt(rowEventsDescriptionIs("start"))
+			}
 			require.NoError(t, own())
+			require.NotNil(t, every)
+			require.True(t, snap.held["M"])
+			require.Equal(t, e.seqOf(fmt.Sprintf("M-note-%d", object.ReplayBatchChunk-1)), snap.seq, "the snapshot covers the first chunk")
 
-			events := sub.Events().GetAll()
-			require.Len(t, events, 1+len(tc.descriptions))
-			require.Equal(t, 1, stampEvents(events[:1]), "the stamp goes out first")
-			last := tc.descriptions[len(tc.descriptions)-1]
-			assert.Equal(t, last, updatedDescriptions(events[:1])[0], "the stamp carries the stored row")
-			want := []uint64{e.seqOf(tc.stampSeq)}
+			var want []uint64
 			for i := range tc.descriptions {
 				want = append(want, e.seqOf(fmt.Sprintf("M-describe-%d", i)))
 			}
+			events := every.Events().GetAll()
 			got := make([]uint64, len(events))
 			for i, ev := range events {
 				got[i] = ev.ApplySeq
 			}
-			assert.Equal(t, want, got)
-			assert.True(t, slices.IsSorted(got))
+			assert.Equal(t, want, got, "the changes' own events, in order")
+			assert.Zero(t, stampEvents(events))
+			assertNoRowAboveItsEvent(t, events)
+			require.NoError(t, every.Err())
+
+			events = started.Events().GetAll()
+			assert.Equal(t, []rowEventsRemoval{{changeId: "M-describe-0", seq: want[0], reason: space.RemoveFilteredOut}}, removalsFrom("M", events))
+			now := e.heldNow(rowEventsDescriptionIs("start"))
+			require.False(t, now["M"])
+			assert.Equal(t, now, heldAbove(snap.held, events, snap.seq), "events above the snapshot's sequence")
+			require.NoError(t, started.Err())
+		})
+	}
+}
+
+// A window opens once M's chunk of a record write and two objects writes is
+// committed. The record write's stamp, flushed ahead of the chunk's first
+// objects write, carries the chunk's last row and keeps its own sequence: the
+// row belongs to its own apply unit.
+func TestCollectionRowEvents_UncapturedStampAheadOfItsOwnChunk(t *testing.T) {
+	e := newRowEventsEnv(t)
+	own := e.stageBatch(1, "a", "b")
+	var sub *subscribe.Sub
+	e.between = func() { sub = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil) }
+	require.NoError(t, own())
+	require.NotNil(t, sub)
+
+	events := sub.Events().GetAll()
+	require.Equal(t, []string{"b", "b", "b"}, updatedDescriptions(events))
+	require.Equal(t, 1, stampEvents(events[:1]), "the stamp goes out first")
+	got := make([]uint64, len(events))
+	for i, ev := range events {
+		got[i] = ev.ApplySeq
+	}
+	assert.Equal(t, []uint64{e.seqOf("M-note-0"), e.seqOf("M-describe-0"), e.seqOf("M-describe-1")}, got)
+	require.NoError(t, sub.Err())
+}
+
+// A window opens while the transaction of M's first chunk of record writes is
+// still open: its snapshot lacks the chunk and no row of it is captured. The
+// chunk's stamp is not sent ahead of the next apply unit's objects write, whose
+// own event carries the stored row with the stamp's fields. Its ops carry them
+// only because that write stamps the row itself: one with no valid timestamp
+// reports them in its document alone.
+func TestCollectionRowEvents_UncapturedStampBehindASnapshotInsideItsTransaction(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		timestamp int64
+		inOps     bool
+	}{
+		{"the change ahead stamps the row", 1_700_000_090, true},
+		{"the change ahead does not stamp the row", -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRowEventsEnv(t)
+			before := e.storedRow("M").Get("modifiedAt").String()
+			e.stageBatch(object.ReplayBatchChunk)
+			describe := rowEventsDescribe("M-describe", "a")
+			describe.Timestamp = tc.timestamp
+			own := e.stage("M", describe)
+			var (
+				sub  *subscribe.Sub
+				snap rowEventsSnapshot
+			)
+			e.beforeChunkCommit(func() { sub, snap = e.subscribeAt(nil) })
+			require.NoError(t, own())
+			require.NotNil(t, sub)
+			require.Less(t, snap.seq, e.seqOf("M-note-0"), "the snapshot precedes the chunk")
+
+			var updates []space.SubRecord
+			for _, ev := range sub.Events().GetAll() {
+				require.Equal(t, "M-describe", ev.ChangeId)
+				updates = append(updates, ev.Updated...)
+			}
+			require.Len(t, updates, 1)
+			stored := e.storedRow("M")
+			require.NotEqual(t, before, stored.Get("modifiedAt").String())
+			assert.Equal(t, rowEventsFields(stored), rowEventsFields(updates[0].Doc))
+			inOps := slices.ContainsFunc(updates[0].Ops, func(op space.EventOp) bool { return slices.Equal(op.Path, []string{"modifiedAt"}) })
+			assert.Equal(t, tc.inOps, inOps)
 			require.NoError(t, sub.Err())
 		})
 	}
@@ -927,6 +1294,27 @@ func TestCollectionRowEvents_StampOfEarlierChunkKeepsReparentedRow(t *testing.T)
 			assert.NoError(t, bounded.Err())
 		})
 	}
+}
+
+// In a store that allocates no apply sequences a member pass leaves no mark: a
+// stamp of an earlier chunk is not sent ahead of a change of another apply unit,
+// and that change's own event carries the stored row. No event takes M out of
+// P's windows.
+func TestCollectionRowEvents_PendingStampAheadOfAnotherUnitWithoutSequences(t *testing.T) {
+	e := buildRowEventsEnv(t, false)
+	sub := e.subscribe(subscribe.Scope{Shared: true}, rowEventsUnderP)
+	own := e.stageBatch(object.ReplayBatchChunk, "a")
+	e.reparentBetween("C")
+	require.NoError(t, own())
+	require.Nil(t, e.between)
+	require.Zero(t, e.st.memberPassMaxSeq.Load())
+	require.Zero(t, e.storedRow("M").GetInt(crdt.ApplySeqField))
+
+	events := sub.Events().GetAll()
+	assert.Zero(t, stampEvents(events))
+	assert.Zero(t, removalsOf("M", events))
+	assert.Equal(t, e.heldNow(rowEventsUnderP), heldAfter(map[string]bool{}, events))
+	require.NoError(t, sub.Err())
 }
 
 // A stamp of M's first chunk is pending, a member pass commits and dispatches
@@ -999,25 +1387,37 @@ func TestCollectionRowEvents_RemovalBehindAPendingStampIsTheChangesOwn(t *testin
 	}
 }
 
-// A pending stamp is not sent when it is flushed ahead of a change of another
-// apply unit and a member pass took a sequence since the stamp. It is sent ahead
-// of a change of the chunk that last queued it, after the replay, and with no
-// pass since.
+// A pending stamp flushed ahead of a change of another apply unit is sent only
+// with a captured row that no member pass can have written after: not when the
+// row was not captured, when a pass took a sequence since the stamp, or when the
+// store or the stamp has no sequence to compare. A pass does not write the rows
+// of another shared dataset. Ahead of a change of the chunk that last queued it,
+// and after the replay, the stamp is sent.
 func TestCollectionRowEvents_PendingStampAheadOfAnotherUnit(t *testing.T) {
 	const earlier, chunk = 5, 9
-	for _, tc := range []struct {
+	type stampCase struct {
 		name                     string
 		queuedBy, flushedIn      uint64
 		aheadOfChange, passSince bool
-		sent                     bool
-	}{
-		{"single change after a single change", 0, 0, true, true, false},
-		{"single change after a chunk", earlier, 0, true, true, false},
-		{"chunk after a single change", 0, chunk, true, true, false},
-		{"chunk after an earlier chunk", earlier, chunk, true, true, false},
-		{"change of the stamp's chunk", chunk, chunk, true, true, true},
-		{"after the replay", earlier, 0, false, true, true},
-		{"another unit, no pass since", earlier, chunk, true, false, true},
+		// uncaptured, unsequenced and noSeq drop the stamp's row, the store's sequences and the stamp's own.
+		uncaptured, unsequenced, noSeq bool
+		dataset                        string
+		sent                           bool
+	}
+	for _, tc := range []stampCase{
+		{name: "single change after a single change", aheadOfChange: true, passSince: true},
+		{name: "single change after a chunk", queuedBy: earlier, aheadOfChange: true, passSince: true},
+		{name: "chunk after a single change", flushedIn: chunk, aheadOfChange: true, passSince: true},
+		{name: "chunk after an earlier chunk", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, passSince: true},
+		{name: "change of the stamp's chunk", queuedBy: chunk, flushedIn: chunk, aheadOfChange: true, passSince: true, sent: true},
+		{name: "after the replay", queuedBy: earlier, passSince: true, sent: true},
+		{name: "another unit, no pass since", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, sent: true},
+		{name: "another unit, row not captured", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, uncaptured: true},
+		{name: "change of the stamp's chunk, row not captured", queuedBy: chunk, flushedIn: chunk, aheadOfChange: true, uncaptured: true, sent: true},
+		{name: "after the replay, row not captured", queuedBy: earlier, uncaptured: true, sent: true},
+		{name: "another unit, store without sequences", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, unsequenced: true},
+		{name: "another unit, stamp without a sequence", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, noSeq: true},
+		{name: "another unit, pass since, another shared dataset", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, passSince: true, dataset: rowEventsNotes, sent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRowEventsEnv(t)
@@ -1026,21 +1426,32 @@ func TestCollectionRowEvents_PendingStampAheadOfAnotherUnit(t *testing.T) {
 			require.NoError(t, err)
 			row := e.storedRow("M")
 			seq := uint64(row.GetInt(crdt.ApplySeqField))
-			require.LessOrEqual(t, e.st.memberPassMaxSeq.Load(), seq)
+			require.Zero(t, e.st.memberPassMaxSeq.Load(), "no pass wrote a row")
 			if tc.passSince {
 				e.st.raiseMemberPassMaxSeq(seq + 1)
 			}
-			sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
+			dataset := cmp.Or(tc.dataset, properties.Dataset)
+			sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: dataset}, nil)
+			entry := pendingStampEntry{
+				versionId: "v", applySeq: seq, batchSeq: tc.queuedBy,
+				stamp: crdt.ObjectStamp{
+					Dataset: dataset, RowId: "M", PostDoc: row,
+					Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"modifiedAt"}}},
+				},
+			}
+			if tc.uncaptured {
+				entry.stamp.PostDoc = nil
+			}
+			if tc.noSeq {
+				entry.applySeq = 0
+			}
+			if tc.unsequenced {
+				e.st.applySeqs = nil
+			}
 
 			e.st.emitCoalescedStampEntries(e.ctx, coalescedStampBatch{
 				ctrl: obj.Controller(), source: obj, objectId: "M", batchSeq: tc.flushedIn, aheadOfChange: tc.aheadOfChange,
-				entries: []pendingStampEntry{{
-					versionId: "v", applySeq: seq, batchSeq: tc.queuedBy,
-					stamp: crdt.ObjectStamp{
-						Dataset: properties.Dataset, RowId: "M", PostDoc: row,
-						Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"modifiedAt"}}},
-					},
-				}},
+				entries: []pendingStampEntry{entry},
 			})
 			assert.Equal(t, tc.sent, stampEvents(sub.Events().GetAll()) == 1)
 			require.NoError(t, sub.Err())
@@ -1064,7 +1475,7 @@ func TestCollectionRowEvents_PendingStampAheadOfAnotherUnitKeepsCapturedRow(t *t
 	captured.Del(crdt.ApplySeqField)
 	captured.Get(anytype.TypeId).Set("description", (&anyenc.Arena{}).NewString("captured"))
 	sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
-	reads := e.countResolveReads()
+	reads := e.countEventReads()
 
 	e.st.emitCoalescedStampEntries(e.ctx, coalescedStampBatch{
 		ctrl: obj.Controller(), source: obj, objectId: "M", aheadOfChange: true,
@@ -1085,7 +1496,7 @@ func TestCollectionRowEvents_PendingStampAheadOfAnotherUnitKeepsCapturedRow(t *t
 func TestCollectionRowEvents_StampOfEarlierChunkKeepsOwnRowWithoutAPass(t *testing.T) {
 	e := newRowEventsEnv(t)
 	sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
-	reads := e.countResolveReads()
+	reads := e.countEventReads()
 	require.NoError(t, e.stageBatch(object.ReplayBatchChunk, "a", "b")())
 	events := sub.Events().GetAll()
 	assert.Equal(t, []string{"", "a", "b"}, updatedDescriptions(events))
@@ -1103,10 +1514,7 @@ func TestCollectionRowEvents_DeleteBehindAPendingStamp(t *testing.T) {
 	e := newRowEventsEnv(t)
 	sub := e.subscribe(subscribe.Scope{Shared: true}, rowEventsUnderP)
 	e.stageBatch(object.ReplayBatchChunk)
-	own := e.stage("M", crdt.Change{
-		ChangeId: "M-delete", Dataset: properties.Dataset, FormatVersion: properties.FormatVersion, Timestamp: 1_700_000_060,
-		Records: []crdt.RecordChange{{Id: "M", Ops: []crdt.Op{{Type: crdt.OpDelete}}}},
-	})
+	own := e.stage("M", rowEventsDelete("M-delete"))
 	e.reparentBetween("C")
 	require.NoError(t, own())
 	require.Nil(t, e.between)
@@ -1132,55 +1540,70 @@ func TestCollectionRowEvents_DeleteBehindAPendingStamp(t *testing.T) {
 	require.NoError(t, sub.Err())
 }
 
-// rowEventsMirror is a document kept by applying the ops of M's events.
-type rowEventsMirror struct {
-	a   anyenc.Arena
-	doc *anyenc.Value
-}
-
-func (m *rowEventsMirror) apply(ops []space.EventOp) {
-	for _, op := range ops {
-		if len(op.Path) > 0 {
-			m.put(op.Path, op.Type, op.Payload)
-			continue
+// Windows open while the transaction of M's changes is still open, so no row of
+// them is captured, and a later change deletes M. The window on P's members
+// loses M once, as deleted: in the delete's own event, or in the event of an
+// objects write of the delete's apply unit, which finds the row gone first. No
+// event carries the tombstone as a row.
+func TestCollectionRowEvents_DeleteBehindAnUncapturedRow(t *testing.T) {
+	staged := func(notes int, changes ...crdt.Change) func(e *rowEventsEnv) func() error {
+		return func(e *rowEventsEnv) func() error {
+			own := e.stageBatch(notes)
+			for _, ch := range changes {
+				own = e.stage("M", ch)
+			}
+			return own
 		}
-		fields, _ := op.Payload.Object()
-		fields.Visit(func(k []byte, v *anyenc.Value) {
-			m.put(strings.Split(string(k), "."), op.Type, v)
+	}
+	claimed := func(changes ...crdt.Change) func(e *rowEventsEnv) func() error {
+		return func(e *rowEventsEnv) func() error { return e.claimedBatch(changes...) }
+	}
+	for _, tc := range []struct {
+		name string
+		own  func(e *rowEventsEnv) func() error
+		// removedBy is the change whose event takes M out of the window.
+		removedBy string
+	}{
+		{"objects write and delete, one batch", claimed(rowEventsDescribe("M-describe", "d"), rowEventsDelete("M-delete")), "M-describe"},
+		{"record write and delete, one batch", claimed(rowEventsNote("M-note"), rowEventsDelete("M-delete")), "M-delete"},
+		{"objects write and delete, one chunk", staged(0, rowEventsDescribe("M-describe", "d"), rowEventsDelete("M-delete")), "M-describe"},
+		{"record write and delete, one chunk", staged(1, rowEventsDelete("M-delete")), "M-delete"},
+		{"record writes, delete in the next apply unit", staged(object.ReplayBatchChunk, rowEventsDelete("M-delete")), "M-delete"},
+		{"record writes, objects write and delete in the next chunk", staged(object.ReplayBatchChunk, rowEventsDescribe("M-describe", "d"), rowEventsDelete("M-delete")), "M-delete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRowEventsEnv(t)
+			e.deliver("C", cpSetParentChange("C", "C-in", "P"))
+			own := tc.own(e)
+			var (
+				every, underP *subscribe.Sub
+				snap          rowEventsSnapshot
+			)
+			e.beforeChunkCommit(func() {
+				every = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
+				underP, snap = e.subscribeAt(rowEventsUnderP)
+			})
+			require.NoError(t, own())
+			require.NotNil(t, every)
+			require.True(t, snap.held["M"])
+			require.NotNil(t, e.storedRow("M").Get(crdt.DeletedAtField))
+
+			events := underP.Events().GetAll()
+			removal := rowEventsRemoval{changeId: tc.removedBy, seq: e.seqOf(tc.removedBy), reason: space.RemoveDeleted}
+			assert.Equal(t, []rowEventsRemoval{removal}, removalsFrom("M", events))
+			assert.Equal(t, e.heldNow(rowEventsUnderP), heldAbove(snap.held, events, snap.seq), "events above the snapshot's sequence")
+			require.NoError(t, underP.Err())
+
+			events = every.Events().GetAll()
+			for _, ev := range events {
+				for _, r := range slices.Concat(ev.Added, ev.Updated) {
+					assert.Nil(t, r.Doc.Get(crdt.DeletedAtField), "event of change %q", ev.ChangeId)
+				}
+			}
+			assert.Equal(t, []rowEventsRemoval{removal}, removalsFrom("M", events))
+			require.NoError(t, every.Err())
 		})
 	}
-}
-
-func (m *rowEventsMirror) put(path []string, typ crdt.OpType, v *anyenc.Value) {
-	at := m.doc
-	for _, seg := range path[:len(path)-1] {
-		next := at.Get(seg)
-		if next == nil {
-			if typ == crdt.OpUnset {
-				return
-			}
-			next = m.a.NewObject()
-			at.Set(seg, next)
-		}
-		at = next
-	}
-	if typ == crdt.OpUnset {
-		at.Del(path[len(path)-1])
-		return
-	}
-	at.Set(path[len(path)-1], anyencx.Clone(v))
-}
-
-// rowEventsFields renders the fields of a row that a change's ops carry: all but the `_` ones.
-func rowEventsFields(doc *anyenc.Value) map[string]string {
-	out := map[string]string{}
-	fields, _ := doc.Object()
-	fields.Visit(func(k []byte, v *anyenc.Value) {
-		if !strings.HasPrefix(string(k), "_") {
-			out[string(k)] = v.String()
-		}
-	})
-	return out
 }
 
 // A stamp of M's first chunk is pending, a member pass runs, and a later apply
@@ -1223,6 +1646,47 @@ func TestCollectionRowEvents_OpsReproduceDocWhenAStampIsNotSent(t *testing.T) {
 	}
 }
 
+// A batch outside a replay applies a record write and then an objects write
+// with a later timestamp. The record write's stamp carries the row the objects
+// write left, read from storage: when no row was captured, and when a member
+// pass wrote the row since. Its ops report that row's modifiedAt, not the
+// stamp's own.
+func TestCollectionRowEvents_StampOpsFollowTheRowItCarries(t *testing.T) {
+	for _, captured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("captured %t", captured), func(t *testing.T) {
+			e := newRowEventsEnv(t)
+			note, describe := rowEventsNote("M-note"), rowEventsDescribe("M-describe", "d")
+			note.Timestamp, describe.Timestamp = 1_700_000_100, 1_700_000_200
+			own := e.claimedBatch(note, describe)
+			var sub *subscribe.Sub
+			open := func() { sub = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil) }
+			if captured {
+				open()
+				e.reparentBetween("C")
+			} else {
+				e.between = open
+			}
+			require.NoError(t, own())
+			require.NotNil(t, sub)
+
+			var stamp []space.SubRecord
+			for _, ev := range sub.Events().GetAll() {
+				if ev.ChangeId == "M-note" {
+					stamp = append(stamp, ev.Updated...)
+				}
+			}
+			require.Len(t, stamp, 1)
+			stored := e.storedRow("M").Get("modifiedAt").String()
+			require.Equal(t, stored, stamp[0].Doc.Get("modifiedAt").String(), "the stamp carries the stored row")
+			mirror := &rowEventsMirror{doc: (&anyenc.Arena{}).NewObject()}
+			mirror.apply(stamp[0].Ops)
+			require.NotNil(t, mirror.doc.Get("modifiedAt"))
+			assert.Equal(t, stored, mirror.doc.Get("modifiedAt").String())
+			require.NoError(t, sub.Err())
+		})
+	}
+}
+
 // A stamp queued in M's first chunk is queued again by a record write of the next
 // chunk, and a collection M is not in is reparented once that chunk commits: the
 // stamp belongs to the later chunk and goes out ahead of its objects write, with
@@ -1250,27 +1714,21 @@ func TestCollectionRowEvents_StampQueuedAgainBelongsToTheLaterChunk(t *testing.T
 // is reparented before the chunk's notifications: the stamp of the record write
 // still carries the row as that write left it.
 func TestCollectionRowEvents_StampKeepsOwnRowDuringUnrelatedPass(t *testing.T) {
-	for name, own := range map[string]func(e *rowEventsEnv) func() error{
-		"replay batch": func(e *rowEventsEnv) func() error { return e.stageBatch(1, "later") },
-		"claimed batch": func(e *rowEventsEnv) func() error {
-			obj, err := e.st.Get(e.ctx, "M")
-			require.NoError(e.t, err)
-			items := []object.ClaimedChange{
-				{Change: e.direct(rowEventsNote("M-note"))},
-				{Change: e.direct(rowEventsDescribe("M-describe", "later"))},
-			}
-			return func() error {
-				_, err := obj.ApplyClaimedBatch(e.ctx, items)
-				return err
-			}
-		},
+	for _, tc := range []struct {
+		name string
+		own  func(e *rowEventsEnv) func() error
+	}{
+		{"replay batch", func(e *rowEventsEnv) func() error { return e.stageBatch(1, "later") }},
+		{"claimed batch", func(e *rowEventsEnv) func() error {
+			return e.claimedBatch(rowEventsNote("M-note"), rowEventsDescribe("M-describe", "later"))
+		}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			e := newRowEventsEnv(t)
 			e.deliver("X", cpCollectionCreateChange("X", ""))
 			e.deliver("N", cpMemberCreateChange("N", "X"))
 			sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
-			run := own(e)
+			run := tc.own(e)
 			e.reparentBetween("X")
 			require.NoError(t, run())
 			require.Nil(t, e.between)
@@ -1287,24 +1745,24 @@ func TestCollectionRowEvents_StampKeepsOwnRowDuringUnrelatedPass(t *testing.T) {
 // Every stored read an event makes for a captured row runs inside the engine's
 // dispatch, under its lock.
 func TestCollectionRowEvents_StoredRowReadUnderEngineLock(t *testing.T) {
-	for name, own := range map[string]func(e *rowEventsEnv) func() error{
-		"objects write": func(e *rowEventsEnv) func() error {
+	for _, tc := range []struct {
+		name string
+		own  func(e *rowEventsEnv) func() error
+	}{
+		{"objects write", func(e *rowEventsEnv) func() error {
 			return e.stage("M", rowEventsDescribe("M-own", "d"))
-		},
-		"stamp flushed after the replay": func(e *rowEventsEnv) func() error {
+		}},
+		{"stamp flushed after the replay", func(e *rowEventsEnv) func() error {
 			return e.stage("M", rowEventsNote("M-own"))
-		},
-		"stamp flushed ahead of an objects write": func(e *rowEventsEnv) func() error {
+		}},
+		{"stamp flushed ahead of an objects write", func(e *rowEventsEnv) func() error {
 			return e.stageBatch(1, "d")
-		},
-		"stamp outside a replay": func(e *rowEventsEnv) func() error {
-			ch := e.direct(rowEventsNote("M-own"))
-			obj, err := e.st.Get(e.ctx, "M")
-			require.NoError(e.t, err)
-			return func() error { return obj.ApplyDecoded(e.ctx, ch) }
-		},
+		}},
+		{"stamp outside a replay", func(e *rowEventsEnv) func() error {
+			return e.applyDirect(rowEventsNote("M-own"))
+		}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			e := newRowEventsEnv(t)
 			e.subscribe(subscribe.Scope{Shared: true}, rowEventsUnderP)
 			var locked, unlocked atomic.Int64
@@ -1317,7 +1775,7 @@ func TestCollectionRowEvents_StoredRowReadUnderEngineLock(t *testing.T) {
 					unlocked.Add(1)
 				}
 			}
-			run := own(e)
+			run := tc.own(e)
 			e.reparentBetween("C")
 			e.db.onFind.Store(&hook)
 			err := run()
@@ -1327,17 +1785,6 @@ func TestCollectionRowEvents_StoredRowReadUnderEngineLock(t *testing.T) {
 			assert.Zero(t, unlocked.Load())
 		})
 	}
-}
-
-// goroutineBlockedIn reports whether a goroutine waits for a mutex inside fn.
-func goroutineBlockedIn(fn string) bool {
-	buf := make([]byte, 1<<20)
-	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
-		if strings.Contains(g, fn) && strings.Contains(g, "sync.(*Mutex).Lock") {
-			return true
-		}
-	}
-	return false
 }
 
 // An event of M waits for the engine's lock while a pass of M's collection
@@ -1383,34 +1830,64 @@ func TestCollectionRowEvents_MarkLoadedUnderEngineLock(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRowEventsEnv(t)
 			held, released, passDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var (
+				holder       *subscribe.Sub
+				started      bool
+				passStarted  bool
+				stacks       = make([]byte, 64<<10)
+				blocked      = func() bool { return goroutineBlockedIn("(*Engine).OnApplyLazy", &stacks) }
+				memberUnderP = func() bool {
+					n, err := e.coll.Find(rowEventsUnderP).Count(e.ctx)
+					return err == nil && n == 1
+				}
+			)
 			// hold takes the engine's lock in a snapshot callback and keeps it until the
 			// caller's next event waits for it and the pass commits.
 			hold := func() {
+				started = true
 				go func() {
 					defer close(released)
-					holder, err := e.st.engine.Subscribe(subscribe.SubConfig{Scope: subscribe.Scope{Shared: true}}, func(func(string, *anyenc.Value)) error {
+					var err error
+					holder, err = e.st.engine.Subscribe(subscribe.SubConfig{Scope: subscribe.Scope{Shared: true}}, func(func(string, *anyenc.Value)) error {
 						close(held)
-						assert.Eventually(t, func() bool { return goroutineBlockedIn("(*Engine).OnApplyLazy") }, 5*time.Second, time.Millisecond)
+						assert.Eventually(t, blocked, 5*time.Second, 5*time.Millisecond)
 						e.st.collectionParentsMu.Lock()
 						e.st.collectionParents["C"] = "P"
 						e.st.collectionParentsMu.Unlock()
+						passStarted = true
 						go func() {
 							defer close(passDone)
 							e.st.refinalizeCollectionMembers(e.ctx, "C")
 						}()
-						assert.Eventually(t, func() bool { return e.underP() == 1 }, 5*time.Second, time.Millisecond)
+						assert.Eventually(t, memberUnderP, 5*time.Second, 5*time.Millisecond)
 						return nil
 					})
-					if assert.NoError(t, err) {
-						t.Cleanup(func() { _ = holder.Close() })
-					}
+					assert.NoError(t, err)
 				}()
-				<-held
+				select {
+				case <-held:
+				case <-released:
+				}
 			}
+			// Runs ahead of the store's close: the holder and the pass end first.
+			t.Cleanup(func() {
+				if !started {
+					return
+				}
+				<-released
+				if passStarted {
+					<-passDone
+				}
+				if holder != nil {
+					_ = holder.Close()
+				}
+			})
 			own := tc.arm(e, hold)
 			sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
 			require.NoError(t, own())
+			require.True(t, started, "the hold ran")
 			<-released
+			require.True(t, passStarted, "the pass ran")
 			<-passDone
 
 			events := sub.Events().GetAll()
@@ -1443,7 +1920,7 @@ func TestCollectionRowEvents_StoredRowReadOnlyBehindAMemberPass(t *testing.T) {
 		e.subscribe(subscribe.Scope{Shared: true}, rowEventsUnderP),
 		e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil),
 	}
-	reads := e.countResolveReads()
+	reads := e.countEventReads()
 	events := func() (n int) {
 		for _, sub := range subs {
 			n += len(sub.Events().GetAll())
@@ -1477,18 +1954,53 @@ func TestCollectionRowEvents_StoredRowReadOnlyBehindAMemberPass(t *testing.T) {
 	}
 }
 
+// A record write of two records, with no row captured, reads each record's row
+// from storage once: the event carries both.
+func TestCollectionRowEvents_TwoRecordChangeOfAnotherDatasetReadsEachRow(t *testing.T) {
+	e := newRowEventsEnv(t)
+	a := &anyenc.Arena{}
+	ch := rowEventsNote("M-own")
+	ch.Records = append(ch.Records, crdt.RecordChange{Id: "n2", Upsert: true, Ops: []crdt.Op{
+		{Type: crdt.OpSet, Path: []string{"text"}, Payload: a.NewString("second")},
+	}})
+	own := e.stage("M", ch)
+	var (
+		sub   *subscribe.Sub
+		reads *atomic.Int64
+	)
+	e.between = func() {
+		sub = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: rowEventsNotes}, nil)
+		reads = e.countEventReads()
+	}
+	require.NoError(t, own())
+	require.NotNil(t, sub)
+
+	events := sub.Events().GetAll()
+	require.Len(t, events, 1)
+	texts := map[string]string{}
+	for _, r := range events[0].Added {
+		texts[r.Id] = r.Doc.GetString("text")
+	}
+	assert.Equal(t, map[string]string{"n1": "hi", "n2": "second"}, texts)
+	assert.EqualValues(t, 2, reads.Load())
+	require.NoError(t, sub.Err())
+}
+
 // M's row goes away after a reparent overtook M's event: the late event
 // does not bring the row back.
 func TestCollectionRowEvents_LateEventDoesNotResurrectRow(t *testing.T) {
-	gone := map[string]func(e *rowEventsEnv) error{
-		"purged": func(e *rowEventsEnv) error { return e.coll.DeleteId(e.ctx, "M") },
-		"tombstoned": func(e *rowEventsEnv) error {
+	gone := []struct {
+		how    string
+		remove func(e *rowEventsEnv) error
+	}{
+		{"purged", func(e *rowEventsEnv) error { return e.coll.DeleteId(e.ctx, "M") }},
+		{"tombstoned", func(e *rowEventsEnv) error {
 			_, err := e.coll.UpdateId(e.ctx, "M", query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 				v.Set(crdt.DeletedAtField, a.NewNumberInt(1_700_000_060))
 				return v, true, nil
 			}))
 			return err
-		},
+		}},
 	}
 	for _, tc := range []struct {
 		name string
@@ -1501,14 +2013,11 @@ func TestCollectionRowEvents_LateEventDoesNotResurrectRow(t *testing.T) {
 			return e.stage("M", rowEventsNote("M-own"))
 		}},
 		{"record write outside a replay", func(e *rowEventsEnv) func() error {
-			ch := e.direct(rowEventsNote("M-own"))
-			obj, err := e.st.Get(e.ctx, "M")
-			require.NoError(e.t, err)
-			return func() error { return obj.ApplyDecoded(e.ctx, ch) }
+			return e.applyDirect(rowEventsNote("M-own"))
 		}},
 	} {
-		for how, remove := range gone {
-			t.Run(tc.name+", "+how, func(t *testing.T) {
+		for _, g := range gone {
+			t.Run(tc.name+", "+g.how, func(t *testing.T) {
 				e := newRowEventsEnv(t)
 				all := e.subscribe(subscribe.Scope{Shared: true}, nil)
 				underP := e.subscribe(subscribe.Scope{Shared: true}, rowEventsUnderP)
@@ -1516,7 +2025,7 @@ func TestCollectionRowEvents_LateEventDoesNotResurrectRow(t *testing.T) {
 				reparent := e.stage("C", cpSetParentChange("C", "C-move", "P"))
 				e.between = func() {
 					assert.NoError(t, reparent())
-					assert.NoError(t, remove(e))
+					assert.NoError(t, g.remove(e))
 					e.st.fireDeletionEvents(e.ctx, "M", purgeResult{removed: true})
 				}
 				require.NoError(t, own())
@@ -1529,6 +2038,75 @@ func TestCollectionRowEvents_LateEventDoesNotResurrectRow(t *testing.T) {
 				require.NoError(t, underP.Err())
 			})
 		}
+	}
+}
+
+// The stored row cannot be read when an event behind a member pass looks for
+// it: the event reports M's row as unreadable. A window that can read its rows
+// again does so through the object the event came from and stays open. One
+// that cannot ends as drifted and never receives the captured row.
+func TestCollectionRowEvents_UnreadableStoredRow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		own  func(e *rowEventsEnv) func() error
+	}{
+		{"objects write", func(e *rowEventsEnv) func() error {
+			return e.stage("M", rowEventsDescribe("M-own", "d"))
+		}},
+		{"record write, stamp flushed after the replay", func(e *rowEventsEnv) func() error {
+			return e.stage("M", rowEventsNote("M-own"))
+		}},
+		{"record write outside a replay", func(e *rowEventsEnv) func() error {
+			return e.applyDirect(rowEventsNote("M-own"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRowEventsEnv(t)
+			scope := subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}
+			plain := e.subscribe(scope, nil)
+			var sources []any
+			rows := func(yield func(string, *anyenc.Value)) error {
+				yield("M", e.storedRow("M"))
+				return nil
+			}
+			refilling, err := e.st.engine.Subscribe(subscribe.SubConfig{
+				Scope: scope, MailboxCap: 4096,
+				Refill: func(source any) (subscribe.RefillRead, error) {
+					sources = append(sources, source)
+					return subscribe.RefillRead{Rows: rows, Lookup: func(string) (*anyenc.Value, error) { return e.storedRow("M"), nil }, Close: func() {}}, nil
+				},
+			}, rows)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = refilling.Close() })
+
+			own := tc.own(e)
+			reparent := e.stage("C", cpSetParentChange("C", "C-move", "P"))
+			fail := func(id string) error {
+				if id == "M" && cpCalledFrom("lookupLiveStored") {
+					return errors.New("read failed")
+				}
+				return nil
+			}
+			e.between = func() {
+				assert.NoError(t, reparent())
+				e.db.failFind.Store(&fail)
+			}
+			err = own()
+			e.db.failFind.Store(nil)
+			require.NoError(t, err)
+			require.Nil(t, e.between)
+
+			assert.ErrorIs(t, plain.Err(), space.ErrSubscriptionDrifted)
+			for _, ev := range plain.Events().GetAll() {
+				assert.Empty(t, ev.VersionId, "only the pass's event reached the window")
+				for _, u := range ev.Updated {
+					assert.Equal(t, []string{"C", "P"}, cpRowStrings(u.Doc, anytype.TypeId, anytype.FieldCollections))
+				}
+			}
+			require.Len(t, sources, 1)
+			assert.Same(t, e.st.PeekLoaded("M"), sources[0])
+			require.NoError(t, refilling.Err())
+		})
 	}
 }
 
@@ -1632,12 +2210,32 @@ func TestCollectionRowEvents_PassRaisesWatermarkBeforeCommit(t *testing.T) {
 		}
 	}
 	e.db.onCommit.Store(&hook)
+	defer e.db.onCommit.Store(nil)
 	e.deliver("C", cpSetParentChange("C", "C-move", "P"))
-	e.db.onCommit.Store(nil)
 
 	rowSeq := uint64(e.storedRow("M").GetInt(crdt.ApplySeqField))
 	require.Equal(t, []string{"C", "P"}, cpRowStrings(e.storedRow("M"), anytype.TypeId, anytype.FieldCollections))
 	assert.Equal(t, []uint64{rowSeq}, atCommit)
+}
+
+// A member pass whose transaction rolls back leaves the watermark where it was.
+func TestCollectionRowEvents_RolledBackPassLeavesTheWatermark(t *testing.T) {
+	e := newRowEventsEnv(t)
+	e.deliver("M2", cpMemberCreateChange("M2", "C"))
+	before := e.st.memberPassMaxSeq.Load()
+	// The pass writes M, then fails on M2.
+	fail := func(id string) error {
+		if id == "M2" && cpCalledFrom("refinalizeCollectionMembersLocked") {
+			return errors.New("update failed")
+		}
+		return nil
+	}
+	e.db.failUpdate.Store(&fail)
+	defer e.db.failUpdate.Store(nil)
+	e.deliver("C", cpSetParentChange("C", "C-move", "P"))
+
+	require.Equal(t, []string{"C"}, cpRowStrings(e.storedRow("M"), anytype.TypeId, anytype.FieldCollections), "the pass rolled back")
+	assert.Equal(t, before, e.st.memberPassMaxSeq.Load())
 }
 
 // The member-pass watermark only rises.
@@ -1647,4 +2245,27 @@ func TestCollectionRowEvents_MemberPassMaxSeqIsMonotonic(t *testing.T) {
 		s.raiseMemberPassMaxSeq(seq)
 	}
 	assert.EqualValues(t, 7, s.memberPassMaxSeq.Load())
+}
+
+func TestCollectionRowEvents_CarriedSeq(t *testing.T) {
+	a := &anyenc.Arena{}
+	row := a.NewObject()
+	row.Set(crdt.ApplySeqField, a.NewNumberInt(9))
+	for _, tc := range []struct {
+		name          string
+		seq, batchSeq uint64
+		row           *anyenc.Value
+		want          uint64
+	}{
+		{"no row", 5, 0, nil, 5},
+		{"row written after the event", 5, 0, row, 9},
+		{"row written after the event's chunk", 5, 8, row, 9},
+		{"row of the event's chunk", 5, 9, row, 5},
+		{"row of the event", 9, 0, row, 9},
+		{"event without a sequence", 0, 0, row, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, carriedSeq(tc.seq, tc.batchSeq, tc.row))
+		})
+	}
 }

@@ -739,7 +739,7 @@ SubscriptionEvent {
   versionId:  string            // version of the change that produced the event ("" on refills/purges)
   changeId:   string            // DAG change id on synced own events ("" on local/injected/refill/purge)
   traceIds:   [string, ...]     // caller correlation tokens (synced and local own events)
-  applySeq:   uint64            // committed space applySeq stamped by the change or read by the refill; the carried row's when a member pass wrote it later (13.6)
+  applySeq:   uint64            // committed space applySeq stamped by the change or read by the refill; the carried row's when a member pass wrote it later (§13.6)
   storeEpoch: string            // per-space rebuild generation scoping applySeq
   added:      [SubRecord, ...]  // records that entered the visible window
   updated:    [SubRecord, ...]  // records in the window that changed

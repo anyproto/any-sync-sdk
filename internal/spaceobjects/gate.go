@@ -23,6 +23,101 @@ import (
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
+type pendingStampEntry struct {
+	stamp     crdt.ObjectStamp
+	versionId crdt.VersionId
+	applySeq  uint64
+	// batchSeq is Object.BatchApplySeq of the chunk that last queued the stamp.
+	batchSeq uint64
+}
+
+// pendingStamps holds one object's coalesced stamp entries for the current replay batch.
+type pendingStamps struct {
+	entries []pendingStampEntry
+}
+
+type stampDispatch struct {
+	ctrl      *crdt.Controller
+	source    any
+	ch        *crdt.Change
+	stamps    []crdt.ObjectStamp
+	applySeq  uint64
+	batchSeq  uint64
+	replaying bool
+}
+
+type stampEvent struct {
+	source     any
+	spaceId    string
+	objectId   string
+	versionId  crdt.VersionId
+	changeId   string
+	storeEpoch string
+	stamp      crdt.ObjectStamp
+	traceIds   []string
+	applySeq   uint64
+	batchSeq   uint64
+}
+
+// postDocRead names one event's row: captured at commit, stored under rowId.
+// batchSeq is Object.BatchApplySeq of the event's apply unit.
+type postDocRead struct {
+	ctrl     *crdt.Controller
+	captured *anyenc.Value
+	dataset  string
+	rowId    string
+	batchSeq uint64
+}
+
+type storedRow struct {
+	row  *anyenc.Value
+	err  error
+	done bool
+}
+
+// storedRows reads the rows of a change's records from storage, each once.
+type storedRows struct {
+	ctx     context.Context
+	ctrl    *crdt.Controller
+	ch      *crdt.Change
+	records []crdt.AppliedRecord
+	rows    []storedRow
+	logged  bool
+}
+
+func (r *storedRows) row(i int) (*anyenc.Value, error) {
+	if i < 0 || i >= len(r.records) || !liveRecord(&r.records[i]) {
+		return nil, nil
+	}
+	ar := &r.records[i]
+	if ar.PostDoc != nil {
+		return ar.PostDoc, nil
+	}
+	if r.rows == nil {
+		r.rows = make([]storedRow, len(r.records))
+	}
+	m := &r.rows[i]
+	if !m.done {
+		m.done = true
+		m.row, m.err = lookupLiveStored(r.ctx, r.ctrl, r.ch.Dataset, ar.Id)
+		if m.err != nil && !r.logged {
+			r.logged = true
+			logPostValueReadFailed(r.ch, ar.Id, m.err)
+		}
+	}
+	return m.row, m.err
+}
+
+type coalescedStampBatch struct {
+	ctrl     *crdt.Controller
+	source   any
+	objectId string
+	entries  []pendingStampEntry
+	batchSeq uint64
+	// aheadOfChange is set when the stamps are flushed ahead of an applied change of their dataset.
+	aheadOfChange bool
+}
+
 // catalogChangeFor reports whether dataset changes on objectId can mutate type/bundle catalogs in afterApply.
 func (s *Store) catalogChangeFor(objectId string) func(dataset string) bool {
 	return func(dataset string) bool {
@@ -399,91 +494,6 @@ func (s *Store) mayAffectCollectionParent(ch *crdt.Change) (affected bool) {
 	return false
 }
 
-type pendingStampEntry struct {
-	stamp     crdt.ObjectStamp
-	versionId crdt.VersionId
-	applySeq  uint64
-	// batchSeq is Object.BatchApplySeq of the chunk that last queued the stamp.
-	batchSeq uint64
-}
-
-// pendingStamps holds one object's coalesced stamp entries for the current replay batch.
-type pendingStamps struct {
-	entries []pendingStampEntry
-}
-
-type stampDispatch struct {
-	ctrl      *crdt.Controller
-	source    any
-	ch        *crdt.Change
-	stamps    []crdt.ObjectStamp
-	applySeq  uint64
-	batchSeq  uint64
-	replaying bool
-}
-
-type stampEvent struct {
-	source     any
-	spaceId    string
-	objectId   string
-	versionId  crdt.VersionId
-	changeId   string
-	storeEpoch string
-	stamp      crdt.ObjectStamp
-	traceIds   []string
-	applySeq   uint64
-	batchSeq   uint64
-}
-
-// postDocRead names one event's row: captured at commit, stored under rowId.
-// batchSeq is Object.BatchApplySeq of the event's apply unit.
-type postDocRead struct {
-	ctrl     *crdt.Controller
-	captured *anyenc.Value
-	dataset  string
-	rowId    string
-	batchSeq uint64
-}
-
-type storedRow struct {
-	row  *anyenc.Value
-	err  error
-	done bool
-}
-
-// storedRows reads the rows of a change's records from storage, each once.
-type storedRows struct {
-	ctx     context.Context
-	ctrl    *crdt.Controller
-	ch      *crdt.Change
-	records []crdt.AppliedRecord
-	rows    []storedRow
-	logged  bool
-}
-
-func (r *storedRows) row(i int) (*anyenc.Value, error) {
-	if i < 0 || i >= len(r.records) || !liveRecord(&r.records[i]) {
-		return nil, nil
-	}
-	ar := &r.records[i]
-	if ar.PostDoc != nil {
-		return ar.PostDoc, nil
-	}
-	if r.rows == nil {
-		r.rows = make([]storedRow, len(r.records))
-	}
-	m := &r.rows[i]
-	if !m.done {
-		m.done = true
-		m.row, m.err = lookupLiveStored(r.ctx, r.ctrl, r.ch.Dataset, ar.Id)
-		if m.err != nil && !r.logged {
-			r.logged = true
-			logPostValueReadFailed(r.ch, ar.Id, m.err)
-		}
-	}
-	return m.row, m.err
-}
-
 // dispatchObjectStamps emits shared-row stamps immediately on single writes, or coalesces them during replay batches.
 func (s *Store) dispatchObjectStamps(ctx context.Context, d stampDispatch) {
 	if len(d.stamps) == 0 || d.ctrl == nil {
@@ -573,16 +583,6 @@ func expandStampOps(dst, src []crdt.Op) []crdt.Op {
 		}
 	}
 	return dst
-}
-
-type coalescedStampBatch struct {
-	ctrl     *crdt.Controller
-	source   any
-	objectId string
-	entries  []pendingStampEntry
-	batchSeq uint64
-	// aheadOfChange is set when the stamps are flushed ahead of an applied change of their dataset.
-	aheadOfChange bool
 }
 
 func (s *Store) flushObjectStampsDataset(ctx context.Context, obj *object.Object, ch *crdt.Change) {

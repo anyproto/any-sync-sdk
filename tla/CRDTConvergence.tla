@@ -1,24 +1,31 @@
 -------------------------- MODULE CRDTConvergence --------------------------
 (***************************************************************************)
-(* Exhaustive TLC model checker for the record CRDT in internal/crdt.      *)
+(* Concurrent $set and $unset changes on one existing record, delivered in *)
+(* every order.                                                            *)
 (*                                                                         *)
-(* Architecture:                                                           *)
-(*   Init nondeterministically picks a scenario `changes` of `NumChanges`  *)
-(*   distinct-version changes (v = 1..NumChanges) from the mode's op       *)
-(*   alphabet. Next delivers any not-yet-applied change in arbitrary order.*)
+(* Init picks NumChanges changes; the version of a change is its index.    *)
+(* One action, Deliver, applies one change whole. After every delivery the *)
+(* record must match PlainDoc and HighestWriter for the changes applied so *)
+(* far, whatever their order, and the `_ver` tree must be the one that     *)
+(* version order gives.                                                    *)
 (*                                                                         *)
-(*   At every reachable state (for every subset `applied \subseteq 1..N`), *)
-(*   we compare `rec` against `RefRec(changes, applied)` — the result of   *)
-(*   applying the same subset in canonical sorted version order. Because   *)
-(*   equality is an equivalence relation, matching the canonical reference *)
-(*   across all delivery orders proves strong eventual consistency across  *)
-(*   ALL pairs of delivery orders.                                         *)
+(* Modes, by the paths and ops of the changes:                             *)
+(*   "nested"  one op at depth 1 or 2                                      *)
+(*   "deep"    one op at depth 1 to 3                                      *)
+(*   "multi"   one or two ops at depth 1 to 3                              *)
+(*                                                                         *)
+(* Left out: creates, deletes, causal order and the unversioned ops (see   *)
+(* CRDTDAG), and changes of three or more ops.                             *)
 (***************************************************************************)
 EXTENDS CRDTModel
 
 CONSTANTS
-    NumChanges,     \* Number of concurrent changes per scenario (e.g. 3 or 4)
-    Mode            \* "nested" | "deep"
+    NumChanges,     \* Number of concurrent changes per scenario
+    Mode            \* "nested" | "deep" | "multi"
+
+ASSUME /\ Variant \in RecordVariants
+       /\ Mode \in {"nested", "deep", "multi"}
+       /\ NumChanges \in Nat \ {0}
 
 VARIABLES
     changes,        \* Function [1..NumChanges -> Change]
@@ -28,7 +35,7 @@ VARIABLES
 vars == <<changes, applied, rec>>
 
 \* ---------------------------------------------------------------------------
-\* Path spaces & op alphabets per mode
+\* Paths and ops per mode ("u" is a key no op names)
 \* ---------------------------------------------------------------------------
 
 NestedPaths == {<<"a">>, <<"b">>, <<"u">>}
@@ -37,22 +44,11 @@ DeepPaths   == {<<"a">>, <<"a", "u">>, <<"a", "b">>, <<"a", "b", "u">>}
                \cup {<<"a", "b", k>> : k \in Keys}
 
 CheckPaths ==
-    CASE Mode = "nested" -> NestedPaths
-      [] Mode = "deep"   -> DeepPaths
-      [] OTHER           -> NestedPaths
+    IF Mode = "deep" THEN DeepPaths
+    ELSE NestedPaths \cup {<<"a", "x", k>> : k \in {"z", "w", "u"}}
 
-\* Small scalar values used as $set payloads.
 ScalarVals == {ScalarVal(s) : s \in Scalars}
 
-\* Op constructors
-SetOp(path, val) == [type |-> "$set",   path |-> path, val |-> val]
-UnsetOp(path)    == [type |-> "$unset", path |-> path, val |-> NoneVal]
-DeleteOp         == [type |-> "delete", path |-> <<>>, val |-> NoneVal]
-
-\* Mode "nested": broad + leaf $set (scalar, object, empty object) & $unset
-\* at depth 1 and 2 on an already-created live record, focusing on root key "a"
-\* with child keys `Keys` plus a sibling root key "b" to test root-level `*`
-\* non-invention.
 NestedOps ==
     LET rootObjVals ==
             {EmptyObjVal}
@@ -66,8 +62,6 @@ NestedOps ==
     \cup {UnsetOp(<<"a", k>>) : k \in Keys}
     \cup {SetOp(<<"b">>, ScalarVal("s1"))}
 
-\* Mode "deep": focused on depth 1..3 under root key "a", mid key "b", leaf Keys
-\* to exhaustively test ancestor expansion and recursive mergeReplace.
 DeepOps ==
     {SetOp(<<"a">>, v) : v \in {ScalarVal("s1"), EmptyObjVal,
                                 ObjVal("b" :> ObjVal("x" :> ScalarVal("s1"))),
@@ -79,49 +73,29 @@ DeepOps ==
     \cup {UnsetOp(<<"a">>), UnsetOp(<<"a", "b">>)}
     \cup {UnsetOp(<<"a", "b", lk>>) : lk \in Keys}
 
-\* Change templates (version `v` is attached by index 1..NumChanges).
+\* Two ops of one change share a version. Only here does an op meet a gate equal
+\* to its own version, and only here does compaction find something to rewrite.
+MultiOps ==
+    {SetOp(<<"a">>, ScalarVal("s1")),
+     SetOp(<<"a">>, ObjVal("x" :> ScalarVal("s1"))),
+     SetOp(<<"a", "x">>, ScalarVal("s2")),
+     SetOp(<<"a", "y">>, ScalarVal("s1")),
+     SetOp(<<"a", "x", "z">>, ScalarVal("s1")),     \* these two make compaction
+     SetOp(<<"a", "x", "w">>, ScalarVal("s2")),     \* rewrite the second level
+     UnsetOp(<<"a">>),
+     UnsetOp(<<"a", "x">>),
+     SetOp(<<"b">>, ScalarVal("s1")),
+     SetOp(<<"a">>, ObjVal(DefaultKey :> ScalarVal("s1")))}  \* a user key named "*"
+
 BaseChanges ==
-    CASE Mode = "nested" ->
-        {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] : op \in NestedOps}
-      [] Mode = "deep" ->
-        {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] : op \in DeepOps}
-      [] OTHER -> {}
+    CASE Mode = "nested" -> {Change(FALSE, <<op>>, TRUE) : op \in NestedOps}
+      [] Mode = "deep"   -> {Change(FALSE, <<op>>, TRUE) : op \in DeepOps}
+      [] Mode = "multi"  ->
+            {Change(FALSE, ops, TRUE) : ops \in {<<o>> : o \in MultiOps} \cup (MultiOps \X MultiOps)}
 
-ChangeAt(chs, v) ==
-    [v |-> v, upsert |-> chs[v].upsert, ops |-> chs[v].ops, hasTrace |-> chs[v].hasTrace]
-
-\* Initial live record (all concurrent changes descend from its creating root).
+\* The record as its create left it; every change is newer than the create.
 InitialRec ==
     LiveRec(EmptyObjVal, ObjVer(IdField :> StrVer(0)), EmptyMap)
-
-\* ---------------------------------------------------------------------------
-\* Canonical reference: apply subset S in sorted version order 1..NumChanges
-\* ---------------------------------------------------------------------------
-
-RECURSIVE ApplySorted(_, _, _, _)
-ApplySorted(r, chs, idx, S) ==
-    IF idx > NumChanges THEN r
-    ELSE LET nextR == IF idx \in S THEN ApplyChange(r, ChangeAt(chs, idx)) ELSE r
-         IN ApplySorted(nextR, chs, idx + 1, S)
-
-RefRec(chs, S) == ApplySorted(InitialRec, chs, 1, S)
-
-\* ---------------------------------------------------------------------------
-\* Projections for separate, pinpointed invariants
-\* ---------------------------------------------------------------------------
-
-UserView(r) ==
-    CASE r.state = "absent" -> [state |-> "absent"]
-      [] r.state = "tomb"   -> [state |-> "tomb"]
-      [] r.state = "live"   -> [state |-> "live", doc |-> r.doc]
-
-CreationMarker(r) ==
-    IF r.state = "absent" THEN 0
-    ELSE IF IdField \in DOMAIN r.ver.m THEN r.ver.m[IdField].v
-    ELSE 0
-
-TracesView(r) ==
-    IF r.state = "absent" THEN EmptyMap ELSE r.traces
 
 \* ---------------------------------------------------------------------------
 \* State machine
@@ -138,6 +112,7 @@ Deliver(v) ==
     /\ rec' = ApplyChange(rec, ChangeAt(changes, v))
     /\ UNCHANGED changes
 
+\* Stutters at the end, so the checker's deadlock check still reports a stuck delivery.
 Done ==
     /\ applied = 1..NumChanges
     /\ UNCHANGED vars
@@ -149,50 +124,54 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* ---------------------------------------------------------------------------
-\* Invariants & Safety Properties
+\* Properties
 \* ---------------------------------------------------------------------------
 
-\* 1. Strong Eventual Consistency on user-visible document content & tombstone status.
-InvUserContentConverges ==
-    UserView(rec) = UserView(RefRec(changes, applied))
+TypeOK ==
+    /\ changes \in [1..NumChanges -> BaseChanges]
+    /\ applied \subseteq 1..NumChanges
+    /\ IsRecord(rec) /\ rec.state = "live"
 
-\* 2. `_ver` lookup semantics converge for every path (enumerated and unenumerated).
-InvVersionLookupConverges ==
-    LET ref == RefRec(changes, applied) IN
-    \A p \in CheckPaths : GetRecordVersion(rec, p) = GetRecordVersion(ref, p)
+\* The record after the changes of S in version order.
+RefRec(chs, S) == ApplySorted(InitialRec, chs, S, NumChanges)
 
-\* 3. Structural `_ver` tree converges to identical canonical form.
-InvCanonicalVerConverges ==
-    LET ref == RefRec(changes, applied) IN
-    (rec.state = "absent" /\ ref.state = "absent")
-    \/ (rec.state /= "absent" /\ ref.state /= "absent" /\ rec.ver = ref.ver)
+\* The document doesn't depend on the delivery order.
+InvUserContentConverges == UserView(rec) = UserView(RefRec(changes, applied))
 
-\* 4. `_ver.id` creation-version marker converges.
-InvCreationMarkerConverges ==
-    CreationMarker(rec) = CreationMarker(RefRec(changes, applied))
+\* The `_ver` tree doesn't either, down to its compacted form.
+InvCanonicalVerConverges == rec.ver = RefRec(changes, applied).ver
 
-\* 5. `_traces` map converges (keyed by live versionIds in `_ver`).
-InvTracesConverge ==
-    TracesView(rec) = TracesView(RefRec(changes, applied))
+InvDocIsVersionOrderReplay == rec.doc = PlainDoc(changes, applied, NumChanges)
 
-\* 6. Replaying any already-applied change is a complete no-op (cold-restore safety).
+InvLookupIsHighestWriter ==
+    \A p \in CheckPaths : GetRecordVersion(rec, p) = HighestWriter(changes, applied, p)
+
+InvTracesExact ==
+    rec.traces = ExpectedTraces(changes, {HighestWriter(changes, applied, p) : p \in CheckPaths} \ {0})
+
+\* Applying a change again changes nothing.
 InvIdempotent ==
     \A v \in applied : ApplyChange(rec, ChangeAt(changes, v)) = rec
 
-\* 7. Compaction never alters any path's GetVersion or the set of live versionIds
-\*    (preserving gating and `_traces` GC), and is itself idempotent.
+\* Compaction keeps the version of every path and the set of versions in `_ver`.
 InvCompactionLossless ==
-    /\ CompactVersions(rec) = rec
-    /\ \A v \in 1..NumChanges :
-        LET u == ApplyChangeUncompacted(rec, ChangeAt(changes, v))
-            c == CompactVersions(u)
-        IN /\ (u.state = "absent" /\ c.state = "absent")
-              \/ (u.state /= "absent" /\ c.state /= "absent"
-                  /\ CollectVersionIds(u.ver) = CollectVersionIds(c.ver)
-                  /\ \A p \in CheckPaths : GetVersion(u.ver, p) = GetVersion(c.ver, p))
+    \A v \in 1..NumChanges :
+        LET before == ApplyChangeUncompacted(rec, ChangeAt(changes, v)).ver
+            after  == ApplyChange(rec, ChangeAt(changes, v)).ver
+        IN /\ CollectVersionIds(before) = CollectVersionIds(after)
+           /\ \A p \in CheckPaths : GetVersion(before, p) = GetVersion(after, p)
 
-\* 8. Tombstones are sticky (action property).
-PropStickyTombstone ==
-    [][rec.state = "tomb" => rec'.state = "tomb"]_vars
+\* Compaction leaves nothing to rewrite (crdt-spec 7.1): no entry repeats its
+\* level's `*`, and no inner node is a lone `*`.
+RECURSIVE Reducible(_, _)
+Reducible(n, isRoot) ==
+    /\ n.kind = "obj"
+    /\ \/ \E k \in DOMAIN n.m : Reducible(n.m[k], FALSE)
+       \/ /\ DefaultKey \in DOMAIN n.m
+          /\ \/ ~isRoot /\ DOMAIN n.m = {DefaultKey}
+             \/ \E k \in DOMAIN n.m \ {DefaultKey} :
+                    ~(isRoot /\ k = IdField) /\ n.m[k] = n.m[DefaultKey]
+
+InvVerIrreducible == ~Reducible(rec.ver, TRUE)
 
 =============================================================================

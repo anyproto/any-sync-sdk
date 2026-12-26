@@ -39,6 +39,7 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 		if ch == nil {
 			return
 		}
+		_ = s.loadParkedAhead(ctx) // the gate reports a failure
 		needDetached := false
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
@@ -64,7 +65,8 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 	}
 }
 
-// gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied.
+// gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied,
+// and changes behind a parked one of the same dataset.
 func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate {
 	return func(ctx context.Context, ch *crdt.Change, raw []byte) (object.GateVerdict, error) {
 		allowSpaceRead := ctrl == nil || !ctrl.InBatch()
@@ -88,13 +90,24 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 			}
 		}
 		inBatch := ctrl != nil && ctrl.InBatch()
+		// A write can depend on an earlier one that is parked: a strict modify
+		// or a $inc on the create of its record. So it waits too.
+		held, waits, herr := s.parkedBefore(ctx, objectId, ch.Dataset, string(ch.VersionId), inBatch)
+		if herr != nil {
+			return object.GateVerdict{}, fmt.Errorf("gate: read detached: %w", herr)
+		}
+		for _, p := range waits {
+			if !slices.Contains(missing, p) {
+				missing = append(missing, p)
+			}
+		}
 		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
-		if len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
+		if !held && len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
 			var beforeTx func(context.Context) error
 			if ch.ChangeId != "" {
 				changeId := ch.ChangeId
 				beforeTx = func(txCtx context.Context) error {
-					return s.unparkIfExistsInTx(txCtx, changeId, !inBatch)
+					return s.unparkIfExistsInTx(txCtx, objectId, changeId, !inBatch)
 				}
 			}
 			return object.GateVerdict{
@@ -102,12 +115,12 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 				BeforeApplyTx: beforeTx,
 			}, nil
 		}
-		if len(missing) == 0 && !staleDataset {
+		if !held && len(missing) == 0 && !staleDataset {
 			var beforeTx func(context.Context) error
 			if ch.ChangeId != "" {
 				changeId := ch.ChangeId
 				beforeTx = func(txCtx context.Context) error {
-					return s.unparkIfExistsInTx(txCtx, changeId, !inBatch)
+					return s.unparkIfExistsInTx(txCtx, objectId, changeId, !inBatch)
 				}
 			}
 			return object.GateVerdict{
@@ -133,6 +146,7 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 			Pending:   missing,
 			Dataset:   ch.Dataset,
 		}
+		s.parkedAhead.add(row)
 		return object.GateVerdict{
 			Park: true,
 			ParkInTx: func(txCtx context.Context) error {
@@ -1005,7 +1019,7 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 			}
 		}
 		err = obj.ApplyClaimed(ctx, decoded, func(txCtx context.Context) (bool, error) {
-			return claimDetachedInColl(txCtx, detColl, row.ChangeId)
+			return s.claimDetachedInColl(txCtx, detColl, row.ObjectId, row.ChangeId)
 		})
 		if errors.Is(err, object.ErrClosed) {
 			_ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
@@ -1053,7 +1067,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 		claimed = append(claimed, object.ClaimedChange{
 			Change: decoded,
 			ClaimInTx: func(txCtx context.Context) (bool, error) {
-				return claimDetachedInColl(txCtx, detColl, changeId)
+				return s.claimDetachedInColl(txCtx, detColl, objectId, changeId)
 			},
 		})
 	}

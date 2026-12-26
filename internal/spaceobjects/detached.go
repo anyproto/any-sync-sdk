@@ -91,6 +91,7 @@ func (s *Store) Park(ctx context.Context, row DetachedRow) error {
 	if err != nil {
 		return err
 	}
+	s.parkedAhead.add(row)
 	return parkInColl(ctx, coll, row)
 }
 
@@ -137,6 +138,7 @@ func (s *Store) Unpark(ctx context.Context, changeId string) error {
 	if err != nil {
 		return err
 	}
+	defer s.parkedAhead.removed("")
 	return unparkInColl(ctx, coll, changeId)
 }
 
@@ -147,13 +149,15 @@ func unparkInColl(ctx context.Context, coll anystore.Collection, changeId string
 	return nil
 }
 
-func claimDetachedInColl(ctx context.Context, coll anystore.Collection, changeId string) (bool, error) {
+// claimDetachedInColl removes objectId's parked change; false when it is gone already.
+func (s *Store) claimDetachedInColl(ctx context.Context, coll anystore.Collection, objectId, changeId string) (bool, error) {
 	if err := coll.DeleteId(ctx, changeId); err != nil {
 		if errors.Is(err, anystore.ErrDocNotFound) {
 			return false, nil
 		}
 		return false, err
 	}
+	s.parkedAhead.removed(objectId)
 	return true, nil
 }
 
@@ -165,7 +169,7 @@ func (s *Store) detachedIfExists(ctx context.Context) (anystore.Collection, erro
 	return coll, err
 }
 
-func (s *Store) unparkIfExistsInTx(txCtx context.Context, changeId string, cache bool) error {
+func (s *Store) unparkIfExistsInTx(txCtx context.Context, objectId, changeId string, cache bool) error {
 	if changeId == "" {
 		return nil
 	}
@@ -173,7 +177,8 @@ func (s *Store) unparkIfExistsInTx(txCtx context.Context, changeId string, cache
 	if err != nil || detColl == nil {
 		return err
 	}
-	return unparkInColl(txCtx, detColl, changeId)
+	_, err = s.claimDetachedInColl(txCtx, detColl, objectId, changeId)
+	return err
 }
 
 func (s *Store) detachedIfExistsWithCache(ctx context.Context, cache bool) (coll anystore.Collection, cached bool, err error) {
@@ -213,10 +218,11 @@ func (s *Store) UnparkObject(ctx context.Context, objectId string) error {
 	if err != nil || coll == nil {
 		return err
 	}
-	return unparkObjectInColl(ctx, coll, objectId)
+	return s.unparkObjectInColl(ctx, coll, objectId)
 }
 
-func unparkObjectInColl(ctx context.Context, coll anystore.Collection, objectId string) error {
+func (s *Store) unparkObjectInColl(ctx context.Context, coll anystore.Collection, objectId string) error {
+	defer s.parkedAhead.removed(objectId)
 	filter := query.Key{Path: []string{"objectId"}, Filter: query.NewComp(query.CompOpEq, objectId)}
 	_, err := coll.Find(filter).Delete(ctx)
 	return err

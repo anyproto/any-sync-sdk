@@ -248,6 +248,7 @@ type Store struct {
 	mu              sync.Mutex
 	sharedColl      anystore.Collection // per-space `objects` collection, lazy-opened
 	detached        anystore.Collection // per-space `_detached` collection, lazy-opened
+	parkedAhead     parkedAhead         // what the gate knows of `_detached` without reading it
 	metaColl        anystore.Collection // shared `_meta` collection, lazy-opened
 	storeEpoch      atomic.Value        // cached string generation from `_meta`
 	parentValidator atomic.Value        // parentValidatorHolder for local collection.parentId pre-flight

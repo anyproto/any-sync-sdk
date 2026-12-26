@@ -132,12 +132,17 @@ applies it. Local writes skip it.
    change's dataset: one exists and, for a runtime dataset, its `SchemaRev`
    and handler version match the catalog's. A runtime dataset whose
    definition was removed is not current.
-3. No missing pair and a current registration: the change applies. Values
-   under a deleted owner are shed at apply.
-4. No missing pair, and the dataset is registered nowhere because its
+3. A change waits behind any parked change of the same object and dataset
+   with a lower `orderId`, whichever records the two name. It can depend on
+   that change: a strict modify lands nothing before the create of its
+   record, and a `$inc` before it is overwritten by it. The parked change's
+   missing pairs count as its own.
+4. Nothing to wait for and a current registration: the change applies.
+   Values under a deleted owner are shed at apply.
+5. Nothing to wait for, and the dataset is registered nowhere because its
    owning type is deleted: the change is skipped, neither applied nor
    parked.
-5. Otherwise it parks in the detached-changes collection.
+6. Otherwise it parks in the detached-changes collection.
 
 ShortIds have no order: a pair is known or not.
 
@@ -177,7 +182,7 @@ One per space, `<spaceId>__detached`:
   orderId:   string,                   // any-sync orderId, reused as VersionId on replay
   timestamp: number,
   payload:   binary,                   // wire-format change bytes
-  pending:   ["typeId:shortId", ...],  // missing pairs; empty when parked for a registration
+  pending:   ["typeId:shortId", ...],  // missing pairs, those of the parked changes it waits behind included; empty when parked for a registration
   dataset:   string
 }
 ```
@@ -202,16 +207,17 @@ change applies once.
 The ready rows of one object are applied in `orderId` order, the order of
 its tree, because a handler's verdict can depend on it: a strict update
 lands nothing on a record whose create has not applied, and
-`DeleteBy: author` rejects the delete of a record never created. A row is
-not held back for an earlier one that isn't ready. A ready row that fails
-to apply stays for a later pass, together with the object's rows after it.
+`DeleteBy: author` rejects the delete of a record never created. A row
+parked behind an earlier one carries that row's pairs, so it is not ready
+before it. A ready row that fails to apply stays for a later pass, together
+with the object's rows after it.
 
 A row is dropped without applying when its object is deleted, when its
 dataset is unregistered and the owning type is deleted, when the change is
 invalid as a whole (`crdt.ErrInvalidChange`), when its object is
 rebuilt, since the replay gates every change again, and when the space is
-offloaded. A row whose schema never arrives stays parked. It is never
-applied, so it does no damage; there is no GC by age.
+offloaded. A row whose schema never arrives stays parked, and so do the
+later changes of its object and dataset; there is no GC by age.
 
 ## Schema format
 

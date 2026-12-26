@@ -88,12 +88,19 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	// Holding the any-store cursor across spaceobjects.Store.Get would
 	// risk deadlocks (Get takes its own locks and may block on
 	// network-backed BuildTree).
-	var toLoad []headstorage.HeadsEntry
+	type staleTree struct {
+		id     string
+		addSeq uint64
+	}
+	var toLoad []staleTree
 	iterErr := hs.IterateEntries(ctx, headstorage.IterOpts{MinLastAddSeq: sdkSeq}, func(e headstorage.HeadsEntry) (bool, error) {
 		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted || e.Id == settingsId {
 			return true, nil
 		}
-		toLoad = append(toLoad, e)
+		if e.LastAddSeq == 0 { // the ACL, key-value and root-only trees have nothing to replay
+			return true, nil
+		}
+		toLoad = append(toLoad, staleTree{id: e.Id, addSeq: e.LastAddSeq})
 		return true, nil
 	})
 	if iterErr != nil {
@@ -111,7 +118,7 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 		// Selective mode: skip-marked trees exist only as heads-only
 		// stubs — there is nothing to restore, and Get would fire a
 		// pointless remote probe.
-		if skipped, serr := store.IsTreeSkipped(ctx, e.Id); serr == nil && skipped {
+		if skipped, serr := store.IsTreeSkipped(ctx, e.id); serr == nil && skipped {
 			continue
 		}
 		// Best-effort: a failure here (schema not present yet → parked
@@ -129,13 +136,19 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 		// stale tree in one sweep and (post boot-rework) runs
 		// concurrently with user reads. Holders must tolerate a
 		// closed handle and re-Get, as they already must for GC.
-		if _, err := store.Get(ctx, e.Id); err == nil {
-			store.Release(e.Id)
-			store.Drop(e.Id)
-		} else if e.LastAddSeq > 0 { // zero for the ACL and key-value entries, which are no objects
-			snapshot = min(snapshot, e.LastAddSeq-1)
+		obj, err := store.Get(ctx, e.id)
+		if err == nil {
+			// Get returns an open object even when its replay failed.
+			if obj.HasApplyGap() {
+				err = errors.New("stored changes are not applied")
+			}
+			store.Release(e.id)
+			store.Drop(e.id)
+		}
+		if err != nil {
+			snapshot = min(snapshot, e.addSeq-1)
 			if loadErr == nil {
-				loadErr = fmt.Errorf("spacesync: load %s: %w", e.Id, err)
+				loadErr = fmt.Errorf("spacesync: load %s: %w", e.id, err)
 			}
 		}
 	}

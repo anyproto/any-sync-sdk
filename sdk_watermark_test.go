@@ -2,6 +2,7 @@ package anysyncsdk
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -317,4 +318,64 @@ func TestCatchUp_WatermarkSkipsFailedLoads(t *testing.T) {
 	assert.Equal(t, want, got)
 	require.NoError(t, sdk.Close())
 	assert.NotZero(t, wmRead(t, dataDir, spaceId))
+}
+
+// TestCatchUp_WatermarkSkipsOpenObjectWithGap checks that an object which was
+// open before the boot pass and can't apply a stored change keeps the watermark
+// below that change.
+func TestCatchUp_WatermarkSkipsOpenObjectWithGap(t *testing.T) {
+	dataDir := t.TempDir()
+	provider := wmProvider(t, dataDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	sdk, err := Open(ctx, wmConfig(t, dataDir), provider)
+	require.NoError(t, err)
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "WM"})
+	require.NoError(t, err)
+	spaceId := sp.Id()
+	ids := make([]string, 3)
+	for i := range ids {
+		ids[i], err = sp.Objects().Create(ctx, space.CreateObjectOpts{Type: "wm-blocks-type"})
+		require.NoError(t, err)
+	}
+	require.NoError(t, sdk.Close())
+	w1 := wmRead(t, dataDir, spaceId)
+
+	opened := make(chan *SDK, 1)
+	bootstrapTestHook = func(hctx context.Context) {
+		st, err := (<-opened).spaces.StoreFor(hctx, spaceId)
+		if !assert.NoError(t, err) {
+			return
+		}
+		for i, id := range ids {
+			obj, err := st.Get(hctx, id)
+			if !assert.NoError(t, err) {
+				return
+			}
+			if i == 1 {
+				obj.Controller().SetApplyHook(func(context.Context, *crdt.Change, []string, *crdt.ApplyResult) error {
+					return errors.New("disk")
+				})
+			}
+			_, err = obj.LocalWrite(hctx, crdt.Change{Dataset: wmDataset, Records: []crdt.RecordChange{{Id: "rec", Upsert: true}}})
+			assert.Equal(t, i == 1, err != nil, "write %d: %v", i, err)
+		}
+	}
+	t.Cleanup(func() { bootstrapTestHook = nil })
+	sdk, err = Open(ctx, wmConfig(t, dataDir), provider)
+	require.NoError(t, err)
+	opened <- sdk
+	<-sdk.BootstrapDone()
+	bootstrapTestHook = nil
+	assert.False(t, sdk.isCaughtUp(spaceId))
+	require.NoError(t, sdk.Close())
+	assert.Equal(t, w1+1, wmRead(t, dataDir, spaceId), "only the write before the failed one is passed")
+
+	sdk, err = Open(ctx, wmConfig(t, dataDir), provider)
+	require.NoError(t, err)
+	<-sdk.BootstrapDone()
+	assert.True(t, sdk.isCaughtUp(spaceId))
+	require.NoError(t, sdk.Close())
+	assert.Equal(t, w1+3, wmRead(t, dataDir, spaceId))
 }

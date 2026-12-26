@@ -4,14 +4,21 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
+	"github.com/anyproto/any-sync-sdk/internal/readstate"
+	"github.com/anyproto/any-sync-sdk/internal/subscribe"
 )
 
 // ltOnce is the probe count of ids each applied exactly once.
@@ -463,4 +470,665 @@ func TestLoad_UnwipedRebuildAlwaysWipesOnResume(t *testing.T) {
 	assert.Equal(t, ltNormalize(t, clean.rows), ltNormalize(t, st.rows))
 	assert.False(t, st.pendingLeaves)
 	s.close()
+}
+
+const (
+	ltSecondDataset     = "lt_second"
+	ltSecondDataVersion = "lt-second-v1"
+)
+
+// ltSecondTypes adds a second tracked dataset to the fixture's.
+func ltSecondTypes(version int, probe *ltProbe) []handler.Type {
+	second := ltTypes(1, probe)[0]
+	second.Id, second.Name = "loadtest-second", "Second"
+	second.Datasets[0].Name = ltSecondDataset
+	second.Datasets[0].DataVersion = ltSecondDataVersion
+	return append(ltTypes(version, probe), second)
+}
+
+// unreadScansDB counts the scans of the unread set a store runs.
+type unreadScansDB struct {
+	anystore.DB
+	scans atomic.Int64
+}
+
+func (d *unreadScansDB) Collection(ctx context.Context, name string, opts ...anystore.CollectionOptions) (anystore.Collection, error) {
+	coll, err := d.DB.Collection(ctx, name, opts...)
+	if err != nil || name != readstate.UnreadCollectionName {
+		return coll, err
+	}
+	return &unreadScansColl{Collection: coll, db: d}, nil
+}
+
+type unreadScansColl struct {
+	anystore.Collection
+	db *unreadScansDB
+}
+
+func (c *unreadScansColl) Find(filter any) anystore.Query {
+	c.db.scans.Add(1)
+	return c.Collection.Find(filter)
+}
+
+// writeSecond stores one synced change of the second dataset.
+func (s *loadSession) writeSecond(obj *object.Object, record string) string {
+	s.t.Helper()
+	a := &anyenc.Arena{}
+	res, err := obj.LocalWrite(s.env.ctx, crdt.Change{
+		Dataset:     ltSecondDataset,
+		DataVersion: ltSecondDataVersion,
+		Records: []crdt.RecordChange{{Id: record, Upsert: true, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{ltText}, Payload: a.NewString("second " + record)},
+		}}},
+	})
+	require.NoError(s.t, err)
+	require.Empty(s.t, res.Rejections)
+	return res.ChangeId
+}
+
+// remove stores one synced delete of a record of the first dataset.
+func (s *loadSession) remove(obj *object.Object, record string) string {
+	s.t.Helper()
+	res, err := obj.LocalWrite(s.env.ctx, crdt.Change{Dataset: ltDataset, DataVersion: ltDataVersion,
+		Records: []crdt.RecordChange{{Id: record, Ops: []crdt.Op{{Type: crdt.OpDelete}}}}})
+	require.NoError(s.t, err)
+	require.Empty(s.t, res.Rejections)
+	return res.ChangeId
+}
+
+// cut loads objectId and cancels the load inside its at-th synced apply.
+// The sweep is off: it would run a cut rebuild again at once.
+func (s *loadSession) cut(objectId string, at int) {
+	s.t.Helper()
+	s.st.stopSweep()
+	ctx, cancel := context.WithCancel(s.env.ctx)
+	defer cancel()
+	s.env.probe.reset(at, cancel)
+	_, err := s.st.load(ctx, objectId, loadInput{})
+	require.ErrorIs(s.t, err, context.Canceled)
+	s.env.probe.reset(0, nil)
+}
+
+func (s *loadSession) unreadCounts(objectId string) map[string]int {
+	s.t.Helper()
+	counts, err := s.st.ReadState().Counts(s.env.ctx, objectId)
+	require.NoError(s.t, err)
+	return counts
+}
+
+// ltParked is a device whose older build read an object's first changes
+// and parked two changes of a dataset it lacked.
+type ltParked struct {
+	env      *loadEnv
+	objectId string
+	first    []string
+	second   []string
+}
+
+func ltParkedSetup(t *testing.T) ltParked {
+	t.Helper()
+	a, b := newLoadEnv(t, "a"), newLoadEnv(t, "b")
+	w := a.openTypes(t, "live", ltSecondTypes(1, a.probe))
+	objectId, first := w.createWithHistory(2)
+
+	old := b.open(t, "live", 1)
+	obj, err := old.st.PutTreeFromPayload(b.ctx, a.treePayload(t, objectId))
+	require.NoError(t, err)
+	b.deliver(t, obj, a.treePayload(t, objectId))
+	_, unread := old.readState(objectId)
+	require.Equal(t, ltSorted(first), unread)
+	second := []string{w.writeSecond(w.get(objectId), "s1"), w.writeSecond(w.get(objectId), "s2")}
+	b.deliver(t, obj, a.treePayload(t, objectId))
+	require.Len(t, countDetached(t, b.ctx, old.st), 2)
+	_, unread = old.readState(objectId)
+	require.Equal(t, ltSorted(first), unread, "a parked change is not unread yet")
+	old.close()
+	return ltParked{env: b, objectId: objectId, first: first, second: second}
+}
+
+// Changes stored past the watermark are unread after the load, rebuild or not.
+func TestLoad_RebuildTracksChangesPastTheWatermark(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("handler version %d", version), func(t *testing.T) {
+			env := newLoadEnv(t, "a")
+			w := env.open(t, "writer", 1)
+			objectId, _ := w.createWithHistory(6)
+			w.close()
+			r := env.open(t, "reader", 1)
+			r.get(objectId)
+			seeded, unread := r.readState(objectId)
+			require.True(t, seeded)
+			require.Empty(t, unread)
+			r.close()
+
+			w = env.open(t, "writer", 1)
+			more := w.appendHistory(w.get(objectId), 6, 4)
+			w.close()
+
+			r = env.open(t, "reader", version)
+			r.get(objectId)
+			assert.Equal(t, ltExpectedTexts(10), ltTexts(t, r.state(objectId).rows))
+			_, unread = r.readState(objectId)
+			assert.Equal(t, ltSorted(more), unread)
+			assert.Equal(t, map[string]int{"note": len(more)}, r.unreadCounts(objectId))
+		})
+	}
+}
+
+// Changes an older build parked are unread once the dataset is here,
+// whether a drain or a rebuild applies them.
+func TestLoad_RebuildTracksParkedChanges(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		for _, drainFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("handler version %d, drain first %v", version, drainFirst), func(t *testing.T) {
+				p := ltParkedSetup(t)
+				r := p.env.openTypes(t, "live", ltSecondTypes(version, p.env.probe))
+				if drainFirst {
+					require.NoError(t, r.st.Drain(p.env.ctx))
+					r.get(p.objectId)
+				} else {
+					r.get(p.objectId)
+					require.NoError(t, r.st.Drain(p.env.ctx))
+				}
+				require.Empty(t, countDetached(t, p.env.ctx, r.st))
+				coll, err := r.db.OpenCollection(p.env.ctx, p.objectId+"_"+ltSecondDataset)
+				require.NoError(t, err)
+				require.Len(t, r.docs(coll), 2)
+				_, unread := r.readState(p.objectId)
+				assert.Equal(t, ltSorted(slices.Concat(p.first, p.second)), unread)
+				assert.Equal(t, map[string]int{"note": 4}, r.unreadCounts(p.objectId))
+			})
+		}
+	}
+}
+
+// A delete stored past the watermark clears the unread message it deletes.
+func TestLoad_RebuildClearsADeletedUnreadMessage(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("handler version %d", version), func(t *testing.T) {
+			env := newLoadEnv(t, "a")
+			w := env.open(t, "writer", 1)
+			objectId, _ := w.createWithHistory(3)
+			w.close()
+			r := env.open(t, "reader", 1)
+			r.get(objectId)
+			r.close()
+
+			w = env.open(t, "writer", 1)
+			msg := w.write(w.get(objectId), "m1", "hello")
+			w.close()
+			r = env.open(t, "reader", 1)
+			r.get(objectId)
+			_, unread := r.readState(objectId)
+			require.Equal(t, []string{msg}, unread)
+			r.close()
+
+			w = env.open(t, "writer", 1)
+			w.remove(w.get(objectId), "m1")
+			w.close()
+
+			r = env.open(t, "reader", version)
+			r.get(objectId)
+			_, unread = r.readState(objectId)
+			assert.NotContains(t, unread, msg)
+		})
+	}
+}
+
+// The test classifier tracks deletes, so an applied delete is unread
+// itself. A rebuild that replays it keeps that entry.
+func TestLoad_RebuildKeepsAnUnreadDelete(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	w := env.open(t, "writer", 1)
+	objectId, _ := w.createWithHistory(3)
+	r := env.open(t, "reader", 1)
+	r.get(objectId)
+	r.close()
+	del := w.remove(w.get(objectId), ltRecords[1])
+	w.close()
+	r = env.open(t, "reader", 1)
+	r.get(objectId)
+	_, unread := r.readState(objectId)
+	require.Equal(t, []string{del}, unread)
+	r.close()
+
+	r = env.open(t, "reader", 2)
+	r.get(objectId)
+	_, unread = r.readState(objectId)
+	assert.Equal(t, []string{del}, unread)
+	assert.Equal(t, map[string]int{"note": 1}, r.unreadCounts(objectId))
+}
+
+// Two datasets of one object hold a record under the same id. A rebuild
+// that replays the delete in one keeps the other's unread record.
+func TestLoad_RebuildKeepsAnUnreadRecordOfAnotherDataset(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	w := env.openTypes(t, "writer", ltSecondTypes(1, env.probe))
+	objectId, _ := w.createWithHistory(1)
+	r := env.openTypes(t, "reader", ltSecondTypes(1, env.probe))
+	r.get(objectId)
+	r.close()
+	obj := w.get(objectId)
+	w.write(obj, "m1", "x")
+	del := w.remove(obj, "m1")
+	other := w.writeSecond(obj, "m1")
+	w.close()
+	r = env.openTypes(t, "reader", ltSecondTypes(1, env.probe))
+	r.get(objectId)
+	_, unread := r.readState(objectId)
+	require.Equal(t, ltSorted([]string{del, other}), unread)
+	r.close()
+
+	r = env.openTypes(t, "reader", ltSecondTypes(2, env.probe))
+	r.get(objectId)
+	_, unread = r.readState(objectId)
+	assert.Equal(t, ltSorted([]string{del, other}), unread)
+	assert.Equal(t, map[string]int{"note": 2}, r.unreadCounts(objectId))
+}
+
+// A rebuild replays every delete the object has applied. It reads the
+// object's unread records once, not once per delete.
+func TestLoad_RebuildReadsTheUnreadRecordsOnce(t *testing.T) {
+	const deletes = 40
+	env := newLoadEnv(t, "a")
+	w := env.open(t, "writer", 1)
+	objectId, _ := w.createWithHistory(1)
+	obj := w.get(objectId)
+	for i := range deletes {
+		w.write(obj, fmt.Sprintf("d%d", i), "x")
+	}
+	for i := range deletes {
+		w.remove(obj, fmt.Sprintf("d%d", i))
+	}
+	r := env.open(t, "reader", 1)
+	r.get(objectId)
+	r.close()
+	msg := w.write(obj, "u1", "y")
+	w.close()
+	r = env.open(t, "reader", 1)
+	r.get(objectId)
+	r.close()
+
+	probe := &unreadScansDB{}
+	env.wrapDB = func(db anystore.DB) anystore.DB {
+		probe.DB = db
+		return probe
+	}
+	r = env.open(t, "reader", 2)
+	r.get(objectId)
+	scans := probe.scans.Load()
+	_, unread := r.readState(objectId)
+	assert.Equal(t, []string{msg}, unread)
+	assert.Less(t, scans, int64(deletes/4))
+}
+
+// A build that lacks a dataset rewinds an object with parked changes of
+// it and is cut. The build that has the dataset finishes the rebuild and
+// tracks those changes: they apply for the first time.
+func TestLoad_CutRebuildTracksChangesParkedForAnUnknownDataset(t *testing.T) {
+	p := ltParkedSetup(t)
+	r := p.env.open(t, "live", 2)
+	r.cut(p.objectId, 1)
+	r.close()
+
+	r = p.env.openTypes(t, "live", ltSecondTypes(2, p.env.probe))
+	r.get(p.objectId)
+	require.NoError(t, r.st.Drain(p.env.ctx))
+	require.Empty(t, countDetached(t, p.env.ctx, r.st))
+	coll, err := r.db.OpenCollection(p.env.ctx, p.objectId+"_"+ltSecondDataset)
+	require.NoError(t, err)
+	require.Len(t, r.docs(coll), 2)
+	_, unread := r.readState(p.objectId)
+	assert.Equal(t, ltSorted(slices.Concat(p.first, p.second)), unread)
+	assert.Equal(t, map[string]int{"note": 4}, r.unreadCounts(p.objectId))
+}
+
+// A build that tracked no reads loaded the object. The first load that
+// tracks them seeds it from the frontier another device published, and
+// everything past that frontier is unread: the rebuild it runs does not
+// limit the seed to the changes it applies for the first time.
+func TestLoad_RebuildOfAnUnseededObjectTracksPastThePublishedFrontier(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	w := env.open(t, "writer", 1)
+	objectId, first := w.createWithHistory(3)
+	untracked := ltTypes(1, env.probe)
+	untracked[0].Datasets[0].ReadTracking = nil
+	r := env.openTypes(t, "reader", untracked)
+	r.get(objectId)
+	require.Nil(t, r.st.ReadState())
+	r.close()
+	later := w.appendHistory(w.get(objectId), 3, 2)
+	w.close()
+
+	r = env.open(t, "reader", 2)
+	r.st.seedHeads = func(context.Context, string) ([][]string, error) {
+		return [][]string{{first[1]}}, nil
+	}
+	r.get(objectId)
+	seeded, unread := r.readState(objectId)
+	assert.True(t, seeded)
+	assert.Equal(t, ltSorted(append([]string{first[2]}, later...)), unread)
+}
+
+// A forced rebuild rewinds twice: at Reindex and at the load it starts.
+// The second rewind keeps what the first recorded.
+func TestLoad_ForcedRebuildClassifiesOnlyParkedChanges(t *testing.T) {
+	p := ltParkedSetup(t)
+	var classified []string
+	types := ltSecondTypes(1, p.env.probe)
+	for i := range types {
+		rt := *types[i].Datasets[0].ReadTracking
+		classify := rt.Classify
+		rt.Classify = func(ctx *crdt.ChangeCtx, rec *crdt.RecordChange) crdt.ReadClassification {
+			classified = append(classified, ctx.Change.ChangeId)
+			return classify(ctx, rec)
+		}
+		types[i].Datasets[0].ReadTracking = &rt
+	}
+	r := p.env.openTypes(t, "live", types)
+	require.Len(t, countDetached(t, p.env.ctx, r.st), 2)
+
+	require.NoError(t, r.st.Reindex(p.env.ctx, p.objectId))
+	assert.ElementsMatch(t, p.second, classified, "what was applied before is not classified again")
+	require.Empty(t, countDetached(t, p.env.ctx, r.st))
+	_, unread := r.readState(p.objectId)
+	assert.Equal(t, ltSorted(slices.Concat(p.first, p.second)), unread)
+	assert.Equal(t, map[string]int{"note": 4}, r.unreadCounts(p.objectId))
+
+	classified = nil
+	require.NoError(t, r.st.Reindex(p.env.ctx, p.objectId))
+	assert.Empty(t, classified, "the finished rebuild left no baseline behind")
+	assert.Equal(t, map[string]int{"note": 4}, r.unreadCounts(p.objectId))
+}
+
+// A rebuild cut after it tracked some new changes tracks the rest when it
+// resumes, and each once when a newer handler version rebuilds from the start.
+func TestLoad_CutRebuildTracksEachNewChangeOnce(t *testing.T) {
+	for _, version := range []int{2, 3} {
+		t.Run(fmt.Sprintf("next load at handler version %d", version), func(t *testing.T) {
+			env := newLoadEnv(t, "a")
+			w := env.open(t, "writer", 1)
+			objectId, _ := w.createWithHistory(6)
+			w.close()
+			r := env.open(t, "reader", 1)
+			r.get(objectId)
+			r.close()
+			w = env.open(t, "writer", 1)
+			more := w.appendHistory(w.get(objectId), 6, 4)
+			w.close()
+
+			r = env.open(t, "reader", 2)
+			r.cut(objectId, 9)
+			_, unread := r.readState(objectId)
+			require.Equal(t, ltSorted(more[:2]), unread, "the cut rebuild tracked what it applied")
+			r.close()
+
+			r = env.open(t, "reader", version)
+			r.get(objectId)
+			assert.Equal(t, ltExpectedTexts(10), ltTexts(t, r.state(objectId).rows))
+			_, unread = r.readState(objectId)
+			assert.Equal(t, ltSorted(more), unread)
+			assert.Equal(t, map[string]int{"note": len(more)}, r.unreadCounts(objectId))
+		})
+	}
+}
+
+// A store that tracks no reads records no baseline.
+func TestLoad_RebuildWithoutReadTrackingRecordsNoBaseline(t *testing.T) {
+	untracked := func(version int, probe *ltProbe) []handler.Type {
+		types := ltTypes(version, probe)
+		types[0].Datasets[0].ReadTracking = nil
+		return types
+	}
+	env := newLoadEnv(t, "a")
+	s := env.openTypes(t, "sdk", untracked(1, env.probe))
+	objectId, _ := s.createWithHistory(3)
+	require.NoError(t, s.st.Park(env.ctx, DetachedRow{ChangeId: "parked", SpaceId: env.spaceId, ObjectId: objectId, Dataset: ltDataset}))
+	s.close()
+
+	s = env.openTypes(t, "sdk", untracked(2, env.probe))
+	require.Nil(t, s.st.ReadState())
+	s.cut(objectId, 2)
+
+	require.Empty(t, countDetached(t, env.ctx, s.st), "the rewind unparks")
+	metaColl, err := s.db.Collection(env.ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	row, ok, err := crdt.ReadMetaRow(env.ctx, metaColl, objectId)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, row.ReindexPending)
+	assert.Nil(t, row.ReindexBaseline)
+	names, err := s.db.GetCollectionNames(env.ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, names, crdt.ReindexParkedCollectionName)
+}
+
+// A rebuild left in flight by a build that recorded no baseline classifies
+// nothing. A change that arrives once that rebuild has finished, before
+// its load returns, is a live change and is tracked.
+func TestLoad_ChangeAfterARebuildWithoutBaselineIsTracked(t *testing.T) {
+	untracked := func(version int, probe *ltProbe) []handler.Type {
+		types := ltTypes(version, probe)
+		types[0].Datasets[0].ReadTracking = nil
+		return types
+	}
+	w, r := newLoadEnv(t, "w"), newLoadEnv(t, "r")
+	s := r.open(t, "sdk", 1)
+	objectId, _ := s.createWithHistory(3)
+	seeded, before := s.readState(objectId)
+	require.True(t, seeded)
+	base := r.treePayload(t, objectId)
+	s.close()
+	writer := w.open(t, "sdk", 1)
+	obj, err := writer.st.PutTreeFromPayload(w.ctx, base)
+	require.NoError(t, err)
+	w.deliver(t, obj, base)
+	live := writer.write(obj, "live", "late")
+	payload := w.treePayload(t, objectId)
+
+	s = r.openTypes(t, "sdk", untracked(2, r.probe))
+	s.cut(objectId, 2)
+	s.close()
+
+	s = r.open(t, "sdk", 2)
+	var fired atomic.Bool
+	delivered := make(chan error, 1)
+	applied := func() bool {
+		coll, err := s.db.OpenCollection(r.ctx, objectId+"_"+ltDataset)
+		if err != nil {
+			return false
+		}
+		_, err = coll.FindId(r.ctx, "live")
+		return err == nil
+	}
+	none := func(func(string, *anyenc.Value)) error { return nil }
+	sub, err := s.st.engine.Subscribe(subscribe.SubConfig{
+		Scope: subscribe.Scope{ObjectId: objectId, Dataset: ltDataset},
+		// The engine re-reads the object's windows at the end of the load.
+		Refill: func(source any) (subscribe.RefillRead, error) {
+			obj, _ := source.(*object.Object)
+			if ls := s.st.loadOf(objectId); obj != nil && ls != nil && ls.flags.Load()&loadFlagRebuilding == 0 && fired.CompareAndSwap(false, true) {
+				go func() {
+					tree := obj.Tree()
+					tree.Lock()
+					defer tree.Unlock()
+					_, err := tree.AddRawChanges(r.ctx, objecttree.RawChangesPayload{NewHeads: payload.Heads, RawChanges: payload.Changes})
+					delivered <- err
+				}()
+				// The apply commits, then waits for the engine this read holds.
+				require.Eventually(t, applied, 10*time.Second, time.Millisecond)
+			}
+			return subscribe.RefillRead{Rows: none, Close: func() {}}, nil
+		},
+	}, none)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Close() })
+	s.get(objectId)
+	require.True(t, fired.Load())
+	require.NoError(t, <-delivered)
+	_, unread := s.readState(objectId)
+	assert.ElementsMatch(t, append(before, live), unread)
+}
+
+// A purge of an object whose rebuild was cut removes what the rewind recorded.
+func TestLoad_PurgeRemovesACutRebuildsParkedIds(t *testing.T) {
+	purges := map[string]func(st *Store, ctx context.Context, objectId string) error{
+		"one object": func(st *Store, ctx context.Context, objectId string) error { return st.purgeObject(ctx, objectId) },
+		"a batch": func(st *Store, ctx context.Context, objectId string) error {
+			return st.PurgeObjects(ctx, []string{objectId})
+		},
+	}
+	for name, purge := range purges {
+		t.Run(name, func(t *testing.T) {
+			p := ltParkedSetup(t)
+			r := p.env.openTypes(t, "live", ltSecondTypes(2, p.env.probe))
+			r.cut(p.objectId, 1)
+			owners, err := crdt.ReindexParkedOwners(p.env.ctx, r.db)
+			require.NoError(t, err)
+			require.Equal(t, []string{p.objectId}, owners)
+
+			require.NoError(t, purge(r.st, p.env.ctx, p.objectId))
+			owners, err = crdt.ReindexParkedOwners(p.env.ctx, r.db)
+			require.NoError(t, err)
+			assert.Empty(t, owners)
+		})
+	}
+}
+
+func TestLoadState_TrackFromBaseline(t *testing.T) {
+	base := &crdt.ReindexBaseline{MaxAddSeq: 3}
+	tests := []struct {
+		name     string
+		flags    uint32
+		base     *crdt.ReindexBaseline
+		wantBase *crdt.ReindexBaseline
+		wantSkip bool
+	}{
+		{"a rebuild with a baseline tracks from it", loadFlagRebuilding | loadFlagSkipReadTrack, base, base, false},
+		{"a rebuild without one skips", loadFlagRebuilding | loadFlagSkipReadTrack, nil, nil, true},
+		{"a first-sight seed skips", loadFlagSeedPending | loadFlagSkipReadTrack, base, nil, true},
+		{"a seed from published heads tracks all", loadFlagSeedPending, base, nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ls := &loadState{}
+			ls.addFlags(tc.flags)
+			ls.trackFromBaseline(tc.base)
+			assert.Same(t, tc.wantBase, ls.readBaseline.Load())
+			assert.Equal(t, tc.wantSkip, ls.flags.Load()&loadFlagSkipReadTrack != 0)
+		})
+	}
+}
+
+func TestUnparkForBaseline(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	types := ltTypes(1, env.probe)
+	plain := ltTypes(1, env.probe)[0]
+	plain.Id, plain.Name = "loadtest-plain", "Plain"
+	plain.Datasets[0].Name = "lt_plain"
+	plain.Datasets[0].ReadTracking = nil
+	s := env.openTypes(t, "sdk", append(types, plain))
+	park := func(objectId string, datasets map[string]string) {
+		for name, dataset := range datasets {
+			require.NoError(t, s.st.Park(env.ctx, DetachedRow{ChangeId: objectId + "-" + name, SpaceId: env.spaceId, ObjectId: objectId, Dataset: dataset}))
+		}
+	}
+	rows := map[string]string{"tracked": ltDataset, "untracked": "lt_plain", "unnamed": "", "unknown": "lt_later"}
+	park("obj1", rows)
+	park("other", map[string]string{"kept": ltDataset})
+	coll, err := s.st.Detached(env.ctx)
+	require.NoError(t, err)
+	unpark := func(objectId string) []string {
+		tx, err := s.db.WriteTx(env.ctx)
+		require.NoError(t, err)
+		ids, err := s.st.unparkForBaseline(tx.Context(), coll, objectId)
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+		return ids
+	}
+
+	// A later build or a module may track a dataset nothing declares yet.
+	assert.ElementsMatch(t, []string{"obj1-tracked", "obj1-unnamed", "obj1-unknown"}, unpark("obj1"))
+
+	left := countDetached(t, env.ctx, s.st)
+	require.Len(t, left, 1)
+	assert.Equal(t, "other-kept", left[0].ChangeId)
+}
+
+// A change the rebuild replays was classified when it first applied. Its
+// landed delete clears what older changes of its dataset left unread on
+// the record, and nothing else.
+func TestReadApplyHook_ReplayedDeleteClearsOlderEntriesOfItsDataset(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	w := env.openTypes(t, "writer", ltSecondTypes(1, env.probe))
+	objectId, _ := w.createWithHistory(3)
+	w.close()
+	r := env.openTypes(t, "reader", ltSecondTypes(1, env.probe))
+	obj := r.get(objectId)
+	_, unread := r.readState(objectId)
+	require.Empty(t, unread)
+
+	hook := r.st.readApplyHook(obj.Controller())
+	ls := r.st.beginLoad(objectId)
+	defer r.st.endLoad(objectId, ls)
+	// A change at or below the cursor had applied: the hook replays it.
+	const cursor, replayed, firstApplied = 100, 50, 200
+	ls.readBaseline.Store(&crdt.ReindexBaseline{MaxAddSeq: cursor})
+	type step struct {
+		id, dataset, version string
+		record               string
+		addSeq               uint64
+		op                   crdt.OpType
+		lost                 bool
+	}
+	apply := func(st step) {
+		t.Helper()
+		if st.record == "" {
+			st.record = "m1"
+		}
+		ch := &crdt.Change{
+			ObjectId: objectId, ChangeId: st.id, Dataset: st.dataset, DataVersion: ltDataVersion,
+			VersionId: crdt.VersionId(st.version), AddSeq: st.addSeq, Route: crdt.RouteSynced,
+			Records: []crdt.RecordChange{{Id: st.record, Ops: []crdt.Op{{Type: st.op}}}},
+		}
+		require.True(t, ch.IsSynced())
+		applied := crdt.AppliedRecord{Id: st.record, Wrote: !st.lost, Deleted: !st.lost && st.op == crdt.OpDelete}
+		tx, err := r.db.WriteTx(env.ctx)
+		require.NoError(t, err)
+		require.NoError(t, hook(tx.Context(), ch, []string{st.record}, &crdt.ApplyResult{Records: []crdt.AppliedRecord{applied}}))
+		require.NoError(t, tx.Commit())
+	}
+	unreadIds := func() []string {
+		t.Helper()
+		_, ids := r.readState(objectId)
+		return ids
+	}
+
+	apply(step{id: "older", dataset: ltDataset, version: "a2", addSeq: firstApplied, op: crdt.OpSet})
+	apply(step{id: "other-dataset", dataset: ltSecondDataset, version: "a3", addSeq: firstApplied, op: crdt.OpSet})
+	apply(step{id: "newer", dataset: ltDataset, version: "a7", addSeq: firstApplied, op: crdt.OpSet})
+	all := []string{"newer", "older", "other-dataset"}
+	require.Equal(t, all, unreadIds())
+
+	apply(step{id: "replayed-set", dataset: ltDataset, version: "a5", addSeq: replayed, op: crdt.OpSet})
+	assert.Equal(t, all, unreadIds(), "a replayed change is not tracked")
+
+	apply(step{id: "lost-delete", dataset: ltDataset, version: "a5", addSeq: replayed, op: crdt.OpDelete, lost: true})
+	assert.Equal(t, all, unreadIds(), "a delete that did not land clears nothing")
+
+	apply(step{id: "replayed-delete", dataset: ltDataset, version: "a5", addSeq: replayed, op: crdt.OpDelete})
+	assert.Equal(t, []string{"newer", "other-dataset"}, unreadIds())
+	assert.Equal(t, map[string]int{"note": 2}, r.unreadCounts(objectId))
+
+	// A replayed delete that is unread itself keeps its own entry.
+	apply(step{id: "newer", dataset: ltDataset, version: "a7", addSeq: replayed, op: crdt.OpDelete})
+	assert.Equal(t, []string{"newer", "other-dataset"}, unreadIds())
+
+	// A message that arrived after the delete of its record had applied is
+	// made unread by the rebuild and cleared where the replay deletes it.
+	apply(step{id: "late-message", dataset: ltDataset, record: "m2", version: "b1", addSeq: firstApplied, op: crdt.OpSet})
+	require.Equal(t, []string{"late-message", "newer", "other-dataset"}, unreadIds())
+	apply(step{id: "old-delete", dataset: ltDataset, record: "m2", version: "b2", addSeq: replayed, op: crdt.OpDelete})
+	assert.Equal(t, []string{"newer", "other-dataset"}, unreadIds())
+	assert.Equal(t, map[string]int{"note": 2}, r.unreadCounts(objectId))
 }

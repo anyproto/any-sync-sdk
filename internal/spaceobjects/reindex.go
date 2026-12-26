@@ -95,6 +95,9 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	if err != nil {
 		return nil, fmt.Errorf("spaceobjects: reindex rewind %s: %w", objectId, err)
 	}
+	if ls := s.loadOf(objectId); ls != nil {
+		ls.trackFromBaseline(ctrl.ReindexBaseline())
+	}
 	if def.holdsDefs && !wiped {
 		if err := s.freezeDefinition(ctx, objectId); err != nil {
 			return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
@@ -114,11 +117,11 @@ func (s *Store) rewindForReindex(ctx context.Context, ctrl *crdt.Controller, lea
 	if def, err = s.definitionRebuildOf(ctx, objectId); err != nil {
 		return def, err
 	}
-	inTx, err := s.rewindInTx(ctx, objectId, def)
+	rw, err := s.rewindInTx(ctx, objectId, def)
 	if err != nil {
 		return def, err
 	}
-	if err = ctrl.ResetForReindexWith(ctx, leaves, inTx); err != nil {
+	if err = ctrl.ResetForReindexWith(ctx, leaves, rw); err != nil {
 		return def, err
 	}
 	if def.listed {

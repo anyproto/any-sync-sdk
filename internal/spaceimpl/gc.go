@@ -239,6 +239,16 @@ func (s *Service) sweepOrphanReindexLocal(ctx context.Context, metaColl anystore
 		gcLog.Warn("scan orphan reindex local", zap.Error(err))
 		return
 	}
+	parked, err := crdt.ReindexParkedOwners(ctx, s.db)
+	if err != nil {
+		gcLog.Warn("scan orphan reindex parked", zap.Error(err))
+		return
+	}
+	if len(parked) > 0 {
+		owners = slices.Concat(owners, parked)
+		slices.Sort(owners)
+		owners = slices.Compact(owners)
+	}
 	if len(owners) == 0 {
 		return
 	}

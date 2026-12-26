@@ -105,7 +105,7 @@ func TestUpgradeMarks_LifecycleIntermediateUpdateAndRogueStamp(t *testing.T) {
 	assert.Equal(t, []string{"obj1"}, staleAt2)
 
 	// ResetForReindexWith clears uv at the START of rebuild; replaying [fv1, fv2, fv3] repairs fv1/fv2 and re-marks uv[testDS]=2 for fv3.
-	require.NoError(t, c2.ResetForReindexWith(ctx, nil, nil))
+	require.NoError(t, c2.ResetForReindexWith(ctx, nil, ReindexRewind{}))
 	assert.Empty(t, c2.UpgradeVersions())
 	coll, err := db.OpenCollection(ctx, "obj1_"+testDS)
 	require.NoError(t, err)

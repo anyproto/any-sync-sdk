@@ -81,6 +81,11 @@ one; `Track=false` with a key clears it. One rule covers reaction toggles
 `reaction:<emoji>:<account>:<recordId>`, which names the toggled value,
 so un-reacting with one emoji does not clear another's entry) and
 edit-replaces-edit. One key per change: the first non-empty key wins.
+An entry yields only to a newer change of its key: a change older than the
+entry its key holds, applied late (a drained parked change, a concurrent
+branch), neither replaces nor clears that entry and adds none. A key
+whose entry is gone, read or cleared by a newer change, keeps no version
+to compare with: an older tracked change applied late then makes an entry.
 
 **Audience.** `Audience` is a typed any-store filter matched against the
 target record after the change applies (one in-transaction point read).
@@ -236,7 +241,9 @@ type ReadCursor struct {
 - The cursor is a value. A call is point reads and one indexed page, and
   nothing is held between calls.
 - Entries keep their `stateSeq` across restarts and handler-version
-  rebuilds, which suppress classification (`docs/versioning.md`). A keyed
+  rebuilds: a rebuild classifies only the changes it applies for the first
+  time, and a change classified again keeps its entry
+  (`docs/versioning.md`). A keyed
   change that replaces a still-unread entry (a re-edited mention) is a new
   entry with its own: a consumer past the old one is handed it.
 - The order is arrival on this device, not authorship. While a device

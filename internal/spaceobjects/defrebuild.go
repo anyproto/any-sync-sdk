@@ -47,31 +47,31 @@ func (s *Store) definitionRebuildOf(ctx context.Context, objectId string) (d def
 // rewindInTx returns what a rebuild's rewind transaction does next to the
 // rewind itself: it drops the object's parked changes and lists a
 // definition object as rebuilding.
-func (s *Store) rewindInTx(ctx context.Context, objectId string, d definitionRebuild) (func(txCtx context.Context) error, error) {
+func (s *Store) rewindInTx(ctx context.Context, objectId string, d definitionRebuild) (rw crdt.ReindexRewind, err error) {
+	baseline := s.readState != nil
+	rw.Baseline = baseline
 	detColl, err := s.detachedIfExists(ctx)
 	if err != nil {
-		return nil, err
+		return rw, err
 	}
-	var metaColl anystore.Collection
-	if d.listed && !s.definitionRebuilding(objectId) {
-		if metaColl, err = s.metaCollection(ctx); err != nil {
-			return nil, err
-		}
-	}
-	if detColl == nil && metaColl == nil {
-		return nil, nil
-	}
-	return func(txCtx context.Context) error {
-		if detColl != nil {
-			if err := unparkObjectInColl(txCtx, detColl, objectId); err != nil {
-				return err
+	if detColl != nil {
+		rw.Unpark = func(txCtx context.Context) ([]string, error) {
+			if !baseline {
+				return nil, unparkObjectInColl(txCtx, detColl, objectId)
 			}
+			return s.unparkForBaseline(txCtx, detColl, objectId)
 		}
-		if metaColl != nil {
+	}
+	if d.listed && !s.definitionRebuilding(objectId) {
+		metaColl, merr := s.metaCollection(ctx)
+		if merr != nil {
+			return rw, merr
+		}
+		rw.InTx = func(txCtx context.Context) error {
 			return crdt.AddRebuildingDefinition(txCtx, metaColl, s.spaceId, objectId)
 		}
-		return nil
-	}, nil
+	}
+	return rw, nil
 }
 
 func (s *Store) definitionRebuilding(objectId string) bool {

@@ -69,6 +69,10 @@ const (
 	// metaRebuildingDefsKey on the `space:<id>` row lists the definition
 	// objects whose rebuild has started and not finished.
 	metaRebuildingDefsKey = "rd"
+	// metaReindexBaselineKey holds what the object had applied when its
+	// rebuild rewound it: {q, w, p}. Meaningful only next to rp.
+	metaReindexBaselineKey = "rb"
+	metaBaselineProtoKey   = "p"
 
 	collParentMetaPrefix = "cp:"
 	collParentField      = "p"
@@ -173,10 +177,13 @@ type MetaRow struct {
 	HandlerVersions map[string]int
 	UpgradeVersions map[string]int
 	ReindexLeaves   []LocalLeaf
+	ReindexBaseline *ReindexBaseline
 }
 
 // MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched unless ReplaceVersions is set.
 type MetaWrite struct {
+	// Baseline, when set, is stored as the rebuild's baseline.
+	Baseline             *ReindexBaseline
 	Window               *ReplayWindow
 	HandlerVersions      map[string]int
 	UpgradeMarks         map[string]int
@@ -221,12 +228,12 @@ func DecodeMetaRow(v *anyenc.Value) (row MetaRow) {
 func decodeMetaCore(v *anyenc.Value, row *MetaRow) {
 	row.MaxAddSeq = uint64(v.GetInt(metaAddSeqKey))
 	row.MaxApplySeq = uint64(v.GetInt(metaApplySeqKey))
-	if w := v.Get(metaReplayWindowKey); w != nil && w.Type() == anyenc.TypeObject {
-		if target := uint64(w.GetInt(metaWindowTargetKey)); target > 0 {
-			row.Window = &ReplayWindow{
-				Target:  target,
-				OrderId: w.GetString(metaWindowOrderKey),
-			}
+	row.Window = decodeReplayWindow(v)
+	if rb := v.Get(metaReindexBaselineKey); rb != nil && rb.Type() == anyenc.TypeObject {
+		row.ReindexBaseline = &ReindexBaseline{
+			MaxAddSeq: uint64(rb.GetInt(metaAddSeqKey)),
+			Window:    decodeReplayWindow(rb),
+			ProtoMark: rb.GetInt(metaBaselineProtoKey),
 		}
 	}
 	row.Deleted = v.GetBool(metaDeletedKey)
@@ -244,6 +251,18 @@ func decodeMetaCore(v *anyenc.Value, row *MetaRow) {
 		row.ReindexPending = true
 		row.ReindexLeaves = decodeLocalLeaves(rl)
 	}
+}
+
+func decodeReplayWindow(v *anyenc.Value) *ReplayWindow {
+	w := v.Get(metaReplayWindowKey)
+	if w == nil || w.Type() != anyenc.TypeObject {
+		return nil
+	}
+	target := uint64(w.GetInt(metaWindowTargetKey))
+	if target == 0 {
+		return nil
+	}
+	return &ReplayWindow{Target: target, OrderId: w.GetString(metaWindowOrderKey)}
 }
 
 func decodeHandlerVersionsInto(hv *anyenc.Value, dst map[string]int) {
@@ -270,6 +289,11 @@ func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
 	v.Set(metaAddSeqKey, a.NewNumberInt(s.maxAdd))
 	if v.Get(metaReplayWindowKey) != nil {
 		v.Del(metaReplayWindowKey)
+	}
+	// A baseline without a pending rebuild is a leftover of a build
+	// that finished the rebuild without knowing the key.
+	if v.Get(metaReindexBaselineKey) != nil && !v.GetBool(metaReindexPendingKey) {
+		v.Del(metaReindexBaselineKey)
 	}
 	// Monotonic: a purge stamps applySeq via PersistDeletionMark and a rebuild must not regress it.
 	if s.maxApply > uint64(v.GetInt(metaApplySeqKey)) {
@@ -313,7 +337,21 @@ func applyReindexMetaState(a *anyenc.Arena, v *anyenc.Value, state ReindexMetaSt
 	case ReindexMetaClear:
 		v.Del(metaReindexPendingKey)
 		v.Del(metaReindexWipedKey)
+		v.Del(metaReindexBaselineKey)
 	}
+}
+
+func applyReindexBaseline(a *anyenc.Arena, v *anyenc.Value, b *ReindexBaseline) {
+	if b == nil {
+		return
+	}
+	rb := a.NewObject()
+	rb.Set(metaAddSeqKey, a.NewNumberInt(int(b.MaxAddSeq)))
+	applyReplayWindow(a, rb, b.Window)
+	if b.ProtoMark > 0 {
+		rb.Set(metaBaselineProtoKey, a.NewNumberInt(b.ProtoMark))
+	}
+	v.Set(metaReindexBaselineKey, rb)
 }
 
 func applyUpgradeMarks(a *anyenc.Arena, v *anyenc.Value, marks map[string]int, clearUV bool) {
@@ -349,7 +387,7 @@ func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) (e
 		hv:         w.HandlerVersions,
 		replaceVer: w.ReplaceVersions,
 	}
-	if w.LocalAction == ReindexLocalKeep && w.ReindexState == ReindexMetaKeep &&
+	if w.LocalAction == ReindexLocalKeep && w.ReindexState == ReindexMetaKeep && w.Baseline == nil &&
 		(w.Window == nil || w.Window.Target == 0) && len(w.UpgradeMarks) == 0 && !w.ClearUpgradeVersions {
 		mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 			core.apply(a, v)
@@ -364,10 +402,12 @@ func WriteMetaRow(ctx context.Context, coll anystore.Collection, w MetaWrite) (e
 	win := cloneReplayWindow(w.Window)
 	marks := w.UpgradeMarks
 	clearUV := w.ClearUpgradeVersions
+	baseline := w.Baseline
 	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
 		core.apply(a, v)
 		applyReplayWindow(a, v, win)
 		applyReindexMetaState(a, v, state)
+		applyReindexBaseline(a, v, baseline)
 		applyUpgradeMarks(a, v, marks, clearUV)
 		switch action {
 		case ReindexLocalSet:
@@ -719,6 +759,12 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	if !row.Deleted && (row.ReindexPending || len(row.ReindexLeaves) > 0) {
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
+		if row.ReindexBaseline != nil && doc.Value().GetBool(metaReindexPendingKey) {
+			if row.ReindexBaseline.Parked, err = readReindexParked(ctx, c.db, c.objectId); err != nil {
+				return nil, err
+			}
+			c.reindexBaseline = row.ReindexBaseline
+		}
 		var chunkLeaves []LocalLeaf
 		if c.db != nil {
 			var lerr error

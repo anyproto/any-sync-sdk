@@ -274,3 +274,42 @@ func TestSweepOrphans_ReclaimsOrphanReindexLocalChunks(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{pendingWiped, pendingPartial}, owners)
 }
+
+func TestSweepOrphans_ReclaimsOrphanReindexParkedRows(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "sdk.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	live := testCid(t, "live-space") + ".1"
+	dead := testCid(t, "dead-space") + ".2"
+	pending := testCid(t, "pending")
+	orphan := testCid(t, "orphan")
+	purged := testCid(t, "purged")
+	deadObj := testCid(t, "dead-obj")
+
+	seedDoc(t, ctx, mustColl(t, ctx, db, live+"_objects"), testCid(t, "someone"))
+	meta := mustColl(t, ctx, db, crdt.MetaCollectionName)
+	// The rewind of each object records the changes it found parked.
+	for id, spaceId := range map[string]string{pending: live, orphan: live, purged: live, deadObj: dead} {
+		ctrl, cerr := crdt.NewController(ctx, id, db)
+		require.NoError(t, cerr)
+		ctrl.SetSpaceId(spaceId)
+		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, crdt.ReindexRewind{
+			Baseline: true,
+			Unpark:   func(context.Context) ([]string, error) { return []string{"c1", "c2"}, nil },
+		}))
+	}
+	require.NoError(t, meta.DeleteId(ctx, orphan))
+	require.NoError(t, crdt.PersistDeletionMark(ctx, meta, crdt.DeletionMark{ObjectId: purged, SpaceId: live, ApplySeq: 3}))
+	before, err := crdt.ReindexParkedOwners(ctx, db)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{pending, orphan, purged, deadObj}, before)
+
+	s := &Service{db: db}
+	require.NoError(t, s.sweepOrphans(ctx, map[string]struct{}{live: {}}, map[string]struct{}{dead: {}}))
+
+	owners, err := crdt.ReindexParkedOwners(ctx, db)
+	require.NoError(t, err)
+	assert.Equal(t, []string{pending}, owners)
+}

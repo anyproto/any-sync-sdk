@@ -222,6 +222,45 @@ func unparkObjectInColl(ctx context.Context, coll anystore.Collection, objectId 
 	return err
 }
 
+// unparkForBaseline removes every parked change of objectId and returns
+// the ids of those read tracking can cover: a change of a tracked dataset,
+// of a dataset no registration knows yet, or of a row that names no
+// dataset.
+func (s *Store) unparkForBaseline(ctx context.Context, coll anystore.Collection, objectId string) (tracked []string, err error) {
+	filter := query.Key{Path: []string{"objectId"}, Filter: query.NewComp(query.CompOpEq, objectId)}
+	iter, err := coll.Find(filter).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			_ = iter.Close()
+			return nil, derr
+		}
+		id := doc.Value().GetString("id")
+		ids = append(ids, id)
+		ds := doc.Value().GetString("dataset")
+		if s.readTrackingFor(ds) != nil || !s.DatasetRegistered(ds) {
+			tracked = append(tracked, id)
+		}
+	}
+	err = iter.Err()
+	if cerr := iter.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if err = unparkInColl(ctx, coll, id); err != nil {
+			return nil, err
+		}
+	}
+	return tracked, nil
+}
+
 func (s *Store) hasDetachedForObject(ctx context.Context, objectId string) (bool, error) {
 	coll, err := s.detachedIfExists(ctx)
 	if err != nil || coll == nil {

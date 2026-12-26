@@ -189,6 +189,9 @@ type Controller struct {
 	// reindexWiped records that the wipe finished on this rebuild.
 	reindexPending bool
 	reindexWiped   bool
+	// reindexBaseline is what the object had applied when the pending
+	// rebuild rewound it; read tracking tells first applies by it.
+	reindexBaseline *ReindexBaseline
 	// rowsPurged is set when _meta records the object's rows as purged.
 	rowsPurged    bool
 	reindexLeaves []LocalLeaf

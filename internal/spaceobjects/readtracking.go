@@ -158,8 +158,14 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 		if rt == nil || rt.Classify == nil || !ch.IsSynced() || ch.ChangeId == "" {
 			return nil
 		}
-		if s.hasLoadFlag(ch.ObjectId, loadFlagSkipReadTrack) {
-			return nil
+		ls := s.loadOf(ch.ObjectId)
+		if ls != nil {
+			if ls.flags.Load()&loadFlagSkipReadTrack != 0 {
+				return nil
+			}
+			if base := ls.readBaseline.Load(); base != nil && !base.NeverApplied(ch) {
+				return s.clearReplayedDeletes(txCtx, ls, ch, res)
+			}
 		}
 		rejected := rejectedOps(res)
 		selfAuthored := ch.Creator != "" && ch.Creator == s.selfIdentity
@@ -235,6 +241,9 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 				return err
 			}
 		}
+		if ls != nil {
+			ls.noteUnread(ch.Dataset, string(ch.VersionId), trackedIds)
+		}
 		// Untracked keyless changes still go through TrackChange: it
 		// no-ops cheaply, but must see the change to resolve a pending
 		// head another device marked before this change synced here.
@@ -254,6 +263,43 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 			SelfAuthored: selfAuthored && !trackSelf,
 		})
 	}
+}
+
+// clearReplayedDeletes drops the records a replayed change deletes from
+// the unread entries older changes of its dataset made: a change the
+// rebuild applies for the first time can make a record unread that the
+// replay deletes further on. The object's unread records are read once.
+func (s *Store) clearReplayedDeletes(txCtx context.Context, ls *loadState, ch *crdt.Change, res *crdt.ApplyResult) error {
+	if res == nil {
+		return nil
+	}
+	version := string(ch.VersionId)
+	var deleted []string
+	for i := range res.Records {
+		rec := &res.Records[i]
+		if !rec.Wrote || !rec.Deleted {
+			continue
+		}
+		if ls.unread == nil {
+			entries, _, err := s.readState.UnreadEntries(txCtx, ch.ObjectId)
+			if err != nil {
+				return err
+			}
+			ls.unread = make(map[unreadRecord]string, len(entries))
+			for _, en := range entries {
+				ls.noteUnread(en.Dataset, en.VersionId, en.RecordIds)
+			}
+		}
+		if first, ok := ls.unread[unreadRecord{ch.Dataset, rec.Id}]; ok && first < version {
+			deleted = append(deleted, rec.Id)
+		}
+	}
+	if len(deleted) == 0 {
+		return nil
+	}
+	return s.readState.ClearRecordsBefore(txCtx, readstate.Cleared{
+		ObjectId: ch.ObjectId, Dataset: ch.Dataset, Before: version, RecordIds: deleted,
+	}, res.EnsureStateSeq())
 }
 
 // rejectedOps indexes an ApplyResult's rejections by record index →

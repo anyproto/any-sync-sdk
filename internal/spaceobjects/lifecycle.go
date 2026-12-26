@@ -100,7 +100,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if rebuilding && s.gaps != nil {
 		s.gaps.Set(objectId, true)
 	}
-	// Rebuilds skip read tracking (readState survives the wipe and re-projects after);
+	// A rebuild skips read tracking until its baseline tells which changes
+	// it applies for the first time (readState survives the wipe);
 	// in-flight rebuilds also mark rebuilding up front before any seed probe.
 	firstRestore = ctrl.MaxAddSeq() == 0 || rebuilding
 	if pending {
@@ -117,6 +118,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if s.readSeedable() {
 		if seeded, sErr := s.readState.Seeded(ctx, objectId); sErr == nil && !seeded {
 			seedPending = true
+			ls.addFlags(loadFlagSeedPending)
 			publishedSets = s.publishedSeedHeads(ctx, objectId)
 			if len(publishedSets) == 0 {
 				// First-sight seed covers everything restored; skip per-change tracking.
@@ -125,6 +127,10 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 				ls.clearFlags(loadFlagSkipReadTrack)
 			}
 		}
+	}
+
+	if resume {
+		ls.trackFromBaseline(ctrl.ReindexBaseline())
 	}
 
 	// Opening the tree is the slow part. Reads go on through ctrl meanwhile
@@ -238,6 +244,10 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			return nil, err
 		}
 		ls.clearFlags(loadFlagRebuilding)
+		if !seedPending {
+			// A change that arrives before the load returns is live.
+			ls.clearFlags(loadFlagSkipReadTrack)
+		}
 		if s.gaps != nil && !obj.HasApplyGap() {
 			s.gaps.Set(objectId, false)
 		}
@@ -248,7 +258,12 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		s.restoreDeferredIfPresent(ctx, obj, objectId)
 	}
 	closeOnErr = false
-	if firstRestore && ctrl.MaxAddSeq() > 0 && !s.hasLoadFlag(objectId, loadFlagMarkedStale) {
+	// A live change can apply from here on: it holds the tree lock.
+	tree := obj.Tree()
+	tree.Lock()
+	applied := ctrl.MaxAddSeq() > 0
+	tree.Unlock()
+	if firstRestore && applied && !s.hasLoadFlag(objectId, loadFlagMarkedStale) {
 		if ix, ixErr := s.HistoryIndex(ctx); ixErr == nil {
 			if mErr := ix.MarkStale(ctx, objectId); mErr != nil {
 				storeLog.Warn("history: mark stale failed", zap.String("objectId", objectId), zap.Error(mErr))

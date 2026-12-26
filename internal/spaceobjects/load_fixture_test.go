@@ -179,6 +179,8 @@ type loadEnv struct {
 	probe    *ltProbe
 	// modules are registered with every store the device opens.
 	modules []handler.Module
+	// wrapDB, when set, wraps the database a store is opened over.
+	wrapDB func(anystore.DB) anystore.DB
 }
 
 func newLoadEnv(t *testing.T, device string) *loadEnv {
@@ -242,8 +244,12 @@ func (e *loadEnv) openTypes(t *testing.T, name string, types []handler.Type) *lo
 	t.Helper()
 	db, err := anystore.Open(e.ctx, filepath.Join(e.dir, name+".db"), nil)
 	require.NoError(t, err)
+	storeDB := db
+	if e.wrapDB != nil {
+		storeDB = e.wrapDB(db)
+	}
 	st := NewStore(StoreConfig{
-		Space: e.space(t), DB: db, SignKey: e.signKey, SpaceId: e.spaceId,
+		Space: e.space(t), DB: storeDB, SignKey: e.signKey, SpaceId: e.spaceId,
 		Alloc: object.NewVersionAllocator(""), ExtTypes: types, Modules: e.modules,
 	})
 	require.NoError(t, st.EnsureApplySeq(e.ctx))

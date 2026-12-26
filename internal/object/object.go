@@ -134,6 +134,7 @@ type Object struct {
 	spaceId           string
 	closed            bool
 	batchNotifyMore   bool
+	batchSeq          uint64
 	pendingParentSync bool
 	// replaying is true while replayLocked iterates a batch. Read by
 	// the AfterApply hook (same lock) to tell a bulk replay from a
@@ -642,7 +643,11 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 
 func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAfterApply) {
 	o.pendingParentSync = false
+	for i := range deferred {
+		o.batchSeq = max(o.batchSeq, deferred[i].res.ApplySeq)
+	}
 	defer func() {
+		o.batchSeq = 0
 		o.batchNotifyMore = false
 		o.pendingParentSync = false
 	}()
@@ -650,6 +655,14 @@ func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAft
 		o.batchNotifyMore = i+1 < len(deferred)
 		o.afterApply(ctx, o, &deferred[i].ch, &deferred[i].res)
 	}
+}
+
+// BatchApplySeq is the highest applySeq of the committed chunk being notified, 0 outside one.
+func (o *Object) BatchApplySeq() uint64 {
+	if o == nil {
+		return 0
+	}
+	return o.batchSeq
 }
 
 // DeferOrConsumeParentSync defers collection-parent synchronization while later notifications in a committed chunk remain, returning true once on the chunk's final notification.

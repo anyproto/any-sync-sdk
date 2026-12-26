@@ -581,6 +581,8 @@ func (s *Store) emitCoalescedStampEntries(ctx context.Context, b coalescedStampB
 			var err error
 			if row == nil {
 				row, err = b.ctrl.Lookup(ctx, st.Dataset, st.RowId)
+			} else {
+				row = currentRow(ctx, b.source, b.ctrl, st.Dataset, st.RowId, row)
 			}
 			if err != nil {
 				pv := func(int) (*anyenc.Value, error) { return nil, err }
@@ -638,7 +640,7 @@ func (s *Store) emitObjectStamp(ctx context.Context, ctrl *crdt.Controller, ev s
 			if i != 0 {
 				return nil, nil
 			}
-			return doc, nil
+			return currentRow(ctx, ev.source, ctrl, ev.stamp.Dataset, ev.stamp.RowId, doc), nil
 		})
 		return
 	}
@@ -701,6 +703,23 @@ func (s *Store) afterReplayFor() object.AfterReplay {
 // object has no controller to read rows from.
 var errNoController = errors.New("spaceobjects: no controller for the post-apply read")
 
+// currentRow returns the stored row when a member pass wrote the shared row
+// after doc was captured: that pass may have dispatched first, and doc would undo it.
+func currentRow(ctx context.Context, source any, ctrl *crdt.Controller, dataset, id string, doc *anyenc.Value) *anyenc.Value {
+	if !ctrl.IsShared(dataset) {
+		return doc
+	}
+	seen := doc.GetInt(crdt.ApplySeqField)
+	if obj, ok := source.(*object.Object); ok {
+		seen = max(seen, int(obj.BatchApplySeq()))
+	}
+	live, err := ctrl.LookupStored(ctx, dataset, id)
+	if err != nil || live == nil || live.GetInt(crdt.ApplySeqField) <= seen {
+		return doc
+	}
+	return live
+}
+
 func (s *Store) appliedPostValueFor(ctx context.Context, obj *object.Object, ch *crdt.Change, records []crdt.AppliedRecord) subscribe.PostValueFn {
 	if obj == nil || obj.Controller() == nil {
 		return func(int) (*anyenc.Value, error) { return nil, errNoController }
@@ -716,7 +735,7 @@ func (s *Store) appliedPostValueFor(ctx context.Context, obj *object.Object, ch 
 			return nil, nil
 		}
 		if ar.PostDoc != nil {
-			return ar.PostDoc, nil
+			return currentRow(ctx, obj, ctrl, ch.Dataset, ar.Id, ar.PostDoc), nil
 		}
 		v, err := ctrl.LookupStored(ctx, ch.Dataset, ar.Id)
 		if err != nil && !logged {

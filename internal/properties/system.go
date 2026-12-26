@@ -1300,9 +1300,6 @@ func FinalizeCollections(a *anyenc.Arena, doc *anyenc.Value, parentOf func(strin
 			return nil
 		}
 		anyVal.Del(anytype.FieldCollections)
-		if obj, _ := anyVal.Object(); obj != nil && obj.Len() == 0 {
-			doc.Del(anytype.TypeId)
-		}
 		clearDerivedFieldVer(doc, anytype.TypeId, anytype.FieldCollections)
 		return []crdt.LandedOp{{Type: crdt.OpUnset, Path: []string{anytype.TypeId, anytype.FieldCollections}}}
 	}

@@ -386,8 +386,9 @@ func TestObjectStamp_GatedOutStampNotReported(t *testing.T) {
 	assert.NotNil(t, ctrl.Get(ctx, stampNotes, "r2"), "the dataset write itself landed")
 }
 
-// Deleting an already-deleted record writes nothing and stamps nothing.
-func TestObjectStamp_RedeleteNoStamp(t *testing.T) {
+// Deleting an already-deleted record keeps the tombstone and stamps the object,
+// as on a device that got the two deletes in the other order.
+func TestObjectStamp_RedeleteStamps(t *testing.T) {
 	ctrl, _ := newStampFixture(t, notesSchema)
 	a := &anyenc.Arena{}
 	createObjectsRow(t, ctrl, "v1", 100)
@@ -400,8 +401,8 @@ func TestObjectStamp_RedeleteNoStamp(t *testing.T) {
 	res, err := ctrl.ApplyChangeWithResult(ctx, stampChange(stampNotes, "v4", 400,
 		RecordChange{Id: "r1", Ops: []Op{{Type: OpDelete}}}))
 	require.NoError(t, err)
-	assert.Empty(t, res.ObjectStamps)
-	assert.EqualValues(t, 300, modifiedAtOf(t, ctrl))
+	assert.Len(t, res.ObjectStamps, 1)
+	assert.EqualValues(t, 400, modifiedAtOf(t, ctrl))
 }
 
 // An upsert with no ops still materializes the record: a write.

@@ -864,7 +864,7 @@ Device B: $inc(views, 1) at v31
 ```
 Both apply in either order: `views = previous + 2`, `_ver.views` untouched.
 
-A `$inc` never arrives before the change that created its record: the DAG delivers ancestors first (§17).
+A `$inc` never applies before the change that created its record: the DAG delivers ancestors first, and the apply gate holds it back while that change is parked (§17).
 
 ### 15.6 Concurrent `$incGated` (not convergent)
 
@@ -897,9 +897,9 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 
 ## 17. Design Notes
 
-1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
+1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. Nor can it apply first when the creating change is parked (§8.2): the apply gate parks it behind that change ([types-properties.md](types-properties.md) § Gate). The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
 
-2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. Declared array fields avoid this restriction via hashed LWW-Element-Set `_ver` nodes (§5.3–5.4); undeclared `Dynamic` arrays follow the same single-mode rule as `$inc` (§15.4).
+2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first, also when it is parked (note 1). Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. Declared array fields avoid this restriction via hashed LWW-Element-Set `_ver` nodes (§5.3–5.4); undeclared `Dynamic` arrays follow the same single-mode rule as `$inc` (§15.4).
 
 3. **`_ver.id` min-update is transactional.** `lowerCreationMarker` mutates the record even when every op is otherwise dropped (the sticky-tombstone case). It runs inside the change's `WriteTx`, so a crash can't persist the marker without the rest of the change.
 

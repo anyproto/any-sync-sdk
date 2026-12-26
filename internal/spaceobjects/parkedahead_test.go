@@ -1,0 +1,179 @@
+package spaceobjects
+
+import (
+	"context"
+	"testing"
+
+	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
+	"github.com/anyproto/any-sync-sdk/internal/properties"
+	"github.com/anyproto/any-sync-sdk/internal/types"
+	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
+)
+
+// behindParkedSteps is a type with one property, an object of it whose create
+// names that property's definition, and two later edits that name none.
+func behindParkedSteps() (defs []ucStep, create ucStep, edits map[string]ucStep) {
+	a := &anyenc.Arena{}
+	obj := ucObjs[0]
+	ts := int64(1_700_000_000)
+	mk := func(tree, id string, ch crdt.Change) ucStep {
+		ts++
+		ch.ChangeId, ch.Timestamp = tree+"/"+id, ts
+		return ucStep{tree: tree, label: id, ch: ch}
+	}
+	typ := mk(ucTypeId, "type", ucTypeRow(ucTypeId))
+	def := mk(ucTypeId, "def", ucPropDef(ucPropS, "ps", ""))
+	create = mk(obj, "create", ucRow(obj, ucPair(ucTypeId, def.ch.ChangeId), true, crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a,
+		anytype.TypeId+"."+anytype.FieldType, a.NewString(ucTypeId), ucTypeId+"."+ucPropS, a.NewString("t"))}))
+	edit := crdt.Op{Type: crdt.OpSet, Path: []string{"any", "description"}, Payload: a.NewString("edited")}
+	return []ucStep{typ, def}, create, map[string]ucStep{
+		"strict": mk(obj, "edit", ucRow(obj, "", false, edit)),
+		"upsert": mk(obj, "edit", ucRow(obj, "", true, edit)),
+	}
+}
+
+// An edit that arrives while the create of its row is parked lands after it.
+func TestGate_EditBehindAParkedCreate(t *testing.T) {
+	defs, create, edits := behindParkedSteps()
+	orders := map[string]func(d *ucDev, edit ucStep){
+		"definitions first": func(d *ucDev, e ucStep) { d.deliver(defs[0]); d.deliver(defs[1]); d.deliver(create); d.deliver(e) },
+		"object first":      func(d *ucDev, e ucStep) { d.deliver(create); d.deliver(e); d.deliver(defs[0]); d.deliver(defs[1]) },
+		"object first, one batch": func(d *ucDev, e ucStep) {
+			d.put(create)
+			d.put(e)
+			d.get(create.tree)
+			d.deliver(defs[0])
+			d.deliver(defs[1])
+		},
+		"definition landed, not drained yet": func(d *ucDev, e ucStep) {
+			d.deliver(create)
+			d.deliver(defs[0])
+			d.deliver(defs[1])
+			d.deliver(e)
+		},
+	}
+	for kind, edit := range edits {
+		for name, order := range orders {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				d := newUCDev(t, "d", nil)
+				order(d, edit)
+				d.drain()
+				require.Empty(t, countDetached(t, d.ctx, d.st))
+				row := d.rawRow(create.tree)
+				require.NotNil(t, row)
+				assert.Equal(t, "edited", row.GetString("any", "description"))
+			})
+		}
+	}
+}
+
+// A held change waits for the definition of the create before it, so the
+// deletion of that definition releases both.
+func TestGateDeletedDefinition_HeldChangeDrainsWhenDefinitionPurged(t *testing.T) {
+	f := newDefFixture(t)
+	f.materializeCollection()
+	// A later definition change of the collection this device never got.
+	f.space.tree(memberObj).add(t, memberChange(crdt.DeriveRecordId("c-coll-prop-later"), nil))
+	a := &anyenc.Arena{}
+	f.space.tree(memberObj).add(t, crdt.Change{ChangeId: "c-member-edit", Dataset: properties.Dataset,
+		Records: []crdt.RecordChange{{Id: memberObj, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Path: []string{anytype.TypeId, "name"}, Payload: a.NewString("Buy bread")}}}}})
+	f.loadMember()
+	require.Len(t, f.parked(), 2)
+
+	f.deleteCollection()
+
+	f.eventuallyApplied()
+	assert.Equal(t, "Buy bread", f.memberRow().GetString(anytype.TypeId, "name"))
+}
+
+func pairOf(typeId string) types.DataVersionPair {
+	return types.DataVersionPair{TypeId: typeId, ShortId: "s"}
+}
+
+func parkedRow(changeId, objectId, orderId string, pending ...types.DataVersionPair) DetachedRow {
+	return DetachedRow{ChangeId: changeId, SpaceId: "spaceA", ObjectId: objectId, Dataset: "notes", OrderId: orderId, Pending: pending, Payload: []byte("x")}
+}
+
+func changeAt(dataset, orderId string) *crdt.Change {
+	return &crdt.Change{Dataset: dataset, VersionId: crdt.VersionId(orderId)}
+}
+
+func TestParkedBefore(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	x, y := pairOf("x"), pairOf("y")
+	check := func(objectId, dataset, orderId string, wantHeld bool, wantWaits ...types.DataVersionPair) {
+		t.Helper()
+		held, waits, err := f.store.parkedBefore(ctx, objectId, changeAt(dataset, orderId), false)
+		require.NoError(t, err)
+		assert.Equal(t, wantHeld, held)
+		assert.ElementsMatch(t, wantWaits, waits)
+	}
+	check("o1", "notes", "z", false)
+
+	require.NoError(t, f.store.Park(ctx, parkedRow("c2", "o1", "b", x)))
+	require.NoError(t, f.store.Park(ctx, parkedRow("c4", "o1", "d", y)))
+	check("o1", "notes", "a", false)
+	check("o1", "notes", "b", false) // a change does not hold itself
+	check("o1", "notes", "c", true, x)
+	check("o1", "notes", "e", true, x, y)
+	check("o1", "tasks", "e", false)
+	check("o2", "notes", "e", false)
+
+	// An older change that arrives later counts for what comes after it.
+	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "a", y)))
+	check("o1", "notes", "c", true, x, y)
+	// So does one that waits for no definition.
+	require.NoError(t, f.store.Park(ctx, parkedRow("c9", "o3", "a")))
+	check("o3", "notes", "b", true)
+
+	require.NoError(t, f.store.Unpark(ctx, "c1"))
+	check("o1", "notes", "c", true, x)
+	require.NoError(t, f.store.UnparkObject(ctx, "o1"))
+	check("o1", "notes", "z", false)
+
+	// The next session starts from the stored rows.
+	f.open()
+	check("o1", "notes", "z", false)
+	check("o3", "notes", "b", true)
+}
+
+// With nothing parked, `_detached` is read once, not per change.
+func TestParkedBefore_ReadsStorageOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	held, _, err := f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	require.False(t, held)
+
+	coll, err := f.store.Detached(ctx)
+	require.NoError(t, err)
+	require.NoError(t, parkInColl(ctx, coll, parkedRow("c1", "o1", "a"))) // behind the Store's back
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	assert.False(t, held)
+}
+
+// A removal that is rolled back leaves the row parked, also for later changes.
+func TestParkedBefore_RemovalRolledBack(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "a")))
+
+	tx, err := f.db.WriteTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, f.store.unparkIfExistsInTx(tx.Context(), "o1", "c1", false))
+	held, _, err := f.store.parkedBefore(tx.Context(), "o1", changeAt("notes", "b"), true)
+	require.NoError(t, err)
+	assert.False(t, held, "gone inside the batch")
+	require.NoError(t, tx.Rollback())
+
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	assert.True(t, held, "back after the rollback")
+}

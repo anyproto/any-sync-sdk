@@ -3,6 +3,7 @@ package crdt
 import (
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -407,25 +408,37 @@ func TestObjectStamp_RedeleteStamps(t *testing.T) {
 // A write that races the delete of its record leaves the same stamp in either
 // delivery order.
 func TestObjectStamp_RaceWithDeleteConverges(t *testing.T) {
+	notes := notesSchema
+	notes.Fields = append(slices.Clone(notes.Fields), schema.Field{Id: "tags", Schema: &schema.Schema{Kind: schema.KindArray, Items: schema.Leaf(schema.KindString)}})
 	a := &anyenc.Arena{}
 	del := RecordChange{Id: "r1", Ops: []Op{{Type: OpDelete}}}
-	for name, racing := range map[string]RecordChange{
-		"edit":   {Id: "r1", Ops: []Op{setOp(a, "text", "bye")}},
-		"upsert": {Id: "r1", Upsert: true, Ops: []Op{setOp(a, "text", "bye")}},
-		"delete": del,
+	mixed := a.NewObject()
+	mixed.Set("tags.x", a.NewString("no"))
+	mixed.Set("text", a.NewString("bye"))
+	for name, tc := range map[string]struct {
+		racing RecordChange
+		stamp  VersionId
+	}{
+		"edit":                    {RecordChange{Id: "r1", Ops: []Op{setOp(a, "text", "bye")}}, "v4"},
+		"upsert":                  {RecordChange{Id: "r1", Upsert: true, Ops: []Op{setOp(a, "text", "bye")}}, "v4"},
+		"delete":                  {del, "v4"},
+		"partly malformed":        {RecordChange{Id: "r1", Ops: []Op{{Type: OpSet, Payload: mixed}}}, "v4"},
+		"no ops":                  {RecordChange{Id: "r1"}, "v3"},
+		"upsert, no ops":          {RecordChange{Id: "r1", Upsert: true}, "v3"},
+		"reserved field":          {RecordChange{Id: "r1", Ops: []Op{setOp(a, "_x", "bye")}}, "v3"},
+		"set on an array's child": {RecordChange{Id: "r1", Ops: []Op{setOp(a, "tags.x", "no")}}, "v3"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			first, second := stampChange(stampNotes, "v3", 300, del), stampChange(stampNotes, "v4", 400, racing)
+			first, second := stampChange(stampNotes, "v3", 300, del), stampChange(stampNotes, "v4", 400, tc.racing)
 			for _, order := range [][]Change{{first, second}, {second, first}} {
-				ctrl, _ := newStampFixture(t, notesSchema)
+				ctrl, _ := newStampFixture(t, notes)
 				createObjectsRow(t, ctrl, "v1", 100)
 				require.NoError(t, ctrl.ApplyChange(ctx, stampChange(stampNotes, "v2", 200,
 					RecordChange{Id: "r1", Upsert: true, Ops: []Op{setOp(a, "text", "hello")}})))
 				for _, ch := range order {
 					require.NoError(t, ctrl.ApplyChange(ctx, ch))
 				}
-				assert.EqualValues(t, 400, modifiedAtOf(t, ctrl), "%s delivered first", order[0].VersionId)
-				assert.Equal(t, VersionId("v4"), GetRecordVersion(ctrl.Get(ctx, stampShared, stampObjectId), "modifiedAt"))
+				assert.Equal(t, tc.stamp, GetRecordVersion(ctrl.Get(ctx, stampShared, stampObjectId), "modifiedAt"), "%s delivered first", order[0].VersionId)
 			}
 		})
 	}

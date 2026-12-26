@@ -791,7 +791,11 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		m.drainDerivedTo(&ac)
 	} else if isTombstone(existing) {
 		m.absorbTombstone(existing)
-		m.stampEligible = ch.IsSynced()
+		// Ops that a live record rejects as malformed don't stamp it either.
+		m.stampEligible = ch.IsSynced() && slices.ContainsFunc(rc.Ops, func(op Op) bool {
+			_, ok := m.setRules.filterValidOp(m.derivedArena, op)
+			return ok
+		})
 		m.rejections = append(m.rejections, OpRejection{OpIndex: -1, Err: ErrRecordDeleted})
 		if rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId) {
 			stampAddSeq(a, existing, ch.AddSeq)

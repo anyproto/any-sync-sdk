@@ -42,8 +42,8 @@ import (
 )
 
 // Run executes one catch-up pass for store's space. A tree that fails to
-// load does not stop the pass: the space watermark stays below it, so the
-// next boot offers it again, and Run returns the first such error.
+// load or fully apply does not stop the pass: the space watermark stays below
+// it, so the next boot offers it again, and Run returns the first such error.
 // Steady-state restart with no missed changes costs two point reads and
 // returns.
 func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobjects.Store) error {

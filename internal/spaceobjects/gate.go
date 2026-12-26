@@ -2,6 +2,7 @@ package spaceobjects
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ func (s *Store) catalogChangeFor(objectId string) func(dataset string) bool {
 }
 
 // warmGateFor pre-resolves deleted definition trees and warms _detached outside sdk.db WriteTx chunks.
+// The gate does its own lookup: a definition can be wiped for a rebuild before the chunk's transaction opens.
 func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch *crdt.Change) {
 	return func(ctx context.Context, ch *crdt.Change) {
 		if ch == nil {
@@ -42,12 +44,8 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 		needDetached := false
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
-			for _, p := range pairs {
-				ok, err := s.definitionSatisfiedMode(ctx, p, true)
-				if err != nil || !ok {
-					needDetached = true
-				}
-			}
+			missing, err := s.missingPairs(ctx, pairs, true)
+			needDetached = err != nil || len(missing) > 0
 		}
 		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
 		if staleDataset {
@@ -71,20 +69,13 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 		var missing []types.DataVersionPair
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
-			for _, p := range pairs {
-				known, kerr := s.definitionSatisfiedMode(ctx, p, allowSpaceRead)
-				if kerr != nil {
-					if ctx.Err() != nil {
-						return object.GateVerdict{}, fmt.Errorf("gate: KnownShortId %s/%s: %w", p.TypeId, p.ShortId, kerr)
-					}
-					storeLog.Warn("gate: definition lookup failed; change parked",
-						zap.String("objectId", objectId), zap.String("typeId", p.TypeId),
-						zap.String("shortId", p.ShortId), zap.Error(kerr))
-					known = false
+			var kerr error
+			if missing, kerr = s.missingPairs(ctx, pairs, allowSpaceRead); kerr != nil {
+				if ctx.Err() != nil {
+					return object.GateVerdict{}, fmt.Errorf("gate: KnownShortIds: %w", kerr)
 				}
-				if !known {
-					missing = append(missing, p)
-				}
+				storeLog.Warn("gate: definition lookup failed; change parked",
+					zap.String("objectId", objectId), zap.String("changeId", ch.ChangeId), zap.Error(kerr))
 			}
 		}
 		inBatch := ctrl != nil && ctrl.InBatch()
@@ -163,11 +154,8 @@ func (s *Store) notifyAfterPark(ctx context.Context, row DetachedRow) {
 	if s.parkedHook != nil {
 		s.parkedHook()
 	}
-	ctx = context.WithoutCancel(ctx)
-	for _, p := range row.Pending {
-		if known, err := s.definitionSatisfied(ctx, p); err != nil || !known {
-			return
-		}
+	if missing, err := s.missingPairs(context.WithoutCancel(ctx), row.Pending, true); err != nil || len(missing) > 0 {
+		return
 	}
 	s.drainer.Notify(types.DataVersionPair{})
 }
@@ -872,51 +860,63 @@ func (s *Store) Drain(ctx context.Context) error {
 // is in the registry or belongs to a deleted definition, memoizing per-pair
 // verdicts across one Drain pass so rows sharing a pair agree.
 func (s *Store) allPendingKnownMemo(ctx context.Context, pending []types.DataVersionPair, memo map[types.DataVersionPair]bool) (bool, error) {
+	var unresolved []types.DataVersionPair
 	for _, p := range pending {
-		if memo != nil {
-			if ok, cached := memo[p]; cached {
-				if !ok {
-					return false, nil
-				}
-				continue
-			}
-		}
-		ok, err := s.definitionSatisfied(ctx, p)
-		if err != nil {
-			return false, err
-		}
-		if memo != nil {
-			memo[p] = ok
-		}
-		if !ok {
+		switch ok, cached := memo[p]; {
+		case !cached:
+			unresolved = append(unresolved, p)
+		case !ok:
 			return false, nil
 		}
 	}
-	return true, nil
-}
-
-func (s *Store) definitionSatisfied(ctx context.Context, p types.DataVersionPair) (bool, error) {
-	return s.definitionSatisfiedMode(ctx, p, true)
-}
-
-func (s *Store) definitionSatisfiedMode(ctx context.Context, p types.DataVersionPair, allowSpaceRead bool) (bool, error) {
-	known, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
-	if known {
-		return true, nil
-	}
+	missing, err := s.missingPairs(ctx, unresolved, true)
 	if err != nil {
-		if ctx.Err() != nil {
-			return false, err
-		}
-		if s.isDefinitionDeletedMode(ctx, p.TypeId, allowSpaceRead) {
-			return true, nil
-		}
 		return false, err
 	}
-	if s.isDefinitionDeletedMode(ctx, p.TypeId, allowSpaceRead) {
-		return true, nil
+	if memo != nil {
+		for _, p := range unresolved {
+			memo[p] = !slices.Contains(missing, p)
+		}
 	}
-	return false, ctx.Err()
+	return len(missing) == 0, nil
+}
+
+// missingPairs returns the pairs nothing satisfies: the shortId is not
+// in its owner's set and the owner is not deleted. The pairs of an owner
+// are looked up in one registry read. A failed lookup leaves its pairs
+// missing and is returned as err; with ctx done nothing is returned
+// but the error.
+func (s *Store) missingPairs(ctx context.Context, pairs []types.DataVersionPair, allowSpaceRead bool) (missing []types.DataVersionPair, err error) {
+	var buf [4]string
+	for i, p := range pairs {
+		if slices.ContainsFunc(pairs[:i], func(q types.DataVersionPair) bool { return q.TypeId == p.TypeId }) {
+			continue
+		}
+		ids := buf[:0]
+		for _, q := range pairs[i:] {
+			if q.TypeId == p.TypeId {
+				ids = append(ids, q.ShortId)
+			}
+		}
+		unknown, kerr := s.reg.KnownShortIds(ctx, p.TypeId, ids)
+		if len(unknown) == 0 && kerr == nil {
+			continue
+		}
+		if kerr != nil && ctx.Err() != nil {
+			return nil, kerr
+		}
+		if s.isDefinitionDeletedMode(ctx, p.TypeId, allowSpaceRead) {
+			continue
+		}
+		err = cmp.Or(err, kerr)
+		for _, id := range unknown {
+			missing = append(missing, types.DataVersionPair{TypeId: p.TypeId, ShortId: id})
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+	}
+	return missing, err
 }
 
 func (s *Store) isDefinitionDeleted(ctx context.Context, typeId string) bool {

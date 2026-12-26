@@ -1328,7 +1328,8 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		decodeErr error
 	}
 
-	prepareReplayItem := func(codec *Codec, item *replayItem, nextPos crdt.CursorPos) preparedItem {
+	// warm is false for a replay of a single change: its gate runs before its transaction opens.
+	prepareReplayItem := func(codec *Codec, item *replayItem, nextPos crdt.CursorPos, warm bool) preparedItem {
 		decoded, decodeErr := codec.Decode(item.raw)
 		if decodeErr != nil {
 			return preparedItem{item: item, nextPos: nextPos, decodeErr: decodeErr}
@@ -1343,7 +1344,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		decoded.PrevIds = item.prevIds
 		if decoded.ProtoVersion <= crdt.SupportedProtoVersion && checkPlaintextDataset(spec, decoded.Dataset) == nil {
 			stampRootMeta(&decoded, tree)
-			if o.warmGate != nil {
+			if warm && o.warmGate != nil {
 				o.warmGate(ctx, &decoded)
 			}
 		}
@@ -1503,7 +1504,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		}
 		positions := computeWindowPositions(items, wspec)
 		if len(items) == 1 {
-			prep := prepareReplayItem(o.codec, items[0], positions[0])
+			prep := prepareReplayItem(o.codec, items[0], positions[0], false)
 			items[0] = nil
 			applyPreparedSingle(prep)
 			return
@@ -1516,7 +1517,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 			chunkRawLens := make([]int, 0, end-start)
 			for k := start; k < end; k++ {
 				c := AcquireCodec()
-				p := prepareReplayItem(c, items[k], positions[k])
+				p := prepareReplayItem(c, items[k], positions[k], true)
 				prepared = append(prepared, p)
 				chunkCodecs = append(chunkCodecs, c)
 				chunkRawLens = append(chunkRawLens, len(items[k].raw))

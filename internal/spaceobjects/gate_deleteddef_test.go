@@ -1,10 +1,14 @@
 package spaceobjects
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,6 +249,58 @@ func TestGateDeletedDefinition_ParkedRowDrainsOnStartKick(t *testing.T) {
 	f.eventuallyApplied()
 }
 
+// A change naming several definitions of a deleted collection waits on
+// none of them: it applies at arrival, and a parked one drains with the
+// purge.
+func TestGateDeletedDefinition_EveryPairOfADeletedOwnerIsSatisfied(t *testing.T) {
+	several := func() crdt.Change {
+		ch := memberChange("", nil)
+		ch.DataVersion = types.EncodeDataVersion([]types.DataVersionPair{
+			{TypeId: goneColl, ShortId: crdt.DeriveRecordId(collPropChange)},
+			{TypeId: goneColl, ShortId: crdt.DeriveRecordId("c-coll-prop-later")},
+			{TypeId: goneColl, ShortId: crdt.DeriveRecordId("c-coll-prop-last")},
+		})
+		return ch
+	}
+
+	t.Run("deleted at arrival", func(t *testing.T) {
+		f := newDefFixture(t)
+		f.materializeCollection()
+		f.deleteCollection()
+		f.space.tree(memberObj).add(t, several())
+
+		f.loadMember()
+
+		assert.Empty(t, f.parked())
+		require.NotNil(t, f.memberRow())
+	})
+
+	t.Run("deleted while parked", func(t *testing.T) {
+		f := newDefFixture(t)
+		f.materializeCollection()
+		f.space.tree(memberObj).add(t, several())
+		f.loadMember()
+		rows := countDetached(t, f.ctx, f.store)
+		require.Len(t, rows, 1)
+		assert.Equal(t, []types.DataVersionPair{
+			{TypeId: goneColl, ShortId: crdt.DeriveRecordId("c-coll-prop-last")},
+			{TypeId: goneColl, ShortId: crdt.DeriveRecordId("c-coll-prop-later")},
+		}, sortedPairs(rows[0].Pending), "the known definition is not waited on")
+
+		f.deleteCollection()
+
+		f.eventuallyApplied()
+	})
+}
+
+func sortedPairs(pairs []types.DataVersionPair) []types.DataVersionPair {
+	out := slices.Clone(pairs)
+	slices.SortFunc(out, func(a, b types.DataVersionPair) int {
+		return cmp.Or(strings.Compare(a.TypeId, b.TypeId), strings.Compare(a.ShortId, b.ShortId))
+	})
+	return out
+}
+
 // The applied change keeps the type, the collections, the name and the
 // live type's property.
 func TestGateDeletedDefinition_AppliedRowKeepsItsValues(t *testing.T) {
@@ -373,4 +429,97 @@ func TestGateDeletedDefinition_UnregisteredDatasetOfDeletedTypeSkipsOnReplay(t *
 	f.loadMember()
 	assert.Empty(t, f.parked(), "deleted owner runtime dataset skips cleanly without parking or wedging replay")
 	require.NotNil(t, f.memberRow())
+}
+
+// A replay of a single change is not warmed: it opens the parked-changes
+// collection inside its transaction, removes the row an earlier run
+// parked for the change, and leaves the store a handle that still parks.
+func TestGate_SingleChangeReplayClearsItsParkedRow(t *testing.T) {
+	f := newDefFixture(t)
+	f.materializeCollection()
+	tree := f.space.tree(memberObj)
+	tree.add(t, memberChange(crdt.DeriveRecordId(collPropChange), nil))
+	stored := tree.stored(0)
+	row := DetachedRow{
+		ChangeId: stored.Id, SpaceId: defSpace, ObjectId: memberObj, AddSeq: stored.AddSeq, OrderId: stored.OrderId,
+		Timestamp: stored.Timestamp, Payload: stored.Data, Dataset: properties.Dataset,
+		Pending: []types.DataVersionPair{{TypeId: goneColl, ShortId: crdt.DeriveRecordId(collPropChange)}},
+	}
+	require.NoError(t, f.store.Park(f.ctx, row))
+	f.open()
+
+	f.loadMember()
+
+	assert.Empty(t, f.parked())
+	require.NotNil(t, f.memberRow())
+	row.ChangeId = "c-member-later"
+	require.NoError(t, f.store.Park(f.ctx, row))
+	assert.Len(t, f.parked(), 1)
+}
+
+// writeTxHookDB runs a hook before the next write transaction opens.
+type writeTxHookDB struct {
+	anystore.DB
+	next atomic.Pointer[func()]
+}
+
+func (d *writeTxHookDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
+	if h := d.next.Swap(nil); h != nil {
+		(*h)()
+	}
+	return d.DB.WriteTx(ctx)
+}
+
+// A rebuild wipes a definition after a replay chunk was warmed and
+// before the chunk's transaction opens. The chunk's change that names
+// the definition parks, and applies with its value once the definition
+// is rebuilt.
+func TestGate_DefinitionWipedBeforeTheChunkParks(t *testing.T) {
+	f := newDefFixture(t)
+	db := &writeTxHookDB{DB: f.db}
+	f.db = db
+	f.open()
+	f.materializeCollection()
+
+	member := f.space.tree(memberObj)
+	member.add(t, memberChange(crdt.DeriveRecordId(collPropChange), map[string]string{goneColl + "." + collProp: "five"}))
+	a := &anyenc.Arena{}
+	name := a.NewObject()
+	name.Set(anytype.TypeId+".name", a.NewString("Buy bread"))
+	member.add(t, crdt.Change{ChangeId: "c-member-rename", Dataset: properties.Dataset, Records: []crdt.RecordChange{
+		{Id: memberObj, Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: name}}},
+	}})
+	// Opened here, so that the next write transaction is the chunk's.
+	_, err := f.store.SharedObjects(f.ctx)
+	require.NoError(t, err)
+
+	wiped := func() bool {
+		for _, dataset := range []string{"_properties", "_shortIds"} {
+			if _, err := db.DB.OpenCollection(f.ctx, goneColl+dataset); err == nil {
+				return false
+			}
+		}
+		return true
+	}
+	// The rebuild wipes the definition, then waits here to replay it.
+	definition := f.space.tree(goneColl)
+	definition.changesMu.Lock()
+	rebuilt := make(chan error, 1)
+	rebuild := func() {
+		go func() { rebuilt <- f.store.Reindex(f.ctx, goneColl) }()
+		for deadline := time.Now().Add(drainWait); !wiped() && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	db.next.Store(&rebuild)
+
+	f.loadMember()
+
+	parked := countDetached(t, f.ctx, f.store)
+	definition.changesMu.Unlock()
+	require.NoError(t, <-rebuilt)
+	require.Len(t, parked, 1)
+	assert.Equal(t, "c-member-create", parked[0].ChangeId)
+	f.eventuallyApplied()
+	assert.Equal(t, "five", f.memberRow().GetString(goneColl, collProp))
 }

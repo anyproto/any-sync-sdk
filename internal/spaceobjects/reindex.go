@@ -522,7 +522,7 @@ func isSystemDocKey(k string) bool {
 // type registry reads empty until the replay finishes. Same window a
 // fresh joiner's first materialization has always had, now reachable
 // mid-session. Remote changes for the type in that window fail the
-// gate's KnownShortId lookup (the collection is gone) and park, draining
+// gate's KnownShortIds lookup (the collection is gone) and park, draining
 // once the replay lands the defs; only local writes see a transient
 // type_unknown rejection.
 //

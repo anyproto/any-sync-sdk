@@ -353,6 +353,28 @@ func TestReplayGate_HeldChangeIsPassedAndNotOfferedAgain(t *testing.T) {
 	requireBlocks(t, o, 1, 2, 3, 4, 5)
 }
 
+// A replay of several changes warms each ahead of its transaction; a
+// replay of a single change warms nothing.
+func TestReplayGate_OnlyChunksAreWarmed(t *testing.T) {
+	f := newRealFixture(t)
+	ids := f.authorN(5)
+	f.storeEach(ids...)
+	h := newHooks()
+	cfg := h.config(f.controller())
+	var warmed []string
+	cfg.WarmGate = func(_ context.Context, ch *crdt.Change) { warmed = append(warmed, ch.ChangeId) }
+
+	o := f.load(cfg)
+
+	assert.Equal(t, ids, warmed)
+
+	warmed = nil
+	_, err := f.deliver(o, f.authorN(1)[0])
+	require.NoError(t, err)
+	assert.Empty(t, warmed)
+	requireBlocks(t, o, 1, 2, 3, 4, 5, 6)
+}
+
 // A held tail change advances the replay cursor in its park tx and is never re-offered; draining applies it once.
 func TestReplayGate_HeldTailChangeAdvancesCursor(t *testing.T) {
 	f := newRealFixture(t)

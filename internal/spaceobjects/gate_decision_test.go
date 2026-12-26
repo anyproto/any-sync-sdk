@@ -3,6 +3,7 @@ package spaceobjects
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -140,6 +141,91 @@ func TestGate_Decision(t *testing.T) {
 		require.Len(t, rows, 1)
 		require.Len(t, rows[0].Pending, 1, "only the unsatisfied pair is recorded")
 		assert.Equal(t, types.DataVersionPair{TypeId: "typeU", ShortId: "sMissing"}, rows[0].Pending[0])
+	})
+}
+
+// shortIdOpens counts the shortIds collections a registry opens.
+type shortIdOpens struct {
+	anystore.DB
+	opened []string
+}
+
+func (d *shortIdOpens) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	if strings.HasSuffix(name, "_shortIds") {
+		d.opened = append(d.opened, name)
+	}
+	return d.DB.OpenCollection(ctx, name)
+}
+
+// countLookups points the store's registry at a database that records
+// the shortIds collections it opens.
+func countLookups(store *Store) *shortIdOpens {
+	db := &shortIdOpens{DB: store.db}
+	store.reg = types.NewLiveRegistry(db, nil)
+	return db
+}
+
+// A change naming several definitions of one owner costs one lookup of
+// that owner, and waits only on the definitions it lacks.
+func TestGate_PairsOfOneOwnerShareALookup(t *testing.T) {
+	const stamp = "typeT:sA;typeT:sB;typeT:sMissing;typeU:sC;typeU:sGone"
+	land := func(t *testing.T, ctx context.Context, store *Store) {
+		landShortId(t, ctx, store, "typeT", "sA")
+		landShortId(t, ctx, store, "typeT", "sB")
+		landShortId(t, ctx, store, "typeU", "sC")
+	}
+	want := []types.DataVersionPair{{TypeId: "typeT", ShortId: "sMissing"}, {TypeId: "typeU", ShortId: "sGone"}}
+
+	t.Run("the gate", func(t *testing.T) {
+		ctx, store := gateStore(t)
+		land(t, ctx, store)
+		lookups := countLookups(store)
+		ok, err := runGate(ctx, store.gateFor("obj-X", nil), gateChange(stamp), []byte("payload"))
+		require.NoError(t, err)
+		assert.False(t, ok)
+		rows := countDetached(t, ctx, store)
+		require.Len(t, rows, 1)
+		assert.Equal(t, want, rows[0].Pending)
+		// The gate looks once; the park looks again for a definition
+		// that landed meanwhile.
+		assert.Equal(t, []string{"typeT_shortIds", "typeU_shortIds", "typeT_shortIds", "typeU_shortIds"}, lookups.opened)
+	})
+
+	t.Run("all known", func(t *testing.T) {
+		ctx, store := gateStore(t)
+		land(t, ctx, store)
+		lookups := countLookups(store)
+		ok, err := runGate(ctx, store.gateFor("obj-X", nil), gateChange("typeU:sC;typeT:sB;typeT:sA"), []byte("payload"))
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, []string{"typeU_shortIds", "typeT_shortIds"}, lookups.opened)
+	})
+
+	t.Run("the drain", func(t *testing.T) {
+		ctx, store := gateStore(t)
+		land(t, ctx, store)
+		lookups := countLookups(store)
+		pairs, err := types.ParseDataVersion(stamp)
+		require.NoError(t, err)
+		memo := map[types.DataVersionPair]bool{}
+		known, err := store.allPendingKnownMemo(ctx, pairs, memo)
+		require.NoError(t, err)
+		assert.False(t, known)
+		assert.Equal(t, []string{"typeT_shortIds", "typeU_shortIds"}, lookups.opened)
+		assert.Equal(t, map[types.DataVersionPair]bool{
+			{TypeId: "typeT", ShortId: "sA"}: true, {TypeId: "typeT", ShortId: "sB"}: true, {TypeId: "typeT", ShortId: "sMissing"}: false,
+			{TypeId: "typeU", ShortId: "sC"}: true, {TypeId: "typeU", ShortId: "sGone"}: false,
+		}, memo)
+
+		// A second row of the pass reads only what the memo lacks.
+		lookups.opened = nil
+		known, err = store.allPendingKnownMemo(ctx, []types.DataVersionPair{{TypeId: "typeT", ShortId: "sA"}, {TypeId: "typeU", ShortId: "sC"}}, memo)
+		require.NoError(t, err)
+		assert.True(t, known)
+		known, err = store.allPendingKnownMemo(ctx, want[:1], memo)
+		require.NoError(t, err)
+		assert.False(t, known)
+		assert.Empty(t, lookups.opened)
 	})
 }
 

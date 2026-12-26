@@ -24,6 +24,7 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/accountvalues"
+	"github.com/anyproto/any-sync-sdk/internal/anyencx"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
@@ -971,6 +972,80 @@ func TestUnsetConvergence_BuiltinDerivedUnsetInCreateAndModify(t *testing.T) {
 				modIconVerVal := modRow.Get(crdt.VersionsKey, anytype.TypeId, "icon")
 				require.NotNil(t, modIconVerVal)
 				assert.NotEqual(t, createIconVer, modIconVerVal.String())
+			}
+		}
+	}
+}
+
+// Two concurrent changes on an object's collections end in one row whatever order they arrive in.
+func TestUnsetConvergence_ClearedCollectionsRowIsOrderIndependent(t *testing.T) {
+	a := &anyenc.Arena{}
+	obj := ucObjs[0]
+	direct := []string{anytype.TypeId, anytype.FieldDirectCollections}
+	directKey := anytype.TypeId + "." + anytype.FieldDirectCollections
+	arr := func(ids ...string) *anyenc.Value {
+		v := a.NewArray()
+		for i, id := range ids {
+			v.SetArrayItem(i, a.NewString(id))
+		}
+		return v
+	}
+	val := func() *anyenc.Value { return a.NewString("x") }
+	type namedOp struct {
+		name string
+		op   crdt.Op
+	}
+	creates := []namedOp{
+		{"value only", crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, ucTypeId+"."+ucPropS, val())}},
+		{"filed, no name", crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, directKey, arr(ucTypeId), ucTypeId+"."+ucPropS, val())}},
+		{"filed and named", crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, anytype.TypeId+".name", val(), directKey, arr(ucTypeId), ucTypeId+"."+ucPropS, val())}},
+	}
+	seconds := []namedOp{
+		{"$addToSet", crdt.Op{Type: crdt.OpAddToSet, Path: direct, Payload: a.NewString("cB")}},
+		{"$pull", crdt.Op{Type: crdt.OpPull, Path: direct, Payload: a.NewString(ucTypeId)}},
+		{"$set", crdt.Op{Type: crdt.OpSet, Path: direct, Payload: arr("cB")}},
+		{"$unset any.name", crdt.Op{Type: crdt.OpUnset, Path: []string{anytype.TypeId, "name"}}},
+	}
+	thirds := []namedOp{
+		{"$unset", crdt.Op{Type: crdt.OpUnset, Path: direct}},
+		{"$pull", crdt.Op{Type: crdt.OpPull, Path: direct, Payload: a.NewString(ucTypeId)}},
+	}
+	mk := func(id string, upsert bool, op crdt.Op) crdt.Change {
+		ch := ucRow(obj, "", upsert, op)
+		ch.ChangeId, ch.Timestamp, ch.FormatVersion = id, 1_700_000_100, properties.FormatVersion
+		return ch
+	}
+	ords := make([]string, 3)
+	prev := ""
+	for i := range ords {
+		prev = scriptOrderIds.Next(prev)
+		ords[i] = prev
+	}
+	for _, c := range creates {
+		for _, s := range seconds {
+			for _, th := range thirds {
+				t.Run(fmt.Sprintf("create %s, then %s and %s", c.name, s.name, th.name), func(t *testing.T) {
+					changes := []crdt.Change{mk("v1", true, c.op), mk("v2", false, s.op), mk("v3", false, th.op)}
+					var rows []string
+					for _, order := range [][]int{{0, 1, 2}, {0, 2, 1}} {
+						d := newUCDev(t, "d", nil)
+						typ, def := ucTypeRow(ucTypeId), ucPropDef(ucPropS, "ps", "")
+						typ.ChangeId, def.ChangeId = "t1", "t2"
+						d.deliver(ucStep{tree: ucTypeId, ch: typ})
+						d.deliver(ucStep{tree: ucTypeId, ch: def})
+						for seq, i := range order {
+							cpDeliver(t, d.sp, d.st, obj, uint64(seq+1), ords[i], changes[i])
+						}
+						row := anyencx.Clone(d.rawRow(obj))
+						require.NotNil(t, row)
+						row.Del(crdt.ApplySeqField)
+						row.Del(crdt.AddSeqField)
+						canon, err := json.Marshal(row.GoType())
+						require.NoError(t, err)
+						rows = append(rows, string(canon))
+					}
+					assert.Equal(t, rows[0], rows[1])
+				})
 			}
 		}
 	}

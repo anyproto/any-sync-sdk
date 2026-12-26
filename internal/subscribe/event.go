@@ -118,7 +118,8 @@ func BuildEvent(ch *crdt.Change, recordIds []string, derivedOps [][]crdt.Op, rej
 	}
 }
 
-// BuildAppliedEvent projects AppliedRecord outcomes directly from LandedOps and post-apply documents.
+// BuildAppliedEvent projects AppliedRecord outcomes directly from LandedOps and post-apply documents:
+// postValue's row when postValue is set, the record's PostDoc otherwise.
 func BuildAppliedEvent(ch *crdt.Change, records []crdt.AppliedRecord, postValue PostValueFn) Event {
 	if ch == nil {
 		return Event{}
@@ -149,7 +150,7 @@ func projectAppliedRecords(records []crdt.AppliedRecord, postValue PostValueFn) 
 			continue
 		}
 		post := ar.PostDoc
-		if post == nil && postValue != nil {
+		if postValue != nil {
 			var err error
 			if post, err = postValue(i); err != nil {
 				out[i] = EventRecord{Id: ar.Id, Created: ar.Created, Unreadable: true}

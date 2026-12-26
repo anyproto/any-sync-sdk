@@ -739,7 +739,7 @@ SubscriptionEvent {
   versionId:  string            // version of the change that produced the event ("" on refills/purges)
   changeId:   string            // DAG change id on synced own events ("" on local/injected/refill/purge)
   traceIds:   [string, ...]     // caller correlation tokens (synced and local own events)
-  applySeq:   uint64            // committed space applySeq stamped by the change or read by the refill
+  applySeq:   uint64            // committed space applySeq stamped by the change or read by the refill; the carried row's when a member pass wrote it later (13.6)
   storeEpoch: string            // per-space rebuild generation scoping applySeq
   added:      [SubRecord, ...]  // records that entered the visible window
   updated:    [SubRecord, ...]  // records in the window that changed
@@ -758,7 +758,7 @@ RemovedRecord {
 }
 ```
 
-`ops` are projected: `$inc`, `$addToSet`, `$pull` and `$incGated` arrive as a `$set` of the post-apply value, or an `$unset` when the path is gone. A client can apply `ops` to a JSON mirror without a CRDT engine, or rerender from `doc`. A record with no `ops` and a `doc` is the state to take as a whole.
+`ops` are projected: `$inc`, `$addToSet`, `$pull` and `$incGated` arrive as a `$set` of the post-apply value, or an `$unset` when the path is gone. A client can apply `ops` to a JSON mirror without a CRDT engine, or rerender from `doc`. A record with no `ops` and a `doc` is the state to take as a whole. `ops` can omit `modifiedAt` / `modifiedBy` that `doc` carries, so take those two fields from `doc`. A record write stamps them on its object's `objects` row, and while an object loads its history that stamp is sent once per object. It is not sent when a change to the same `objects` row applies next, in a later batch of the load or alone, and either no subscription covered the row when the record write applied or a collection member pass rewrote the row since; that change's event carries the row in `doc` and lists the two fields in `ops` only when it stamps the row itself.
 
 An event with an empty `versionId` is not a change's own: the engine re-read the window from storage (a refill of rows that left it, a change whose row it could not read, or the object's rows rebuilt from its tree) and ships what storage held that no change said, after the own event of the change behind it where there is one; or an object was deleted without a CRDT apply. Its records carry `doc` and no `ops`. Act on such an event directly rather than filtering it by version.
 
@@ -790,14 +790,14 @@ Account- and local-scope writes produce events like synced ones: one own event p
 Callers receive their own writes on subscriptions; the SDK does not suppress them. Never discard whole events by `event.VersionId <= lastSeenVersionId`: concurrent peers and out-of-order DAG deliveries legitimately apply older `VersionId`s on paths with lower `_ver`. Reconcile client state using three rules:
 
 1. **Trace echo match (`traceIds` / `changeId`):** Match optimistic writes via `TraceIds` (available on both synced and local writes; `ScopeLocal` carries `TraceIds` in memory without persisting `_traces` on disk) or `ChangeId` on synced writes. Even on an own-write match, apply window transitions (`added` / `removed` for promoted or displaced rows).
-2. **Snapshot / refill ordering (`storeEpoch`, `applySeq`):** `QueryResult` (`Snapshot` and `Subscribe`) and refill `SubscriptionEvent`s report the committed `(StoreEpoch, ApplySeq)` of the read transaction. Compare `ApplySeq` only when `StoreEpoch` matches; if `StoreEpoch` differs, the local store was rebuilt and the client must resubscribe.
+2. **Snapshot / refill ordering (`storeEpoch`, `applySeq`):** `QueryResult` (`Snapshot` and `Subscribe`) and refill `SubscriptionEvent`s report the committed `(StoreEpoch, ApplySeq)` of the read transaction. Compare `ApplySeq` only when `StoreEpoch` matches; if `StoreEpoch` differs, the local store was rebuilt and the client must resubscribe. An event of an `objects` row that a collection member pass rewrote after the change committed carries the stored row and reports that row's `ApplySeq`; its `VersionId`, and its `ChangeId` and `TraceIds` when it has them, stay the change's. An event of an `objects` change that finds its row deleted or purged by the time it is built reports the row as `RemoveDeleted` under its own `ChangeId` and `ApplySeq`, and the delete or purge then has nothing to remove from that window.
 3. **Per-path optimistic rebase (`_ver`):** Gate optimistic field overlays per path against `record._ver`, never by whole-event `VersionId`.
 
 Five non-standard cases to handle explicitly:
 1. **Account-scope writes (`Properties().Set` on `ScopeAccount`):** Return the carrier tree's `VersionId` and `ChangeId` with `ApplySeq == 0` until the account mirror runs `InjectedSet`; mirrored events carry the space's `ApplySeq` and `StoreEpoch`, with empty `ChangeId` and `TraceIds`.
 2. **Settings-tree object deletes and shared-dataset rebuild wipes:** Emit synthetic `Removed{Reason: RemoveDeleted}` events with empty `VersionId` and the committed `ApplySeq` of the purge transaction (or each keyed-row deletion chunk transaction on shared datasets).
 3. **Zero-landed writes:** When all ops in a write are rejected, lose their `_ver` gate, or leave target records unchanged, the target dataset's rows and `_applySeq` remain untouched and no `Updated` event is emitted on that dataset (note: on declared array/set fields, `$addToSet` of an already-present element or `$pull` of an absent element still writes an element `_ver` entry unless gated out by an equal or newer version, so it lands as a write, allocates an `ApplySeq`, and emits `Updated`). `ModifyResult.ApplySeq` is `0` unless a synced write on a non-`objects` dataset advanced the object's shared `objects` row (`modifiedAt` / `modifiedBy`), which allocates an `ApplySeq` and emits one `Updated` event on `objects`. Callers chaining `IfUnchangedSince` across writes keep their previous `ApplySeq` token when a write returns `ApplySeq == 0`.
-4. **Cross-object stream ordering:** Concurrent commits on distinct objects may arrive at `QuerySubscription` out of `ApplySeq` order.
+4. **Stream ordering and `ApplySeq`:** Concurrent commits on distinct objects may arrive at `QuerySubscription` out of `ApplySeq` order. On one object, an event that carries a row a member pass wrote reports the pass's `ApplySeq`, which can exceed the write's `ModifyResult.ApplySeq` and equal the pass event's own; a pass event sent after a newer write keeps the pass's `ApplySeq` while it carries the newer row. Compare `ApplySeq` with snapshot and refill watermarks only, never to deduplicate events or to match own writes.
 5. **Transport retries on non-idempotent ops:** Retrying a lost response on `$inc`, `$addToSet`, or `$pull` submits a distinct change unless deduplicated by the caller.
 
 ### 13.7 Backpressure + Recovery

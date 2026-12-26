@@ -212,7 +212,10 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   catch-up or when created or derived in this session; joins and accepts
   don't qualify. A space with trees committed to storage but never
   materialized (the treesyncer's parked set) is skipped, since the boot replay
-  is their only recovery. The watermark never moves backwards
+  is their only recovery. A tree the boot pass can't load, such as one whose
+  read key is not here yet, keeps the watermark below its `LastAddSeq` and the
+  space out of the close snapshot, so the next boot offers the tree again. The
+  watermark never moves backwards
   (`persistWatermarkIfAhead`).
 - **Change index.** `Space.Changes()` (`ChangeIndexAPI`) serves consumer-side
   incremental indexers (full-text, vector search): `ChangedSince(since,

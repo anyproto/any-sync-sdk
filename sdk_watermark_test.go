@@ -247,3 +247,75 @@ func TestClose_WatermarkSkipsApplyGaps(t *testing.T) {
 	assert.Equal(t, w1, wmRead(t, dataDir, spaceId),
 		"Close must not snapshot a space with an apply gap")
 }
+
+// TestCatchUp_WatermarkSkipsFailedLoads checks a device that holds a
+// space's trees and no rows of them. While the read key is missing no tree
+// loads, and neither the boot pass nor Close moves the watermark past them;
+// the first boot with the key restores every row.
+func TestCatchUp_WatermarkSkipsFailedLoads(t *testing.T) {
+	dataDir := t.TempDir()
+	provider := wmProvider(t, dataDir)
+	cfg := wmConfig(t, dataDir)
+	off := false
+	cfg.P2P.Enabled = &off
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	sdk, err := Open(ctx, cfg, provider)
+	require.NoError(t, err)
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "WM"})
+	require.NoError(t, err)
+	spaceId := sp.Id()
+	for range 3 {
+		wmWrite(t, ctx, sp, 1)
+	}
+	want, err := sp.QueryObjects().Count(ctx)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, want, 3)
+	require.NoError(t, sdk.Close())
+
+	files, err := filepath.Glob(filepath.Join(dataDir, "sdk.db*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	for _, f := range files {
+		require.NoError(t, os.Remove(f))
+	}
+
+	// The space loads and its read keys are not here.
+	opened := make(chan *SDK, 1)
+	bootstrapTestHook = func(hctx context.Context) {
+		sdk := <-opened
+		_, err := sdk.spaces.StoreFor(hctx, spaceId)
+		assert.NoError(t, err)
+		h, ok := sdk.app.PickSpace(hctx, spaceId)
+		if !assert.True(t, ok) {
+			return
+		}
+		acl := h.Inner().Acl()
+		acl.Lock()
+		clear(acl.AclState().Keys())
+		acl.Unlock()
+	}
+	t.Cleanup(func() { bootstrapTestHook = nil })
+	sdk, err = Open(ctx, cfg, provider)
+	require.NoError(t, err)
+	opened <- sdk
+	<-sdk.BootstrapDone()
+	bootstrapTestHook = nil
+	assert.False(t, sdk.isCaughtUp(spaceId), "trees did not load")
+	require.NoError(t, sdk.Close())
+	assert.Zero(t, wmRead(t, dataDir, spaceId), "the watermark stays below the first tree that did not load")
+
+	// The keys are read from the stored ACL again.
+	sdk, err = Open(ctx, cfg, provider)
+	require.NoError(t, err)
+	<-sdk.BootstrapDone()
+	assert.True(t, sdk.isCaughtUp(spaceId), "every tree loaded")
+	sp, err = sdk.Spaces().Get(ctx, spaceId)
+	require.NoError(t, err)
+	got, err := sp.QueryObjects().Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	require.NoError(t, sdk.Close())
+	assert.NotZero(t, wmRead(t, dataDir, spaceId))
+}

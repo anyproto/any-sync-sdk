@@ -1,26 +1,45 @@
 ----------------------------- MODULE CRDTModel -----------------------------
 (***************************************************************************)
-(* Pure functional TLA+ specification of the record CRDT in                *)
-(* internal/crdt (apply.go, versions.go, traces.go, controller.go).        *)
+(* The record CRDT of internal/crdt (apply.go, versions.go, traces.go,     *)
+(* modifier.go) as pure operators: ApplyChange(rec, ch) is the record      *)
+(* after one change. CRDTConvergence and CRDTDAG deliver changes in every  *)
+(* order and check the result against PlainDoc and HighestWriter below.    *)
 (*                                                                         *)
-(* Models:                                                                 *)
-(*   - Nested JSON-like values: absent, scalar, object (including {}),     *)
-(*     number ($inc / $incGated), and unordered set ($addToSet / $pull;    *)
-(*     Go appends elements in delivery order, so SetVal models membership  *)
-(*     only, not stored array order).                                      *)
-(*   - Hierarchical `_ver` tree with `*` default key, ancestor expansion,  *)
-(*     per-leaf `mergeReplace`, and lossless bottom-up `compactVersions`.  *)
-(*   - Record lifecycle: absent, live, sticky tombstone, upsert vs strict, *)
-(*     `_ver.id` min-rule creation marker, and `_traces` stamping + GC.    *)
+(* A record is absent, live or a tombstone. It has a document of nested    *)
+(* values, the `_ver` tree (`*` is the version of every key not listed),   *)
+(* the creation marker `_ver.id`, and `_traces`.                           *)
 (*                                                                         *)
-(* VersionIds are modeled as natural numbers 1..N (0 = "" sentinel),       *)
-(* matching any-sync's peer-local total order within one object tree.      *)
+(* VersionIds are the numbers 1..N; 0 is the empty version.                *)
+(*                                                                         *)
+(* Left out: declared set fields (OrderedSetCheck4 has them), handlers and *)
+(* schema checks, local and injected writes (their versions come from      *)
+(* other domains, crdt-spec 9.2), sibling writes. An undeclared array is a *)
+(* set of elements, because Go keeps those in delivery order.              *)
+(*                                                                         *)
+(* Variant puts back one bug or mistake:                                   *)
+(*   "maxLeafGate"            a broad write is gated by the newest version *)
+(*                            below it, with no merge per leaf             *)
+(*   "splitForgetsDefault"    splitting a covered `_ver` entry drops the   *)
+(*                            version that covered it                      *)
+(*   "collapseWithoutStar"    a level of equal versions collapses although *)
+(*                            it has no `*`                                *)
+(*   "compactsTopOnly"        compaction stops below the first level of   *)
+(*                            `_ver`                                       *)
+(*   "unsetSkipsMissing"      $unset of an absent path creates no parents  *)
+(*   "deleteOverwritesMarker" a delete sets `_ver.id` to its own version   *)
+(*   "upsertRevives"          an upsert recreates a deleted record         *)
+(*   "tracesNotCollected"     `_traces` keeps versions that left `_ver`    *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
     Keys,           \* Finite set of user field names, e.g. {"a", "b"}
-    Scalars         \* Finite set of scalar values, e.g. {"s1", "s2"}
+    Scalars,        \* Finite set of scalar values, e.g. {"s1", "s2"}
+    Variant         \* "correct", or one of the mistakes above
+
+RecordVariants ==
+    {"correct", "maxLeafGate", "splitForgetsDefault", "collapseWithoutStar", "compactsTopOnly",
+     "unsetSkipsMissing", "deleteOverwritesMarker", "upsertRevives", "tracesNotCollected"}
 
 DefaultKey == "*"
 IdField    == "id"
@@ -125,6 +144,8 @@ GateVersionNode(node, path) ==
 GateVersion(rec, path) ==
     IF rec.state = "absent" THEN
         [hasSubtree |-> FALSE, gate |-> 0, subtree |-> EmptyObjVer]
+    ELSE IF Variant = "maxLeafGate" THEN
+        [hasSubtree |-> FALSE, gate |-> GetVersion(rec.ver, path), subtree |-> EmptyObjVer]
     ELSE
         GateVersionNode(rec.ver, path)
 
@@ -135,7 +156,9 @@ GateVersion(rec, path) ==
 \* Expand/create intermediate child under object `node` for `key`,
 \* preserving inherited `*` default when missing or collapsed.
 DescendVerChild(node, key) ==
-    IF key \in DOMAIN node.m THEN
+    IF Variant = "splitForgetsDefault" /\ ~(key \in DOMAIN node.m /\ node.m[key].kind = "obj") THEN
+        EmptyObjVer
+    ELSE IF key \in DOMAIN node.m THEN
         LET child == node.m[key] IN
         IF child.kind = "str" THEN
             ObjVer(DefaultKey :> child)
@@ -171,10 +194,9 @@ SetVersion(verNode, path, v) ==
 
 IsCollapsible(node) ==
     /\ node.kind = "obj"
-    /\ DefaultKey \in DOMAIN node.m
-    /\ node.m[DefaultKey].kind = "str"
+    /\ DefaultKey \in DOMAIN node.m \/ Variant = "collapseWithoutStar"
     /\ \A k \in DOMAIN node.m :
-        node.m[k].kind = "str" /\ node.m[k].v = node.m[DefaultKey].v
+        node.m[k].kind = "str" /\ node.m[k].v = MaxVersion(node)
 
 RECURSIVE CompactSubtree(_, _)
 CompactSubtree(node, isRoot) ==
@@ -185,8 +207,10 @@ CompactSubtree(node, isRoot) ==
             afterChildren ==
                 [k \in DOMAIN node.m |->
                     IF node.m[k].kind = "obj" THEN
-                        LET c == CompactSubtree(node.m[k], FALSE) IN
-                        IF IsCollapsible(c) THEN c.m[DefaultKey] ELSE c
+                        LET c == IF Variant = "compactsTopOnly" /\ ~isRoot THEN node.m[k]
+                                 ELSE CompactSubtree(node.m[k], FALSE)
+                        IN
+                        IF IsCollapsible(c) THEN StrVer(MaxVersion(c)) ELSE c
                     ELSE
                         node.m[k]
                 ]
@@ -239,6 +263,7 @@ SetNested(doc, path, value) ==
 RECURSIVE UnsetNested(_, _)
 UnsetNested(doc, path) ==
     IF path = <<>> THEN doc
+    ELSE IF Variant = "unsetSkipsMissing" /\ GetNested(doc, path).kind = "none" THEN doc
     ELSE
         LET key  == Head(path)
             rest == Tail(path)
@@ -298,7 +323,7 @@ MergeReplace(oldVal, verNode, newVal, v) ==
                             verEntry |-> sub.ver]
                 ]
             freshIncomingKeys ==
-                IF newIsObj THEN DOMAIN newVal.m \ DOMAIN verNode.m ELSE {}
+                IF newIsObj THEN DOMAIN newVal.m \ explicitKeys ELSE {}
             survivingKeys ==
                 {k \in explicitKeys : perExisting[k].survives}
             outValKeys ==
@@ -419,7 +444,7 @@ ApplyOps(rec, v, ops) ==
     ELSE ApplyOps(ApplySingleOp(rec, v, Head(ops)), v, Tail(ops))
 
 \* ---------------------------------------------------------------------------
-\* Creation marker & _traces GC: apply.go, traces.go, controller.go
+\* Creation marker & _traces GC: apply.go, traces.go, modifier.go
 \* ---------------------------------------------------------------------------
 
 LowerCreationMarker(ver, v) ==
@@ -447,16 +472,24 @@ UpdateTraces(rec, v, hasTrace) ==
                     ELSE MapDel(rec.traces, v)
                 ELSE rec.traces
             \* Step 3: GC entries whose versionId is no longer in `_ver`.
-            gcKeys == DOMAIN afterStamp \cap inUse
+            gcKeys == IF Variant = "tracesNotCollected" THEN DOMAIN afterStamp
+                      ELSE DOMAIN afterStamp \cap inUse
             gcTraces == [k \in gcKeys |-> afterStamp[k]]
         IN [rec EXCEPT !.traces = gcTraces]
 
 \* ---------------------------------------------------------------------------
-\* Full record change apply: controller.go (recordModifier.Modify)
+\* Full record change apply: modifier.go (recordModifier.Modify)
 \* ---------------------------------------------------------------------------
 
 HasDelete(ops) ==
     \E i \in 1..Len(ops) : ops[i].type = "delete"
+
+\* `_ver.id` of a new tombstone: the older of the record's creation and the delete.
+TombstoneMarker(rec, v) ==
+    IF rec.state = "live" /\ IdField \in DOMAIN rec.ver.m /\ rec.ver.m[IdField].v < v
+       /\ Variant /= "deleteOverwritesMarker"
+    THEN rec.ver.m[IdField].v
+    ELSE v
 
 \* ch = [v |-> Nat, upsert |-> BOOLEAN, ops |-> Seq(Op), hasTrace |-> BOOLEAN]
 ApplyChangeUncompacted(rec, ch) ==
@@ -468,15 +501,12 @@ ApplyChangeUncompacted(rec, ch) ==
                 UpdateTraces([rec EXCEPT !.ver = lc.ver], v, ch.hasTrace)
             ELSE rec
         ELSE
-            LET preservedId ==
-                    IF rec.state = "live" /\ IdField \in DOMAIN rec.ver.m /\ rec.ver.m[IdField].v < v
-                    THEN rec.ver.m[IdField].v
-                    ELSE v
-                tombVer == ObjVer((IdField :> StrVer(preservedId)) @@ (DefaultKey :> StrVer(v)))
+            LET marker == TombstoneMarker(rec, v)
+                tombVer == ObjVer((IdField :> StrVer(marker)) @@ (DefaultKey :> StrVer(v)))
                 baseTraces == IF rec.state = "live" THEN rec.traces ELSE EmptyMap
                 tomb == TombRec(v, tombVer, baseTraces)
             IN UpdateTraces(tomb, v, ch.hasTrace)
-    ELSE IF rec.state = "absent" THEN
+    ELSE IF rec.state = "absent" \/ (Variant = "upsertRevives" /\ rec.state = "tomb" /\ ch.upsert) THEN
         IF ~ch.upsert THEN rec
         ELSE
             LET created == LiveRec(EmptyObjVal, ObjVer(IdField :> StrVer(v)), EmptyMap)
@@ -495,5 +525,88 @@ ApplyChangeUncompacted(rec, ch) ==
 
 ApplyChange(rec, ch) ==
     CompactVersions(ApplyChangeUncompacted(rec, ch))
+
+\* ---------------------------------------------------------------------------
+\* Shared by the delivery models: ops, scenarios, projections
+\* ---------------------------------------------------------------------------
+
+SetOp(path, val)    == [type |-> "$set",      path |-> path, val |-> val]
+UnsetOp(path)       == [type |-> "$unset",    path |-> path, val |-> NoneVal]
+IncOp(path, d)      == [type |-> "$inc",      path |-> path, val |-> NumVal(d)]
+IncGatedOp(path, d) == [type |-> "$incGated", path |-> path, val |-> NumVal(d)]
+AddToSetOp(path, e) == [type |-> "$addToSet", path |-> path, val |-> ScalarVal(e)]
+PullOp(path, e)     == [type |-> "$pull",     path |-> path, val |-> ScalarVal(e)]
+DeleteOp            == [type |-> "delete",    path |-> <<>>, val |-> NoneVal]
+
+Change(upsert, ops, hasTrace) == [upsert |-> upsert, ops |-> ops, hasTrace |-> hasTrace]
+
+\* A scenario `chs` is a sequence of changes; the index is the version.
+ChangeAt(chs, v) ==
+    [v |-> v, upsert |-> chs[v].upsert, ops |-> chs[v].ops, hasTrace |-> chs[v].hasTrace]
+
+\* `start` after the changes of S with versions up to n, in version order.
+RECURSIVE ApplySorted(_, _, _, _)
+ApplySorted(start, chs, S, n) ==
+    IF n = 0 THEN start
+    ELSE LET before == ApplySorted(start, chs, S, n - 1) IN
+         IF n \in S THEN ApplyChange(before, ChangeAt(chs, n)) ELSE before
+
+UserView(r) ==
+    IF r.state = "live" THEN [state |-> "live", doc |-> r.doc] ELSE [state |-> r.state]
+
+IsRecord(r) ==
+    /\ r.state \in {"absent", "live", "tomb"}
+    /\ r.state = "live" => r.doc.kind = "obj"
+    /\ r.state /= "absent" => r.ver.kind = "obj" /\ DOMAIN r.traces \subseteq Nat
+
+\* ---------------------------------------------------------------------------
+\* The expected result, from the ops alone: no gates, no merges
+\* ---------------------------------------------------------------------------
+
+RECURSIVE PlainPut(_, _, _)
+PlainPut(doc, path, val) ==
+    LET m   == IF doc.kind = "obj" THEN doc.m ELSE EmptyMap
+        k   == Head(path)
+        old == IF k \in DOMAIN m THEN m[k] ELSE NoneVal
+        new == IF Len(path) = 1 THEN val ELSE PlainPut(old, Tail(path), val)
+    IN ObjVal(IF new.kind = "none" THEN MapDel(m, k) ELSE MapPut(m, k, new))
+
+PlainOp(doc, op) ==
+    LET old  == GetNested(doc, op.path)
+        num  == IF old.kind = "num" THEN old.n ELSE 0
+        tags == IF old.kind = "set" THEN old.set ELSE {}
+    IN CASE op.type \in {"$set", "$unset"} -> PlainPut(doc, op.path, op.val)
+         [] op.type \in {"$inc", "$incGated"} /\ old.kind \in {"none", "num"} ->
+                PlainPut(doc, op.path, NumVal(num + op.val.n))
+         [] op.type = "$addToSet" /\ old.kind \in {"none", "set"} ->
+                PlainPut(doc, op.path, SetVal(tags \cup {op.val.s}))
+         [] op.type = "$pull" /\ old.kind = "set" ->
+                PlainPut(doc, op.path, SetVal(tags \ {op.val.s}))
+         [] OTHER -> doc    \* an op skips a value of another type
+
+\* The ops of one change run last to first: they share a version, so the first
+\* one to write a path keeps it.
+RECURSIVE PlainOps(_, _)
+PlainOps(doc, ops) ==
+    IF ops = <<>> THEN doc ELSE PlainOp(PlainOps(doc, Tail(ops)), Head(ops))
+
+\* The document: plain edits in version order, for a scenario without a delete.
+RECURSIVE PlainDoc(_, _, _)
+PlainDoc(chs, S, n) ==
+    IF n = 0 THEN EmptyObjVal
+    ELSE LET before == PlainDoc(chs, S, n - 1) IN
+         IF n \in S THEN PlainOps(before, chs[n].ops) ELSE before
+
+IsPrefix(p, q) == Len(p) <= Len(q) /\ SubSeq(q, 1, Len(p)) = p
+
+\* The version of path p: the newest change in S with a $set or $unset at p,
+\* above it or below it.
+HighestWriter(chs, S, p) ==
+    MaxSet({v \in S : \E i \in DOMAIN chs[v].ops :
+                LET op == chs[v].ops[i] IN
+                op.type \in {"$set", "$unset"} /\ (IsPrefix(op.path, p) \/ IsPrefix(p, op.path))})
+
+\* `_traces`, given the versions that `_ver` must hold: the traced ones (crdt-spec 3.6).
+ExpectedTraces(chs, versions) == [v \in {u \in versions : chs[u].hasTrace} |-> v]
 
 =============================================================================

@@ -16,7 +16,6 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
-	"github.com/anyproto/any-sync-sdk/internal/types"
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -47,32 +46,6 @@ func uniqueOwners(opts space.CreateObjectOpts) []string {
 		out = append(out, t)
 	}
 	return out
-}
-
-// dataVersionForOwners encodes a multi-owner DataVersion using the
-// registry's latest shortId per owner (a type or a collection). Skips
-// owners with no important changes — their pair is omitted (an absent
-// owner contributes nothing to the gate).
-//
-// Empty result (no owner known to the registry) falls back to the
-// hardcoded handler version, which the gate treats as "no schema
-// constraint".
-func dataVersionForOwners(ctx context.Context, reg *types.LiveRegistry, ownerIds []string) (string, error) {
-	if reg == nil || len(ownerIds) == 0 {
-		return "", nil
-	}
-	pairs := make([]types.DataVersionPair, 0, len(ownerIds))
-	for _, t := range ownerIds {
-		shortId, err := reg.LatestShortId(ctx, t)
-		if err != nil {
-			return "", fmt.Errorf("dataVersionForOwners[%s]: %w", t, err)
-		}
-		if shortId == "" {
-			continue
-		}
-		pairs = append(pairs, types.DataVersionPair{TypeId: t, ShortId: shortId})
-	}
-	return types.EncodeDataVersion(pairs), nil
 }
 
 var objectLog = logger.NewNamed("sdk.objects")
@@ -459,7 +432,8 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 	if opts.Type != "" || len(opts.Collections) > 0 {
 		ops = append(ops, crdt.Op{Type: crdt.OpSet, Payload: membership})
 	}
-	for _, typeId := range uniqueOwners(opts) {
+	owners := uniqueOwners(opts)
+	for _, typeId := range owners {
 		kv := opts.InitialProperties[typeId]
 		if len(kv) == 0 {
 			continue
@@ -495,21 +469,8 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 		}
 	}
 
-	// Compute DataVersion across every owner touched: the type, the
-	// collections and the keys of opts.InitialProperties. Each
-	// contributes one (ownerId, latestShortId) pair if available.
-	touched := uniqueOwners(opts)
-	dataVersion, err := dataVersionForOwners(ctx, o.parent.store.Registry(), touched)
-	if err != nil {
-		return space.ModifyResult{}, err
-	}
-	obj, err := o.parent.store.Get(ctx, objectId)
-	if err != nil {
-		return space.ModifyResult{}, err
-	}
-	res, err := obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: dataVersion,
+	change := crdt.Change{
+		Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{
 			{
 				Id:     objectId,
@@ -517,7 +478,18 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 				Ops:    ops,
 			},
 		},
-	})
+	}
+	// Every owner the create names is stamped, with or without a value
+	// under it: the type, the collections, the InitialProperties keys.
+	var err error
+	if change.DataVersion, err = o.parent.store.DataVersionForChange(ctx, &change, owners...); err != nil {
+		return space.ModifyResult{}, err
+	}
+	obj, err := o.parent.store.Get(ctx, objectId)
+	if err != nil {
+		return space.ModifyResult{}, err
+	}
+	res, err := obj.LocalWrite(ctx, change)
 	if err != nil {
 		return space.ModifyResult{}, wrapSlotErr(err)
 	}

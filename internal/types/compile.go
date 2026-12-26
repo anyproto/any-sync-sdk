@@ -54,13 +54,20 @@ type CompiledDataset struct {
 	// FieldDefIds are the field records' ids, aligned with
 	// Schema.Fields — the identities RemoveDatasetField targets.
 	FieldDefIds []string
-	// Indexes are the dataset's declared indexes in creation order,
-	// invalid ones included (flagged). Records datasets only.
-	Indexes []CompiledIndex
+	// ShortIds are the shortIds every change to the dataset names:
+	// those of the changes that created its live heads and its stamped
+	// fields, and of the type's dataset-definition removals.
+	ShortIds []string
+	// FieldShortIds maps a field key to the shortIds of the changes
+	// that created its live records. Records datasets only.
+	FieldShortIds map[string][]string
 	// Schema is the compiled declaration the generic schema handler
 	// enforces. Empty for a module-served dataset — the module owns the
 	// schema.
 	Schema schema.Dataset
+	// Indexes are the dataset's declared indexes in creation order,
+	// invalid ones included (flagged). Records datasets only.
+	Indexes []CompiledIndex
 	// Canonical is the head's stored marker: the dataset is its
 	// module's canonical collection instead of a namespaced one.
 	Canonical bool
@@ -357,6 +364,54 @@ func CompileDatasetDefs(ctx context.Context, db anystore.DB, typeId string, modu
 	return ct.Datasets, nil
 }
 
+// shortIdRows is what a compile reads of a type's shortIds dataset.
+type shortIdRows struct {
+	// byVersion maps a row's `_ver.id` to its shortId. A definition
+	// record carries the `_ver.id` of the row its creating change
+	// projected, unless an upsert that projected no shortIds row
+	// lowered it.
+	byVersion map[string]string
+	// removals are the shortIds of dataset-definition removals.
+	removals []string
+}
+
+func (r shortIdRows) appendCreated(dst []string, created string) []string {
+	if id := r.byVersion[created]; id != "" {
+		return append(dst, id)
+	}
+	return dst
+}
+
+func readShortIdRows(ctx context.Context, db anystore.DB, typeId string) (rows shortIdRows, err error) {
+	_, err = crdt.ReadCollection(ctx, db, typeId+"_shortIds", func(coll anystore.Collection) error {
+		rows = shortIdRows{byVersion: map[string]string{}}
+		return findValues(ctx, coll, nil, func(v *anyenc.Value) {
+			id := v.GetString("id")
+			if ver := v.GetString("_ver", "id"); ver != "" {
+				rows.byVersion[ver] = id
+			}
+			if v.GetBool("removed") && v.GetString("src") == "datasets" {
+				rows.removals = append(rows.removals, id)
+			}
+		})
+	})
+	if err != nil {
+		return shortIdRows{}, fmt.Errorf("types: shortIds of %s: %w", typeId, err)
+	}
+	return rows, nil
+}
+
+func sortedUnique(ids []string) []string {
+	switch len(ids) {
+	case 0:
+		return nil
+	case 1:
+		return ids
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 type headRec struct {
 	search  *schema.SearchFields
 	id      string
@@ -619,6 +674,8 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 
 	// Fields: attach to any live head of their group, dedup per group key.
 	fieldWinners := make(map[string]map[string]*fieldRec, len(groups)) // dataset key → field key → winner
+	fieldCreated := make(map[string]map[string][]string, len(groups))  // dataset key → field key → creation of every record
+	fieldStamped := make(map[string]map[string]bool, len(groups))      // dataset key → field key → a record declares a stamp
 	for _, f := range fields {
 		h, ok := headById[f.headId]
 		if !ok {
@@ -628,6 +685,12 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 		if byKey == nil {
 			byKey = make(map[string]*fieldRec)
 			fieldWinners[h.key] = byKey
+			fieldCreated[h.key] = make(map[string][]string)
+			fieldStamped[h.key] = make(map[string]bool)
+		}
+		fieldCreated[h.key][f.field.Id] = append(fieldCreated[h.key][f.field.Id], f.created)
+		if f.field.Stamp != schema.StampNone {
+			fieldStamped[h.key][f.field.Id] = true
 		}
 		if w, dup := byKey[f.field.Id]; !dup || f.created < w.created {
 			byKey[f.field.Id] = f
@@ -696,6 +759,13 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 	}
 	slices.Sort(keys)
 
+	var rows shortIdRows
+	if len(groups) > 0 {
+		if rows, err = readShortIdRows(ctx, db, typeId); err != nil {
+			return nil, err
+		}
+	}
+
 	datasetsByPart := make(map[string][]CompiledDataset, len(partWinner))
 	flat := make([]CompiledDataset, 0, len(groups))
 	for _, key := range keys {
@@ -740,6 +810,13 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 			invalid(fmt.Sprintf("type already declares the canonical %q dataset (%q)", w.module, canonicalKeep[w.module]))
 		}
 
+		// A peer that lacks one of the concurrent heads, or one of the
+		// removals, folds another declaration.
+		shortIds := make([]string, 0, len(rows.removals)+len(hs))
+		shortIds = append(shortIds, rows.removals...)
+		for _, h := range hs {
+			shortIds = rows.appendCreated(shortIds, h.created)
+		}
 		if w.module == RecordsModule {
 			ds := w.ds
 			var fieldIds []string
@@ -774,6 +851,26 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 				}
 			}
 			compiled.FieldDefIds = fieldIds
+			if len(ds.Fields) > 0 && len(rows.byVersion) > 0 {
+				compiled.FieldShortIds = make(map[string][]string, len(ds.Fields))
+			}
+			for _, f := range ds.Fields {
+				var ids []string
+				for _, created := range fieldCreated[key][f.Id] {
+					ids = rows.appendCreated(ids, created)
+				}
+				if ids = sortedUnique(ids); len(ids) == 0 {
+					continue
+				}
+				compiled.FieldShortIds[f.Id] = ids
+				// A stamp is derived on a write that does not name
+				// its field, also by a peer that holds only a stamped
+				// declaration of a key another declaration wins. An
+				// additive field of a Dynamic dataset stamps nowhere.
+				if fieldStamped[key][f.Id] && !(ds.Dynamic && f.Additive) {
+					shortIds = append(shortIds, ids...)
+				}
+			}
 			if err := schema.ValidateDatasetDecl(ds); err != nil {
 				if !compiled.Invalid {
 					invalid(err.Error())
@@ -801,6 +898,7 @@ func CompileTypeParts(ctx context.Context, db anystore.DB, typeId string, module
 		} else if !compiled.Invalid {
 			compiled.SchemaRev = moduleRev(w.module, key)
 		}
+		compiled.ShortIds = sortedUnique(shortIds)
 		datasetsByPart[w.partId] = append(datasetsByPart[w.partId], compiled)
 		flat = append(flat, compiled)
 	}

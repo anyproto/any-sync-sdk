@@ -449,7 +449,8 @@ declarations reach them through a store-level **catalog**:
 - The catalog is a copy-on-write snapshot (`atomic.Pointer`), built
   once at store open (one indexed scan of live `__type__` rows + one
   compile per type object) and refreshed only when a `datasets` change
-  applies. Controller construction reads it with one atomic load, with
+  applies and when a drain replays changes that waited for a type's
+  definitions. Controller construction reads it with one atomic load, with
   no storage scans or declaration compiles (registrations are pre-built
   per snapshot and shared; handlers are read-only after construction).
   A namespaced dataset gets one registration: the generic schema
@@ -475,20 +476,45 @@ declarations reach them through a store-level **catalog**:
   `_detached` collection (spec §8.2 persist-but-skip), or skips it when
   the declaring type is deleted.
   When the definition applies, the catalog refreshes and the drainer
-  wakes; the drain evicts exactly the parked objects' stale
-  controllers before replaying. Rows whose dataset is still
-  unregistered are skipped before the payload decode. Stale-rev parks
-  with no missing shortId pairs nudge the drainer at park time: the
-  schema may already be fully applied, and nothing else would wake it.
+  wakes. A definition counts as present once its shortId row is
+  stored, which is before its apply refreshes the catalog, so the
+  drain recompiles the types its ready rows waited for, each once,
+  and evicts exactly the parked objects' stale controllers before
+  replaying. Rows of a type that did not compile stay parked, and
+  with them the other ready rows of their objects, which replay in
+  tree order. Rows whose dataset is still unregistered are skipped
+  before the payload decode. Stale-rev parks with no missing shortId
+  pairs nudge the drainer at park time: the schema may already be
+  fully applied, and nothing else would wake it.
 
 ## DataVersion & gating
 
-Changes on a namespaced dataset stamp `typeId:latestShortId`: the
-declaring type's whole schema state (properties, parts and dataset
-definitions share one shortId stream). A peer that hasn't applied the
-writer's schema state parks the data change until it has, so the
-detached-changes machinery handles schema and data arriving in either
-order.
+A change on a namespaced dataset names, as `typeId:shortId` pairs of the
+declaring type:
+
+- the creating shortId of every live head of the dataset (concurrent
+  declarations of one key leave several);
+- the creating shortIds of every stamped field, written or not, since a
+  stamp is derived on every write. A field key declared more than once
+  counts as stamped when any of its live records declares a stamp, and
+  every one of them is named: a peer that holds only the stamped record
+  stamps by it. An additive field of a dynamic dataset stamps nowhere
+  and is named only when written;
+- the shortIds of the type's dataset-definition removals: a removed field
+  changes what a write must satisfy (a required field, a constraint on a
+  dynamic dataset, a stamp). Every removal of the type counts, index
+  removals included: one pair per removing change, for good;
+- the creating shortIds of each field the change writes: one per live
+  record of its key (a delete writes none);
+- the type's latest shortId.
+
+All but the latest are compiled into the dataset's catalog entry
+(`CompiledDataset.ShortIds`, `FieldShortIds`) and refreshed with it, so a
+write reads only the latest shortId. A peer that lacks any named
+definition parks the data change until it has it, so the detached-changes
+machinery handles schema and data arriving in either order, including
+definitions two devices add or remove concurrently. A stored change that
+names only the latest shortId is gated on that alone.
 
 Changes on a module's canonical collection, static datasets, and definition
 datasets carry an empty `DataVersion` (opaque labels are stripped on `LocalWrite`)
@@ -638,8 +664,8 @@ IndexDraft{Key: "top",      Fields: []string{"-score"}, Sparse: true}
 - **Limits**: `MaxDatasetIndexes` (8) per dataset; every index is
   written on every record write. No unique index — replicas cannot
   enforce one convergently — and no full-text or vector index.
-- **Definitions sync**, so every device holds the same set. They stay
-  out of the DataVersion gate.
+- **Definitions sync**, so every device holds the same set. A record
+  write names index removals, not index definitions.
 - **The any-store index** is named from what it indexes
   (`dx_start,_objectId`), not from the key: two definitions of one
   shape are one index, and a replaced definition is another index.

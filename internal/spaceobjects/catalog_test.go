@@ -2,9 +2,12 @@ package spaceobjects
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -128,6 +131,322 @@ func seedDefs(t *testing.T, ctx context.Context, db anystore.DB, typeId, dsKey, 
 	require.NoError(t, ctrl.CloseOwnedCollections())
 }
 
+// seedDatasetField commits one more field, mutable by anyone, of the
+// dataset seedDatasetDefs declared, through a controller of its own:
+// the store's catalog is not refreshed. It returns the shortId of the
+// field's change.
+func seedDatasetField(t *testing.T, ctx context.Context, db anystore.DB, typeId, dsKey, key, version string) string {
+	t.Helper()
+	ctrl, err := crdt.NewController(ctx, typeId, db,
+		crdt.HandlerReg{Name: typetype.DatasetDefs, Handler: typetype.DatasetDefsHandler{}, Schema: schema.Dataset{Dynamic: true}},
+		crdt.HandlerReg{Name: typetype.ShortIdsDataset, Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}},
+	)
+	require.NoError(t, err)
+	a := &anyenc.Arena{}
+	field := a.NewObject()
+	field.Set(typetype.DefFieldDef, a.NewString(typetype.DefKindField))
+	field.Set(typetype.DefFieldDataset, a.NewString(typeId+"-head-"+dsKey))
+	field.Set(typetype.FieldKey, a.NewString(key))
+	field.Set(typetype.FieldKind, a.NewString("string"))
+	field.Set(typetype.DefFieldMutableBy, a.NewString(schema.MutableByAnyone.String()))
+	changeId := "cd-field-" + typeId + dsKey + key
+	require.NoError(t, ctrl.ApplyChange(ctx, crdt.Change{
+		ObjectId: typeId, Dataset: typetype.DatasetDefs, ChangeId: changeId,
+		VersionId: crdt.VersionId(version), DataVersion: typetype.DatasetDefsHandlerVersion,
+		Records: []crdt.RecordChange{{Id: "field-" + typeId + dsKey + key, Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpSet, Payload: field}}}},
+	}))
+	require.NoError(t, ctrl.CloseOwnedCollections())
+	return crdt.DeriveRecordId(changeId)
+}
+
+// fieldKeys lists the declared fields of a runtime dataset.
+func fieldKeys(t *testing.T, store *Store, dataset string) []string {
+	t.Helper()
+	ds, ok := store.RuntimeDataset(dataset)
+	require.True(t, ok)
+	keys := make([]string, len(ds.Schema.Fields))
+	for i, f := range ds.Schema.Fields {
+		keys[i] = f.Id
+	}
+	return keys
+}
+
+// A definition's shortIds row commits before its apply refreshes the
+// catalog. A drain that runs in between replays the changes that waited
+// for the definition by a schema that holds it, compiled once for all
+// of them.
+func TestDrain_ReplaysByTheDefinitionsItFoundPresent(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "drain.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
+	dataset := types.CollectionName(catTypeId, "notes")
+	sp := newScriptSpace()
+	var compiles int
+	store := NewStore(StoreConfig{SpaceId: "spaceA", DB: &openWatchDB{DB: db, onOpen: func(name string) error {
+		if name == "spaceA_"+SpaceObjectsCollection {
+			compiles++
+		}
+		return nil
+	}}})
+	t.Cleanup(func() { _ = store.Close() })
+	sp.serve(t, store)
+
+	added := crdt.DeriveRecordId("cd-field-" + catTypeId + "notes" + "two")
+	waiting := map[string][]string{"obj-one": {"r1", "r2"}, "obj-two": {"r1"}}
+	for objId, recs := range waiting {
+		for _, rec := range recs {
+			sp.tree(objId).add(t, crdt.Change{
+				ChangeId: "c-" + objId + rec, Dataset: dataset,
+				DataVersion: types.EncodeDataVersion([]types.DataVersionPair{{TypeId: catTypeId, ShortId: added}}),
+				Records: []crdt.RecordChange{{Id: rec, Upsert: true, Ops: []crdt.Op{
+					{Type: crdt.OpSet, Payload: anyenc.MustParseJson(`{"title":"t","two":"2"}`)},
+				}}},
+			})
+		}
+		_, err = store.Get(ctx, objId)
+		require.NoError(t, err)
+	}
+	require.Len(t, countDetached(t, ctx, store), 3)
+
+	require.Equal(t, added, seedDatasetField(t, ctx, db, catTypeId, "notes", "two", "a3"))
+	require.Equal(t, []string{"title"}, fieldKeys(t, store, dataset), "the catalog is not refreshed yet")
+	compiles = 0
+
+	require.NoError(t, store.Drain(ctx))
+
+	assert.Empty(t, countDetached(t, ctx, store))
+	assert.Equal(t, []string{"title", "two"}, fieldKeys(t, store, dataset))
+	assert.Equal(t, 1, compiles, "one compile of the type for its three rows")
+	for objId, recs := range waiting {
+		obj, err := store.Get(ctx, objId)
+		require.NoError(t, err)
+		for _, id := range recs {
+			rec := obj.Controller().Get(ctx, dataset, id)
+			require.NotNil(t, rec, "%s %s", objId, id)
+			assert.Equal(t, "t", rec.GetString("title"))
+			assert.Equal(t, "2", rec.GetString("two"))
+		}
+	}
+
+	// A drain with nothing ready compiles nothing.
+	require.NoError(t, store.Drain(ctx))
+	assert.Equal(t, 1, compiles)
+}
+
+// openWatchDB asks onOpen before it opens a collection and returns its
+// error instead. A catalog refresh opens the type's definitions for its
+// compile, then the type rows once.
+type openWatchDB struct {
+	anystore.DB
+	onOpen func(name string) error
+}
+
+func (d *openWatchDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	if err := d.onOpen(name); err != nil {
+		return nil, err
+	}
+	return d.DB.OpenCollection(ctx, name)
+}
+
+// A type whose definitions cannot be read is not compiled: the rows
+// that waited for it stay parked until a drain compiles it.
+func TestDrain_KeepsRowsOfATypeThatDidNotCompile(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "drain.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
+	dataset := types.CollectionName(catTypeId, "notes")
+	sp := newScriptSpace()
+	var down error
+	store := NewStore(StoreConfig{SpaceId: "spaceA", DB: &openWatchDB{DB: db, onOpen: func(name string) error {
+		if name == catTypeId+"_"+typetype.DatasetDefs {
+			return down
+		}
+		return nil
+	}}})
+	t.Cleanup(func() { _ = store.Close() })
+	sp.serve(t, store)
+	added := crdt.DeriveRecordId("cd-field-" + catTypeId + "notes" + "two")
+	sp.tree("obj-one").add(t, crdt.Change{
+		ChangeId: "c-r1", Dataset: dataset,
+		DataVersion: types.EncodeDataVersion([]types.DataVersionPair{{TypeId: catTypeId, ShortId: added}}),
+		Records: []crdt.RecordChange{{Id: "r1", Upsert: true, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Payload: anyenc.MustParseJson(`{"title":"t","two":"2"}`)},
+		}}},
+	})
+	_, err = store.Get(ctx, "obj-one")
+	require.NoError(t, err)
+	require.Len(t, countDetached(t, ctx, store), 1)
+	seedDatasetField(t, ctx, db, catTypeId, "notes", "two", "a3")
+
+	down = errors.New("down")
+	require.NoError(t, store.Drain(ctx))
+	require.Len(t, countDetached(t, ctx, store), 1)
+
+	down = nil
+	require.NoError(t, store.Drain(ctx))
+	assert.Empty(t, countDetached(t, ctx, store))
+	obj, err := store.Get(ctx, "obj-one")
+	require.NoError(t, err)
+	rec := obj.Controller().Get(ctx, dataset, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "2", rec.GetString("two"))
+}
+
+// A create waits for a field. The field lands, and a strict update of
+// the same record parks behind the object's old controller, waiting for
+// nothing. The type does not compile in one drain: the create is held
+// back and the update with it, so the update never replays ahead of its
+// create.
+func TestDrain_HoldsBackAllRowsOfAnObjectWhoseTypeDidNotCompile(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "drain.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
+	dataset := types.CollectionName(catTypeId, "notes")
+	sp := newScriptSpace()
+	var down error
+	store := NewStore(StoreConfig{SpaceId: "spaceA", DB: &openWatchDB{DB: db, onOpen: func(name string) error {
+		if name == catTypeId+"_"+typetype.DatasetDefs {
+			return down
+		}
+		return nil
+	}}})
+	t.Cleanup(func() { _ = store.Close() })
+	// The drains below are the only ones.
+	require.NoError(t, store.drainer.Close())
+	sp.serve(t, store)
+	added := crdt.DeriveRecordId("cd-field-" + catTypeId + "notes" + "two")
+	change := func(id string, upsert bool, payload string) crdt.Change {
+		return crdt.Change{
+			ChangeId: id, Dataset: dataset,
+			DataVersion: types.EncodeDataVersion([]types.DataVersionPair{{TypeId: catTypeId, ShortId: added}}),
+			Records: []crdt.RecordChange{{Id: "r1", Upsert: upsert, Ops: []crdt.Op{
+				{Type: crdt.OpSet, Payload: anyenc.MustParseJson(payload)},
+			}}},
+		}
+	}
+	tree := sp.tree("obj-one")
+	tree.add(t, change("c-1-create", true, `{"title":"t","two":"2"}`))
+	obj, err := store.Get(ctx, "obj-one")
+	require.NoError(t, err)
+	seedDatasetField(t, ctx, db, catTypeId, "notes", "two", "a3")
+	require.True(t, store.refreshType(ctx, catTypeId))
+	tree.add(t, change("c-2-update", false, `{"two":"3"}`))
+	require.NoError(t, obj.Update(tree))
+	pending := map[string]int{}
+	require.NoError(t, store.IterDetached(ctx, func(row DetachedRow) bool {
+		pending[row.ChangeId] = len(row.Pending)
+		return true
+	}))
+	require.Equal(t, map[string]int{"c-1-create": 1, "c-2-update": 0}, pending)
+
+	down = errors.New("down")
+	require.NoError(t, store.Drain(ctx))
+	require.Len(t, countDetached(t, ctx, store), 2)
+
+	down = nil
+	require.NoError(t, store.Drain(ctx))
+	require.Empty(t, countDetached(t, ctx, store))
+	obj, err = store.Get(ctx, "obj-one")
+	require.NoError(t, err)
+	rec := obj.Controller().Get(ctx, dataset, "r1")
+	require.NotNil(t, rec)
+	assert.Equal(t, "3", rec.GetString("two"))
+}
+
+// Property definitions are read where they are stored: a drain whose
+// ready rows are all of the objects dataset compiles no type.
+func TestDrain_CompilesNothingForRowsOfTheObjectsDataset(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "drain.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
+	sp := newScriptSpace()
+	var compiles int
+	store := NewStore(StoreConfig{SpaceId: "spaceA", DB: &openWatchDB{DB: db, onOpen: func(name string) error {
+		if name == catTypeId+"_"+typetype.DatasetDefs {
+			compiles++
+		}
+		return nil
+	}}})
+	t.Cleanup(func() { _ = store.Close() })
+	sp.serve(t, store)
+	const shortId = "s-late"
+	dv := types.EncodeDataVersion([]types.DataVersionPair{{TypeId: catTypeId, ShortId: shortId}})
+	sp.tree("obj-one").add(t, makeTicketChange("obj-one", 0, catTypeId, dv))
+	_, err = store.Get(ctx, "obj-one")
+	require.NoError(t, err)
+	require.Len(t, countDetached(t, ctx, store), 1)
+	shortIds, err := db.Collection(ctx, catTypeId+"_"+typetype.ShortIdsDataset)
+	require.NoError(t, err)
+	require.NoError(t, shortIds.UpsertOne(ctx, anyenc.MustParseJson(`{"id":"`+shortId+`","_ver":{"id":"v1"}}`)))
+	compiles = 0
+
+	require.NoError(t, store.Drain(ctx))
+
+	assert.Empty(t, countDetached(t, ctx, store))
+	assert.Zero(t, compiles)
+}
+
+// A refresh that read a type's older definitions does not store them
+// over a refresh that read newer ones.
+func TestCatalog_RefreshKeepsTheNewerCompile(t *testing.T) {
+	ctx := context.Background()
+	inner, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "refresh.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inner.Close() })
+	seedTypeObject(t, ctx, inner, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, inner, catTypeId, "notes", "a")
+	dataset := types.CollectionName(catTypeId, "notes")
+	// The first refresh stops between its compile and its swap.
+	var armed atomic.Bool
+	reached, release := make(chan struct{}), make(chan struct{})
+	store := NewStore(StoreConfig{SpaceId: "spaceA", DB: &openWatchDB{DB: inner, onOpen: func(name string) error {
+		if name == "spaceA_"+SpaceObjectsCollection && armed.CompareAndSwap(true, false) {
+			close(reached)
+			<-release
+		}
+		return nil
+	}}})
+	t.Cleanup(func() { _ = store.Close() })
+	require.Equal(t, []string{"title"}, fieldKeys(t, store, dataset))
+
+	armed.Store(true)
+	older, newer := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(older)
+		store.refreshType(ctx, catTypeId)
+	}()
+	<-reached
+	seedDatasetField(t, ctx, inner, catTypeId, "notes", "two", "a3")
+	go func() {
+		defer close(newer)
+		store.refreshType(ctx, catTypeId)
+	}()
+	// The second refresh waits for the first: the pause only lets one
+	// that does not wait store first.
+	select {
+	case <-newer:
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-older
+	<-newer
+
+	assert.Equal(t, []string{"title", "two"}, fieldKeys(t, store, dataset))
+}
+
 func TestCatalog_BootScanAndBuildRegs(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "cat.db"), nil)
@@ -165,8 +484,8 @@ func TestCatalog_BootScanAndBuildRegs(t *testing.T) {
 	}
 	assert.True(t, found, "buildRegs must include the runtime dataset")
 
-	// DataVersionFor stamps the owning type's latest shortId.
-	dv, err := store.DataVersionFor(ctx, coll)
+	// A write names the owning type's latest shortId.
+	dv, err := store.DataVersionForChange(ctx, &crdt.Change{Dataset: coll})
 	require.NoError(t, err)
 	assert.Contains(t, dv, catTypeId+":")
 
@@ -449,7 +768,7 @@ func TestCatalog_ModuleCanonicalAndInstances(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, bh.inst.Canonical)
 	assert.Equal(t, "blocks_shared", bh.inst.Collection)
-	dv, err := store.DataVersionFor(ctx, "blocks_shared")
+	dv, err := store.DataVersionForChange(ctx, &crdt.Change{Dataset: "blocks_shared"})
 	require.NoError(t, err)
 	assert.Equal(t, "blocks-v1", dv)
 
@@ -527,6 +846,53 @@ func TestCatalog_ModuleCanonicalAndInstances(t *testing.T) {
 	owners, gated = store.DatasetOwners("blocks_shared")
 	assert.True(t, gated)
 	assert.Empty(t, owners)
+}
+
+// A write to a module's dataset in a type's own collection names the
+// dataset's head, the removals of the type's dataset definitions and
+// the latest definition.
+func TestCatalog_NamespacedModuleDatasetNamesHeadsAndRemovals(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "mod-stamp.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	const typeId = "type-b"
+	seedTypeObject(t, ctx, db, "spaceA", typeId)
+	seedModuleDefs(t, ctx, db, typeId, "notes", "blocks", false, "b")
+	seedDatasetDefs(t, ctx, db, typeId, "log", "c")
+	ctrl, err := crdt.NewController(ctx, typeId, db,
+		crdt.HandlerReg{Name: typetype.DatasetDefs, Handler: typetype.DatasetDefsHandler{}, Schema: schema.Dataset{Dynamic: true}},
+		crdt.HandlerReg{Name: typetype.ShortIdsDataset, Handler: crdt.DefaultHandler{}, Schema: schema.Dataset{Dynamic: true}},
+	)
+	require.NoError(t, err)
+	require.NoError(t, ctrl.ApplyChange(ctx, crdt.Change{
+		ObjectId: typeId, Dataset: typetype.DatasetDefs, ChangeId: "cd-remove-field",
+		VersionId: "c3", DataVersion: typetype.DatasetDefsHandlerVersion,
+		Records: []crdt.RecordChange{{Id: "field-" + typeId + "log", Ops: []crdt.Op{{Type: crdt.OpDelete}}}},
+	}))
+	require.NoError(t, ctrl.CloseOwnedCollections())
+	seedDatasetDefs(t, ctx, db, typeId, "extra", "d")
+
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA", Modules: []handler.Module{testModule()}})
+	t.Cleanup(func() { _ = store.Close() })
+	inst := types.CollectionName(typeId, "notes")
+	compiled, ok := store.RuntimeDataset(inst)
+	require.True(t, ok)
+	require.Equal(t, "blocks", compiled.Module)
+
+	head := crdt.DeriveRecordId("cd-head-" + typeId + "notes")
+	removal := crdt.DeriveRecordId("cd-remove-field")
+	latest := crdt.DeriveRecordId("cd-field-" + typeId + "extra")
+	assert.ElementsMatch(t, []string{head, removal}, compiled.ShortIds)
+	dv, err := store.DataVersionForChange(ctx, &crdt.Change{Dataset: inst, Records: []crdt.RecordChange{{
+		Id: "b1", Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"text"}, Payload: anyenc.MustParseJson(`"x"`)}},
+	}}})
+	require.NoError(t, err)
+	pairs, err := types.ParseDataVersion(dv)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []types.DataVersionPair{
+		{TypeId: typeId, ShortId: head}, {TypeId: typeId, ShortId: removal}, {TypeId: typeId, ShortId: latest},
+	}, pairs)
 }
 
 func TestValidateExternalModules(t *testing.T) {

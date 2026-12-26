@@ -7,7 +7,8 @@ package spaceobjects
 // Built once at store open (one indexed pass over the shared objects
 // collection's `__type__` rows + one compile per type object) and
 // refreshed ONLY when a dataset-defs change applies (afterApplyFor →
-// refreshType) — never on controller construction, which happens on
+// refreshType) and when a drain replays rows that waited for a type's
+// definitions — never on controller construction, which happens on
 // every object load and must stay free of storage scans. Readers take
 // the copy-on-write snapshot through one atomic load.
 //
@@ -89,7 +90,7 @@ type catalogSnapshot struct {
 var emptyCatalogSnapshot = &catalogSnapshot{}
 
 // runtimeCatalog holds the snapshot pointer; mu serializes rebuilders
-// (refreshType clones + swaps under it), readers are lock-free.
+// (refreshType reads, clones + swaps under it), readers are lock-free.
 type runtimeCatalog struct {
 	snap atomic.Pointer[catalogSnapshot]
 	mu   sync.Mutex
@@ -169,23 +170,27 @@ func (s *Store) catalogHasType(typeId string) bool {
 	return ok
 }
 
-// refreshType recompiles one type object's defs and swaps the snapshot.
-// Called from afterApplyFor when a `datasets` change applies, and from
-// the drain path. Reads committed collections via the DB directly —
-// never through the object cache (deadlock: afterApply may run inside a
-// LoadFunc, see postValueFor).
-func (s *Store) refreshType(ctx context.Context, typeId string) {
+// refreshType recompiles one type object's defs and swaps the snapshot;
+// it reports false when the compile failed. Called from afterApplyFor
+// when a `datasets` change applies, and from the drain path. Reads
+// committed collections via the DB directly — never through the object
+// cache (deadlock: afterApply may run inside a LoadFunc, see
+// postValueFor). The read and the swap are one section of the catalog
+// lock: the apply path and the drain may refresh one type at once, and
+// the snapshot must keep the compile that read last.
+func (s *Store) refreshType(ctx context.Context, typeId string) (ok bool) {
 	if s.catalog == nil || typeId == "" {
-		return
+		return true
 	}
+	s.catalog.mu.Lock()
 	compiled, err := types.CompileTypeParts(ctx, s.db, typeId, s.moduleInfos)
 	if err != nil {
+		s.catalog.mu.Unlock()
 		storeLog.Warn("catalog: refresh compile failed", zap.String("typeId", typeId), zap.Error(err))
-		return
+		return false
 	}
 	xkey := s.readTypeXKey(ctx, typeId)
 	bundles := s.readBundleTypes(ctx)
-	s.catalog.mu.Lock()
 	prev := s.catalog.snap.Load()
 	byType := make(map[string]*types.CompiledType, len(prev.byType)+1)
 	maps.Copy(byType, prev.byType)
@@ -207,6 +212,7 @@ func (s *Store) refreshType(ctx context.Context, typeId string) {
 	// A shared dataset's declared indexes follow the catalog. A no-op
 	// for a type whose replay holds the worker (holdIndexSync).
 	s.kickIndexSync()
+	return true
 }
 
 // resolveCatalog folds per-type compiles into the resolved snapshot:

@@ -467,3 +467,273 @@ func TestReindex_MultiChunkLocalLeavesAndPurge(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, afterB)
 }
+
+func TestReindexBaseline_NeverApplied(t *testing.T) {
+	change := func(addSeq uint64, version string) *Change {
+		return &Change{ChangeId: fmt.Sprintf("c%d", addSeq), AddSeq: addSeq, VersionId: VersionId(version), ProtoVersion: 1}
+	}
+	proto := func(addSeq uint64, protoVersion int) *Change {
+		ch := change(addSeq, "v")
+		ch.ProtoVersion = protoVersion
+		return ch
+	}
+	window := &ReplayWindow{Target: 20, OrderId: "m"}
+	tests := []struct {
+		name string
+		base ReindexBaseline
+		ch   *Change
+		want bool
+	}{
+		{"at the cursor", ReindexBaseline{MaxAddSeq: 10}, change(10, "z"), false},
+		{"past the cursor", ReindexBaseline{MaxAddSeq: 10}, change(11, "a"), true},
+		{"an empty window is no window", ReindexBaseline{MaxAddSeq: 10, Window: &ReplayWindow{}}, change(11, "a"), true},
+		{"nothing applied", ReindexBaseline{}, change(1, "a"), true},
+		{"window: at the cursor, later in order", ReindexBaseline{MaxAddSeq: 10, Window: window}, change(10, "z"), false},
+		{"window: inside, applied", ReindexBaseline{MaxAddSeq: 10, Window: window}, change(15, "m"), false},
+		{"window: inside, not reached", ReindexBaseline{MaxAddSeq: 10, Window: window}, change(15, "n"), true},
+		{"window: past the target, earlier in order", ReindexBaseline{MaxAddSeq: 10, Window: window}, change(21, "a"), true},
+		{"proto above the mark", ReindexBaseline{MaxAddSeq: 10, ProtoMark: 2}, proto(5, 3), true},
+		{"proto at the mark", ReindexBaseline{MaxAddSeq: 10, ProtoMark: 2}, proto(5, 2), false},
+		{"a zero mark skipped nothing", ReindexBaseline{MaxAddSeq: 10}, proto(5, 3), false},
+		{"parked", ReindexBaseline{MaxAddSeq: 10, Parked: map[string]struct{}{"c5": {}}}, change(5, "a"), true},
+		{"another change parked", ReindexBaseline{MaxAddSeq: 10, Parked: map[string]struct{}{"c6": {}}}, change(5, "a"), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.base.NeverApplied(tc.ch))
+		})
+	}
+}
+
+func parkedIds(n int) []string {
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("change-%05d", i)
+	}
+	return ids
+}
+
+func unparkOf(ids []string) func(context.Context) ([]string, error) {
+	return func(context.Context) ([]string, error) { return ids, nil }
+}
+
+func storedBaseline(t *testing.T, db anystore.DB) *ReindexBaseline {
+	t.Helper()
+	coll, err := db.Collection(ctx, MetaCollectionName)
+	require.NoError(t, err)
+	row, ok, err := ReadMetaRow(ctx, coll, "obj1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	return row.ReindexBaseline
+}
+
+func TestReindex_RewindRecordsTheBaseline(t *testing.T) {
+	db := reindexDB(t, 1)
+	coll, err := db.Collection(ctx, MetaCollectionName)
+	require.NoError(t, err)
+	require.NoError(t, WriteMetaRow(ctx, coll, MetaWrite{
+		ObjectId: "obj1", SpaceId: "spaceA", MaxAddSeq: 55, MaxApplySeq: 55,
+		Window:       &ReplayWindow{Target: 60, OrderId: "ord"},
+		UpgradeMarks: map[string]int{ProtoUpgradeKey: 2, "blocks": 1},
+	}))
+	ids := parkedIds(reindexLocalChunkSize + 3)
+	want := &ReindexBaseline{MaxAddSeq: 55, Window: &ReplayWindow{Target: 60, OrderId: "ord"}, ProtoMark: 2}
+
+	ctrl := reindexCtrl(t, db, 2)
+	require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{Baseline: true, Unpark: unparkOf(ids)}))
+	assert.JSONEq(t, `{"q":55,"w":{"t":60,"ord":"ord"},"p":2}`, storedMetaRow(t, coll, "obj1").Get("rb").String(),
+		"the row holds no change ids")
+	assert.Equal(t, want, storedBaseline(t, db))
+	got := ctrl.ReindexBaseline()
+	require.NotNil(t, got)
+	assert.Len(t, got.Parked, len(ids))
+
+	t.Run("a new controller reads it back", func(t *testing.T) {
+		got := reindexCtrl(t, db, 2).ReindexBaseline()
+		require.NotNil(t, got)
+		assert.Equal(t, want.MaxAddSeq, got.MaxAddSeq)
+		assert.Equal(t, want.Window, got.Window)
+		assert.Equal(t, want.ProtoMark, got.ProtoMark)
+		assert.Len(t, got.Parked, len(ids))
+		assert.Contains(t, got.Parked, ids[len(ids)-1])
+	})
+
+	t.Run("a rewind of the pending rebuild keeps it", func(t *testing.T) {
+		again := reindexCtrl(t, db, 2)
+		require.Zero(t, again.MaxAddSeq())
+		unparked := false
+		require.NoError(t, again.ResetForReindexWith(ctx, nil, ReindexRewind{
+			Baseline: true,
+			Unpark: func(context.Context) ([]string, error) {
+				unparked = true
+				return []string{"later"}, nil
+			},
+		}))
+		assert.True(t, unparked, "parked changes still go")
+		assert.Equal(t, want, storedBaseline(t, db))
+		got := reindexCtrl(t, db, 2).ReindexBaseline()
+		require.NotNil(t, got)
+		assert.Len(t, got.Parked, len(ids))
+		assert.NotContains(t, got.Parked, "later")
+	})
+
+	t.Run("the finished rebuild drops it", func(t *testing.T) {
+		done := reindexCtrl(t, db, 2)
+		require.NoError(t, done.PersistVersions(ctx))
+		assert.Nil(t, done.ReindexBaseline())
+		assert.Nil(t, storedBaseline(t, db))
+		owners, err := ReindexParkedOwners(ctx, db)
+		require.NoError(t, err)
+		assert.Empty(t, owners)
+		assert.Nil(t, reindexCtrl(t, db, 2).ReindexBaseline())
+	})
+}
+
+func TestReindex_BaselineOfAnObjectThatAppliedNothing(t *testing.T) {
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "zero.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	require.NoError(t, reindexCtrl(t, db, 1).ResetForReindexWith(ctx, nil, ReindexRewind{Baseline: true}))
+	assert.Equal(t, &ReindexBaseline{}, storedBaseline(t, db))
+	got := reindexCtrl(t, db, 1).ReindexBaseline()
+	require.NotNil(t, got, "a zero cursor is a baseline, not a missing one")
+	assert.True(t, got.NeverApplied(&Change{AddSeq: 1}))
+	names, err := db.GetCollectionNames(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, names, ReindexParkedCollectionName, "nothing parked, nothing created")
+}
+
+func TestReindex_RewindWithoutABaselineWritesNone(t *testing.T) {
+	db := reindexDB(t, 1)
+	ctrl := reindexCtrl(t, db, 2)
+	require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{Unpark: unparkOf(parkedIds(2))}))
+	assert.Nil(t, ctrl.ReindexBaseline())
+	assert.Nil(t, storedBaseline(t, db))
+	assert.Nil(t, reindexCtrl(t, db, 2).ReindexBaseline())
+	names, err := db.GetCollectionNames(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, names, ReindexParkedCollectionName)
+}
+
+// A build without the baseline finishes a rebuild and leaves the key behind.
+func TestReindex_LeftoverBaselineIsNotABaseline(t *testing.T) {
+	const leftover = `"rb":{"q":3}`
+	seed := func(t *testing.T) metaFixture {
+		return openMetaFixture(t, `{"id":"obj1","q":9,"as":9,"sp":"spaceA","hv":{"blocks":2},`+leftover+`}`)
+	}
+
+	t.Run("a load ignores it", func(t *testing.T) {
+		f := seed(t)
+		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
+		assert.False(t, ctrl.ReindexPending())
+		assert.Nil(t, ctrl.ReindexBaseline())
+	})
+
+	t.Run("the next write removes it", func(t *testing.T) {
+		f := seed(t)
+		persistObjectMeta(t, f.coll, "obj1", objectMeta{10, 10, nil, "spaceA"})
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":10,"as":10,"sp":"spaceA","hv":{"blocks":2}}`)
+	})
+
+	t.Run("a rewind replaces it", func(t *testing.T) {
+		f := seed(t)
+		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
+		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{Baseline: true}))
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rb":{"q":9}}`)
+	})
+
+	t.Run("a pending rebuild without the key has none", func(t *testing.T) {
+		f := openMetaFixture(t, `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true}`)
+		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
+		require.True(t, ctrl.ReindexPending())
+		assert.Nil(t, ctrl.ReindexBaseline())
+		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{Baseline: true}))
+		assert.Nil(t, ctrl.ReindexBaseline(), "what the cut rebuild had applied is unknown")
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true}`)
+	})
+
+	t.Run("a pending rebuild keeps its own through a write", func(t *testing.T) {
+		f := openMetaFixture(t, `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,`+leftover+`}`)
+		persistObjectMeta(t, f.coll, "obj1", objectMeta{5, 10, nil, "spaceA"})
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":5,"as":10,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,`+leftover+`}`)
+	})
+}
+
+// A build without the replay mark finishes a rebuild and leaves the key
+// behind: it says nothing about a later rebuild.
+func TestReindex_LeftoverReplayMarkIsDropped(t *testing.T) {
+	const row = `{"id":"obj1","q":9,"as":9,"sp":"spaceA","hv":{"blocks":2}`
+	seed := func(t *testing.T) metaFixture {
+		return openMetaFixture(t, row+`,"rr":true}`)
+	}
+
+	t.Run("a load ignores it", func(t *testing.T) {
+		f := seed(t)
+		stored, ok, err := ReadMetaRow(ctx, f.coll, "obj1")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.False(t, stored.ReindexReplayed)
+		assert.False(t, newMetaController(t, f.db, "obj1", "spaceA").ReindexReplayed())
+	})
+
+	t.Run("the next write removes it", func(t *testing.T) {
+		f := seed(t)
+		persistObjectMeta(t, f.coll, "obj1", objectMeta{10, 10, nil, "spaceA"})
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":10,"as":10,"sp":"spaceA","hv":{"blocks":2}}`)
+	})
+
+	t.Run("a rewind removes it", func(t *testing.T) {
+		f := seed(t)
+		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
+		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{}))
+		assert.False(t, ctrl.ReindexReplayed())
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true}`)
+	})
+
+	t.Run("a pending rebuild keeps its own through a rewind", func(t *testing.T) {
+		f := openMetaFixture(t, `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,"rr":true}`)
+		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
+		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{}))
+		assert.True(t, ctrl.ReindexReplayed())
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rr":true}`)
+	})
+}
+
+func TestReindex_PurgesClearParkedRows(t *testing.T) {
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "parked.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	rewind := func(objectId, spaceId string) {
+		ctrl, err := NewController(ctx, objectId, db, HandlerReg{
+			Name: "blocks", Version: 1, Handler: DefaultHandler{}, Schema: dynSchema,
+		})
+		require.NoError(t, err)
+		ctrl.SetSpaceId(spaceId)
+		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{Baseline: true, Unpark: unparkOf(parkedIds(3))}))
+	}
+	owners := func() []string {
+		ids, err := ReindexParkedOwners(ctx, db)
+		require.NoError(t, err)
+		return ids
+	}
+	for _, id := range []string{"a1", "a2", "a3"} {
+		rewind(id, "spaceA")
+	}
+	rewind("b1", "spaceB")
+	require.Equal(t, []string{"a1", "a2", "a3", "b1"}, owners())
+
+	require.NoError(t, PurgeObjectReindexLocal(ctx, db, "a1"))
+	assert.Equal(t, []string{"a2", "a3", "b1"}, owners())
+
+	tx, err := db.WriteTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, PurgeObjectReindexLocalInTx(tx.Context(), db, "a2"))
+	require.NoError(t, tx.Commit())
+	assert.Equal(t, []string{"a3", "b1"}, owners())
+
+	require.NoError(t, PurgeSpaceReindexLocal(ctx, db, "spaceA", nil))
+	assert.Equal(t, []string{"b1"}, owners())
+	require.NoError(t, PurgeSpaceReindexLocal(ctx, db, "", []string{"b1"}))
+	assert.Empty(t, owners())
+}

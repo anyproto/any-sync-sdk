@@ -35,6 +35,11 @@ func (s *Store) catalogChangeFor(objectId string) func(dataset string) bool {
 
 // warmGateFor pre-resolves deleted definition trees and warms _detached outside sdk.db WriteTx chunks.
 func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch *crdt.Change) {
+	var objectId string
+	if ctrl != nil {
+		objectId = ctrl.ObjectId()
+	}
+	reg := s.reg.Own(objectId)
 	return func(ctx context.Context, ch *crdt.Change) {
 		if ch == nil {
 			return
@@ -43,13 +48,13 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
 			for _, p := range pairs {
-				ok, err := s.definitionSatisfiedMode(ctx, p, true)
+				ok, err := s.definitionSatisfiedIn(ctx, reg, p, true)
 				if err != nil || !ok {
 					needDetached = true
 				}
 			}
 		}
-		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
+		staleDataset := s.gateStaleFor(ctrl, ch.Dataset)
 		if staleDataset {
 			if !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, true) {
 				return
@@ -66,13 +71,15 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 
 // gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied.
 func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate {
+	// The object's own definitions are read as it replays them.
+	reg := s.reg.Own(objectId)
 	return func(ctx context.Context, ch *crdt.Change, raw []byte) (object.GateVerdict, error) {
 		allowSpaceRead := ctrl == nil || !ctrl.InBatch()
 		var missing []types.DataVersionPair
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
 			for _, p := range pairs {
-				known, kerr := s.definitionSatisfiedMode(ctx, p, allowSpaceRead)
+				known, kerr := s.definitionSatisfiedIn(ctx, reg, p, allowSpaceRead)
 				if kerr != nil {
 					if ctx.Err() != nil {
 						return object.GateVerdict{}, fmt.Errorf("gate: KnownShortId %s/%s: %w", p.TypeId, p.ShortId, kerr)
@@ -88,7 +95,7 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 			}
 		}
 		inBatch := ctrl != nil && ctrl.InBatch()
-		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
+		staleDataset := s.gateStaleFor(ctrl, ch.Dataset)
 		if len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
 			var beforeTx func(context.Context) error
 			if ch.ChangeId != "" {
@@ -331,6 +338,9 @@ func (s *Store) afterApplyFor() object.AfterApply {
 				s.holdIndexSync(ch.ObjectId)
 			}
 			s.refreshType(ctx, ch.ObjectId)
+		}
+		if s.cutDefinition(ch.ObjectId) {
+			return
 		}
 		if idsErr != nil {
 			s.drainer.Notify(types.DataVersionPair{TypeId: ch.ObjectId})
@@ -688,7 +698,11 @@ func (s *Store) afterReplayFor() object.AfterReplay {
 			return
 		}
 		s.flushObjectStamps(ctx, obj.Controller(), obj, obj.Controller().ObjectId())
-		s.releaseIndexSync(obj.Controller().ObjectId())
+		// A definition listed as rebuilding holds the index worker until
+		// the rebuild finishes, not until the batch does.
+		if !s.definitionRebuilding(obj.Controller().ObjectId()) {
+			s.releaseIndexSync(obj.Controller().ObjectId())
+		}
 	}
 }
 
@@ -900,7 +914,11 @@ func (s *Store) definitionSatisfied(ctx context.Context, p types.DataVersionPair
 }
 
 func (s *Store) definitionSatisfiedMode(ctx context.Context, p types.DataVersionPair, allowSpaceRead bool) (bool, error) {
-	known, err := s.reg.KnownShortId(ctx, p.TypeId, p.ShortId)
+	return s.definitionSatisfiedIn(ctx, s.reg, p, allowSpaceRead)
+}
+
+func (s *Store) definitionSatisfiedIn(ctx context.Context, reg *types.LiveRegistry, p types.DataVersionPair, allowSpaceRead bool) (bool, error) {
+	known, err := reg.KnownShortId(ctx, p.TypeId, p.ShortId)
 	if known {
 		return true, nil
 	}
@@ -986,6 +1004,9 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 	decoded.Timestamp = row.Timestamp
 	decoded.VersionId = crdt.VersionId(row.OrderId)
 
+	if !s.definitionsKnown(ctx, decoded.DataVersion) {
+		return fmt.Errorf("drain: %s: a definition it names is not here", row.ChangeId)
+	}
 	detColl, err := s.Detached(ctx)
 	if err != nil {
 		return fmt.Errorf("drain: open detached %s: %w", row.ChangeId, err)
@@ -1020,6 +1041,22 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 	return fmt.Errorf("drain: replay %s on %s: concurrent contention retry limit exceeded", row.ChangeId, row.ObjectId)
 }
 
+// definitionsKnown checks every definition a parked change was written
+// against. Its row names only those missing when it parked, and a rebuild
+// may have wiped another one since.
+func (s *Store) definitionsKnown(ctx context.Context, dataVersion string) bool {
+	pairs, err := types.ParseDataVersion(dataVersion)
+	if err != nil {
+		return true
+	}
+	for _, p := range pairs {
+		if ok, err := s.definitionSatisfied(ctx, p); err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []DetachedRow) (anyDrained bool) {
 	detColl, err := s.Detached(ctx)
 	if err != nil {
@@ -1033,14 +1070,14 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 			object.ReleaseCodec(c, rawLens[i])
 		}
 	}()
-	decodeFailed := false
+	perRow := false
 	for _, row := range group {
 		c := object.AcquireCodec()
 		codecs = append(codecs, c)
 		rawLens = append(rawLens, len(row.Payload))
 		decoded, derr := c.Decode(row.Payload)
-		if derr != nil {
-			decodeFailed = true
+		if derr != nil || !s.definitionsKnown(ctx, decoded.DataVersion) {
+			perRow = true
 			break
 		}
 		decoded.SpaceId = row.SpaceId
@@ -1058,7 +1095,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 		})
 	}
 
-	if !decodeFailed && len(claimed) > 0 {
+	if !perRow && len(claimed) > 0 {
 		isCat := s.catalogChangeFor(objectId)
 		var (
 			totalCommitted int

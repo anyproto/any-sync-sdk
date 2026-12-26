@@ -142,6 +142,18 @@ type ObjectState struct {
 	StateSeq uint64
 }
 
+// Cleared names the records a change deleted.
+type Cleared struct {
+	ObjectId string
+	// Dataset holds the records.
+	Dataset string
+	// Before is the version of the deleting change.
+	Before string
+	// By is the deleting change: an unread entry of its own stays.
+	By        string
+	RecordIds []string
+}
+
 // MarkResult reports what a mark/merge covered.
 type MarkResult struct {
 	Removed  []Entry
@@ -438,7 +450,7 @@ func (e *Engine) insertEntry(ctx context.Context, t Track) error {
 	return e.unread.UpsertOne(ctx, v)
 }
 
-// Track records one classified change from the apply path. Must run
+// TrackChange records one classified change from the apply path. Must run
 // inside the apply's WriteTx (pass tx.Context()).
 func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 	if err := e.ready(); err != nil {
@@ -458,7 +470,13 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 		if err != nil {
 			return err
 		}
-		if old != nil {
+		// A newer change holds the key: this one applies late.
+		if old != nil && old.VersionId > t.VersionId {
+			t.Tracked = false
+			old = nil
+		}
+		// A change applied again keeps the entry it made.
+		if old != nil && !(old.ChangeId == t.ChangeId && t.Tracked && !t.SelfAuthored) {
 			if err = e.removeEntries(ctx, st, []Entry{*old}); err != nil {
 				return err
 			}
@@ -485,14 +503,21 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 	}
 
 	if t.Tracked && !t.SelfAuthored && !covered && !wasPending {
-		ensureSeq()
-		if err = e.insertEntry(ctx, t); err != nil {
+		// A rebuild or a drain can apply a change that holds an entry.
+		exists, err := e.hasEntry(ctx, t.ObjectId, t.ChangeId)
+		if err != nil {
 			return err
 		}
-		for _, tag := range t.Tags {
-			st.counters[tag]++
+		if !exists {
+			ensureSeq()
+			if err = e.insertEntry(ctx, t); err != nil {
+				return err
+			}
+			for _, tag := range t.Tags {
+				st.counters[tag]++
+			}
+			dirty = true
 		}
-		dirty = true
 	}
 
 	selfAdvanced := false
@@ -556,6 +581,14 @@ func (e *Engine) TrackChange(ctx context.Context, t Track) error {
 		}
 	}
 	return nil
+}
+
+func (e *Engine) hasEntry(ctx context.Context, objectId, changeId string) (bool, error) {
+	_, err := e.unread.FindId(ctx, unreadRowId(objectId, changeId))
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (e *Engine) findByKey(ctx context.Context, objectId, key string) (*Entry, error) {
@@ -1000,16 +1033,33 @@ func (e *Engine) MergeHeads(ctx context.Context, objectId string, heads []string
 // ClearRecords drops deleted records from unread entries: an entry
 // referencing only deleted records is removed (counters and feed
 // updated); an entry also touching surviving records just sheds the
-// deleted ids.
-func (e *Engine) ClearRecords(ctx context.Context, objectId string, recordIds []string, stateSeq uint64) error {
-	if err := e.ready(); err != nil {
+// deleted ids. It reaches the entries of c.Dataset, of every dataset when
+// that is empty, whatever their version.
+func (e *Engine) ClearRecords(ctx context.Context, c Cleared, stateSeq uint64) error {
+	c.Before = ""
+	return e.clearRecords(ctx, c, stateSeq)
+}
+
+// ClearRecordsBefore is ClearRecords for a delete that applies again: it
+// reaches only the entries of c.Dataset made by changes older than
+// c.Before.
+func (e *Engine) ClearRecordsBefore(ctx context.Context, c Cleared, stateSeq uint64) error {
+	if c.Before == "" {
+		return nil
+	}
+	return e.clearRecords(ctx, c, stateSeq)
+}
+
+func (e *Engine) clearRecords(ctx context.Context, c Cleared, stateSeq uint64) (err error) {
+	if err = e.ready(); err != nil {
 		return err
 	}
+	objectId := c.ObjectId
 	deleted := map[string]struct{}{}
-	for _, id := range recordIds {
+	for _, id := range c.RecordIds {
 		deleted[id] = struct{}{}
 	}
-	entries, err := e.loadEntries(ctx, objectId, "")
+	entries, err := e.loadEntries(ctx, objectId, c.Before)
 	if err != nil {
 		return err
 	}
@@ -1020,6 +1070,15 @@ func (e *Engine) ClearRecords(ctx context.Context, objectId string, recordIds []
 	beforeClear := makeStateStamp(st)
 	dirty := false
 	for _, en := range entries {
+		if c.Dataset != "" && en.Dataset != c.Dataset {
+			continue
+		}
+		if c.Before != "" && en.VersionId >= c.Before {
+			continue
+		}
+		if c.By != "" && en.ChangeId == c.By {
+			continue
+		}
 		var kept []string
 		for _, r := range en.RecordIds {
 			if _, gone := deleted[r]; !gone {

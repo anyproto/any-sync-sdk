@@ -70,8 +70,10 @@ replaying it needs no per-version migration code.
   it; a store with nothing stale pays one scan.
 - **Crash-safe.** The rewound watermark is persisted before the wipe, and
   the stored versions stay stale until a replay re-applies something, so a
-  crash mid-way rebuilds again on the next load. Once the replay has
-  stamped versions, an interruption (a crash, or the sweep cancelled at
+  crash mid-way rebuilds again on the next load. The object's collections
+  drop in one transaction with the mark that records the wipe: a drop that
+  fails aborts the rebuild with every collection in place. Once the replay
+  has stamped versions, an interruption (a crash, or the sweep cancelled at
   shutdown) leaves the rebuild marked in flight on the `_meta` row; the
   next load resumes the replay from the persisted watermark and finishes
   the restore.
@@ -93,15 +95,106 @@ replaying it needs no per-version migration code.
   (the account mirror replays its carrier records when the row
   re-materializes), and neither do read-tracking flags (the materializer
   recomputes them from unread entries).
-- **Type objects keep remote changes.** Wiping a type object drops its
-  `shortIds` / `properties` / `datasets` collections, so the registry reads
-  empty until the replay restores them. A remote change for that type
-  arriving in the window fails the DataVersion gate's `KnownShortId` lookup
-  and is parked, then drained once the definitions are back. Local writes in
-  the window see a transient `type_unknown` rejection.
-- **Read state is untouched.** Replaying every change would mark the whole
-  object unread; read classification is suppressed for the duration, as
-  during a first-sight restore.
+- **Definitions stay readable.** A type, a collection and the space's index
+  object hold definitions other objects read on every apply, and the wipe
+  drops their `shortIds` / `properties` / `datasets` collections. Before
+  the wipe the registry captures the object's property definitions and
+  shortIds and the store captures its compiled parts; they answer until
+  the rebuild finishes, and the runtime catalog keeps the type's compiled
+  datasets for the same span. A consumer sees the definitions the object
+  held before the rebuild: a remote change for the type applies, a local
+  write is validated and stamped against them, `TypeParts` and
+  `DatasetDefs` list the parts and datasets, and nothing parks for the
+  rebuild.
+  The object's own replay reads the collections it rebuilds. A change to
+  one of its own runtime datasets (`<typeId>_<key>`) is gated per dataset
+  against the definitions the replay has compiled so far: it applies when
+  the replay holds the dataset at the schema revision the object's
+  controller was built with, and parks otherwise. A record written before
+  its dataset's last definition change therefore parks and drains after
+  the replay, and a later change of that record that applies inline in
+  between is not held behind it. The catalog takes the replayed
+  definitions when the rebuild finishes, whether or not the load's caller
+  is still there. A rebuild that fails keeps the captured view; the sweep
+  runs it again after a delay that doubles up to a minute.
+  The captured view covers the registry, the catalog and the compiled
+  parts. `Types().Properties`, `PatchProperty` and `RemoveProperty` read
+  the live collection and answer empty or not found during the wipe, and
+  so do the same calls on `Collections()`, which go through them;
+  `Store.Classify` answers unknown for a definition whose row the wipe has
+  dropped. `RemovePart` and `RemoveDataset` wait for the rebuild.
+- **A cut definition rebuild finishes first.** The captured view lives in
+  memory. The rewind lists the object under `rd` on the `space:<id>`
+  `_meta` row and the final stamp unlists it. A store that opens with a
+  listed object finishes that rebuild before it starts background work or
+  serves a load, the tech-space store included. Until it has, the index
+  worker stays off the object's datasets, the definitions it replays wake
+  no drain pass and the sweep takes the object first. Its collections
+  hold a replay in progress, not a view to capture: the wipe leaves a
+  mark (`rr`) that a later rewind keeps and only the final stamp removes,
+  so a run of the rebuild that fails after another wiped captures
+  nothing. A rebuild cut before its wipe still has whole collections, and
+  its next run captures them. At open a listed
+  collection takes the parent its members were last finalized with,
+  whatever its half-replayed row names; its replay then moves the members
+  to each parent it replays, in turn. That resume can fail; the sweep then
+  retries it, wherever the load failed. A listed object that loads with
+  nothing to rebuild, because another run finished it, is unlisted by
+  that load. Meanwhile an object that rebuilds finishes the listed
+  definitions its row names before it reads their properties. Its load
+  fails when one of them cannot finish: the sweep tries such an object
+  once, and it is rebuilt at its next load or at the next open. A listed
+  definition object does not wait for another one; a stale type that is
+  not listed waits like any other object. The drain leaves a parked change
+  in place while a definition it names is not readable.
+- **Read state follows what is new.** Replaying every change would mark the
+  whole object unread, so a rebuild classifies only the changes it applies
+  for the first time. The rewind records a baseline under `rb` on the
+  object's `_meta` row: the replay cursor, the active replay window and the
+  proto mark (`uv["*"]`). The ids of the parked changes it removes go to
+  `_reindex_parked`, in the same `WriteTx`. A change is new when it lies
+  past the cursor and outside the applied part of the window, was parked,
+  or carries a `p` above a non-zero proto mark. Every other change was
+  classified when it first applied; of those only a landed delete reaches
+  the read state. It clears the record from the unread entries that older
+  changes of its dataset made: an entry of a newer change, the delete's
+  own and another dataset's stay. A delete the rebuild applies for the
+  first time clears the dataset's entries of the record whatever their
+  version, and keeps its own as well. The object's unread records are read
+  once per rebuild, at its first replayed delete.
+  - A rewind of a rebuild already in flight keeps the stored baseline, and
+    `TrackChange` leaves an existing unread entry as it is, so a rebuild
+    that is cut, resumed or run again counts each change once.
+  - An object not yet seeded keeps the first-sight rules
+    (`docs/read-tracking.md`). A rebuild left in flight by a build that
+    recorded no baseline classifies nothing.
+  - A store that tracks no reads records no baseline. The final stamp
+    removes `rb`; it and every purge path remove the object's
+    `_reindex_parked` rows.
+  - Format marks (`uv[dataset]`) are not part of the baseline: a change
+    with a newer `fv` applied its known ops and was classified by the
+    build of that time. A format bump that makes old changes trackable
+    does not mark them unread.
+  - A keyed entry is superseded only by a change the rebuild classifies,
+    and only by a newer one: a change older than the entry its key holds
+    leaves it and adds none (`TrackChange` compares versions, in a rebuild
+    or not). A replayed change is not classified, so an entry keeps its
+    `stateSeq`, and a first-applied change whose key a replayed later
+    change had cleared stays unread until it is read.
+  - A first-applied change is classified by what it writes during the
+    replay, which runs in tree order. One that is concurrent with an
+    already applied change of the same record and ordered before it lands
+    first, writes and is tracked; a delete of that kind also clears the
+    record's entries, the applied change's among them. Applied live, after
+    the applied change, a write of the same field writes nothing and is
+    not classified. A keyed change of that kind is tracked only when its
+    key holds no entry.
+  - A parked change is recorded when its dataset is tracked or not
+    registered: a later build that registers the dataset finishes a cut
+    rebuild with it.
+  - The one-time store upgrade that drops parked changes runs before any
+    rewind can record them, so changes parked or skipped before that
+    upgrade are not classified by the rebuild it triggers.
 - **History re-indexes lazily.** The per-object history rows go with the
   wipe and the object is marked stale, so the history backfill rebuilds
   them.
@@ -124,31 +217,48 @@ Controller construction (crdt/reindex.go):
      dataset keys against registered `FormatVersion`)
   3. Stale names hang off the Controller as its re-index verdict
 
+Space store build (spaceimpl/attachment.go::buildStore):
+  0b. ResumePendingDefinitions: load every object listed in
+      `space:<id>.rd`, which finishes its rebuild
+
 Space store start (spaceimpl/attachment.go::Start):
-  0b. StartReindexSweep: scan _meta for this space's stale objects (`hv`, `uv`,
+  0c. StartReindexSweep: scan _meta for this space's stale objects (`hv`, `uv`,
       or interrupted rebuild flags) and load them in the background, paced
 
-Object load (spaceobjects/reindex.go, spaceobjects/store.go::loadObject):
+Object load (spaceobjects/reindex.go, spaceobjects/lifecycle.go::loadObject):
   4. Capture local-scope leaves (per-object datasets by declared field,
      the shared objects row also by per-property scope from the registry),
      or, for a rebuild already in flight, take the leaves persisted by
      the earlier attempt
   5. ResetForReindexWith: AddSeq watermark to 0 (applySeq stays), clear
-     `_meta.uv` marks, unpark any `_detached` rows, and persist captured
-     leaves into chunked `_reindex_local` rows in one WriteTx before
-     anything is wiped
-  6. Wipe the object's row in each shared collection, every
-     `<objectId>_*` collection, the space-level history rows
+     `_meta.uv` marks, unpark any `_detached` rows, persist captured
+     leaves into chunked `_reindex_local` rows, record the read-tracking
+     baseline (`_meta.rb`, `_reindex_parked`), and list a definition
+     object in `space:<id>.rd`, in one WriteTx before anything is wiped
+  5a. Freeze a definition object: the registry captures its property
+     definitions and shortIds, the store its compiled parts
+  6. Wipe the object's row in each shared collection and the space-level
+     history rows, then drop every `<objectId>_*` collection and record
+     the wipe (`rw`, `rr`) in one WriteTx
   7. ColdRestore replays the tree through the current handlers
-     (read classification suppressed; any change still ahead of this build
-     re-records its `_meta.uv` mark)
+     (read classification limited to the changes past the baseline; any
+     change still ahead of this build re-records its `_meta.uv` mark)
   8. Restore the captured local values via LocalSet; stamp the current
-     handler versions and clear the in-flight state
-     (PersistVersionsWithDeferred)
+     handler versions, clear the in-flight state and the baseline, and
+     unlist a definition object in one WriteTx (PersistVersionsWith),
+     under the tree lock
+  9. Thaw a definition object: the registry reads its collections again,
+     the catalog recompiles the type, the drainer replays what parked
 
 A load that finds the in-flight mark with versions already current skips
 4–6 and runs 7–8 from the persisted watermark.
 ```
+
+Steps 4–6 and the stamp of step 8 hold the tree lock, and a live change
+that reaches the object while its rebuild is pending is not applied by
+`Update`: it marks an apply gap, which the catch-up after the load
+replays as a live change. No change is applied between the replay and the
+stamp, so none escapes read tracking.
 
 ## Runtime dataset schemas
 
@@ -199,10 +309,11 @@ protobuf records) skip without recording an upgrade mark so a malformed
 change cannot permanently lock a space.
 
 When an inbound or drained `anyenc` change carries an explicit newer wire
-signal (`p > SupportedProtoVersion` or `fv > SupportedFormatVersion`), the
-older SDK skips the change, records the unsatisfied version mark (`_meta.uv`)
-on both the object's `_meta` row and the device-local `space:<id>` `_meta`
-row, mirrors `upgradeRequired` (`ScopeLocal`) onto the space's tech-space
+signal, the older SDK skips the change (`p > SupportedProtoVersion`) or
+applies the ops it knows (`fv` above the dataset's registered
+`FormatVersion`). Either way it records the unsatisfied version mark
+(`_meta.uv`) on both the object's `_meta` row and the device-local
+`space:<id>` `_meta` row, mirrors `upgradeRequired` (`ScopeLocal`) onto the space's tech-space
 row (`SpaceInfo.UpgradeRequired`), and refuses synced writes in that space
 with `space.ErrCRDTVersionNewer` (`CRDTVersionNewerError.SpaceId` set) while
 leaving untouched spaces writable. Upgrading to a release that satisfies the
@@ -222,7 +333,11 @@ recorded marks clears `upgradeRequired` and unlocks the space automatically.
 
 - `internal/crdt/reindex.go`: stale detection, rewind, version stamping
 - `internal/spaceobjects/reindex.go`: capture, wipe, restore, sweep
-- `internal/spaceobjects/store.go`: `loadObject` drives the sequence
+- `internal/spaceobjects/defrebuild.go`: a definition object's rebuild
+- `internal/spaceobjects/readtracking.go`: read classification, limited
+  to first applies during a rebuild
+- `internal/types/registry_live.go`: the frozen view of a rebuilding owner
+- `internal/spaceobjects/lifecycle.go`: `loadObject` drives the sequence
 - `internal/object/object.go`: `ColdRestore` / `replayLocked` replay the
   tree from the rewound watermark
 - `internal/techspace/crdtversion.go`: the CRDT version mark

@@ -130,6 +130,12 @@ func (d *ucDev) load(ctx context.Context, s *Store, id string) (ret *object.Obje
 	needWipe := len(stale) > 0 || (pending && !ctrl.ReindexWiped())
 	resume := !needWipe && pending
 	rebuilding := needWipe || resume
+	ls := s.beginLoad(id)
+	defer s.endLoad(id, ls)
+	ls.publish(nil)
+	if rebuilding {
+		ls.addFlags(loadFlagRebuilding)
+	}
 	wasGapped := s.gaps != nil && s.gaps.Has(id)
 	if rebuilding && s.gaps != nil {
 		s.gaps.Set(id, true)

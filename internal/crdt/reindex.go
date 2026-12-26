@@ -17,10 +17,178 @@ import (
 // ReindexLocalCollectionName stores chunked local-scope leaves captured during an in-flight rebuild.
 const ReindexLocalCollectionName = "_reindex_local"
 
+// ReindexParkedCollectionName stores, per rebuilding object, the ids of the
+// changes its rewind found parked.
+const ReindexParkedCollectionName = "_reindex_parked"
+
 const reindexLocalChunkSize = 500
 
-var reindexLocalIndexes = []anystore.IndexInfo{
-	{Name: "idx__reindex_local_sp", Fields: []string{metaSpaceIdKey}, Sparse: true},
+// reindexSide is a collection of chunk rows a rebuild keeps per object:
+// ids are "<objectId> <chunk>", scoped by the space id.
+type reindexSide struct {
+	name    string
+	indexes []anystore.IndexInfo
+}
+
+func (side reindexSide) open(ctx context.Context, db anystore.DB, create bool) (anystore.Collection, error) {
+	if db == nil {
+		return nil, nil
+	}
+	if !create {
+		coll, err := db.OpenCollection(ctx, side.name)
+		if errors.Is(err, anystore.ErrCollectionNotFound) {
+			return nil, nil
+		}
+		return coll, err
+	}
+	coll, err := db.Collection(ctx, side.name)
+	if err != nil {
+		return nil, err
+	}
+	if missing := MissingIndexes(coll, side.indexes); len(missing) > 0 {
+		if err := coll.EnsureIndex(ctx, missing...); err != nil {
+			return nil, err
+		}
+	}
+	return coll, nil
+}
+
+func (side reindexSide) owners(ctx context.Context, db anystore.DB) ([]string, error) {
+	coll, err := side.open(ctx, db, false)
+	if err != nil || coll == nil {
+		return nil, err
+	}
+	iter, err := coll.Find(nil).Sort(IdField).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var owners []string
+	var last string
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, derr
+		}
+		id := doc.Value().GetString(IdField)
+		sep := strings.LastIndexByte(id, ' ')
+		if sep <= 0 {
+			continue
+		}
+		owner := id[:sep]
+		if owner != last {
+			owners = append(owners, owner)
+			last = owner
+		}
+	}
+	return owners, iter.Err()
+}
+
+func (side reindexSide) purgeObjects(ctx context.Context, db anystore.DB, objectIds []string) error {
+	coll, err := side.open(ctx, db, false)
+	if err != nil || coll == nil {
+		return err
+	}
+	for ids := range slices.Chunk(objectIds, reindexLocalPurgeChunk) {
+		tx, txErr := db.WriteTx(ctx)
+		if txErr != nil {
+			return txErr
+		}
+		txCtx := tx.Context()
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if _, derr := coll.Find(reindexLocalObjectFilter(id)).Delete(txCtx); derr != nil {
+				_ = tx.Rollback()
+				return derr
+			}
+		}
+		if cErr := tx.Commit(); cErr != nil {
+			return cErr
+		}
+	}
+	return nil
+}
+
+func (side reindexSide) purgeSpace(ctx context.Context, db anystore.DB, spaceId string, objectIds []string) error {
+	coll, err := side.open(ctx, db, false)
+	if err != nil || coll == nil {
+		return err
+	}
+	var firstErr error
+	if spaceId != "" {
+		filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
+		for {
+			ids, ierr := reindexLocalChunkIds(ctx, coll, filter)
+			if ierr != nil {
+				firstErr = ierr
+				break
+			}
+			if len(ids) == 0 {
+				break
+			}
+			if derr := deleteReindexLocalDocIds(ctx, db, coll, ids); derr != nil {
+				firstErr = derr
+				break
+			}
+		}
+	}
+	if perr := side.purgeObjects(ctx, db, objectIds); perr != nil && firstErr == nil {
+		firstErr = perr
+	}
+	return firstErr
+}
+
+var (
+	reindexLocalSide = reindexSide{name: ReindexLocalCollectionName, indexes: []anystore.IndexInfo{
+		{Name: "idx__reindex_local_sp", Fields: []string{metaSpaceIdKey}, Sparse: true},
+	}}
+	reindexParkedSide = reindexSide{name: ReindexParkedCollectionName, indexes: []anystore.IndexInfo{
+		{Name: "idx__reindex_parked_sp", Fields: []string{metaSpaceIdKey}, Sparse: true},
+	}}
+	reindexSides = []reindexSide{reindexLocalSide, reindexParkedSide}
+)
+
+// ReindexBaseline is what an object had applied when its rebuild rewound
+// it: the replay cursor, the proto upgrade mark and the changes that were
+// parked.
+type ReindexBaseline struct {
+	Window *ReplayWindow
+	// Parked holds the ids of the changes the rewind unparked.
+	Parked    map[string]struct{}
+	MaxAddSeq uint64
+	// ProtoMark is the proto version changes above which were skipped;
+	// 0 when none was.
+	ProtoMark int
+}
+
+// NeverApplied reports whether the rebuild applies ch for the first time.
+func (b *ReindexBaseline) NeverApplied(ch *Change) bool {
+	if ch.AddSeq > b.MaxAddSeq {
+		w := b.Window
+		if w == nil || w.Target == 0 || ch.AddSeq > w.Target || string(ch.VersionId) > w.OrderId {
+			return true
+		}
+	}
+	if b.ProtoMark > 0 && ch.ProtoVersion > b.ProtoMark {
+		return true
+	}
+	_, parked := b.Parked[ch.ChangeId]
+	return parked
+}
+
+// ReindexRewind is what a rewind does in its WriteTx besides resetting
+// the cursor.
+type ReindexRewind struct {
+	// InTx runs first.
+	InTx func(txCtx context.Context) error
+	// Unpark removes the object's parked changes and returns the ids of
+	// those the baseline records.
+	Unpark func(txCtx context.Context) (changeIds []string, err error)
+	// Baseline stores a ReindexBaseline, unless a pending rebuild holds
+	// one already.
+	Baseline bool
 }
 
 // Re-index detection.
@@ -245,26 +413,7 @@ func filterReadableLeaves(leaves []LocalLeaf) []LocalLeaf {
 }
 
 func openReindexLocalForWrite(ctx context.Context, db anystore.DB, create bool) (anystore.Collection, error) {
-	if db == nil {
-		return nil, nil
-	}
-	if !create {
-		coll, err := db.OpenCollection(ctx, ReindexLocalCollectionName)
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return nil, nil
-		}
-		return coll, err
-	}
-	coll, err := db.Collection(ctx, ReindexLocalCollectionName)
-	if err != nil {
-		return nil, err
-	}
-	if missing := MissingIndexes(coll, reindexLocalIndexes); len(missing) > 0 {
-		if err := coll.EnsureIndex(ctx, missing...); err != nil {
-			return nil, err
-		}
-	}
-	return coll, nil
+	return reindexLocalSide.open(ctx, db, create)
 }
 
 func (c *Controller) writeReindexLocalInTx(txCtx context.Context, coll anystore.Collection, leaves []LocalLeaf) error {
@@ -385,6 +534,67 @@ func writeReindexLocalRowsInTx(txCtx context.Context, coll anystore.Collection, 
 		}
 	}
 	return nil
+}
+
+type reindexParkedWrite struct {
+	objectId  string
+	spaceId   string
+	changeIds []string
+}
+
+func writeReindexParkedInTx(txCtx context.Context, coll anystore.Collection, w reindexParkedWrite) error {
+	if coll == nil {
+		return nil
+	}
+	if _, err := coll.Find(reindexLocalObjectFilter(w.objectId)).Delete(txCtx); err != nil {
+		return err
+	}
+	a := &anyenc.Arena{}
+	chunk := 0
+	for ids := range slices.Chunk(w.changeIds, reindexLocalChunkSize) {
+		a.Reset()
+		doc := a.NewObject()
+		doc.Set(IdField, a.NewString(fmt.Sprintf("%s %08d", w.objectId, chunk)))
+		if w.spaceId != "" {
+			doc.Set(metaSpaceIdKey, a.NewString(w.spaceId))
+		}
+		items := a.NewArray()
+		for i, id := range ids {
+			items.SetArrayItem(i, a.NewString(id))
+		}
+		doc.Set(leafItemsKey, items)
+		if err := coll.UpsertOne(txCtx, doc); err != nil {
+			return err
+		}
+		chunk++
+	}
+	return nil
+}
+
+func readReindexParked(ctx context.Context, db anystore.DB, objectId string) (map[string]struct{}, error) {
+	coll, err := reindexParkedSide.open(ctx, db, false)
+	if err != nil || coll == nil {
+		return nil, err
+	}
+	iter, err := coll.Find(reindexLocalObjectFilter(objectId)).Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var out map[string]struct{}
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return nil, derr
+		}
+		for _, item := range doc.Value().GetArray(leafItemsKey) {
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[item.GetString()] = struct{}{}
+		}
+	}
+	return out, iter.Err()
 }
 
 // MergeLocalLeaves combines earlier deferred leaves with freshly captured leaves; fresh values win on matching (Dataset, RecordId, Path).
@@ -523,112 +733,56 @@ func readReindexLocalInColl(ctx context.Context, coll anystore.Collection, objec
 
 const reindexLocalPurgeChunk = 256
 
-// PurgeObjectReindexLocalInTx deletes objectId's _reindex_local chunk rows inside the caller's WriteTx.
+// PurgeObjectReindexLocalInTx deletes objectId's _reindex_local and _reindex_parked chunk rows inside the caller's WriteTx.
 func PurgeObjectReindexLocalInTx(txCtx context.Context, db anystore.DB, objectId string) error {
 	if objectId == "" {
 		return nil
 	}
-	coll, err := openReindexLocalForWrite(txCtx, db, false)
-	if err != nil || coll == nil {
-		return err
-	}
-	_, err = coll.Find(reindexLocalObjectFilter(objectId)).Delete(txCtx)
-	return err
-}
-
-// ReindexLocalOwners returns distinct objectIds that currently have rows in _reindex_local.
-func ReindexLocalOwners(ctx context.Context, db anystore.DB) ([]string, error) {
-	coll, err := openReindexLocalForWrite(ctx, db, false)
-	if err != nil || coll == nil {
-		return nil, err
-	}
-	iter, err := coll.Find(nil).Sort(IdField).Iter(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer iter.Close()
-	var owners []string
-	var last string
-	for iter.Next() {
-		doc, derr := iter.Doc()
-		if derr != nil {
-			return nil, derr
+	for _, side := range reindexSides {
+		coll, err := side.open(txCtx, db, false)
+		if err != nil {
+			return err
 		}
-		id := doc.Value().GetString(IdField)
-		sep := strings.LastIndexByte(id, ' ')
-		if sep <= 0 {
+		if coll == nil {
 			continue
 		}
-		owner := id[:sep]
-		if owner != last {
-			owners = append(owners, owner)
-			last = owner
-		}
-	}
-	return owners, iter.Err()
-}
-
-// PurgeObjectReindexLocal deletes all _reindex_local chunk rows for the given objectIds in bounded transactions.
-func PurgeObjectReindexLocal(ctx context.Context, db anystore.DB, objectIds ...string) error {
-	if len(objectIds) == 0 {
-		return nil
-	}
-	coll, err := openReindexLocalForWrite(ctx, db, false)
-	if err != nil || coll == nil {
-		return err
-	}
-	for start := 0; start < len(objectIds); start += reindexLocalPurgeChunk {
-		end := start + reindexLocalPurgeChunk
-		if end > len(objectIds) {
-			end = len(objectIds)
-		}
-		tx, txErr := db.WriteTx(ctx)
-		if txErr != nil {
-			return txErr
-		}
-		txCtx := tx.Context()
-		for _, id := range objectIds[start:end] {
-			if id == "" {
-				continue
-			}
-			if _, derr := coll.Find(reindexLocalObjectFilter(id)).Delete(txCtx); derr != nil {
-				_ = tx.Rollback()
-				return derr
-			}
-		}
-		if cErr := tx.Commit(); cErr != nil {
-			return cErr
+		if _, err = coll.Find(reindexLocalObjectFilter(objectId)).Delete(txCtx); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// PurgeSpaceReindexLocal deletes all _reindex_local rows scoped to spaceId plus any listed objectIds.
-func PurgeSpaceReindexLocal(ctx context.Context, db anystore.DB, spaceId string, objectIds []string) error {
-	coll, err := openReindexLocalForWrite(ctx, db, false)
-	if err != nil || coll == nil {
-		return err
+// ReindexLocalOwners returns distinct objectIds that currently have rows in _reindex_local.
+func ReindexLocalOwners(ctx context.Context, db anystore.DB) ([]string, error) {
+	return reindexLocalSide.owners(ctx, db)
+}
+
+// ReindexParkedOwners returns distinct objectIds that currently have rows in _reindex_parked.
+func ReindexParkedOwners(ctx context.Context, db anystore.DB) ([]string, error) {
+	return reindexParkedSide.owners(ctx, db)
+}
+
+// PurgeObjectReindexLocal deletes all _reindex_local and _reindex_parked chunk rows for the given objectIds in bounded transactions.
+func PurgeObjectReindexLocal(ctx context.Context, db anystore.DB, objectIds ...string) error {
+	if len(objectIds) == 0 {
+		return nil
 	}
-	var firstErr error
-	if spaceId != "" {
-		filter := query.Key{Path: []string{metaSpaceIdKey}, Filter: query.NewComp(query.CompOpEq, spaceId)}
-		for {
-			ids, ierr := reindexLocalChunkIds(ctx, coll, filter)
-			if ierr != nil {
-				firstErr = ierr
-				break
-			}
-			if len(ids) == 0 {
-				break
-			}
-			if derr := deleteReindexLocalDocIds(ctx, db, coll, ids); derr != nil {
-				firstErr = derr
-				break
-			}
+	for _, side := range reindexSides {
+		if err := side.purgeObjects(ctx, db, objectIds); err != nil {
+			return err
 		}
 	}
-	if perr := PurgeObjectReindexLocal(ctx, db, objectIds...); perr != nil && firstErr == nil {
-		firstErr = perr
+	return nil
+}
+
+// PurgeSpaceReindexLocal deletes all _reindex_local and _reindex_parked rows scoped to spaceId plus any listed objectIds.
+func PurgeSpaceReindexLocal(ctx context.Context, db anystore.DB, spaceId string, objectIds []string) error {
+	var firstErr error
+	for _, side := range reindexSides {
+		if err := side.purgeSpace(ctx, db, spaceId, objectIds); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	return firstErr
 }
@@ -672,9 +826,25 @@ func (c *Controller) ReindexPending() bool {
 	return c != nil && c.reindexPending
 }
 
-// ReindexWiped reports whether wipeMaterialized finished on the in-flight rebuild.
+// ReindexBaseline returns what the object had applied when the pending
+// rebuild rewound it; nil when no rebuild is pending or none was recorded.
+func (c *Controller) ReindexBaseline() *ReindexBaseline {
+	if c == nil {
+		return nil
+	}
+	return c.reindexBaseline
+}
+
+// ReindexWiped reports whether the wipe finished on the in-flight rebuild.
 func (c *Controller) ReindexWiped() bool {
 	return c != nil && c.reindexWiped
+}
+
+// ReindexReplayed reports whether a wipe of the in-flight rebuild has
+// finished, in this attempt or an earlier one: the object's collections
+// hold that rebuild's replay.
+func (c *Controller) ReindexReplayed() bool {
+	return c != nil && c.reindexReplayed
 }
 
 // ReindexLocalLeaves returns a deep copy of the leaves persisted by an in-flight rebuild, or nil.
@@ -700,25 +870,62 @@ func (c *Controller) ReindexLocalLeaves() []LocalLeaf {
 
 // ResetForReindex rewinds MaxAddSeq to 0, clears any active replay window, and persists local leaves in _reindex_local.
 func (c *Controller) ResetForReindex(ctx context.Context, leaves []LocalLeaf) error {
-	return c.ResetForReindexWith(ctx, leaves, nil)
+	return c.ResetForReindexWith(ctx, leaves, ReindexRewind{})
 }
 
-// ResetForReindexWith rewinds the replay cursor, stores local leaves in _reindex_local, and marks an un-wiped rebuild in one WriteTx alongside inTx.
-func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf, inTx func(txCtx context.Context) error) (err error) {
+// ResetForReindexWith rewinds the replay cursor, stores local leaves in _reindex_local, and marks an un-wiped rebuild in one WriteTx alongside rw.
+func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf, rw ReindexRewind) (err error) {
 	clean := filterReadableLeaves(leaves)
 	localColl, err := openReindexLocalForWrite(ctx, c.db, len(clean) > 0)
 	if err != nil {
 		return fmt.Errorf("crdt: open reindex local: %w", err)
+	}
+	var (
+		baseline   *ReindexBaseline
+		parkedColl anystore.Collection
+	)
+	if rw.Baseline && !c.reindexPending {
+		baseline = &ReindexBaseline{
+			MaxAddSeq: c.maxAddSeq,
+			Window:    cloneReplayWindow(c.replayWindow),
+			ProtoMark: c.upgradeVersions[ProtoUpgradeKey],
+		}
+		if parkedColl, err = reindexParkedSide.open(ctx, c.db, rw.Unpark != nil); err != nil {
+			return fmt.Errorf("crdt: open reindex parked: %w", err)
+		}
 	}
 	tx, err := c.db.WriteTx(ctx)
 	if err != nil {
 		return fmt.Errorf("crdt: begin reindex reset tx: %w", err)
 	}
 	txCtx := tx.Context()
-	if inTx != nil {
-		if err := inTx(txCtx); err != nil {
+	if rw.InTx != nil {
+		if err := rw.InTx(txCtx); err != nil {
 			_ = tx.Rollback()
 			return err
+		}
+	}
+	var parked []string
+	if rw.Unpark != nil {
+		if parked, err = rw.Unpark(txCtx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if baseline != nil {
+		if len(parked) > 0 {
+			baseline.Parked = make(map[string]struct{}, len(parked))
+			for _, id := range parked {
+				baseline.Parked[id] = struct{}{}
+			}
+		}
+		if err := writeReindexParkedInTx(txCtx, parkedColl, reindexParkedWrite{
+			objectId:  c.objectId,
+			spaceId:   c.spaceId,
+			changeIds: parked,
+		}); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("crdt: write reindex parked: %w", err)
 		}
 	}
 	if err := c.writeReindexLocalInTx(txCtx, localColl, clean); err != nil {
@@ -733,12 +940,16 @@ func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf
 		ClearUpgradeVersions: true,
 		LocalAction:          ReindexLocalClear,
 		ReindexState:         ReindexMetaReset,
+		Baseline:             baseline,
 	}); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("crdt: commit reindex reset: %w", err)
+	}
+	if baseline != nil {
+		c.reindexBaseline = baseline
 	}
 	c.maxAddSeq = 0
 	c.replayWindow = nil
@@ -752,20 +963,27 @@ func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf
 	return nil
 }
 
-// MarkReindexWiped records that wipeMaterialized completed and clears pre-wipe handler versions.
+// MarkReindexWiped records that the wipe completed and clears pre-wipe handler versions.
 func (c *Controller) MarkReindexWiped(ctx context.Context) error {
-	return c.MarkReindexWipedWithPreserved(ctx, nil)
+	done, err := c.MarkReindexWipedInTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	done()
+	return nil
 }
 
-// MarkReindexWipedWithPreserved records wipe completion while marking preserved unregistered datasets at version 0 so they rebuild once registered.
-func (c *Controller) MarkReindexWipedWithPreserved(ctx context.Context, preserved []string) error {
+// MarkReindexWipedInTx writes the wipe mark inside the caller's
+// transaction, with preserved unregistered datasets at version 0 so they
+// rebuild once registered. The caller runs committed once it commits.
+func (c *Controller) MarkReindexWipedInTx(txCtx context.Context, preserved []string) (committed func(), err error) {
 	nextHV := make(map[string]int, len(preserved))
 	for _, ds := range preserved {
 		if ds != "" {
 			nextHV[ds] = 0
 		}
 	}
-	if err := WriteMetaRow(ctx, c.metaColl, MetaWrite{
+	if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
@@ -775,31 +993,51 @@ func (c *Controller) MarkReindexWipedWithPreserved(ctx context.Context, preserve
 		ReplaceVersions: true,
 		ReindexState:    ReindexMetaWiped,
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	c.touchedVersions = nextHV
-	c.reindexPending = true
-	c.reindexWiped = true
-	return nil
+	return func() {
+		c.touchedVersions = nextHV
+		c.reindexPending = true
+		c.reindexWiped = true
+		c.reindexReplayed = true
+	}, nil
 }
 
 // PersistVersions stamps current watermarks and touched handler versions and clears the in-flight rebuild state.
 func (c *Controller) PersistVersions(ctx context.Context) error {
-	return c.PersistVersionsWithDeferred(ctx, nil)
+	return c.PersistVersionsWith(ctx, nil, nil)
 }
 
-// PersistVersionsWithDeferred stamps watermarks and touched handler versions, clears rp/rw, and retains only deferred local leaves.
-func (c *Controller) PersistVersionsWithDeferred(ctx context.Context, deferred []LocalLeaf) (err error) {
+// PersistVersionsWith is PersistVersions that keeps the deferred local
+// leaves and runs inTx in the same WriteTx.
+func (c *Controller) PersistVersionsWith(ctx context.Context, deferred []LocalLeaf, inTx func(txCtx context.Context) error) (err error) {
 	clean := filterReadableLeaves(deferred)
 	localColl, err := openReindexLocalForWrite(ctx, c.db, len(clean) > 0)
 	if err != nil {
 		return fmt.Errorf("crdt: open reindex local: %w", err)
+	}
+	// Parked ids are stored with a baseline only.
+	var parkedColl anystore.Collection
+	if c.reindexBaseline != nil {
+		if parkedColl, err = reindexParkedSide.open(ctx, c.db, false); err != nil {
+			return fmt.Errorf("crdt: open reindex parked: %w", err)
+		}
 	}
 	tx, err := c.db.WriteTx(ctx)
 	if err != nil {
 		return fmt.Errorf("crdt: begin persist versions tx: %w", err)
 	}
 	txCtx := tx.Context()
+	if inTx != nil {
+		if err := inTx(txCtx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	if err := writeReindexParkedInTx(txCtx, parkedColl, reindexParkedWrite{objectId: c.objectId}); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("crdt: clear reindex parked: %w", err)
+	}
 	if err := c.writeReindexLocalInTx(txCtx, localColl, clean); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("crdt: update reindex local: %w", err)
@@ -823,7 +1061,9 @@ func (c *Controller) PersistVersionsWithDeferred(ctx context.Context, deferred [
 	}
 	c.reindexPending = false
 	c.reindexWiped = false
+	c.reindexReplayed = false
 	c.reindexLeaves = nil
+	c.reindexBaseline = nil
 	return nil
 }
 

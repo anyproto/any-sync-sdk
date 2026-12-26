@@ -100,7 +100,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if rebuilding && s.gaps != nil {
 		s.gaps.Set(objectId, true)
 	}
-	// Rebuilds skip read tracking (readState survives the wipe and re-projects after);
+	// A rebuild skips read tracking until its baseline tells which changes
+	// it applies for the first time (readState survives the wipe);
 	// in-flight rebuilds also mark rebuilding up front before any seed probe.
 	firstRestore = ctrl.MaxAddSeq() == 0 || rebuilding
 	if pending {
@@ -117,6 +118,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if s.readSeedable() {
 		if seeded, sErr := s.readState.Seeded(ctx, objectId); sErr == nil && !seeded {
 			seedPending = true
+			ls.addFlags(loadFlagSeedPending)
 			publishedSets = s.publishedSeedHeads(ctx, objectId)
 			if len(publishedSets) == 0 {
 				// First-sight seed covers everything restored; skip per-change tracking.
@@ -125,6 +127,10 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 				ls.clearFlags(loadFlagSkipReadTrack)
 			}
 		}
+	}
+
+	if resume {
+		ls.trackFromBaseline(ctrl.ReindexBaseline())
 	}
 
 	// Opening the tree is the slow part. Reads go on through ctrl meanwhile
@@ -181,6 +187,11 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			storeLog.Warn("close handles of a failed load", zap.String("objectId", objectId), zap.Error(cErr))
 		}
 		gone := treeDeleted(err) || errors.Is(err, space.ErrObjectNotFound)
+		if treeDeleted(err) {
+			s.unfreezeDefinition(objectId)
+		} else if ctrl.ReindexPending() && !gone {
+			s.enqueueObjectForSweep(objectId)
+		}
 		switch {
 		case s.gaps == nil:
 		case !gone && s.storedAbove(ctx, objectId, ctrl.MaxAddSeq()):
@@ -202,7 +213,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 				!s.storedAbove(ctx, objectId, ctrl.MaxAddSeq()) {
 				s.gaps.Set(objectId, false)
 			}
-			if ctrl.ReindexPending() && ctx.Err() != nil {
+			if ctrl.ReindexPending() {
 				s.enqueueObjectForSweep(objectId)
 			}
 		}
@@ -211,7 +222,12 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	var reindexLeaves []localLeaf
 	if needWipe {
 		ls.addFlags(loadFlagRebuilding)
-		if reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale); err != nil {
+		// The tree lock keeps a change that arrives now out of the wipe.
+		tree := obj.Tree()
+		tree.Lock()
+		reindexLeaves, err = s.reindexPrepare(ctx, objectId, ctrl, stale)
+		tree.Unlock()
+		if err != nil {
 			return nil, err
 		}
 	} else if resume {
@@ -232,7 +248,6 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		if err := s.reindexFinish(ctx, obj, ctrl, reindexLeaves); err != nil {
 			return nil, err
 		}
-		ls.clearFlags(loadFlagRebuilding)
 		if s.gaps != nil && !obj.HasApplyGap() {
 			s.gaps.Set(objectId, false)
 		}
@@ -241,9 +256,19 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		}
 	} else {
 		s.restoreDeferredIfPresent(ctx, obj, objectId)
+		// Listed with nothing to rebuild: another run finished it.
+		s.settleDefinitionRebuild(ctx, objectId)
 	}
 	closeOnErr = false
-	if firstRestore && ctrl.MaxAddSeq() > 0 && !s.hasLoadFlag(objectId, loadFlagMarkedStale) {
+	markStale := firstRestore && !s.hasLoadFlag(objectId, loadFlagMarkedStale)
+	if markStale {
+		// A live change can apply from here on: it holds the tree lock.
+		tree := obj.Tree()
+		tree.Lock()
+		markStale = ctrl.MaxAddSeq() > 0
+		tree.Unlock()
+	}
+	if markStale {
 		if ix, ixErr := s.HistoryIndex(ctx); ixErr == nil {
 			if mErr := ix.MarkStale(ctx, objectId); mErr != nil {
 				storeLog.Warn("history: mark stale failed", zap.String("objectId", objectId), zap.Error(mErr))
@@ -433,7 +458,7 @@ func objectsDatasetSchema() schema.Dataset {
 
 // newController builds the per-object Controller, wiring the shared `objects` and keyed collections.
 func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Controller, error) {
-	regs, sharedNames, err := s.buildRegs()
+	regs, sharedNames, err := s.buildRegsFor(objectId)
 	if err != nil {
 		return nil, err
 	}
@@ -482,7 +507,11 @@ func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Contr
 // opened here — the live path opens the space one (SharedObjects), the
 // history replay path opens scratch ones (docs/version-history.md §4.1).
 func (s *Store) buildRegs() (regs []crdt.HandlerReg, shared []string, err error) {
-	objH := s.objectsHandler()
+	return s.buildRegsFor("")
+}
+
+func (s *Store) buildRegsFor(objectId string) (regs []crdt.HandlerReg, shared []string, err error) {
+	objH := s.objectsHandler(objectId)
 	regs = []crdt.HandlerReg{
 		// DynamicScopeByKey: undeclared heads (`any`, typeIds) carry
 		// per-PROPERTY scopes resolved from the type registry — the

@@ -1181,7 +1181,8 @@ func (o *Object) Update(tree objecttree.ObjectTree) error {
 	if o.tree == nil {
 		return nil
 	}
-	if !o.ctrl.ReplayReady() {
+	// A rebuild in flight replays the tree itself.
+	if !o.ctrl.ReplayReady() || o.ctrl.ReindexPending() {
 		o.setApplyGap(true)
 		return nil
 	}
@@ -1194,7 +1195,7 @@ func (o *Object) Rebuild(tree objecttree.ObjectTree) error {
 	if o.tree == nil {
 		return nil
 	}
-	if !o.ctrl.ReplayReady() {
+	if !o.ctrl.ReplayReady() || o.ctrl.ReindexPending() {
 		o.setApplyGap(true)
 		return nil
 	}

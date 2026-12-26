@@ -237,6 +237,151 @@ func TestTrack_SupersedeKey(t *testing.T) {
 	assert.Empty(t, counts)
 }
 
+// A rebuild or a drain applies a change again: the entry it made stays as it is.
+func TestTrack_ChangeAppliedAgainKeepsItsEntry(t *testing.T) {
+	for _, key := range []string{"", "reaction:+1:alice:msg1"} {
+		t.Run("key "+key, func(t *testing.T) {
+			f := newFixture(t)
+			tr := mkTrack("obj", "c1", "v01", nil, "message", "mention")
+			tr.Key = key
+			tr.ApplySeq = 7
+			f.track(t, tr)
+			before, seq, err := f.UnreadEntries(ctx, "obj")
+			require.NoError(t, err)
+			require.Len(t, before, 1)
+
+			tr.ApplySeq = 9
+			f.track(t, tr)
+			f.track(t, tr)
+
+			after, seqAfter, err := f.UnreadEntries(ctx, "obj")
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+			assert.Equal(t, seq, seqAfter, "nothing changed, nothing to announce")
+			counts, err := f.Counts(ctx, "obj")
+			require.NoError(t, err)
+			assert.Equal(t, map[string]int{"message": 1, "mention": 1}, counts)
+
+			res, err := f.MarkRead(ctx, "obj", []string{"c1"})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"c1"}, entryIds(res.Removed))
+			counts, err = f.Counts(ctx, "obj")
+			require.NoError(t, err)
+			assert.Empty(t, counts)
+		})
+	}
+}
+
+// Two changes share a key and the older one applies last, as a parked
+// change does: the newer change's entry stays and the older adds none.
+func TestTrack_OlderKeyedChangeKeepsTheNewerEntry(t *testing.T) {
+	f := newFixture(t)
+	older := mkTrack("obj", "c1", "v01", nil, "message")
+	newer := mkTrack("obj", "c2", "v02", []string{"c1"}, "message")
+	older.Key, newer.Key = "k", "k"
+	older.ApplySeq, newer.ApplySeq = 9, 2
+	f.track(t, newer)
+	before, seq, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	require.Equal(t, []string{"c2"}, entryIds(before))
+
+	f.track(t, older)
+	after, seqAfter, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+	assert.Equal(t, seq, seqAfter)
+	counts, err := f.Counts(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"message": 1}, counts)
+}
+
+// An older change of a key applies last without an entry of its own: it
+// clears nothing a newer change of the key made.
+func TestTrack_OlderKeyedChangeWithoutAnEntryKeepsTheNewerOne(t *testing.T) {
+	newer := func(t *testing.T, f *fixture) (entries []Entry, seq uint64) {
+		t.Helper()
+		react := mkTrack("obj", "c2", "v02", []string{"c1"}, "reaction")
+		react.Key, react.ApplySeq = "k", 2
+		f.track(t, react)
+		entries, seq, err := f.UnreadEntries(ctx, "obj")
+		require.NoError(t, err)
+		require.Equal(t, []string{"c2"}, entryIds(entries))
+		return entries, seq
+	}
+	older := func() Track {
+		tr := mkTrack("obj", "c1", "v01", nil, "reaction")
+		tr.Key, tr.ApplySeq = "k", 9
+		return tr
+	}
+	check := func(t *testing.T, f *fixture, before []Entry) {
+		t.Helper()
+		after, _, err := f.UnreadEntries(ctx, "obj")
+		require.NoError(t, err)
+		assert.Equal(t, before, after)
+		counts, err := f.Counts(ctx, "obj")
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"reaction": 1}, counts)
+	}
+
+	t.Run("untracked", func(t *testing.T) {
+		f := newFixture(t)
+		before, seq := newer(t, f)
+		unreact := older()
+		unreact.Tracked = false
+		f.track(t, unreact)
+		check(t, f, before)
+		_, seqAfter, err := f.UnreadEntries(ctx, "obj")
+		require.NoError(t, err)
+		assert.Equal(t, seq, seqAfter, "nothing changed, nothing to announce")
+	})
+
+	t.Run("self-authored", func(t *testing.T) {
+		f := newFixture(t)
+		before, _ := newer(t, f)
+		own := older()
+		own.SelfAuthored = true
+		f.track(t, own)
+		check(t, f, before)
+	})
+
+	t.Run("marked read before it arrived", func(t *testing.T) {
+		f := newFixture(t)
+		res, err := f.MarkRead(ctx, "obj", []string{"c1"})
+		require.NoError(t, err)
+		require.Equal(t, []string{"c1"}, res.Pending)
+		before, _ := newer(t, f)
+		f.track(t, older())
+		check(t, f, before)
+		heads, pending, err := f.Frontier(ctx, "obj")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"c1"}, heads)
+		assert.Empty(t, pending)
+	})
+}
+
+// A chain of changes with one key classified a second time ends on the
+// entry it had: the newest change's, with its stateSeq.
+func TestTrack_KeyedChainAppliedAgainKeepsItsEntry(t *testing.T) {
+	f := newFixture(t)
+	first := mkTrack("obj", "c1", "v01", nil, "message")
+	second := mkTrack("obj", "c2", "v02", []string{"c1"}, "message")
+	first.Key, second.Key = "k", "k"
+	first.ApplySeq, second.ApplySeq = 1, 2
+	f.track(t, first)
+	f.track(t, second)
+	before, seq, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	require.Equal(t, []string{"c2"}, entryIds(before))
+
+	first.ApplySeq, second.ApplySeq = 11, 12
+	f.track(t, first)
+	f.track(t, second)
+	after, seqAfter, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+	assert.Equal(t, seq, seqAfter)
+}
+
 func TestClearRecords_DeleteDropsAndSheds(t *testing.T) {
 	f := newFixture(t)
 	solo := mkTrack("obj", "c1", "v01", nil, "message")
@@ -246,7 +391,7 @@ func TestClearRecords_DeleteDropsAndSheds(t *testing.T) {
 	multi.RecordIds = []string{"m1", "m2"}
 	f.track(t, multi)
 
-	require.NoError(t, f.ClearRecords(ctx, "obj", []string{"m1"}, 0))
+	require.NoError(t, f.ClearRecords(ctx, Cleared{ObjectId: "obj", RecordIds: []string{"m1"}}, 0))
 
 	entries, _, err := f.UnreadEntries(ctx, "obj")
 	require.NoError(t, err)
@@ -263,6 +408,39 @@ func TestClearRecords_DeleteDropsAndSheds(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, dirty, 1)
 	assert.Equal(t, "obj", dirty[0].ObjectId)
+}
+
+// A delete that applies again reaches the entries older changes of its
+// dataset made. A newer entry, the delete's own and another dataset's
+// keep the record.
+func TestClearRecordsBefore_ReachesOlderEntriesOfTheDataset(t *testing.T) {
+	f := newFixture(t)
+	entry := func(change, version, dataset string) {
+		tr := mkTrack("obj", change, version, nil, "message")
+		tr.Dataset, tr.RecordIds = dataset, []string{"m1"}
+		f.track(t, tr)
+	}
+	entry("older", "v01", "chat")
+	entry("other", "v02", "notes")
+	entry("delete", "v03", "chat")
+	entry("newer", "v04", "chat")
+	_, seq, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+
+	cleared := Cleared{ObjectId: "obj", Dataset: "chat", Before: "v03", RecordIds: []string{"m1"}}
+	require.NoError(t, f.ClearRecordsBefore(ctx, cleared, 0))
+	entries, seqAfter, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"other", "delete", "newer"}, entryIds(entries))
+	assert.Greater(t, seqAfter, seq)
+	counts, err := f.Counts(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"message": 3}, counts)
+
+	require.NoError(t, f.ClearRecordsBefore(ctx, cleared, 0))
+	_, seqAgain, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, seqAfter, seqAgain, "nothing cleared, nothing to announce")
 }
 
 func TestChangedSince_DirtyObjectsCursor(t *testing.T) {
@@ -585,7 +763,7 @@ func TestUnreadSince_OnlyStillUnread(t *testing.T) {
 
 	_, err := f.MarkReadUpTo(ctx, "a", "v01")
 	require.NoError(t, err)
-	require.NoError(t, f.ClearRecords(ctx, "b", []string{"rec-c3"}, 0))
+	require.NoError(t, f.ClearRecords(ctx, Cleared{ObjectId: "b", RecordIds: []string{"rec-c3"}}, 0))
 
 	left, err := f.UnreadSince(ctx, start, 0)
 	require.NoError(t, err)

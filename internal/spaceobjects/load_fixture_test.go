@@ -177,6 +177,8 @@ type loadEnv struct {
 	spaceId  string
 	signKey  crypto.PrivKey
 	probe    *ltProbe
+	// modules are registered with every store the device opens.
+	modules []handler.Module
 }
 
 func newLoadEnv(t *testing.T, device string) *loadEnv {
@@ -242,7 +244,7 @@ func (e *loadEnv) openTypes(t *testing.T, name string, types []handler.Type) *lo
 	require.NoError(t, err)
 	st := NewStore(StoreConfig{
 		Space: e.space(t), DB: db, SignKey: e.signKey, SpaceId: e.spaceId,
-		Alloc: object.NewVersionAllocator(""), ExtTypes: types,
+		Alloc: object.NewVersionAllocator(""), ExtTypes: types, Modules: e.modules,
 	})
 	require.NoError(t, st.EnsureApplySeq(e.ctx))
 	var once sync.Once

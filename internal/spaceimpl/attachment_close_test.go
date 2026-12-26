@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -125,4 +126,22 @@ func probeStops(ctx context.Context, a *spaceAttachment) *stopLog {
 		a.watchers[i] = probedStop{stopper: w, log: l, open: open}
 	}
 	return l
+}
+
+// A space's store finishes at its open the definition rebuilds a previous
+// run left listed, before the space is handed out.
+func TestAttachment_OpenFinishesListedDefinitionRebuilds(t *testing.T) {
+	e := newLifecycleEnv(t, "resume-definitions")
+	id := e.addSpace(t, techspace.SpaceIndexRecord{})
+	sp, _ := e.load(t, id)
+	typeId, _ := seedObject(t, e.ctx, sp)
+	meta, err := e.s.db.Collection(e.ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	require.NoError(t, crdt.AddRebuildingDefinition(e.ctx, meta, id, typeId))
+	require.NoError(t, e.s.Evict(e.ctx, id))
+
+	e.load(t, id)
+	listed, err := crdt.LoadRebuildingDefinitions(e.ctx, meta, id)
+	require.NoError(t, err)
+	assert.Empty(t, listed)
 }

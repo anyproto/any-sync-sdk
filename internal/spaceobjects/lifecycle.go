@@ -181,6 +181,11 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 			storeLog.Warn("close handles of a failed load", zap.String("objectId", objectId), zap.Error(cErr))
 		}
 		gone := treeDeleted(err) || errors.Is(err, space.ErrObjectNotFound)
+		if treeDeleted(err) {
+			s.unfreezeDefinition(objectId)
+		} else if ctrl.ReindexPending() && !gone {
+			s.enqueueObjectForSweep(objectId)
+		}
 		switch {
 		case s.gaps == nil:
 		case !gone && s.storedAbove(ctx, objectId, ctrl.MaxAddSeq()):
@@ -202,7 +207,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 				!s.storedAbove(ctx, objectId, ctrl.MaxAddSeq()) {
 				s.gaps.Set(objectId, false)
 			}
-			if ctrl.ReindexPending() && ctx.Err() != nil {
+			if ctrl.ReindexPending() {
 				s.enqueueObjectForSweep(objectId)
 			}
 		}
@@ -433,7 +438,7 @@ func objectsDatasetSchema() schema.Dataset {
 
 // newController builds the per-object Controller, wiring the shared `objects` and keyed collections.
 func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Controller, error) {
-	regs, sharedNames, err := s.buildRegs()
+	regs, sharedNames, err := s.buildRegsFor(objectId)
 	if err != nil {
 		return nil, err
 	}
@@ -482,7 +487,11 @@ func (s *Store) newController(ctx context.Context, objectId string) (*crdt.Contr
 // opened here — the live path opens the space one (SharedObjects), the
 // history replay path opens scratch ones (docs/version-history.md §4.1).
 func (s *Store) buildRegs() (regs []crdt.HandlerReg, shared []string, err error) {
-	objH := s.objectsHandler()
+	return s.buildRegsFor("")
+}
+
+func (s *Store) buildRegsFor(objectId string) (regs []crdt.HandlerReg, shared []string, err error) {
+	objH := s.objectsHandler(objectId)
 	regs = []crdt.HandlerReg{
 		// DynamicScopeByKey: undeclared heads (`any`, typeIds) carry
 		// per-PROPERTY scopes resolved from the type registry — the

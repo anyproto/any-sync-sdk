@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,6 +65,10 @@ const (
 	// metaSnapshotRowsKey on the `space:<id>` row records that
 	// MarkSnapshotRowsStale ran for the space.
 	metaSnapshotRowsKey = "sr"
+
+	// metaRebuildingDefsKey on the `space:<id>` row lists the definition
+	// objects whose rebuild has started and not finished.
+	metaRebuildingDefsKey = "rd"
 
 	collParentMetaPrefix = "cp:"
 	collParentField      = "p"
@@ -597,6 +602,76 @@ func MarkSnapshotRowsStale(ctx context.Context, db anystore.DB, spaceId string, 
 		return fmt.Errorf("crdt: record snapshot rows check: %w", err)
 	}
 	return tx.Commit()
+}
+
+// LoadRebuildingDefinitions returns the definition objects of spaceId whose
+// rebuild has started and not finished.
+func LoadRebuildingDefinitions(ctx context.Context, coll anystore.Collection, spaceId string) ([]string, error) {
+	doc, err := coll.FindId(ctx, SpaceMetaKey(spaceId))
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rebuildingDefinitions(doc.Value()), nil
+}
+
+// AddRebuildingDefinition records objectId on spaceId's row as a definition
+// whose rebuild is in flight.
+func AddRebuildingDefinition(ctx context.Context, coll anystore.Collection, spaceId, objectId string) error {
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		ids := rebuildingDefinitions(v)
+		if slices.Contains(ids, objectId) {
+			return v, false, nil
+		}
+		setRebuildingDefinitions(a, v, append(ids, objectId))
+		return v, true, nil
+	})
+	_, err := coll.UpsertId(ctx, SpaceMetaKey(spaceId), mod)
+	return err
+}
+
+// RemoveRebuildingDefinition takes objectId off spaceId's list of
+// definitions whose rebuild is in flight.
+func RemoveRebuildingDefinition(ctx context.Context, coll anystore.Collection, spaceId, objectId string) error {
+	mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		ids := rebuildingDefinitions(v)
+		i := slices.Index(ids, objectId)
+		if i < 0 {
+			return v, false, nil
+		}
+		setRebuildingDefinitions(a, v, slices.Delete(ids, i, i+1))
+		return v, true, nil
+	})
+	_, err := coll.UpdateId(ctx, SpaceMetaKey(spaceId), mod)
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return nil
+	}
+	return err
+}
+
+func rebuildingDefinitions(v *anyenc.Value) []string {
+	items := v.GetArray(metaRebuildingDefsKey)
+	ids := make([]string, 0, len(items)+1)
+	for _, item := range items {
+		if id := item.GetString(); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func setRebuildingDefinitions(a *anyenc.Arena, v *anyenc.Value, ids []string) {
+	if len(ids) == 0 {
+		v.Del(metaRebuildingDefsKey)
+		return
+	}
+	arr := a.NewArray()
+	for i, id := range ids {
+		arr.SetArrayItem(i, a.NewString(id))
+	}
+	v.Set(metaRebuildingDefsKey, arr)
 }
 
 // HandlerVersions returns a map of dataset→version from the Controller's

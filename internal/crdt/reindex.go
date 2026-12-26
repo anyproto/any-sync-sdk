@@ -672,7 +672,7 @@ func (c *Controller) ReindexPending() bool {
 	return c != nil && c.reindexPending
 }
 
-// ReindexWiped reports whether wipeMaterialized finished on the in-flight rebuild.
+// ReindexWiped reports whether the wipe finished on the in-flight rebuild.
 func (c *Controller) ReindexWiped() bool {
 	return c != nil && c.reindexWiped
 }
@@ -752,20 +752,27 @@ func (c *Controller) ResetForReindexWith(ctx context.Context, leaves []LocalLeaf
 	return nil
 }
 
-// MarkReindexWiped records that wipeMaterialized completed and clears pre-wipe handler versions.
+// MarkReindexWiped records that the wipe completed and clears pre-wipe handler versions.
 func (c *Controller) MarkReindexWiped(ctx context.Context) error {
-	return c.MarkReindexWipedWithPreserved(ctx, nil)
+	done, err := c.MarkReindexWipedInTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	done()
+	return nil
 }
 
-// MarkReindexWipedWithPreserved records wipe completion while marking preserved unregistered datasets at version 0 so they rebuild once registered.
-func (c *Controller) MarkReindexWipedWithPreserved(ctx context.Context, preserved []string) error {
+// MarkReindexWipedInTx writes the wipe mark inside the caller's
+// transaction, with preserved unregistered datasets at version 0 so they
+// rebuild once registered. The caller runs committed once it commits.
+func (c *Controller) MarkReindexWipedInTx(txCtx context.Context, preserved []string) (committed func(), err error) {
 	nextHV := make(map[string]int, len(preserved))
 	for _, ds := range preserved {
 		if ds != "" {
 			nextHV[ds] = 0
 		}
 	}
-	if err := WriteMetaRow(ctx, c.metaColl, MetaWrite{
+	if err := WriteMetaRow(txCtx, c.metaColl, MetaWrite{
 		ObjectId:        c.objectId,
 		SpaceId:         c.spaceId,
 		MaxAddSeq:       c.maxAddSeq,
@@ -775,21 +782,23 @@ func (c *Controller) MarkReindexWipedWithPreserved(ctx context.Context, preserve
 		ReplaceVersions: true,
 		ReindexState:    ReindexMetaWiped,
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	c.touchedVersions = nextHV
-	c.reindexPending = true
-	c.reindexWiped = true
-	return nil
+	return func() {
+		c.touchedVersions = nextHV
+		c.reindexPending = true
+		c.reindexWiped = true
+	}, nil
 }
 
 // PersistVersions stamps current watermarks and touched handler versions and clears the in-flight rebuild state.
 func (c *Controller) PersistVersions(ctx context.Context) error {
-	return c.PersistVersionsWithDeferred(ctx, nil)
+	return c.PersistVersionsWith(ctx, nil, nil)
 }
 
-// PersistVersionsWithDeferred stamps watermarks and touched handler versions, clears rp/rw, and retains only deferred local leaves.
-func (c *Controller) PersistVersionsWithDeferred(ctx context.Context, deferred []LocalLeaf) (err error) {
+// PersistVersionsWith is PersistVersions that keeps the deferred local
+// leaves and runs inTx in the same WriteTx.
+func (c *Controller) PersistVersionsWith(ctx context.Context, deferred []LocalLeaf, inTx func(txCtx context.Context) error) (err error) {
 	clean := filterReadableLeaves(deferred)
 	localColl, err := openReindexLocalForWrite(ctx, c.db, len(clean) > 0)
 	if err != nil {
@@ -800,6 +809,12 @@ func (c *Controller) PersistVersionsWithDeferred(ctx context.Context, deferred [
 		return fmt.Errorf("crdt: begin persist versions tx: %w", err)
 	}
 	txCtx := tx.Context()
+	if inTx != nil {
+		if err := inTx(txCtx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
 	if err := c.writeReindexLocalInTx(txCtx, localColl, clean); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("crdt: update reindex local: %w", err)

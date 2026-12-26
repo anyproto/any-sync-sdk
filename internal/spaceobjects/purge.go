@@ -127,6 +127,7 @@ func (s *Store) purgeAndDrop(ctx context.Context, objectId string) (purgeResult,
 		s.gaps.Set(objectId, false)
 	}
 	s.Drop(objectId)
+	s.forgetDefinitionRebuild(objectId)
 	return res, nil
 }
 
@@ -244,6 +245,9 @@ func (s *Store) purgeObjectResult(ctx context.Context, objectId string) (purgeRe
 	s.unparkObject(ctx, objectId)
 	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectId)
 	_ = s.unmarkSkipped(ctx, objectId)
+	// A purged definition serves no captured view: readers and the
+	// catalog see its collections gone.
+	s.forgetDefinitionRebuild(objectId)
 	// A deleted TYPE object must leave the runtime catalog, or its
 	// dataset names stay occupied forever (blocking e.g. a bundle
 	// reinstall after uninstall). refreshType compiles from the now-
@@ -295,6 +299,11 @@ func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Coll
 	}
 	if lerr := crdt.PurgeObjectReindexLocalInTx(txCtx, s.db, objectId); lerr != nil {
 		return res, fmt.Errorf("spaceobjects: purge reindex local %s: %w", objectId, lerr)
+	}
+	if s.definitionRebuilding(objectId) {
+		if rerr := crdt.RemoveRebuildingDefinition(txCtx, metaColl, s.spaceId, objectId); rerr != nil {
+			return res, fmt.Errorf("spaceobjects: purge rebuild listing %s: %w", objectId, rerr)
+		}
 	}
 	if _, ferr := coll.FindId(txCtx, objectId); ferr == nil {
 		if derr := coll.DeleteId(txCtx, objectId); derr != nil {
@@ -487,6 +496,7 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 			s.unparkObject(ctx, id)
 		}
 		s.Drop(id)
+		s.forgetDefinitionRebuild(id)
 		// See purgeObject: a deleted type object leaves the catalog.
 		if materialized && s.catalogHasType(id) {
 			s.refreshType(ctx, id)

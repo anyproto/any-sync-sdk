@@ -93,6 +93,9 @@ var emptyCatalogSnapshot = &catalogSnapshot{}
 type runtimeCatalog struct {
 	snap atomic.Pointer[catalogSnapshot]
 	mu   sync.Mutex
+	// replayed holds what the rebuild of a frozen type has compiled so
+	// far. Only the type's own changes are gated by it.
+	replayed map[string]*types.CompiledType
 }
 
 func newRuntimeCatalog() *runtimeCatalog {
@@ -113,6 +116,33 @@ func (c *runtimeCatalog) snapshot() *catalogSnapshot {
 func (c *runtimeCatalog) lookup(name string) (types.CompiledDataset, bool) {
 	ds, ok := c.snapshot().byName[name]
 	return ds, ok
+}
+
+func (c *runtimeCatalog) setReplayed(typeId string, compiled *types.CompiledType) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if compiled == nil {
+		delete(c.replayed, typeId)
+		return
+	}
+	if c.replayed == nil {
+		c.replayed = make(map[string]*types.CompiledType)
+	}
+	c.replayed[typeId] = compiled
+}
+
+func (c *runtimeCatalog) replayedDataset(typeId, name string) (ds types.CompiledDataset, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ct := c.replayed[typeId]
+	if ct == nil {
+		return ds, false
+	}
+	i := slices.IndexFunc(ct.Datasets, func(d types.CompiledDataset) bool { return d.Name == name })
+	if i < 0 || ct.Datasets[i].Invalid {
+		return ds, false
+	}
+	return ct.Datasets[i], true
 }
 
 // initCatalog builds the full snapshot at store open. Failures degrade
@@ -173,7 +203,9 @@ func (s *Store) catalogHasType(typeId string) bool {
 // Called from afterApplyFor when a `datasets` change applies, and from
 // the drain path. Reads committed collections via the DB directly —
 // never through the object cache (deadlock: afterApply may run inside a
-// LoadFunc, see postValueFor).
+// LoadFunc, see postValueFor). A type that is being rebuilt keeps its
+// entry: its collections hold a replay in progress, which gates only the
+// type's own changes.
 func (s *Store) refreshType(ctx context.Context, typeId string) {
 	if s.catalog == nil || typeId == "" {
 		return
@@ -181,6 +213,13 @@ func (s *Store) refreshType(ctx context.Context, typeId string) {
 	compiled, err := types.CompileTypeParts(ctx, s.db, typeId, s.moduleInfos)
 	if err != nil {
 		storeLog.Warn("catalog: refresh compile failed", zap.String("typeId", typeId), zap.Error(err))
+		return
+	}
+	if s.reg.IsFrozen(typeId) {
+		if compiled == nil {
+			compiled = &types.CompiledType{}
+		}
+		s.catalog.setReplayed(typeId, compiled)
 		return
 	}
 	xkey := s.readTypeXKey(ctx, typeId)

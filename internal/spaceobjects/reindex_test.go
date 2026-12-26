@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -21,8 +25,11 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
+	"github.com/anyproto/any-sync-sdk/internal/readstate"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 	"github.com/anyproto/any-sync-sdk/internal/types"
+	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
+	collectiontype "github.com/anyproto/any-sync-sdk/internal/types/collection"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 )
 
@@ -218,7 +225,8 @@ func TestReindex_WipeClearsOnlyThisObject(t *testing.T) {
 	require.NoError(t, err)
 	upsert(t, ctx, notes, "rec1", func(a *anyenc.Arena, v *anyenc.Value) { v.Set("text", a.NewString("hello")) })
 
-	s.wipeMaterialized(ctx, "obj1", ctrl)
+	_, err = s.wipeForReindex(ctx, "obj1", ctrl)
+	require.NoError(t, err)
 
 	_, err = shared.FindId(ctx, "obj1")
 	assert.ErrorIs(t, err, anystore.ErrDocNotFound, "the rebuilt object's row is gone")
@@ -241,8 +249,10 @@ func TestReindex_WipeClearsOnlyThisObject(t *testing.T) {
 
 func TestReindex_WipeIsIdempotent(t *testing.T) {
 	ctx, s, ctrl := reindexStore(t)
-	s.wipeMaterialized(ctx, "obj1", ctrl)
-	s.wipeMaterialized(ctx, "obj1", ctrl)
+	for range 2 {
+		_, err := s.wipeForReindex(ctx, "obj1", ctrl)
+		require.NoError(t, err)
+	}
 }
 
 // TestReindex_SweepLoadsStaleObjectsOnly: the sweep picks its work list
@@ -313,7 +323,7 @@ func TestReindex_WipeFailureAbortsRebuild(t *testing.T) {
 	ctx, s, ctrl := reindexStore(t)
 	require.NoError(t, s.db.Close())
 
-	err := s.wipeMaterialized(ctx, "obj1", ctrl)
+	_, err := s.wipeForReindex(ctx, "obj1", ctrl)
 	require.Error(t, err, "a failed wipe must surface")
 
 	_, err = s.reindexPrepare(ctx, "obj1", ctrl, []string{reindexNotes})
@@ -428,8 +438,9 @@ func TestReindex_PropertiesVersionBumpRebuildsRow(t *testing.T) {
 
 	current := open(properties.LocalVersion)
 	assert.Equal(t, []string{properties.Dataset}, current.StaleDatasets(), "rows built under the previous version are rebuilt")
-	require.NoError(t, s.wipeMaterialized(ctx, "obj1", current))
 	require.NoError(t, current.ResetForReindex(ctx, nil))
+	_, err = s.wipeForReindex(ctx, "obj1", current)
+	require.NoError(t, err)
 	require.NoError(t, current.ApplyChange(ctx, create))
 
 	row := current.Get(ctx, properties.Dataset, "obj1")
@@ -1190,6 +1201,8 @@ func TestReindex_FailedDropAbortsRebuildAndTheNextLoadRetries(t *testing.T) {
 			s := env.openTypes(t, "sdk", counterTypes(2))
 			fault.DB, fault.name = s.st.db, id+"_counts"
 			s.st.db = &fault
+			// The sweep would run the failed rebuild again at once.
+			s.st.stopSweep()
 			_, err := s.st.Get(env.ctx, id)
 			require.Error(t, err, "the rebuild stops at the failed drop")
 			st := s.state(id)
@@ -1200,6 +1213,58 @@ func TestReindex_FailedDropAbortsRebuildAndTheNextLoadRetries(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 3, obj.Controller().Get(env.ctx, "counts", "r").GetInt("n"))
 			assert.False(t, obj.Controller().ReindexPending())
+		})
+	}
+}
+
+// The wipe drops an object's collections and sets the wiped mark in one
+// transaction: when one drop fails the other collections keep their rows
+// and the mark is not set, so the next load wipes again.
+func TestReindex_FailedDropLeavesTheOtherCollectionsAndNoWipedMark(t *testing.T) {
+	datasets := []string{"counts", "tallies"}
+	twoDatasets := func(version int) []handler.Type {
+		types := counterTypes(version)
+		tallies := types[0].Datasets[0]
+		tallies.Name = datasets[1]
+		types[0].Datasets = append(types[0].Datasets, tallies)
+		return types
+	}
+	for failing, kept := range map[string]string{datasets[0]: datasets[1], datasets[1]: datasets[0]} {
+		t.Run(failing+" fails", func(t *testing.T) {
+			env := newLoadEnv(t, "d")
+			s := env.openTypes(t, "sdk", twoDatasets(1))
+			obj, err := s.st.Create(env.ctx, CreateOpts{ChangeType: ltChangeType})
+			require.NoError(t, err)
+			id := obj.Id()
+			a := &anyenc.Arena{}
+			for _, ds := range datasets {
+				_, err = obj.LocalWrite(env.ctx, crdt.Change{Dataset: ds, Records: []crdt.RecordChange{{Id: "r", Upsert: true,
+					Ops: []crdt.Op{{Type: crdt.OpInc, Path: []string{"n"}, Payload: a.NewNumberInt(1)}}}}})
+				require.NoError(t, err)
+			}
+			s.close()
+
+			s = env.openTypes(t, "sdk", twoDatasets(2))
+			s.st.db = &dropFaultDB{DB: s.st.db, name: id + "_" + failing, dropErrs: []error{errors.New("disk I/O error")}}
+			s.st.stopSweep()
+			_, err = s.st.Get(env.ctx, id)
+			require.Error(t, err)
+
+			coll, err := s.db.OpenCollection(env.ctx, id+"_"+kept)
+			require.NoError(t, err, "the collection dropped before the failure is back")
+			assert.Len(t, s.docs(coll), 1)
+			meta, err := s.db.OpenCollection(env.ctx, crdt.MetaCollectionName)
+			require.NoError(t, err)
+			row, _, err := crdt.ReadMetaRow(env.ctx, meta, id)
+			require.NoError(t, err)
+			assert.True(t, row.ReindexPending)
+			assert.False(t, row.ReindexWiped)
+
+			reloaded, err := s.st.Get(env.ctx, id)
+			require.NoError(t, err)
+			for _, ds := range datasets {
+				assert.Equal(t, 1, reloaded.Controller().Get(env.ctx, ds, "r").GetInt("n"), ds)
+			}
 		})
 	}
 }
@@ -1243,4 +1308,1641 @@ func TestDropCollectionByName(t *testing.T) {
 	s.db = real
 	require.NoError(t, s.dropCollectionByName(ctx, name))
 	require.NoError(t, s.dropCollectionByName(ctx, name), "an absent collection is a success")
+}
+
+// wipeProbeDB reports the moments around a rebuild's wipe: the onOpen hook
+// runs ahead of every collection open, the onWrite hook ahead of every
+// write transaction, the onWipe hook once a write transaction that dropped
+// collections has committed, with their names. A write error set by
+// failWrites fails every write transaction that has not begun.
+type wipeProbeDB struct {
+	anystore.DB
+
+	mu          sync.Mutex
+	beforeOpen  func(name string)
+	beforeWrite func()
+	afterWipe   func(dropped []string)
+	dropped     []string
+	writeErr    error
+}
+
+func (p *wipeProbeDB) onOpen(fn func(name string)) {
+	p.mu.Lock()
+	p.beforeOpen = fn
+	p.mu.Unlock()
+}
+
+func (p *wipeProbeDB) onWrite(fn func()) {
+	p.mu.Lock()
+	p.beforeWrite = fn
+	p.mu.Unlock()
+}
+
+func (p *wipeProbeDB) onWipe(fn func(dropped []string)) {
+	p.mu.Lock()
+	p.afterWipe = fn
+	p.mu.Unlock()
+}
+
+func (p *wipeProbeDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	p.mu.Lock()
+	beforeOpen := p.beforeOpen
+	p.mu.Unlock()
+	if beforeOpen != nil {
+		beforeOpen(name)
+	}
+	coll, err := p.DB.OpenCollection(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return &wipeProbeColl{Collection: coll, name: name, db: p}, nil
+}
+
+func (p *wipeProbeDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
+	p.mu.Lock()
+	beforeWrite := p.beforeWrite
+	p.mu.Unlock()
+	if beforeWrite != nil {
+		beforeWrite()
+	}
+	p.mu.Lock()
+	err := p.writeErr
+	p.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	tx, err := p.DB.WriteTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &wipeProbeTx{WriteTx: tx, db: p}, nil
+}
+
+func (p *wipeProbeDB) failWrites(err error) {
+	p.mu.Lock()
+	p.writeErr = err
+	p.mu.Unlock()
+}
+
+func (p *wipeProbeDB) takeDropped() (dropped []string, afterWipe func([]string)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	dropped, p.dropped = p.dropped, nil
+	return dropped, p.afterWipe
+}
+
+type wipeProbeColl struct {
+	anystore.Collection
+	name string
+	db   *wipeProbeDB
+}
+
+func (c *wipeProbeColl) Drop(ctx context.Context) error {
+	err := c.Collection.Drop(ctx)
+	if err == nil {
+		c.db.mu.Lock()
+		c.db.dropped = append(c.db.dropped, c.name)
+		c.db.mu.Unlock()
+	}
+	return err
+}
+
+type wipeProbeTx struct {
+	anystore.WriteTx
+	db *wipeProbeDB
+}
+
+func (tx *wipeProbeTx) Commit() error {
+	err := tx.WriteTx.Commit()
+	dropped, afterWipe := tx.db.takeDropped()
+	if err == nil && len(dropped) > 0 && afterWipe != nil {
+		afterWipe(dropped)
+	}
+	return err
+}
+
+func (tx *wipeProbeTx) Rollback() error {
+	tx.db.takeDropped()
+	return tx.WriteTx.Rollback()
+}
+
+// defRebuild is a device with the changes of a type holding one synced
+// property, and of an object of that type carrying a value for it.
+type defRebuild struct {
+	t                *testing.T
+	d                *ucDev
+	obj              string
+	typ, def, create ucStep
+}
+
+func newDefRebuild(t *testing.T) *defRebuild {
+	f := &defRebuild{t: t, d: newUCDev(t, "d", nil), obj: ucObjs[0]}
+	f.typ = defRebuildStep(ucTypeId, "type", 1, ucTypeRow(ucTypeId))
+	f.def = defRebuildStep(ucTypeId, "def", 2, ucPropDef(ucPropS, "ps", ""))
+	f.create = f.createOf(f.obj)
+	return f
+}
+
+func defRebuildStep(tree, id string, seq int64, ch crdt.Change) ucStep {
+	ch.ChangeId, ch.Timestamp = tree+"/"+id, 1_700_000_000+seq
+	return ucStep{tree: tree, label: id, ch: ch}
+}
+
+// createOf is the change creating obj with the type's property set to "t".
+func (f *defRebuild) createOf(obj string) ucStep {
+	a := &anyenc.Arena{}
+	return defRebuildStep(obj, "create", 3, ucRow(obj, ucPair(ucTypeId, f.def.ch.ChangeId), true, crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a,
+		anytype.TypeId+"."+anytype.FieldType, a.NewString(ucTypeId), ucTypeId+"."+ucPropS, a.NewString("t"))}))
+}
+
+func (f *defRebuild) value(obj string) string {
+	return f.d.rawRow(obj).GetString(ucTypeId, ucPropS)
+}
+
+// probe puts a wipe probe over the database of a store that has not
+// started any work yet.
+func (f *defRebuild) probe() *wipeProbeDB {
+	p := &wipeProbeDB{DB: f.d.st.db}
+	f.d.st.db = p
+	return p
+}
+
+// typeWiped reports the wipe of the type's collections among dropped.
+func typeWiped(dropped []string) bool {
+	return slices.Contains(dropped, ucTypeId+"_"+typetype.ShortIdsDataset)
+}
+
+func (f *defRebuild) markStale(ids ...string) {
+	require.NoError(f.t, crdt.MarkSnapshotRowsStale(f.d.ctx, f.d.db, ucSpaceId, ids))
+}
+
+// listed returns the definition rebuilds the space row holds in flight.
+func (f *defRebuild) listed() []string {
+	meta, err := f.d.db.Collection(f.d.ctx, crdt.MetaCollectionName)
+	require.NoError(f.t, err)
+	ids, err := crdt.LoadRebuildingDefinitions(f.d.ctx, meta, ucSpaceId)
+	require.NoError(f.t, err)
+	return ids
+}
+
+// checkFrozenView checks that readers of the type see the definitions it
+// held before the wipe. It never stops the test: it runs inside a load.
+func (f *defRebuild) checkFrozenView() {
+	f.t.Helper()
+	reg := f.d.st.reg
+	assert.True(f.t, reg.IsFrozen(ucTypeId))
+	props, ok := reg.PropsOf(ucTypeId)
+	assert.True(f.t, ok)
+	assert.Len(f.t, props, 1)
+	known, err := reg.KnownShortId(f.d.ctx, ucTypeId, crdt.DeriveRecordId(f.def.ch.ChangeId))
+	assert.NoError(f.t, err)
+	assert.True(f.t, known)
+	latest, err := reg.LatestShortId(f.d.ctx, ucTypeId)
+	assert.NoError(f.t, err)
+	assert.Equal(f.t, crdt.DeriveRecordId(f.def.ch.ChangeId), latest)
+}
+
+// A stale type rebuilds on its load. What reaches an object of that type
+// while the type's collections are wiped keeps the object's value: a change
+// arriving, or the object's own rebuild.
+func TestDefinitionRebuild_ObjectKeepsItsValueAcrossTheWipe(t *testing.T) {
+	for name, rebuildObject := range map[string]bool{"inbound change": false, "rebuild of the object": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newDefRebuild(t)
+			d := f.d
+			d.deliver(f.typ)
+			d.deliver(f.def)
+			stale := []string{ucTypeId}
+			if rebuildObject {
+				d.deliver(f.create)
+				stale = append(stale, f.obj)
+			}
+			d.restart()
+			f.markStale(stale...)
+			fired := false
+			f.probe().onWipe(func(dropped []string) {
+				if fired || !typeWiped(dropped) {
+					return
+				}
+				fired = true
+				f.checkFrozenView()
+				if rebuildObject {
+					d.get(f.obj)
+				} else {
+					d.deliver(f.create)
+				}
+				assert.Empty(t, countDetached(t, d.ctx, d.st), "nothing parks for a rebuilding type")
+				assert.Equal(t, "t", f.value(f.obj))
+			})
+			d.get(ucTypeId)
+			require.True(t, fired)
+			assert.False(t, d.st.reg.IsFrozen(ucTypeId))
+			assert.Empty(t, f.listed())
+			d.drain()
+			assert.Equal(t, "t", f.value(f.obj))
+			assert.Empty(t, d.rejKeys(f.obj))
+
+			d.restart()
+			d.get(f.obj)
+			assert.Equal(t, "t", f.value(f.obj))
+		})
+	}
+}
+
+// A change that arrives right before the wipe applies against the type's
+// collections.
+func TestDefinitionRebuild_ChangeArrivingBeforeTheWipeApplies(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	d.restart()
+	f.markStale(ucTypeId)
+	fired := false
+	f.probe().onOpen(func(name string) {
+		if fired || name != ucTypeId+"_"+typetype.DatasetPropertyDefs || !d.st.gaps.Has(ucTypeId) {
+			return
+		}
+		fired = true
+		d.deliver(f.create)
+	})
+	d.get(ucTypeId)
+	require.True(t, fired)
+	d.drain()
+	assert.Equal(t, "t", f.value(f.obj))
+}
+
+// An upgrade makes every row stale: a sweep loads the types and then the
+// objects while a user opens the objects in another order.
+func TestDefinitionRebuild_SweepMeetsUserOpens(t *testing.T) {
+	const nTypes, perType, rounds = 20, 10, 4
+	a := &anyenc.Arena{}
+	d := newUCDev(t, "d", nil)
+	var typeIds, objs []string
+	objType := map[string]string{}
+	for i := range nTypes {
+		tid := fmt.Sprintf("swT%02d", i)
+		tr, df := ucTypeRow(tid), ucPropDef(ucPropS, "ps", "")
+		tr.ChangeId, tr.Timestamp = tid+"/type", 1_700_000_001
+		df.ChangeId, df.Timestamp = tid+"/def", 1_700_000_002
+		d.deliver(ucStep{tree: tid, ch: tr})
+		d.deliver(ucStep{tree: tid, ch: df})
+		typeIds = append(typeIds, tid)
+		for k := range perType {
+			o := fmt.Sprintf("swO%02d_%02d", i, k)
+			c := ucRow(o, ucPair(tid, df.ChangeId), true, crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a,
+				anytype.TypeId+"."+anytype.FieldType, a.NewString(tid), tid+"."+ucPropS, a.NewString("t"))})
+			c.ChangeId, c.Timestamp = o+"/create", 1_700_000_003
+			d.deliver(ucStep{tree: o, ch: c})
+			require.Equal(t, "t", d.rawRow(o).GetString(tid, ucPropS))
+			objs = append(objs, o)
+			objType[o] = tid
+		}
+	}
+	for r := range rounds {
+		d.restart()
+		require.NoError(t, crdt.MarkSnapshotRowsStale(d.ctx, d.db, ucSpaceId, slices.Concat(typeIds, objs)))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for _, id := range slices.Concat(typeIds, objs) {
+				_, _ = d.st.Get(d.ctx, id)
+			}
+		}()
+		order := slices.Clone(objs)
+		rand.New(rand.NewSource(int64(r))).Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+		for _, id := range order {
+			d.get(id)
+		}
+		<-done
+		d.drain()
+		lost := 0
+		for _, o := range objs {
+			if d.rawRow(o).GetString(objType[o], ucPropS) != "t" {
+				lost++
+			}
+		}
+		assert.Zerof(t, lost, "round %d: objects that lost the value", r)
+	}
+}
+
+// A local write is validated against the type's properties and stamped
+// with its latest shortId: at no moment of a rebuild does the registry know
+// the properties without a shortId.
+func TestDefinitionRebuild_PropertiesAreNeverKnownWithoutAShortId(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	p := f.probe()
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	var seen, bad atomic.Int32
+	p.onOpen(func(name string) {
+		if !d.st.gaps.Has(ucTypeId) || !strings.HasPrefix(name, ucTypeId+"_") {
+			return
+		}
+		seen.Add(1)
+		_, known := d.st.reg.PropsOf(ucTypeId)
+		short, _ := d.st.reg.LatestShortId(context.Background(), ucTypeId)
+		if known && short == "" {
+			bad.Add(1)
+		}
+	})
+	d.reindex(ucTypeId)
+	require.NotZero(t, seen.Load())
+	assert.Zero(t, bad.Load())
+}
+
+// A drain pass holds a parked create whose definition has landed and waits
+// for the object's tree lock. The type rebuilds meanwhile, and the pass
+// goes on once the type's collections are wiped.
+func TestDefinitionRebuild_DrainPassRunningAcrossTheWipeApplies(t *testing.T) {
+	for name, rebuild := range map[string]bool{"no rebuild": false, "type wiped": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newDefRebuild(t)
+			d := f.d
+			p := f.probe()
+			d.deliver(f.typ)
+			d.deliver(f.create)
+			require.Len(t, countDetached(t, d.ctx, d.st), 1)
+			tree := d.sp.tree(f.obj)
+			tree.Lock()
+			d.deliver(f.def) // wakes the drainer, whose pass stops at the tree lock
+			require.Eventually(t, func() bool {
+				if d.st.drainMu.TryLock() {
+					d.st.drainMu.Unlock()
+					return false
+				}
+				return true
+			}, 10*time.Second, time.Millisecond)
+			require.Len(t, countDetached(t, d.ctx, d.st), 1)
+			if rebuild {
+				fired := false
+				p.onWipe(func(dropped []string) {
+					if fired || !typeWiped(dropped) {
+						return
+					}
+					fired = true
+					f.checkFrozenView()
+					tree.Unlock()
+					assert.Eventually(t, func() bool { return len(countDetached(t, d.ctx, d.st)) == 0 },
+						10*time.Second, 10*time.Millisecond)
+				})
+				d.reindex(ucTypeId)
+				require.True(t, fired)
+			} else {
+				tree.Unlock()
+			}
+			d.drain()
+			assert.Equal(t, "t", f.value(f.obj))
+			assert.Empty(t, countDetached(t, d.ctx, d.st))
+			assert.Empty(t, d.rejKeys(f.obj))
+		})
+	}
+}
+
+// Store.Reindex rewinds a definition twice: once itself and once on the
+// load that rebuilds it. A change arriving after the wipe applies.
+func TestDefinitionRebuild_ForcedReindexServesTheFrozenView(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	p := f.probe()
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	fired := false
+	p.onWipe(func(dropped []string) {
+		if fired || !typeWiped(dropped) {
+			return
+		}
+		fired = true
+		f.checkFrozenView()
+		assert.Equal(t, []string{ucTypeId}, f.listed())
+		d.deliver(f.create)
+		assert.Empty(t, countDetached(t, d.ctx, d.st))
+	})
+	d.reindex(ucTypeId)
+	require.True(t, fired)
+	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
+	assert.Empty(t, f.listed())
+	d.drain()
+	assert.Equal(t, "t", f.value(f.obj))
+	assert.Empty(t, d.rejKeys(f.obj))
+}
+
+// A rebuild that fails after the wipe leaves the type frozen: its readers
+// keep the definitions it held until a later load finishes the rebuild.
+func TestDefinitionRebuild_FailedRebuildStaysFrozenUntilItFinishes(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	d.deliver(f.create)
+	d.restart()
+	f.markStale(ucTypeId)
+	p := f.probe()
+	p.onWipe(func(dropped []string) {
+		if typeWiped(dropped) {
+			p.failWrites(errors.New("disk full"))
+		}
+	})
+	_, err := d.st.Get(d.ctx, ucTypeId)
+	require.ErrorContains(t, err, "disk full")
+	p.failWrites(nil)
+
+	f.checkFrozenView()
+	assert.Equal(t, []string{ucTypeId}, f.listed())
+	other := f.createOf(ucObjs[1])
+	d.deliver(other)
+	assert.Equal(t, "t", f.value(ucObjs[1]))
+	assert.Empty(t, countDetached(t, d.ctx, d.st))
+
+	d.get(ucTypeId)
+	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
+	assert.Empty(t, f.listed())
+	props, ok := d.st.reg.PropsOf(ucTypeId)
+	require.True(t, ok)
+	assert.Len(t, props, 1)
+	assert.Equal(t, "t", f.value(f.obj))
+}
+
+// A rebuild cut by a restart after the wipe has no frozen view. The next
+// open holds the index worker off the type, orders it first in the sweep,
+// and finishes it before anything else loads.
+func TestDefinitionRebuild_ResumesAfterARestart(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	d.deliver(f.create)
+	d.restart()
+	f.markStale(ucTypeId)
+	p := f.probe()
+	p.onWipe(func(dropped []string) {
+		if typeWiped(dropped) {
+			p.failWrites(errors.New("power cut"))
+		}
+	})
+	_, err := d.st.Get(d.ctx, ucTypeId)
+	require.Error(t, err)
+
+	d.restart()
+	require.Equal(t, []string{ucTypeId}, f.listed())
+	assert.True(t, d.st.definitionRebuilding(ucTypeId))
+	assert.True(t, d.st.indexSyncHeld(ucTypeId))
+	assert.Equal(t, []string{ucTypeId, f.obj}, d.st.orderDefinitionsFirst(d.ctx, []string{f.obj, ucTypeId}))
+
+	d.st.ResumePendingDefinitions(d.ctx)
+	assert.Empty(t, f.listed())
+	assert.False(t, d.st.definitionRebuilding(ucTypeId))
+	assert.False(t, d.st.indexSyncHeld(ucTypeId))
+	props, ok := d.st.reg.PropsOf(ucTypeId)
+	require.True(t, ok)
+	assert.Len(t, props, 1)
+
+	d.deliver(f.createOf(ucObjs[1]))
+	assert.Equal(t, "t", f.value(ucObjs[1]))
+	assert.Equal(t, "t", f.value(f.obj))
+	assert.Empty(t, countDetached(t, d.ctx, d.st))
+}
+
+// What the next open does with a listed rebuild that needs no replay, and
+// with one it cannot finish.
+func TestResumePendingDefinitions(t *testing.T) {
+	list := func(t *testing.T, f *defRebuild, id string) {
+		t.Helper()
+		meta, err := f.d.db.Collection(f.d.ctx, crdt.MetaCollectionName)
+		require.NoError(t, err)
+		require.NoError(t, crdt.AddRebuildingDefinition(f.d.ctx, meta, ucSpaceId, id))
+	}
+
+	t.Run("finished by another run", func(t *testing.T) {
+		f := newDefRebuild(t)
+		d := f.d
+		d.deliver(f.typ)
+		d.deliver(f.def)
+		list(t, f, ucTypeId)
+		d.restart()
+		require.True(t, d.st.indexSyncHeld(ucTypeId))
+		d.st.ResumePendingDefinitions(d.ctx)
+		assert.Empty(t, f.listed())
+		assert.False(t, d.st.definitionRebuilding(ucTypeId))
+		assert.False(t, d.st.indexSyncHeld(ucTypeId))
+	})
+
+	t.Run("deleted object", func(t *testing.T) {
+		f := newDefRebuild(t)
+		d := f.d
+		d.deliver(f.typ)
+		list(t, f, ucTypeId)
+		d.sp.mu.Lock()
+		d.sp.deleted[ucTypeId] = true
+		d.sp.mu.Unlock()
+		d.restart()
+		d.st.ResumePendingDefinitions(d.ctx)
+		assert.Empty(t, f.listed())
+		assert.False(t, d.st.indexSyncHeld(ucTypeId))
+	})
+
+	t.Run("load fails", func(t *testing.T) {
+		f := newDefRebuild(t)
+		d := f.d
+		d.deliver(f.typ)
+		list(t, f, "absentTree")
+		d.restart()
+		d.st.ResumePendingDefinitions(d.ctx)
+		assert.Equal(t, []string{"absentTree"}, f.listed())
+		assert.True(t, d.st.definitionRebuilding("absentTree"))
+		assert.True(t, d.st.indexSyncHeld("absentTree"))
+		assert.Equal(t, []string{"absentTree", f.obj},
+			d.st.orderDefinitionsFirst(d.ctx, []string{f.obj, "absentTree"}))
+	})
+
+	t.Run("purged object", func(t *testing.T) {
+		f := newDefRebuild(t)
+		d := f.d
+		d.deliver(f.typ)
+		d.deliver(f.def)
+		list(t, f, ucTypeId)
+		d.restart()
+		require.NoError(t, d.st.PurgeObjects(d.ctx, []string{ucTypeId}))
+		assert.Empty(t, f.listed())
+		assert.False(t, d.st.definitionRebuilding(ucTypeId))
+	})
+}
+
+// A purge of a frozen type ends the frozen view before the catalog and the
+// drainer read the type again.
+func TestDefinitionRebuild_PurgeEndsTheFrozenView(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	require.NoError(t, d.st.freezeDefinition(d.ctx, ucTypeId))
+	d.st.setDefinitionRebuilding(ucTypeId)
+	_, err := d.st.purgeAndDrop(d.ctx, ucTypeId)
+	require.NoError(t, err)
+	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
+	_, frozen := d.st.frozenPartsOf(ucTypeId)
+	assert.False(t, frozen)
+	assert.False(t, d.st.definitionRebuilding(ucTypeId))
+	_, known := d.st.reg.PropsOf(ucTypeId)
+	assert.False(t, known)
+}
+
+// An object rebuilt while its type is wiped keeps a local-scope value: the
+// capture resolves the property's scope through the frozen view.
+func TestDefinitionRebuild_ObjectRebuiltDuringTheWipeKeepsLocalValues(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	d.deliver(defRebuildStep(ucTypeId, "defLocal", 4, ucPropDef(ucPropL, "pl", "local")))
+	d.deliver(f.create)
+	d.localSet(f.obj, ucTypeId, ucPropL, "mine")
+	require.Equal(t, "mine", d.rawRow(f.obj).GetString(ucTypeId, ucPropL))
+	d.restart()
+	f.markStale(ucTypeId, f.obj)
+	fired := false
+	f.probe().onWipe(func(dropped []string) {
+		if fired || !typeWiped(dropped) {
+			return
+		}
+		fired = true
+		d.get(f.obj)
+	})
+	d.get(ucTypeId)
+	require.True(t, fired)
+	assert.Equal(t, "mine", d.rawRow(f.obj).GetString(ucTypeId, ucPropL))
+	assert.Equal(t, "t", f.value(f.obj))
+}
+
+// A type's own row holds a value of a property the type defines. Its
+// rebuild validates the value against the definitions it replays, so the
+// value lands without parking.
+func TestDefinitionRebuild_TypeKeepsItsOwnPropertyValue(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	a := &anyenc.Arena{}
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	d.deliver(defRebuildStep(ucTypeId, "self", 4, ucRow(ucTypeId, ucPair(ucTypeId, f.def.ch.ChangeId), false,
+		crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, ucTypeId+"."+ucPropS, a.NewString("own"))})))
+	require.Equal(t, "own", f.value(ucTypeId))
+	d.restart()
+	f.markStale(ucTypeId)
+	wiped := false
+	f.probe().onWipe(func(dropped []string) {
+		if typeWiped(dropped) {
+			wiped = true
+			f.checkFrozenView()
+			// The rebuilding type reads its own collections, wiped now.
+			_, ok := d.st.reg.Own(ucTypeId).PropsOf(ucTypeId)
+			assert.False(t, ok)
+		}
+	})
+	d.get(ucTypeId)
+	require.True(t, wiped)
+	assert.Equal(t, "own", f.value(ucTypeId))
+	assert.Empty(t, countDetached(t, d.ctx, d.st))
+	assert.Empty(t, d.rejKeys(ucTypeId))
+}
+
+// A frozen type keeps its compiled datasets: other objects go on applying
+// to them, while the type's changes to its own datasets are held against
+// the definitions its rebuild has replayed.
+func TestDefinitionRebuild_FrozenTypeKeepsItsDatasets(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "defs.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
+	store := NewStore(StoreConfig{DB: db, SpaceId: "spaceA"})
+	t.Cleanup(func() { _ = store.Close() })
+	notes := types.CollectionName(catTypeId, "notes")
+
+	gateOf := func(objectId string) object.ApplyGate {
+		regs, _, err := store.buildRegsFor(objectId)
+		require.NoError(t, err)
+		ctrl, err := crdt.NewController(ctx, objectId, db, regs...)
+		require.NoError(t, err)
+		return store.gateFor(objectId, ctrl)
+	}
+	parks := func(gate object.ApplyGate, objectId string) bool {
+		ch := gateChange("notes-v1")
+		ch.ObjectId, ch.Dataset = objectId, notes
+		verdict, err := gate(ctx, ch, []byte("payload"))
+		require.NoError(t, err)
+		return verdict.Park
+	}
+	own, other := gateOf(catTypeId), gateOf("obj-X")
+	require.False(t, parks(own, catTypeId))
+
+	require.NoError(t, store.freezeDefinition(ctx, catTypeId))
+	assert.True(t, parks(own, catTypeId), "the rebuild has replayed no definition yet")
+	assert.False(t, parks(other, "obj-X"), "another object applies against the kept definitions")
+	store.refreshType(ctx, catTypeId)
+	assert.False(t, parks(own, catTypeId), "the replayed definitions are those the controller was built with")
+
+	// The rebuild has wiped the definitions; the replay has not landed them.
+	require.NoError(t, store.dropCollectionByName(ctx, catTypeId+"_"+typetype.DatasetDefs))
+	store.refreshType(ctx, catTypeId)
+	assert.True(t, parks(own, catTypeId))
+	assert.False(t, parks(other, "obj-X"))
+	_, known := store.RuntimeDataset(notes)
+	assert.True(t, known, "the catalog keeps a frozen type")
+	defs, err := store.DatasetDefs(ctx, catTypeId)
+	require.NoError(t, err)
+	assert.Len(t, defs, 1)
+	parts, err := store.TypeParts(ctx, catTypeId)
+	require.NoError(t, err)
+	require.NotNil(t, parts)
+	assert.Len(t, parts.Datasets, 1)
+
+	store.setDefinitionRebuilding(catTypeId)
+	store.finishDefinitionRebuild(ctx, catTypeId)
+	assert.False(t, store.reg.IsFrozen(catTypeId))
+	_, known = store.RuntimeDataset(notes)
+	assert.False(t, known, "the catalog follows the collections once the rebuild ends")
+	defs, err = store.DatasetDefs(ctx, catTypeId)
+	require.NoError(t, err)
+	assert.Empty(t, defs)
+}
+
+// A collection cut mid-rebuild has no row at the next open. It keeps the
+// parent its members were finalized with, so they are not rewritten.
+func TestDefinitionRebuild_CutCollectionKeepsItsParentAtTheNextOpen(t *testing.T) {
+	const parent, coll, member = "cpParent", "cpChild", "cpMember"
+	d := newUCDev(t, "d", nil)
+	d.deliver(ucStep{tree: parent, ch: cpCollectionCreateChange(parent, "")})
+	d.deliver(ucStep{tree: coll, ch: cpCollectionCreateChange(coll, parent)})
+	d.deliver(ucStep{tree: member, ch: cpMemberCreateChange(member, coll)})
+	memberOf := func() []string {
+		got := cpRowStrings(d.rawRow(member), anytype.TypeId, anytype.FieldCollections)
+		slices.Sort(got)
+		return got
+	}
+	require.Equal(t, []string{coll, parent}, memberOf())
+
+	// The rebuild stops after its wipe.
+	obj, err := d.st.Get(d.ctx, coll)
+	require.NoError(t, err)
+	def, err := d.st.rewindForReindex(d.ctx, obj.Controller(), nil)
+	require.NoError(t, err)
+	require.True(t, def.listed)
+	_, err = d.st.wipeForReindex(d.ctx, coll, obj.Controller())
+	require.NoError(t, err)
+	require.Nil(t, d.rawRow(coll))
+
+	d.restart()
+	assert.Equal(t, parent, d.st.CollectionParent(coll))
+	assert.Equal(t, []string{coll, parent}, memberOf())
+
+	d.st.ResumePendingDefinitions(d.ctx)
+	require.NotNil(t, d.rawRow(coll))
+	assert.Equal(t, parent, d.st.CollectionParent(coll))
+	assert.Equal(t, []string{coll, parent}, memberOf())
+	assert.False(t, d.st.definitionRebuilding(coll))
+}
+
+// setSweepRetry shortens the sweep's retry delays for a test.
+func setSweepRetry(t *testing.T, base, limit time.Duration) {
+	oldBase, oldMax := reindexSweepRetryBase, reindexSweepRetryMax
+	reindexSweepRetryBase, reindexSweepRetryMax = base, limit
+	t.Cleanup(func() { reindexSweepRetryBase, reindexSweepRetryMax = oldBase, oldMax })
+}
+
+// realType writes a type object with one property definition through a
+// real space and returns its id.
+func realType(t *testing.T, env *loadEnv) string {
+	t.Helper()
+	s := env.openTypes(t, "sdk", nil)
+	obj, err := s.st.Create(env.ctx, CreateOpts{ChangeType: ltChangeType})
+	require.NoError(t, err)
+	for _, ch := range []crdt.Change{ucTypeRow(obj.Id()), ucPropDef(ucPropS, "ps", "")} {
+		res, err := obj.LocalWrite(env.ctx, ch)
+		require.NoError(t, err)
+		require.Empty(t, res.Rejections)
+	}
+	props, ok := s.st.reg.PropsOf(obj.Id())
+	require.True(t, ok)
+	require.Len(t, props, 1)
+	s.close()
+	return obj.Id()
+}
+
+// failAfterTypeWipe makes every write fail once typeId's collections are
+// wiped.
+func failAfterTypeWipe(s *loadSession, typeId string) *wipeProbeDB {
+	p := &wipeProbeDB{DB: s.st.db}
+	p.onWipe(func(dropped []string) {
+		if slices.Contains(dropped, typeId+"_"+typetype.ShortIdsDataset) {
+			p.failWrites(errors.New("disk full"))
+		}
+	})
+	s.st.db = p
+	return p
+}
+
+func listedRebuilds(t *testing.T, s *loadSession) []string {
+	t.Helper()
+	meta, err := s.db.Collection(s.env.ctx, crdt.MetaCollectionName)
+	require.NoError(t, err)
+	ids, err := crdt.LoadRebuildingDefinitions(s.env.ctx, meta, s.env.spaceId)
+	require.NoError(t, err)
+	return ids
+}
+
+// The sweep runs a failed rebuild again, with a growing delay, until it
+// finishes: a type does not stay frozen for want of a load.
+func TestDefinitionRebuild_SweepRetriesAFailedRebuild(t *testing.T) {
+	setSweepRetry(t, 10*time.Millisecond, 40*time.Millisecond)
+	env := newLoadEnv(t, "d")
+	typeId := realType(t, env)
+
+	s := env.openTypes(t, "sdk", nil)
+	require.NoError(t, crdt.MarkSnapshotRowsStale(env.ctx, s.db, env.spaceId, []string{typeId}))
+	p := failAfterTypeWipe(s, typeId)
+	_, err := s.st.Get(env.ctx, typeId)
+	require.ErrorContains(t, err, "disk full")
+	require.True(t, s.st.reg.IsFrozen(typeId))
+	require.Equal(t, []string{typeId}, listedRebuilds(t, s))
+
+	failures := func() int {
+		s.st.sweepMu.Lock()
+		defer s.st.sweepMu.Unlock()
+		if r := s.st.sweepRetries[typeId]; r != nil {
+			return r.failures
+		}
+		return 0
+	}
+	require.Eventually(t, func() bool { return failures() >= 3 }, 10*time.Second, 5*time.Millisecond,
+		"the sweep retries while the rebuild fails")
+	props, ok := s.st.reg.PropsOf(typeId)
+	assert.True(t, ok, "readers keep the frozen view meanwhile")
+	assert.Len(t, props, 1)
+
+	p.failWrites(nil)
+	require.Eventually(t, func() bool { return !s.st.reg.IsFrozen(typeId) }, 10*time.Second, 5*time.Millisecond)
+	assert.Empty(t, listedRebuilds(t, s))
+	props, ok = s.st.reg.PropsOf(typeId)
+	assert.True(t, ok)
+	assert.Len(t, props, 1)
+	require.Eventually(t, func() bool { return failures() == 0 }, 10*time.Second, 5*time.Millisecond)
+}
+
+// A store that closes drops its frozen views and pending retries; the next
+// open finishes the rebuild through a real load.
+func TestDefinitionRebuild_NextOpenFinishesACutRebuild(t *testing.T) {
+	setSweepRetry(t, time.Hour, time.Hour)
+	env := newLoadEnv(t, "d")
+	typeId := realType(t, env)
+
+	s := env.openTypes(t, "sdk", nil)
+	require.NoError(t, crdt.MarkSnapshotRowsStale(env.ctx, s.db, env.spaceId, []string{typeId}))
+	failAfterTypeWipe(s, typeId)
+	_, err := s.st.Get(env.ctx, typeId)
+	require.ErrorContains(t, err, "disk full")
+	reg := s.st.reg
+	s.close()
+	assert.False(t, reg.IsFrozen(typeId))
+
+	s = env.openTypes(t, "sdk", nil)
+	require.Equal(t, []string{typeId}, listedRebuilds(t, s))
+	_, known := s.st.reg.PropsOf(typeId)
+	require.False(t, known, "the wiped collections are all the next open has")
+	s.st.ResumePendingDefinitions(env.ctx)
+	assert.Empty(t, listedRebuilds(t, s))
+	props, ok := s.st.reg.PropsOf(typeId)
+	require.True(t, ok)
+	assert.Len(t, props, 1)
+	obj, err := s.st.Get(env.ctx, typeId)
+	require.NoError(t, err)
+	assert.False(t, obj.Controller().ReindexPending())
+}
+
+// failTreeOpens makes the store's tree opens fail with what fail returns,
+// and run when it returns nil.
+func failTreeOpens(s *loadSession, fail func() error) {
+	s.st.cs = failingTreeSpace{Space: s.st.cs, fail: fail}
+}
+
+// A retry that cannot open the tree is retried like one that fails later:
+// the type does not stay frozen.
+func TestDefinitionRebuild_SweepRetriesAFailedTreeOpen(t *testing.T) {
+	setSweepRetry(t, 10*time.Millisecond, 40*time.Millisecond)
+	env := newLoadEnv(t, "d")
+	typeId := realType(t, env)
+
+	s := env.openTypes(t, "sdk", nil)
+	require.NoError(t, crdt.MarkSnapshotRowsStale(env.ctx, s.db, env.spaceId, []string{typeId}))
+	// The first open is the load the wipe fails; the next three are retries.
+	var opens atomic.Int32
+	failTreeOpens(s, func() error {
+		if n := opens.Add(1); n > 1 && n <= 4 {
+			return errors.New("storage busy")
+		}
+		return nil
+	})
+	p := failAfterTypeWipe(s, typeId)
+	_, err := s.st.Get(env.ctx, typeId)
+	require.ErrorContains(t, err, "disk full")
+	require.True(t, s.st.reg.IsFrozen(typeId))
+
+	p.failWrites(nil)
+	require.Eventually(t, func() bool { return !s.st.reg.IsFrozen(typeId) }, 10*time.Second, 5*time.Millisecond)
+	assert.Greater(t, opens.Load(), int32(4), "the tree opens failed first")
+	assert.Empty(t, listedRebuilds(t, s))
+}
+
+// A frozen type whose tree turns out deleted has no rebuild to wait for:
+// the load that finds it so ends the frozen view.
+func TestDefinitionRebuild_DeletedTreeEndsTheFrozenView(t *testing.T) {
+	setSweepRetry(t, time.Hour, time.Hour)
+	env := newLoadEnv(t, "d")
+	typeId := realType(t, env)
+
+	s := env.openTypes(t, "sdk", nil)
+	require.NoError(t, crdt.MarkSnapshotRowsStale(env.ctx, s.db, env.spaceId, []string{typeId}))
+	var deleted atomic.Bool
+	failTreeOpens(s, func() error {
+		if deleted.Load() {
+			return spacestorage.ErrTreeStorageAlreadyDeleted
+		}
+		return nil
+	})
+	failAfterTypeWipe(s, typeId)
+	_, err := s.st.Get(env.ctx, typeId)
+	require.ErrorContains(t, err, "disk full")
+	require.True(t, s.st.reg.IsFrozen(typeId))
+	_, frozen := s.st.frozenPartsOf(typeId)
+	require.True(t, frozen)
+
+	deleted.Store(true)
+	_, err = s.st.Get(env.ctx, typeId)
+	require.ErrorIs(t, err, spacestorage.ErrTreeStorageAlreadyDeleted)
+	assert.False(t, s.st.reg.IsFrozen(typeId))
+	_, frozen = s.st.frozenPartsOf(typeId)
+	assert.False(t, frozen, "the captured parts go with the view")
+}
+
+func datasetDef(id string, kv ...string) crdt.Change {
+	a := &anyenc.Arena{}
+	rec := a.NewObject()
+	for i := 0; i < len(kv); i += 2 {
+		rec.Set(kv[i], a.NewString(kv[i+1]))
+	}
+	return crdt.Change{
+		Dataset: typetype.DatasetDefs, DataVersion: typetype.DatasetDefsHandlerVersion,
+		Records: []crdt.RecordChange{{Id: id, Upsert: true, Ops: []crdt.Op{{Type: crdt.OpSet, Payload: rec}}}},
+	}
+}
+
+func datasetDefStep(id string, seq int64, kv ...string) ucStep {
+	return defRebuildStep(ucTypeId, id, seq, datasetDef(id, kv...))
+}
+
+// deliverNotes creates the type with a records dataset `notes` of its own,
+// holding one string field `title`.
+func (f *defRebuild) deliverNotes() {
+	f.d.deliver(f.typ)
+	f.d.deliver(datasetDefStep("part-notes", 20, "def", "part", "key", "notes"))
+	f.d.deliver(datasetDefStep("head-notes", 21, "def", "dataset", "key", "notes", "part", "part-notes",
+		"module", types.RecordsModule, "idRule", "user"))
+	f.d.deliver(datasetDefStep("field-title", 22, "def", "field", "key", "title", "dataset", "head-notes",
+		"kind", "string", "mutableBy", "any"))
+}
+
+// note is one field of a record in the type's own dataset `notes`.
+type note struct{ rec, field, value string }
+
+// noteStep is a change of the type object setting a field of one of its
+// own notes. The title "first" creates the note.
+func noteStep(id string, seq int64, n note) ucStep {
+	a := &anyenc.Arena{}
+	return defRebuildStep(ucTypeId, id, seq, crdt.Change{
+		Dataset: types.CollectionName(ucTypeId, "notes"), DataVersion: "notes-v1",
+		Records: []crdt.RecordChange{{Id: n.rec, Upsert: n == note{n.rec, "title", "first"},
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{n.field}, Payload: a.NewString(n.value)}}}},
+	})
+}
+
+func (f *defRebuild) noteField(rec, field string) (value string) {
+	d := f.d
+	_, err := d.st.ReadObjectCollection(d.ctx, ucTypeId, types.CollectionName(ucTypeId, "notes"), func(coll anystore.Collection) error {
+		doc, err := coll.FindId(d.ctx, rec)
+		if err == nil {
+			value = doc.Value().GetString(field)
+		}
+		return err
+	})
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return value
+}
+
+// A type hosts records of its own dataset. Its rebuild applies them as it
+// replays them, so an edit arriving before the drainer runs lands.
+func TestDefinitionRebuild_TypeAppliesItsOwnRecordsInline(t *testing.T) {
+	for name, rebuild := range map[string]bool{"no rebuild": false, "rebuild": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newDefRebuild(t)
+			d := f.d
+			f.deliverNotes()
+			d.deliver(noteStep("n0", 30, note{"rec0", "title", "first"}))
+			d.deliver(noteStep("n1", 31, note{"rec1", "title", "first"}))
+			d.drain()
+			require.Equal(t, "first", f.noteField("rec1", "title"))
+			d.restart()
+			if rebuild {
+				f.markStale(ucTypeId)
+			}
+			d.st.drainMu.Lock()
+			d.get(ucTypeId)
+			parked := countDetached(t, d.ctx, d.st)
+			d.deliver(noteStep("edit", 40, note{"rec1", "title", "second"}))
+			d.st.drainMu.Unlock()
+			assert.Empty(t, parked, "the load parks none of the type's own records")
+			d.drain()
+			assert.Equal(t, "first", f.noteField("rec0", "title"))
+			assert.Equal(t, "second", f.noteField("rec1", "title"))
+			assert.Empty(t, d.rejKeys(ucTypeId))
+			d.restart()
+			d.get(ucTypeId)
+			assert.Equal(t, "second", f.noteField("rec1", "title"), "after a restart")
+		})
+	}
+}
+
+// A part that declares no dataset is in no catalog entry. A type that is
+// being rebuilt still answers with it.
+func TestDefinitionRebuild_FrozenTypeKeepsAPartWithoutDatasets(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	d.deliver(f.typ)
+	d.deliver(datasetDefStep("part-view", 20, "def", "part", "key", "view"))
+	parts, err := d.st.TypeParts(d.ctx, ucTypeId)
+	require.NoError(t, err)
+	require.Len(t, parts.Parts, 1)
+
+	require.NoError(t, d.st.freezeDefinition(d.ctx, ucTypeId))
+	require.NoError(t, d.st.dropCollectionByName(d.ctx, ucTypeId+"_"+typetype.DatasetDefs))
+	parts, err = d.st.TypeParts(d.ctx, ucTypeId)
+	require.NoError(t, err)
+	require.NotNil(t, parts)
+	assert.Len(t, parts.Parts, 1)
+
+	d.st.forgetDefinitionRebuild(ucTypeId)
+	parts, err = d.st.TypeParts(d.ctx, ucTypeId)
+	require.NoError(t, err)
+	assert.Nil(t, parts)
+}
+
+// The load that rebuilds a type also brings a new field of its dataset. A
+// record written after the field parks, as it does without a rebuild: the
+// controller was built without the field. The edits that arrive before
+// the drainer runs follow it in order.
+func TestDefinitionRebuild_TypeParksOwnRecordsOfChangedDefinitions(t *testing.T) {
+	for name, rebuild := range map[string]bool{"no rebuild": false, "rebuild": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newDefRebuild(t)
+			d := f.d
+			f.deliverNotes()
+			d.deliver(noteStep("n0", 30, note{"rec0", "title", "first"}))
+			d.drain()
+			require.Equal(t, "first", f.noteField("rec0", "title"))
+			d.restart()
+			if rebuild {
+				f.markStale(ucTypeId)
+			}
+			d.put(datasetDefStep("field-extra", 31, "def", "field", "key", "extra", "dataset", "head-notes",
+				"kind", "string", "mutableBy", "any"))
+			d.put(noteStep("n1", 32, note{"rec1", "title", "first"}))
+			d.put(noteStep("x1", 33, note{"rec1", "extra", "new"}))
+			d.st.drainMu.Lock()
+			d.get(ucTypeId)
+			d.deliver(noteStep("e0", 40, note{"rec0", "title", "second"}))
+			d.deliver(noteStep("e1", 41, note{"rec1", "title", "second"}))
+			d.st.drainMu.Unlock()
+			d.drain()
+			d.drain()
+			assert.Equal(t, "second", f.noteField("rec0", "title"))
+			assert.Equal(t, "second", f.noteField("rec1", "title"))
+			assert.Equal(t, "new", f.noteField("rec1", "extra"))
+			assert.Empty(t, countDetached(t, d.ctx, d.st))
+			assert.Empty(t, d.rejKeys(ucTypeId))
+		})
+	}
+}
+
+// A new definition and the type's own value for it arrive with the load
+// that rebuilds the type. Only the type's own view of the registry knows
+// the definition while the rebuild runs.
+func TestDefinitionRebuild_TypeAppliesItsOwnValueOfANewDefinition(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	a := &anyenc.Arena{}
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	d.restart()
+	f.markStale(ucTypeId)
+	def2 := defRebuildStep(ucTypeId, "def2", 5, ucPropDef(ucPropS2, "ps2", ""))
+	d.put(def2)
+	d.put(defRebuildStep(ucTypeId, "self2", 6, ucRow(ucTypeId, ucPair(ucTypeId, def2.ch.ChangeId), false,
+		crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, ucTypeId+"."+ucPropS2, a.NewString("own"))})))
+	d.st.drainMu.Lock()
+	d.get(ucTypeId)
+	own, parked := d.rawRow(ucTypeId).GetString(ucTypeId, ucPropS2), countDetached(t, d.ctx, d.st)
+	d.st.drainMu.Unlock()
+	assert.Equal(t, "own", own)
+	assert.Empty(t, parked)
+	assert.Empty(t, d.rejKeys(ucTypeId))
+}
+
+// deliverLocalValue creates the type with a synced and a local property,
+// and the object with a value for each.
+func (f *defRebuild) deliverLocalValue() {
+	d := f.d
+	d.deliver(f.typ)
+	d.deliver(f.def)
+	d.deliver(defRebuildStep(ucTypeId, "defLocal", 4, ucPropDef(ucPropL, "pl", "local")))
+	d.deliver(f.create)
+	d.localSet(f.obj, ucTypeId, ucPropL, "mine")
+	require.Equal(f.t, "mine", f.localValue())
+}
+
+func (f *defRebuild) localValue() string {
+	return f.d.rawRow(f.obj).GetString(ucTypeId, ucPropL)
+}
+
+// cutAfterWipe marks the definitions stale, fails the rebuild of each once
+// its collections are wiped, and restarts: the state a process that stops
+// there leaves. The sweep of the new store is off.
+func (f *defRebuild) cutAfterWipe(ids ...string) {
+	d := f.d
+	f.markStale(ids...)
+	d.st.stopSweep()
+	p := f.probe()
+	p.onWipe(func([]string) { p.failWrites(errors.New("power cut")) })
+	for _, id := range ids {
+		_, err := d.st.Get(d.ctx, id)
+		require.Error(f.t, err)
+		p.failWrites(nil)
+	}
+	d.restart()
+	d.st.stopSweep()
+	require.ElementsMatch(f.t, ids, f.listed())
+}
+
+const defRebuildOtherType = "typeUCU"
+
+// otherTypeSteps are the changes creating a second type and its one
+// property, local-scope when local is set.
+func otherTypeSteps(local bool) (typ, def ucStep) {
+	scope := ""
+	if local {
+		scope = "local"
+	}
+	return defRebuildStep(defRebuildOtherType, "type", 10, ucTypeRow(defRebuildOtherType)),
+		defRebuildStep(defRebuildOtherType, "def", 11, ucPropDef("propU", "pu", scope))
+}
+
+// A restart cut the rebuild of a type after its wipe, and nothing has
+// finished it since. An object that rebuilds reads the type's properties to
+// find its local values, so it finishes the type first.
+func TestDefinitionRebuild_ObjectRebuildFinishesACutDefinition(t *testing.T) {
+	t.Run("never resumed", func(t *testing.T) {
+		f := newDefRebuild(t)
+		d := f.d
+		f.deliverLocalValue()
+		d.restart()
+		f.markStale(f.obj)
+		f.cutAfterWipe(ucTypeId)
+		require.False(t, d.st.reg.IsFrozen(ucTypeId))
+		d.get(f.obj)
+		assert.Equal(t, "mine", f.localValue())
+		assert.Empty(t, f.listed())
+	})
+
+	t.Run("the resume failed", func(t *testing.T) {
+		f := newDefRebuild(t)
+		d := f.d
+		f.deliverLocalValue()
+		d.restart()
+		f.markStale(f.obj)
+		f.cutAfterWipe(ucTypeId)
+		p := f.probe()
+		p.failWrites(errors.New("disk full"))
+		d.st.ResumePendingDefinitions(d.ctx)
+		p.failWrites(nil)
+		require.Equal(t, []string{ucTypeId}, f.listed())
+		d.get(f.obj)
+		assert.Equal(t, "mine", f.localValue())
+	})
+
+	t.Run("two definitions", func(t *testing.T) {
+		f := newDefRebuild(t)
+		d := f.d
+		f.deliverLocalValue()
+		typ, def := otherTypeSteps(true)
+		d.deliver(typ)
+		d.deliver(def)
+		d.localSet(f.obj, defRebuildOtherType, "propU", "also mine")
+		d.restart()
+		f.markStale(f.obj)
+		f.cutAfterWipe(ucTypeId, defRebuildOtherType)
+		d.get(f.obj)
+		assert.Equal(t, "mine", f.localValue())
+		assert.Equal(t, "also mine", d.rawRow(f.obj).GetString(defRebuildOtherType, "propU"))
+	})
+
+	t.Run("the definition cannot finish", func(t *testing.T) {
+		f := newDefRebuild(t)
+		d := f.d
+		f.deliverLocalValue()
+		d.restart()
+		f.markStale(f.obj)
+		f.cutAfterWipe(ucTypeId)
+		d.sp.mu.Lock()
+		tree := d.sp.trees[ucTypeId]
+		delete(d.sp.trees, ucTypeId)
+		d.sp.mu.Unlock()
+		_, err := d.st.Get(d.ctx, f.obj)
+		require.ErrorContains(t, err, "definitions of "+ucTypeId)
+		assert.Equal(t, "mine", f.localValue(), "the object is not rebuilt without its definitions")
+
+		d.sp.mu.Lock()
+		d.sp.trees[ucTypeId] = tree
+		d.sp.mu.Unlock()
+		d.get(f.obj)
+		assert.Equal(t, "mine", f.localValue())
+	})
+}
+
+// A previous run stopped while it replayed a wiped type: the collections
+// hold what it had replayed, which is nothing to freeze. A second wipe
+// leaves the type without a frozen view, so objects go on waiting for it.
+func TestDefinitionRebuild_CutDefinitionIsNotFrozen(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	f.deliverLocalValue()
+	d.restart()
+	f.markStale(ucTypeId)
+	d.st.stopSweep()
+	p := f.probe()
+	wiped := false
+	p.onWipe(func(dropped []string) { wiped = wiped || typeWiped(dropped) })
+	p.onWrite(func() {
+		if props, _ := d.st.reg.Own(ucTypeId).PropsOf(ucTypeId); wiped && len(props) > 0 {
+			p.failWrites(errors.New("power cut"))
+		}
+	})
+	_, err := d.st.Get(d.ctx, ucTypeId)
+	require.Error(t, err)
+	d.restart()
+	d.st.stopSweep()
+	props, _ := d.st.reg.PropsOf(ucTypeId)
+	require.NotEmpty(t, props)
+
+	ctrl, err := d.st.newController(d.ctx, ucTypeId)
+	require.NoError(t, err)
+	require.True(t, ctrl.ReindexWiped())
+	_, err = d.st.reindexPrepare(d.ctx, ucTypeId, ctrl, []string{typetype.DatasetPropertyDefs})
+	require.NoError(t, err)
+	require.NoError(t, ctrl.CloseOwnedCollections())
+	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
+
+	d.get(ucTypeId)
+	assert.Empty(t, f.listed())
+	props, _ = d.st.reg.PropsOf(ucTypeId)
+	assert.Len(t, props, 2)
+}
+
+// The boot resume replays a cut type one definition at a time, and a drain
+// pass that runs meanwhile rebuilds an object of that type. The object
+// waits for the type instead of reading its half-replayed properties.
+func TestDefinitionRebuild_ObjectRebuiltDuringTheResumeKeepsLocalValues(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	f.deliverLocalValue()
+	// A change of the object parks on a second type and is ready to drain.
+	typ, def := otherTypeSteps(false)
+	a := &anyenc.Arena{}
+	d.deliver(typ)
+	d.deliver(defRebuildStep(f.obj, "setU", 12, ucRow(f.obj, ucPair(defRebuildOtherType, def.ch.ChangeId), false,
+		crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, defRebuildOtherType+".propU", a.NewString("u"))})))
+	_ = d.st.drainer.Close()
+	d.deliver(def)
+	require.Len(t, countDetached(t, d.ctx, d.st), 1)
+	d.restart()
+	f.markStale(f.obj)
+	f.cutAfterWipe(ucTypeId)
+
+	var fired atomic.Bool
+	drained := make(chan error, 1)
+	p := f.probe()
+	p.onWrite(func() {
+		// One of the type's two properties is back.
+		if props, _ := d.st.reg.PropsOf(ucTypeId); len(props) != 1 || !fired.CompareAndSwap(false, true) {
+			return
+		}
+		done := make(chan error, 1)
+		go func() { done <- d.st.Drain(d.ctx) }()
+		select {
+		case err := <-done:
+			drained <- err
+		// An absence: a drain that does not wait for the type ends within
+		// milliseconds, one that waits cannot end before this hook returns.
+		case <-time.After(50 * time.Millisecond):
+			go func() { drained <- <-done }()
+		}
+	})
+	d.st.ResumePendingDefinitions(d.ctx)
+	require.True(t, fired.Load())
+	require.NoError(t, <-drained)
+	d.get(f.obj)
+	assert.Equal(t, "mine", f.localValue())
+	assert.Equal(t, "u", d.rawRow(f.obj).GetString(defRebuildOtherType, "propU"))
+}
+
+// A change written against two types parks for the one that is missing.
+// By the time that one arrives a restart has cut the rebuild of the other:
+// the change stays parked until both are here.
+func TestDefinitionRebuild_DrainHoldsAChangeOfACutDefinition(t *testing.T) {
+	for name, changes := range map[string]int{"one parked change": 1, "two parked changes": 2} {
+		t.Run(name, func(t *testing.T) {
+			f := newDefRebuild(t)
+			d := f.d
+			a := &anyenc.Arena{}
+			d.deliver(f.typ)
+			d.deliver(f.def)
+			d.deliver(f.create)
+			typ, def := otherTypeSteps(false)
+			dataVersion := types.EncodeDataVersion([]types.DataVersionPair{
+				{TypeId: ucTypeId, ShortId: crdt.DeriveRecordId(f.def.ch.ChangeId)},
+				{TypeId: defRebuildOtherType, ShortId: crdt.DeriveRecordId(def.ch.ChangeId)},
+			})
+			d.deliver(typ)
+			var last string
+			for i := range changes {
+				last = fmt.Sprintf("value %d", i)
+				d.deliver(defRebuildStep(f.obj, fmt.Sprintf("set%d", i), int64(12+i), ucRow(f.obj, dataVersion, false, crdt.Op{Type: crdt.OpSet,
+					Payload: ucMulti(a, defRebuildOtherType+".propU", a.NewString(last), ucTypeId+"."+ucPropS, a.NewString(last))})))
+			}
+			_ = d.st.drainer.Close()
+			d.deliver(def)
+			require.Len(t, countDetached(t, d.ctx, d.st), changes)
+			d.restart()
+			f.cutAfterWipe(ucTypeId)
+
+			_ = d.st.drainer.Close()
+			d.drain()
+			assert.Len(t, countDetached(t, d.ctx, d.st), changes, "the cut type's definitions are not here")
+			d.st.ResumePendingDefinitions(d.ctx)
+			d.drain()
+			assert.Empty(t, countDetached(t, d.ctx, d.st))
+			assert.Equal(t, last, d.rawRow(f.obj).GetString(defRebuildOtherType, "propU"))
+			assert.Equal(t, last, f.value(f.obj))
+			assert.Empty(t, d.rejKeys(f.obj))
+		})
+	}
+}
+
+// cpMemberOf lists the collections member's row is filed in, sorted.
+func cpMemberOf(d *ucDev, member string) []string {
+	got := cpRowStrings(d.rawRow(member), anytype.TypeId, anytype.FieldCollections)
+	slices.Sort(got)
+	return got
+}
+
+// A collection's rebuild replays a new parent and the process stops before
+// the member pass commits. The resumed rebuild finishes the pass.
+func TestDefinitionRebuild_CutMemberPassIsFinishedAtTheNextOpen(t *testing.T) {
+	const first, second, coll, member = "cpFirst", "cpSecond", "cpChild", "cpMember"
+	for name, parent := range map[string]string{"from a parent": first, "from no parent": ""} {
+		t.Run(name, func(t *testing.T) {
+			d := newUCDev(t, "d", nil)
+			f := &defRebuild{t: t, d: d}
+			d.deliver(ucStep{tree: first, ch: cpCollectionCreateChange(first, "")})
+			d.deliver(ucStep{tree: second, ch: cpCollectionCreateChange(second, "")})
+			d.deliver(ucStep{tree: coll, ch: cpCollectionCreateChange(coll, parent)})
+			d.deliver(ucStep{tree: member, ch: cpMemberCreateChange(member, coll)})
+			// A collection without a parent is listed for its definitions.
+			def := ucPropDef(ucPropS, "ps", "")
+			def.ChangeId, def.Timestamp = coll+"/def", 1_700_000_005
+			d.deliver(ucStep{tree: coll, ch: def})
+			before := []string{coll}
+			if parent != "" {
+				before = append(before, parent)
+			}
+			require.Equal(t, before, cpMemberOf(d, member))
+			d.restart()
+			f.markStale(coll)
+			d.put(ucStep{tree: coll, ch: cpSetParentChange(coll, "coll-second", second)})
+			d.st.stopSweep()
+			p := f.probe()
+			p.onOpen(func(string) {
+				if d.st.CollectionParent(coll) == second {
+					p.failWrites(errors.New("power cut"))
+				}
+			})
+			_, err := d.st.Get(d.ctx, coll)
+			require.Error(t, err)
+			require.Equal(t, before, cpMemberOf(d, member))
+
+			d.restart()
+			require.Equal(t, []string{coll}, f.listed())
+			assert.Equal(t, parent, d.st.CollectionParent(coll))
+			assert.Equal(t, before, cpMemberOf(d, member))
+			d.st.ResumePendingDefinitions(d.ctx)
+			assert.Empty(t, f.listed())
+			assert.Equal(t, second, d.st.CollectionParent(coll))
+			assert.Equal(t, []string{coll, second}, cpMemberOf(d, member))
+		})
+	}
+}
+
+// A collection moved from one parent to another, and its rebuild is cut
+// after it replayed the first: the row names the first parent, the members
+// hold the second. The next open leaves the members as they are, and so
+// does the resumed rebuild.
+func TestDefinitionRebuild_CutCollectionKeepsTheParentOfItsMembers(t *testing.T) {
+	const first, second, coll, member = "cpFirst", "cpSecond", "cpChild", "cpMember"
+	d := newUCDev(t, "d", nil)
+	f := &defRebuild{t: t, d: d}
+	d.deliver(ucStep{tree: first, ch: cpCollectionCreateChange(first, "")})
+	d.deliver(ucStep{tree: second, ch: cpCollectionCreateChange(second, "")})
+	d.deliver(ucStep{tree: coll, ch: cpCollectionCreateChange(coll, first)})
+	d.deliver(ucStep{tree: member, ch: cpMemberCreateChange(member, coll)})
+	// A property definition ends the replay's write transaction.
+	def := ucPropDef(ucPropS, "ps", "")
+	def.ChangeId, def.Timestamp = coll+"/def", 1_700_000_005
+	d.deliver(ucStep{tree: coll, ch: def})
+	d.deliver(ucStep{tree: coll, ch: cpSetParentChange(coll, "coll-second", second)})
+	require.Equal(t, []string{coll, second}, cpMemberOf(d, member))
+	written := func() int { return d.rawRow(member).GetInt(crdt.ApplySeqField) }
+	seq := written()
+	d.restart()
+	f.markStale(coll)
+	d.st.stopSweep()
+	p := f.probe()
+	p.onWrite(func() {
+		if row := d.rawRow(coll); row != nil && row.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp) == first {
+			p.failWrites(errors.New("power cut"))
+		}
+	})
+	_, err := d.st.Get(d.ctx, coll)
+	require.Error(t, err)
+
+	d.restart()
+	d.st.stopSweep()
+	require.Equal(t, []string{coll}, f.listed())
+	assert.Equal(t, second, d.st.CollectionParent(coll))
+	assert.Equal(t, []string{coll, second}, cpMemberOf(d, member))
+	d.get(coll)
+	assert.Empty(t, f.listed())
+	assert.Equal(t, second, d.st.CollectionParent(coll))
+	assert.Equal(t, []string{coll, second}, cpMemberOf(d, member))
+	assert.Equal(t, seq, written(), "no pass rewrites the member")
+}
+
+// The space row lists a collection whose rebuild another run finished.
+// The resume unlists it and gives it the parent its row names, whatever
+// parent its members were last finalized with.
+func TestDefinitionRebuild_CollectionFinishedElsewhereTakesItsRowParent(t *testing.T) {
+	const first, second, coll, member = "cpFirst", "cpSecond", "cpChild", "cpMember"
+	for name, acked := range map[string]string{"acked with the row's parent": second, "acked with an older parent": first, "not acked": ""} {
+		t.Run(name, func(t *testing.T) {
+			d := newUCDev(t, "d", nil)
+			f := &defRebuild{t: t, d: d}
+			d.deliver(ucStep{tree: first, ch: cpCollectionCreateChange(first, "")})
+			d.deliver(ucStep{tree: second, ch: cpCollectionCreateChange(second, "")})
+			d.deliver(ucStep{tree: coll, ch: cpCollectionCreateChange(coll, second)})
+			d.deliver(ucStep{tree: member, ch: cpMemberCreateChange(member, coll)})
+			require.Equal(t, []string{coll, second}, cpMemberOf(d, member))
+			meta, err := d.db.Collection(d.ctx, crdt.MetaCollectionName)
+			require.NoError(t, err)
+			_, err = crdt.AckCollectionParent(d.ctx, meta, crdt.CollectionParentAck{SpaceId: ucSpaceId, CollectionId: coll, ParentId: acked})
+			require.NoError(t, err)
+			require.NoError(t, crdt.AddRebuildingDefinition(d.ctx, meta, ucSpaceId, coll))
+
+			d.restart()
+			d.st.ResumePendingDefinitions(d.ctx)
+			assert.Empty(t, f.listed())
+			assert.Equal(t, second, d.st.CollectionParent(coll))
+			assert.Equal(t, []string{coll, second}, cpMemberOf(d, member))
+			d.deliver(ucStep{tree: "cpLate", ch: cpMemberCreateChange("cpLate", coll)})
+			assert.Equal(t, []string{coll, second}, cpMemberOf(d, "cpLate"), "a member filed after the resume")
+
+			d.restart()
+			assert.Equal(t, second, d.st.CollectionParent(coll))
+			assert.Equal(t, []string{coll, second}, cpMemberOf(d, member))
+		})
+	}
+}
+
+// The caller that loads a stale type leaves while the finished rebuild
+// compiles the type's datasets. No later load compiles them again, so the
+// refresh does not stop with the caller.
+func TestDefinitionRebuild_CatalogRefreshOutlivesTheCaller(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	f.deliverNotes()
+	d.restart()
+	notes, tasks := types.CollectionName(ucTypeId, "notes"), types.CollectionName(ucTypeId, "tasks")
+	require.True(t, d.st.DatasetRegistered(notes))
+	// Another dataset of the type arrives with the load that rebuilds it.
+	f.markStale(ucTypeId)
+	d.put(datasetDefStep("part-tasks", 23, "def", "part", "key", "tasks"))
+	d.put(datasetDefStep("head-tasks", 24, "def", "dataset", "key", "tasks", "part", "part-tasks",
+		"module", types.RecordsModule, "idRule", "user"))
+	d.put(datasetDefStep("field-done", 25, "def", "field", "key", "done", "dataset", "head-tasks",
+		"kind", "string", "mutableBy", "any"))
+	ctx, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	var left atomic.Bool
+	f.probe().onOpen(func(name string) {
+		if name == ucTypeId+"_"+typetype.DatasetDefs && cpCalledFrom("finishDefinitionRebuild") && left.CompareAndSwap(false, true) {
+			cancel()
+		}
+	})
+	_, _ = d.st.Get(ctx, ucTypeId)
+	require.True(t, left.Load())
+	d.get(ucTypeId)
+	assert.Empty(t, f.listed())
+	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
+	assert.True(t, d.st.DatasetRegistered(notes))
+	assert.True(t, d.st.DatasetRegistered(tasks), "the dataset the rebuild replayed is registered")
+}
+
+// The space's index object feeds the catalog its bundle rows. Its rebuild
+// is listed like a type's, so the next open finishes a cut one first.
+func TestDefinitionRebuild_ListsTheSpaceIndexObject(t *testing.T) {
+	const index = "ucIndex"
+	f := newDefRebuild(t)
+	d := f.d
+	a := &anyenc.Arena{}
+	d.deliver(defRebuildStep(index, "create", 1, ucRow(index, "", true,
+		crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, anytype.TypeId+"."+anytype.FieldType, a.NewString("index"))})))
+	d.restart()
+	d.st.bundleIndexId = index
+	f.cutAfterWipe(index)
+	require.Nil(t, d.rawRow(index))
+
+	d.st.ResumePendingDefinitions(d.ctx)
+	assert.Empty(t, f.listed())
+	assert.NotNil(t, d.rawRow(index))
+}
+
+// A type whose rebuild fails after its replay stays listed, and the index
+// worker stays off its datasets until a later load finishes the rebuild.
+func TestDefinitionRebuild_FailedRebuildKeepsTheIndexWorkerOff(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	f.deliverNotes()
+	d.restart()
+	f.markStale(ucTypeId)
+	d.st.stopSweep()
+	p := f.probe()
+	p.onOpen(func(string) {
+		if cpCalledFrom("reindexFinish") {
+			p.failWrites(errors.New("disk full"))
+		}
+	})
+	_, err := d.st.Get(d.ctx, ucTypeId)
+	require.ErrorContains(t, err, "disk full")
+	require.Equal(t, []string{ucTypeId}, f.listed())
+	assert.True(t, d.st.indexSyncHeld(ucTypeId))
+
+	p.onOpen(nil)
+	p.failWrites(nil)
+	d.get(ucTypeId)
+	assert.Empty(t, f.listed())
+	assert.False(t, d.st.indexSyncHeld(ucTypeId))
+}
+
+// keyedNotes is a module whose changes are all unread under one key, so a
+// dataset of it holds one unread entry: its latest change's.
+func keyedNotes() handler.Module {
+	return handler.Module{
+		Name: "keyednotes", DataVersion: "notes-v1",
+		New: func(handler.ModuleInstance) handler.Dataset {
+			return handler.Dataset{
+				Schema: handler.Schema{Dynamic: true},
+				ReadTracking: &handler.ReadTracking{
+					Seed: handler.ReadSeedAtFirstSight,
+					Classify: func(*crdt.ChangeCtx, *crdt.RecordChange) crdt.ReadClassification {
+						return crdt.ReadClassification{Track: true, TrackSelfAuthored: true, Tags: []string{"note"}, Key: "latest"}
+					},
+				},
+			}
+		},
+	}
+}
+
+// A type hosts a read-tracked dataset of its own. Its rebuild applies the
+// dataset's changes as it replays them, where they are not classified
+// again: the unread entry stays where it is in the unread feed.
+func TestDefinitionRebuild_TypeKeepsTheUnreadEntryOfItsOwnDataset(t *testing.T) {
+	env := newLoadEnv(t, "d")
+	env.modules = []handler.Module{keyedNotes()}
+	w := env.openTypes(t, "writer", nil)
+	obj, err := w.st.Create(env.ctx, CreateOpts{ChangeType: ltChangeType})
+	require.NoError(t, err)
+	typeId := obj.Id()
+	dataset := types.CollectionName(typeId, "notes")
+	write := func(ch crdt.Change) string {
+		t.Helper()
+		res, err := w.get(typeId).LocalWrite(env.ctx, ch)
+		require.NoError(t, err)
+		require.Empty(t, res.Rejections)
+		return res.ChangeId
+	}
+	write(ucTypeRow(typeId))
+	write(datasetDef("part-notes", "def", "part", "key", "notes"))
+	write(datasetDef("head-notes", "def", "dataset", "key", "notes", "part", "part-notes", "module", "keyednotes"))
+	w.close()
+	r := env.openTypes(t, "reader", nil)
+	r.get(typeId)
+	r.close()
+	// A store opened now builds the type's controller with the dataset.
+	w = env.openTypes(t, "writer", nil)
+	note := func(title string) crdt.Change {
+		a := &anyenc.Arena{}
+		return crdt.Change{Dataset: dataset, DataVersion: "notes-v1", Records: []crdt.RecordChange{{Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"title"}, Payload: a.NewString(title)}}}}}
+	}
+	write(note("first"))
+	latest := write(note("second"))
+	w.close()
+
+	unread := func(s *loadSession) (entries []readstate.Entry, stateSeq uint64) {
+		t.Helper()
+		s.get(typeId)
+		require.NoError(t, s.st.Drain(env.ctx))
+		entries, stateSeq, err := s.st.ReadState().UnreadEntries(env.ctx, typeId)
+		require.NoError(t, err)
+		return entries, stateSeq
+	}
+	r = env.openTypes(t, "reader", nil)
+	before, seq := unread(r)
+	require.Len(t, before, 1)
+	require.Equal(t, latest, before[0].ChangeId)
+	r.close()
+
+	r = env.openTypes(t, "reader", nil)
+	r.st.stopSweep()
+	require.NoError(t, crdt.MarkSnapshotRowsStale(env.ctx, r.db, env.spaceId, []string{typeId}))
+	p := &wipeProbeDB{DB: r.st.db}
+	var rebuilt atomic.Bool
+	p.onWipe(func(dropped []string) {
+		if slices.Contains(dropped, typeId+"_"+typetype.ShortIdsDataset) {
+			rebuilt.Store(true)
+		}
+	})
+	r.st.db = p
+	after, seqAfter := unread(r)
+	require.True(t, rebuilt.Load())
+	assert.Equal(t, before, after)
+	assert.Equal(t, seq, seqAfter)
 }

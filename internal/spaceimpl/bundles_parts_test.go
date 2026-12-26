@@ -4,7 +4,9 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
+	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 	"github.com/anyproto/any-sync-sdk/space"
@@ -241,6 +244,79 @@ func TestDefIds_ConcurrentDeclarations(t *testing.T) {
 			assert.True(t, f.Additive)
 			assert.False(t, f.Required)
 			assert.False(t, fieldOf(t, ab, "text").Additive)
+		})
+	}
+}
+
+// writeHookDB calls before ahead of every write transaction.
+type writeHookDB struct {
+	anystore.DB
+	before atomic.Pointer[func()]
+}
+
+func (d *writeHookDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
+	if fn := d.before.Load(); fn != nil {
+		(*fn)()
+	}
+	return d.DB.WriteTx(ctx)
+}
+
+// RemovePart and RemoveDataset name every duplicate of what they remove in
+// the delete they write. They read the duplicates from the type's
+// collections, so they wait for a rebuild of the type that has wiped them.
+func TestRemovePartAndDataset_WaitForARebuildOfTheType(t *testing.T) {
+	for name, remove := range map[string]func(ctx context.Context, sp space.Space, typeId string, part space.PartDef) error{
+		"part": func(ctx context.Context, sp space.Space, typeId string, part space.PartDef) error {
+			return sp.Types().RemovePart(ctx, typeId, part.Id)
+		},
+		"dataset": func(ctx context.Context, sp space.Space, typeId string, part space.PartDef) error {
+			return sp.Types().RemoveDataset(ctx, typeId, part.Datasets[0].Id)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newLifecycleEnv(t, "remove-"+name)
+			db := &writeHookDB{DB: e.s.db}
+			e.s.db = db
+			id := e.addSpace(t, techspace.SpaceIndexRecord{})
+			sp, a := e.load(t, id)
+			typeId, _ := seedObject(t, e.ctx, sp)
+			_, err := sp.Types().AddPart(e.ctx, typeId, commentsDraft())
+			require.NoError(t, err)
+			// Another device declared the same part concurrently.
+			draft := commentsDraft()
+			_, err = normalizeDatasetDraft(a.store.Modules(), typeId, &draft.Datasets[0])
+			require.NoError(t, err)
+			_, recs, err := defIds{}.partRecords(&anyenc.Arena{}, a.store.Modules(), &draft)
+			require.NoError(t, err)
+			res, err := sp.types.writeDatasetDefs(e.ctx, typeId, recs...)
+			require.NoError(t, err)
+			require.Empty(t, res.Rejections)
+			heads := func() []string {
+				ids, err := a.store.DatasetHeadIds(e.ctx, typeId, "comments")
+				assert.NoError(t, err)
+				return ids
+			}
+			require.Len(t, heads(), 2)
+			part := partOf(e.ctx, t, sp, typeId, "comments")
+
+			require.NoError(t, crdt.MarkSnapshotRowsStale(e.ctx, e.s.db, id, []string{typeId}))
+			a.store.Drop(typeId)
+			removed := make(chan error, 1)
+			var fired atomic.Bool
+			atWipe := func() {
+				if len(heads()) > 0 || !fired.CompareAndSwap(false, true) {
+					return
+				}
+				go func() { removed <- remove(e.ctx, sp, typeId, part) }()
+				// The removal reads the type's definitions meanwhile.
+				time.Sleep(100 * time.Millisecond)
+			}
+			db.before.Store(&atWipe)
+			_, err = a.store.Get(e.ctx, typeId)
+			require.NoError(t, err)
+			require.True(t, fired.Load(), "the type was rebuilt")
+			require.NoError(t, <-removed)
+			assert.Empty(t, heads(), "no duplicate of the dataset is left")
 		})
 	}
 }

@@ -186,7 +186,7 @@ type Controller struct {
 	staleDatasets []string
 
 	// reindexPending is set while an interrupted rebuild awaits PersistVersions;
-	// reindexWiped records that wipeMaterialized finished on this rebuild.
+	// reindexWiped records that the wipe finished on this rebuild.
 	reindexPending bool
 	reindexWiped   bool
 	// rowsPurged is set when _meta records the object's rows as purged.

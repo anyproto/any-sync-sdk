@@ -81,8 +81,9 @@ func TestReindex_RebuildShedsRemovedPropertyFromSingleOpCreate(t *testing.T) {
 	delete(reg.Kinds[collC], "gone")
 	current := open(properties.LocalVersion)
 	require.Equal(t, []string{properties.Dataset}, current.StaleDatasets())
-	require.NoError(t, s.wipeMaterialized(ctx, "obj1", current))
 	require.NoError(t, current.ResetForReindex(ctx, nil))
+	_, err = s.wipeForReindex(ctx, "obj1", current)
+	require.NoError(t, err)
 	require.NoError(t, current.ApplyChange(ctx, create))
 
 	row = current.Get(ctx, properties.Dataset, "obj1")

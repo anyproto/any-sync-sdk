@@ -127,7 +127,7 @@ func TestUpgradeMarks_LifecycleIntermediateUpdateAndRogueStamp(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	require.NoError(t, c2.PersistVersionsWithDeferred(ctx, nil))
+	require.NoError(t, c2.PersistVersions(ctx))
 
 	rec := c2.Get(ctx, testDS, "r1")
 	require.NotNil(t, rec)

@@ -440,7 +440,7 @@ func TestLoad_UnwipedRebuildAlwaysWipesOnResume(t *testing.T) {
 	c.close()
 
 	// Simulate a crash after ResetForReindex committed (rp=true, rw=false) and after
-	// hv was already stamped to 2, before wipeMaterialized ran — leaving a bogus row on disk.
+	// hv was already stamped to 2, before the wipe ran — leaving a bogus row on disk.
 	s := env.open(t, "subject", 2)
 	ctrl, err := s.st.newController(env.ctx, id)
 	require.NoError(t, err)

@@ -95,8 +95,12 @@ func pairOf(typeId string) types.DataVersionPair {
 	return types.DataVersionPair{TypeId: typeId, ShortId: "s"}
 }
 
-func parkedRow(changeId, objectId, dataset, orderId string, pending ...types.DataVersionPair) DetachedRow {
-	return DetachedRow{ChangeId: changeId, SpaceId: "spaceA", ObjectId: objectId, Dataset: dataset, OrderId: orderId, Pending: pending, Payload: []byte("x")}
+func parkedRow(changeId, objectId, orderId string, pending ...types.DataVersionPair) DetachedRow {
+	return DetachedRow{ChangeId: changeId, SpaceId: "spaceA", ObjectId: objectId, Dataset: "notes", OrderId: orderId, Pending: pending, Payload: []byte("x")}
+}
+
+func changeAt(dataset, orderId string) *crdt.Change {
+	return &crdt.Change{Dataset: dataset, VersionId: crdt.VersionId(orderId)}
 }
 
 func TestParkedBefore(t *testing.T) {
@@ -105,15 +109,15 @@ func TestParkedBefore(t *testing.T) {
 	x, y := pairOf("x"), pairOf("y")
 	check := func(objectId, dataset, orderId string, wantHeld bool, wantWaits ...types.DataVersionPair) {
 		t.Helper()
-		held, waits, err := f.store.parkedBefore(ctx, objectId, dataset, orderId, false)
+		held, waits, err := f.store.parkedBefore(ctx, objectId, changeAt(dataset, orderId), false)
 		require.NoError(t, err)
 		assert.Equal(t, wantHeld, held)
 		assert.ElementsMatch(t, wantWaits, waits)
 	}
 	check("o1", "notes", "z", false)
 
-	require.NoError(t, f.store.Park(ctx, parkedRow("c2", "o1", "notes", "b", x)))
-	require.NoError(t, f.store.Park(ctx, parkedRow("c4", "o1", "notes", "d", y)))
+	require.NoError(t, f.store.Park(ctx, parkedRow("c2", "o1", "b", x)))
+	require.NoError(t, f.store.Park(ctx, parkedRow("c4", "o1", "d", y)))
 	check("o1", "notes", "a", false)
 	check("o1", "notes", "b", false) // a change does not hold itself
 	check("o1", "notes", "c", true, x)
@@ -122,10 +126,10 @@ func TestParkedBefore(t *testing.T) {
 	check("o2", "notes", "e", false)
 
 	// An older change that arrives later counts for what comes after it.
-	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "notes", "a", y)))
+	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "a", y)))
 	check("o1", "notes", "c", true, x, y)
 	// So does one that waits for no definition.
-	require.NoError(t, f.store.Park(ctx, parkedRow("c9", "o3", "notes", "a")))
+	require.NoError(t, f.store.Park(ctx, parkedRow("c9", "o3", "a")))
 	check("o3", "notes", "b", true)
 
 	require.NoError(t, f.store.Unpark(ctx, "c1"))
@@ -139,18 +143,18 @@ func TestParkedBefore(t *testing.T) {
 	check("o3", "notes", "b", true)
 }
 
-// With nothing parked the gate reads `_detached` once, not per change.
+// With nothing parked, `_detached` is read once, not per change.
 func TestParkedBefore_ReadsStorageOnce(t *testing.T) {
 	ctx := context.Background()
 	f := newDefFixture(t)
-	held, _, err := f.store.parkedBefore(ctx, "o1", "notes", "b", false)
+	held, _, err := f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
 	require.NoError(t, err)
 	require.False(t, held)
 
 	coll, err := f.store.Detached(ctx)
 	require.NoError(t, err)
-	require.NoError(t, parkInColl(ctx, coll, parkedRow("c1", "o1", "notes", "a"))) // behind the Store's back
-	held, _, err = f.store.parkedBefore(ctx, "o1", "notes", "b", false)
+	require.NoError(t, parkInColl(ctx, coll, parkedRow("c1", "o1", "a"))) // behind the Store's back
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
 	require.NoError(t, err)
 	assert.False(t, held)
 }
@@ -159,17 +163,17 @@ func TestParkedBefore_ReadsStorageOnce(t *testing.T) {
 func TestParkedBefore_RemovalRolledBack(t *testing.T) {
 	ctx := context.Background()
 	f := newDefFixture(t)
-	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "notes", "a")))
+	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "a")))
 
 	tx, err := f.db.WriteTx(ctx)
 	require.NoError(t, err)
 	require.NoError(t, f.store.unparkIfExistsInTx(tx.Context(), "o1", "c1", false))
-	held, _, err := f.store.parkedBefore(tx.Context(), "o1", "notes", "b", true)
+	held, _, err := f.store.parkedBefore(tx.Context(), "o1", changeAt("notes", "b"), true)
 	require.NoError(t, err)
 	assert.False(t, held, "gone inside the batch")
 	require.NoError(t, tx.Rollback())
 
-	held, _, err = f.store.parkedBefore(ctx, "o1", "notes", "b", false)
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
 	require.NoError(t, err)
 	assert.True(t, held, "back after the rollback")
 }

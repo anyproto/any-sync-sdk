@@ -138,7 +138,7 @@ func (s *Store) Unpark(ctx context.Context, changeId string) error {
 	if err != nil {
 		return err
 	}
-	defer s.parkedAhead.removed("")
+	defer s.parkedAhead.removedAny()
 	return unparkInColl(ctx, coll, changeId)
 }
 
@@ -149,7 +149,7 @@ func unparkInColl(ctx context.Context, coll anystore.Collection, changeId string
 	return nil
 }
 
-// claimDetachedInColl removes objectId's parked change; false when it is gone already.
+// claimDetachedInColl removes a parked change of objectId; false when it is gone already.
 func (s *Store) claimDetachedInColl(ctx context.Context, coll anystore.Collection, objectId, changeId string) (bool, error) {
 	if err := coll.DeleteId(ctx, changeId); err != nil {
 		if errors.Is(err, anystore.ErrDocNotFound) {

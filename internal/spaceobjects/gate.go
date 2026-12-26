@@ -65,8 +65,8 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 	}
 }
 
-// gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied,
-// and changes behind a parked one of the same dataset.
+// gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied
+// and changes behind an earlier parked one of the same dataset.
 func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate {
 	return func(ctx context.Context, ch *crdt.Change, raw []byte) (object.GateVerdict, error) {
 		allowSpaceRead := ctrl == nil || !ctrl.InBatch()
@@ -90,9 +90,8 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 			}
 		}
 		inBatch := ctrl != nil && ctrl.InBatch()
-		// A write can depend on an earlier one that is parked: a strict modify
-		// or a $inc on the create of its record. So it waits too.
-		held, waits, herr := s.parkedBefore(ctx, objectId, ch.Dataset, string(ch.VersionId), inBatch)
+		// ch may depend on an earlier parked change, such as its record's create.
+		held, waits, herr := s.parkedBefore(ctx, objectId, ch, inBatch)
 		if herr != nil {
 			return object.GateVerdict{}, fmt.Errorf("gate: read detached: %w", herr)
 		}

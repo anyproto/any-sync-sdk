@@ -13,8 +13,8 @@ import (
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
-// Edits of an object outlive a rebuild of sdk.db from any-sync's storage, also
-// when the object loads before its type and its create is parked.
+// Edits outlive a rebuild of sdk.db, also when an object loads before its type
+// and its create is parked.
 func TestSDK_RebuildKeepsEditsBehindParkedCreate(t *testing.T) {
 	for name, tc := range map[string]struct {
 		record  space.RecordModify // of the edit; the ids are filled in

@@ -7,30 +7,25 @@ import (
 
 	"github.com/anyproto/any-store/v2/query"
 
+	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/types"
 )
 
-// parkedAhead answers from memory whether an earlier change of the same object
-// and dataset is parked, so the gate reads no storage while nothing is.
-//
-// It may name a row that is gone, never miss one that is there: a row is added
-// before its commit, and a removal only marks the object for a re-read.
-type parkedAhead struct {
-	mu      sync.Mutex
-	loaded  bool
-	objects map[string]*parkedObject
-}
-
-type parkedObject struct {
-	stale    bool // a row was removed: read the object's rows again
-	datasets map[string]*parkedRows
-}
-
-// parkedRows sums up the parked rows of one dataset: the lowest OrderId, and
-// the lowest OrderId that waits for each definition.
+// parkedRows sums up the parked rows of one dataset by their lowest OrderIds:
+// over all rows, and per definition over the rows that wait for it.
 type parkedRows struct {
 	first string
 	waits map[types.DataVersionPair]string
+}
+
+// parkedObject sums up the parked rows of one object, by dataset.
+type parkedObject struct {
+	datasets map[string]*parkedRows
+	stale    bool // a row was removed: read the rows again
+}
+
+func newParkedObject() *parkedObject {
+	return &parkedObject{datasets: map[string]*parkedRows{}}
 }
 
 func (o *parkedObject) add(row DetachedRow) {
@@ -61,57 +56,63 @@ func (o *parkedObject) before(dataset, orderId string) (held bool, waits []types
 	return true, waits
 }
 
-func newParkedObject() *parkedObject {
-	return &parkedObject{datasets: map[string]*parkedRows{}}
+// parkedAhead sums up `_detached` in memory for the gate. It may name a row
+// that is gone, never miss one that is there: adds come before the commit, and
+// a removal only marks the object for a re-read.
+type parkedAhead struct {
+	mu      sync.Mutex
+	loaded  bool
+	objects map[string]*parkedObject
 }
 
-func (p *parkedAhead) add(row DetachedRow) {
+func (p *parkedAhead) add(rows ...DetachedRow) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.addLocked(row)
-}
-
-func (p *parkedAhead) addLocked(row DetachedRow) {
 	if p.objects == nil {
 		p.objects = map[string]*parkedObject{}
 	}
-	obj := p.objects[row.ObjectId]
-	if obj == nil {
-		obj = newParkedObject()
-		p.objects[row.ObjectId] = obj
+	for _, row := range rows {
+		obj := p.objects[row.ObjectId]
+		if obj == nil {
+			obj = newParkedObject()
+			p.objects[row.ObjectId] = obj
+		}
+		obj.add(row)
 	}
-	obj.add(row)
 }
 
-// removed marks objectId, or every object when it is empty, for a re-read.
 func (p *parkedAhead) removed(objectId string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if objectId != "" {
-		if obj := p.objects[objectId]; obj != nil {
-			obj.stale = true
-		}
-		return
+	if obj := p.objects[objectId]; obj != nil {
+		obj.stale = true
 	}
+}
+
+func (p *parkedAhead) removedAny() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for _, obj := range p.objects {
 		obj.stale = true
 	}
 }
 
-// parkedBefore reports whether an earlier change of the object's dataset is
+// parkedBefore reports whether a change of ch's dataset ordered before ch is
 // parked, and the definitions those changes wait for. The caller holds the
-// object's lock; ctx may carry its replay batch, whose own rows count too.
-func (s *Store) parkedBefore(ctx context.Context, objectId, dataset, orderId string, inBatch bool) (held bool, waits []types.DataVersionPair, err error) {
+// object's lock; ctx may carry its replay batch.
+func (s *Store) parkedBefore(ctx context.Context, objectId string, ch *crdt.Change, inBatch bool) (held bool, waits []types.DataVersionPair, err error) {
 	if err = s.loadParkedAhead(ctx); err != nil {
 		return false, nil, err
 	}
 	p := &s.parkedAhead
 	p.mu.Lock()
 	obj := p.objects[objectId]
-	if obj == nil || !obj.stale {
-		if obj != nil {
-			held, waits = obj.before(dataset, orderId)
-		}
+	if obj == nil {
+		p.mu.Unlock()
+		return false, nil, nil
+	}
+	if !obj.stale {
+		held, waits = obj.before(ch.Dataset, string(ch.VersionId))
 		p.mu.Unlock()
 		return held, waits, nil
 	}
@@ -122,21 +123,17 @@ func (s *Store) parkedBefore(ctx context.Context, objectId, dataset, orderId str
 	if err = s.iterParkedHeaders(ctx, filter, fresh.add); err != nil {
 		return false, nil, err
 	}
-	// The batch can still roll its removals back, so its view is not kept.
+	// A batch can still roll its removals back, so what it reads isn't kept.
 	if !inBatch {
 		p.mu.Lock()
-		if len(fresh.datasets) == 0 {
-			delete(p.objects, objectId)
-		} else {
-			p.objects[objectId] = fresh
-		}
+		p.objects[objectId] = fresh
 		p.mu.Unlock()
 	}
-	held, waits = fresh.before(dataset, orderId)
+	held, waits = fresh.before(ch.Dataset, string(ch.VersionId))
 	return held, waits, nil
 }
 
-// loadParkedAhead reads the rows of earlier sessions once.
+// loadParkedAhead reads the rows of earlier sessions, once.
 func (s *Store) loadParkedAhead(ctx context.Context) error {
 	p := &s.parkedAhead
 	p.mu.Lock()
@@ -145,17 +142,15 @@ func (s *Store) loadParkedAhead(ctx context.Context) error {
 	if loaded {
 		return nil
 	}
-	// Not under mu: a gate inside a write transaction may be waiting for it.
+	// Read outside mu: a gate inside a write transaction may be waiting for it.
 	var rows []DetachedRow
 	if err := s.iterParkedHeaders(ctx, nil, func(row DetachedRow) { rows = append(rows, row) }); err != nil {
 		return err
 	}
+	p.add(rows...)
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, row := range rows {
-		p.addLocked(row)
-	}
 	p.loaded = true
+	p.mu.Unlock()
 	return nil
 }
 

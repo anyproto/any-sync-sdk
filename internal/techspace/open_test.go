@@ -214,6 +214,63 @@ func TestOpen_CloseThenOpenAgain(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// attachWatcher routes the tech space to tsp and runs after once its
+// Attach has returned, before the attachment starts.
+type attachWatcher struct {
+	tsp   *Service
+	after func()
+}
+
+func (h *attachWatcher) Admit(ctx context.Context, spaceId string) error {
+	return h.tsp.Admit(ctx, spaceId)
+}
+
+func (h *attachWatcher) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.SpaceAttachment, error) {
+	att, err := h.tsp.Attach(ctx, sp)
+	if err == nil {
+		h.after()
+	}
+	return att, err
+}
+
+// The tech space's row lists its index object as a definition rebuild in
+// flight. The next Open settles it in the attach, before the attachment
+// starts and loads the index object: one another run finished is
+// unlisted, one a restart cut is rebuilt.
+func TestOpen_ResumesAListedDefinitionRebuild(t *testing.T) {
+	for name, cut := range map[string]bool{"finished elsewhere": false, "cut": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newOpenEnv(t)
+			tsp := e.service(t)
+			require.NoError(t, tsp.Open(e.ctx))
+			indexId := tsp.IndexObjectId()
+			_, err := tsp.Add(e.ctx, SpaceIndexRecord{Id: "space-a"})
+			require.NoError(t, err)
+			require.NoError(t, tsp.Close(e.ctx))
+			meta, err := e.db.Collection(e.ctx, crdt.MetaCollectionName)
+			require.NoError(t, err)
+			require.NoError(t, crdt.AddRebuildingDefinition(e.ctx, meta, tsp.SpaceId(), indexId))
+			if cut {
+				require.NoError(t, crdt.MarkSnapshotRowsStale(e.ctx, e.db, tsp.SpaceId(), []string{indexId}))
+			}
+
+			var (
+				listed    []string
+				listedErr error
+			)
+			e.app.SetSpaceHooks(&attachWatcher{tsp: tsp, after: func() {
+				listed, listedErr = crdt.LoadRebuildingDefinitions(e.ctx, meta, tsp.SpaceId())
+			}})
+			require.NoError(t, tsp.Open(e.ctx))
+			require.NoError(t, listedErr)
+			assert.Empty(t, listed, "settled when the attach returned")
+			_, ok, err := tsp.Lookup(e.ctx, "space-a")
+			require.NoError(t, err)
+			assert.True(t, ok)
+		})
+	}
+}
+
 // The tech space's attachment serves the tree registry once Open has
 // run, and its hooks admit the tech space alone.
 func TestOpen_AttachmentServesTheRegistry(t *testing.T) {

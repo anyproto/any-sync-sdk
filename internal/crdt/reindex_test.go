@@ -660,6 +660,46 @@ func TestReindex_LeftoverBaselineIsNotABaseline(t *testing.T) {
 	})
 }
 
+// A build without the replay mark finishes a rebuild and leaves the key
+// behind: it says nothing about a later rebuild.
+func TestReindex_LeftoverReplayMarkIsDropped(t *testing.T) {
+	const row = `{"id":"obj1","q":9,"as":9,"sp":"spaceA","hv":{"blocks":2}`
+	seed := func(t *testing.T) metaFixture {
+		return openMetaFixture(t, row+`,"rr":true}`)
+	}
+
+	t.Run("a load ignores it", func(t *testing.T) {
+		f := seed(t)
+		stored, ok, err := ReadMetaRow(ctx, f.coll, "obj1")
+		require.NoError(t, err)
+		require.True(t, ok)
+		assert.False(t, stored.ReindexReplayed)
+		assert.False(t, newMetaController(t, f.db, "obj1", "spaceA").ReindexReplayed())
+	})
+
+	t.Run("the next write removes it", func(t *testing.T) {
+		f := seed(t)
+		persistObjectMeta(t, f.coll, "obj1", objectMeta{10, 10, nil, "spaceA"})
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":10,"as":10,"sp":"spaceA","hv":{"blocks":2}}`)
+	})
+
+	t.Run("a rewind removes it", func(t *testing.T) {
+		f := seed(t)
+		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
+		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{}))
+		assert.False(t, ctrl.ReindexReplayed())
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true}`)
+	})
+
+	t.Run("a pending rebuild keeps its own through a rewind", func(t *testing.T) {
+		f := openMetaFixture(t, `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,"rr":true}`)
+		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
+		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{}))
+		assert.True(t, ctrl.ReindexReplayed())
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rr":true}`)
+	})
+}
+
 func TestReindex_PurgesClearParkedRows(t *testing.T) {
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "parked.db"), nil)
 	require.NoError(t, err)

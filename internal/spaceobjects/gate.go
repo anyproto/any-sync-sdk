@@ -339,6 +339,9 @@ func (s *Store) afterApplyFor() object.AfterApply {
 			}
 			s.refreshType(ctx, ch.ObjectId)
 		}
+		if s.cutDefinition(ch.ObjectId) {
+			return
+		}
 		if idsErr != nil {
 			s.drainer.Notify(types.DataVersionPair{TypeId: ch.ObjectId})
 			return

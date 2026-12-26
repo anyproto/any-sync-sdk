@@ -185,16 +185,18 @@ type Controller struct {
 	// ResetForReindex. See reindex.go.
 	staleDatasets []string
 
-	// reindexPending is set while an interrupted rebuild awaits PersistVersions;
-	// reindexWiped records that the wipe finished on this rebuild.
-	reindexPending bool
-	reindexWiped   bool
 	// reindexBaseline is what the object had applied when the pending
 	// rebuild rewound it; read tracking tells first applies by it.
 	reindexBaseline *ReindexBaseline
+	reindexLeaves   []LocalLeaf
+	// reindexPending is set while an interrupted rebuild awaits PersistVersions;
+	// reindexWiped records that the wipe finished on this attempt,
+	// reindexReplayed that one finished on this rebuild.
+	reindexPending  bool
+	reindexWiped    bool
+	reindexReplayed bool
 	// rowsPurged is set when _meta records the object's rows as purged.
-	rowsPurged    bool
-	reindexLeaves []LocalLeaf
+	rowsPurged bool
 
 	// collMu guards collections. Per-object collections are opened
 	// lazily — on first write via db.Collection (creates), on read via

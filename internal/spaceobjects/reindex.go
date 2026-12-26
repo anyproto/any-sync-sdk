@@ -89,8 +89,9 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	if err != nil {
 		return nil, err
 	}
-	// Collections a previous attempt wiped hold nothing to freeze.
-	wiped := ctrl.ReindexWiped()
+	// Collections an earlier attempt wiped hold its replay, not a view
+	// to freeze.
+	replayed := ctrl.ReindexReplayed()
 	def, err := s.rewindForReindex(ctx, ctrl, leaves)
 	if err != nil {
 		return nil, fmt.Errorf("spaceobjects: reindex rewind %s: %w", objectId, err)
@@ -98,7 +99,7 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	if ls := s.loadOf(objectId); ls != nil {
 		ls.trackFromBaseline(ctrl.ReindexBaseline())
 	}
-	if def.holdsDefs && !wiped {
+	if def.holdsDefs && !replayed {
 		if err := s.freezeDefinition(ctx, objectId); err != nil {
 			return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
 		}
@@ -1016,7 +1017,9 @@ func (s *Store) Reindex(ctx context.Context, objectId string) error {
 		}
 		_ = s.cache.RemoveSame(context.Background(), objectId, obj)
 		if _, err = s.Get(ctx, objectId); err != nil {
-			s.enqueueObjectForSweep(objectId)
+			if !treeDeleted(err) {
+				s.enqueueObjectForSweep(objectId)
+			}
 			return err
 		}
 		return nil
@@ -1308,6 +1311,11 @@ func (s *Store) runSweepTask(sweeperCtx context.Context, objectId string) {
 		if ctx.Err() == nil && !treeDeleted(err) {
 			storeLog.Warn("reindex sweep: load object",
 				zap.String("objectId", objectId), zap.Error(err))
+			// A definition's rebuild in flight is tried again wherever
+			// its load failed.
+			if s.definitionRebuilding(objectId) {
+				s.enqueueObjectForSweep(objectId)
+			}
 		}
 		return
 	}

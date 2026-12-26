@@ -127,19 +127,26 @@ replaying it needs no per-version migration code.
   memory. The rewind lists the object under `rd` on the `space:<id>`
   `_meta` row and the final stamp unlists it. A store that opens with a
   listed object finishes that rebuild before it starts background work or
-  serves a load. Until it has, the index worker stays off the object's
-  datasets and the sweep takes the object first. At open a listed
+  serves a load, the tech-space store included. Until it has, the index
+  worker stays off the object's datasets, the definitions it replays wake
+  no drain pass and the sweep takes the object first. Its collections
+  hold a replay in progress, not a view to capture: the wipe leaves a
+  mark (`rr`) that a later rewind keeps and only the final stamp removes,
+  so a run of the rebuild that fails after another wiped captures
+  nothing. A rebuild cut before its wipe still has whole collections, and
+  its next run captures them. At open a listed
   collection takes the parent its members were last finalized with,
   whatever its half-replayed row names; its replay then moves the members
   to each parent it replays, in turn. That resume can fail; the sweep then
-  retries it. Meanwhile an object that rebuilds finishes the listed
+  retries it, wherever the load failed. A listed object that loads with
+  nothing to rebuild, because another run finished it, is unlisted by
+  that load. Meanwhile an object that rebuilds finishes the listed
   definitions its row names before it reads their properties. Its load
   fails when one of them cannot finish: the sweep tries such an object
   once, and it is rebuilt at its next load or at the next open. A listed
   definition object does not wait for another one; a stale type that is
   not listed waits like any other object. The drain leaves a parked change
-  in place while a definition it names is not readable. The tech-space
-  store does not resume at open: its sweep does.
+  in place while a definition it names is not readable.
 - **Read state follows what is new.** Replaying every change would mark the
   whole object unread, so a rebuild classifies only the changes it applies
   for the first time. The rewind records a baseline under `rb` on the
@@ -230,7 +237,7 @@ Object load (spaceobjects/reindex.go, spaceobjects/lifecycle.go::loadObject):
      definitions and shortIds, the store its compiled parts
   6. Wipe the object's row in each shared collection and the space-level
      history rows, then drop every `<objectId>_*` collection and record
-     the wipe in one WriteTx
+     the wipe (`rw`, `rr`) in one WriteTx
   7. ColdRestore replays the tree through the current handlers
      (read classification limited to the changes past the baseline; any
      change still ahead of this build re-records its `_meta.uv` mark)

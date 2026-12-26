@@ -840,6 +840,13 @@ func (c *Controller) ReindexWiped() bool {
 	return c != nil && c.reindexWiped
 }
 
+// ReindexReplayed reports whether a wipe of the in-flight rebuild has
+// finished, in this attempt or an earlier one: the object's collections
+// hold that rebuild's replay.
+func (c *Controller) ReindexReplayed() bool {
+	return c != nil && c.reindexReplayed
+}
+
 // ReindexLocalLeaves returns a deep copy of the leaves persisted by an in-flight rebuild, or nil.
 func (c *Controller) ReindexLocalLeaves() []LocalLeaf {
 	if c == nil || c.reindexLeaves == nil {
@@ -992,6 +999,7 @@ func (c *Controller) MarkReindexWipedInTx(txCtx context.Context, preserved []str
 		c.touchedVersions = nextHV
 		c.reindexPending = true
 		c.reindexWiped = true
+		c.reindexReplayed = true
 	}, nil
 }
 
@@ -1053,6 +1061,7 @@ func (c *Controller) PersistVersionsWith(ctx context.Context, deferred []LocalLe
 	}
 	c.reindexPending = false
 	c.reindexWiped = false
+	c.reindexReplayed = false
 	c.reindexLeaves = nil
 	c.reindexBaseline = nil
 	return nil

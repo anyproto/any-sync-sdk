@@ -33,6 +33,10 @@ const (
 	metaUpgradeVersionsKey = "uv"
 	metaReindexPendingKey  = "rp"
 	metaReindexWipedKey    = "rw"
+	// metaReindexReplayedKey: a wipe of the rebuild in flight committed, so
+	// the object's collections hold that rebuild's replay. A rewind keeps
+	// it; it goes with rp.
+	metaReindexReplayedKey = "rr"
 	// metaSpaceIdKey scopes a per-object row to its space. The SDK DB is
 	// shared across spaces by default and AddSeq is per-space, so the
 	// change-index query filters on this field. Absent on the
@@ -156,11 +160,11 @@ type ReindexMetaState uint8
 const (
 	// ReindexMetaKeep leaves rp and rw untouched.
 	ReindexMetaKeep ReindexMetaState = iota
-	// ReindexMetaReset sets rp=true and clears rw.
+	// ReindexMetaReset sets rp=true and clears rw; rr stays.
 	ReindexMetaReset
-	// ReindexMetaWiped sets rp=true and rw=true.
+	// ReindexMetaWiped sets rp, rw and rr.
 	ReindexMetaWiped
-	// ReindexMetaClear removes both rp and rw.
+	// ReindexMetaClear removes rp, rw and rr.
 	ReindexMetaClear
 )
 
@@ -168,16 +172,18 @@ const (
 type MetaRow struct {
 	ObjectId        string
 	SpaceId         string
-	MaxAddSeq       uint64
-	MaxApplySeq     uint64
 	Window          *ReplayWindow
-	Deleted         bool
-	ReindexPending  bool
-	ReindexWiped    bool
+	ReindexBaseline *ReindexBaseline
 	HandlerVersions map[string]int
 	UpgradeVersions map[string]int
 	ReindexLeaves   []LocalLeaf
-	ReindexBaseline *ReindexBaseline
+	MaxAddSeq       uint64
+	MaxApplySeq     uint64
+	Deleted         bool
+	ReindexPending  bool
+	ReindexWiped    bool
+	// ReindexReplayed: a wipe of the pending rebuild has committed.
+	ReindexReplayed bool
 }
 
 // MetaWrite describes a per-object _meta upsert command; empty HandlerVersions leaves stored hv untouched unless ReplaceVersions is set.
@@ -239,6 +245,7 @@ func decodeMetaCore(v *anyenc.Value, row *MetaRow) {
 	row.Deleted = v.GetBool(metaDeletedKey)
 	row.ReindexPending = v.GetBool(metaReindexPendingKey)
 	row.ReindexWiped = v.GetBool(metaReindexWipedKey)
+	row.ReindexReplayed = row.ReindexPending && (row.ReindexWiped || v.GetBool(metaReindexReplayedKey))
 	if hv := v.Get(metaHandlerVersionsKey); hv != nil && hv.Type() == anyenc.TypeObject {
 		row.HandlerVersions = make(map[string]int)
 		decodeHandlerVersionsInto(hv, row.HandlerVersions)
@@ -290,10 +297,15 @@ func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
 	if v.Get(metaReplayWindowKey) != nil {
 		v.Del(metaReplayWindowKey)
 	}
-	// A baseline without a pending rebuild is a leftover of a build
-	// that finished the rebuild without knowing the key.
-	if v.Get(metaReindexBaselineKey) != nil && !v.GetBool(metaReindexPendingKey) {
-		v.Del(metaReindexBaselineKey)
+	// A baseline or a replay mark without a pending rebuild is a leftover
+	// of a build that finished the rebuild without knowing the key.
+	if !v.GetBool(metaReindexPendingKey) {
+		if v.Get(metaReindexBaselineKey) != nil {
+			v.Del(metaReindexBaselineKey)
+		}
+		if v.Get(metaReindexReplayedKey) != nil {
+			v.Del(metaReindexReplayedKey)
+		}
 	}
 	// Monotonic: a purge stamps applySeq via PersistDeletionMark and a rebuild must not regress it.
 	if s.maxApply > uint64(v.GetInt(metaApplySeqKey)) {
@@ -334,9 +346,11 @@ func applyReindexMetaState(a *anyenc.Arena, v *anyenc.Value, state ReindexMetaSt
 	case ReindexMetaWiped:
 		v.Set(metaReindexPendingKey, a.NewTrue())
 		v.Set(metaReindexWipedKey, a.NewTrue())
+		v.Set(metaReindexReplayedKey, a.NewTrue())
 	case ReindexMetaClear:
 		v.Del(metaReindexPendingKey)
 		v.Del(metaReindexWipedKey)
+		v.Del(metaReindexReplayedKey)
 		v.Del(metaReindexBaselineKey)
 	}
 }
@@ -693,6 +707,9 @@ func RemoveRebuildingDefinition(ctx context.Context, coll anystore.Collection, s
 
 func rebuildingDefinitions(v *anyenc.Value) []string {
 	items := v.GetArray(metaRebuildingDefsKey)
+	if len(items) == 0 {
+		return nil
+	}
 	ids := make([]string, 0, len(items)+1)
 	for _, item := range items {
 		if id := item.GetString(); id != "" {
@@ -759,6 +776,7 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 	if !row.Deleted && (row.ReindexPending || len(row.ReindexLeaves) > 0) {
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
+		c.reindexReplayed = row.ReindexReplayed
 		if row.ReindexBaseline != nil && doc.Value().GetBool(metaReindexPendingKey) {
 			if row.ReindexBaseline.Parked, err = readReindexParked(ctx, c.db, c.objectId); err != nil {
 				return nil, err

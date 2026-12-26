@@ -2755,6 +2755,18 @@ func (s *Store) initCollectionParents(ctx context.Context) {
 	}
 
 	parents := make(map[string]string)
+	// The row of a collection whose rebuild a restart cut holds a replay
+	// in progress: at open the collection takes the parent its members
+	// were last finalized with.
+	ackedForCut := func(m map[string]string) {
+		for _, cid := range s.rebuildingDefinitions() {
+			if ap := acked[cid]; ap != "" {
+				m[cid] = ap
+			} else {
+				delete(m, cid)
+			}
+		}
+	}
 	seedFromAckedOnScanErr := func() {
 		fallback := make(map[string]string, len(acked)+len(parents))
 		for cid, ap := range acked {
@@ -2763,6 +2775,7 @@ func (s *Store) initCollectionParents(ctx context.Context) {
 			}
 		}
 		maps.Copy(fallback, parents)
+		ackedForCut(fallback)
 		s.collectionParentsMu.Lock()
 		s.collectionParents = fallback
 		s.collectionParentsMu.Unlock()
@@ -2809,16 +2822,7 @@ func (s *Store) initCollectionParents(ctx context.Context) {
 			_ = iter.Close()
 		}
 	}
-	// The row of a collection whose rebuild a restart cut holds a replay
-	// in progress: at open the collection takes the parent its members
-	// were last finalized with.
-	for _, cid := range s.rebuildingDefinitions() {
-		if ap := acked[cid]; ap != "" {
-			parents[cid] = ap
-		} else {
-			delete(parents, cid)
-		}
-	}
+	ackedForCut(parents)
 	s.collectionParentsMu.Lock()
 	s.collectionParents = parents
 	s.collectionParentsMu.Unlock()

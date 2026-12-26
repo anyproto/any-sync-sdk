@@ -256,6 +256,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		}
 	} else {
 		s.restoreDeferredIfPresent(ctx, obj, objectId)
+		// Listed with nothing to rebuild: another run finished it.
+		s.settleDefinitionRebuild(ctx, objectId)
 	}
 	closeOnErr = false
 	markStale := firstRestore && !s.hasLoadFlag(objectId, loadFlagMarkedStale)

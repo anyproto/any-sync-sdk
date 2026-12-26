@@ -221,7 +221,6 @@ func (s *Service) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.Sp
 		Sweeper:              s.sweeper,
 	})
 	att := &attachment{s: s}
-	s.store.StartReindexSweep()
 	// The CRDT version mark gates every user-authored synced write on
 	// this store too — the same account-wide gate spaceimpl installs
 	// on the regular spaces (WriteGate).
@@ -230,6 +229,10 @@ func (s *Service) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.Sp
 		_ = att.Close(true)
 		return nil, fmt.Errorf("techspace: init upgrade gate: %w", err)
 	}
+	// A definition rebuild cut by a restart finishes before the
+	// background work reads the definitions.
+	s.store.ResumePendingDefinitions(ctx)
+	s.store.StartReindexSweep()
 	// Gate is on: rows parked for a dataset that registers later (a
 	// bundle root's declarations) drain on first touch after restart.
 	s.store.NotifyDrainer(types.DataVersionPair{})

@@ -88,6 +88,13 @@ func (s *Store) definitionRebuilding(objectId string) bool {
 	return ok
 }
 
+// cutDefinition reports a rebuild of objectId running now with no frozen
+// view: its collections hold a replay in progress, and its definitions
+// wake no drain pass until it finishes.
+func (s *Store) cutDefinition(objectId string) bool {
+	return s.Rebuilding(objectId) && s.definitionRebuilding(objectId) && !s.reg.IsFrozen(objectId)
+}
+
 func (s *Store) setDefinitionRebuilding(objectId string) {
 	s.defRebuildMu.Lock()
 	if s.defRebuilds == nil {
@@ -194,7 +201,14 @@ func (s *Store) gateStaleFor(ctrl *crdt.Controller, dataset string) bool {
 // cut off, before objectId reads its definitions: they are wiped and have
 // no frozen view. A listed definition object never waits for another one.
 func (s *Store) finishCutDefinition(ctx context.Context, objectId, typeId string) error {
-	if !s.definitionRebuilding(typeId) || s.reg.IsFrozen(typeId) || s.definitionRebuilding(objectId) {
+	if objectId == typeId {
+		return nil
+	}
+	s.defRebuildMu.Lock()
+	_, cut := s.defRebuilds[typeId]
+	_, listed := s.defRebuilds[objectId]
+	s.defRebuildMu.Unlock()
+	if !cut || listed || s.reg.IsFrozen(typeId) {
 		return nil
 	}
 	if _, err := s.Get(ctx, typeId); err != nil && !treeDeleted(err) {

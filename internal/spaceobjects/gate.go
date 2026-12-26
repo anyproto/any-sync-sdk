@@ -826,6 +826,7 @@ func (s *Store) Drain(ctx context.Context) error {
 		}
 		return strings.Compare(a.ChangeId, b.ChangeId)
 	})
+	ready = s.refreshPendingOwners(ctx, ready)
 	drained := make(map[string]struct{}, len(ready))
 	for start := 0; start < len(ready); {
 		objectId := ready[start].ObjectId
@@ -851,6 +852,51 @@ func (s *Store) Drain(ctx context.Context) error {
 	}
 	s.restoreCachedDeferredOwners(ctx, drained)
 	return nil
+}
+
+// refreshPendingOwners recompiles the types whose definitions the ready
+// rows waited for, each once, and returns the rows to replay. A
+// definition is judged present by its shortIds row, which commits before
+// its apply refreshes the catalog: a row replayed in between would apply
+// by a schema without it. A row whose owner did not compile stays
+// parked, and with it every ready row of its object, which are replayed
+// in tree order. Property definitions are read where they are stored,
+// so rows of the objects dataset need no refresh. ready is sorted by
+// object.
+func (s *Store) refreshPendingOwners(ctx context.Context, ready []DetachedRow) []DetachedRow {
+	var refreshed map[string]bool
+	compiled := func(row *DetachedRow) bool {
+		if row.Dataset == properties.Dataset {
+			return true
+		}
+		for _, p := range row.Pending {
+			ok, done := refreshed[p.TypeId]
+			if !done {
+				if refreshed == nil {
+					refreshed = make(map[string]bool)
+				}
+				ok = s.refreshType(ctx, p.TypeId)
+				refreshed[p.TypeId] = ok
+			}
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
+	kept := ready[:0]
+	for start := 0; start < len(ready); {
+		end, ok := start, true
+		for ; end < len(ready) && ready[end].ObjectId == ready[start].ObjectId; end++ {
+			ok = ok && compiled(&ready[end])
+		}
+		if ok {
+			kept = append(kept, ready[start:end]...)
+		}
+		start = end
+	}
+	clear(ready[len(kept):])
+	return kept
 }
 
 // allPendingKnownMemo reports whether every (typeId, shortId) in pending

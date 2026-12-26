@@ -1520,6 +1520,41 @@ func TestDataVersion_ModifyManyStampsEveryBatch(t *testing.T) {
 	assert.Equal(t, []string{"r2"}, c.record(obj, ds, "r2", "title"))
 }
 
+// A record reaches a peer before the two fields its type gained, which
+// then arrive in one delivery. The drain the first field wakes finds
+// the second one stored too: the record is replayed by both.
+func TestDataVersion_FieldsOfOneDeliveryReachARecordThatWaited(t *testing.T) {
+	devs := dvDevices(t, "a", "b")
+	a, b := devs[0], devs[1]
+	ctx := a.ctx
+	for round := range maxRaceRounds {
+		typ, ds, headId := logType(t, a, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+		b.pull(a, typ)
+		for _, key := range []string{"one", "two"} {
+			_, err := a.sp.Types().AddDatasetField(ctx, typ, headId, space.DatasetFieldDraft{Key: key, Kind: space.PropertyKindString})
+			require.NoError(t, err)
+		}
+		obj, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+		require.NoError(t, err)
+		res, err := a.sp.Modify(ctx, space.ModifyBatch{ObjectId: obj, Dataset: ds, Records: []space.RecordModify{{
+			Id: "r1", Upsert: true, Ops: []space.Op{
+				{Type: space.OpSet, Path: "title", Value: "t"},
+				{Type: space.OpSet, Path: "two", Value: "2"},
+			},
+		}}})
+		require.NoError(t, err)
+		require.Empty(t, res.Rejections)
+		b.pull(a, obj)
+		require.NotEmpty(t, b.parkedRows(obj))
+
+		b.pull(a, typ)
+		b.settle(a, obj, typ)
+
+		require.Empty(t, b.parkedRows(obj))
+		require.Equal(t, []string{"t", "2"}, b.record(obj, ds, "r1", "title", "two"), "round %d", round)
+	}
+}
+
 // A stamped field lands and the object is evicted while a call writes
 // its third batch. That batch is written on the reloaded object and
 // stamped again; the fourth, written on that object too, names the

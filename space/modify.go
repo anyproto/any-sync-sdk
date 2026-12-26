@@ -193,6 +193,10 @@ type DeleteBatch struct {
 //     change still committed with a fresh VersionId, but those ops
 //     did not land. HTTP layers can surface this as a partial
 //     success or a hard error per their policy.
+//     A record refused because it does not exist on this device (a
+//     strict modify, or a delete its handler refuses) is rejected and
+//     left out of the change. When that is every record of the batch,
+//     nothing is written: VersionId, ChangeId and ApplySeq are empty.
 //   - ApplySeq is the per-space apply sequence stamped on records or shared
 //     `objects` rows mutated by this write (0 when nothing mutated in
 //     storage — e.g. zero-landed writes when no `objects` row stamp advanced,
@@ -213,8 +217,9 @@ type ModifyResult struct {
 	TraceIds   []string
 }
 
-// OpRejection describes one op the handler refused to apply. The
-// containing change still committed; this op's effect did not.
+// OpRejection describes one op the handler refused to apply. Its
+// effect did not commit; the rest of the change did, if there was any
+// (ModifyResult.Rejections).
 //
 //   - RecordIndex / RecordId identify the affected record in the
 //     input batch.

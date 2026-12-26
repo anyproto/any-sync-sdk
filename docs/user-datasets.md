@@ -254,11 +254,12 @@ contract of spec §8):
   immutable record fact, so the verdict is identical wherever the
   record exists.
 - **`DeleteBy: author` rejects deletes of never-created records**
-  (no creation marker yet). Convergent because an author's own
-  create→delete is self-causally ordered: a delete arriving before
-  its record's create can only be a non-author's, which both orderings
-  reject. A delete that reaches a tombstone is not gated
-  (crdt-spec.md §3.4).
+  (no creation marker yet). Convergent because the writing device
+  refuses such a delete before it is stored (crdt-spec.md §3.3), its
+  author's other devices included: a stored delete by the author has the
+  create among its ancestors, so a delete arriving before its record's
+  create can only be a non-author's, which both orderings reject. A
+  delete that reaches a tombstone is not gated (crdt-spec.md §3.4).
 - **`DeleteBy: none` rejects every delete**, whoever wrote it and
   whether or not the record exists here, so no replica ever writes a
   tombstone for the dataset. It reads no record fact and needs no

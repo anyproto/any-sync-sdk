@@ -1,6 +1,7 @@
 package object
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -812,6 +813,10 @@ func (o *Object) Id() string {
 //     mismatch, terminal status, immutable field, etc.). The change
 //     still committed with a fresh VersionId, but those ops did
 //     not land. Empty list means everything applied.
+//
+// A record refused because it does not exist here is rejected and left out of
+// the change. When that is every record, nothing is stored and VersionId,
+// ChangeId and ApplySeq are empty.
 type WriteResult struct {
 	VersionId  crdt.VersionId
 	ChangeId   string
@@ -951,6 +956,26 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, err
 	}
 
+	// A write refused because its record is not here yet is not stored: a
+	// peer that has the record would apply it, and the two would differ.
+	batchLen := len(ch.Records)
+	kept, absent, err := o.ctrl.SplitAbsent(ctx, &ch, func() string { return o.signKey.GetPublic().Account() })
+	if err != nil {
+		return WriteResult{}, fmt.Errorf("object: pre-flight: %w", err)
+	}
+	if len(absent) > 0 {
+		if len(kept) == 0 {
+			out.RecordIds, out.Rejections = mergeAbsent(batchLen, nil, absent, nil, nil)
+			out.TraceIds = slices.Clone(ch.TraceIds)
+			return out, nil
+		}
+		records := make([]crdt.RecordChange, len(kept))
+		for i, at := range kept {
+			records[i] = ch.Records[at]
+		}
+		ch.Records = records
+	}
+
 	if !isSchemaRefDataVersion(ch.DataVersion) && (o.ctrl == nil || !o.ctrl.PreserveDataVersion(ch.Dataset)) {
 		ch.DataVersion = ""
 	}
@@ -1053,14 +1078,37 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 			zap.Error(applyErr))
 		return WriteResult{}, fmt.Errorf("object: apply local: %w", applyErr)
 	}
+	rejections := applyRes.Rejections
+	if len(absent) > 0 {
+		recordIds, rejections = mergeAbsent(batchLen, kept, absent, recordIds, rejections)
+	}
 	return WriteResult{
 		VersionId:  ch.VersionId,
 		ChangeId:   ch.ChangeId,
 		RecordIds:  recordIds,
-		Rejections: applyRes.Rejections,
+		Rejections: rejections,
 		ApplySeq:   applyRes.ApplySeq,
 		TraceIds:   slices.Clone(ch.TraceIds),
 	}, nil
+}
+
+// mergeAbsent lines the result of the written records, whose indices in the
+// caller's batch of n are kept, and the absent ones up with that batch.
+func mergeAbsent(n int, kept []int, absent []crdt.OpRejection, ids []string, rejections []crdt.OpRejection) ([]string, []crdt.OpRejection) {
+	allIds := make([]string, n)
+	for i, at := range kept {
+		allIds[at] = ids[i]
+	}
+	all := slices.Clone(rejections)
+	for i := range all {
+		all[i].RecordIndex = kept[all[i].RecordIndex]
+	}
+	for _, rej := range absent {
+		allIds[rej.RecordIndex] = rej.RecordId
+		all = append(all, rej)
+	}
+	slices.SortStableFunc(all, func(a, b crdt.OpRejection) int { return cmp.Compare(a.RecordIndex, b.RecordIndex) })
+	return allIds, all
 }
 
 // LocalSet applies a device-local materialization: it writes only

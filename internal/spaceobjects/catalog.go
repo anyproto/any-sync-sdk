@@ -92,10 +92,10 @@ var emptyCatalogSnapshot = &catalogSnapshot{}
 // (refreshType clones + swaps under it), readers are lock-free.
 type runtimeCatalog struct {
 	snap atomic.Pointer[catalogSnapshot]
-	mu   sync.Mutex
 	// replayed holds what the rebuild of a frozen type has compiled so
 	// far. Only the type's own changes are gated by it.
 	replayed map[string]*types.CompiledType
+	mu       sync.Mutex
 }
 
 func newRuntimeCatalog() *runtimeCatalog {

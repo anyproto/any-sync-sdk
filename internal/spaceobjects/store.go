@@ -307,9 +307,11 @@ type Store struct {
 	indexHeld map[string]struct{}
 
 	// defRebuilds: the definition objects listed on the space row as
-	// rebuilding (defrebuild.go).
-	defRebuildMu sync.Mutex
-	defRebuilds  map[string]struct{}
+	// rebuilding (defrebuild.go). defRebuildCount is its size, read
+	// without the lock.
+	defRebuildMu    sync.Mutex
+	defRebuilds     map[string]struct{}
+	defRebuildCount atomic.Int32
 	// frozenParts: the parts of each definition object that answers from
 	// a frozen view, as compiled before its wipe.
 	frozenParts map[string]*types.CompiledType

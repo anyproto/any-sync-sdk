@@ -116,14 +116,14 @@ func (r *LiveRegistry) frozenFor(ownerId string) *frozenDefs {
 	return r.frozen.get(ownerId)
 }
 
-func (r *LiveRegistry) readDefs(ctx context.Context, ownerId string) (*frozenDefs, error) {
+func (r *LiveRegistry) readDefs(ctx context.Context, ownerId string) (defs *frozenDefs, err error) {
 	tx, err := r.db.ReadTx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Commit() }()
 	txCtx := tx.Context()
-	defs := &frozenDefs{
+	defs = &frozenDefs{
 		kinds:    map[string]schema.Kind{},
 		shortIds: map[string]struct{}{},
 		creating: map[string]string{},
@@ -388,12 +388,12 @@ var _ Registry = (*LiveRegistry)(nil)
 // frozenDefs is one owner's definitions as its collections held them
 // before a rebuild.
 type frozenDefs struct {
-	props    []PropInfo
 	kinds    map[string]schema.Kind
 	shortIds map[string]struct{}
 	// creating maps a property id to the shortId of the change that created it.
 	creating map[string]string
 	latest   string
+	props    []PropInfo
 	// hasProps: the properties collection existed, so the type is known.
 	hasProps bool
 }

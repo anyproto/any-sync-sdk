@@ -103,7 +103,7 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 			return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
 		}
 	}
-	if _, err := s.wipeForReindex(ctx, objectId, ctrl); err != nil {
+	if err := s.wipeForReindex(ctx, objectId, ctrl); err != nil {
 		return nil, err
 	}
 	return leaves, nil
@@ -577,7 +577,7 @@ func isSystemDocKey(k string) bool {
 // shared collection are the exception — a reader across objects holds
 // them without having loaded the object, so it is told they left, and
 // the replay adds back the ones it rebuilds.
-func (s *Store) wipeForReindex(ctx context.Context, objectId string, ctrl *crdt.Controller) ([]string, error) {
+func (s *Store) wipeForReindex(ctx context.Context, objectId string, ctrl *crdt.Controller) error {
 	for _, dataset := range ctrl.RegisteredDatasets() {
 		if !ctrl.IsShared(dataset) {
 			continue
@@ -587,7 +587,7 @@ func (s *Store) wipeForReindex(ctx context.Context, objectId string, ctrl *crdt.
 			continue
 		}
 		if err := coll.DeleteId(ctx, objectId); err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
-			return nil, fmt.Errorf("spaceobjects: reindex clear %s row %s: %w", dataset, objectId, err)
+			return fmt.Errorf("spaceobjects: reindex clear %s row %s: %w", dataset, objectId, err)
 		}
 	}
 	// The object's rows in each shared dataset's per-space collection.
@@ -599,7 +599,7 @@ func (s *Store) wipeForReindex(ctx context.Context, objectId string, ctrl *crdt.
 		// rows without having loaded the object, and the replay re-adds
 		// the ones it rebuilds.
 		if _, err := s.deleteKeyedRowsForCtrl(ctx, dataset, objectId, ctrl); err != nil {
-			return nil, fmt.Errorf("spaceobjects: reindex clear %s rows of %s: %w", dataset, objectId, err)
+			return fmt.Errorf("spaceobjects: reindex clear %s rows of %s: %w", dataset, objectId, err)
 		}
 	}
 	s.purgeHistoryForReindex(ctx, objectId)
@@ -610,15 +610,15 @@ func (s *Store) wipeForReindex(ctx context.Context, objectId string, ctrl *crdt.
 // per-object collections in one transaction, preserving unregistered
 // live datasets until their schema arrives, and records the wipe on ctrl
 // in that transaction.
-func (s *Store) dropObjectCollectionsForReindex(ctx context.Context, objectId string, ctrl *crdt.Controller) (preserved []string, err error) {
+func (s *Store) dropObjectCollectionsForReindex(ctx context.Context, objectId string, ctrl *crdt.Controller) error {
 	names, err := s.db.GetCollectionNames(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("spaceobjects: reindex list collections %s: %w", objectId, err)
+		return fmt.Errorf("spaceobjects: reindex list collections %s: %w", objectId, err)
 	}
 	// Partitioned before the transaction: the owner check reads other
 	// stores.
 	prefix := objectId + "_"
-	var toDrop []string
+	var toDrop, preserved []string
 	for _, name := range names {
 		if !strings.HasPrefix(name, prefix) {
 			continue
@@ -635,25 +635,25 @@ func (s *Store) dropObjectCollectionsForReindex(ctx context.Context, objectId st
 	}
 	tx, err := s.db.WriteTx(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
+		return fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
 	}
 	txCtx := tx.Context()
 	for _, name := range toDrop {
 		if err = s.dropCollectionByName(txCtx, name); err != nil {
 			_ = tx.Rollback()
-			return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
+			return fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
 		}
 	}
 	wiped, err := ctrl.MarkReindexWipedInTx(txCtx, preserved)
 	if err != nil {
 		_ = tx.Rollback()
-		return nil, fmt.Errorf("spaceobjects: reindex mark wiped %s: %w", objectId, err)
+		return fmt.Errorf("spaceobjects: reindex mark wiped %s: %w", objectId, err)
 	}
 	if err = tx.Commit(); err != nil {
-		return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
+		return fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
 	}
 	wiped()
-	return preserved, nil
+	return nil
 }
 
 // purgeHistoryForReindex clears the object's space-level history rows

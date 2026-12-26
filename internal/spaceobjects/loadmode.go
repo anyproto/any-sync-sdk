@@ -19,7 +19,6 @@ const (
 type unreadRecord struct{ dataset, id string }
 
 type loadState struct {
-	flags atomic.Uint32
 	// reader serves reads while the tree loads; nil when the stored rows
 	// need the load.
 	reader atomic.Pointer[rowReader]
@@ -32,6 +31,7 @@ type loadState struct {
 	// decided closes once reader is set or known to stay nil.
 	decided chan struct{}
 	decide  sync.Once
+	flags   atomic.Uint32
 }
 
 // publish settles what reads that arrive during the load go through.

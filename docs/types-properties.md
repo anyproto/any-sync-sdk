@@ -196,8 +196,11 @@ scans the whole collection. A row is ready when every pending pair is
 satisfied and its dataset is registered. Each ready row is decoded and
 applied through its object, bypassing the gate, with `orderId` as the
 VersionId; a Controller with a stale registration is evicted and reloaded
-first. The transaction that applies the change deletes the row, so a parked
-change applies once.
+first. Before it applies a row the pass checks every pair of the decoded
+change's `DataVersion` again, not only the pending ones, so a change that
+names a definition whose rebuild a restart cut stays parked until that
+rebuild finishes. The transaction that applies the change deletes the row,
+so a parked change applies once.
 
 The ready rows of one object are applied in `orderId` order, the order of
 its tree, because a handler's verdict can depend on it: a strict update

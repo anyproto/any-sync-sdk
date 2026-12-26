@@ -295,6 +295,70 @@ func TestTrack_OlderKeyedChangeKeepsTheNewerEntry(t *testing.T) {
 	assert.Equal(t, map[string]int{"message": 1}, counts)
 }
 
+// An older change of a key applies last without an entry of its own: it
+// clears nothing a newer change of the key made.
+func TestTrack_OlderKeyedChangeWithoutAnEntryKeepsTheNewerOne(t *testing.T) {
+	newer := func(t *testing.T, f *fixture) (entries []Entry, seq uint64) {
+		t.Helper()
+		react := mkTrack("obj", "c2", "v02", []string{"c1"}, "reaction")
+		react.Key, react.ApplySeq = "k", 2
+		f.track(t, react)
+		entries, seq, err := f.UnreadEntries(ctx, "obj")
+		require.NoError(t, err)
+		require.Equal(t, []string{"c2"}, entryIds(entries))
+		return entries, seq
+	}
+	older := func() Track {
+		tr := mkTrack("obj", "c1", "v01", nil, "reaction")
+		tr.Key, tr.ApplySeq = "k", 9
+		return tr
+	}
+	check := func(t *testing.T, f *fixture, before []Entry) {
+		t.Helper()
+		after, _, err := f.UnreadEntries(ctx, "obj")
+		require.NoError(t, err)
+		assert.Equal(t, before, after)
+		counts, err := f.Counts(ctx, "obj")
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"reaction": 1}, counts)
+	}
+
+	t.Run("untracked", func(t *testing.T) {
+		f := newFixture(t)
+		before, seq := newer(t, f)
+		unreact := older()
+		unreact.Tracked = false
+		f.track(t, unreact)
+		check(t, f, before)
+		_, seqAfter, err := f.UnreadEntries(ctx, "obj")
+		require.NoError(t, err)
+		assert.Equal(t, seq, seqAfter, "nothing changed, nothing to announce")
+	})
+
+	t.Run("self-authored", func(t *testing.T) {
+		f := newFixture(t)
+		before, _ := newer(t, f)
+		own := older()
+		own.SelfAuthored = true
+		f.track(t, own)
+		check(t, f, before)
+	})
+
+	t.Run("marked read before it arrived", func(t *testing.T) {
+		f := newFixture(t)
+		res, err := f.MarkRead(ctx, "obj", []string{"c1"})
+		require.NoError(t, err)
+		require.Equal(t, []string{"c1"}, res.Pending)
+		before, _ := newer(t, f)
+		f.track(t, older())
+		check(t, f, before)
+		heads, pending, err := f.Frontier(ctx, "obj")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"c1"}, heads)
+		assert.Empty(t, pending)
+	})
+}
+
 // A chain of changes with one key classified a second time ends on the
 // entry it had: the newest change's, with its stateSeq.
 func TestTrack_KeyedChainAppliedAgainKeepsItsEntry(t *testing.T) {

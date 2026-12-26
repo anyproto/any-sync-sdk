@@ -119,7 +119,8 @@ replaying it needs no per-version migration code.
   runs it again after a delay that doubles up to a minute.
   The captured view covers the registry, the catalog and the compiled
   parts. `Types().Properties`, `PatchProperty` and `RemoveProperty` read
-  the live collection and answer empty or not found during the wipe;
+  the live collection and answer empty or not found during the wipe, and
+  so do the same calls on `Collections()`, which go through them;
   `Store.Classify` answers unknown for a definition whose row the wipe has
   dropped. `RemovePart` and `RemoveDataset` wait for the rebuild.
 - **A cut definition rebuild finishes first.** The captured view lives in
@@ -215,7 +216,7 @@ Space store start (spaceimpl/attachment.go::Start):
   0c. StartReindexSweep: scan _meta for this space's stale objects (`hv`, `uv`,
       or interrupted rebuild flags) and load them in the background, paced
 
-Object load (spaceobjects/reindex.go, spaceobjects/store.go::loadObject):
+Object load (spaceobjects/reindex.go, spaceobjects/lifecycle.go::loadObject):
   4. Capture local-scope leaves (per-object datasets by declared field,
      the shared objects row also by per-property scope from the registry),
      or, for a rebuild already in flight, take the leaves persisted by
@@ -226,7 +227,7 @@ Object load (spaceobjects/reindex.go, spaceobjects/store.go::loadObject):
      baseline (`_meta.rb`, `_reindex_parked`), and list a definition
      object in `space:<id>.rd`, in one WriteTx before anything is wiped
   5a. Freeze a definition object: the registry captures its property
-     definitions and shortIds
+     definitions and shortIds, the store its compiled parts
   6. Wipe the object's row in each shared collection and the space-level
      history rows, then drop every `<objectId>_*` collection and record
      the wipe in one WriteTx
@@ -320,7 +321,7 @@ recorded marks clears `upgradeRequired` and unlocks the space automatically.
 - `internal/spaceobjects/readtracking.go`: read classification, limited
   to first applies during a rebuild
 - `internal/types/registry_live.go`: the frozen view of a rebuilding owner
-- `internal/spaceobjects/store.go`: `loadObject` drives the sequence
+- `internal/spaceobjects/lifecycle.go`: `loadObject` drives the sequence
 - `internal/object/object.go`: `ColdRestore` / `replayLocked` replay the
   tree from the rewound watermark
 - `internal/techspace/crdtversion.go`: the CRDT version mark

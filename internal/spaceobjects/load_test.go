@@ -810,6 +810,37 @@ func TestLoad_RebuildOfAnUnseededObjectTracksPastThePublishedFrontier(t *testing
 	assert.Equal(t, ltSorted(append([]string{first[2]}, later...)), unread)
 }
 
+// No device published a frontier for an object this store never seeded.
+// The rebuild that first tracks it seeds everything it restores as read,
+// and a change that arrives afterwards is unread.
+func TestLoad_RebuildOfAnUnseededObjectSeedsWhatItRestores(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	w := env.open(t, "writer", 1)
+	objectId, _ := w.createWithHistory(3)
+	untracked := ltTypes(1, env.probe)
+	untracked[0].Datasets[0].ReadTracking = nil
+	r := env.openTypes(t, "reader", untracked)
+	r.get(objectId)
+	require.Nil(t, r.st.ReadState())
+	r.close()
+	w.appendHistory(w.get(objectId), 3, 2)
+
+	r = env.open(t, "reader", 2)
+	obj := r.get(objectId)
+	assert.False(t, obj.Controller().ReindexPending())
+	seeded, unread := r.readState(objectId)
+	assert.True(t, seeded)
+	assert.Empty(t, unread)
+	r.close()
+
+	newest := w.appendHistory(w.get(objectId), 5, 1)
+	w.close()
+	r = env.open(t, "reader", 2)
+	r.get(objectId)
+	_, unread = r.readState(objectId)
+	assert.Equal(t, newest, unread)
+}
+
 // A forced rebuild rewinds twice: at Reindex and at the load it starts.
 // The second rewind keeps what the first recorded.
 func TestLoad_ForcedRebuildClassifiesOnlyParkedChanges(t *testing.T) {
@@ -901,6 +932,24 @@ func TestLoad_RebuildWithoutReadTrackingRecordsNoBaseline(t *testing.T) {
 	names, err := s.db.GetCollectionNames(env.ctx)
 	require.NoError(t, err)
 	assert.NotContains(t, names, crdt.ReindexParkedCollectionName)
+}
+
+// A parked change of another object is not this rebuild's: the rewind
+// keeps it and creates no table for it.
+func TestLoad_RebuildLeavesTheParkedChangesOfOtherObjects(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	s := env.open(t, "sdk", 1)
+	objectId, _ := s.createWithHistory(3)
+	require.NoError(t, s.st.Park(env.ctx, DetachedRow{ChangeId: "parked", SpaceId: env.spaceId, ObjectId: "another", Dataset: ltDataset}))
+	s.close()
+
+	s = env.open(t, "sdk", 2)
+	s.cut(objectId, 2)
+	names, err := s.db.GetCollectionNames(env.ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, names, crdt.ReindexParkedCollectionName)
+	s.get(objectId)
+	assert.Len(t, countDetached(t, env.ctx, s.st), 1)
 }
 
 // A rebuild left in flight by a build that recorded no baseline classifies

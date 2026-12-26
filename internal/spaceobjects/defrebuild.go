@@ -50,11 +50,15 @@ func (s *Store) definitionRebuildOf(ctx context.Context, objectId string) (d def
 func (s *Store) rewindInTx(ctx context.Context, objectId string, d definitionRebuild) (rw crdt.ReindexRewind, err error) {
 	baseline := s.readState != nil
 	rw.Baseline = baseline
-	detColl, err := s.detachedIfExists(ctx)
+	parked, err := s.hasDetachedForObject(ctx, objectId)
 	if err != nil {
 		return rw, err
 	}
-	if detColl != nil {
+	if parked {
+		detColl, derr := s.detachedIfExists(ctx)
+		if derr != nil {
+			return rw, derr
+		}
 		rw.Unpark = func(txCtx context.Context) ([]string, error) {
 			if !baseline {
 				return nil, unparkObjectInColl(txCtx, detColl, objectId)
@@ -75,6 +79,9 @@ func (s *Store) rewindInTx(ctx context.Context, objectId string, d definitionReb
 }
 
 func (s *Store) definitionRebuilding(objectId string) bool {
+	if s.defRebuildCount.Load() == 0 {
+		return false
+	}
 	s.defRebuildMu.Lock()
 	defer s.defRebuildMu.Unlock()
 	_, ok := s.defRebuilds[objectId]
@@ -86,7 +93,10 @@ func (s *Store) setDefinitionRebuilding(objectId string) {
 	if s.defRebuilds == nil {
 		s.defRebuilds = make(map[string]struct{})
 	}
-	s.defRebuilds[objectId] = struct{}{}
+	if _, listed := s.defRebuilds[objectId]; !listed {
+		s.defRebuilds[objectId] = struct{}{}
+		s.defRebuildCount.Add(1)
+	}
 	s.defRebuildMu.Unlock()
 }
 
@@ -119,6 +129,9 @@ func (s *Store) freezeDefinition(ctx context.Context, objectId string) error {
 }
 
 func (s *Store) frozenPartsOf(objectId string) (parts *types.CompiledType, frozen bool) {
+	if !s.reg.IsFrozen(objectId) {
+		return nil, false
+	}
 	s.defRebuildMu.Lock()
 	defer s.defRebuildMu.Unlock()
 	parts, frozen = s.frozenParts[objectId]
@@ -140,7 +153,10 @@ func (s *Store) unfreezeDefinition(objectId string) bool {
 func (s *Store) forgetDefinitionRebuild(objectId string) bool {
 	s.defRebuildMu.Lock()
 	_, listed := s.defRebuilds[objectId]
-	delete(s.defRebuilds, objectId)
+	if listed {
+		delete(s.defRebuilds, objectId)
+		s.defRebuildCount.Add(-1)
+	}
 	s.defRebuildMu.Unlock()
 	return s.unfreezeDefinition(objectId) || listed
 }

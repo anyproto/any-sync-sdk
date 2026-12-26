@@ -211,7 +211,7 @@ func TestSharedDataset_ReindexWipeClearsOnlyThisObject(t *testing.T) {
 	writeTitle(t, ctx, c1, "obj1", notes, "n1", "v2", "note")
 	writeTitle(t, ctx, c2, "obj2", samples, "r1", "v1", "two")
 
-	_, err = store.wipeForReindex(ctx, "obj1", c1)
+	err = store.wipeForReindex(ctx, "obj1", c1)
 	require.NoError(t, err)
 
 	coll, err := store.keyedCollection(ctx, samples)
@@ -365,7 +365,7 @@ func TestSharedDataset_ReindexWipeNotifiesSubscribers(t *testing.T) {
 	all := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
 	other := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{ObjectId: "obj2", Dataset: samples}, crdt.KeyedRows("obj2"))
 
-	_, err = store.wipeForReindex(ctx, "obj1", c1)
+	err = store.wipeForReindex(ctx, "obj1", c1)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"obj1/r1", "obj1/r2"}, removedIds(t, ctx, all, 2))
 	assertQuiet(t, ctx, other)
@@ -679,7 +679,7 @@ func TestSharedDataset_PurgeAndReconcileKeyedRemovalAboveSnapshotWatermark(t *te
 		require.NoError(t, err)
 		sub := subscribeKeyedRows(t, ctx, store, coll, subscribe.Scope{AllObjects: true, Dataset: samples}, nil)
 
-		_, err = store.wipeForReindex(ctx, "obj1", c1)
+		err = store.wipeForReindex(ctx, "obj1", c1)
 		require.NoError(t, err)
 		ev := waitEv(t, sub)
 		require.Len(t, ev.Removed, 1)

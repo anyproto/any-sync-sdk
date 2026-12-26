@@ -261,6 +261,55 @@ func (d *writeHookDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
 	return d.DB.WriteTx(ctx)
 }
 
+// A copy and a property write of an object land while the rebuild of
+// their type has wiped its definitions: both read the definitions the type
+// held before the wipe.
+func TestObjects_CopyAndSetDuringARebuildOfTheirType(t *testing.T) {
+	e := newLifecycleEnv(t, "write-in-rebuild")
+	db := &writeHookDB{DB: e.s.db}
+	e.s.db = db
+	id := e.addSpace(t, techspace.SpaceIndexRecord{})
+	sp, a := e.load(t, id)
+	typeId, objId := seedObject(t, e.ctx, sp)
+	propId, err := sp.Types().AddProperty(e.ctx, typeId, space.PropertyDraft{Name: "Title", Kind: space.PropertyKindString})
+	require.NoError(t, err)
+	_, err = sp.Properties().Set(e.ctx, objId, typeId, map[string]any{propId: "first"})
+	require.NoError(t, err)
+
+	require.NoError(t, crdt.MarkSnapshotRowsStale(e.ctx, e.s.db, id, []string{typeId}))
+	a.store.Drop(typeId)
+	var (
+		fired           atomic.Bool
+		copyId          string
+		copyErr, setErr error
+	)
+	atWipe := func() {
+		// The type's own collections are wiped.
+		if props, _ := sp.Types().Properties(e.ctx, typeId); len(props) > 0 || !fired.CompareAndSwap(false, true) {
+			return
+		}
+		copyId, copyErr = sp.Objects().Create(e.ctx, space.CreateObjectOpts{From: objId})
+		_, setErr = sp.Properties().Set(e.ctx, objId, typeId, map[string]any{propId: "second"})
+	}
+	db.before.Store(&atWipe)
+	_, err = a.store.Get(e.ctx, typeId)
+	db.before.Store(nil)
+	require.NoError(t, err)
+	require.True(t, fired.Load(), "the type was rebuilt")
+	require.NoError(t, copyErr)
+	require.NoError(t, setErr)
+
+	row, err := sp.Objects().Get(e.ctx, copyId)
+	require.NoError(t, err)
+	assert.Equal(t, "first", row.GetString(typeId, propId))
+	row, err = sp.Objects().Get(e.ctx, objId)
+	require.NoError(t, err)
+	assert.Equal(t, "second", row.GetString(typeId, propId))
+	props, err := sp.Types().Properties(e.ctx, typeId)
+	require.NoError(t, err)
+	assert.Len(t, props, 1)
+}
+
 // RemovePart and RemoveDataset name every duplicate of what they remove in
 // the delete they write. They read the duplicates from the type's
 // collections, so they wait for a rebuild of the type that has wiped them.
@@ -301,21 +350,38 @@ func TestRemovePartAndDataset_WaitForARebuildOfTheType(t *testing.T) {
 
 			require.NoError(t, crdt.MarkSnapshotRowsStale(e.ctx, e.s.db, id, []string{typeId}))
 			a.store.Drop(typeId)
-			removed := make(chan error, 1)
-			var fired atomic.Bool
+			removed, started := make(chan error, 1), make(chan struct{})
+			var fired, early atomic.Bool
 			atWipe := func() {
 				if len(heads()) > 0 || !fired.CompareAndSwap(false, true) {
 					return
 				}
-				go func() { removed <- remove(e.ctx, sp, typeId, part) }()
-				// The removal reads the type's definitions meanwhile.
-				time.Sleep(100 * time.Millisecond)
+				go func() {
+					close(started)
+					removed <- remove(e.ctx, sp, typeId, part)
+				}()
+				<-started
+				// An absence: a removal that reads the wiped collections
+				// ends within milliseconds, one that waits for the type
+				// cannot end before this hook returns.
+				select {
+				case rerr := <-removed:
+					early.Store(true)
+					removed <- rerr
+				case <-time.After(50 * time.Millisecond):
+				}
 			}
 			db.before.Store(&atWipe)
 			_, err = a.store.Get(e.ctx, typeId)
+			db.before.Store(nil)
+			var removeErr error
+			if fired.Load() {
+				removeErr = <-removed
+			}
 			require.NoError(t, err)
 			require.True(t, fired.Load(), "the type was rebuilt")
-			require.NoError(t, <-removed)
+			assert.False(t, early.Load(), "the removal waits for the rebuild")
+			require.NoError(t, removeErr)
 			assert.Empty(t, heads(), "no duplicate of the dataset is left")
 		})
 	}

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -225,7 +225,7 @@ func TestReindex_WipeClearsOnlyThisObject(t *testing.T) {
 	require.NoError(t, err)
 	upsert(t, ctx, notes, "rec1", func(a *anyenc.Arena, v *anyenc.Value) { v.Set("text", a.NewString("hello")) })
 
-	_, err = s.wipeForReindex(ctx, "obj1", ctrl)
+	err = s.wipeForReindex(ctx, "obj1", ctrl)
 	require.NoError(t, err)
 
 	_, err = shared.FindId(ctx, "obj1")
@@ -250,7 +250,7 @@ func TestReindex_WipeClearsOnlyThisObject(t *testing.T) {
 func TestReindex_WipeIsIdempotent(t *testing.T) {
 	ctx, s, ctrl := reindexStore(t)
 	for range 2 {
-		_, err := s.wipeForReindex(ctx, "obj1", ctrl)
+		err := s.wipeForReindex(ctx, "obj1", ctrl)
 		require.NoError(t, err)
 	}
 }
@@ -323,7 +323,7 @@ func TestReindex_WipeFailureAbortsRebuild(t *testing.T) {
 	ctx, s, ctrl := reindexStore(t)
 	require.NoError(t, s.db.Close())
 
-	_, err := s.wipeForReindex(ctx, "obj1", ctrl)
+	err := s.wipeForReindex(ctx, "obj1", ctrl)
 	require.Error(t, err, "a failed wipe must surface")
 
 	_, err = s.reindexPrepare(ctx, "obj1", ctrl, []string{reindexNotes})
@@ -439,7 +439,7 @@ func TestReindex_PropertiesVersionBumpRebuildsRow(t *testing.T) {
 	current := open(properties.LocalVersion)
 	assert.Equal(t, []string{properties.Dataset}, current.StaleDatasets(), "rows built under the previous version are rebuilt")
 	require.NoError(t, current.ResetForReindex(ctx, nil))
-	_, err = s.wipeForReindex(ctx, "obj1", current)
+	err = s.wipeForReindex(ctx, "obj1", current)
 	require.NoError(t, err)
 	require.NoError(t, current.ApplyChange(ctx, create))
 
@@ -1602,19 +1602,21 @@ func TestDefinitionRebuild_SweepMeetsUserOpens(t *testing.T) {
 	for r := range rounds {
 		d.restart()
 		require.NoError(t, crdt.MarkSnapshotRowsStale(d.ctx, d.db, ucSpaceId, slices.Concat(typeIds, objs)))
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for _, id := range slices.Concat(typeIds, objs) {
-				_, _ = d.st.Get(d.ctx, id)
+		func() {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for _, id := range slices.Concat(typeIds, objs) {
+					_, _ = d.st.Get(d.ctx, id)
+				}
+			}()
+			defer func() { <-done }()
+			order := slices.Clone(objs)
+			rand.New(rand.NewPCG(uint64(r), 0)).Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+			for _, id := range order {
+				d.get(id)
 			}
 		}()
-		order := slices.Clone(objs)
-		rand.New(rand.NewSource(int64(r))).Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
-		for _, id := range order {
-			d.get(id)
-		}
-		<-done
 		d.drain()
 		lost := 0
 		for _, o := range objs {
@@ -1666,6 +1668,14 @@ func TestDefinitionRebuild_DrainPassRunningAcrossTheWipeApplies(t *testing.T) {
 			require.Len(t, countDetached(t, d.ctx, d.st), 1)
 			tree := d.sp.tree(f.obj)
 			tree.Lock()
+			locked := true
+			unlock := func() {
+				if locked {
+					locked = false
+					tree.Unlock()
+				}
+			}
+			defer unlock()
 			d.deliver(f.def) // wakes the drainer, whose pass stops at the tree lock
 			require.Eventually(t, func() bool {
 				if d.st.drainMu.TryLock() {
@@ -1683,14 +1693,16 @@ func TestDefinitionRebuild_DrainPassRunningAcrossTheWipeApplies(t *testing.T) {
 					}
 					fired = true
 					f.checkFrozenView()
-					tree.Unlock()
-					assert.Eventually(t, func() bool { return len(countDetached(t, d.ctx, d.st)) == 0 },
-						10*time.Second, 10*time.Millisecond)
+					unlock()
+					assert.Eventually(t, func() bool {
+						n, err := parkedCount(d.ctx, d.st)
+						return err == nil && n == 0
+					}, 10*time.Second, 10*time.Millisecond)
 				})
 				d.reindex(ucTypeId)
 				require.True(t, fired)
 			} else {
-				tree.Unlock()
+				unlock()
 			}
 			d.drain()
 			assert.Equal(t, "t", f.value(f.obj))
@@ -2029,7 +2041,7 @@ func TestDefinitionRebuild_CutCollectionKeepsItsParentAtTheNextOpen(t *testing.T
 	def, err := d.st.rewindForReindex(d.ctx, obj.Controller(), nil)
 	require.NoError(t, err)
 	require.True(t, def.listed)
-	_, err = d.st.wipeForReindex(d.ctx, coll, obj.Controller())
+	err = d.st.wipeForReindex(d.ctx, coll, obj.Controller())
 	require.NoError(t, err)
 	require.Nil(t, d.rawRow(coll))
 
@@ -2297,11 +2309,12 @@ func TestDefinitionRebuild_TypeAppliesItsOwnRecordsInline(t *testing.T) {
 			if rebuild {
 				f.markStale(ucTypeId)
 			}
-			d.st.drainMu.Lock()
-			d.get(ucTypeId)
-			parked := countDetached(t, d.ctx, d.st)
-			d.deliver(noteStep("edit", 40, note{"rec1", "title", "second"}))
-			d.st.drainMu.Unlock()
+			var parked []DetachedRow
+			d.drainHeld(func() {
+				d.get(ucTypeId)
+				parked = countDetached(t, d.ctx, d.st)
+				d.deliver(noteStep("edit", 40, note{"rec1", "title", "second"}))
+			})
 			assert.Empty(t, parked, "the load parks none of the type's own records")
 			d.drain()
 			assert.Equal(t, "first", f.noteField("rec0", "title"))
@@ -2359,11 +2372,11 @@ func TestDefinitionRebuild_TypeParksOwnRecordsOfChangedDefinitions(t *testing.T)
 				"kind", "string", "mutableBy", "any"))
 			d.put(noteStep("n1", 32, note{"rec1", "title", "first"}))
 			d.put(noteStep("x1", 33, note{"rec1", "extra", "new"}))
-			d.st.drainMu.Lock()
-			d.get(ucTypeId)
-			d.deliver(noteStep("e0", 40, note{"rec0", "title", "second"}))
-			d.deliver(noteStep("e1", 41, note{"rec1", "title", "second"}))
-			d.st.drainMu.Unlock()
+			d.drainHeld(func() {
+				d.get(ucTypeId)
+				d.deliver(noteStep("e0", 40, note{"rec0", "title", "second"}))
+				d.deliver(noteStep("e1", 41, note{"rec1", "title", "second"}))
+			})
 			d.drain()
 			d.drain()
 			assert.Equal(t, "second", f.noteField("rec0", "title"))
@@ -2390,13 +2403,24 @@ func TestDefinitionRebuild_TypeAppliesItsOwnValueOfANewDefinition(t *testing.T) 
 	d.put(def2)
 	d.put(defRebuildStep(ucTypeId, "self2", 6, ucRow(ucTypeId, ucPair(ucTypeId, def2.ch.ChangeId), false,
 		crdt.Op{Type: crdt.OpSet, Payload: ucMulti(a, ucTypeId+"."+ucPropS2, a.NewString("own"))})))
-	d.st.drainMu.Lock()
-	d.get(ucTypeId)
-	own, parked := d.rawRow(ucTypeId).GetString(ucTypeId, ucPropS2), countDetached(t, d.ctx, d.st)
-	d.st.drainMu.Unlock()
+	var (
+		own    string
+		parked []DetachedRow
+	)
+	d.drainHeld(func() {
+		d.get(ucTypeId)
+		own, parked = d.rawRow(ucTypeId).GetString(ucTypeId, ucPropS2), countDetached(t, d.ctx, d.st)
+	})
 	assert.Equal(t, "own", own)
 	assert.Empty(t, parked)
 	assert.Empty(t, d.rejKeys(ucTypeId))
+}
+
+// drainHeld runs fn while no drain pass can run.
+func (d *ucDev) drainHeld(fn func()) {
+	d.st.drainMu.Lock()
+	defer d.st.drainMu.Unlock()
+	fn()
 }
 
 // deliverLocalValue creates the type with a synced and a local property,

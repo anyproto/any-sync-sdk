@@ -49,6 +49,14 @@ func countDetached(t *testing.T, ctx context.Context, store *Store) []DetachedRo
 	return rows
 }
 
+func parkedCount(ctx context.Context, store *Store) (n int, err error) {
+	err = store.IterDetached(ctx, func(DetachedRow) bool {
+		n++
+		return true
+	})
+	return n, err
+}
+
 func gateChange(dataVersion string) *crdt.Change {
 	return &crdt.Change{
 		SpaceId:     "spaceA",

@@ -829,6 +829,9 @@ func (c *Controller) ReindexPending() bool {
 // ReindexBaseline returns what the object had applied when the pending
 // rebuild rewound it; nil when no rebuild is pending or none was recorded.
 func (c *Controller) ReindexBaseline() *ReindexBaseline {
+	if c == nil {
+		return nil
+	}
 	return c.reindexBaseline
 }
 
@@ -1005,9 +1008,12 @@ func (c *Controller) PersistVersionsWith(ctx context.Context, deferred []LocalLe
 	if err != nil {
 		return fmt.Errorf("crdt: open reindex local: %w", err)
 	}
-	parkedColl, err := reindexParkedSide.open(ctx, c.db, false)
-	if err != nil {
-		return fmt.Errorf("crdt: open reindex parked: %w", err)
+	// Parked ids are stored with a baseline only.
+	var parkedColl anystore.Collection
+	if c.reindexBaseline != nil {
+		if parkedColl, err = reindexParkedSide.open(ctx, c.db, false); err != nil {
+			return fmt.Errorf("crdt: open reindex parked: %w", err)
+		}
 	}
 	tx, err := c.db.WriteTx(ctx)
 	if err != nil {

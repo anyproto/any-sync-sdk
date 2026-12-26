@@ -21,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/object"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
+	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 	"github.com/anyproto/any-sync-sdk/space"
 )
 
@@ -577,6 +578,9 @@ func (s *Store) dropObjectCollectionsForReindex(ctx context.Context, objectId st
 		return nil, fmt.Errorf("spaceobjects: reindex list collections %s: %w", objectId, err)
 	}
 	prefix := objectId + "_"
+	// The schema gate reads shortIds. Dropped first, a change that arrives
+	// during the wipe parks instead of losing its values.
+	s.dropCollectionByName(ctx, prefix+typetype.ShortIdsDataset)
 	var preserved []string
 	for _, name := range names {
 		if !strings.HasPrefix(name, prefix) {

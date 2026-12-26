@@ -400,11 +400,11 @@ func (s *Store) mayAffectCollectionParent(ch *crdt.Change) (affected bool) {
 }
 
 type pendingStampEntry struct {
+	stamp     crdt.ObjectStamp
 	versionId crdt.VersionId
 	applySeq  uint64
 	// batchSeq is Object.BatchApplySeq of the chunk that last queued the stamp.
 	batchSeq uint64
-	stamp    crdt.ObjectStamp
 }
 
 // pendingStamps holds one object's coalesced stamp entries for the current replay batch.
@@ -414,12 +414,12 @@ type pendingStamps struct {
 
 type stampDispatch struct {
 	ctrl      *crdt.Controller
-	replaying bool
 	source    any
 	ch        *crdt.Change
+	stamps    []crdt.ObjectStamp
 	applySeq  uint64
 	batchSeq  uint64
-	stamps    []crdt.ObjectStamp
+	replaying bool
 }
 
 type stampEvent struct {
@@ -428,11 +428,11 @@ type stampEvent struct {
 	objectId   string
 	versionId  crdt.VersionId
 	changeId   string
+	storeEpoch string
+	stamp      crdt.ObjectStamp
 	traceIds   []string
 	applySeq   uint64
 	batchSeq   uint64
-	storeEpoch string
-	stamp      crdt.ObjectStamp
 }
 
 // postDocRead names one event's row: captured at commit, stored under rowId.
@@ -445,10 +445,43 @@ type postDocRead struct {
 	batchSeq uint64
 }
 
-type resolvedRow struct {
+type storedRow struct {
 	row  *anyenc.Value
 	err  error
 	done bool
+}
+
+// storedRows reads the rows of a change's records from storage, each once.
+type storedRows struct {
+	ctx     context.Context
+	ctrl    *crdt.Controller
+	ch      *crdt.Change
+	records []crdt.AppliedRecord
+	rows    []storedRow
+	logged  bool
+}
+
+func (r *storedRows) row(i int) (*anyenc.Value, error) {
+	if i < 0 || i >= len(r.records) || !liveRecord(&r.records[i]) {
+		return nil, nil
+	}
+	ar := &r.records[i]
+	if ar.PostDoc != nil {
+		return ar.PostDoc, nil
+	}
+	if r.rows == nil {
+		r.rows = make([]storedRow, len(r.records))
+	}
+	m := &r.rows[i]
+	if !m.done {
+		m.done = true
+		m.row, m.err = lookupLiveStored(r.ctx, r.ctrl, r.ch.Dataset, ar.Id)
+		if m.err != nil && !r.logged {
+			r.logged = true
+			logPostValueReadFailed(r.ch, ar.Id, m.err)
+		}
+	}
+	return m.row, m.err
 }
 
 // dispatchObjectStamps emits shared-row stamps immediately on single writes, or coalesces them during replay batches.
@@ -764,49 +797,51 @@ func (s *Store) resolvePostDoc(ctx context.Context, r postDocRead) (*anyenc.Valu
 	return stored, nil
 }
 
-// appliedPostValueFor reads each record's row once: the event's ops and every subscriber see the same row.
+// appliedPostValueFor resolves the rows of a change's event once, when the
+// event is built: its ops and every subscriber see the same rows. A change of
+// the objects dataset has one row, whatever the number of its records.
 func (s *Store) appliedPostValueFor(ctx context.Context, obj *object.Object, ch *crdt.Change, records []crdt.AppliedRecord) subscribe.PostValueFn {
 	if obj == nil || obj.Controller() == nil {
 		return noController
 	}
-	ctrl := obj.Controller()
-	batchSeq := obj.BatchApplySeq()
+	objects := ch.Dataset == properties.Dataset
+	last, captured := -1, true
+	for i := range records {
+		if liveRecord(&records[i]) {
+			last = i
+			captured = captured && records[i].PostDoc != nil
+		}
+	}
+	switch {
+	case last < 0:
+		return noRow
+	case captured && !objects:
+		return capturedRows(records)
+	case !objects && len(records) > 1:
+		return (&storedRows{ctx: ctx, ctrl: obj.Controller(), ch: ch, records: records}).row
+	}
+	ar := &records[last]
 	var (
-		first  resolvedRow
-		rest   []resolvedRow
-		logged bool
+		row *anyenc.Value
+		err error
 	)
+	if ar.PostDoc == nil {
+		row, err = lookupLiveStored(ctx, obj.Controller(), ch.Dataset, ar.Id)
+	} else {
+		row, err = s.resolvePostDoc(ctx, postDocRead{
+			ctrl: obj.Controller(), captured: ar.PostDoc, dataset: ch.Dataset, rowId: ar.Id, batchSeq: obj.BatchApplySeq(),
+		})
+	}
+	if err != nil {
+		logPostValueReadFailed(ch, ar.Id, err)
+	} else if captured && row == ar.PostDoc {
+		return capturedRows(records)
+	}
 	return func(i int) (*anyenc.Value, error) {
-		if i < 0 || i >= len(records) {
+		if i < 0 || i >= len(records) || !liveRecord(&records[i]) {
 			return nil, nil
 		}
-		ar := &records[i]
-		if !ar.Wrote || ar.Deleted || ar.Id == "" {
-			return nil, nil
-		}
-		m := &first
-		if i > 0 {
-			if rest == nil {
-				rest = make([]resolvedRow, len(records)-1)
-			}
-			m = &rest[i-1]
-		}
-		if m.done {
-			return m.row, m.err
-		}
-		m.done = true
-		if ar.PostDoc != nil {
-			m.row, m.err = s.resolvePostDoc(ctx, postDocRead{
-				ctrl: ctrl, captured: ar.PostDoc, dataset: ch.Dataset, rowId: ar.Id, batchSeq: batchSeq,
-			})
-		} else {
-			m.row, m.err = lookupLiveStored(ctx, ctrl, ch.Dataset, ar.Id)
-		}
-		if m.err != nil && !logged {
-			logged = true
-			logPostValueReadFailed(ch, ar.Id, m.err)
-		}
-		return m.row, m.err
+		return row, err
 	}
 }
 
@@ -1392,7 +1427,23 @@ func hasCreationMarker(derived []crdt.Op) bool {
 	})
 }
 
+func noRow(int) (*anyenc.Value, error) { return nil, nil }
+
 func noController(int) (*anyenc.Value, error) { return nil, errNoController }
+
+// liveRecord reports whether the apply wrote ar and left its row in place.
+func liveRecord(ar *crdt.AppliedRecord) bool {
+	return ar.Wrote && !ar.Deleted && ar.Id != ""
+}
+
+func capturedRows(records []crdt.AppliedRecord) subscribe.PostValueFn {
+	return func(i int) (*anyenc.Value, error) {
+		if i < 0 || i >= len(records) || !liveRecord(&records[i]) {
+			return nil, nil
+		}
+		return records[i].PostDoc, nil
+	}
+}
 
 // lookupLiveStored reads the row stored under storeId for an event: (nil, nil)
 // when it is absent or a tombstone.

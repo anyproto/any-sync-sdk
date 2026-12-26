@@ -120,8 +120,7 @@ type Object struct {
 	// exactly once from the close path (after the closed flag is set)
 	// — releases handles the controller doesn't own (the object's
 	// `__history` collection). Optional.
-	onClose              func()
-	accountScopedUpgrade bool
+	onClose func()
 
 	// tree's own lock (synctree.Lock) is the single mutex guarding
 	// all writes into the Controller: LocalWrite, replayLocked (via
@@ -131,11 +130,18 @@ type Object struct {
 	// synchandler-driven Update) must NOT try to re-lock.
 	tree objecttree.ObjectTree
 
-	batchApplySeq     uint64
-	spaceId           string
-	closed            bool
-	batchNotifyMore   bool
-	pendingParentSync bool
+	// catchUpWait is the pause after the last failed CatchUp and
+	// catchUpAt its end; both are zero without one since the gap
+	// appeared. Guarded by tree.Lock.
+	catchUpAt     time.Time
+	spaceId       string
+	catchUpWait   time.Duration
+	batchApplySeq uint64
+
+	accountScopedUpgrade bool
+	closed               bool
+	batchNotifyMore      bool
+	pendingParentSync    bool
 	// replaying is true while replayLocked iterates a batch. Read by
 	// the AfterApply hook (same lock) to tell a bulk replay from a
 	// single local write. See Replaying.
@@ -152,11 +158,6 @@ type Object struct {
 	// purges the object's projection. Every write entry point checks
 	// it, so no apply can land between the purge and the eviction.
 	deleted bool
-	// catchUpWait is the pause after the last failed CatchUp and
-	// catchUpAt its end; both are zero without one since the gap
-	// appeared. Guarded by tree.Lock.
-	catchUpWait time.Duration
-	catchUpAt   time.Time
 }
 
 // Config carries the dependencies object.New wires onto a new
@@ -643,6 +644,7 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 
 func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAfterApply) {
 	o.pendingParentSync = false
+	o.batchApplySeq = 0
 	for i := range deferred {
 		o.batchApplySeq = max(o.batchApplySeq, deferred[i].res.ApplySeq)
 	}
@@ -657,7 +659,9 @@ func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAft
 	}
 }
 
-// BatchApplySeq is the highest apply sequence of the committed chunk being notified, 0 outside one.
+// BatchApplySeq is the highest apply sequence of the committed chunk being
+// notified, 0 outside one. Only safe to call from the AfterApply hook, which
+// runs under tree.Lock.
 func (o *Object) BatchApplySeq() uint64 {
 	if o == nil {
 		return 0

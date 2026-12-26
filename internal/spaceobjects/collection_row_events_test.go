@@ -1954,6 +1954,40 @@ func TestCollectionRowEvents_StoredRowReadOnlyBehindAMemberPass(t *testing.T) {
 	}
 }
 
+// An objects change with two records writes one row: behind a member pass its
+// event reads storage once, and the ops of both records follow that row.
+func TestCollectionRowEvents_TwoRecordChangeReadsItsRowOnce(t *testing.T) {
+	e := newRowEventsEnv(t)
+	sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
+	reads := e.countEventReads()
+	a := &anyenc.Arena{}
+	ch := rowEventsDescribe("M-own", "d")
+	ch.Records = append(ch.Records, crdt.RecordChange{Id: "M", Ops: []crdt.Op{
+		{Type: crdt.OpSet, Path: []string{anytype.TypeId, "name"}, Payload: a.NewString("n")},
+	}})
+	own := e.stage("M", ch)
+	e.reparentBetween("C")
+	require.NoError(t, own())
+	require.Nil(t, e.between)
+
+	var updates []space.SubRecord
+	for _, ev := range sub.Events().GetAll() {
+		if ev.ChangeId == "M-own" {
+			updates = append(updates, ev.Updated...)
+		}
+	}
+	require.Len(t, updates, 1)
+	stored := e.storedRow("M")
+	require.Equal(t, "n", stored.GetString(anytype.TypeId, "name"))
+	assert.Equal(t, rowEventsFields(stored), rowEventsFields(updates[0].Doc))
+	mirror := &rowEventsMirror{doc: (&anyenc.Arena{}).NewObject()}
+	mirror.apply(updates[0].Ops)
+	assert.Equal(t, "d", mirror.doc.GetString(anytype.TypeId, "description"))
+	assert.Equal(t, "n", mirror.doc.GetString(anytype.TypeId, "name"))
+	assert.EqualValues(t, 1, reads.Load())
+	require.NoError(t, sub.Err())
+}
+
 // A record write of two records, with no row captured, reads each record's row
 // from storage once: the event carries both.
 func TestCollectionRowEvents_TwoRecordChangeOfAnotherDatasetReadsEachRow(t *testing.T) {

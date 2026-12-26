@@ -703,7 +703,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 	if hasDelete(rc.Ops) {
 		if isTombstone(existing) {
 			m.absorbTombstone(existing)
-			// Delivered before the delete, this change would have stamped.
+			// It stamps where it lands before the delete, so it does here too.
 			m.stampEligible = ch.IsSynced()
 			if rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId) {
 				stampAddSeq(a, existing, ch.AddSeq)
@@ -791,7 +791,7 @@ func (m *recordModifier) Modify(a *anyenc.Arena, existing *anyenc.Value) (out *a
 		m.drainDerivedTo(&ac)
 	} else if isTombstone(existing) {
 		m.absorbTombstone(existing)
-		m.stampEligible = ch.IsSynced() // as for a delete above
+		m.stampEligible = ch.IsSynced()
 		m.rejections = append(m.rejections, OpRejection{OpIndex: -1, Err: ErrRecordDeleted})
 		if rc.Upsert && lowerCreationMarker(a, existing, ch.VersionId) {
 			stampAddSeq(a, existing, ch.AddSeq)

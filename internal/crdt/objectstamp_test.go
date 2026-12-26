@@ -386,8 +386,8 @@ func TestObjectStamp_GatedOutStampNotReported(t *testing.T) {
 	assert.NotNil(t, ctrl.Get(ctx, stampNotes, "r2"), "the dataset write itself landed")
 }
 
-// Deleting an already-deleted record writes nothing and stamps nothing.
-func TestObjectStamp_RedeleteNoStamp(t *testing.T) {
+// Deleting an already-deleted record keeps the tombstone and stamps the object.
+func TestObjectStamp_RedeleteStamps(t *testing.T) {
 	ctrl, _ := newStampFixture(t, notesSchema)
 	a := &anyenc.Arena{}
 	createObjectsRow(t, ctrl, "v1", 100)
@@ -400,8 +400,35 @@ func TestObjectStamp_RedeleteNoStamp(t *testing.T) {
 	res, err := ctrl.ApplyChangeWithResult(ctx, stampChange(stampNotes, "v4", 400,
 		RecordChange{Id: "r1", Ops: []Op{{Type: OpDelete}}}))
 	require.NoError(t, err)
-	assert.Empty(t, res.ObjectStamps)
-	assert.EqualValues(t, 300, modifiedAtOf(t, ctrl))
+	assert.Len(t, res.ObjectStamps, 1)
+	assert.EqualValues(t, 400, modifiedAtOf(t, ctrl))
+}
+
+// A write that races the delete of its record leaves the same stamp in either
+// delivery order.
+func TestObjectStamp_RaceWithDeleteConverges(t *testing.T) {
+	a := &anyenc.Arena{}
+	del := RecordChange{Id: "r1", Ops: []Op{{Type: OpDelete}}}
+	for name, racing := range map[string]RecordChange{
+		"edit":   {Id: "r1", Ops: []Op{setOp(a, "text", "bye")}},
+		"upsert": {Id: "r1", Upsert: true, Ops: []Op{setOp(a, "text", "bye")}},
+		"delete": del,
+	} {
+		t.Run(name, func(t *testing.T) {
+			first, second := stampChange(stampNotes, "v3", 300, del), stampChange(stampNotes, "v4", 400, racing)
+			for _, order := range [][]Change{{first, second}, {second, first}} {
+				ctrl, _ := newStampFixture(t, notesSchema)
+				createObjectsRow(t, ctrl, "v1", 100)
+				require.NoError(t, ctrl.ApplyChange(ctx, stampChange(stampNotes, "v2", 200,
+					RecordChange{Id: "r1", Upsert: true, Ops: []Op{setOp(a, "text", "hello")}})))
+				for _, ch := range order {
+					require.NoError(t, ctrl.ApplyChange(ctx, ch))
+				}
+				assert.EqualValues(t, 400, modifiedAtOf(t, ctrl), "%s delivered first", order[0].VersionId)
+				assert.Equal(t, VersionId("v4"), GetRecordVersion(ctrl.Get(ctx, stampShared, stampObjectId), "modifiedAt"))
+			}
+		})
+	}
 }
 
 // An upsert with no ops still materializes the record: a write.

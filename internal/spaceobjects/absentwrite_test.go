@@ -13,7 +13,20 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/schema"
 )
 
-const awDataset = "aw_notes"
+const (
+	awDataset      = "aw_notes"
+	awOwnedDataset = "aw_owned"
+)
+
+// awOwnerDeletes lets only the object's author delete.
+type awOwnerDeletes struct{ crdt.DefaultHandler }
+
+func (awOwnerDeletes) BeforeDelete(ctx *crdt.ChangeCtx, _ *crdt.RecordChange, _ *crdt.Sink) error {
+	if ch := ctx.Change; ch.Creator == "" || ch.Creator != ch.ObjectAuthor || ch.ObjectId == "" || ch.SpaceId == "" || ch.Timestamp == 0 || ch.ObjectCreatedAt == 0 {
+		return crdt.ErrValidation
+	}
+	return nil
+}
 
 // awDevices is one object held by two devices of one account.
 type awDevices struct {
@@ -23,6 +36,9 @@ type awDevices struct {
 
 func newAWDevices(t *testing.T) awDevices {
 	exts := []handler.Type{{Id: "aw-type", Name: "AW", Datasets: []handler.Dataset{{
+		Name: awOwnedDataset, HandlerVersion: 1, Handler: awOwnerDeletes{},
+		Schema: schema.Dataset{IdRule: schema.IdUser, Fields: []schema.Field{{Id: "text", Schema: schema.Leaf(schema.KindString), MutableBy: schema.MutableByAnyone}}},
+	}, {
 		Name: awDataset, HandlerVersion: 1,
 		Schema: schema.Dataset{IdRule: schema.IdUser, DeleteBy: schema.DeleteByAuthor, Fields: []schema.Field{
 			{Id: "text", Schema: schema.Leaf(schema.KindString), MutableBy: schema.MutableByAnyone},
@@ -88,6 +104,15 @@ func TestLocalWrite_AbsentRecordIsNotStored(t *testing.T) {
 			assert.Equal(t, d.a.Controller().Get(d.envA.ctx, awDataset, "intro").Get("text"), d.b.Controller().Get(d.envB.ctx, awDataset, "intro").Get("text"))
 		})
 	}
+}
+
+// A handler that accepts the delete at apply accepts it before the store too.
+func TestLocalWrite_AbsentDeleteItsHandlerAccepts(t *testing.T) {
+	d := newAWDevices(t)
+	res, err := d.a.LocalWrite(d.envA.ctx, crdt.Change{Dataset: awOwnedDataset, Records: []crdt.RecordChange{{Id: "x", Ops: []crdt.Op{{Type: crdt.OpDelete}}}}})
+	require.NoError(t, err)
+	assert.Empty(t, res.Rejections)
+	assert.NotEmpty(t, res.ChangeId)
 }
 
 // The rest of a batch is written, and the result keeps the batch's indices.

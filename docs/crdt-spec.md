@@ -533,7 +533,7 @@ type Handler interface {
 }
 ```
 
-Any hook may be a no-op; `DefaultHandler` is the embeddable no-op base. Errors follow §7.2: a `BeforeModify` error drops the op (per key for the multi-field form); a `BeforeCreate` or `BeforeDelete` error drops the whole `RecordChange`. Rejections wrap `ErrValidation` and appear in the apply result; the change still commits to the tree.
+Any hook may be a no-op; `DefaultHandler` is the embeddable no-op base. Errors follow §7.2: a `BeforeModify` error drops the op (per key for the multi-field form); a `BeforeCreate` or `BeforeDelete` error drops the whole `RecordChange`. Rejections wrap `ErrValidation` and appear in the apply result; the change is in the tree already. A local delete of an absent record asks `BeforeDelete` before that as well (§3.3).
 
 **ChangeCtx** carries:
 
@@ -701,7 +701,7 @@ type ModifyResult struct {
 - Records are strict by default; `RecordModify.Upsert` creates absent records. A typical create is one multi-field `$set` with `Upsert: true`.
 - `Modify` returns once any-sync has committed the change locally, online or not.
 - `RecordIds[i]` is the resolved id. Empty ids become `base58(xxh3-64(ChangeId))`, with `:<index>` from the second empty id on (§3.3). Type and property creates read their id from `RecordIds[0]`.
-- `Rejections` lists what the change carried but didn't apply; the change still committed.
+- `Rejections` lists what didn't apply. The change still committed, without the records refused for want of their record (§3.3).
 - `Delete` writes sticky tombstones for `RecordIds`, including ids with no local record.
 - `ScopeLocal` writes device-local fields on existing records without a DAG change (§9.1).
 

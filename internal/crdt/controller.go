@@ -33,10 +33,8 @@ var (
 	// rejection. Without this, callers who happen to send a
 	// non-existent record id with Upsert=false get a fully successful
 	// WriteResult (RecordIds populated, Rejections empty) but the
-	// record never lands in the projection — and the same change still
-	// commits to the tree, so peers see the same skip. The rejection
-	// lets writers detect the case via ApplyResult.Rejections without
-	// changing the strict-mode semantics that other paths rely on.
+	// record never lands in the projection. A local write leaves such a
+	// record out of its change (RejectAbsent).
 	ErrStrictSkipAbsent = errors.New("crdt: strict modify (Upsert=false) skipped because record id does not exist")
 )
 
@@ -1261,7 +1259,7 @@ func (c *Controller) absentVerdict(ctx context.Context, ch *Change, rc *RecordCh
 	}
 	a := &anyenc.Arena{}
 	before := a.NewObject()
-	before.Set(IdField, a.NewString(id))
+	before.Set(IdField, a.NewString(c.StoreId(ch.Dataset, id)))
 	return c.handlers[ch.Dataset].BeforeDelete(&ChangeCtx{Change: ch, Before: before, Get: c.RecordGetter(ctx)}, rc, &Sink{}), nil
 }
 

@@ -1253,3 +1253,34 @@ func preValidateSetOps(ch *Change, rules setPathRules) error {
 	}
 	return nil
 }
+
+// SplitStrictMisses returns the indices of ch's records to write and a
+// rejection per record whose verdict is already known: a strict modify, or an
+// author-gated delete, of a record that does not exist here.
+func (c *Controller) SplitStrictMisses(ctx context.Context, ch *Change) (kept []int, missed []OpRejection, err error) {
+	h, _ := c.handlers[ch.Dataset].(*SchemaHandler)
+	seen := map[string]bool{}
+	for i := range ch.Records {
+		rc := &ch.Records[i]
+		del := hasDelete(rc.Ops)
+		if rc.Upsert || rc.Id == "" || seen[rc.Id] || (del && (h == nil || h.deleteBy != schema.DeleteByAuthor)) {
+			seen[rc.Id] = true
+			kept = append(kept, i)
+			continue
+		}
+		id := rc.Id
+		if c.IsShared(ch.Dataset) {
+			id = c.objectId
+		}
+		doc, lerr := c.Lookup(ctx, ch.Dataset, id)
+		if lerr != nil {
+			return nil, nil, lerr
+		}
+		if doc != nil {
+			kept = append(kept, i)
+			continue
+		}
+		missed = append(missed, OpRejection{RecordIndex: i, OpIndex: -1, RecordId: rc.Id, Err: ErrStrictSkipAbsent})
+	}
+	return kept, missed, nil
+}

@@ -951,6 +951,23 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, err
 	}
 
+	// A strict write of a record this device lacks is a verdict already: stored,
+	// it would land on a peer where another device created the id concurrently.
+	kept, missed, err := o.ctrl.SplitStrictMisses(ctx, &ch)
+	if err != nil {
+		return WriteResult{}, fmt.Errorf("object: %w", err)
+	}
+	if len(missed) > 0 {
+		if len(kept) == 0 {
+			return WriteResult{Rejections: missed}, nil
+		}
+		recs := make([]crdt.RecordChange, len(kept))
+		for i, at := range kept {
+			recs[i] = ch.Records[at]
+		}
+		ch.Records = recs
+	}
+
 	if !isSchemaRefDataVersion(ch.DataVersion) && (o.ctrl == nil || !o.ctrl.PreserveDataVersion(ch.Dataset)) {
 		ch.DataVersion = ""
 	}
@@ -1052,6 +1069,12 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 			zap.Uint64("addSeq", ch.AddSeq),
 			zap.Error(applyErr))
 		return WriteResult{}, fmt.Errorf("object: apply local: %w", applyErr)
+	}
+	if len(missed) > 0 {
+		for i := range applyRes.Rejections {
+			applyRes.Rejections[i].RecordIndex = kept[applyRes.Rejections[i].RecordIndex]
+		}
+		applyRes.Rejections = append(applyRes.Rejections, missed...)
 	}
 	return WriteResult{
 		VersionId:  ch.VersionId,

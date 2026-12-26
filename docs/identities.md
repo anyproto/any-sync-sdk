@@ -205,11 +205,11 @@ the only writer.
   debug log only, since it names the owner's space. The caller's own
   context error is returned as is.
 - **Cache.** A contact's avatar is cached under the ref
-  `identity/<identity>`. The safety sweep retains rows of a space it
-  cannot resolve, so the directory write-through
-  (`spaceimpl.setIdentityProfile`) is the reclaim path: when a profile
-  moves to another avatar, or to none, the old ref is released and the
-  CAR deleted when nothing else holds it.
+  `identity/<identity>`. `FreeUpFileCache` drops its bytes like a
+  backed-up file's, and the next open fetches them again. When a
+  profile moves to another avatar, or to none, the directory
+  write-through (`spaceimpl.setIdentityProfile`) releases the old ref
+  and deletes the CAR when nothing else holds it.
 - **Key hygiene.** The file key stays the random per-file key the
   byte layer always uses (zero-IV CFB; one key per file). It is sealed
   inside the profile under the metadata symkey, so it reaches exactly

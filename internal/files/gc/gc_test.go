@@ -127,6 +127,11 @@ func addFile(t *testing.T, st *store.Store, size int, ref string) store.Info {
 // built in a scratch store.
 func addPartial(t *testing.T, st *store.Store, size int, ref string) store.Info {
 	t.Helper()
+	return addPartialInSpace(t, st, spaceId, size, ref)
+}
+
+func addPartialInSpace(t *testing.T, st *store.Store, spId string, size int, ref string) store.Info {
+	t.Helper()
 	ctx := context.Background()
 	scratch := newStore(t)
 	src := addFile(t, scratch, size, ref)
@@ -138,7 +143,7 @@ func addPartial(t *testing.T, st *store.Store, size int, ref string) store.Info 
 
 	hdr, err := carfile.ParseHeader(car[:4096])
 	require.NoError(t, err)
-	info, err := st.CreateSparse(ctx, spaceId, car[:4096], car[hdr.IndexOffset:], ref)
+	info, err := st.CreateSparse(ctx, spId, car[:4096], car[hdr.IndexOffset:], ref)
 	require.NoError(t, err)
 	require.Equal(t, store.StatePartial, info.State)
 	return info
@@ -559,6 +564,7 @@ type multiSpaceRows struct {
 	calls   map[string]int
 	errBySp map[string]error
 	files   map[string]map[string]bool
+	roots   map[string]map[string]RootRows // returned as is when set
 	onCall  func(spId string)
 	st      *store.Store
 }
@@ -568,6 +574,7 @@ func (r *multiSpaceRows) SpaceFiles(_ context.Context, spId string) (map[string]
 	r.calls[spId]++
 	err := r.errBySp[spId]
 	files := r.files[spId]
+	roots := r.roots[spId]
 	onCall := r.onCall
 	r.mu.Unlock()
 	if onCall != nil {
@@ -575,6 +582,9 @@ func (r *multiSpaceRows) SpaceFiles(_ context.Context, spId string) (map[string]
 	}
 	if err != nil {
 		return nil, err
+	}
+	if roots != nil {
+		return roots, nil
 	}
 	return rootsOf(r.st, spId, files), nil
 }
@@ -710,4 +720,95 @@ func TestSweep_CanceledContextDuringSpaceFilesFailsClosed(t *testing.T) {
 	assert.Equal(t, []string{"live-ref"}, cur2.Refs, "refs must not be pruned on ctx cancel")
 	_, gerr = st.Info(context.Background(), firstCar.SpaceId, firstCar.Root)
 	require.NoError(t, gerr)
+}
+
+// A contact's avatar lives in the contact's own space, which has no rows here.
+func TestFreeUp_ForeignSpaceAvatars(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	setClocks(t, -time.Second, -time.Second)
+
+	const (
+		foreign = "space.foreign"
+		filed   = "space.foreignfile"
+		mixed   = "space.foreignmixed"
+		failing = "space.failing"
+		own     = "space.own"
+		// Spelled out: caches on disk already hold refs with this prefix.
+		contact = "identity/contact"
+		former  = "identity/former"
+	)
+	avatar := addFileInSpace(t, st, foreign, 4096, 1, contact)
+	unheld := addFileInSpace(t, st, foreign, 5000, 2, former)
+	_, err := st.RemoveRef(ctx, foreign, unheld.Root, former)
+	require.NoError(t, err)
+	file := addFileInSpace(t, st, filed, 6000, 3, "file-1")
+	both := addFileInSpace(t, st, mixed, 6500, 6, contact)
+	require.NoError(t, st.AddRefs(ctx, mixed, both.Root, "file-2"))
+	unread := addFileInSpace(t, st, failing, 7000, 4, contact)
+	// A profile may name a space of this account: its row decides.
+	pending := addFileInSpace(t, st, own, 8000, 5, contact)
+
+	rows := &multiSpaceRows{
+		st:    st,
+		calls: make(map[string]int),
+		errBySp: map[string]error{
+			foreign: fmt.Errorf("wrapped: %w", ErrForeignSpace),
+			filed:   ErrForeignSpace,
+			mixed:   ErrForeignSpace,
+			failing: errors.New("read failed"),
+		},
+		roots: map[string]map[string]RootRows{
+			own: {pending.Root.String(): {FileIds: []string{"file-3"}}},
+		},
+	}
+	svc := New(st, rows, nil)
+
+	freed, err := svc.FreeUp(ctx, 1<<30)
+	var blocked *BlockedSpacesError
+	require.ErrorAs(t, err, &blocked)
+	assert.Equal(t, []string{failing, filed, mixed}, blocked.SpaceIds, "a space with avatars only is not blocked")
+	assert.Equal(t, avatar.Size+unheld.Size, freed)
+
+	cur, err := st.Info(ctx, foreign, avatar.Root)
+	require.NoError(t, err)
+	assert.Equal(t, store.StateOffload, cur.State)
+	assert.Equal(t, []string{contact}, cur.Refs, "the ref outlives the bytes")
+	_, err = st.Info(ctx, foreign, unheld.Root)
+	assert.ErrorIs(t, err, store.ErrNotFound)
+	for _, kept := range []store.Info{file, both, unread, pending} {
+		cur, err = st.Info(ctx, kept.SpaceId, kept.Root)
+		require.NoError(t, err)
+		assert.Equal(t, store.StateComplete, cur.State, kept.SpaceId)
+	}
+}
+
+// Sweep keeps a held avatar, drops a stale partial one and deletes an unheld one.
+func TestSweep_ForeignSpaceAvatars(t *testing.T) {
+	ctx := context.Background()
+	st := newStore(t)
+	setClocks(t, -time.Second, -time.Second)
+	const foreign = "space.foreign"
+	avatar := addFileInSpace(t, st, foreign, 4096, 1, "identity/contact")
+	partial := addPartialInSpace(t, st, foreign, 3_000_000, "identity/slow")
+	unheld := addFileInSpace(t, st, foreign, 5000, 2, "identity/former")
+	_, err := st.RemoveRef(ctx, foreign, unheld.Root, "identity/former")
+	require.NoError(t, err)
+	rows := &multiSpaceRows{
+		st:      st,
+		calls:   make(map[string]int),
+		errBySp: map[string]error{foreign: ErrForeignSpace},
+	}
+	require.NoError(t, New(st, rows, nil).Sweep(ctx))
+
+	cur, err := st.Info(ctx, foreign, avatar.Root)
+	require.NoError(t, err)
+	assert.Equal(t, store.StateComplete, cur.State)
+	assert.Equal(t, avatar.Refs, cur.Refs)
+	cur, err = st.Info(ctx, foreign, partial.Root)
+	require.NoError(t, err)
+	assert.Equal(t, store.StateOffload, cur.State)
+	assert.Equal(t, partial.Refs, cur.Refs)
+	_, err = st.Info(ctx, foreign, unheld.Root)
+	assert.ErrorIs(t, err, store.ErrNotFound)
 }

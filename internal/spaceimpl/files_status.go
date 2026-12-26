@@ -168,7 +168,8 @@ func (s *Service) OnFileJobChange(job status.Job, _ bool) {
 // SpaceFiles is the gc.RowResolver bulk surface: live file rows of the
 // space grouped by rootCid, one pass over its payloads objects. An
 // unloadable space, unresolved tree, read failure, or active apply gap
-// is an error so GC retains cached files conservatively.
+// is an error so GC retains cached files conservatively; a space the
+// account neither lists nor stores is gc.ErrForeignSpace.
 func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]gc.RootRows, error) {
 	impl, err := s.localImplFor(ctx, spaceId)
 	if err != nil {
@@ -180,6 +181,15 @@ func (s *Service) SpaceFiles(ctx context.Context, spaceId string) (map[string]gc
 func (s *Service) localImplFor(ctx context.Context, spaceId string) (*spaceImpl, error) {
 	isTech := s.tsp != nil && spaceId == s.tsp.SpaceId()
 	if s.app != nil && !isTech && !s.app.SpaceExists(spaceId) {
+		if s.tsp != nil {
+			_, listed, err := s.tsp.Lookup(ctx, spaceId)
+			if err != nil {
+				return nil, fmt.Errorf("files: space %s: read row: %w", spaceId, err)
+			}
+			if !listed {
+				return nil, fmt.Errorf("files: space %s: %w", spaceId, gc.ErrForeignSpace)
+			}
+		}
 		return nil, fmt.Errorf("files: space %s is not stored on this device", spaceId)
 	}
 	return s.implFor(ctx, spaceId)

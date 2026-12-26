@@ -590,7 +590,9 @@ func (s *Store) dropObjectCollectionsForReindex(ctx context.Context, objectId st
 			preserved = append(preserved, ds)
 			continue
 		}
-		s.dropCollectionByName(ctx, name)
+		if err := s.dropCollectionByName(ctx, name); err != nil {
+			return nil, fmt.Errorf("spaceobjects: reindex %s: %w", objectId, err)
+		}
 	}
 	return preserved, nil
 }

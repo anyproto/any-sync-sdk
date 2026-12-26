@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anyproto/any-sync-sdk/handler"
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/fanout"
 	"github.com/anyproto/any-sync-sdk/internal/object"
@@ -1108,4 +1109,138 @@ func TestReindex_CaptureAllBranchesAndDeferredReadErrors(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.captureMaterializedLocalLeaves(ctx, "obj1", keyedFailCtrl)
 	require.ErrorContains(t, err, "keyed read error")
+}
+
+// dropFaultDB returns the queued errors from successive opens and drops
+// of one collection, then behaves as the wrapped DB.
+type dropFaultDB struct {
+	anystore.DB
+	name     string
+	openErrs []error
+	dropErrs []error
+}
+
+func (d *dropFaultDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	if name != d.name {
+		return d.DB.OpenCollection(ctx, name)
+	}
+	if len(d.openErrs) > 0 {
+		err := d.openErrs[0]
+		d.openErrs = d.openErrs[1:]
+		return nil, err
+	}
+	c, err := d.DB.OpenCollection(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return &dropFaultColl{Collection: c, db: d}, nil
+}
+
+type dropFaultColl struct {
+	anystore.Collection
+	db *dropFaultDB
+}
+
+func (c *dropFaultColl) Drop(ctx context.Context) error {
+	if len(c.db.dropErrs) > 0 {
+		err := c.db.dropErrs[0]
+		c.db.dropErrs = c.db.dropErrs[1:]
+		return err
+	}
+	return c.Collection.Drop(ctx)
+}
+
+func counterTypes(version int) []handler.Type {
+	return []handler.Type{{Id: "counter-type", Name: "Counter", Datasets: []handler.Dataset{{
+		Name: "counts", HandlerVersion: version, Handler: &crdt.DefaultHandler{},
+		Schema: schema.Dataset{Fields: []schema.Field{{Id: "n", Schema: schema.Leaf(schema.KindNumber)}}},
+	}}}}
+}
+
+// counterObject creates an object whose record "r" was incremented three
+// times, and closes the session.
+func counterObject(t *testing.T, env *loadEnv) string {
+	t.Helper()
+	s := env.openTypes(t, "sdk", counterTypes(1))
+	obj, err := s.st.Create(env.ctx, CreateOpts{ChangeType: ltChangeType})
+	require.NoError(t, err)
+	a := &anyenc.Arena{}
+	for range 3 {
+		_, err = obj.LocalWrite(env.ctx, crdt.Change{Dataset: "counts", Records: []crdt.RecordChange{{Id: "r", Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpInc, Path: []string{"n"}, Payload: a.NewNumberInt(1)}}}}})
+		require.NoError(t, err)
+	}
+	s.close()
+	return obj.Id()
+}
+
+// A rebuild whose collection drop fails must not replay onto the rows it
+// could not wipe: an increment would count twice.
+func TestReindex_FailedDropAbortsRebuildAndTheNextLoadRetries(t *testing.T) {
+	notClosed := errors.New("disk I/O error")
+	for name, fault := range map[string]dropFaultDB{
+		"drop fails":          {dropErrs: []error{notClosed}},
+		"open fails":          {openErrs: []error{notClosed}},
+		"handle closed twice": {dropErrs: []error{anystore.ErrCollectionClosed, anystore.ErrCollectionClosed}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newLoadEnv(t, "d")
+			id := counterObject(t, env)
+
+			s := env.openTypes(t, "sdk", counterTypes(2))
+			fault.DB, fault.name = s.st.db, id+"_counts"
+			s.st.db = &fault
+			_, err := s.st.Get(env.ctx, id)
+			require.Error(t, err, "the rebuild stops at the failed drop")
+			st := s.state(id)
+			assert.True(t, st.pendingLeaves, "the rebuild stays pending")
+			assert.Equal(t, map[string]int{"counts": 1}, st.versions, "the new handler version is not stamped")
+
+			obj, err := s.st.Get(env.ctx, id)
+			require.NoError(t, err)
+			assert.Equal(t, 3, obj.Controller().Get(env.ctx, "counts", "r").GetInt("n"))
+			assert.False(t, obj.Controller().ReindexPending())
+		})
+	}
+}
+
+func TestDropCollectionByName(t *testing.T) {
+	ctx, s, _ := reindexStore(t)
+	const name = "obj1_scratch"
+	exists := func() bool {
+		_, err := s.db.OpenCollection(ctx, name)
+		return err == nil
+	}
+	create := func(fault dropFaultDB) *dropFaultDB {
+		_, err := s.db.Collection(ctx, name)
+		require.NoError(t, err)
+		fault.DB, fault.name = s.db, name
+		return &fault
+	}
+	real := s.db
+	t.Cleanup(func() { s.db = real })
+
+	s.db = create(dropFaultDB{dropErrs: []error{anystore.ErrCollectionClosed}})
+	require.NoError(t, s.dropCollectionByName(ctx, name), "a handle closed once is reopened")
+	s.db = real
+	assert.False(t, exists())
+
+	s.db = create(dropFaultDB{openErrs: []error{anystore.ErrCollectionClosedDuringOpen}})
+	require.NoError(t, s.dropCollectionByName(ctx, name), "an open that lost a race is repeated")
+	s.db = real
+	assert.False(t, exists())
+
+	s.db = create(dropFaultDB{dropErrs: []error{anystore.ErrCollectionClosed, anystore.ErrCollectionClosed}})
+	require.ErrorIs(t, s.dropCollectionByName(ctx, name), anystore.ErrCollectionClosed)
+	s.db = real
+	assert.True(t, exists(), "a handle closed twice leaves the collection on disk")
+
+	s.db = &dropFaultDB{DB: real, name: name, openErrs: []error{anystore.ErrCollectionClosed, anystore.ErrCollectionClosed}}
+	require.ErrorIs(t, s.dropCollectionByName(ctx, name), anystore.ErrCollectionClosed)
+
+	s.db = &dropFaultDB{DB: real, name: name, dropErrs: []error{anystore.ErrCollectionNotFound}}
+	require.NoError(t, s.dropCollectionByName(ctx, name), "reclaimed by another path")
+	s.db = real
+	require.NoError(t, s.dropCollectionByName(ctx, name))
+	require.NoError(t, s.dropCollectionByName(ctx, name), "an absent collection is a success")
 }

@@ -703,6 +703,28 @@ func TestLoad_RebuildKeepsAnUnreadDelete(t *testing.T) {
 	assert.Equal(t, map[string]int{"note": 1}, r.unreadCounts(objectId))
 }
 
+// Two datasets of one object hold a record under the same id. A delete in
+// one keeps the other's unread record.
+func TestLoad_DeleteKeepsAnUnreadRecordOfAnotherDataset(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	w := env.openTypes(t, "writer", ltSecondTypes(1, env.probe))
+	objectId, _ := w.createWithHistory(1)
+	r := env.openTypes(t, "reader", ltSecondTypes(1, env.probe))
+	r.get(objectId)
+	r.close()
+	obj := w.get(objectId)
+	w.write(obj, "m1", "x")
+	other := w.writeSecond(obj, "m1")
+	del := w.remove(obj, "m1")
+	w.close()
+
+	r = env.openTypes(t, "reader", ltSecondTypes(1, env.probe))
+	r.get(objectId)
+	_, unread := r.readState(objectId)
+	assert.Equal(t, ltSorted([]string{del, other}), unread)
+	assert.Equal(t, map[string]int{"note": 2}, r.unreadCounts(objectId))
+}
+
 // Two datasets of one object hold a record under the same id. A rebuild
 // that replays the delete in one keeps the other's unread record.
 func TestLoad_RebuildKeepsAnUnreadRecordOfAnotherDataset(t *testing.T) {
@@ -906,6 +928,43 @@ func TestLoad_CutRebuildTracksEachNewChangeOnce(t *testing.T) {
 			assert.Equal(t, map[string]int{"note": len(more)}, r.unreadCounts(objectId))
 		})
 	}
+}
+
+// The test classifier tracks deletes. A rebuild cut after it tracked a new
+// delete starts over at a newer handler version: the delete's entry stays
+// as the first run made it.
+func TestLoad_RerunRebuildKeepsATrackedDeleteEntry(t *testing.T) {
+	env := newLoadEnv(t, "a")
+	w := env.open(t, "writer", 1)
+	objectId, _ := w.createWithHistory(6)
+	w.close()
+	r := env.open(t, "reader", 1)
+	r.get(objectId)
+	r.close()
+	w = env.open(t, "writer", 1)
+	obj := w.get(objectId)
+	del := w.remove(obj, ltRecords[1])
+	// Values 8 and 9 go to the records still there.
+	w.appendHistory(obj, 8, 2)
+	w.close()
+
+	stateSeq := func(s *loadSession) uint64 {
+		entries, _, err := s.st.ReadState().UnreadEntries(env.ctx, objectId)
+		require.NoError(t, err)
+		i := slices.IndexFunc(entries, func(e readstate.Entry) bool { return e.ChangeId == del })
+		require.GreaterOrEqual(t, i, 0, "the delete is unread")
+		return entries[i].StateSeq
+	}
+	r = env.open(t, "reader", 2)
+	// The probe does not count the delete: the cut is at the last write.
+	r.cut(objectId, 8)
+	first := stateSeq(r)
+	r.close()
+
+	r = env.open(t, "reader", 3)
+	r.get(objectId)
+	assert.Equal(t, first, stateSeq(r))
+	assert.Equal(t, map[string]int{"note": 3}, r.unreadCounts(objectId))
 }
 
 // A store that tracks no reads records no baseline.

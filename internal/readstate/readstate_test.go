@@ -391,7 +391,7 @@ func TestClearRecords_DeleteDropsAndSheds(t *testing.T) {
 	multi.RecordIds = []string{"m1", "m2"}
 	f.track(t, multi)
 
-	require.NoError(t, f.ClearRecords(ctx, "obj", []string{"m1"}, 0))
+	require.NoError(t, f.ClearRecords(ctx, Cleared{ObjectId: "obj", RecordIds: []string{"m1"}}, 0))
 
 	entries, _, err := f.UnreadEntries(ctx, "obj")
 	require.NoError(t, err)
@@ -763,7 +763,7 @@ func TestUnreadSince_OnlyStillUnread(t *testing.T) {
 
 	_, err := f.MarkReadUpTo(ctx, "a", "v01")
 	require.NoError(t, err)
-	require.NoError(t, f.ClearRecords(ctx, "b", []string{"rec-c3"}, 0))
+	require.NoError(t, f.ClearRecords(ctx, Cleared{ObjectId: "b", RecordIds: []string{"rec-c3"}}, 0))
 
 	left, err := f.UnreadSince(ctx, start, 0)
 	require.NoError(t, err)

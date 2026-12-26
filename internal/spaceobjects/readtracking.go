@@ -237,17 +237,15 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 			}
 		}
 		if len(deletedIds) > 0 {
-			if err := s.readState.ClearRecords(txCtx, ch.ObjectId, deletedIds, res.EnsureStateSeq()); err != nil {
+			cleared := readstate.Cleared{ObjectId: ch.ObjectId, Dataset: ch.Dataset, By: ch.ChangeId, RecordIds: deletedIds}
+			if err := s.readState.ClearRecords(txCtx, cleared, res.EnsureStateSeq()); err != nil {
 				return err
 			}
-		}
-		if ls != nil {
-			ls.noteUnread(ch.Dataset, string(ch.VersionId), trackedIds)
 		}
 		// Untracked keyless changes still go through TrackChange: it
 		// no-ops cheaply, but must see the change to resolve a pending
 		// head another device marked before this change synced here.
-		return s.readState.TrackChange(txCtx, readstate.Track{
+		err := s.readState.TrackChange(txCtx, readstate.Track{
 			ObjectId:     ch.ObjectId,
 			Dataset:      ch.Dataset,
 			ChangeId:     ch.ChangeId,
@@ -262,6 +260,10 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 			Tracked:      tracked,
 			SelfAuthored: selfAuthored && !trackSelf,
 		})
+		if err == nil && ls != nil {
+			ls.noteUnread(ch.Dataset, string(ch.VersionId), trackedIds)
+		}
+		return err
 	}
 }
 

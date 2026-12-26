@@ -158,7 +158,9 @@ replaying it needs no per-version migration code.
   classified when it first applied; of those only a landed delete reaches
   the read state. It clears the record from the unread entries that older
   changes of its dataset made: an entry of a newer change, the delete's
-  own and another dataset's stay. The object's unread records are read
+  own and another dataset's stay. A delete the rebuild applies for the
+  first time clears the dataset's entries of the record whatever their
+  version, and keeps its own as well. The object's unread records are read
   once per rebuild, at its first replayed delete.
   - A rewind of a rebuild already in flight keeps the stored baseline, and
     `TrackChange` leaves an existing unread entry as it is, so a rebuild

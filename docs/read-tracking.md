@@ -113,10 +113,12 @@ Records the change did not write are skipped; a partially salvaged
 multi-field op is dropped from classification (a rejection can only
 suppress tracking, never forge it).
 
-**Record deletion** updates the unread entries in the same transaction:
-an entry that references only deleted records is removed and its counters
-drop; an entry that also references other records sheds the deleted ids.
-Either way the object shows up on the feed.
+**Record deletion** updates the unread entries of the record's dataset in
+the same transaction: an entry that references only deleted records is
+removed and its counters drop; an entry that also references other records
+sheds the deleted ids. Either way the object shows up on the feed. An
+entry the deleting change made itself stays, as does an entry of another
+dataset that holds a record under the same id.
 
 ## Storage
 

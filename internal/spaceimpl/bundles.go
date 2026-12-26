@@ -1162,7 +1162,7 @@ func (b *bundlesAPI) stampRoot(ctx context.Context, rootId string, req space.Ens
 			owners = append(owners, want.Type)
 		}
 		owners = append(owners, want.Collections...)
-		if dataVersion, err = dataVersionForOwners(ctx, b.parent.store.Registry(), owners); err != nil {
+		if dataVersion, err = dataVersionForOwners(ctx, b.parent.store.Registry(), owners, nil); err != nil {
 			return err
 		}
 	}

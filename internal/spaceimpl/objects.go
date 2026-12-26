@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -57,7 +59,7 @@ func uniqueOwners(opts space.CreateObjectOpts) []string {
 // Empty result (no owner known to the registry) falls back to the
 // hardcoded handler version, which the gate treats as "no schema
 // constraint".
-func dataVersionForOwners(ctx context.Context, reg *types.LiveRegistry, ownerIds []string) (string, error) {
+func dataVersionForOwners(ctx context.Context, reg *types.LiveRegistry, ownerIds []string, written map[string]map[string]any) (string, error) {
 	if reg == nil || len(ownerIds) == 0 {
 		return "", nil
 	}
@@ -71,8 +73,33 @@ func dataVersionForOwners(ctx context.Context, reg *types.LiveRegistry, ownerIds
 			continue
 		}
 		pairs = append(pairs, types.DataVersionPair{TypeId: t, ShortId: shortId})
+		defs, err := definitionPairs(ctx, reg, t, shortId, written[t])
+		if err != nil {
+			return "", fmt.Errorf("dataVersionForOwners[%s]: %w", t, err)
+		}
+		pairs = append(pairs, defs...)
 	}
 	return types.EncodeDataVersion(pairs), nil
+}
+
+// definitionPairs names the definition of every property written: one added
+// concurrently with the latest is not in its ancestry, so a peer can hold the
+// latest without it. A propId minted by AddProperty is also its shortId.
+func definitionPairs(ctx context.Context, reg *types.LiveRegistry, ownerId, latest string, written map[string]any) ([]types.DataVersionPair, error) {
+	var out []types.DataVersionPair
+	for _, propId := range slices.Sorted(maps.Keys(written)) {
+		if propId == latest {
+			continue
+		}
+		known, err := reg.KnownShortId(ctx, ownerId, propId)
+		if err != nil {
+			return nil, err
+		}
+		if known {
+			out = append(out, types.DataVersionPair{TypeId: ownerId, ShortId: propId})
+		}
+	}
+	return out, nil
 }
 
 var objectLog = logger.NewNamed("sdk.objects")
@@ -499,7 +526,7 @@ func (o *objectService) bootstrap(ctx context.Context, objectId string, opts spa
 	// collections and the keys of opts.InitialProperties. Each
 	// contributes one (ownerId, latestShortId) pair if available.
 	touched := uniqueOwners(opts)
-	dataVersion, err := dataVersionForOwners(ctx, o.parent.store.Registry(), touched)
+	dataVersion, err := dataVersionForOwners(ctx, o.parent.store.Registry(), touched, opts.InitialProperties)
 	if err != nil {
 		return space.ModifyResult{}, err
 	}

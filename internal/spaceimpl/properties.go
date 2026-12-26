@@ -180,7 +180,7 @@ func (p *propertiesAPI) setSynced(ctx context.Context, objectId, typeId string, 
 	// DataVersion: the latest shortId for this typeId. Empty when the
 	// type has had no important changes (e.g. type with no
 	// properties yet) — the gate skips empty DataVersion writes.
-	dataVersion, err := dataVersionForType(ctx, p.parent.store.Registry(), typeId)
+	dataVersion, err := dataVersionForType(ctx, p.parent.store.Registry(), typeId, patch)
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
@@ -362,7 +362,7 @@ func validateRoutedPatch(typeId string, patch map[string]any, props []types.Prop
 //
 // Used by the writer paths (Properties.Set synced route,
 // Objects.Create bootstrap) for the per-space `objects` dataset.
-func dataVersionForType(ctx context.Context, reg *types.LiveRegistry, typeId string) (string, error) {
+func dataVersionForType(ctx context.Context, reg *types.LiveRegistry, typeId string, written map[string]any) (string, error) {
 	if reg == nil || typeId == "" {
 		return "", nil
 	}
@@ -373,7 +373,11 @@ func dataVersionForType(ctx context.Context, reg *types.LiveRegistry, typeId str
 	if shortId == "" {
 		return "", nil
 	}
-	return types.EncodeDataVersion([]types.DataVersionPair{{TypeId: typeId, ShortId: shortId}}), nil
+	defs, err := definitionPairs(ctx, reg, typeId, shortId, written)
+	if err != nil {
+		return "", fmt.Errorf("dataVersionForType: %w", err)
+	}
+	return types.EncodeDataVersion(append([]types.DataVersionPair{{TypeId: typeId, ShortId: shortId}}, defs...)), nil
 }
 
 // membershipWrite issues one membership op on the object's row —

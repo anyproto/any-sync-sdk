@@ -219,7 +219,7 @@ duplicate draft, or a seed that cannot be encoded, fails with
 scan finds the root; the ownership check (the object's type declares the
 dataset, or the object is the declaring type) passes on every carrier
 and on the root itself; a namespaced dataset lives in `<rootId>_<key>` with the
-`<rootId>:<shortId>` gate stamp; one keyed by its module's canonical name
+`<rootId>:<shortId>` gate pairs; one keyed by its module's canonical name
 uses that collection; `Types().Parts(rootId)` / `Datasets(rootId)` and
 `Space.Datasets()` list the declarations with `Owners = [rootId]`; records
 go through `Upsert` / `Modify` / `Query`. A bundle's setup state lives in

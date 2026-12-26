@@ -108,7 +108,7 @@ per-account / per-device results. Consequences:
   validation it enforces route-vs-scope: an inbound DAG op targeting a
   propId declared `account` / `local` / `derived` is dropped per op,
   except an inbound `$unset` of an account or local property (CRDT spec
-  §9.2). The DataVersion gate parks a change that names a schema state
+  §9.2). The DataVersion gate parks a change that names a definition
   this device lacks.
 - **Account mirror** (tech-space watcher, see
   `scoped-properties.md` § Account transport): applies
@@ -505,8 +505,8 @@ stores it opaquely:
   is minted.
 
 Adding or removing a definition mints a new shortId for its owner;
-property writes are stamped with owner shortIds and parked on peers
-that lack that schema state (types-properties.md).
+property writes name the shortIds of the definitions they depend on and
+are parked on peers that lack one of them (types-properties.md).
 
 ### Read tolerance
 
@@ -526,12 +526,12 @@ at their write boundary.
 
 ### Open questions
 
-- **Coarse DataVersion over-gates.** A property write is stamped with
-  the owner's latest shortId, not the schema state of the props it
-  touches. A write to a stable `propX` pinned to a shortId minted by an
-  unrelated `propY` addition parks on a peer that has not received that
-  addition. It converges once delivered; per-prop pairs would remove the
-  dependency.
+- **Coarse DataVersion over-gates.** A property write names the
+  owner's latest shortId besides the definitions of the props it
+  touches. A write to a stable `propX` whose owner's latest shortId was
+  minted by an unrelated `propY` addition parks on a peer that has not
+  received that addition. It converges once delivered; naming only the
+  definitions written would remove the dependency.
 - **Value scans match orphans.** "Clients ignore unknowns" covers
   rendering, not queries: `find({"{deadPropId}": x})` can match orphan
   data. A fix would be a query-layer filter, not a storage change.

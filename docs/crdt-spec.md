@@ -598,7 +598,7 @@ Every property and every declared dataset field has exactly one scope, fixed by 
 - `derived` — written only by handlers (§8).
 
 ### 9.2 One `_ver` tree, disjoint domains
-A record keeps a single `_ver` tree (§3). No two routes write the same path: a property's scope is pinned for its life (first write wins on the definition, like `kind`), and the apply path drops an op whose route doesn't match its field's scope. The exception is an inbound `$unset` of an account or local property, or of its `{ownerId}` namespace: it applies, so that devices converge whichever of the op and the definition arrives first. The DataVersion gate parks a change that names a schema state this device lacks. A `Modify` on `objects` names none, so a peer without the property's definition drops the value.
+A record keeps a single `_ver` tree (§3). No two routes write the same path: a property's scope is pinned for its life (first write wins on the definition, like `kind`), and the apply path drops an op whose route doesn't match its field's scope. The exception is an inbound `$unset` of an account or local property, or of its `{ownerId}` namespace: it applies, so that devices converge whichever of the op and the definition arrives first. The DataVersion gate parks a change that names a definition this device lacks. Every synced write of a runtime property value names the definition of the property it writes ([types-properties.md](types-properties.md) § Change-level `DataVersion`), so a peer without the definition holds the change until it arrives. A stored change that names no definition is not held, and a peer without the property's definition drops its value.
 
 VersionIds from different scopes aren't comparable, and outside that exception nothing compares them.
 

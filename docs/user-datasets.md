@@ -483,12 +483,28 @@ declarations reach them through a store-level **catalog**:
 
 ## DataVersion & gating
 
-Changes on a namespaced dataset stamp `typeId:latestShortId`: the
-declaring type's whole schema state (properties, parts and dataset
-definitions share one shortId stream). A peer that hasn't applied the
-writer's schema state parks the data change until it has, so the
-detached-changes machinery handles schema and data arriving in either
-order.
+A change on a namespaced dataset names, as `typeId:shortId` pairs of the
+declaring type:
+
+- the creating shortId of every live head of the dataset (concurrent
+  declarations of one key leave several);
+- the creating shortId of every stamped field, written or not, since a
+  stamp is derived on every write;
+- the shortIds of the type's dataset-definition removals: a removed field
+  changes what a write must satisfy (a required field, a constraint on a
+  dynamic dataset, a stamp). Every removal of the type counts, index
+  removals included: one pair per removing change, for good;
+- the creating shortId of each field the change writes (a delete writes
+  none);
+- the type's latest shortId.
+
+All but the latest are compiled into the dataset's catalog entry
+(`CompiledDataset.ShortIds`, `FieldShortIds`) and refreshed with it, so a
+write reads only the latest shortId. A peer that lacks any named
+definition parks the data change until it has it, so the detached-changes
+machinery handles schema and data arriving in either order, including
+definitions two devices add or remove concurrently. A stored change that
+names only the latest shortId is gated on that alone.
 
 Changes on a module's canonical collection, static datasets, and definition
 datasets carry an empty `DataVersion` (opaque labels are stripped on `LocalWrite`)
@@ -638,8 +654,8 @@ IndexDraft{Key: "top",      Fields: []string{"-score"}, Sparse: true}
 - **Limits**: `MaxDatasetIndexes` (8) per dataset; every index is
   written on every record write. No unique index — replicas cannot
   enforce one convergently — and no full-text or vector index.
-- **Definitions sync**, so every device holds the same set. They stay
-  out of the DataVersion gate.
+- **Definitions sync**, so every device holds the same set. A record
+  write names index removals, not index definitions.
 - **The any-store index** is named from what it indexes
   (`dx_start,_objectId`), not from the key: two definitions of one
   shape are one index, and a replaced definition is another index.

@@ -55,8 +55,7 @@ func awChange(recs ...crdt.RecordChange) crdt.Change {
 	return crdt.Change{Dataset: awDataset, Records: recs}
 }
 
-// Device A writes a record that only device B has. A refuses the write, so it
-// must not reach B, which would accept it.
+// Device A writes a record that only device B has: B would accept the write.
 func TestLocalWrite_AbsentRecordIsNotStored(t *testing.T) {
 	for name, op := range map[string]crdt.Op{"strict modify": awSet("text", "bye"), "author-gated delete": {Type: crdt.OpDelete}} {
 		t.Run(name, func(t *testing.T) {
@@ -103,17 +102,18 @@ func TestLocalWrite_AbsentRecordInABatch(t *testing.T) {
 		crdt.RecordChange{Id: "new", Ops: []crdt.Op{awSet("text", "b")}}, // created by the record before it
 		crdt.RecordChange{Id: "never", Ops: []crdt.Op{{Type: crdt.OpDelete}}},
 		crdt.RecordChange{Id: "old", Ops: []crdt.Op{{Type: crdt.OpDelete}}},
+		crdt.RecordChange{Id: "old", Ops: []crdt.Op{awSet("text", "late")}}, // stored, and rejected at apply
 		crdt.RecordChange{Id: "gone", Ops: []crdt.Op{awSet("text", "y")}},
 	))
 	require.NoError(t, err)
 	assert.NotEmpty(t, res.ChangeId)
-	assert.Equal(t, []string{"gone", "new", "new", "never", "old", "gone"}, res.RecordIds)
+	assert.Equal(t, []string{"gone", "new", "new", "never", "old", "old", "gone"}, res.RecordIds)
 	var refused []int
 	for _, rej := range res.Rejections {
 		assert.Equal(t, res.RecordIds[rej.RecordIndex], rej.RecordId)
 		refused = append(refused, rej.RecordIndex)
 	}
-	assert.Equal(t, []int{0, 3, 5}, refused)
+	assert.ElementsMatch(t, []int{0, 3, 5, 6}, refused)
 
 	d.exchange(t)
 	for _, get := range []func(string) *anyenc.Value{

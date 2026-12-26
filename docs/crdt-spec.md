@@ -104,7 +104,7 @@ A create is usually `upsert: true` with a multi-field `$set` (§5.1). Concurrent
 
 `delete` needs no flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen. A delete that carries the flag also applies the creation-marker min rule when it reaches a tombstone (§3.4).
 
-**A write refused for want of its record is not stored.** On the local-write path, a strict modify of a record that does not exist here, and a delete that the handler's `BeforeDelete` refuses for such a record, are left out of the change and returned as rejections. The verdict holds only on this device: a peer that got the record from someone else first would accept the write. When no record of the batch is left, no change is created and the result has no `ChangeId`.
+**A write refused for want of its record is not stored.** On the local-write path, a strict modify of a record that does not exist here, and a delete that the handler's `BeforeDelete` refuses for such a record, are left out of the change and returned as rejections, because a peer that has the record would accept them. When no record of the batch is left, no change is created and the result has no `ChangeId`.
 
 #### Empty record id
 

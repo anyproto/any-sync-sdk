@@ -1220,12 +1220,11 @@ func (c *Controller) PreValidateLocal(ctx context.Context, ch *Change) (err erro
 	return preValidateSetOps(ch, newSetPathRules(c.schemas[ch.Dataset], h, true))
 }
 
-// SplitAbsent returns the indices of ch's records to write, and a rejection
-// per record that is refused because it does not exist here: a strict modify,
-// or a delete its handler refuses. Such a verdict is only this device's: a
-// peer that got the record first would accept the write, so it must not enter
-// the DAG. creator returns the account that signs ch.
-func (c *Controller) SplitAbsent(ctx context.Context, ch *Change, creator func() string) (kept []int, absent []OpRejection, err error) {
+// RejectAbsent returns a rejection, in batch order, per record of a local ch
+// that is refused because it does not exist here: a strict modify, or a delete
+// its handler refuses. A peer that has the record would accept the write, so
+// it must not enter the DAG.
+func (c *Controller) RejectAbsent(ctx context.Context, ch *Change) (absent []OpRejection, err error) {
 	written := map[string]struct{}{} // by an earlier record of ch
 	for i := range ch.Records {
 		rc := &ch.Records[i]
@@ -1234,9 +1233,9 @@ func (c *Controller) SplitAbsent(ctx context.Context, ch *Change, creator func()
 			id = c.objectId
 		}
 		if _, ok := written[id]; !ok && id != "" {
-			verdict, err := c.absentVerdict(ctx, ch, rc, id, creator)
+			verdict, err := c.absentVerdict(ctx, ch, rc, id)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			if verdict != nil {
 				absent = append(absent, OpRejection{RecordIndex: i, OpIndex: -1, RecordId: c.StoreId(ch.Dataset, id), Err: verdict})
@@ -1244,14 +1243,12 @@ func (c *Controller) SplitAbsent(ctx context.Context, ch *Change, creator func()
 			}
 		}
 		written[id] = struct{}{}
-		kept = append(kept, i)
 	}
-	return kept, absent, nil
+	return absent, nil
 }
 
-// absentVerdict is why rc is refused for want of its record, nil when it is
-// not. A delete is up to the handler, asked the way the apply path asks it.
-func (c *Controller) absentVerdict(ctx context.Context, ch *Change, rc *RecordChange, id string, creator func() string) (verdict, err error) {
+// absentVerdict is why rc is refused for want of its record, nil when it is not.
+func (c *Controller) absentVerdict(ctx context.Context, ch *Change, rc *RecordChange, id string) (verdict, err error) {
 	del := hasDelete(rc.Ops)
 	if !del && rc.Upsert {
 		return nil, nil
@@ -1262,12 +1259,10 @@ func (c *Controller) absentVerdict(ctx context.Context, ch *Change, rc *RecordCh
 	if !del {
 		return ErrStrictSkipAbsent, nil
 	}
-	signed := *ch
-	signed.Creator = creator()
 	a := &anyenc.Arena{}
 	before := a.NewObject()
 	before.Set(IdField, a.NewString(id))
-	return c.handlers[ch.Dataset].BeforeDelete(&ChangeCtx{Change: &signed, Before: before, Get: c.RecordGetter(ctx)}, rc, &Sink{}), nil
+	return c.handlers[ch.Dataset].BeforeDelete(&ChangeCtx{Change: ch, Before: before, Get: c.RecordGetter(ctx)}, rc, &Sink{}), nil
 }
 
 func preValidateSetOps(ch *Change, rules setPathRules) error {

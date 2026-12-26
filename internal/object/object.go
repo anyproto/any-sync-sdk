@@ -1,7 +1,6 @@
 package object
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -96,6 +95,7 @@ type PlaintextSpec struct {
 // Object binds one any-sync object tree to one crdt.Controller; all apply and write paths serialize under tree.Lock.
 type Object struct {
 	signKey       crypto.PrivKey
+	account       string // of signKey
 	codec         *Codec
 	alloc         *VersionAllocator
 	ctrl          *crdt.Controller
@@ -241,6 +241,9 @@ func New(cfg Config, treeFunc TreeFunc) (*Object, error) {
 		plaintextSpecs:       cfg.PlaintextSpecs,
 		onClose:              cfg.OnClose,
 		accountScopedUpgrade: cfg.AccountScopedUpgrade,
+	}
+	if o.signKey != nil {
+		o.account = o.signKey.GetPublic().Account()
 	}
 	tree, err := treeFunc(o)
 	if err != nil {
@@ -814,9 +817,8 @@ func (o *Object) Id() string {
 //     still committed with a fresh VersionId, but those ops did
 //     not land. Empty list means everything applied.
 //
-// A record refused because it does not exist here is rejected and left out of
-// the change. When that is every record, nothing is stored and VersionId,
-// ChangeId and ApplySeq are empty.
+// A record refused because it does not exist here is not stored; when that is
+// every record, VersionId, ChangeId and ApplySeq are empty.
 type WriteResult struct {
 	VersionId  crdt.VersionId
 	ChangeId   string
@@ -956,24 +958,20 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, err
 	}
 
-	// A write refused because its record is not here yet is not stored: a
-	// peer that has the record would apply it, and the two would differ.
-	batchLen := len(ch.Records)
-	kept, absent, err := o.ctrl.SplitAbsent(ctx, &ch, func() string { return o.signKey.GetPublic().Account() })
+	// A peer that has the record would apply such a write, so it isn't stored.
+	ch.Creator = o.account
+	absent, err := o.ctrl.RejectAbsent(ctx, &ch)
 	if err != nil {
 		return WriteResult{}, fmt.Errorf("object: pre-flight: %w", err)
 	}
 	if len(absent) > 0 {
-		if len(kept) == 0 {
-			out.RecordIds, out.Rejections = mergeAbsent(batchLen, nil, absent, nil, nil)
-			out.TraceIds = slices.Clone(ch.TraceIds)
-			return out, nil
+		ch.Records = slices.Clone(ch.Records)
+		for _, rej := range slices.Backward(absent) {
+			ch.Records = slices.Delete(ch.Records, rej.RecordIndex, rej.RecordIndex+1)
 		}
-		records := make([]crdt.RecordChange, len(kept))
-		for i, at := range kept {
-			records[i] = ch.Records[at]
+		if len(ch.Records) == 0 {
+			return mergeAbsent(WriteResult{TraceIds: slices.Clone(ch.TraceIds)}, absent), nil
 		}
-		ch.Records = records
 	}
 
 	if !isSchemaRefDataVersion(ch.DataVersion) && (o.ctrl == nil || !o.ctrl.PreserveDataVersion(ch.Dataset)) {
@@ -1078,37 +1076,33 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 			zap.Error(applyErr))
 		return WriteResult{}, fmt.Errorf("object: apply local: %w", applyErr)
 	}
-	rejections := applyRes.Rejections
-	if len(absent) > 0 {
-		recordIds, rejections = mergeAbsent(batchLen, kept, absent, recordIds, rejections)
-	}
-	return WriteResult{
+	return mergeAbsent(WriteResult{
 		VersionId:  ch.VersionId,
 		ChangeId:   ch.ChangeId,
 		RecordIds:  recordIds,
-		Rejections: rejections,
+		Rejections: applyRes.Rejections,
 		ApplySeq:   applyRes.ApplySeq,
 		TraceIds:   slices.Clone(ch.TraceIds),
-	}, nil
+	}, absent), nil
 }
 
-// mergeAbsent lines the result of the written records, whose indices in the
-// caller's batch of n are kept, and the absent ones up with that batch.
-func mergeAbsent(n int, kept []int, absent []crdt.OpRejection, ids []string, rejections []crdt.OpRejection) ([]string, []crdt.OpRejection) {
-	allIds := make([]string, n)
-	for i, at := range kept {
-		allIds[at] = ids[i]
+// mergeAbsent puts the refused records, in batch order, back into the result
+// of the others, so its indices are those of the caller's batch.
+func mergeAbsent(res WriteResult, absent []crdt.OpRejection) WriteResult {
+	if len(absent) == 0 {
+		return res
 	}
-	all := slices.Clone(rejections)
-	for i := range all {
-		all[i].RecordIndex = kept[all[i].RecordIndex]
-	}
+	res.Rejections = slices.Clone(res.Rejections)
 	for _, rej := range absent {
-		allIds[rej.RecordIndex] = rej.RecordId
-		all = append(all, rej)
+		res.RecordIds = slices.Insert(res.RecordIds, rej.RecordIndex, rej.RecordId)
+		for i := range res.Rejections {
+			if res.Rejections[i].RecordIndex >= rej.RecordIndex {
+				res.Rejections[i].RecordIndex++
+			}
+		}
 	}
-	slices.SortStableFunc(all, func(a, b crdt.OpRejection) int { return cmp.Compare(a.RecordIndex, b.RecordIndex) })
-	return allIds, all
+	res.Rejections = append(res.Rejections, absent...)
+	return res
 }
 
 // LocalSet applies a device-local materialization: it writes only

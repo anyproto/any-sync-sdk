@@ -795,8 +795,7 @@ func (s *SDK) bootstrap(ctx context.Context) {
 		// that we have never opened). Best-effort: a failure here
 		// shouldn't block boot for the rest of the spaces — the
 		// per-object lazy ColdRestore on first user touch still works.
-		// A tree that did not load is a failure too: the space stays
-		// unmarked, so Close keeps the watermark below that tree.
+		// The space stays unmarked, so Close keeps the watermark too.
 		if err := spacesync.Run(ctx, s.app, s.db, st); err != nil {
 			warn("space catch-up", err, zap.String("spaceId", rec.Id))
 		} else {

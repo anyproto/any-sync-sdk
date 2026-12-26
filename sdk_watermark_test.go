@@ -248,10 +248,9 @@ func TestClose_WatermarkSkipsApplyGaps(t *testing.T) {
 		"Close must not snapshot a space with an apply gap")
 }
 
-// TestCatchUp_WatermarkSkipsFailedLoads checks a device that holds a
-// space's trees and no rows of them. While the read key is missing no tree
-// loads, and neither the boot pass nor Close moves the watermark past them;
-// the first boot with the key restores every row.
+// TestCatchUp_WatermarkSkipsFailedLoads checks that trees which can't load
+// for want of the read key keep the watermark below them, at Close too, and
+// that the first boot with the key restores their rows.
 func TestCatchUp_WatermarkSkipsFailedLoads(t *testing.T) {
 	dataDir := t.TempDir()
 	provider := wmProvider(t, dataDir)

@@ -2109,13 +2109,15 @@ func TestSweep_EndedTaskKeepsAWaitingRetry(t *testing.T) {
 	setSweepRetry(t, time.Hour, time.Hour)
 	d := newUCDev(t, "d", nil)
 	d.st.sweepMu.Lock()
-	require.True(t, d.st.ensureSweepContextLocked())
+	started := d.st.ensureSweepContextLocked()
 	d.st.sweepMu.Unlock()
+	require.True(t, started)
 	d.st.sweepTaskEnded("obj", true)
 	d.st.sweepTaskEnded("obj", false)
 	d.st.sweepMu.Lock()
-	defer d.st.sweepMu.Unlock()
-	assert.Contains(t, d.st.sweepRetries, "obj")
+	_, waiting := d.st.sweepRetries["obj"]
+	d.st.sweepMu.Unlock()
+	assert.True(t, waiting)
 }
 
 // setSweepRetry shortens the sweep's retry delays for a test.
@@ -2166,17 +2168,17 @@ func TestDefinitionRebuild_SweepRetriesAFailedControllerOpen(t *testing.T) {
 	s := env.openTypes(t, "sdk", nil)
 	require.NoError(t, crdt.MarkSnapshotRowsStale(env.ctx, s.db, env.spaceId, []string{typeId}))
 	p := failAfterTypeWipe(s, typeId)
-	_, err := s.st.Get(env.ctx, typeId)
-	require.ErrorContains(t, err, "disk full")
-	require.True(t, s.st.reg.IsFrozen(typeId))
-
+	// Armed before the first load fails: its retry can start at once.
 	var opens atomic.Int32
 	p.failCollections(func(name string) error {
-		if name == crdt.MetaCollectionName && opens.Add(1) <= 3 {
+		if name == crdt.MetaCollectionName && s.st.reg.IsFrozen(typeId) && opens.Add(1) <= 3 {
 			return errors.New("storage busy")
 		}
 		return nil
 	})
+	_, err := s.st.Get(env.ctx, typeId)
+	require.ErrorContains(t, err, "disk full")
+	require.True(t, s.st.reg.IsFrozen(typeId))
 	p.failWrites(nil)
 	require.Eventually(t, func() bool { return !s.st.reg.IsFrozen(typeId) }, 10*time.Second, 5*time.Millisecond)
 	assert.Greater(t, opens.Load(), int32(3), "the controller opens failed first")
@@ -3015,6 +3017,19 @@ func TestDefinitionRebuild_DrainHoldsAChangeOfACutDefinition(t *testing.T) {
 }
 
 // cpMemberOf lists the collections member's row is filed in, sorted.
+// cpStoredParent reads the parent coll's row names, from any goroutine.
+func cpStoredParent(d *ucDev, coll string) string {
+	rows, err := d.st.SharedObjects(d.ctx)
+	if err != nil {
+		return ""
+	}
+	doc, err := rows.FindId(d.ctx, coll)
+	if err != nil {
+		return ""
+	}
+	return doc.Value().GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp)
+}
+
 func cpMemberOf(d *ucDev, member string) []string {
 	got := cpRowStrings(d.rawRow(member), anytype.TypeId, anytype.FieldCollections)
 	slices.Sort(got)
@@ -3093,7 +3108,7 @@ func TestDefinitionRebuild_CutCollectionKeepsTheParentOfItsMembers(t *testing.T)
 	d.st.stopSweep()
 	p := f.probe()
 	p.onWrite(func() {
-		if row := d.rawRow(coll); row != nil && row.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp) == first {
+		if cpStoredParent(d, coll) == first {
 			p.failWrites(errors.New("power cut"))
 		}
 	})
@@ -3132,7 +3147,7 @@ func TestDefinitionRebuild_CutCollectionKeepsItsParentWhenTheRowScanFails(t *tes
 	d.st.stopSweep()
 	p := f.probe()
 	p.onWrite(func() {
-		if row := d.rawRow(coll); row != nil && row.GetString(collectiontype.TypeId, collectiontype.FieldParentIdProp) == first {
+		if cpStoredParent(d, coll) == first {
 			p.failWrites(errors.New("power cut"))
 		}
 	})

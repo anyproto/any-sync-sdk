@@ -11,6 +11,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
@@ -19,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/cheggaaa/mb/v3"
+	"go.uber.org/zap"
 
 	"github.com/anyproto/any-sync-sdk/internal/accountvalues"
 	"github.com/anyproto/any-sync-sdk/internal/anysyncx"
@@ -29,6 +31,8 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/types"
 	"github.com/anyproto/any-sync-sdk/space"
 )
+
+var techLog = logger.NewNamed("sdk.techspace")
 
 // Service runs the account-private tech space — derived from the
 // account key, owner-only ACL — and exposes typed access to the
@@ -228,6 +232,12 @@ func (s *Service) Attach(ctx context.Context, sp commonspace.Space) (anysyncx.Sp
 	if err := s.store.InitUpgradeGate(ctx); err != nil {
 		_ = att.Close(true)
 		return nil, fmt.Errorf("techspace: init upgrade gate: %w", err)
+	}
+	// The applySeq backfill and seed run before any apply: taken lazily
+	// they invert against the store's write lock. Best effort: the error
+	// resurfaces on the first apply.
+	if err := s.store.EnsureApplySeq(context.Background()); err != nil {
+		techLog.Warn("eager applySeq seed failed", zap.String("spaceId", spaceId), zap.Error(err))
 	}
 	// A definition rebuild cut by a restart finishes before the
 	// background work reads the definitions.

@@ -108,6 +108,9 @@ func (s *Store) setDefinitionRebuilding(objectId string) {
 }
 
 func (s *Store) rebuildingDefinitions() []string {
+	if s.defRebuildCount.Load() == 0 {
+		return nil
+	}
 	s.defRebuildMu.Lock()
 	defer s.defRebuildMu.Unlock()
 	return slices.Sorted(maps.Keys(s.defRebuilds))
@@ -201,7 +204,7 @@ func (s *Store) gateStaleFor(ctrl *crdt.Controller, dataset string) bool {
 // cut off, before objectId reads its definitions: they are wiped and have
 // no frozen view. A listed definition object never waits for another one.
 func (s *Store) finishCutDefinition(ctx context.Context, objectId, typeId string) error {
-	if objectId == typeId {
+	if objectId == typeId || s.defRebuildCount.Load() == 0 {
 		return nil
 	}
 	s.defRebuildMu.Lock()

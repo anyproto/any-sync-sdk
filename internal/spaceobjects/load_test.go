@@ -1189,12 +1189,16 @@ func TestLoad_ChangeCannotApplyDuringTheFinalStampOfARebuild(t *testing.T) {
 		_, err = coll.FindId(l.r.ctx, ltRecords[2])
 		return err == nil
 	}
-	var fired atomic.Bool
+	var fired, sawLocked atomic.Bool
 	var deliverErr error
 	// The first write after the replay that finds the tree lock free.
 	p.onWrite(func() {
 		tree := built.of(l.objectId)
-		if tree == nil || fired.Load() || !replayed() || !tree.TryLock() {
+		if tree == nil || fired.Load() || !replayed() {
+			return
+		}
+		if !tree.TryLock() {
+			sawLocked.Store(true)
 			return
 		}
 		defer tree.Unlock()
@@ -1207,6 +1211,7 @@ func TestLoad_ChangeCannotApplyDuringTheFinalStampOfARebuild(t *testing.T) {
 		l.r.deliver(t, obj, l.payload)
 	}
 	require.NoError(t, deliverErr)
+	assert.True(t, sawLocked.Load(), "the final stamp holds the tree lock")
 	l.requireTracked(t, s)
 }
 
@@ -1221,21 +1226,28 @@ func TestLoad_ChangeDuringTheWipeOfARebuildIsReplayed(t *testing.T) {
 	s.st.cs = watchedTreeSpace{Space: s.st.cs, built: built}
 	p := &wipeProbeDB{DB: s.st.db}
 	s.st.db = p
-	var fired atomic.Bool
+	var fired, locked atomic.Bool
 	var deliverErr error
-	done := make(chan struct{})
+	started, done := make(chan struct{}), make(chan struct{})
 	// The rewind is the first write of the load.
 	p.onWrite(func() {
 		tree := built.of(l.objectId)
 		if tree == nil || !fired.CompareAndSwap(false, true) {
 			return
 		}
+		if tree.TryLock() {
+			tree.Unlock()
+		} else {
+			locked.Store(true)
+		}
 		go func() {
 			defer close(done)
+			close(started)
 			tree.Lock()
 			defer tree.Unlock()
 			deliverErr = l.deliver(tree)
 		}()
+		<-started
 	})
 	t.Cleanup(func() {
 		if fired.Load() {
@@ -1246,6 +1258,7 @@ func TestLoad_ChangeDuringTheWipeOfARebuildIsReplayed(t *testing.T) {
 	require.True(t, fired.Load())
 	<-done
 	require.NoError(t, deliverErr)
+	assert.True(t, locked.Load(), "the wipe holds the tree lock")
 	// A change stored after the replay is applied by the next Get.
 	s.get(l.objectId)
 	l.requireTracked(t, s)

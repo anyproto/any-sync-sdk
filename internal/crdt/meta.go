@@ -160,7 +160,8 @@ type ReindexMetaState uint8
 const (
 	// ReindexMetaKeep leaves rp and rw untouched.
 	ReindexMetaKeep ReindexMetaState = iota
-	// ReindexMetaReset sets rp=true and clears rw; rr stays.
+	// ReindexMetaReset sets rp=true and clears rw; rr stays, and is set
+	// for a row that held rp and rw.
 	ReindexMetaReset
 	// ReindexMetaWiped sets rp, rw and rr.
 	ReindexMetaWiped
@@ -341,6 +342,10 @@ func applyReplayWindow(a *anyenc.Arena, v *anyenc.Value, win *ReplayWindow) {
 func applyReindexMetaState(a *anyenc.Arena, v *anyenc.Value, state ReindexMetaState) {
 	switch state {
 	case ReindexMetaReset:
+		// A build that writes no rr recorded this rebuild's wipe as rw.
+		if v.GetBool(metaReindexPendingKey) && v.GetBool(metaReindexWipedKey) {
+			v.Set(metaReindexReplayedKey, a.NewTrue())
+		}
 		v.Set(metaReindexPendingKey, a.NewTrue())
 		v.Del(metaReindexWipedKey)
 	case ReindexMetaWiped:

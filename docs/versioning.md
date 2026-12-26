@@ -217,7 +217,8 @@ Controller construction (crdt/reindex.go):
      dataset keys against registered `FormatVersion`)
   3. Stale names hang off the Controller as its re-index verdict
 
-Space store build (spaceimpl/attachment.go::buildStore):
+Space store build (spaceimpl/attachment.go::buildStore, and
+techspace/service.go::Attach for the tech space):
   0b. ResumePendingDefinitions: load every object listed in
       `space:<id>.rd`, which finishes its rebuild
 

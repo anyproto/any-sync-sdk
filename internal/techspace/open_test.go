@@ -233,6 +233,37 @@ func (h *attachWatcher) Attach(ctx context.Context, sp commonspace.Space) (anysy
 	return att, err
 }
 
+// The attach seeds the apply sequence before the store's background work
+// and the first load: when it returns the backfill is flagged on the
+// space's row and the generation is minted.
+func TestOpen_AttachSeedsTheApplySequence(t *testing.T) {
+	e := newOpenEnv(t)
+	tsp := e.service(t)
+	var (
+		backfilled bool
+		generation string
+		rowErr     error
+	)
+	e.app.SetSpaceHooks(&attachWatcher{tsp: tsp, after: func() {
+		generation = tsp.store.CachedStoreEpoch()
+		meta, err := e.db.Collection(e.ctx, crdt.MetaCollectionName)
+		if err != nil {
+			rowErr = err
+			return
+		}
+		doc, err := meta.FindId(e.ctx, crdt.SpaceMetaKey(tsp.SpaceId()))
+		if err != nil {
+			rowErr = err
+			return
+		}
+		backfilled = doc.Value().GetBool("asbf")
+	}})
+	require.NoError(t, tsp.Open(e.ctx))
+	require.NoError(t, rowErr)
+	assert.True(t, backfilled)
+	assert.NotEmpty(t, generation)
+}
+
 // The tech space's row lists its index object as a definition rebuild in
 // flight. The next Open settles it in the attach, before the attachment
 // starts and loads the index object: one another run finished is

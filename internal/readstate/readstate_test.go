@@ -410,6 +410,36 @@ func TestClearRecords_DeleteDropsAndSheds(t *testing.T) {
 	assert.Equal(t, "obj", dirty[0].ObjectId)
 }
 
+// A delete clears the record from the entries of its dataset, whatever
+// their version. The delete's own entry and another dataset's keep it.
+func TestClearRecords_KeepsTheDeletesOwnEntryAndOtherDatasets(t *testing.T) {
+	f := newFixture(t)
+	entry := func(change, version, dataset string) {
+		tr := mkTrack("obj", change, version, nil, "message")
+		tr.Dataset, tr.RecordIds = dataset, []string{"m1"}
+		f.track(t, tr)
+	}
+	entry("older", "v01", "chat")
+	entry("other", "v02", "notes")
+	entry("delete", "v03", "chat")
+	entry("newer", "v04", "chat")
+
+	cleared := Cleared{ObjectId: "obj", Dataset: "chat", By: "delete", RecordIds: []string{"m1"}}
+	require.NoError(t, f.ClearRecords(ctx, cleared, 0))
+	entries, _, err := f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"other", "delete"}, entryIds(entries))
+	counts, err := f.Counts(ctx, "obj")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"message": 2}, counts)
+
+	// No dataset: every dataset's entries of the record.
+	require.NoError(t, f.ClearRecords(ctx, Cleared{ObjectId: "obj", RecordIds: []string{"m1"}}, 0))
+	entries, _, err = f.UnreadEntries(ctx, "obj")
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
 // A delete that applies again reaches the entries older changes of its
 // dataset made. A newer entry, the delete's own and another dataset's
 // keep the record.

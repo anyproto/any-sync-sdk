@@ -87,9 +87,14 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 				}
 			}
 		}
+		held, waits, herr := s.parkedBefore(ctx, objectId, ch.Dataset, string(ch.VersionId))
+		if herr != nil {
+			return object.GateVerdict{}, fmt.Errorf("gate: read detached: %w", herr)
+		}
+		missing = append(missing, waits...)
 		inBatch := ctrl != nil && ctrl.InBatch()
 		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
-		if len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
+		if !held && len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
 			var beforeTx func(context.Context) error
 			if ch.ChangeId != "" {
 				changeId := ch.ChangeId
@@ -102,7 +107,7 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 				BeforeApplyTx: beforeTx,
 			}, nil
 		}
-		if len(missing) == 0 && !staleDataset {
+		if !held && len(missing) == 0 && !staleDataset {
 			var beforeTx func(context.Context) error
 			if ch.ChangeId != "" {
 				changeId := ch.ChangeId

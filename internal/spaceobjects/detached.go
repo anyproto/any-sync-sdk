@@ -343,3 +343,36 @@ func decodeDetachedHeader(v *anyenc.Value) DetachedRow {
 	}
 	return row
 }
+
+// parkedBefore reports whether an earlier change of the object's dataset is
+// still parked, and the pairs those rows wait for. ctx may carry the replay
+// batch, whose own parks count too.
+func (s *Store) parkedBefore(ctx context.Context, objectId, dataset, orderId string) (held bool, waits []types.DataVersionPair, err error) {
+	coll, _, err := s.detachedIfExistsWithCache(ctx, false)
+	if err != nil || coll == nil {
+		return false, nil, err
+	}
+	filter := query.Key{Path: []string{"objectId"}, Filter: query.NewComp(query.CompOpEq, objectId)}
+	iter, err := coll.Find(filter).Iter(ctx)
+	if err != nil {
+		return false, nil, err
+	}
+	defer func() { err = errors.Join(err, iter.Close()) }()
+	for iter.Next() {
+		doc, derr := iter.Doc()
+		if derr != nil {
+			return false, nil, derr
+		}
+		row := decodeDetachedHeader(doc.Value())
+		if row.Dataset != dataset || row.OrderId >= orderId {
+			continue
+		}
+		held = true
+		for _, p := range row.Pending {
+			if !slices.Contains(waits, p) {
+				waits = append(waits, p)
+			}
+		}
+	}
+	return held, waits, iter.Err()
+}

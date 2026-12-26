@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	anystore "github.com/anyproto/any-store/v2"
+	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/query"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/schema"
@@ -14,10 +17,7 @@ import (
 // LiveRegistry is the real Registry: it answers kind / shortId
 // lookups by reading the per-type-object collections on the SDK DB.
 //
-// No in-memory caching in v1 — every lookup hits any-store. Cheap
-// for the gate (single FindId by id) and avoids invalidation
-// bookkeeping. Add caching with an event-driven invalidation when
-// the gate's hot path benchmarks demand it.
+// Every lookup reads any-store; nothing is cached.
 //
 // Naming convention: collections are `<typeId>/properties` (defs)
 // and `<typeId>/shortIds` (sibling). Both are written by
@@ -131,9 +131,9 @@ func (r *LiveRegistry) PropsOf(typeId string) ([]PropInfo, bool) {
 // KnownShortId reports whether the type's shortIds dataset has a
 // row with id = shortId. The shortId row itself is added or removed
 // by typetype.PropertyHandler on every "important" change to the
-// type's properties dataset.
+// type's properties dataset. A static type has no shortIds.
 func (r *LiveRegistry) KnownShortId(ctx context.Context, typeId, shortId string) (bool, error) {
-	if r == nil || r.db == nil {
+	if !r.hasShortIds(typeId) {
 		return false, nil
 	}
 	known, err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) error {
@@ -146,15 +146,48 @@ func (r *LiveRegistry) KnownShortId(ctx context.Context, typeId, shortId string)
 	return known, err
 }
 
+// KnownShortIds checks shortIds against the type's shortIds dataset in
+// one read and returns the ones it does not hold: nil when it holds
+// them all, every one of them for a static type or on an error.
+func (r *LiveRegistry) KnownShortIds(ctx context.Context, typeId string, shortIds []string) (missing []string, err error) {
+	switch {
+	case len(shortIds) == 0:
+		return nil, nil
+	case !r.hasShortIds(typeId):
+		return shortIds, nil
+	case len(shortIds) == 1:
+		known, err := r.KnownShortId(ctx, typeId, shortIds[0])
+		if known {
+			return nil, nil
+		}
+		return shortIds, err
+	}
+	var held []string
+	_, err = r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) error {
+		held = held[:0]
+		return findValues(ctx, coll, idsFilter(idPath, shortIds), func(v *anyenc.Value) {
+			held = append(held, v.GetString("id"))
+		})
+	})
+	if err != nil {
+		return shortIds, err
+	}
+	for _, id := range shortIds {
+		if !slices.Contains(held, id) {
+			missing = append(missing, id)
+		}
+	}
+	return missing, nil
+}
+
 // LatestShortId returns the lexicographically-greatest `_ver.id` from
 // the type's shortIds dataset. The lex-monotonic VersionId allocator
 // guarantees this is the most-recently-applied important change.
 //
 // Returns ("", nil) when the type has had no important changes yet
-// (e.g. a type with no properties). Callers stamp DataVersion as
-// empty in that case.
+// (e.g. a type with no properties) or is static.
 func (r *LiveRegistry) LatestShortId(ctx context.Context, typeId string) (string, error) {
-	if r == nil || r.db == nil {
+	if !r.hasShortIds(typeId) {
 		return "", nil
 	}
 	var latest string
@@ -168,10 +201,97 @@ func (r *LiveRegistry) LatestShortId(ctx context.Context, typeId string) (string
 	return latest, nil
 }
 
+// WriteShortIds returns the shortIds a write of propIds under typeId
+// depends on: the type's latest, and the shortId of the change that
+// created each property. A property record carries the `_ver.id` of the
+// shortIds row its creating change projected, unless a refused upsert
+// lowered it; a property with no such row adds nothing. Empty for a
+// static type.
+func (r *LiveRegistry) WriteShortIds(ctx context.Context, typeId string, propIds []string) ([]string, error) {
+	if !r.hasShortIds(typeId) {
+		return nil, nil
+	}
+	var created []string
+	if len(propIds) > 0 {
+		_, err := r.readCollection(ctx, typeId, "properties", func(coll anystore.Collection) error {
+			created = created[:0]
+			return findValues(ctx, coll, idsFilter(idPath, propIds), func(v *anyenc.Value) {
+				if ver := v.GetString("_ver", "id"); ver != "" && !slices.Contains(created, ver) {
+					created = append(created, ver)
+				}
+			})
+		})
+		if err != nil {
+			return nil, fmt.Errorf("types: property versions of %s: %w", typeId, err)
+		}
+	}
+	var out []string
+	_, err := r.readCollection(ctx, typeId, "shortIds", func(coll anystore.Collection) error {
+		out = out[:0]
+		latest, err := readLatestId(ctx, coll)
+		if err != nil {
+			return err
+		}
+		if latest != "" {
+			out = append(out, latest)
+		}
+		if len(created) == 0 {
+			return nil
+		}
+		return findValues(ctx, coll, idsFilter(verIdPath, created), func(v *anyenc.Value) {
+			out = append(out, v.GetString("id"))
+		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("types: shortIds of %s: %w", typeId, err)
+	}
+	return out, nil
+}
+
+// hasShortIds reports whether typeId can have a shortIds dataset: a
+// static type's definitions are compiled in, so nothing is opened for it.
+func (r *LiveRegistry) hasShortIds(typeId string) bool {
+	if r == nil || r.db == nil {
+		return false
+	}
+	_, static := r.static[typeId]
+	return !static
+}
+
 // readCollection reads the named per-type-object collection; found is false
 // when no writer has made the dataset yet.
 func (r *LiveRegistry) readCollection(ctx context.Context, typeId, dataset string, read func(anystore.Collection) error) (found bool, err error) {
 	return crdt.ReadCollection(ctx, r.db, typeId+"_"+dataset, read)
+}
+
+var (
+	idPath    = []string{"id"}
+	verIdPath = []string{"_ver", "id"}
+)
+
+func idsFilter(path []string, ids []string) query.Filter {
+	a := &anyenc.Arena{}
+	vals := make([]*anyenc.Value, len(ids))
+	for i, id := range ids {
+		vals[i] = a.NewString(id)
+	}
+	return query.Key{Path: path, Filter: query.NewInValue(vals...)}
+}
+
+func findValues(ctx context.Context, coll anystore.Collection, filter query.Filter, each func(*anyenc.Value)) error {
+	iter, err := coll.Find(filter).Iter(ctx)
+	if err != nil {
+		return err
+	}
+	defer iter.Close()
+	for iter.Next() {
+		doc, err := iter.Doc()
+		if err != nil {
+			return err
+		}
+		each(doc.Value())
+	}
+	return iter.Err()
 }
 
 // readProps returns the property definitions a type's collection holds.

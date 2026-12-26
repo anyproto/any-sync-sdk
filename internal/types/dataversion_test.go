@@ -1,6 +1,7 @@
 package types_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -24,12 +25,38 @@ func TestEncodeDataVersion(t *testing.T) {
 		{"skip empty shortId", []types.DataVersionPair{{TypeId: "tA", ShortId: "sA"}, {TypeId: "tB", ShortId: ""}}, "tA:sA"},
 		{"skip empty typeId", []types.DataVersionPair{{TypeId: "", ShortId: "sA"}, {TypeId: "tB", ShortId: "sB"}}, "tB:sB"},
 		{"all empty yields empty", []types.DataVersionPair{{TypeId: "tA", ShortId: ""}, {TypeId: "", ShortId: "sB"}}, ""},
+		{"sorted by owner, then shortId", []types.DataVersionPair{
+			{TypeId: "tB", ShortId: "s2"}, {TypeId: "tA", ShortId: "s9"}, {TypeId: "tB", ShortId: "s1"}, {TypeId: "tA", ShortId: "s3"},
+		}, "tA:s3;tA:s9;tB:s1;tB:s2"},
+		{"duplicates collapse", []types.DataVersionPair{
+			{TypeId: "tA", ShortId: "sA"}, {TypeId: "tB", ShortId: "sB"}, {TypeId: "tA", ShortId: "sA"}, {TypeId: "tB", ShortId: "sB"},
+		}, "tA:sA;tB:sB"},
+		{"empty halves among duplicates", []types.DataVersionPair{
+			{TypeId: "tB", ShortId: ""}, {TypeId: "tA", ShortId: "sA"}, {TypeId: "tB", ShortId: ""}, {TypeId: "tA", ShortId: "sA"},
+		}, "tA:sA"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			in := slices.Clone(tc.pairs)
 			assert.Equal(t, tc.want, types.EncodeDataVersion(tc.pairs))
+			assert.Equal(t, in, tc.pairs, "the caller's pairs keep their order")
 		})
 	}
+}
+
+// One set of pairs has one encoding, whatever order it is collected in.
+func TestEncodeDataVersion_OrderIndependent(t *testing.T) {
+	pairs := []types.DataVersionPair{
+		{TypeId: "tA", ShortId: "s1"}, {TypeId: "tA", ShortId: "s2"}, {TypeId: "tB", ShortId: "s1"}, {TypeId: "tC", ShortId: "s0"},
+	}
+	want := types.EncodeDataVersion(pairs)
+	reversed := slices.Clone(pairs)
+	slices.Reverse(reversed)
+	assert.Equal(t, want, types.EncodeDataVersion(reversed))
+	assert.Equal(t, want, types.EncodeDataVersion(append(reversed, pairs...)))
+	parsed, err := types.ParseDataVersion(want)
+	require.NoError(t, err)
+	assert.Equal(t, pairs, parsed)
 }
 
 func TestParseDataVersion(t *testing.T) {

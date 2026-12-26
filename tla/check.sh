@@ -156,6 +156,7 @@ check fast NestedCollections3Peer NestedCollections3PeerCycleBreak Variant=remot
 check fast CRDTPark CRDTPark Gate=own InvDrainedKeepsEveryWrite -
 check fast CRDTDAG DAGLifecycle Variant=rejectedWriteStored InvUserContentConverges -
 check fast CRDTPark CRDTPark Variant=namesOne InvAppliedHasDefinitions -
+check fast CRDTPark CRDTPark Variant=modifyNamesNone InvDrainedKeepsEveryWrite -
 check fast StampDAG StampDAG StampRule=shipped InvStampConverges -
 check fast StampDAG StampDAG StampRule=shipped InvStampIsNewestChange -
 check fast RowEvents RowEvents Variant=ownShipsCapture InvWindowEqualsStorage -

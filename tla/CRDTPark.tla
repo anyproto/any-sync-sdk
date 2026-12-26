@@ -20,9 +20,7 @@
 (*                                                                         *)
 (* Grain: one delivery, or one drained row, with its apply. One record,    *)
 (* one op per change; a definition never disappears.                       *)
-(* Left out: the cursor, crashes and wake-ups (CursorWindowCheck.tla); a   *)
-(* change that names no definition (Modify on `objects`): it never parks,  *)
-(* and a value without its definition is dropped; the                      *)
+(* Left out: the cursor, crashes and wake-ups (CursorWindowCheck.tla); the *)
 (* device's own writes, which skip the gate: behind a parked create a      *)
 (* strict one is still lost, with any Gate, until LocalWrite refuses it,   *)
 (* and an upserted $inc is lost even then.                                 *)
@@ -40,6 +38,10 @@
 (*                       uses. This is the shipped code, an open bug: the  *)
 (*                       writer names the newest of each owner, and x and  *)
 (*                       y are concurrent definitions of one owner.        *)
+(*   "modifyNamesNone"   a strict change names no definition. This is the  *)
+(*                       shipped code, an open bug: Modify on `objects`    *)
+(*                       writes no DataVersion, while a create names the   *)
+(*                       definitions it uses.                              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences
 
@@ -51,7 +53,7 @@ CONSTANTS
 
 ASSUME /\ Gate \in {"own", "strict", "behind"}
        /\ Variant \in {"correct", "drainAnyOrder", "ownWaitsOnly", "heldDropsOwn", "drainByOnePair",
-                       "heldWhileAbsent", "namesOne"}
+                       "heldWhileAbsent", "namesOne", "modifyNamesNone"}
 
 VARIABLES
     changes, prevs, applied, rec,   \* of CRDTDAG; applied: delivered, parked or not
@@ -96,8 +98,10 @@ Init ==
 \* ---------------------------------------------------------------------------
 
 \* The definitions the change names, which are all the gate can look at.
-Named(v)   == IF Variant = "namesOne" /\ needs[v] /= {}
-              THEN {CHOOSE p \in needs[v] : TRUE} ELSE needs[v]
+Named(v)   ==
+    CASE Variant = "namesOne" /\ needs[v] /= {}            -> {CHOOSE p \in needs[v] : TRUE}
+      [] Variant = "modifyNamesNone" /\ ~changes[v].upsert -> {}
+      [] OTHER                                             -> needs[v]
 Missing(v) == Named(v) \ known
 Before(v)  == {u \in parked : u < v}
 
@@ -112,12 +116,18 @@ WaitsFor(v) ==
          \cup UNION {waits[u] : u \in Before(v)}
     ELSE Missing(v)
 
+\* The handler drops a value whose definition is not here; $unset and delete still apply.
+AsApplied(v) ==
+    LET ch == D!ChangeAt(changes, v) IN
+    IF needs[v] \subseteq known \/ ch.ops[1].type \in {"$unset", "delete"} THEN ch
+    ELSE [ch EXCEPT !.ops = <<>>]
+
 Deliver(v) ==
     /\ v \notin applied /\ prevs[v] \subseteq applied
     /\ applied' = applied \cup {v}
     /\ IF Missing(v) /= {} \/ Held(v)
        THEN parked' = parked \cup {v} /\ waits' = [waits EXCEPT ![v] = WaitsFor(v)] /\ UNCHANGED rec
-       ELSE rec' = D!ApplyChange(rec, D!ChangeAt(changes, v)) /\ UNCHANGED <<parked, waits>>
+       ELSE rec' = D!ApplyChange(rec, AsApplied(v)) /\ UNCHANGED <<parked, waits>>
     /\ UNCHANGED <<changes, prevs, needs, known>>
 
 DefinitionArrives(p) ==
@@ -130,7 +140,7 @@ Ready ==
 
 Drain(v) ==
     /\ v \in Ready /\ (Variant /= "drainAnyOrder" => \A u \in Ready : v <= u)
-    /\ rec' = D!ApplyChange(rec, D!ChangeAt(changes, v))
+    /\ rec' = D!ApplyChange(rec, AsApplied(v))
     /\ parked' = parked \ {v} /\ waits' = [waits EXCEPT ![v] = {}]
     /\ UNCHANGED <<changes, prevs, applied, needs, known>>
 

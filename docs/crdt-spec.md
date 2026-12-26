@@ -104,6 +104,8 @@ A create is usually `upsert: true` with a multi-field `$set` (§5.1). Concurrent
 
 `delete` needs no flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen. A delete that carries the flag also applies the creation-marker min rule when it reaches a tombstone (§3.4).
 
+**A write refused for want of its record is not stored.** On the local-write path, a strict modify of a record that does not exist here, and a delete that the handler's `BeforeDelete` refuses for such a record, are left out of the change and returned as rejections, because a peer that has the record would accept them. When no record of the batch is left, no change is created and the result has no `ChangeId`.
+
 #### Empty record id
 
 A `RecordChange` with an empty `id` gets one derived from the change's `changeId`:
@@ -897,7 +899,7 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 
 ## 17. Design Notes
 
-1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
+1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. A writer can't break this by naming a record it hasn't received: such a write is refused before it is stored (§3.3). The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
 
 2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. Declared array fields avoid this restriction via hashed LWW-Element-Set `_ver` nodes (§5.3–5.4); undeclared `Dynamic` arrays follow the same single-mode rule as `$inc` (§15.4).
 

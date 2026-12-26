@@ -89,11 +89,13 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 	// risk deadlocks (Get takes its own locks and may block on
 	// network-backed BuildTree).
 	var toLoad []string
+	lastSeq := map[string]uint64{}
 	iterErr := hs.IterateEntries(ctx, headstorage.IterOpts{MinLastAddSeq: sdkSeq}, func(e headstorage.HeadsEntry) (bool, error) {
 		if e.DeletedStatus != headstorage.DeletedStatusNotDeleted || e.Id == settingsId {
 			return true, nil
 		}
 		toLoad = append(toLoad, e.Id)
+		lastSeq[e.Id] = e.LastAddSeq
 		return true, nil
 	})
 	if iterErr != nil {
@@ -131,7 +133,13 @@ func Run(ctx context.Context, app *anysyncx.App, db anystore.DB, store *spaceobj
 		if _, err := store.Get(ctx, id); err == nil {
 			store.Release(id)
 			store.Drop(id)
+		} else if last := lastSeq[id]; last > 0 && last <= snapshot {
+			// The next boot must offer this tree again.
+			snapshot = last - 1
 		}
+	}
+	if snapshot <= sdkSeq {
+		return nil
 	}
 	// The watermark is saved with the runtime held open. A space that
 	// started to close under the pass restored nothing more: the

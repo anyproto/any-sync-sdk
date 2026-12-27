@@ -467,8 +467,7 @@ func (h *headRec) pinnedLeaves() string {
 }
 
 // CompileTypeParts folds a type object's `datasets` records into parts
-// and dataset declarations — one storage pass, deterministic on
-// converged records:
+// and dataset declarations, deterministic on converged records:
 //
 //   - tombstoned records are skipped;
 //   - duplicate part keys fold into one: display from the smallest

@@ -216,8 +216,7 @@ type Store struct {
 
 	// catalog is the runtime dataset snapshot compiled from type
 	// objects' `datasets` records. Readers
-	// take the copy-on-write snapshot lock-free; refreshed only when a
-	// dataset-defs change applies. See catalog.go.
+	// take the copy-on-write snapshot lock-free. See catalog.go.
 	catalog *runtimeCatalog
 
 	// staticSchemaHandlers memoizes the generic schema handler for

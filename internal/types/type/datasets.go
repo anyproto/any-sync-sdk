@@ -49,6 +49,10 @@ const DatasetDefsHandlerVersion = "typeDatasetHandler-v1"
 // type object touching `datasets` (where `hv["datasets"]` is stored).
 // Such a device holds no index until its type object is next rebuilt;
 // an index changes no apply verdict, so nothing else differs.
+//
+// A removal next to a create in one change moved no version either: only
+// a raw Modify on `datasets` writes such a change, and a row stored
+// without the removal mark gets it when its type object is next rebuilt.
 const DatasetDefsLocalVersion = 5
 
 // Discriminator values of the pinned `def` field.
@@ -564,7 +568,7 @@ func rejectIfMultiFieldTouchesDefPinned(op *crdt.Op) error {
 // Record data under a removed dataset is not cleaned up in v1 — the
 // RemoveProperty stance.
 func (DatasetDefsHandler) BeforeDelete(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
-	// Project, not ProjectOnce: the removal replaces the row of a create earlier in the change.
+	// Project, not ProjectOnce: a create earlier in the change has projected the row without the mark.
 	sink.Project(ShortIdsDataset, datasetRemovalShortIdRow(ctx.Change.ChangeId, rec.Id))
 	return nil
 }
@@ -572,7 +576,7 @@ func (DatasetDefsHandler) BeforeDelete(ctx *crdt.ChangeCtx, rec *crdt.RecordChan
 // OnTombstoneAbsorbed projects shortId rows for absorbed deletes and creation-shaped upserts.
 func (DatasetDefsHandler) OnTombstoneAbsorbed(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) {
 	if crdt.HasDelete(rec.Ops) {
-		sink.ProjectOnce(ShortIdsDataset, datasetRemovalShortIdRow(ctx.Change.ChangeId, rec.Id))
+		sink.Project(ShortIdsDataset, datasetRemovalShortIdRow(ctx.Change.ChangeId, rec.Id))
 		return
 	}
 	projectDatasetDefUpsertShortId(ctx, rec, sink)

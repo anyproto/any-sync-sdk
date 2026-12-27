@@ -448,10 +448,11 @@ declarations reach them through a store-level **catalog**:
 
 - The catalog is a copy-on-write snapshot (`atomic.Pointer`), built
   once at store open (one indexed scan of live `__type__` rows + one
-  compile per type object) and refreshed when a `datasets` change or a
-  change of the type's own `objects` row applies, when the bundles index
-  changes, when a type object is purged, and when a drain replays
-  changes that waited for a type's definitions. Controller construction
+  compile per type object) and refreshed when a `datasets` change
+  applies, when a type object is purged, and when a drain replays
+  changes that waited for a type's definitions; with
+  `Config.DatasetVersions` set, also when the `objects` row of a type in
+  the catalog or the bundles index changes. Controller construction
   reads it with one atomic load, with no storage scans or declaration
   compiles (registrations are pre-built per snapshot and shared;
   handlers are read-only after construction).

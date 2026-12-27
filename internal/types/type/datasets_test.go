@@ -377,11 +377,22 @@ func TestDatasetDefs_DeleteProjectsRemovalRow(t *testing.T) {
 	assert.Equal(t, typetype.ShortIdSrcDatasets, string(row.GetStringBytes(typetype.ShortIdFieldSrc)))
 }
 
-// A change that declares one definition and deletes another records the removal.
+// A change that declares one definition and deletes another records the
+// removal, whichever record comes first and whether or not a concurrent
+// delete of that definition applied before it.
 func TestDatasetDefs_DeleteNextToACreateProjectsRemovalRow(t *testing.T) {
-	for _, name := range []string{"create first", "delete first"} {
-		t.Run(name, func(t *testing.T) {
-			ctrl, _ := newDefsController(t)
+	for _, tc := range []struct {
+		name                       string
+		deleteFirst, deletedBefore bool
+	}{
+		{name: "create first"},
+		{name: "delete first", deleteFirst: true},
+		{name: "create first, after a concurrent delete", deletedBefore: true},
+		{name: "delete first, after a concurrent delete", deleteFirst: true, deletedBefore: true},
+		{name: "create first, before a concurrent delete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, db := newDefsController(t)
 			ctx := context.Background()
 			arena := &anyenc.Arena{}
 			seedPart(t, ctrl, arena)
@@ -394,14 +405,28 @@ func TestDatasetDefs_DeleteNextToACreateProjectsRemovalRow(t *testing.T) {
 				{Id: "f-note", Upsert: true, Ops: []crdt.Op{fieldPayload(arena, "head-1", "note", "string", nil)}},
 				{Id: "f-due", Ops: []crdt.Op{{Type: crdt.OpDelete}}},
 			}
-			if name == "delete first" {
+			if tc.deleteFirst {
 				slices.Reverse(recs)
 			}
-			require.NoError(t, ctrl.ApplyChange(ctx, defsChangeMulti("v3", "c3", recs...)))
+			mixed := defsChangeMulti("v3", "c3", recs...)
+			concurrent := defsChange("v4", "c4", "f-due", false, crdt.Op{Type: crdt.OpDelete})
+			if tc.deletedBefore {
+				require.NoError(t, ctrl.ApplyChange(ctx, concurrent))
+				require.NoError(t, ctrl.ApplyChange(ctx, mixed))
+			} else {
+				require.NoError(t, ctrl.ApplyChange(ctx, mixed))
+				require.NoError(t, ctrl.ApplyChange(ctx, concurrent))
+			}
 
-			row := ctrl.Get(ctx, typetype.ShortIdsDataset, crdt.DeriveRecordId("c3"))
-			require.NotNil(t, row)
-			assert.True(t, row.GetBool(typetype.ShortIdFieldRemoved))
+			for _, changeId := range []string{"c3", "c4"} {
+				row := ctrl.Get(ctx, typetype.ShortIdsDataset, crdt.DeriveRecordId(changeId))
+				require.NotNil(t, row, changeId)
+				assert.True(t, row.GetBool(typetype.ShortIdFieldRemoved), changeId)
+			}
+			compiled, err := types.CompileDatasetDefs(ctx, db, testObjectId, nil)
+			require.NoError(t, err)
+			require.Len(t, compiled, 1)
+			assert.Subset(t, compiled[0].ShortIds, []string{crdt.DeriveRecordId("c3"), crdt.DeriveRecordId("c4")})
 		})
 	}
 }

@@ -6,10 +6,9 @@ package spaceobjects
 //
 // Built once at store open (one indexed pass over the shared objects
 // collection's `__type__` rows + one compile per type object) and
-// refreshed ONLY when a dataset-defs change applies (afterApplyFor →
-// refreshType) and when a drain replays rows that waited for a type's
-// definitions — never on controller construction, which happens on
-// every object load and must stay free of storage scans. Readers take
+// refreshed by refreshType and refreshBundleCatalog — never on
+// controller construction, which happens on every object load and must
+// stay free of storage scans. Readers take
 // the copy-on-write snapshot through one atomic load.
 //
 // Two kinds of entry come out of a compile. A NAMESPACED dataset

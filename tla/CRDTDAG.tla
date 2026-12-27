@@ -140,7 +140,8 @@ ValidGeneralPrevs ==
 ValidRootedPrevs ==
     {p \in ValidGeneralPrevs : \A v \in 2..NumChanges : p[v] /= {}}
 
-\* Every strict modify has a create among its ancestors.
+\* Every strict modify has a create among its ancestors. LocalWrite also stores one of
+\* a record that was only deleted; it meets a tombstone on every device.
 StrictModifyHasCreator(chs, p) ==
     \A v \in 1..NumChanges :
         (~chs[v].upsert /\ ~HasDelete(chs[v].ops)) =>

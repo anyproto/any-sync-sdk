@@ -1,7 +1,7 @@
 ----------------------------- MODULE ConformDAG -----------------------------
 \* Every transition of CRDTDAG, one state each, for conformance_test.go, in every
-\* order. A strict modify may lack an older creator: the create may be parked, or the
-\* device that wrote the modify may lack the record.
+\* order. A strict modify may lack an older creator: the test drives the Controller
+\* directly, without the gate and LocalWrite, which rule that out.
 EXTENDS CRDTDAG
 VARIABLES pre, ev
 cvars == <<changes, prevs, applied, rec, pre, ev>>

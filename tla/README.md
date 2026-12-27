@@ -85,7 +85,7 @@ The property doesn't hold, by decision; see [Boundaries](#boundaries).
 
 ### 3. Deliberate mistakes
 
-Each value of a module's `Variant` constant puts back one bug or plausible mistake; so do the other values of `Gate` in `CRDTPark` and of `StampRule` in `StampDAG`. `check.sh` runs a passing config with that value and checks only the property that must catch it. Every property of a module, except its type check, fails in some run of groups 2 to 4 of that module.
+Each value of a module's `Variant` constant except `correct` puts back one bug or plausible mistake; so does each value of `Gate` in `CRDTPark` except `behind`, and of `StampRule` in `StampDAG` except `correct`. `check.sh` runs a passing config with that value and checks only the property that must catch it. Every property of a module, except its type check, fails in some run of groups 2 to 4 of that module.
 
 ### 4. Open bugs of the shipped code
 
@@ -130,7 +130,7 @@ What the protocol doesn't promise:
 - **Replay of unversioned ops.** A replayed `$inc` counts again. A replayed undeclared `$addToSet` brings back an element that a later `$pull` removed, and a replayed `$pull` removes one that a later `$addToSet` put back. The replay cursor is what applies each change once.
 - **Fractional `$inc`.** Increments add as float64, so concurrent fractional ones, or a sum above 2^53, can differ in the last digits between devices. The models count in integers.
 - **Concurrent `$incGated`.** Each device adds the increment to the value it holds when the change arrives, and the newest version wins. So the result depends on delivery order when it races another `$incGated`, or an older `$set`, `$unset` or `$inc` of the field; it is not a counter (§15.6).
-- **Behind a parked change.** Later changes of the same object and dataset wait for it, so a definition that never arrives holds all of them back. The device's own writes skip the gate: a strict modify of a record whose create is parked is refused, and an `$inc` of a field is overwritten when a parked `$set` of it applies (§17).
+- **Behind a parked change.** Every later change of the same object and dataset waits for it, not only a strict modify or an `$inc`: an upserted edit that overtakes its create is rejected when a required field is missing. So a definition that never arrives holds all of them back, until its owner is deleted. The device's own writes skip the gate: a strict modify of a record that is absent because its create is parked is refused, and an `$inc` of a field is overwritten when a parked `$set` of it applies (§17).
 - **Stamps behind a parked create.** A stamp never creates the `objects` row. A change of another dataset that applies while the row's create is parked leaves no stamp, and `modifiedAt` / `modifiedBy` differ from other devices until the next synced write (`docs/data-structure.md`).
 - **Cycles of collections.** Two concurrent reparents, even on one device, can form a cycle. Only an expansion that terminates and lists each ancestor once is guaranteed.
 

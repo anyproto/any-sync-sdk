@@ -616,96 +616,26 @@ func TestReindex_RewindWithoutABaselineWritesNone(t *testing.T) {
 	assert.NotContains(t, names, ReindexParkedCollectionName)
 }
 
-// A build without the baseline finishes a rebuild and leaves the key behind.
-func TestReindex_LeftoverBaselineIsNotABaseline(t *testing.T) {
-	const leftover = `"rb":{"q":3}`
-	seed := func(t *testing.T) metaFixture {
-		return openMetaFixture(t, `{"id":"obj1","q":9,"as":9,"sp":"spaceA","hv":{"blocks":2},`+leftover+`}`)
-	}
+// A pending rebuild keeps its baseline and its replay mark through a write
+// and a rewind. One that was rewound without a baseline gets none later.
+func TestReindex_PendingRebuildKeepsItsMarks(t *testing.T) {
+	const pending = `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,"rr":true`
 
-	t.Run("a load ignores it", func(t *testing.T) {
-		f := seed(t)
-		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
-		assert.False(t, ctrl.ReindexPending())
-		assert.Nil(t, ctrl.ReindexBaseline())
-	})
-
-	t.Run("the next write removes it", func(t *testing.T) {
-		f := seed(t)
-		persistObjectMeta(t, f.coll, "obj1", objectMeta{10, 10, nil, "spaceA"})
-		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":10,"as":10,"sp":"spaceA","hv":{"blocks":2}}`)
-	})
-
-	t.Run("a rewind replaces it", func(t *testing.T) {
-		f := seed(t)
-		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
-		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{Baseline: true}))
-		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rb":{"q":9}}`)
-	})
-
-	t.Run("a pending rebuild without the key has none", func(t *testing.T) {
-		f := openMetaFixture(t, `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true}`)
+	t.Run("no baseline", func(t *testing.T) {
+		f := openMetaFixture(t, pending+`}`)
 		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
 		require.True(t, ctrl.ReindexPending())
 		assert.Nil(t, ctrl.ReindexBaseline())
 		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{Baseline: true}))
 		assert.Nil(t, ctrl.ReindexBaseline(), "what the cut rebuild had applied is unknown")
-		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rr":true}`)
-	})
-
-	t.Run("a pending rebuild keeps its own through a write", func(t *testing.T) {
-		f := openMetaFixture(t, `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,`+leftover+`}`)
-		persistObjectMeta(t, f.coll, "obj1", objectMeta{5, 10, nil, "spaceA"})
-		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":5,"as":10,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,`+leftover+`}`)
-	})
-}
-
-// A build without the replay mark finishes a rebuild and leaves the key
-// behind: it says nothing about a later rebuild.
-func TestReindex_LeftoverReplayMarkIsDropped(t *testing.T) {
-	const row = `{"id":"obj1","q":9,"as":9,"sp":"spaceA","hv":{"blocks":2}`
-	seed := func(t *testing.T) metaFixture {
-		return openMetaFixture(t, row+`,"rr":true}`)
-	}
-
-	t.Run("a load ignores it", func(t *testing.T) {
-		f := seed(t)
-		stored, ok, err := ReadMetaRow(ctx, f.coll, "obj1")
-		require.NoError(t, err)
-		require.True(t, ok)
-		assert.False(t, stored.ReindexReplayed)
-		assert.False(t, newMetaController(t, f.db, "obj1", "spaceA").ReindexReplayed())
-	})
-
-	t.Run("the next write removes it", func(t *testing.T) {
-		f := seed(t)
-		persistObjectMeta(t, f.coll, "obj1", objectMeta{10, 10, nil, "spaceA"})
-		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":10,"as":10,"sp":"spaceA","hv":{"blocks":2}}`)
-	})
-
-	t.Run("a rewind removes it", func(t *testing.T) {
-		f := seed(t)
-		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
-		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{}))
-		assert.False(t, ctrl.ReindexReplayed())
-		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true}`)
-	})
-
-	t.Run("a wipe recorded without it gets it at the rewind", func(t *testing.T) {
-		f := openMetaFixture(t, `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true}`)
-		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
-		require.True(t, ctrl.ReindexReplayed())
-		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{}))
-		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rr":true}`)
-		assert.True(t, newMetaController(t, f.db, "obj1", "spaceA").ReindexReplayed())
-	})
-
-	t.Run("a pending rebuild keeps its own through a rewind", func(t *testing.T) {
-		f := openMetaFixture(t, `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,"rr":true}`)
-		ctrl := newMetaController(t, f.db, "obj1", "spaceA")
-		require.NoError(t, ctrl.ResetForReindexWith(ctx, nil, ReindexRewind{}))
 		assert.True(t, ctrl.ReindexReplayed())
 		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":0,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rr":true}`)
+	})
+
+	t.Run("a write", func(t *testing.T) {
+		f := openMetaFixture(t, pending+`,"rb":{"q":3}}`)
+		persistObjectMeta(t, f.coll, "obj1", objectMeta{5, 10, nil, "spaceA"})
+		assertMetaRow(t, f.coll, "obj1", `{"id":"obj1","q":5,"as":10,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,"rr":true,"rb":{"q":3}}`)
 	})
 }
 

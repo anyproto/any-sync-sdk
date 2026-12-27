@@ -112,8 +112,8 @@ replaying it needs no per-version migration code.
   the replay holds the dataset at the schema revision the object's
   controller was built with, and parks otherwise. A record written before
   its dataset's last definition change therefore parks and drains after
-  the replay, and a later change of that record that applies inline in
-  between is not held behind it. The catalog takes the replayed
+  the replay, and a later change of that dataset waits behind it. The
+  catalog takes the replayed
   definitions when the rebuild finishes, whether or not the load's caller
   is still there. A rebuild that fails keeps the captured view; the sweep
   runs it again after a delay that doubles up to a minute.
@@ -161,7 +161,8 @@ replaying it needs no per-version migration code.
   own and another dataset's stay. A delete the rebuild applies for the
   first time clears the dataset's entries of the record whatever their
   version, and keeps its own as well. The object's unread records are read
-  once per rebuild, at its first replayed delete.
+  at the rebuild's first replayed delete, and again for each replayed
+  delete of a record that is unread.
   - A rewind of a rebuild already in flight keeps the stored baseline, and
     `TrackChange` leaves an existing unread entry as it is, so a rebuild
     that is cut, resumed or run again counts each change once.

@@ -87,6 +87,11 @@ func (d *ucDev) open() {
 	db, err := anystore.Open(d.ctx, d.path, nil)
 	require.NoError(d.t, err)
 	d.db = db
+	d.openStore(db)
+}
+
+// openStore opens the store over db, which wraps d.db.
+func (d *ucDev) openStore(db anystore.DB) {
 	st := NewStore(StoreConfig{DB: db, SpaceId: ucSpaceId, ExtTypes: d.ext})
 	require.NoError(d.t, st.EnsureApplySeq(d.ctx))
 	_ = st.cache.Close(context.Background())

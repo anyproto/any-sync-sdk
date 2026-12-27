@@ -257,6 +257,10 @@ func (r *LiveRegistry) PropsOf(typeId string) ([]PropInfo, bool) {
 		out, err = readProps(ctx, coll)
 		return err
 	})
+	// A rebuild that froze the type during the read may have wiped what the read saw.
+	if f := r.frozenFor(typeId); f != nil {
+		return slices.Clone(f.props), f.hasProps
+	}
 	if err != nil || !found {
 		return nil, false
 	}
@@ -351,6 +355,9 @@ func (r *LiveRegistry) LatestShortId(ctx context.Context, typeId string) (string
 		latest, _, err = readLatest(ctx, coll, "")
 		return err
 	})
+	if f := r.frozenFor(typeId); f != nil {
+		return f.latest, nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("types: latest shortId: %w", err)
 	}
@@ -410,6 +417,9 @@ func (r *LiveRegistry) WriteShortIds(ctx context.Context, typeId string, propIds
 			}
 		})
 	})
+	if f := r.frozenFor(typeId); f != nil {
+		return f.writeShortIds(propIds), nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("types: shortIds of %s: %w", typeId, err)
 	}

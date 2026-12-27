@@ -246,7 +246,7 @@ func decodeMetaCore(v *anyenc.Value, row *MetaRow) {
 	row.Deleted = v.GetBool(metaDeletedKey)
 	row.ReindexPending = v.GetBool(metaReindexPendingKey)
 	row.ReindexWiped = v.GetBool(metaReindexWipedKey)
-	row.ReindexReplayed = row.ReindexPending && (row.ReindexWiped || v.GetBool(metaReindexReplayedKey))
+	row.ReindexReplayed = v.GetBool(metaReindexReplayedKey)
 	if hv := v.Get(metaHandlerVersionsKey); hv != nil && hv.Type() == anyenc.TypeObject {
 		row.HandlerVersions = make(map[string]int)
 		decodeHandlerVersionsInto(hv, row.HandlerVersions)
@@ -298,16 +298,6 @@ func (s metaCoreStamp) apply(a *anyenc.Arena, v *anyenc.Value) {
 	if v.Get(metaReplayWindowKey) != nil {
 		v.Del(metaReplayWindowKey)
 	}
-	// A baseline or a replay mark without a pending rebuild is a leftover
-	// of a build that finished the rebuild without knowing the key.
-	if !v.GetBool(metaReindexPendingKey) {
-		if v.Get(metaReindexBaselineKey) != nil {
-			v.Del(metaReindexBaselineKey)
-		}
-		if v.Get(metaReindexReplayedKey) != nil {
-			v.Del(metaReindexReplayedKey)
-		}
-	}
 	// Monotonic: a purge stamps applySeq via PersistDeletionMark and a rebuild must not regress it.
 	if s.maxApply > uint64(v.GetInt(metaApplySeqKey)) {
 		v.Set(metaApplySeqKey, a.NewNumberInt(int(s.maxApply)))
@@ -342,10 +332,6 @@ func applyReplayWindow(a *anyenc.Arena, v *anyenc.Value, win *ReplayWindow) {
 func applyReindexMetaState(a *anyenc.Arena, v *anyenc.Value, state ReindexMetaState) {
 	switch state {
 	case ReindexMetaReset:
-		// A build that writes no rr recorded this rebuild's wipe as rw.
-		if v.GetBool(metaReindexPendingKey) && v.GetBool(metaReindexWipedKey) {
-			v.Set(metaReindexReplayedKey, a.NewTrue())
-		}
 		v.Set(metaReindexPendingKey, a.NewTrue())
 		v.Del(metaReindexWipedKey)
 	case ReindexMetaWiped:
@@ -782,7 +768,7 @@ func (c *Controller) LoadAndSeedMeta(ctx context.Context, metaColl anystore.Coll
 		c.reindexPending = true
 		c.reindexWiped = row.ReindexWiped
 		c.reindexReplayed = row.ReindexReplayed
-		if row.ReindexBaseline != nil && doc.Value().GetBool(metaReindexPendingKey) {
+		if row.ReindexBaseline != nil {
 			if row.ReindexBaseline.Parked, err = readReindexParked(ctx, c.db, c.objectId); err != nil {
 				return nil, err
 			}

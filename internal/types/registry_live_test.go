@@ -199,6 +199,73 @@ func TestLiveRegistry_FrozenOwnerServesWhatItHeld(t *testing.T) {
 
 // An owner without a properties collection stays unknown while frozen, and
 // one with an empty collection stays known with no properties.
+// freezeOnOpenDB runs onOpen ahead of each collection open.
+type freezeOnOpenDB struct {
+	anystore.DB
+	onOpen func(name string)
+}
+
+func (d *freezeOnOpenDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	d.onOpen(name)
+	return d.DB.OpenCollection(ctx, name)
+}
+
+// A lookup that started before the owner's rebuild froze it reads the wiped
+// collections: it answers from the frozen view.
+func TestLiveRegistry_LookupAcrossTheFreezeServesTheFrozenView(t *testing.T) {
+	ctx := context.Background()
+	const owner = "typeT"
+	for _, tc := range []struct {
+		name   string
+		lookup func(t *testing.T, r *types.LiveRegistry)
+	}{
+		{"PropsOf", func(t *testing.T, r *types.LiveRegistry) {
+			props, ok := r.PropsOf(owner)
+			assert.True(t, ok)
+			assert.Len(t, props, 2)
+		}},
+		{"LatestShortId", func(t *testing.T, r *types.LiveRegistry) {
+			latest, err := r.LatestShortId(ctx, owner)
+			require.NoError(t, err)
+			assert.Equal(t, "s2", latest)
+		}},
+		{"WriteShortIds", func(t *testing.T, r *types.LiveRegistry) {
+			written, err := r.WriteShortIds(ctx, owner, []string{"p1"})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"s2", "s1"}, written)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "t.db"), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = raw.Close() })
+			insertPropDef(t, ctx, raw, owner, "p1", "v1")
+			insertPropDef(t, ctx, raw, owner, "p2", "v2")
+			insertShortId(t, ctx, raw, defRow{owner, "s1", "v1"})
+			insertShortId(t, ctx, raw, defRow{owner, "s2", "v2"})
+
+			db := &freezeOnOpenDB{DB: raw}
+			r := types.NewLiveRegistry(db, nil)
+			crossed := false
+			// The rebuild freezes the owner and wipes it under the lookup's first read.
+			db.onOpen = func(string) {
+				if crossed {
+					return
+				}
+				crossed = true
+				require.NoError(t, r.Freeze(ctx, owner))
+				for _, name := range []string{owner + "_properties", owner + "_shortIds"} {
+					coll, err := raw.OpenCollection(ctx, name)
+					require.NoError(t, err)
+					require.NoError(t, coll.Drop(ctx))
+				}
+			}
+			tc.lookup(t, r)
+			require.True(t, crossed)
+		})
+	}
+}
+
 func TestLiveRegistry_FrozenOwnerKeepsUnknownApartFromEmpty(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "t.db"), nil)

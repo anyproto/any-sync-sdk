@@ -588,6 +588,20 @@ func isSystemDocKey(k string) bool {
 // them without having loaded the object, so it is told they left, and
 // the replay adds back the ones it rebuilds.
 func (s *Store) wipeForReindex(ctx context.Context, objectId string, ctrl *crdt.Controller) error {
+	// The object's rows in each shared dataset's per-space collection go
+	// first: a store that opens on a cut wipe finds a type's datasets
+	// through its `objects` row.
+	for _, dataset := range ctrl.RegisteredDatasets() {
+		if !ctrl.IsKeyed(dataset) {
+			continue
+		}
+		// Told to live queries: a reader across objects holds these
+		// rows without having loaded the object, and the replay re-adds
+		// the ones it rebuilds.
+		if _, err := s.deleteKeyedRowsForCtrl(ctx, dataset, objectId, ctrl); err != nil {
+			return fmt.Errorf("spaceobjects: reindex clear %s rows of %s: %w", dataset, objectId, err)
+		}
+	}
 	for _, dataset := range ctrl.RegisteredDatasets() {
 		if !ctrl.IsShared(dataset) {
 			continue
@@ -598,18 +612,6 @@ func (s *Store) wipeForReindex(ctx context.Context, objectId string, ctrl *crdt.
 		}
 		if err := coll.DeleteId(ctx, objectId); err != nil && !errors.Is(err, anystore.ErrDocNotFound) {
 			return fmt.Errorf("spaceobjects: reindex clear %s row %s: %w", dataset, objectId, err)
-		}
-	}
-	// The object's rows in each shared dataset's per-space collection.
-	for _, dataset := range ctrl.RegisteredDatasets() {
-		if !ctrl.IsKeyed(dataset) {
-			continue
-		}
-		// Told to live queries: a reader across objects holds these
-		// rows without having loaded the object, and the replay re-adds
-		// the ones it rebuilds.
-		if _, err := s.deleteKeyedRowsForCtrl(ctx, dataset, objectId, ctrl); err != nil {
-			return fmt.Errorf("spaceobjects: reindex clear %s rows of %s: %w", dataset, objectId, err)
 		}
 	}
 	s.purgeHistoryForReindex(ctx, objectId)

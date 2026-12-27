@@ -2795,38 +2795,6 @@ func TestDefinitionRebuild_CutBeforeTheWipeFreezesTheWholeDefinitions(t *testing
 	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
 }
 
-// A build that knows no replay mark finished a rebuild of the type and
-// left the mark on its row. A forced rebuild has whole collections and
-// serves them as the frozen view.
-func TestDefinitionRebuild_LeftoverReplayMarkKeepsTheFreeze(t *testing.T) {
-	f := newDefRebuild(t)
-	d := f.d
-	d.deliver(f.typ)
-	d.deliver(f.def)
-	meta, err := d.db.Collection(d.ctx, crdt.MetaCollectionName)
-	require.NoError(t, err)
-	_, err = meta.UpsertId(d.ctx, ucTypeId, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
-		v.Set("rr", a.NewTrue())
-		return v, true, nil
-	}))
-	require.NoError(t, err)
-	d.restart()
-	d.st.stopSweep()
-
-	p := f.probe()
-	frozen := false
-	p.onWipe(func(dropped []string) {
-		if typeWiped(dropped) {
-			frozen = d.st.reg.IsFrozen(ucTypeId)
-			f.checkFrozenView()
-		}
-	})
-	require.NoError(t, d.st.Reindex(d.ctx, ucTypeId))
-	assert.True(t, frozen, "the type's collections were wiped under a frozen view")
-	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
-	assert.Empty(t, f.listed())
-}
-
 // A listed type loads with nothing to rebuild and its unlist write fails:
 // it stays listed with no rebuild running. A definition it receives then
 // wakes the drainer like any other.

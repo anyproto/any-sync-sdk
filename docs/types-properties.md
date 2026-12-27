@@ -175,8 +175,8 @@ applies it. Local writes skip it.
    with a lower `orderId`, whichever records the two name. It can depend on
    that change: a strict modify lands nothing before the create of its
    record, and a `$inc` before it is overwritten by it. It waits for the
-   parked change's `pending` pairs and for all of its own, which a rebuild of
-   their owner can take away again.
+   parked change's `pending` pairs and for all of its own: a rebuild of
+   their owner that a restart cut takes them away until it finishes.
 4. Nothing to wait for and a current registration: the change applies.
    Values under a deleted owner are shed at apply.
 5. Nothing to wait for, and the dataset is registered nowhere because its

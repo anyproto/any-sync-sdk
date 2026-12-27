@@ -56,7 +56,6 @@ VARIABLES
     seenMark  \* the mark an own event read before the engine lock (variant only)
 
 vars == <<row, left, pc, capture, sub, counted, held, mark, snap, took, seenMark>>
-new == <<mark, snap, took, seenMark>>
 
 Rows == 0..(2 * MaxWrites)
 

@@ -264,7 +264,8 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   older `VersionId`s on untouched paths. Instead: (1) correlate optimistic
   writes via `TraceIds` (or `ChangeId` on synced writes), while still applying
   window side effects; (2) compare `ApplySeq` against snapshot/refill watermarks
-  only when `StoreEpoch` matches (resubscribing if `StoreEpoch` changes); and
+  only when `StoreEpoch` matches (resubscribing if `StoreEpoch` changes), and
+  apply every delivered event whatever its `ApplySeq`; and
   (3) rebase optimistic field state per path against `record._ver`. See spec
   §13.6 for the five non-standard event cases.
 - **Ordering.** Events follow apply order; cross-object order is not

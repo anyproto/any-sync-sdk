@@ -2347,6 +2347,23 @@ func TestCollectionRowEvents_RolledBackPassLeavesTheWatermark(t *testing.T) {
 	assert.Equal(t, before, e.st.memberPassMaxSeq.Load())
 }
 
+// A pass that rewrites several members leaves the mark at the highest
+// sequence it took.
+func TestCollectionRowEvents_PassMarkIsItsHighestSequence(t *testing.T) {
+	e := newRowEventsEnv(t)
+	e.deliver("M2", cpMemberCreateChange("M2", "C"))
+	e.deliver("C", cpSetParentChange("C", "C-in", "P"))
+
+	var seqs []uint64
+	for _, id := range []string{"M", "M2"} {
+		row := e.storedRow(id)
+		require.Equal(t, []string{"C", "P"}, cpRowStrings(row, anytype.TypeId, anytype.FieldCollections))
+		seqs = append(seqs, uint64(row.GetInt(crdt.ApplySeqField)))
+	}
+	require.NotEqual(t, seqs[0], seqs[1])
+	assert.Equal(t, slices.Max(seqs), e.st.memberPassMaxSeq.Load())
+}
+
 func TestCollectionRowEvents_CarriedSeq(t *testing.T) {
 	a := &anyenc.Arena{}
 	row := a.NewObject()

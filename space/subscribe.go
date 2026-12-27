@@ -141,8 +141,9 @@ type RemovedRecord struct {
 //     pass's ApplySeq, which can exceed the write's ModifyResult.ApplySeq and
 //     equal the pass event's own; a pass event sent after a newer write keeps
 //     the pass's ApplySeq while it carries the newer row. Compare ApplySeq
-//     with snapshot and refill watermarks only, never to deduplicate events
-//     or to match own writes.
+//     with snapshot and refill watermarks only, to order a read against a
+//     write: never to skip or deduplicate delivered events, or to match own
+//     writes.
 //   - Transport retries of $inc / $addToSet / $pull are not idempotent unless
 //     deduplicated by the caller.
 type SubscriptionEvent struct {

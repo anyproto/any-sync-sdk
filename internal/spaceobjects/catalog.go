@@ -204,7 +204,7 @@ func (s *Store) catalogHasType(typeId string) bool {
 }
 
 // refreshType recompiles one type object's defs and swaps the snapshot;
-// it reports false when the compile failed. Reads
+// it reports false when the compile failed or ctx ended. Reads
 // committed collections via the DB directly — never through the object
 // cache (deadlock: afterApply may run inside a LoadFunc, see
 // postValueFor). The read and the swap are one section of the catalog

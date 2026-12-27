@@ -1324,6 +1324,7 @@ type wipeProbeDB struct {
 	beforeWrite func()
 	afterWipe   func(dropped []string)
 	failColl    func(name string) error
+	failOpen    func(name string) error
 	dropped     []string
 	writeErr    error
 }
@@ -1352,6 +1353,12 @@ func (p *wipeProbeDB) failCollections(fn func(name string) error) {
 	p.mu.Unlock()
 }
 
+func (p *wipeProbeDB) failOpens(fn func(name string) error) {
+	p.mu.Lock()
+	p.failOpen = fn
+	p.mu.Unlock()
+}
+
 func (p *wipeProbeDB) Collection(ctx context.Context, name string, opts ...anystore.CollectionOptions) (anystore.Collection, error) {
 	p.mu.Lock()
 	fail := p.failColl
@@ -1366,10 +1373,15 @@ func (p *wipeProbeDB) Collection(ctx context.Context, name string, opts ...anyst
 
 func (p *wipeProbeDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
 	p.mu.Lock()
-	beforeOpen := p.beforeOpen
+	beforeOpen, fail := p.beforeOpen, p.failOpen
 	p.mu.Unlock()
 	if beforeOpen != nil {
 		beforeOpen(name)
+	}
+	if fail != nil {
+		if err := fail(name); err != nil {
+			return nil, err
+		}
 	}
 	coll, err := p.DB.OpenCollection(ctx, name)
 	if err != nil {

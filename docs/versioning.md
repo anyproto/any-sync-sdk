@@ -114,8 +114,9 @@ replaying it needs no per-version migration code.
   its dataset's last definition change therefore parks and drains after
   the replay, and a later change of that dataset waits behind it. The
   catalog takes the replayed definitions when the rebuild finishes,
-  whether or not the load's caller is still there. A rebuild that fails keeps the captured view; the sweep
-  runs it again after a delay that doubles up to a minute.
+  whether or not the load's caller is still there. A rebuild that fails
+  keeps the captured view; the sweep runs it again after a delay that
+  doubles up to a minute.
   The captured view covers the registry, the catalog and the compiled
   parts. `Types().Properties`, `PatchProperty` and `RemoveProperty` read
   the live collection and answer empty or not found during the wipe, and
@@ -144,8 +145,12 @@ replaying it needs no per-version migration code.
   fails when one of them cannot finish: the sweep tries such an object
   once, and it is rebuilt at its next load or at the next open. A listed
   definition object does not wait for another one; a stale type that is
-  not listed waits like any other object. The drain leaves a parked change
-  in place while a definition it names is not readable.
+  not listed waits like any other object. An object that rebuilds while
+  a listed definition is unfinished keeps its rows in that definition's
+  per-space datasets, which its controller does not hold yet: its changes
+  of them park and apply over those rows when they drain. The drain
+  leaves a parked change in place while a definition it names is not
+  readable.
 - **Read state follows what is new.** Replaying every change would mark the
   whole object unread, so a rebuild classifies only the changes it applies
   for the first time. The rewind records a baseline under `rb` on the
@@ -236,8 +241,9 @@ Object load (spaceobjects/reindex.go, spaceobjects/lifecycle.go::loadObject):
      leaves into chunked `_reindex_local` rows, record the read-tracking
      baseline (`_meta.rb`, `_reindex_parked`), and list a definition
      object in `space:<id>.rd`, in one WriteTx before anything is wiped
-  5a. Freeze a definition object: the registry captures its property
-     definitions and shortIds, the store its compiled parts
+  5a. Freeze a definition object: the catalog recompiles its entry, the
+     registry captures its property definitions and shortIds, the store
+     its compiled parts
   6. Wipe the object's rows in each per-space dataset collection, then
      its row in each shared collection and the space-level history rows
      (a store that opens on a cut wipe finds a type's datasets through

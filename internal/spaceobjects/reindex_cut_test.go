@@ -333,6 +333,33 @@ func TestDefinitionRebuild_RefreshAcrossTheFreezeKeepsTheCatalogEntry(t *testing
 	assert.Equal(t, "x1", d.st.catalog.snap.Load().xkeyByType[ucTypeId])
 }
 
+// A freeze whose catalog refresh fails wipes nothing: the type stays listed
+// with its definitions, and its next load rebuilds it.
+func TestDefinitionRebuild_FreezeFailsWhenTheCatalogRefreshFails(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	f.deliverCounter()
+	p := f.reopenProbed()
+	f.markStale(ucTypeId)
+	p.failOpens(func(string) error {
+		if cpCalledFrom("freezeDefinition") && cpCalledFrom("refreshType") {
+			return errors.New("no read")
+		}
+		return nil
+	})
+	_, err := d.st.Get(d.ctx, ucTypeId)
+	require.Error(t, err)
+	p.failOpens(nil)
+	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
+	assert.Equal(t, []string{ucTypeId}, f.listed())
+	defs, err := d.st.DatasetDefs(d.ctx, ucTypeId)
+	require.NoError(t, err)
+	assert.Len(t, defs, 1)
+
+	d.get(ucTypeId)
+	assert.Empty(t, f.listed())
+}
+
 // The catalog misses a field whose refresh failed. A change of another
 // object that waited for the field drains while the type is rebuilt: the
 // frozen catalog holds the field and the value lands.

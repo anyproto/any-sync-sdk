@@ -95,9 +95,9 @@ replaying it needs no per-version migration code.
   (the account mirror replays its carrier records when the row
   re-materializes), and neither do read-tracking flags (the materializer
   recomputes them from unread entries).
-- **Definitions stay readable.** A type, a collection and the space's index
-  object hold definitions other objects read on every apply, and the wipe
-  drops their `shortIds` / `properties` / `datasets` collections. Before
+- **Definitions stay readable.** A type and a collection hold definitions
+  other objects read on every apply, and the wipe drops their `shortIds`
+  / `properties` / `datasets` collections. Before
   the wipe the registry captures the object's property definitions and
   shortIds and the store captures its compiled parts; they answer until
   the rebuild finishes, and the runtime catalog keeps the type's compiled

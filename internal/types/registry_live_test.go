@@ -222,6 +222,11 @@ func TestLiveRegistry_LookupAcrossTheFreezeServesTheFrozenView(t *testing.T) {
 			assert.True(t, ok)
 			assert.Len(t, props, 2)
 		}},
+		{"LookupKind", func(t *testing.T, r *types.LiveRegistry) {
+			kind, ok := r.LookupKind(owner, "p2")
+			assert.True(t, ok)
+			assert.Equal(t, schema.KindString, kind)
+		}},
 		{"LatestShortId", func(t *testing.T, r *types.LiveRegistry) {
 			latest, err := r.LatestShortId(ctx, owner)
 			require.NoError(t, err)

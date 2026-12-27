@@ -202,6 +202,10 @@ func (r *LiveRegistry) LookupKind(typeId, propId string) (schema.Kind, bool) {
 		label = doc.Value().GetString("kind")
 		return nil
 	})
+	if f := r.frozenFor(typeId); f != nil {
+		kind, ok := f.kinds[propId]
+		return kind, ok
+	}
 	if err != nil || label == "" {
 		return schema.KindUnknown, false
 	}
@@ -389,6 +393,9 @@ func (r *LiveRegistry) WriteShortIds(ctx context.Context, typeId string, propIds
 				}
 			})
 		})
+		if f := r.frozenFor(typeId); f != nil {
+			return f.writeShortIds(propIds), nil
+		}
 		if err != nil {
 			return nil, fmt.Errorf("types: property versions of %s: %w", typeId, err)
 		}

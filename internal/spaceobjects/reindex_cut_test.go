@@ -3,7 +3,7 @@ package spaceobjects
 import (
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -348,7 +348,7 @@ func TestDefinitionRebuild_FreezeFailsWhenTheCatalogRefreshFails(t *testing.T) {
 		return nil
 	})
 	_, err := d.st.Get(d.ctx, ucTypeId)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "catalog refresh")
 	p.failOpens(nil)
 	assert.False(t, d.st.reg.IsFrozen(ucTypeId))
 	assert.Equal(t, []string{ucTypeId}, f.listed())
@@ -444,14 +444,14 @@ func TestDefinitionRebuild_ConcurrentRebuildsOfTwoCutTypes(t *testing.T) {
 		f.cutAfterWipe(ucTypeId, defRebuildOtherType)
 
 		var wg sync.WaitGroup
-		rnd := rand.New(rand.NewSource(int64(r)))
+		rnd := rand.New(rand.NewPCG(uint64(r), 0))
 		resumed := make(chan struct{})
 		wg.Go(func() { defer close(resumed); d.st.ResumePendingDefinitions(d.ctx) })
 		wg.Go(func() { _ = d.st.Drain(d.ctx) })
 		all := append([]string{ucTypeId, defRebuildOtherType, lateType}, objs...)
 		for range 24 {
-			id, forced := all[rnd.Intn(len(all))], rnd.Intn(3) == 0
-			delay := time.Duration(rnd.Intn(3000)) * time.Microsecond
+			id, forced := all[rnd.IntN(len(all))], rnd.IntN(3) == 0
+			delay := time.Duration(rnd.IntN(3000)) * time.Microsecond
 			wg.Go(func() {
 				time.Sleep(delay)
 				if forced {

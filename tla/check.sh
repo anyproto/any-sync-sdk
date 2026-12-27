@@ -69,7 +69,7 @@ check fast CursorWindowCheck CursorWindowCheck - ok 761257
 check slow CursorWindowCheck CursorWindowCheck MaxFails=2 ok 1971059
 check slow CursorWindowCheck CursorWindowCheck NumChanges=4 ok 11837536
 check fast ReindexCrash ReindexCrash - ok 13032
-check fast RowEvents RowEvents - ok 1752
+check fast RowEvents RowEvents - ok 6165
 check fast NestedCollectionsChunkedCrash NestedCollectionsChunkedCrash - ok 168896
 check slow NestedCollectionsChunkedCrash NestedCollectionsChunkedCrash4 - ok 5964012
 check fast NestedCollections3Peer NestedCollections3PeerMemberRace - ok 82651
@@ -142,6 +142,9 @@ check fast RowEvents RowEvents Variant=countAfterSnapshot InvWindowEqualsStorage
 check fast RowEvents RowEvents Variant=noCaptureNoEvent InvWindowEqualsStorage -
 check fast RowEvents RowEvents Variant=snapshotUnfenced InvWindowEqualsStorage -
 check fast RowEvents RowEvents Variant=staleEventRetried InvEndsSettled -
+check fast RowEvents RowEvents Variant=ownShipsCapture InvWindowEqualsStorage -
+check fast RowEvents RowEvents Variant=markAfterCommit InvWindowEqualsStorage -
+check fast RowEvents RowEvents Variant=markReadBeforeLock InvWindowEqualsStorage -
 check fast NestedCollectionsChunkedCrash NestedCollectionsChunkedCrash Variant=noTreeLock InvQuiescentExactConvergence -
 check fast NestedCollectionsChunkedCrash NestedCollectionsChunkedCrash Variant=ackAtStart InvQuiescentExactConvergence -
 check fast NestedCollectionsChunkedCrash NestedCollectionsChunkedCrash Variant=ackAtStart InvAckSettled -
@@ -159,7 +162,6 @@ check fast NestedCollections3Peer NestedCollections3PeerCycleBreak Variant=remot
 
 # 4. Open bugs: the rule of the shipped code, which must fail until the code is fixed.
 # After a fix, move the row to group 3 and update the module's header.
-check fast RowEvents RowEvents Variant=ownShipsCapture InvWindowEqualsStorage -
 
 for r in $only; do
     case "$ran" in *" $r "*) ;; *) echo "not run: $r (unknown, or a long run, which needs all)" >&2; bad=1 ;; esac

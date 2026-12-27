@@ -213,6 +213,9 @@ type Store struct {
 	passCond            *sync.Cond
 	passActive          int
 	passClosed          bool
+	// memberPassMaxSeq is the highest apply sequence a collection member
+	// pass took: a shared-row event captured below it may be outdated.
+	memberPassMaxSeq atomic.Uint64
 
 	// catalog is the runtime dataset snapshot compiled from type
 	// objects' `datasets` records. Readers
@@ -3120,6 +3123,11 @@ func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectio
 		if len(updated) == 0 && !metaTouched {
 			_ = tx.Rollback()
 			continue
+		}
+		if len(updated) > 0 {
+			// Raised ahead of the commit: an event built once the rows are
+			// visible finds the mark above them.
+			s.memberPassMaxSeq.Store(updated[len(updated)-1].seq)
 		}
 		if cErr := tx.Commit(); cErr != nil {
 			storeLog.Warn("collections: commit member refinalize failed", zap.Error(cErr))

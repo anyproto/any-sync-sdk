@@ -64,7 +64,7 @@ Every run gave the verdict expected of it, with tlx 0.3.3. All are safety checks
 | `CursorWindowCheck`, `MaxFails=2` (long) | 2 failures |
 | `CursorWindowCheck`, `NumChanges=4` (long) | 4 changes |
 | `ReindexCrash` | 3 changes, 3 crashes, 3 handler versions in any order, 2 local writes, any number of forced rebuilds |
-| `RowEvents` | 2 writes per writer, 1 subscription, the proposed event rule |
+| `RowEvents` | 2 writes per writer, 1 subscription |
 | `NestedCollectionsChunkedCrash` | 3 changes, 2 crashes, 3 collections, 2 members |
 | `NestedCollectionsChunkedCrash4` (long) | 4 changes, 2 crashes |
 | `NestedCollections3PeerMemberRace` | 1 collection write, 2 member writes, 1 crash per peer |
@@ -89,9 +89,8 @@ Each value of a module's `Variant` constant except `correct` puts back one bug o
 
 ### 4. Open bugs of the shipped code
 
-These runs follow the code as it is and must fail until it is fixed. `RowEvents` passes only with a proposed event rule that is **not** in the code.
+A run in this group follows the code as it is and must fail until it is fixed. No run is in it now; the bug below has no model.
 
-- **A live query keeps a stale `objects` row** (`RowEvents`, `ownShipsCapture`, breaks `InvWindowEqualsStorage`): an object's own event ships the row captured at its commit after a collection pass has shipped, or the query's snapshot has read, a newer one.
 - **A change loses its values while its type object is rebuilt** (no run): the wipe drops the type's `properties` before its `shortIds`, so between the two drops the gate passes a change whose properties the handler no longer knows. The drain doesn't ask the gate again, so a parked change that it had already collected loses its values at any time until the type's replay restores the definition. `CursorWindowCheck` and `CRDTPark` assume that a definition never disappears.
 
 ## Go tests

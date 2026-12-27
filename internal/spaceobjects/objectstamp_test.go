@@ -194,13 +194,11 @@ func TestObjectStamps_UnreadableStampCarriesSource(t *testing.T) {
 
 	src := &struct{ id string }{stampObj}
 	stamp := crdt.ObjectStamp{Dataset: properties.Dataset, RowId: stampObj, Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"modifiedAt"}}}}
-	f.store.emitObjectStampWith(stampEvent{
-		source:    src,
-		spaceId:   "spaceA",
-		objectId:  stampObj,
-		versionId: "v9",
-		stamp:     stamp,
-	}, func(int) (*anyenc.Value, error) { return nil, errors.New("read failed") })
+	ev := stampEvent{source: src, spaceId: "spaceA", objectId: stampObj, versionId: "v9", stamp: stamp}
+	unreadable := func(int) (*anyenc.Value, error) { return nil, errors.New("read failed") }
+	f.store.engine.OnApplyLazy(subscribe.EventScope{Dataset: stamp.Dataset, ObjectId: stampObj}, func() (subscribe.Event, subscribe.PostValueFn) {
+		return f.store.buildObjectStampEvent(ev, unreadable), unreadable
+	})
 	require.Len(t, sources, 1)
 	assert.Same(t, src, sources[0])
 	assert.NoError(t, sub.Err(), "the refill settled the row")

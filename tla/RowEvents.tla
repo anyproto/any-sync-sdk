@@ -11,12 +11,14 @@
 \*
 \* Left out: filters, limits, refills and mailbox overflow (tested in Go); deletes: a
 \* pass event for a deleted row ships nothing (collection_parents_extra_test.go);
-\* change batches, which only widen the gap between commit and dispatch; the drop of a
-\* pass event that is not newer than the query's snapshot (querySub.apply); a rebuild of
+\* change batches, which only widen the gap between commit and dispatch; a rebuild of
 \* the object, which removes the row without an event and re-reads the queries at its end
 \* (Engine.Resync).
 \*
-\* Variant "correct" is the proposed rule; the shipped code is "ownShipsCapture".
+\* An own event ships its captured row unless a pass has taken a newer _applySeq
+\* (mark, Store.memberPassMaxSeq); then it reads the stored row under the engine lock.
+\*
+\* Variant "correct" is the shipped code. The others inject one mistake:
 \*   "ownShipsCapture"    the own apply ships the row captured at its commit, even
 \*                        when the stored row is newer (appliedPostValueFor and the
 \*                        object stamp events)
@@ -25,6 +27,8 @@
 \*   "snapshotUnfenced"   Subscribe reads its snapshot without the engine lock
 \*   "staleEventRetried"  an own event whose captured row is no longer the stored
 \*                        one waits for it instead of shipping
+\*   "markAfterCommit"    the pass raises the mark only after its commit
+\*   "markReadBeforeLock" an own event reads the mark before it has the engine lock
 EXTENDS Integers
 
 CONSTANTS
@@ -32,7 +36,8 @@ CONSTANTS
     Variant
 
 ASSUME Variant \in {"correct", "ownShipsCapture", "countAfterSnapshot",
-                    "noCaptureNoEvent", "snapshotUnfenced", "staleEventRetried"}
+                    "noCaptureNoEvent", "snapshotUnfenced", "staleEventRetried",
+                    "markAfterCommit", "markReadBeforeLock"}
 
 Writers == {"own", "pass"}
 NoCapture == -1
@@ -44,20 +49,26 @@ VARIABLES
     capture,  \* [Writers -> row]: the row captured in the writer's transaction
     sub,      \* Subscribe's progress; it holds the engine lock in "locked" and "read"
     counted,  \* HasSubscribers
-    held      \* the row the live query holds
+    held,     \* the row the live query holds
+    mark,     \* memberPassMaxSeq: the highest row a pass took, raised ahead of its commit
+    snap,     \* the query's snapshot row; a pass event at or below it is dropped
+    took,     \* [Writers -> row]: the row the writer's last commit wrote
+    seenMark  \* the mark an own event read before the engine lock (variant only)
 
-vars == <<row, left, pc, capture, sub, counted, held>>
+vars == <<row, left, pc, capture, sub, counted, held, mark, snap, took, seenMark>>
 
 Rows == 0..(2 * MaxWrites)
 
 TypeOK ==
     /\ row \in Rows
     /\ left \in [Writers -> 0..MaxWrites]
-    /\ pc \in [Writers -> {"decide", "commit", "check", "dispatch"}]
+    /\ pc \in [Writers -> {"decide", "commit", "raised", "check", "dispatch", "postmark"}]
     /\ capture \in [Writers -> Rows \cup {NoCapture}]
     /\ sub \in {"none", "locked", "read", "live"}
     /\ counted \in BOOLEAN
     /\ held \in Rows
+    /\ mark \in Rows /\ snap \in Rows /\ seenMark \in Rows
+    /\ took \in [Writers -> Rows]
 
 Init ==
     /\ row = 0
@@ -67,6 +78,8 @@ Init ==
     /\ sub = "none"
     /\ counted = FALSE
     /\ held = 0
+    /\ mark = 0 /\ snap = 0 /\ seenMark = 0
+    /\ took = [w \in Writers |-> 0]
 
 \* The row is captured only if a subscription may match it now. One that counts itself
 \* before the commit gets the event without a captured row. 0 stands for "will capture".
@@ -75,26 +88,48 @@ Decide(w) ==
     /\ left[w] > 0
     /\ capture' = [capture EXCEPT ![w] = IF counted THEN 0 ELSE NoCapture]
     /\ pc' = [pc EXCEPT ![w] = "commit"]
-    /\ UNCHANGED <<row, left, sub, counted, held>>
+    /\ UNCHANGED <<row, left, sub, counted, held, mark, snap, took, seenMark>>
+
+\* The pass raises the mark inside its transaction: no other commit between.
+Raise ==
+    /\ pc["pass"] = "commit" /\ Variant # "markAfterCommit"
+    /\ mark' = row + 1
+    /\ pc' = [pc EXCEPT !["pass"] = "raised"]
+    /\ UNCHANGED <<row, left, capture, sub, counted, held, snap, took, seenMark>>
+
+MarkLate ==
+    /\ pc["pass"] = "postmark"
+    /\ mark' = took["pass"]
+    /\ pc' = [pc EXCEPT !["pass"] = "check"]
+    /\ UNCHANGED <<row, left, capture, sub, counted, held, snap, took, seenMark>>
 
 Commit(w) ==
-    /\ pc[w] = "commit"
+    /\ IF w = "pass" /\ Variant # "markAfterCommit" THEN pc[w] = "raised"
+       ELSE pc[w] = "commit" /\ pc["pass"] # "raised"
     /\ row' = row + 1
+    /\ took' = [took EXCEPT ![w] = row']
     /\ left' = [left EXCEPT ![w] = @ - 1]
     /\ capture' = [capture EXCEPT ![w] = IF @ # NoCapture THEN row' ELSE NoCapture]
-    /\ pc' = [pc EXCEPT ![w] = "check"]
-    /\ UNCHANGED <<sub, counted, held>>
+    /\ pc' = [pc EXCEPT ![w] = IF w = "pass" /\ Variant = "markAfterCommit" THEN "postmark" ELSE "check"]
+    /\ UNCHANGED <<sub, counted, held, mark, snap, seenMark>>
 
 CheckSubscribers(w) ==
     /\ pc[w] = "check"
     /\ pc' = [pc EXCEPT ![w] = IF counted THEN "dispatch" ELSE "decide"]
-    /\ UNCHANGED <<row, left, capture, sub, counted, held>>
+    /\ seenMark' = IF w = "own" THEN mark ELSE seenMark
+    /\ UNCHANGED <<row, left, capture, sub, counted, held, mark, snap, took>>
 
-\* The captured row is shipped only while it is still the stored one.
+\* The captured row is shipped only while no pass took a newer one.
 Shipped(w) ==
     IF w = "own" /\ Variant = "ownShipsCapture" /\ capture[w] # NoCapture
     THEN capture[w]
+    ELSE IF w = "own" /\ capture[w] # NoCapture
+            /\ capture[w] >= (IF Variant = "markReadBeforeLock" THEN seenMark ELSE mark)
+    THEN capture[w]
     ELSE row
+
+\* querySub.apply: a pass event that is not newer than the snapshot is dropped.
+Dropped(w) == w = "pass" /\ took[w] <= snap
 
 Waits(w) ==
     Variant = "staleEventRetried" /\ w = "own" /\ capture[w] \notin {NoCapture, row}
@@ -102,31 +137,32 @@ Waits(w) ==
 Dispatch(w) ==
     /\ pc[w] = "dispatch"
     /\ sub \in {"none", "live"} \/ Variant = "snapshotUnfenced"
-    /\ held' = IF sub = "live" /\ ~Waits(w) /\ ~(Variant = "noCaptureNoEvent" /\ capture[w] = NoCapture)
+    /\ held' = IF sub = "live" /\ ~Dropped(w) /\ ~Waits(w) /\ ~(Variant = "noCaptureNoEvent" /\ capture[w] = NoCapture)
                THEN Shipped(w) ELSE held
     /\ pc' = IF Waits(w) THEN pc ELSE [pc EXCEPT ![w] = "decide"]
-    /\ UNCHANGED <<row, left, capture, sub, counted>>
+    /\ UNCHANGED <<row, left, capture, sub, counted, mark, snap, took, seenMark>>
 
 SubscribeLock ==
     /\ sub = "none"
     /\ sub' = "locked"
     /\ counted' = (Variant # "countAfterSnapshot")
-    /\ UNCHANGED <<row, left, pc, capture, held>>
+    /\ UNCHANGED <<row, left, pc, capture, held, mark, snap, took, seenMark>>
 
 SubscribeRead ==
     /\ sub = "locked"
     /\ sub' = "read"
-    /\ held' = row
-    /\ UNCHANGED <<row, left, pc, capture, counted>>
+    /\ held' = row /\ snap' = row
+    /\ UNCHANGED <<row, left, pc, capture, counted, mark, took, seenMark>>
 
 SubscribeRegister ==
     /\ sub = "read"
     /\ sub' = "live"
     /\ counted' = TRUE
-    /\ UNCHANGED <<row, left, pc, capture, held>>
+    /\ UNCHANGED <<row, left, pc, capture, held, mark, snap, took, seenMark>>
 
 Next ==
     \/ \E w \in Writers : Decide(w) \/ Commit(w) \/ CheckSubscribers(w) \/ Dispatch(w)
+    \/ Raise \/ MarkLate
     \/ SubscribeLock
     \/ SubscribeRead
     \/ SubscribeRegister

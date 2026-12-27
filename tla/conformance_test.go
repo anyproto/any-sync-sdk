@@ -277,7 +277,11 @@ func toJSON(t *testing.T, v any) string {
 // Model side: checker dump -> transition tables
 // ---------------------------------------------------------------------------
 
-var tlaComment = regexp.MustCompile(`(?s)\s*(\(\*.*?\*\)|\\\*[^\n]*)`)
+var (
+	tlaComment   = regexp.MustCompile(`(?s)\s*(\(\*.*?\*\)|\\\*[^\n]*)`)
+	dumpState    = regexp.MustCompile(`(?m)^State \d+:.*\n`)
+	dumpVariable = regexp.MustCompile(`(?m)^/\\ (\w+) = (.*)$`)
+)
 
 // modelsHash ignores comments: they don't change a transition.
 func modelsHash(t *testing.T) string {
@@ -324,11 +328,11 @@ func writeConformance(t *testing.T, models string) {
 			}
 			return i
 		}
-		states := regexp.MustCompile(`(?m)^State \d+:.*\n`).Split(string(raw), -1)[1:]
+		states := dumpState.Split(string(raw), -1)[1:]
 		slices.Sort(states) // the checker's order varies between runs
 		for _, st := range states {
 			vars := map[string]any{}
-			for _, ln := range regexp.MustCompile(`(?m)^/\\ (\w+) = (.*)$`).FindAllStringSubmatch(st, -1) {
+			for _, ln := range dumpVariable.FindAllStringSubmatch(st, -1) {
 				if ln[1] == "pre" || ln[1] == "ev" || ln[1] == "rec" {
 					vars[ln[1]] = parseTLA(ln[2])
 				}
@@ -357,8 +361,10 @@ func writeConformance(t *testing.T, models string) {
 		}
 	}
 	var gz bytes.Buffer
-	w, _ := gzip.NewWriterLevel(&gz, gzip.BestCompression)
-	_, _ = w.Write(out.Bytes())
+	w, err := gzip.NewWriterLevel(&gz, gzip.BestCompression)
+	require.NoError(t, err)
+	_, err = w.Write(out.Bytes())
+	require.NoError(t, err)
 	require.NoError(t, w.Close())
 	require.NoError(t, os.MkdirAll(filepath.Dir(conformanceFile), 0o755))
 	require.NoError(t, os.WriteFile(conformanceFile, gz.Bytes(), 0o644))
@@ -372,6 +378,7 @@ func readConformance(t *testing.T) (models string, tables map[string]map[string]
 	require.NoError(t, err)
 	raw, err := io.ReadAll(gz)
 	require.NoError(t, err)
+	require.NoError(t, gz.Close())
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	models, lines = lines[0], lines[1:]
 	tables = map[string]map[string][]conformStep{}

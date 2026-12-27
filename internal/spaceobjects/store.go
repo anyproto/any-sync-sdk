@@ -1507,7 +1507,7 @@ func (s *Store) DataVersionForChange(ctx context.Context, ch *crdt.Change, extra
 		var seenBuf [8]string
 		seen := seenBuf[:0]
 		for i := range ch.Records {
-			eachWrittenPath(ch.Records[i].Ops, func(field, _ string, _ *anyenc.Value) {
+			eachWrittenPath(ch.Records[i].Ops, func(field, _ string) {
 				if slices.Contains(seen, field) {
 					return
 				}
@@ -1544,17 +1544,7 @@ func (s *Store) objectsDataVersion(ctx context.Context, ch *crdt.Change, extraOw
 		add(owner, "")
 	}
 	for i := range ch.Records {
-		eachWrittenPath(ch.Records[i].Ops, func(owner, prop string, whole *anyenc.Value) {
-			add(owner, prop)
-			if whole == nil {
-				return
-			}
-			// A whole namespace written as one object names a
-			// property per key.
-			if obj, err := whole.Object(); err == nil {
-				obj.Visit(func(k []byte, _ *anyenc.Value) { add(owner, string(k)) })
-			}
-		})
+		eachWrittenPath(ch.Records[i].Ops, add)
 	}
 	pairs := make([]types.DataVersionPair, 0, 2*len(owners))
 	for _, o := range owners {
@@ -3354,38 +3344,25 @@ func maxStoredAddSeqQuery(changes anystorev1.Collection, treeId, rootOrderId str
 
 // eachWrittenPath calls fn with the first two segments of every path
 // ops write: an op's own path, or a dotted key of a multi-field $set /
-// $unset payload. For a one-segment path second is "" and whole is the
-// value a $set writes there.
-func eachWrittenPath(ops []crdt.Op, fn func(first, second string, whole *anyenc.Value)) {
+// $unset payload. For a one-segment path second is "".
+func eachWrittenPath(ops []crdt.Op, fn func(first, second string)) {
 	for i := range ops {
 		op := &ops[i]
-		set := op.Type == crdt.OpSet
 		switch {
 		case len(op.Path) >= 2:
-			fn(op.Path[0], op.Path[1], nil)
+			fn(op.Path[0], op.Path[1])
 		case len(op.Path) == 1:
-			fn(op.Path[0], "", setValue(set, op.Payload))
-		case op.Payload != nil && (set || op.Type == crdt.OpUnset):
+			fn(op.Path[0], "")
+		case op.Payload != nil && (op.Type == crdt.OpSet || op.Type == crdt.OpUnset):
 			obj, err := op.Payload.Object()
 			if err != nil {
 				continue
 			}
-			obj.Visit(func(k []byte, v *anyenc.Value) {
-				first, rest, dotted := strings.Cut(string(k), ".")
-				if !dotted {
-					fn(first, "", setValue(set, v))
-					return
-				}
+			obj.Visit(func(k []byte, _ *anyenc.Value) {
+				first, rest, _ := strings.Cut(string(k), ".")
 				second, _, _ := strings.Cut(rest, ".")
-				fn(first, second, nil)
+				fn(first, second)
 			})
 		}
 	}
-}
-
-func setValue(set bool, v *anyenc.Value) *anyenc.Value {
-	if set {
-		return v
-	}
-	return nil
 }

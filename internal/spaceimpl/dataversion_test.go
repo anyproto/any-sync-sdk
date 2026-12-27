@@ -752,8 +752,6 @@ func TestDataVersion_ObjectsChangeNamesItsProperties(t *testing.T) {
 	assert.Equal(t, 4, parked, "a change writing no runtime property names nothing")
 
 	arena := &anyenc.Arena{}
-	whole := arena.NewObject()
-	whole.Set(p1, arena.NewString("x"))
 	dotted := arena.NewObject()
 	dotted.Set(typ+"."+p1, arena.NewString("x"))
 	dotted.Set(anytype.TypeId+".name", arena.NewString("n"))
@@ -766,7 +764,6 @@ func TestDataVersion_ObjectsChangeNamesItsProperties(t *testing.T) {
 		extra []string
 		want  []types.DataVersionPair
 	}{
-		{name: "a whole namespace", ch: objects(crdt.Op{Type: crdt.OpSet, Path: []string{typ}, Payload: whole}), want: pairsFor(typ, s1, s2)},
 		{name: "a multi-field unset", ch: objects(crdt.Op{Type: crdt.OpUnset, Payload: dotted}), want: pairsFor(typ, s1, s2)},
 		{name: "a property with no definition", ch: objects(crdt.Op{Type: crdt.OpSet, Path: []string{typ, "nope"}, Payload: arena.NewString("x")}), want: pairsFor(typ, s2)},
 		{name: "a static owner", ch: objects(crdt.Op{Type: crdt.OpSet, Path: []string{anytype.TypeId, "name"}, Payload: arena.NewString("x")})},

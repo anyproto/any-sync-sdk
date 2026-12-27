@@ -564,7 +564,8 @@ func rejectIfMultiFieldTouchesDefPinned(op *crdt.Op) error {
 // Record data under a removed dataset is not cleaned up in v1 — the
 // RemoveProperty stance.
 func (DatasetDefsHandler) BeforeDelete(ctx *crdt.ChangeCtx, rec *crdt.RecordChange, sink *crdt.Sink) error {
-	sink.ProjectOnce(ShortIdsDataset, datasetRemovalShortIdRow(ctx.Change.ChangeId, rec.Id))
+	// Project, not ProjectOnce: the removal replaces the row of a create earlier in the change.
+	sink.Project(ShortIdsDataset, datasetRemovalShortIdRow(ctx.Change.ChangeId, rec.Id))
 	return nil
 }
 

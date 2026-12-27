@@ -56,11 +56,11 @@ the pairs from the change itself, at every synced write site:
 | Static, built-in and definition datasets; a module's canonical collection | empty, unless the registration's own `DataVersion` holds pairs |
 
 The owners and properties of an `objects` change are read from its ops,
-over every record: the op paths, the keys of multi-field `$set` / `$unset`
-payloads, and the keys of an object a `$set` writes as a whole namespace.
-A `$unset` of a whole namespace names its owner only. A static owner
-(`any`, a registered type, a module namespace) has no shortIds and
-contributes no pair, so a change that names no runtime owner is empty.
+over every record: the op paths and the keys of multi-field `$set` /
+`$unset` payloads. A `$unset` of a whole namespace names its owner only.
+A static owner (`any`, a registered type, a module namespace) has no
+shortIds and contributes no pair, so a change that names no runtime
+owner is empty.
 
 The creating shortId of a property or field is the shortId of the change
 that created its record (§ Known-shortIds set); a field key two devices

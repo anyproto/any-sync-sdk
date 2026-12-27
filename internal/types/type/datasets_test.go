@@ -3,6 +3,7 @@ package typetype_test
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -374,6 +375,35 @@ func TestDatasetDefs_DeleteProjectsRemovalRow(t *testing.T) {
 	assert.True(t, row.GetBool(typetype.ShortIdFieldRemoved))
 	assert.Equal(t, "head-1", string(row.GetStringBytes(typetype.ShortIdFieldDefId)))
 	assert.Equal(t, typetype.ShortIdSrcDatasets, string(row.GetStringBytes(typetype.ShortIdFieldSrc)))
+}
+
+// A change that declares one definition and deletes another records the removal.
+func TestDatasetDefs_DeleteNextToACreateProjectsRemovalRow(t *testing.T) {
+	for _, name := range []string{"create first", "delete first"} {
+		t.Run(name, func(t *testing.T) {
+			ctrl, _ := newDefsController(t)
+			ctx := context.Background()
+			arena := &anyenc.Arena{}
+			seedPart(t, ctrl, arena)
+			require.NoError(t, ctrl.ApplyChange(ctx, defsChange("v1", "c1", "head-1", true,
+				headPayload(arena, "notes", nil))))
+			require.NoError(t, ctrl.ApplyChange(ctx, defsChange("v2", "c2", "f-due", true,
+				fieldPayload(arena, "head-1", "due", "string", nil))))
+
+			recs := []crdt.RecordChange{
+				{Id: "f-note", Upsert: true, Ops: []crdt.Op{fieldPayload(arena, "head-1", "note", "string", nil)}},
+				{Id: "f-due", Ops: []crdt.Op{{Type: crdt.OpDelete}}},
+			}
+			if name == "delete first" {
+				slices.Reverse(recs)
+			}
+			require.NoError(t, ctrl.ApplyChange(ctx, defsChangeMulti("v3", "c3", recs...)))
+
+			row := ctrl.Get(ctx, typetype.ShortIdsDataset, crdt.DeriveRecordId("c3"))
+			require.NotNil(t, row)
+			assert.True(t, row.GetBool(typetype.ShortIdFieldRemoved))
+		})
+	}
 }
 
 func TestCompileDatasetDefs_FoldsRecords(t *testing.T) {

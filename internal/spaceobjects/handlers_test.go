@@ -316,9 +316,7 @@ func TestStore_DataVersionForChange_ObjectsRow(t *testing.T) {
 	namespace := func() *anyenc.Value { return anyenc.MustParseJson(`{"p1":"x"}`) }
 	row := func() *anyenc.Value { return anyenc.MustParseJson(`{"typeT":{"p1":"x"}}`) }
 
-	assert.Equal(t, both, stamp(t, crdt.Op{Type: crdt.OpSet, Path: []string{"typeT"}, Payload: namespace()}))
 	assert.Equal(t, latest, stamp(t, crdt.Op{Type: crdt.OpUnset, Path: []string{"typeT"}, Payload: namespace()}))
-	assert.Equal(t, both, stamp(t, crdt.Op{Type: crdt.OpSet, Payload: row()}))
 	assert.Equal(t, latest, stamp(t, crdt.Op{Type: crdt.OpUnset, Payload: row()}))
 	assert.Equal(t, both, stamp(t, crdt.Op{Type: crdt.OpUnset, Path: []string{"typeT", "p1"}}))
 

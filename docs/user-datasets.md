@@ -365,9 +365,9 @@ reads stay correct.
 
 ### Compile: records → parts and declarations
 
-`types.CompileTypeParts` folds a type's records in one storage pass,
-deterministically on converged records (`CompileDatasetDefs` is the
-flat dataset view of the same fold):
+`types.CompileTypeParts` reads a type's definition records and its
+shortIds rows, and folds them deterministically on converged records
+(`CompileDatasetDefs` is the flat dataset view of the same fold):
 
 - tombstoned records are skipped;
 - duplicate part keys fold into one: the display slice from the
@@ -448,11 +448,13 @@ declarations reach them through a store-level **catalog**:
 
 - The catalog is a copy-on-write snapshot (`atomic.Pointer`), built
   once at store open (one indexed scan of live `__type__` rows + one
-  compile per type object) and refreshed only when a `datasets` change
-  applies and when a drain replays changes that waited for a type's
-  definitions. Controller construction reads it with one atomic load, with
-  no storage scans or declaration compiles (registrations are pre-built
-  per snapshot and shared; handlers are read-only after construction).
+  compile per type object) and refreshed when a `datasets` change or a
+  change of the type's own `objects` row applies, when the bundles index
+  changes, when a type object is purged, and when a drain replays
+  changes that waited for a type's definitions. Controller construction
+  reads it with one atomic load, with no storage scans or declaration
+  compiles (registrations are pre-built per snapshot and shared;
+  handlers are read-only after construction).
   A namespaced dataset gets one registration: the generic schema
   handler over its declaration for `records`, the module's
   `New(instance)` output otherwise, with the module's `HandlerVersion`

@@ -121,6 +121,8 @@ check fast CRDTPark CRDTPark Variant=ownWaitsOnly InvDrainedKeepsEveryWrite -
 check fast CRDTPark CRDTPark Variant=heldDropsOwn InvAppliedHasDefinitions -
 check fast CRDTPark CRDTPark Variant=drainByOnePair InvStuckIsDrained -
 check fast CRDTPark CRDTPark3 Variant=heldWhileAbsent InvDrainedKeepsEveryWrite -
+check fast CRDTPark CRDTPark Variant=namesOne InvAppliedHasDefinitions -
+check fast CRDTPark CRDTPark Variant=modifyNamesNone InvDrainedKeepsEveryWrite -
 check fast CursorWindowCheck CursorWindowCheck Variant=doneIsLast InvDetachedBehindCursor -
 check fast CursorWindowCheck CursorWindowCheck Variant=doneIsLast InvAtMostOnce -
 check fast CursorWindowCheck CursorWindowCheck Variant=scanEndIsEnd InvGapMarked -
@@ -157,8 +159,6 @@ check fast NestedCollections3Peer NestedCollections3PeerCycleBreak Variant=remot
 
 # 4. Open bugs: the rule of the shipped code, which must fail until the code is fixed.
 # After a fix, move the row to group 3 and update the module's header.
-check fast CRDTPark CRDTPark Variant=namesOne InvAppliedHasDefinitions -
-check fast CRDTPark CRDTPark Variant=modifyNamesNone InvDrainedKeepsEveryWrite -
 check fast RowEvents RowEvents Variant=ownShipsCapture InvWindowEqualsStorage -
 
 for r in $only; do

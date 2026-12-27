@@ -300,11 +300,11 @@ func TestDrain_KeepsRowsOfATypeThatDidNotCompile(t *testing.T) {
 	assert.Equal(t, "2", rec.GetString("two"))
 }
 
-// A create waits for a field. The field lands, and a strict update of
-// the same record parks behind the object's old controller, waiting for
-// nothing. The type does not compile in one drain: the create is held
-// back and the update with it, so the update never replays ahead of its
-// create.
+// A create and a change of the object's row wait for a field. The field
+// lands, and a strict update of the same record parks behind the
+// object's old controller. The type does not compile in one drain: the
+// create is held back and every row of its object with it, so none
+// replays ahead of the create.
 func TestDrain_HoldsBackAllRowsOfAnObjectWhoseTypeDidNotCompile(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "drain.db"), nil)
@@ -337,6 +337,13 @@ func TestDrain_HoldsBackAllRowsOfAnObjectWhoseTypeDidNotCompile(t *testing.T) {
 	}
 	tree := sp.tree("obj-one")
 	tree.add(t, change("c-1-create", true, `{"title":"t","two":"2"}`))
+	tree.add(t, crdt.Change{
+		ChangeId: "c-1-row", Dataset: properties.Dataset,
+		DataVersion: types.EncodeDataVersion([]types.DataVersionPair{{TypeId: catTypeId, ShortId: added}}),
+		Records: []crdt.RecordChange{{Id: "obj-one", Upsert: true, Ops: []crdt.Op{
+			{Type: crdt.OpSet, Payload: anyenc.MustParseJson(`{"any.name":"n"}`)},
+		}}},
+	})
 	obj, err := store.Get(ctx, "obj-one")
 	require.NoError(t, err)
 	seedDatasetField(t, ctx, db, catTypeId, "notes", "two", "a3")
@@ -348,11 +355,13 @@ func TestDrain_HoldsBackAllRowsOfAnObjectWhoseTypeDidNotCompile(t *testing.T) {
 		pending[row.ChangeId] = len(row.Pending)
 		return true
 	}))
-	require.Equal(t, map[string]int{"c-1-create": 1, "c-2-update": 0}, pending)
+	require.Len(t, pending, 3)
+	require.Equal(t, 1, pending["c-1-create"])
+	require.Equal(t, 1, pending["c-1-row"])
 
 	down = errors.New("down")
 	require.NoError(t, store.Drain(ctx))
-	require.Len(t, countDetached(t, ctx, store), 2)
+	require.Len(t, countDetached(t, ctx, store), 3)
 
 	down = nil
 	require.NoError(t, store.Drain(ctx))

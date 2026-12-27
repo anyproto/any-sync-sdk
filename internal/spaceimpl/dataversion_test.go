@@ -279,18 +279,23 @@ func (d *dvDevice) parkedRows(objectId string) []spaceobjects.DetachedRow {
 	return rows
 }
 
-// lastParked gives d the object's tree and returns how many of its
-// changes d holds back, and the definitions the last of them waits on.
-// On a device that holds none of the definitions, that is every pair
-// the change names.
-func (d *dvDevice) lastParked(from *dvDevice, objectId string) (pending []types.DataVersionPair, parked int) {
+// lastParked gives d the object's tree and returns how many changes
+// that name a definition d holds back, and the definitions the last of
+// them names. A device that holds none of the definitions holds back
+// every such change.
+func (d *dvDevice) lastParked(from *dvDevice, objectId string) (named []types.DataVersionPair, parked int) {
 	d.t.Helper()
 	d.pull(from, objectId)
-	rows := d.parkedRows(objectId)
-	if len(rows) == 0 {
-		return nil, 0
+	for _, row := range d.parkedRows(objectId) {
+		ch, err := object.NewCodec().Decode(row.Payload)
+		require.NoError(d.t, err)
+		pairs, err := types.ParseDataVersion(ch.DataVersion)
+		require.NoError(d.t, err)
+		if len(pairs) > 0 {
+			named, parked = pairs, parked+1
+		}
 	}
-	return rows[len(rows)-1].Pending, len(rows)
+	return named, parked
 }
 
 // headShortId is the shortId of the tree's only head: the one of the
@@ -702,23 +707,23 @@ func TestDataVersion_ObjectsChangeNamesItsProperties(t *testing.T) {
 
 	bare, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ, Collections: []string{coll}})
 	require.NoError(t, err)
-	pending, parked := probe.lastParked(a, bare)
+	named, parked := probe.lastParked(a, bare)
 	require.Equal(t, 1, parked)
-	assert.ElementsMatch(t, append(pairsFor(typ, s2), pairsFor(coll, sc2)...), pending, "a bare create")
+	assert.ElementsMatch(t, append(pairsFor(typ, s2), pairsFor(coll, sc2)...), named, "a bare create")
 
 	valued, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{
 		Type: typ, InitialProperties: map[string]map[string]any{typ: {p1: "x"}},
 	})
 	require.NoError(t, err)
-	pending, parked = probe.lastParked(a, valued)
+	named, parked = probe.lastParked(a, valued)
 	require.Equal(t, 1, parked)
-	assert.ElementsMatch(t, pairsFor(typ, s1, s2), pending, "a create with a value")
+	assert.ElementsMatch(t, pairsFor(typ, s1, s2), named, "a create with a value")
 
 	_, err = a.sp.Properties().Set(ctx, bare, coll, map[string]any{c1: "x"})
 	require.NoError(t, err)
-	pending, parked = probe.lastParked(a, bare)
+	named, parked = probe.lastParked(a, bare)
 	require.Equal(t, 2, parked)
-	assert.ElementsMatch(t, pairsFor(coll, sc1, sc2), pending, "Properties().Set")
+	assert.ElementsMatch(t, pairsFor(coll, sc1, sc2), named, "Properties().Set")
 
 	res, err := a.sp.Modify(ctx, space.ModifyBatch{ObjectId: bare, Dataset: properties.Dataset, Records: []space.RecordModify{{
 		Id: bare, Ops: []space.Op{
@@ -728,17 +733,17 @@ func TestDataVersion_ObjectsChangeNamesItsProperties(t *testing.T) {
 	}}})
 	require.NoError(t, err)
 	require.Empty(t, res.Rejections)
-	pending, parked = probe.lastParked(a, bare)
+	named, parked = probe.lastParked(a, bare)
 	require.Equal(t, 3, parked)
-	assert.ElementsMatch(t, append(pairsFor(typ, s1, s2), pairsFor(coll, sc1, sc2)...), pending, "Modify")
+	assert.ElementsMatch(t, append(pairsFor(typ, s1, s2), pairsFor(coll, sc1, sc2)...), named, "Modify")
 
 	many, err := a.sp.ModifyMany(ctx, []space.ModifyBatch{objectsBatch(bare, setOp(typ, p2, "z"))})
 	require.NoError(t, err)
 	require.Len(t, many, 1)
 	require.Empty(t, many[0].Rejections)
-	pending, parked = probe.lastParked(a, bare)
+	named, parked = probe.lastParked(a, bare)
 	require.Equal(t, 4, parked)
-	assert.ElementsMatch(t, pairsFor(typ, s2), pending, "ModifyMany")
+	assert.ElementsMatch(t, pairsFor(typ, s2), named, "ModifyMany")
 
 	res, err = a.sp.Modify(ctx, objectsBatch(bare, setOp(anytype.TypeId, "name", "Renamed")))
 	require.NoError(t, err)
@@ -986,9 +991,9 @@ func TestDataVersion_BundleRootNamesItsSeededProperties(t *testing.T) {
 		root := bundle.RootId
 		require.Equal(t, "seed", a.prop(root, typ, seededProp))
 
-		pending, parked := probe.lastParked(a, root)
+		named, parked := probe.lastParked(a, root)
 		require.Equal(t, 1, parked)
-		assert.ElementsMatch(t, pairsFor(typ, seededBy, other), pending)
+		assert.ElementsMatch(t, pairsFor(typ, seededBy, other), named)
 
 		b.pull(a, root)
 		rows := b.parkedRows(root)
@@ -1170,25 +1175,25 @@ func TestDataVersion_DatasetChangeNamesHeadsFieldsAndRemovals(t *testing.T) {
 	}}})
 	require.NoError(t, err)
 	require.Empty(t, res.Rejections)
-	pending, parked := probe.lastParked(a, obj)
+	named, parked := probe.lastParked(a, obj)
 	require.Equal(t, 2, parked)
-	assert.ElementsMatch(t, pairsFor(typ, head, stamped, removal, latest, one), pending, "a write")
+	assert.ElementsMatch(t, pairsFor(typ, head, stamped, removal, latest, one), named, "a write")
 
 	ures, err := a.sp.Upsert(ctx, space.UpsertBatch{ObjectId: obj, Dataset: ds, Records: []space.UpsertRecord{{
 		Id: "r2", Fields: map[string]any{"title": "t", "two": "2"},
 	}}})
 	require.NoError(t, err)
 	require.Empty(t, ures.Rejections)
-	pending, parked = probe.lastParked(a, obj)
+	named, parked = probe.lastParked(a, obj)
 	require.Equal(t, 3, parked)
-	assert.ElementsMatch(t, pairsFor(typ, head, stamped, removal, latest, two), pending, "an upsert")
+	assert.ElementsMatch(t, pairsFor(typ, head, stamped, removal, latest, two), named, "an upsert")
 
 	res, err = a.sp.Delete(ctx, space.DeleteBatch{ObjectId: obj, Dataset: ds, RecordIds: []string{"r1"}})
 	require.NoError(t, err)
 	require.Empty(t, res.Rejections)
-	pending, parked = probe.lastParked(a, obj)
+	named, parked = probe.lastParked(a, obj)
 	require.Equal(t, 4, parked)
-	assert.ElementsMatch(t, pairsFor(typ, head, stamped, removal, latest), pending, "a delete")
+	assert.ElementsMatch(t, pairsFor(typ, head, stamped, removal, latest), named, "a delete")
 }
 
 // One device changes what a write to a dataset must satisfy, by
@@ -1982,9 +1987,9 @@ func TestDataVersion_UpsertNamesTheFieldsOfEveryRecord(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, res.Rejections)
 
-	pending, parked := probe.lastParked(a, obj)
+	named, parked := probe.lastParked(a, obj)
 	require.Equal(t, 2, parked, "the create and one change for both records")
-	assert.ElementsMatch(t, pairsFor(typ, head, added["one"], added["two"], added["last"]), pending)
+	assert.ElementsMatch(t, pairsFor(typ, head, added["one"], added["two"], added["last"]), named)
 }
 
 // Two devices declare one field key while apart: a write of the field
@@ -2013,9 +2018,9 @@ func TestDataVersion_FieldDeclaredTwiceNamesBothDeclarations(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, res.Rejections)
 
-	pending, parked := probe.lastParked(a, obj)
+	named, parked := probe.lastParked(a, obj)
 	require.Equal(t, 2, parked)
-	assert.ElementsMatch(t, pairsFor(typ, head, byA, byC, latest), pending)
+	assert.ElementsMatch(t, pairsFor(typ, head, byA, byC, latest), named)
 }
 
 // A path below a property names the property.

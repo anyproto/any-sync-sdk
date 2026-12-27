@@ -10,7 +10,7 @@ cd "$(dirname "$0")" || exit 2
 mode=${1:-quick}; [ $# -gt 0 ] && shift
 case "$mode" in quick|all) ;; *) echo "usage: check.sh [quick|all] [config ...]" >&2; exit 2 ;; esac
 only=" $* "
-tmp=$(mktemp -d) || exit 2; trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 2; trap 'rm -rf "$tmp"' EXIT; trap 'exit 2' HUP INT TERM
 bad=0; ran=" "
 # check speed module config override want distinct
 #   override: "-", or "NAME=VALUE" replacing one constant of the config
@@ -99,6 +99,7 @@ check fast CRDTDAG DAGLifecycle Variant=upsertRevives PropStickyTombstone -
 check fast CRDTDAG DAGLifecycleWire Variant=upsertRevives InvIdempotentExceptInc -
 check fast CRDTDAG DAGLifecycle Variant=tracesNotCollected InvTracesExact -
 check fast CRDTDAG DAGLifecycle Variant=anyOrder InvUserContentConverges -
+check fast CRDTDAG DAGLifecycle Variant=rejectedWriteStored InvUserContentConverges -
 check fast CRDTDAG DAGUnversionedRaces Variant=anyOrder InvReplayExceptUnversionedRaces -
 check fast CRDTDAG DAGUnversionedRaces Variant=anyOrder InvVersionedOpsIdempotent -
 check fast CRDTDAG DAGDisjoint Variant=anyOrder InvLookupIsHighestWriter -
@@ -109,7 +110,10 @@ check fast OrderedSetCheck4 OrderedSetCheck4 Variant=elemGateBaseOnly InvReplayI
 check fast NestedSetCheck NestedSetCheck Variant=childGateCurrent InvNestedConverges -
 check fast NestedSetCheck NestedSetCheck Variant=childGateCurrent InvNestedMatchesReference -
 check fast NestedSetCheck NestedSetCheck Variant=elemGateBaseOnly InvNestedReplayIdempotent -
-# The narrow gate is a proposal that is not enough: an upserted $inc is still lost.
+check fast StampDAG StampDAG StampRule=skipsTombstone InvStampConverges -
+check fast StampDAG StampDAG StampRule=skipsTombstone InvStampIsNewestChange -
+check fast CRDTPark CRDTPark Gate=own InvDrainedKeepsEveryWrite -
+# Narrower than the gate of the code: an upserted $inc is still lost.
 check fast CRDTPark CRDTPark Gate=strict InvDrainedKeepsEveryWrite -
 check fast CRDTPark CRDTPark Variant=drainAnyOrder InvDrainedKeepsEveryWrite -
 check fast CRDTPark CRDTPark Variant=drainAnyOrder InvDrainedVersionsExact -
@@ -153,12 +157,8 @@ check fast NestedCollections3Peer NestedCollections3PeerCycleBreak Variant=remot
 
 # 4. Open bugs: the rule of the shipped code, which must fail until the code is fixed.
 # After a fix, move the row to group 3 and update the module's header.
-check fast CRDTPark CRDTPark Gate=own InvDrainedKeepsEveryWrite -
-check fast CRDTDAG DAGLifecycle Variant=rejectedWriteStored InvUserContentConverges -
 check fast CRDTPark CRDTPark Variant=namesOne InvAppliedHasDefinitions -
 check fast CRDTPark CRDTPark Variant=modifyNamesNone InvDrainedKeepsEveryWrite -
-check fast StampDAG StampDAG StampRule=shipped InvStampConverges -
-check fast StampDAG StampDAG StampRule=shipped InvStampIsNewestChange -
 check fast RowEvents RowEvents Variant=ownShipsCapture InvWindowEqualsStorage -
 
 for r in $only; do

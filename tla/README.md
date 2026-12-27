@@ -53,13 +53,13 @@ Every run gave the verdict expected of it, with tlx 0.3.3. All are safety checks
 | `DAGUnversionedRaces` | a create and 3 changes with those races, `$incGated`, and values of another type; content must match except in a listed race |
 | `DAGLifecycle` | 4 changes from an absent record: upsert, strict modify, delete |
 | `DAGLifecycleWire` | 3 changes, also of two ops or none, without a trace, `$inc` and `$addToSet` on absent fields |
-| `StampDAG` | 3 changes, the proposed stamp rule |
-| `StampDAG`, `Mode=dag_disjoint` | a create and 2 changes with the ops of `DAGDisjoint`, the proposed stamp rule |
+| `StampDAG` | 3 changes |
+| `StampDAG`, `Mode=dag_disjoint` | a create and 2 changes with the ops of `DAGDisjoint` |
 | `OrderedSetCheck4` | 4 changes, 18 shapes each, 3 elements |
 | `NestedSetCheck` | 4 changes, 14 shapes each |
-| `CRDTPark` | 2 changes, 2 definitions, the proposed wide gate |
+| `CRDTPark` | 2 changes, 2 definitions |
 | `CRDTPark`, `NumChanges=3` (long) | 3 changes |
-| `CRDTPark3` | 3 changes, 1 definition, the proposed wide gate |
+| `CRDTPark3` | 3 changes, 1 definition |
 | `CursorWindowCheck` | 3 changes, 3 batches, 1 rebuild, 1 failure |
 | `CursorWindowCheck`, `MaxFails=2` (long) | 2 failures |
 | `CursorWindowCheck`, `NumChanges=4` (long) | 4 changes |
@@ -85,22 +85,16 @@ The property doesn't hold, by decision; see [Boundaries](#boundaries).
 
 ### 3. Deliberate mistakes
 
-Each value of a module's `Variant` constant puts back one bug or plausible mistake. `check.sh` runs a passing config with that value and checks only the property that must catch it. Every property of a module, except its type check, fails in some run of groups 2 to 4 of that module. This group also holds `CRDTPark` with `Gate=strict`, a proposed fix that is not enough.
+Each value of a module's `Variant` constant except `correct` puts back one bug or plausible mistake; so does each value of `Gate` in `CRDTPark` except `behind`, and of `StampRule` in `StampDAG` except `correct`. `check.sh` runs a passing config with that value and checks only the property that must catch it. Every property of a module, except its type check, fails in some run of groups 2 to 4 of that module.
 
 ### 4. Open bugs of the shipped code
 
-These runs follow the code as it is and must fail until it is fixed. The passing runs of `CRDTPark`, `StampDAG` and `RowEvents` use proposed rules that are **not** in the code, and the passing runs of `CRDTDAG` and `StampDAG` assume that neither of the first two bugs happens: no change applies before its parked parent, and no writer stores a strict modify of a record it lacks.
+These runs follow the code as it is and must fail until it is fixed. Two modules pass only with rules that are **not** in the code: `RowEvents` with a proposed event rule, and `CRDTPark` with changes that name every definition they use.
 
-- **A write that overtakes a parked create is lost** (`CRDTPark`, `Gate=own`, breaks `InvDrainedKeepsEveryWrite`): `gateFor` parks a change only for its own missing definitions.
-- **A rejected write still takes effect on other devices** (`DAGLifecycle`, `rejectedWriteStored`, breaks `InvUserContentConverges`): `LocalWrite` stores a strict modify, or an author-gated delete, of a record that its own device lacks. The run covers the strict modify.
-- **`modifiedAt` / `modifiedBy` differ between devices** (`StampDAG`, `StampRule=shipped`, breaks `InvStampConverges`): a change that meets a tombstone doesn't stamp.
 - **A live query keeps a stale `objects` row** (`RowEvents`, `ownShipsCapture`, breaks `InvWindowEqualsStorage`): an object's own event ships the row captured at its commit after a collection pass has shipped, or the query's snapshot has read, a newer one.
 - **A value is lost when two devices extended its type apart** (`CRDTPark`, `namesOne`, breaks `InvAppliedHasDefinitions`): a change names only the newest definition of each owner, which says nothing about a concurrent one. A device that has the named definition but not the other applies the change without the other's values, and lacks them until the object is rebuilt.
-- **A value written with `Modify` on `objects` is lost** (`CRDTPark`, `modifyNamesNone`, breaks `InvDrainedKeepsEveryWrite`): the change names no schema, so a device without the property's definition drops the value instead of parking the change, and lacks it until the object is rebuilt. Neither gate below helps, because nothing before the change is parked. `Properties().Set` names the newest definition of the owner and parks until that one arrives.
-- **An object that fails to load at boot is skipped by later boots** (no run): `spacesync.Run` saves the space watermark past it, so its stored changes stay out of every query until something opens it. The passing runs of `CursorWindowCheck` assume that a restart loads the object again.
+- **A value written with `Modify` on `objects` is lost** (`CRDTPark`, `modifyNamesNone`, breaks `InvDrainedKeepsEveryWrite`): the change names no schema, so a device without the property's definition drops the value instead of parking the change, and lacks it until the object is rebuilt. The gate doesn't help, because nothing before the change is parked. `Properties().Set` names the newest definition of the owner and parks until that one arrives.
 - **A change loses its values while its type object is rebuilt** (no run): the wipe drops the type's `properties` before its `shortIds`, so between the two drops the gate passes a change whose properties the handler no longer knows. The drain doesn't ask the gate again, so a parked change that it had already collected loses its values at any time until the type's replay restores the definition. `CursorWindowCheck` and `CRDTPark` assume that a definition never disappears.
-
-Two gates are modelled for the first bug. The wide one (`Gate=behind`) keeps every received write and exact versions, at a price: a definition that never arrives holds back all later changes of that object to that dataset. In this model only strict changes of an absent record, `$inc` and deletes need the hold, but the model leaves handlers out: an upserted edit that overtakes its create is rejected when a required field is missing. The narrow one (`Gate=strict`) still loses an upserted `$inc` behind a parked create. The device's own writes skip the gate, so behind a parked create a strict one stays lost until the second bug is fixed too, and an upserted `$inc` stays lost even then.
 
 ## Go tests
 
@@ -119,7 +113,7 @@ No test compares the other modules with the code: `StampDAG`, `CRDTPark`, `Curso
 - **Order of undeclared arrays.** `CRDTModel` treats them as sets of elements.
 - **Object stamps** beyond the rule in `StampDAG` (`objectstamp_test.go` in `internal/crdt` and `internal/spaceobjects`).
 - **`applySeq` and the change feed** (`TestApplySeq_SeedCoversReadState`, `TestReindex_ResetNeverLowersApplySeqWatermark`, `internal/spaceobjects/purge_test.go`).
-- **Around the cursor.** Read tracking (`internal/readstate`, `sdk_readtracking_*_test.go`), the space watermark saved at a clean close (`sdk_watermark_test.go`), and the account mirror, which writes the injected rows (`internal/accountvalues/accountvalues_test.go` covers its diff).
+- **Around the cursor.** Read tracking (`internal/readstate`, `sdk_readtracking_*_test.go`), the space watermark, which decides the objects that a restart loads (`sdk_watermark_test.go`), and the account mirror, which writes the injected rows (`internal/accountvalues/accountvalues_test.go` covers its diff).
 - **Batches and savepoints.** A replay applies one change per step (`internal/crdt/batch_test.go`, `TestApplyClaimedBatch_SavepointIsolatesFailedItem`).
 - **Lost commits.** The cursor is sound only while the space storage keeps every commit the rows were built from.
 - **Rebuild details.** A failed drop, local values deferred behind a parked change, and the rows of a dataset that is not registered during the rebuild, which stay (`reindex_test.go` in both packages).
@@ -130,12 +124,13 @@ No test compares the other modules with the code: `StampDAG`, `CRDTPark`, `Curso
 
 What the protocol doesn't promise:
 
-- **Writers.** The guarantees assume that no strict modify or author-gated delete of a record is stored by a device that lacks the record. any-sync doesn't ensure it, and the shipped `LocalWrite` breaks it (open bug above).
+- **Writers.** The guarantees assume that no strict modify or author-gated delete of a record is stored by a device that lacks the record. `LocalWrite` refuses to store one (§3.3); any-sync itself doesn't check it.
 - **Metadata of concurrent deletes.** The first delivered delete writes the tombstone, so `_ver.*`, `_deletedAt` and `_traces` depend on which one that was (§3.4, §3.5). A later one changes nothing, unless it carries `upsert` and is below the creation marker: then it lowers `_ver.id` and adds its trace. Merging there would let a delete that an author gate rejects rewrite the tombstone. `InvTombstoneShape` states the result: the tombstone is that of some delete that could have been delivered first.
 - **Unversioned races.** `$inc`, and `$addToSet` / `$pull` on undeclared fields and on additive fields of a Dynamic dataset, write no version of their own. The result depends on delivery order when a `$set` or `$unset` of the field or an ancestor races one of them, or when `$addToSet` and `$pull` of one element race (the models cover races on the field itself). Racing undeclared `$addToSet` calls keep every element, but in delivery order; the models compare such an array as a set. Declared arrays converge (§5.3–5.4, §15.4).
 - **Replay of unversioned ops.** A replayed `$inc` counts again. A replayed undeclared `$addToSet` brings back an element that a later `$pull` removed, and a replayed `$pull` removes one that a later `$addToSet` put back. The replay cursor is what applies each change once.
 - **Fractional `$inc`.** Increments add as float64, so concurrent fractional ones, or a sum above 2^53, can differ in the last digits between devices. The models count in integers.
 - **Concurrent `$incGated`.** Each device adds the increment to the value it holds when the change arrives, and the newest version wins. So the result depends on delivery order when it races another `$incGated`, or an older `$set`, `$unset` or `$inc` of the field; it is not a counter (§15.6).
+- **Behind a parked change.** Every later change of the same object and dataset waits for it, not only a strict modify or an `$inc`: an upserted edit that overtakes its create is rejected when a required field is missing. So a definition that never arrives holds all of them back, until its owner is deleted. The device's own writes skip the gate: a strict modify of a record that is absent because its create is parked is refused, and an `$inc` of a field is overwritten when a parked `$set` of it applies (§17).
 - **Stamps behind a parked create.** A stamp never creates the `objects` row. A change of another dataset that applies while the row's create is parked leaves no stamp, and `modifiedAt` / `modifiedBy` differ from other devices until the next synced write (`docs/data-structure.md`).
 - **Cycles of collections.** Two concurrent reparents, even on one device, can form a cycle. Only an expansion that terminates and lists each ancestor once is guaranteed.
 

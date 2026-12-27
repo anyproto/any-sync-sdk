@@ -6,8 +6,8 @@
 (* Init picks NumChanges changes and their parents in the object tree; the *)
 (* version of a change is its index. One action, Deliver, applies one      *)
 (* change whole, after all its parents (crdt-spec 17). `applied` means     *)
-(* delivered and applied: the apply gate, which can park a parent while    *)
-(* its child applies, is in CRDTPark.                                      *)
+(* delivered and applied: the apply gate, which can park a change, is in   *)
+(* CRDTPark.                                                               *)
 (*                                                                         *)
 (* Modes, by the ops of the changes. The first three start from one root   *)
 (* create, the others from an absent record:                               *)
@@ -22,13 +22,12 @@
 (*                         trace, and $inc and $addToSet on absent fields  *)
 (*                                                                         *)
 (* The passing runs assume that a writer stores no strict modify of a      *)
-(* record it lacks (StrictModifyHasCreator). any-sync does not ensure it.  *)
+(* record it lacks (StrictModifyHasCreator): LocalWrite refuses one.       *)
 (*                                                                         *)
 (* Variant adds two values to those of CRDTModel:                          *)
 (*   "anyOrder"             a change is delivered before its parents       *)
-(*   "rejectedWriteStored"  no such assumption: LocalWrite stores a strict *)
-(*                          modify that its own device rejects. This is    *)
-(*                          the shipped code, an open bug.                 *)
+(*   "rejectedWriteStored"  no such assumption: a writer stores a strict   *)
+(*                          modify that its own device rejects             *)
 (*                                                                         *)
 (* Left out: nested fields (CRDTConvergence), handlers and object stamps   *)
 (* (StampDAG has the stamps).                                              *)
@@ -141,7 +140,8 @@ ValidGeneralPrevs ==
 ValidRootedPrevs ==
     {p \in ValidGeneralPrevs : \A v \in 2..NumChanges : p[v] /= {}}
 
-\* Every strict modify has a create among its ancestors.
+\* Every strict modify has a create among its ancestors. LocalWrite also stores one of
+\* a record that was only deleted; it meets a tombstone on every device.
 StrictModifyHasCreator(chs, p) ==
     \A v \in 1..NumChanges :
         (~chs[v].upsert /\ ~HasDelete(chs[v].ops)) =>

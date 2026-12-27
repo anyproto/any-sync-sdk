@@ -1445,15 +1445,16 @@ func TestCollectionRowEvents_PendingStampAheadOfAnotherUnit(t *testing.T) {
 // sent with its captured row and never compares it against storage: the mark
 // was read once for the decision, and a second read could see a pass that
 // committed in between and take the stored row, which holds the change ahead.
-// The captured row here carries no apply sequence, which a stored row always
-// has, so that a second comparison would read storage.
+// The mark here equals the stamp's sequence and the captured row carries
+// none, so a second comparison would read storage.
 func TestCollectionRowEvents_PendingStampAheadOfAnotherUnitKeepsCapturedRow(t *testing.T) {
 	e := newRowEventsEnv(t)
 	obj, err := e.st.Get(e.ctx, "M")
 	require.NoError(t, err)
 	captured := e.storedRow("M")
 	seq := uint64(captured.GetInt(crdt.ApplySeqField))
-	require.LessOrEqual(t, e.st.memberPassMaxSeq.Load(), seq)
+	require.Positive(t, seq)
+	e.st.memberPassMaxSeq.Store(seq)
 	captured.Del(crdt.ApplySeqField)
 	captured.Get(anytype.TypeId).Set("description", (&anyenc.Arena{}).NewString("captured"))
 	sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
@@ -2256,7 +2257,6 @@ func TestCollectionRowEvents_ResolvePostDoc(t *testing.T) {
 	}
 	for _, v := range []*anyenc.Value{
 		row("at8", "stored", 8, false),
-		row("unstamped", "stored", 0, false),
 		row("deleted", "stored", 4, true),
 	} {
 		require.NoError(t, shared.Insert(ctx, v))

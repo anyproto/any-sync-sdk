@@ -122,8 +122,8 @@ func TestLiveRegistry_FrozenOwnerServesWhatItHeld(t *testing.T) {
 	const owner, other = "typeT", "typeU"
 	insertPropDef(t, ctx, db, owner, "p1", "v1")
 	insertPropDef(t, ctx, db, owner, "p2", "v2")
-	insertShortId(t, ctx, db, owner, "s1", "v1")
-	insertShortId(t, ctx, db, owner, "s2", "v2")
+	insertShortId(t, ctx, db, defRow{owner, "s1", "v1"})
+	insertShortId(t, ctx, db, defRow{owner, "s2", "v2"})
 	insertPropDef(t, ctx, db, other, "q1", "v1")
 
 	r := types.NewLiveRegistry(db, staticOverlay())
@@ -157,6 +157,12 @@ func TestLiveRegistry_FrozenOwnerServesWhatItHeld(t *testing.T) {
 		latest, err := r.LatestShortId(ctx, owner)
 		require.NoError(t, err)
 		assert.Equal(t, "s2", latest)
+		missing, err := r.KnownShortIds(ctx, owner, []string{"s1", "absent", "s2"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"absent"}, missing)
+		written, err := r.WriteShortIds(ctx, owner, []string{"p1", "absent"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"s2", "s1"}, written)
 	}
 	frozen(t)
 
@@ -172,6 +178,9 @@ func TestLiveRegistry_FrozenOwnerServesWhatItHeld(t *testing.T) {
 	known, err := own.KnownShortId(ctx, owner, "s2")
 	require.NoError(t, err)
 	assert.False(t, known)
+	missing, err := own.KnownShortIds(ctx, owner, []string{"s1", "s2"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"s1", "s2"}, missing)
 	_, ok = own.LookupKind(owner, "p2")
 	assert.False(t, ok)
 	// Another owner's view is the frozen one, and other owners read as ever.
@@ -196,7 +205,7 @@ func TestLiveRegistry_FrozenOwnerKeepsUnknownApartFromEmpty(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
-	insertShortId(t, ctx, db, "datasetsOnly", "s1", "v1")
+	insertShortId(t, ctx, db, defRow{"datasetsOnly", "s1", "v1"})
 	_, err = db.Collection(ctx, "noProps_properties")
 	require.NoError(t, err)
 

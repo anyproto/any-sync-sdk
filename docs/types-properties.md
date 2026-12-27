@@ -30,25 +30,49 @@ object, collections, the `objects` row) is in
 ## Change-level `DataVersion`
 
 A CRDT `Change` carries an optional `DataVersion` string (`v` on the wire,
-omitted when empty) naming the runtime schema state its writer used. Wire
+omitted when empty) naming the runtime definitions its writer relied on. Wire
 format evolution uses `FormatVersion` (`fv`) and `ProtoVersion` (`p`)
 instead ([versioning.md](versioning.md)). `LocalWrite` strips any value that
 is not made of pairs, except on a dataset registered with
 `PreserveDataVersion` (the tech space's `crdtVersion`).
 
-Schema state is encoded as `typeId:shortId` pairs separated by `;`
-(`internal/types/dataversion.go`), where the id may be a type or a
-collection. An owner with no shortId yet contributes no pair.
+Each definition is named by a `typeId:shortId` pair; pairs are separated
+by `;` (`internal/types/dataversion.go`). The id may be a type or a
+collection, and an owner appears in one pair per shortId named. The pairs
+are sorted and deduplicated, so one set of pairs has one encoding. An owner
+with no shortId yet contributes no pair.
+
+`Store.DataVersionForChange` (`internal/spaceobjects/store.go`) resolves
+the pairs from the change itself, at every synced write site:
 
 | Change | `DataVersion` |
 |---|---|
-| `Objects().Create` bootstrap row | a pair per owner the create names (type, collections, `InitialProperties` owners); empty when none has a shortId |
-| Bundle root install that seeds `RootProperties` | a pair per owner in the root's membership (type, collections) |
-| `Properties().Set`, synced route | a pair for the owner written; empty when it has no shortId |
-| `Modify` on `objects` | empty: a peer without a property's definition drops the value instead of parking the change |
+| `Objects().Create` bootstrap row | per owner the create names (type, collections, `InitialProperties` owners): its latest shortId and the creating shortId of each property written |
+| Bundle root install that seeds `RootProperties` | per seeded owner: its latest shortId and the creating shortId of each seeded property |
+| `Properties().Set` (synced route), `Modify` and `ModifyMany` on `objects` | per owner written under: its latest shortId and the creating shortId of each property written |
 | Membership writes (`SetType`, `AttachCollection`, `DetachCollection`, `Derive`), type and collection metadata, account-scope property writes | empty |
-| Runtime namespaced dataset | a pair for the declaring type's latest shortId; empty when the type has none |
-| Static / module / built-in / definition datasets | empty, unless the registration's own `DataVersion` holds pairs |
+| Write (`Modify`, `ModifyMany`, `Upsert`) to a runtime namespaced dataset (`<typeId>_<key>`, served by `records` or by a registered module) | the declaring type's latest shortId; the creating shortIds of the dataset's live heads and stamped fields; the shortIds of the type's dataset-definition removals, index removals included; the creating shortIds of each field written |
+| Delete on a runtime namespaced dataset | as a write, without written fields |
+| Static, built-in and definition datasets; a module's canonical collection | empty, unless the registration's own `DataVersion` holds pairs |
+
+The owners and properties of an `objects` change are read from its ops,
+over every record: the op paths and the keys of multi-field `$set` /
+`$unset` payloads. A `$unset` of a whole namespace names its owner only.
+A static owner (`any`, a registered type, a module namespace) has no
+shortIds and contributes no pair, so a change that names no runtime
+owner is empty.
+
+The creating shortId of a property or field is the shortId of the change
+that created its record (§ Known-shortIds set); a field key two devices
+declare while apart has one per live record. A property with no
+definition contributes only its owner's latest. For a runtime dataset the
+pairs other than the latest are compiled into the store's catalog with the
+dataset's schema, so a write reads no definition collection for them.
+
+A stored change keeps the stamp it was written with. One that names only
+its owner's latest shortId, or nothing, is gated on that alone: a value it
+carries under a definition the receiver lacks is dropped, and is not
+repaired.
 
 ### ShortId — derivation
 
@@ -89,9 +113,22 @@ row per important change:
 
 `propId` / `defId` name the first definition the change touched. The row's
 `_ver.id` carries its versionId; the latest shortId is the row with the
-greatest `_ver.id`. Property and dataset-definition rows share one stream,
-so a single `typeId:latestShortId` stamp covers the type's whole schema
-state. The set is append-only with no GC, and stores no compiled schema:
+greatest `_ver.id`. Property and dataset-definition rows share one stream.
+
+The row of the change that created a definition normally carries the
+record's `_ver.id` (index `idx__ver_id`): that row is the definition's
+creating shortId, whichever position the definition has in its change. An
+upsert that projected no shortIds row (one the handler refuses, or one
+that edits a record instead of creating it) can still lower the marker of
+a record that already exists, to a version no shortIds row carries, and
+then only the latest shortId stands for the definition.
+
+VersionIds are local to a replica and concurrent changes have no common
+order, so the latest shortId on a writer says nothing about a definition
+another replica created concurrently. A change therefore names the creating
+shortId of every definition it depends on, besides the latest.
+
+The set is append-only with no GC, and stores no compiled schema:
 property kinds are read from the current definitions, and dataset
 declarations compile into the store's runtime catalog.
 
@@ -123,21 +160,29 @@ Every inbound or replayed change passes the DataVersion gate
 (`Store.gateFor`, `internal/spaceobjects/gate.go`) before the Controller
 applies it. Local writes skip it.
 
-1. Each `typeId:shortId` pair in `DataVersion` is looked up in that owner's
-   known-shortIds set (`KnownShortId`, an id lookup). A pair is satisfied
-   when the shortId is known or the owner is deleted, since a deleted
-   owner's definitions never arrive. Any other pair is missing. A
-   `DataVersion` that does not parse as pairs constrains nothing.
+1. The `typeId:shortId` pairs in `DataVersion` are grouped by owner, and
+   each owner's shortIds are looked up in its known-shortIds set in one
+   read (`KnownShortIds`). A pair is satisfied when the shortId is known or
+   the owner is deleted, since a deleted owner's definitions never arrive.
+   Any other pair is missing. A `DataVersion` that does not parse as pairs
+   constrains nothing. A batched replay resolves deleted owners ahead of
+   its write transaction; the gate looks every pair up inside it.
 2. The object's Controller must hold a current registration for the
    change's dataset: one exists and, for a runtime dataset, its `SchemaRev`
    and handler version match the catalog's. A runtime dataset whose
    definition was removed is not current.
-3. No missing pair and a current registration: the change applies. Values
-   under a deleted owner are shed at apply.
-4. No missing pair, and the dataset is registered nowhere because its
+3. A change waits behind any parked change of the same object and dataset
+   with a lower `orderId`, whichever records the two name. It can depend on
+   that change: a strict modify lands nothing before the create of its
+   record, and a `$inc` before it is overwritten by it. It waits for the
+   parked change's `pending` pairs and for all of its own, which a rebuild of
+   their owner can take away again.
+4. Nothing to wait for and a current registration: the change applies.
+   Values under a deleted owner are shed at apply.
+5. Nothing to wait for, and the dataset is registered nowhere because its
    owning type is deleted: the change is skipped, neither applied nor
    parked.
-5. Otherwise it parks in the detached-changes collection.
+6. Otherwise it parks in the detached-changes collection.
 
 ShortIds have no order: a pair is known or not.
 
@@ -162,7 +207,8 @@ scope or kind violation. Nothing these checks refuse enters the DAG;
 inbound drops cover cross-peer bugs and definitions that changed after the
 write. A handler with no pre-flight (`crdt.LocalPreValidator` /
 `LocalPreValidatorMulti`) rejects at apply: the change is already in the
-DAG, and the write result carries the rejections.
+DAG, and the write result carries the rejections. A write refused because
+its record does not exist here is never stored (crdt-spec.md §3.3).
 
 ### Detached-changes collection
 
@@ -177,7 +223,7 @@ One per space, `<spaceId>__detached`:
   orderId:   string,                   // any-sync orderId, reused as VersionId on replay
   timestamp: number,
   payload:   binary,                   // wire-format change bytes
-  pending:   ["typeId:shortId", ...],  // missing pairs; empty when parked for a registration
+  pending:   ["typeId:shortId", ...],  // missing pairs; behind an earlier parked change, all of its own and that change's `pending`; can be empty
   dataset:   string
 }
 ```
@@ -205,16 +251,17 @@ so a parked change applies once.
 The ready rows of one object are applied in `orderId` order, the order of
 its tree, because a handler's verdict can depend on it: a strict update
 lands nothing on a record whose create has not applied, and
-`DeleteBy: author` rejects the delete of a record never created. A row is
-not held back for an earlier one that isn't ready. A ready row that fails
-to apply stays for a later pass, together with the object's rows after it.
+`DeleteBy: author` rejects the delete of a record never created. A row
+parked behind an earlier one carries that row's pairs, so it is not ready
+before it. A ready row that fails to apply stays for a later pass, together
+with the object's rows after it.
 
 A row is dropped without applying when its object is deleted, when its
 dataset is unregistered and the owning type is deleted, when the change is
 invalid as a whole (`crdt.ErrInvalidChange`), when its object is
 rebuilt, since the replay gates every change again, and when the space is
-offloaded. A row whose schema never arrives stays parked. It is never
-applied, so it does no damage; there is no GC by age.
+offloaded. A row whose schema never arrives stays parked, and so do the
+later changes of its object and dataset; there is no GC by age.
 
 ## Schema format
 

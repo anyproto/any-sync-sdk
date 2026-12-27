@@ -95,6 +95,7 @@ type PlaintextSpec struct {
 // Object binds one any-sync object tree to one crdt.Controller; all apply and write paths serialize under tree.Lock.
 type Object struct {
 	signKey       crypto.PrivKey
+	account       string // of signKey
 	codec         *Codec
 	alloc         *VersionAllocator
 	ctrl          *crdt.Controller
@@ -120,8 +121,7 @@ type Object struct {
 	// exactly once from the close path (after the closed flag is set)
 	// — releases handles the controller doesn't own (the object's
 	// `__history` collection). Optional.
-	onClose              func()
-	accountScopedUpgrade bool
+	onClose func()
 
 	// tree's own lock (synctree.Lock) is the single mutex guarding
 	// all writes into the Controller: LocalWrite, replayLocked (via
@@ -131,10 +131,18 @@ type Object struct {
 	// synchandler-driven Update) must NOT try to re-lock.
 	tree objecttree.ObjectTree
 
-	spaceId           string
-	closed            bool
-	batchNotifyMore   bool
-	pendingParentSync bool
+	// catchUpWait is the pause after the last failed CatchUp and
+	// catchUpAt its end; both are zero without one since the gap
+	// appeared. Guarded by tree.Lock.
+	catchUpAt     time.Time
+	spaceId       string
+	catchUpWait   time.Duration
+	batchApplySeq uint64
+
+	accountScopedUpgrade bool
+	closed               bool
+	batchNotifyMore      bool
+	pendingParentSync    bool
 	// replaying is true while replayLocked iterates a batch. Read by
 	// the AfterApply hook (same lock) to tell a bulk replay from a
 	// single local write. See Replaying.
@@ -151,11 +159,6 @@ type Object struct {
 	// purges the object's projection. Every write entry point checks
 	// it, so no apply can land between the purge and the eviction.
 	deleted bool
-	// catchUpWait is the pause after the last failed CatchUp and
-	// catchUpAt its end; both are zero without one since the gap
-	// appeared. Guarded by tree.Lock.
-	catchUpWait time.Duration
-	catchUpAt   time.Time
 }
 
 // Config carries the dependencies object.New wires onto a new
@@ -240,6 +243,9 @@ func New(cfg Config, treeFunc TreeFunc) (*Object, error) {
 		plaintextSpecs:       cfg.PlaintextSpecs,
 		onClose:              cfg.OnClose,
 		accountScopedUpgrade: cfg.AccountScopedUpgrade,
+	}
+	if o.signKey != nil {
+		o.account = o.signKey.GetPublic().Account()
 	}
 	tree, err := treeFunc(o)
 	if err != nil {
@@ -642,7 +648,12 @@ func (o *Object) ApplyClaimedBatch(ctx context.Context, items []ClaimedChange) (
 
 func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAfterApply) {
 	o.pendingParentSync = false
+	o.batchApplySeq = 0
+	for i := range deferred {
+		o.batchApplySeq = max(o.batchApplySeq, deferred[i].res.ApplySeq)
+	}
 	defer func() {
+		o.batchApplySeq = 0
 		o.batchNotifyMore = false
 		o.pendingParentSync = false
 	}()
@@ -650,6 +661,16 @@ func (o *Object) notifyDeferredBatch(ctx context.Context, deferred []deferredAft
 		o.batchNotifyMore = i+1 < len(deferred)
 		o.afterApply(ctx, o, &deferred[i].ch, &deferred[i].res)
 	}
+}
+
+// BatchApplySeq is the highest apply sequence of the committed chunk being
+// notified, 0 outside one. Only safe to call from the AfterApply hook, which
+// runs under tree.Lock.
+func (o *Object) BatchApplySeq() uint64 {
+	if o == nil {
+		return 0
+	}
+	return o.batchApplySeq
 }
 
 // DeferOrConsumeParentSync defers collection-parent synchronization while later notifications in a committed chunk remain, returning true once on the chunk's final notification.
@@ -812,6 +833,10 @@ func (o *Object) Id() string {
 //     mismatch, terminal status, immutable field, etc.). The change
 //     still committed with a fresh VersionId, but those ops did
 //     not land. Empty list means everything applied.
+//
+// The exception is a record refused because it does not exist here: the
+// change leaves it out. When that is every record there is no change, and
+// VersionId, ChangeId and ApplySeq are empty.
 type WriteResult struct {
 	VersionId  crdt.VersionId
 	ChangeId   string
@@ -951,6 +976,28 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, err
 	}
 
+	// The handler of a refused delete sees the envelope it gets at apply, less
+	// the ids any-sync assigns. ts() preserves caller-supplied positive values.
+	ch.SpaceId = o.spaceId
+	ch.ObjectId = o.tree.Id()
+	ch.Creator = o.account
+	ch.Timestamp = ts(ch.Timestamp)
+	stampRootMeta(&ch, o.tree)
+	// A peer that has the record would apply such a write, so it isn't stored.
+	absent, err := o.ctrl.RejectAbsent(ctx, &ch)
+	if err != nil {
+		return WriteResult{}, fmt.Errorf("object: pre-flight: %w", err)
+	}
+	if len(absent) > 0 {
+		ch.Records = slices.Clone(ch.Records)
+		for _, rej := range slices.Backward(absent) {
+			ch.Records = slices.Delete(ch.Records, rej.RecordIndex, rej.RecordIndex+1)
+		}
+		if len(ch.Records) == 0 {
+			return mergeAbsent(WriteResult{TraceIds: slices.Clone(ch.TraceIds)}, absent), nil
+		}
+	}
+
 	if !isSchemaRefDataVersion(ch.DataVersion) && (o.ctrl == nil || !o.ctrl.PreserveDataVersion(ch.Dataset)) {
 		ch.DataVersion = ""
 	}
@@ -964,12 +1011,6 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, fmt.Errorf("object: encode: %w", err)
 	}
 
-	// Back-fill the apply-time timestamp before AddContent so the
-	// downstream apply path (BeforeCreate / BeforeModify hooks) sees
-	// the same value any-sync stamps on the wire. Mirrors how
-	// replayLocked sets decoded.Timestamp = full.Timestamp on the
-	// inbound side. ts() preserves caller-supplied positive values.
-	ch.Timestamp = ts(ch.Timestamp)
 	// Plaintext-class changes go out with ShouldBeEncrypted:false —
 	// any-sync stamps ReadKeyId=="" and writes Data verbatim, which is
 	// what lets a keyless reader (filenode-v2 broker) materialize them.
@@ -1009,8 +1050,6 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 	// the future device-scope path. Using OrderId is what survives
 	// process restart: any-sync owns the watermark.
 	added := res.Added[0]
-	ch.SpaceId = o.spaceId
-	ch.ObjectId = o.tree.Id()
 	ch.ChangeId = added.Id
 	ch.AddSeq = added.AddSeq
 	ch.VersionId = crdt.VersionId(added.OrderId)
@@ -1053,14 +1092,14 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 			zap.Error(applyErr))
 		return WriteResult{}, fmt.Errorf("object: apply local: %w", applyErr)
 	}
-	return WriteResult{
+	return mergeAbsent(WriteResult{
 		VersionId:  ch.VersionId,
 		ChangeId:   ch.ChangeId,
 		RecordIds:  recordIds,
 		Rejections: applyRes.Rejections,
 		ApplySeq:   applyRes.ApplySeq,
 		TraceIds:   slices.Clone(ch.TraceIds),
-	}, nil
+	}, absent), nil
 }
 
 // LocalSet applies a device-local materialization: it writes only
@@ -1329,7 +1368,8 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		decodeErr error
 	}
 
-	prepareReplayItem := func(codec *Codec, item *replayItem, nextPos crdt.CursorPos) preparedItem {
+	// warm is false for a change known to be applied alone: its gate runs before its transaction opens.
+	prepareReplayItem := func(codec *Codec, item *replayItem, nextPos crdt.CursorPos, warm bool) preparedItem {
 		decoded, decodeErr := codec.Decode(item.raw)
 		if decodeErr != nil {
 			return preparedItem{item: item, nextPos: nextPos, decodeErr: decodeErr}
@@ -1344,7 +1384,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		decoded.PrevIds = item.prevIds
 		if decoded.ProtoVersion <= crdt.SupportedProtoVersion && checkPlaintextDataset(spec, decoded.Dataset) == nil {
 			stampRootMeta(&decoded, tree)
-			if o.warmGate != nil {
+			if warm && o.warmGate != nil {
 				o.warmGate(ctx, &decoded)
 			}
 		}
@@ -1504,7 +1544,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 		}
 		positions := computeWindowPositions(items, wspec)
 		if len(items) == 1 {
-			prep := prepareReplayItem(o.codec, items[0], positions[0])
+			prep := prepareReplayItem(o.codec, items[0], positions[0], false)
 			items[0] = nil
 			applyPreparedSingle(prep)
 			return
@@ -1517,7 +1557,7 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 			chunkRawLens := make([]int, 0, end-start)
 			for k := start; k < end; k++ {
 				c := AcquireCodec()
-				p := prepareReplayItem(c, items[k], positions[k])
+				p := prepareReplayItem(c, items[k], positions[k], end-start > 1)
 				prepared = append(prepared, p)
 				chunkCodecs = append(chunkCodecs, c)
 				chunkRawLens = append(chunkRawLens, len(items[k].raw))
@@ -1830,6 +1870,25 @@ func headsMoved(before, after []string) bool {
 		}
 	}
 	return false
+}
+
+// mergeAbsent puts the refused records, in batch order, back into the result
+// of the others, so its indices are those of the caller's batch.
+func mergeAbsent(res WriteResult, absent []crdt.OpRejection) WriteResult {
+	if len(absent) == 0 {
+		return res
+	}
+	res.Rejections = slices.Clone(res.Rejections)
+	for _, rej := range absent {
+		res.RecordIds = slices.Insert(res.RecordIds, rej.RecordIndex, rej.RecordId)
+		for i := range res.Rejections {
+			if res.Rejections[i].RecordIndex >= rej.RecordIndex {
+				res.Rejections[i].RecordIndex++
+			}
+		}
+	}
+	res.Rejections = append(res.Rejections, absent...)
+	return res
 }
 
 // ts replaces a zero/negative timestamp with time.Now — matches the

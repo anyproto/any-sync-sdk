@@ -68,8 +68,8 @@ and by the dataset schema for dataset fields.
   any op whose route doesn't match the field's scope
   (`fieldScopeRules.classifyWrite`). A multi-field op sheds only the
   offending keys. The DataVersion gate parks a change that names a
-  schema state this device lacks; a `Modify` on `objects` names none, so
-  a peer without the definition drops the value.
+  definition this device lacks; a synced write of a runtime property
+  value names the property's definition (types-properties.md).
 - **Mirror side.** The mirror resolves scope before applying. A value
   under an unknown propId is skipped, not dropped: the carrier keeps it
   and the next re-mirror retries once the definition syncs.

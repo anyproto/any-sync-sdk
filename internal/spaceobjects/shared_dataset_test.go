@@ -808,7 +808,7 @@ func TestDrain_FailedStepPreservesStrictUpdateOrder(t *testing.T) {
 
 			require.NoError(t, store.Drain(ctx))
 			if tc.name == "row_by_row_after_unknown_dataset" {
-				require.NoError(t, store.Unpark(ctx, "c1"))
+				require.NoError(t, store.Unpark(ctx, "obj1", "c1"))
 			}
 			require.NoError(t, store.Drain(ctx))
 

@@ -3,6 +3,7 @@ package typetype_test
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -374,6 +375,59 @@ func TestDatasetDefs_DeleteProjectsRemovalRow(t *testing.T) {
 	assert.True(t, row.GetBool(typetype.ShortIdFieldRemoved))
 	assert.Equal(t, "head-1", string(row.GetStringBytes(typetype.ShortIdFieldDefId)))
 	assert.Equal(t, typetype.ShortIdSrcDatasets, string(row.GetStringBytes(typetype.ShortIdFieldSrc)))
+}
+
+// A change that declares one definition and deletes another records the
+// removal, whichever record comes first and whether a concurrent delete
+// of that definition applies before it or after it.
+func TestDatasetDefs_DeleteNextToACreateProjectsRemovalRow(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		deleteFirst, deletedBefore bool
+	}{
+		{name: "create first"},
+		{name: "delete first", deleteFirst: true},
+		{name: "create first, after a concurrent delete", deletedBefore: true},
+		{name: "delete first, after a concurrent delete", deleteFirst: true, deletedBefore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, db := newDefsController(t)
+			ctx := context.Background()
+			arena := &anyenc.Arena{}
+			seedPart(t, ctrl, arena)
+			require.NoError(t, ctrl.ApplyChange(ctx, defsChange("v1", "c1", "head-1", true,
+				headPayload(arena, "notes", nil))))
+			require.NoError(t, ctrl.ApplyChange(ctx, defsChange("v2", "c2", "f-due", true,
+				fieldPayload(arena, "head-1", "due", "string", nil))))
+
+			recs := []crdt.RecordChange{
+				{Id: "f-note", Upsert: true, Ops: []crdt.Op{fieldPayload(arena, "head-1", "note", "string", nil)}},
+				{Id: "f-due", Ops: []crdt.Op{{Type: crdt.OpDelete}}},
+			}
+			if tc.deleteFirst {
+				slices.Reverse(recs)
+			}
+			mixed := defsChangeMulti("v3", "c3", recs...)
+			concurrent := defsChange("v4", "c4", "f-due", false, crdt.Op{Type: crdt.OpDelete})
+			if tc.deletedBefore {
+				require.NoError(t, ctrl.ApplyChange(ctx, concurrent))
+				require.NoError(t, ctrl.ApplyChange(ctx, mixed))
+			} else {
+				require.NoError(t, ctrl.ApplyChange(ctx, mixed))
+				require.NoError(t, ctrl.ApplyChange(ctx, concurrent))
+			}
+
+			for _, changeId := range []string{"c3", "c4"} {
+				row := ctrl.Get(ctx, typetype.ShortIdsDataset, crdt.DeriveRecordId(changeId))
+				require.NotNil(t, row, changeId)
+				assert.True(t, row.GetBool(typetype.ShortIdFieldRemoved), changeId)
+			}
+			compiled, err := types.CompileDatasetDefs(ctx, db, testObjectId, nil)
+			require.NoError(t, err)
+			require.Len(t, compiled, 1)
+			assert.Subset(t, compiled[0].ShortIds, []string{crdt.DeriveRecordId("c3"), crdt.DeriveRecordId("c4")})
+		})
+	}
 }
 
 func TestCompileDatasetDefs_FoldsRecords(t *testing.T) {

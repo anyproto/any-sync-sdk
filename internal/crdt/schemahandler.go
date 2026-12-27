@@ -486,8 +486,8 @@ func (h *SchemaHandler) bumpModifyTime(ctx *ChangeCtx, sink *Sink) {
 // dataset never writes a tombstone. Author-gated deletes require the
 // record's creator stamp to match the deleting change's Creator; a
 // never-created record (no creation marker) is rejected — convergent
-// because an author's own create→delete is causally ordered, so a
-// delete racing ahead of its create is never the author's.
+// because LocalWrite stores no such delete (Controller.RejectAbsent),
+// so a delete racing ahead of its create is never the author's.
 func (h *SchemaHandler) BeforeDelete(ctx *ChangeCtx, _ *RecordChange, _ *Sink) error {
 	if h.deleteBy == schema.DeleteByNone {
 		return fmt.Errorf("%w: %w", ErrValidation, ErrDatasetUndeletable)

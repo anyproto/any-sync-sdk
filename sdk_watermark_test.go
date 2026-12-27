@@ -2,6 +2,7 @@ package anysyncsdk
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -246,4 +247,135 @@ func TestClose_WatermarkSkipsApplyGaps(t *testing.T) {
 	}
 	assert.Equal(t, w1, wmRead(t, dataDir, spaceId),
 		"Close must not snapshot a space with an apply gap")
+}
+
+// TestCatchUp_WatermarkSkipsFailedLoads checks that trees which can't load
+// for want of the read key keep the watermark below them, at Close too, and
+// that the first boot with the key restores their rows.
+func TestCatchUp_WatermarkSkipsFailedLoads(t *testing.T) {
+	dataDir := t.TempDir()
+	provider := wmProvider(t, dataDir)
+	cfg := wmConfig(t, dataDir)
+	off := false
+	cfg.P2P.Enabled = &off
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	sdk, err := Open(ctx, cfg, provider)
+	require.NoError(t, err)
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "WM"})
+	require.NoError(t, err)
+	spaceId := sp.Id()
+	for range 3 {
+		wmWrite(t, ctx, sp, 1)
+	}
+	want, err := sp.QueryObjects().Count(ctx)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, want, 3)
+	require.NoError(t, sdk.Close())
+
+	files, err := filepath.Glob(filepath.Join(dataDir, "sdk.db*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	for _, f := range files {
+		require.NoError(t, os.Remove(f))
+	}
+
+	// The space loads and its read keys are not here.
+	opened := make(chan *SDK, 1)
+	bootstrapTestHook = func(hctx context.Context) {
+		sdk := <-opened
+		_, err := sdk.spaces.StoreFor(hctx, spaceId)
+		assert.NoError(t, err)
+		h, ok := sdk.app.PickSpace(hctx, spaceId)
+		if !assert.True(t, ok) {
+			return
+		}
+		acl := h.Inner().Acl()
+		acl.Lock()
+		clear(acl.AclState().Keys())
+		acl.Unlock()
+	}
+	t.Cleanup(func() { bootstrapTestHook = nil })
+	sdk, err = Open(ctx, cfg, provider)
+	require.NoError(t, err)
+	opened <- sdk
+	<-sdk.BootstrapDone()
+	bootstrapTestHook = nil
+	assert.False(t, sdk.isCaughtUp(spaceId), "trees did not load")
+	require.NoError(t, sdk.Close())
+	assert.Zero(t, wmRead(t, dataDir, spaceId), "the watermark stays below the first tree that did not load")
+
+	// The keys are read from the stored ACL again.
+	sdk, err = Open(ctx, cfg, provider)
+	require.NoError(t, err)
+	<-sdk.BootstrapDone()
+	assert.True(t, sdk.isCaughtUp(spaceId), "every tree loaded")
+	sp, err = sdk.Spaces().Get(ctx, spaceId)
+	require.NoError(t, err)
+	got, err := sp.QueryObjects().Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	require.NoError(t, sdk.Close())
+	assert.NotZero(t, wmRead(t, dataDir, spaceId))
+}
+
+// TestCatchUp_WatermarkSkipsOpenObjectWithGap checks that an object which was
+// open before the boot pass and can't apply a stored change keeps the watermark
+// below that change.
+func TestCatchUp_WatermarkSkipsOpenObjectWithGap(t *testing.T) {
+	dataDir := t.TempDir()
+	provider := wmProvider(t, dataDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	sdk, err := Open(ctx, wmConfig(t, dataDir), provider)
+	require.NoError(t, err)
+	sp, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "WM"})
+	require.NoError(t, err)
+	spaceId := sp.Id()
+	ids := make([]string, 3)
+	for i := range ids {
+		ids[i], err = sp.Objects().Create(ctx, space.CreateObjectOpts{Type: "wm-blocks-type"})
+		require.NoError(t, err)
+	}
+	require.NoError(t, sdk.Close())
+	w1 := wmRead(t, dataDir, spaceId)
+
+	opened := make(chan *SDK, 1)
+	bootstrapTestHook = func(hctx context.Context) {
+		st, err := (<-opened).spaces.StoreFor(hctx, spaceId)
+		if !assert.NoError(t, err) {
+			return
+		}
+		for i, id := range ids {
+			obj, err := st.Get(hctx, id)
+			if !assert.NoError(t, err) {
+				return
+			}
+			if i == 1 {
+				obj.Controller().SetApplyHook(func(context.Context, *crdt.Change, []string, *crdt.ApplyResult) error {
+					return errors.New("disk")
+				})
+			}
+			_, err = obj.LocalWrite(hctx, crdt.Change{Dataset: wmDataset, Records: []crdt.RecordChange{{Id: "rec", Upsert: true}}})
+			assert.Equal(t, i == 1, err != nil, "write %d: %v", i, err)
+		}
+	}
+	t.Cleanup(func() { bootstrapTestHook = nil })
+	sdk, err = Open(ctx, wmConfig(t, dataDir), provider)
+	require.NoError(t, err)
+	opened <- sdk
+	<-sdk.BootstrapDone()
+	bootstrapTestHook = nil
+	assert.False(t, sdk.isCaughtUp(spaceId))
+	require.NoError(t, sdk.Close())
+	assert.Equal(t, w1+1, wmRead(t, dataDir, spaceId), "only the write before the failed one is passed")
+
+	sdk, err = Open(ctx, wmConfig(t, dataDir), provider)
+	require.NoError(t, err)
+	<-sdk.BootstrapDone()
+	assert.True(t, sdk.isCaughtUp(spaceId))
+	require.NoError(t, sdk.Close())
+	assert.Equal(t, w1+3, wmRead(t, dataDir, spaceId))
 }

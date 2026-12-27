@@ -122,6 +122,41 @@ func TestOnApplyLazy_SkipsUnmatchedScopesAndFencesConcurrentSubscribe(t *testing
 	assert.False(t, eng.MayMatch("chat", "obj1"))
 }
 
+// The post value decides a record's ops even when the apply captured a row.
+func TestBuildAppliedEvent_PostValueOverridesCapturedRow(t *testing.T) {
+	arena := newArena()
+	captured := makeRow(arena, "r1", 1, map[string]any{"title": "captured"}).d
+	current := makeRow(arena, "r1", 1, map[string]any{"title": "current"}).d
+	records := []crdt.AppliedRecord{
+		{Id: "r1", Wrote: true, PostDoc: captured, LandedOps: []crdt.LandedOp{{Type: crdt.OpSet, Path: []string{"title"}}}},
+		{Id: "r2", Wrote: true, PostDoc: captured, LandedOps: []crdt.LandedOp{{Type: crdt.OpSet, Path: []string{"title"}}}},
+		{Id: "r3", Wrote: true, PostDoc: captured, LandedOps: []crdt.LandedOp{{Type: crdt.OpSet, Path: []string{"title"}}}},
+	}
+	ch := &crdt.Change{SpaceId: "test", ObjectId: "obj1", Dataset: "chat", VersionId: "v2"}
+
+	ev := BuildAppliedEvent(ch, records, func(i int) (*anyenc.Value, error) {
+		switch i {
+		case 0:
+			return current, nil
+		case 1:
+			return nil, errors.New("read failed")
+		default:
+			return nil, nil
+		}
+	})
+	require.Len(t, ev.Records, 3)
+	require.Len(t, ev.Records[0].Ops, 1)
+	assert.Equal(t, "current", string(ev.Records[0].Ops[0].Payload.GetStringBytes()))
+	assert.True(t, ev.Records[1].Unreadable)
+	assert.Empty(t, ev.Records[1].Ops)
+	require.Len(t, ev.Records[2].Ops, 1)
+	assert.Equal(t, crdt.OpUnset, ev.Records[2].Ops[0].Type, "a row that is gone projects no value")
+
+	ev = BuildAppliedEvent(ch, records[:1], nil)
+	require.Len(t, ev.Records[0].Ops, 1)
+	assert.Equal(t, "captured", string(ev.Records[0].Ops[0].Payload.GetStringBytes()), "no post value: the captured row")
+}
+
 func TestBuildAppliedEvent_ProjectsOnlyLandedAndSkipsStickyTombstoneLookup(t *testing.T) {
 	ctx := t.Context()
 	ctrl := newTestSubController(t)
@@ -176,13 +211,12 @@ func TestBuildAppliedEvent_ProjectsOnlyLandedAndSkipsStickyTombstoneLookup(t *te
 	res, err := ctrl.ApplyChangeWithResult(ctx, ch)
 	require.NoError(t, err)
 
-	lookupCalls := 0
+	var lookups []int
 	ev := BuildAppliedEvent(&ch, res.Records, func(i int) (*anyenc.Value, error) {
-		lookupCalls++
-		t.Fatalf("unexpected fallback lookup for record index %d", i)
-		return nil, nil
+		lookups = append(lookups, i)
+		return res.Records[i].PostDoc, nil
 	})
-	assert.Equal(t, 0, lookupCalls)
+	assert.Equal(t, []int{0, 2}, lookups, "the sticky tombstone is not looked up")
 	require.Len(t, ev.Records, 3)
 
 	// r1: multi-field $set contains ONLY "title", NOT gated-out "meta.keep".

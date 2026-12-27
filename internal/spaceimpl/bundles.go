@@ -1126,7 +1126,6 @@ func (b *bundlesAPI) stampRoot(ctx context.Context, rootId string, req space.Ens
 	// Seeded values, on install only, sorted so the change is the same
 	// on every installer of a derived root. Their own op: independent
 	// failure domain from the name and the membership.
-	seeded := false
 	if !adopt && !named && len(req.RootProperties) > 0 {
 		seeds := arena.NewObject()
 		seedKeys := 0
@@ -1143,38 +1142,27 @@ func (b *bundlesAPI) stampRoot(ctx context.Context, rootId string, req space.Ens
 		}
 		if seedKeys > 0 {
 			ops = append(ops, crdt.Op{Type: crdt.OpSet, Payload: seeds})
-			seeded = true
 		}
 	}
 	if len(ops) == 0 {
 		return nil
 	}
 
-	// The DataVersion pins the owners' schema state only when seeded
-	// values ride along, as a create with initial values would;
-	// membership and metadata alone stamp no constraint, so a peer
-	// behind on the definitions applies them rather than parking the
-	// root typeless.
-	dataVersion := ""
-	if seeded {
-		owners := make([]string, 0, 1+len(want.Collections))
-		if want.Type != "" {
-			owners = append(owners, want.Type)
-		}
-		owners = append(owners, want.Collections...)
-		if dataVersion, err = dataVersionForOwners(ctx, b.parent.store.Registry(), owners); err != nil {
-			return err
-		}
-	}
-	res, err := b.parent.localWriteRetry(ctx, obj, rootId, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: dataVersion,
+	change := crdt.Change{
+		Dataset: properties.Dataset,
 		Records: []crdt.RecordChange{{
 			Id:     rootId,
 			Upsert: true,
 			Ops:    ops,
 		}},
-	})
+	}
+	// Only seeded values name definitions: membership and metadata are
+	// written under static owners, so a peer behind on the definitions
+	// applies them rather than parking the root typeless.
+	if change.DataVersion, err = b.parent.store.DataVersionForChange(ctx, &change); err != nil {
+		return err
+	}
+	res, err := b.parent.localWriteRetry(ctx, obj, rootId, change)
 	if err != nil {
 		return wrapSlotErr(err)
 	}

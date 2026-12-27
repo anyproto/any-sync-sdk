@@ -212,7 +212,10 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   catch-up or when created or derived in this session; joins and accepts
   don't qualify. A space with trees committed to storage but never
   materialized (the treesyncer's parked set) is skipped, since the boot replay
-  is their only recovery. The watermark never moves backwards
+  is their only recovery. A tree the boot pass can't load or fully apply, such as
+  one whose read key is not here yet, keeps the watermark below its
+  `LastAddSeq` and the space out of the close snapshot, so the next boot offers
+  the tree again. The watermark never moves backwards
   (`persistWatermarkIfAhead`).
 - **Change index.** `Space.Changes()` (`ChangeIndexAPI`) serves consumer-side
   incremental indexers (full-text, vector search): `ChangedSince(since,
@@ -261,7 +264,8 @@ so it stays bounded by the record's live version count. Rules: spec §3.6.
   older `VersionId`s on untouched paths. Instead: (1) correlate optimistic
   writes via `TraceIds` (or `ChangeId` on synced writes), while still applying
   window side effects; (2) compare `ApplySeq` against snapshot/refill watermarks
-  only when `StoreEpoch` matches (resubscribing if `StoreEpoch` changes); and
+  only when `StoreEpoch` matches (resubscribing if `StoreEpoch` changes), and
+  apply every delivered event whatever its `ApplySeq`; and
   (3) rebase optimistic field state per path against `record._ver`. See spec
   §13.6 for the five non-standard event cases.
 - **Ordering.** Events follow apply order; cross-object order is not

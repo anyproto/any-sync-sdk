@@ -61,7 +61,7 @@ func (s *Store) rewindInTx(ctx context.Context, objectId string, d definitionReb
 		}
 		rw.Unpark = func(txCtx context.Context) ([]string, error) {
 			if !baseline {
-				return nil, unparkObjectInColl(txCtx, detColl, objectId)
+				return nil, s.unparkObjectInColl(txCtx, detColl, objectId)
 			}
 			return s.unparkForBaseline(txCtx, detColl, objectId)
 		}

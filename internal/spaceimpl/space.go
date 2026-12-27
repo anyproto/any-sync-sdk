@@ -374,15 +374,19 @@ func (s *spaceImpl) localWriteRetry(ctx context.Context, obj *object.Object, obj
 }
 
 // localWriteRetryIf is localWriteRetry with an optional precondition
-// (ModifyBatch.IfUnchangedSince).
+// (ModifyBatch.IfUnchangedSince). The retry stamps the change again, by
+// the definitions the reloaded object writes by and without the extra
+// owners of a create.
 func (s *spaceImpl) localWriteRetryIf(ctx context.Context, obj *object.Object, objectId string, ch crdt.Change, ifUnchangedSince *uint64) (object.WriteResult, error) {
 	res, err := obj.LocalWriteIf(ctx, ch, ifUnchangedSince)
 	if !errors.Is(err, object.ErrClosed) {
 		return res, wrapSlotErr(err)
 	}
-	obj, gerr := s.store.Get(ctx, objectId)
-	if gerr != nil {
-		return object.WriteResult{}, gerr
+	if obj, err = s.store.GetCurrent(ctx, objectId, ch.Dataset); err != nil {
+		return object.WriteResult{}, err
+	}
+	if ch.DataVersion, err = s.store.DataVersionForChange(ctx, &ch); err != nil {
+		return object.WriteResult{}, err
 	}
 	res, err = obj.LocalWriteIf(ctx, ch, ifUnchangedSince)
 	return res, wrapSlotErr(err)
@@ -394,7 +398,7 @@ func (s *spaceImpl) localSetRetry(ctx context.Context, obj *object.Object, objec
 	if !errors.Is(err, object.ErrClosed) {
 		return res, err
 	}
-	obj, gerr := s.store.Get(ctx, objectId)
+	obj, gerr := s.store.GetCurrent(ctx, objectId, ch.Dataset)
 	if gerr != nil {
 		return object.WriteResult{}, gerr
 	}
@@ -430,22 +434,26 @@ func (s *spaceImpl) Modify(ctx context.Context, batch space.ModifyBatch) (space.
 	default:
 		return space.ModifyResult{}, fmt.Errorf("spaceimpl: Modify: scope %s is not writable via Modify (synced and local only)", batch.Scope)
 	}
-	dataVersion, err := s.store.DataVersionFor(ctx, batch.Dataset)
-	if err != nil {
-		return space.ModifyResult{}, err
+	if !s.store.DatasetRegistered(batch.Dataset) {
+		return space.ModifyResult{}, fmt.Errorf("%w: %q", spaceobjects.ErrUnknownDataset, batch.Dataset)
 	}
 	if err := s.checkDatasetMembership(ctx, batch.ObjectId, batch.Dataset); err != nil {
 		return space.ModifyResult{}, err
 	}
 
 	s.store.EnsureDatasetRegistered(ctx, batch.ObjectId, batch.Dataset)
-	obj, err := s.store.Get(ctx, batch.ObjectId)
+	obj, err := s.store.GetCurrent(ctx, batch.ObjectId, batch.Dataset)
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
 
-	change, err := buildChange(batch, dataVersion)
+	change, err := buildChange(batch)
 	if err != nil {
+		return space.ModifyResult{}, err
+	}
+	// Stamped once the object is loaded: the DataVersion names every
+	// definition the object writes by.
+	if change.DataVersion, err = s.store.DataVersionForChange(ctx, &change); err != nil {
 		return space.ModifyResult{}, err
 	}
 	if err := s.changeRecordIds(batch.ObjectId, batch.Dataset, change.Records); err != nil {
@@ -499,21 +507,21 @@ func (s *spaceImpl) modifyLocal(ctx context.Context, batch space.ModifyBatch) (s
 			return space.ModifyResult{}, fmt.Errorf("spaceimpl: Modify: record %d: local-scope writes cannot create records (Upsert unsupported)", i)
 		}
 	}
-	dataVersion, err := s.store.DataVersionFor(ctx, batch.Dataset)
-	if err != nil {
-		return space.ModifyResult{}, err
+	// A local change reaches no peer and carries no DataVersion.
+	if !s.store.DatasetRegistered(batch.Dataset) {
+		return space.ModifyResult{}, fmt.Errorf("%w: %q", spaceobjects.ErrUnknownDataset, batch.Dataset)
 	}
 	if err := s.checkDatasetMembership(ctx, batch.ObjectId, batch.Dataset); err != nil {
 		return space.ModifyResult{}, err
 	}
 
 	s.store.EnsureDatasetRegistered(ctx, batch.ObjectId, batch.Dataset)
-	obj, err := s.store.Get(ctx, batch.ObjectId)
+	obj, err := s.store.GetCurrent(ctx, batch.ObjectId, batch.Dataset)
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
 
-	change, err := buildChange(batch, dataVersion)
+	change, err := buildChange(batch)
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
@@ -567,12 +575,15 @@ func (s *spaceImpl) ModifyMany(ctx context.Context, batches []space.ModifyBatch)
 		}
 	}
 
+	// The batches are validated on one object, loaded current for each
+	// batch's dataset.
+	var obj *object.Object
+	var err error
 	for i := range batches {
 		s.store.EnsureDatasetRegistered(ctx, objectId, batches[i].Dataset)
-	}
-	obj, err := s.store.Get(ctx, objectId)
-	if err != nil {
-		return nil, err
+		if obj, err = s.store.GetCurrent(ctx, objectId, batches[i].Dataset); err != nil {
+			return nil, err
+		}
 	}
 
 	// Pre-validation pass: build all crdt.Changes and run
@@ -585,12 +596,11 @@ func (s *spaceImpl) ModifyMany(ctx context.Context, batches []space.ModifyBatch)
 			validationErrs = append(validationErrs, fmt.Errorf("batch %d: %w", i, err))
 			continue
 		}
-		dataVersion, err := s.store.DataVersionFor(ctx, b.Dataset)
-		if err != nil {
-			validationErrs = append(validationErrs, fmt.Errorf("batch %d: %w", i, err))
+		if !s.store.DatasetRegistered(b.Dataset) {
+			validationErrs = append(validationErrs, fmt.Errorf("batch %d: %w: %q", i, spaceobjects.ErrUnknownDataset, b.Dataset))
 			continue
 		}
-		ch, err := buildChange(b, dataVersion)
+		ch, err := buildChange(b)
 		if err != nil {
 			validationErrs = append(validationErrs, fmt.Errorf("batch %d: build: %w", i, err))
 			continue
@@ -613,10 +623,17 @@ func (s *spaceImpl) ModifyMany(ctx context.Context, batches []space.ModifyBatch)
 		return nil, errors.Join(validationErrs...)
 	}
 
-	// All valid — apply each. Per-op rejections at apply time
-	// still surface in each ModifyResult.Rejections.
+	// All valid — apply each, as Modify writes one change: on an object
+	// current for its dataset, stamped after that. Per-op rejections at
+	// apply time still surface in each ModifyResult.Rejections.
 	out := make([]space.ModifyResult, 0, len(changes))
 	for i := range changes {
+		if obj, err = s.store.GetCurrent(ctx, objectId, changes[i].Dataset); err != nil {
+			return nil, fmt.Errorf("spaceimpl: ModifyMany: batch %d write: %w", i, err)
+		}
+		if changes[i].DataVersion, err = s.store.DataVersionForChange(ctx, &changes[i]); err != nil {
+			return nil, fmt.Errorf("spaceimpl: ModifyMany: batch %d write: %w", i, err)
+		}
 		res, err := s.localWriteRetry(ctx, obj, objectId, changes[i])
 		if err != nil {
 			return nil, fmt.Errorf("spaceimpl: ModifyMany: batch %d write: %w", i, err)
@@ -635,12 +652,11 @@ func (s *spaceImpl) Delete(ctx context.Context, batch space.DeleteBatch) (space.
 	if err := checkPublicDataset(batch.Dataset); err != nil {
 		return space.ModifyResult{}, err
 	}
-	dataVersion, err := s.store.DataVersionFor(ctx, batch.Dataset)
-	if err != nil {
-		return space.ModifyResult{}, err
+	if !s.store.DatasetRegistered(batch.Dataset) {
+		return space.ModifyResult{}, fmt.Errorf("%w: %q", spaceobjects.ErrUnknownDataset, batch.Dataset)
 	}
 	s.store.EnsureDatasetRegistered(ctx, batch.ObjectId, batch.Dataset)
-	obj, err := s.store.Get(ctx, batch.ObjectId)
+	obj, err := s.store.GetCurrent(ctx, batch.ObjectId, batch.Dataset)
 	if err != nil {
 		return space.ModifyResult{}, err
 	}
@@ -656,10 +672,12 @@ func (s *spaceImpl) Delete(ctx context.Context, batch space.DeleteBatch) (space.
 		return space.ModifyResult{}, err
 	}
 	change := crdt.Change{
-		Dataset:     batch.Dataset,
-		DataVersion: dataVersion,
-		TraceIds:    batch.TraceIds,
-		Records:     records,
+		Dataset:  batch.Dataset,
+		TraceIds: batch.TraceIds,
+		Records:  records,
+	}
+	if change.DataVersion, err = s.store.DataVersionForChange(ctx, &change); err != nil {
+		return space.ModifyResult{}, err
 	}
 	res, err := s.localWriteRetry(ctx, obj, batch.ObjectId, change)
 	if err != nil {
@@ -694,7 +712,7 @@ func (s *spaceImpl) changeRecordIds(objectId, dataset string, records []crdt.Rec
 // crdt.Change representation. Op payloads (caller-supplied `any`)
 // land on a fresh anyenc arena owned by the change — the encoder
 // runs inside LocalWrite before the arena goes out of scope.
-func buildChange(batch space.ModifyBatch, dataVersion string) (crdt.Change, error) {
+func buildChange(batch space.ModifyBatch) (crdt.Change, error) {
 	arena := &anyenc.Arena{}
 	records := make([]crdt.RecordChange, len(batch.Records))
 	for i := range batch.Records {
@@ -705,10 +723,9 @@ func buildChange(batch space.ModifyBatch, dataVersion string) (crdt.Change, erro
 		records[i] = rec
 	}
 	return crdt.Change{
-		Dataset:     batch.Dataset,
-		DataVersion: dataVersion,
-		TraceIds:    batch.TraceIds,
-		Records:     records,
+		Dataset:  batch.Dataset,
+		TraceIds: batch.TraceIds,
+		Records:  records,
 	}, nil
 }
 

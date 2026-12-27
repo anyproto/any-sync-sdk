@@ -62,7 +62,7 @@ func TestPartRecords_CanonicalKeyAndMarker(t *testing.T) {
 	draft := space.PartDraft{Key: "body", Datasets: []space.DatasetDraft{
 		{Module: "editor"},
 		{Module: "editor", Key: "summary"},
-		{Key: "segments"},
+		{Key: "segments", Fields: []space.DatasetFieldDraft{{Key: "text", Kind: space.PropertyKindString}}},
 	}}
 	wantColl := []string{"editor_blocks", "type_summary", "type_segments"}
 	for i := range draft.Datasets {
@@ -98,7 +98,8 @@ func TestPartRecords_CanonicalKeyAndMarker(t *testing.T) {
 // module dataset cannot be shared.
 func TestPartRecords_SharedMarker(t *testing.T) {
 	modules := types.NewModules(types.ModuleInfo{Name: "editor", Canonical: "editor_blocks"})
-	shared := space.DatasetDraft{Key: "samples", Shared: true}
+	fields := []space.DatasetFieldDraft{{Key: "text", Kind: space.PropertyKindString}}
+	shared := space.DatasetDraft{Key: "samples", Shared: true, Fields: fields}
 	coll, err := normalizeDatasetDraft(modules, "type", &shared)
 	require.NoError(t, err)
 	assert.Equal(t, "type_samples", coll)
@@ -107,7 +108,7 @@ func TestPartRecords_SharedMarker(t *testing.T) {
 	assert.True(t, recs[0].Ops[0].Payload.GetBool(typetype.DefFieldPerSpace))
 	assert.Nil(t, recs[0].Ops[0].Payload.Get(typetype.DefFieldCanonical), "a shared dataset is not the canonical one")
 
-	plain := space.DatasetDraft{Key: "segments"}
+	plain := space.DatasetDraft{Key: "segments", Fields: fields}
 	_, err = normalizeDatasetDraft(modules, "type", &plain)
 	require.NoError(t, err)
 	_, recs, err = defIds{}.datasetRecords(&anyenc.Arena{}, modules, partRef{id: "part"}, &plain)

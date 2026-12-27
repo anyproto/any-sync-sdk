@@ -29,15 +29,20 @@ func TestValidateDatasetDecl_OK(t *testing.T) {
 	require.NoError(t, ValidateDatasetDecl(ds))
 
 	// A single-key mapping and a title-only mapping (nil Text) pass too.
-	require.NoError(t, ValidateDatasetDecl(Dataset{Search: &SearchFields{Text: []string{"body"}}}))
-	require.NoError(t, ValidateDatasetDecl(Dataset{Search: &SearchFields{Title: "title"}}))
+	fields := []Field{{Id: "a"}}
+	require.NoError(t, ValidateDatasetDecl(Dataset{Fields: fields, Search: &SearchFields{Text: []string{"body"}}}))
+	require.NoError(t, ValidateDatasetDecl(Dataset{Fields: fields, Search: &SearchFields{Title: "title"}}))
+
+	require.NoError(t, ValidateDatasetDecl(Dataset{Dynamic: true}), "a dynamic dataset needs no field")
 }
 
 func TestValidateDatasetDecl_Rejections(t *testing.T) {
+	fields := []Field{{Id: "a"}}
 	cases := []struct {
 		name string
 		ds   Dataset
 	}{
+		{"no fields", Dataset{}},
 		{"empty field id", Dataset{Fields: []Field{{Id: ""}}}},
 		{"dotted field id", Dataset{Fields: []Field{{Id: "a.b"}}}},
 		{"duplicate field id", Dataset{Fields: []Field{{Id: "a"}, {Id: "a"}}}},
@@ -48,12 +53,12 @@ func TestValidateDatasetDecl_Rejections(t *testing.T) {
 		{"required local field", Dataset{Fields: []Field{{Id: "c", Required: true, Scope: ScopeLocal}}}},
 		{"author-mutable without creator stamp", Dataset{Fields: []Field{{Id: "b", MutableBy: MutableByAuthor}}}},
 		{"deleteBy author without creator stamp", Dataset{Fields: []Field{{Id: "b"}}, DeleteBy: DeleteByAuthor}},
-		{"id constraints under auto rule", Dataset{IdPattern: "x+"}},
-		{"bad id pattern", Dataset{IdRule: IdUser, IdPattern: "("}},
-		{"negative id max length", Dataset{IdRule: IdUser, IdMaxLen: -1}},
-		{"empty search text array", Dataset{Search: &SearchFields{Title: "t", Text: []string{}}}},
-		{"empty search text key", Dataset{Search: &SearchFields{Text: []string{"body", ""}}}},
-		{"duplicate search text key", Dataset{Search: &SearchFields{Text: []string{"body", "body"}}}},
+		{"id constraints under auto rule", Dataset{Fields: fields, IdPattern: "x+"}},
+		{"bad id pattern", Dataset{Fields: fields, IdRule: IdUser, IdPattern: "("}},
+		{"negative id max length", Dataset{Fields: fields, IdRule: IdUser, IdMaxLen: -1}},
+		{"empty search text array", Dataset{Fields: fields, Search: &SearchFields{Title: "t", Text: []string{}}}},
+		{"empty search text key", Dataset{Fields: fields, Search: &SearchFields{Text: []string{"body", ""}}}},
+		{"duplicate search text key", Dataset{Fields: fields, Search: &SearchFields{Text: []string{"body", "body"}}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

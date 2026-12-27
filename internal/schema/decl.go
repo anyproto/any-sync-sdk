@@ -12,10 +12,12 @@ var ErrDecl = errors.New("schema: invalid dataset declaration")
 
 // ValidateDatasetDecl checks a dataset declaration's well-formedness.
 // Shared by the generic schema handler's constructor, external-type
-// catalog validation, and the runtime dataset-def write preflight, so a
-// declaration rejected here can neither register nor sync.
+// catalog validation, the runtime dataset-def write preflight and the
+// catalog compile, so a declaration rejected here never registers. One
+// that a merge of two devices' changes produces syncs all the same.
 //
 // Rules:
+//   - a dataset declares at least one field or is Dynamic;
 //   - field ids are non-empty, unique, and dot-free;
 //   - Stamp forces ScopeDerived (zero scope is normalized by the
 //     handler; an explicit conflicting scope is rejected);
@@ -32,6 +34,10 @@ var ErrDecl = errors.New("schema: invalid dataset declaration")
 //     key, with no empty or duplicate keys (mapped keys are NOT
 //     required to be declared fields — the annotation stays opaque).
 func ValidateDatasetDecl(ds Dataset) error {
+	// Registering such a dataset fails the controller of every object in the space.
+	if len(ds.Fields) == 0 && !ds.Dynamic {
+		return fmt.Errorf("%w: a dataset declares at least one field or is dynamic", ErrDecl)
+	}
 	seen := make(map[string]struct{}, len(ds.Fields))
 	stamps := make(map[Stamp]string, 3)
 	var hasCreatorStamp, hasAuthorMutable bool

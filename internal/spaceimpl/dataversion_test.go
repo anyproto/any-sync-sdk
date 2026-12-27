@@ -1559,6 +1559,71 @@ func TestDataVersion_FieldsOfOneDeliveryReachARecordThatWaited(t *testing.T) {
 	}
 }
 
+// Two devices each remove another one of a dataset's last two fields. The
+// merge leaves it invalid on both, and an edit written before the removals
+// waits on the device it reaches after them until its field is declared again.
+func TestDataVersion_ConcurrentRemovalsOfTheLastFields(t *testing.T) {
+	devs := dvDevices(t, "a", "b")
+	a, b := devs[0], devs[1]
+	ctx := a.ctx
+	text := space.DatasetFieldDraft{Key: "text", Kind: space.PropertyKindString, MutableBy: space.MutableByAnyone}
+	typ, ds, headId := logType(t, a, text, space.DatasetFieldDraft{Key: "title", Kind: space.PropertyKindString})
+	obj, err := a.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+	require.NoError(t, err)
+	write := func(d *dvDevice, id, value string) {
+		t.Helper()
+		res, err := d.sp.Modify(ctx, space.ModifyBatch{ObjectId: obj, Dataset: ds, Records: []space.RecordModify{{
+			Id: id, Upsert: true, Ops: []space.Op{{Type: space.OpSet, Path: "text", Value: value}},
+		}}})
+		require.NoError(t, err)
+		require.Empty(t, res.Rejections)
+	}
+	remove := func(d *dvDevice, key string) {
+		t.Helper()
+		defs, err := d.sp.Types().Datasets(ctx, typ)
+		require.NoError(t, err)
+		i := slices.IndexFunc(defs[0].Fields, func(f space.DatasetFieldDef) bool { return f.Key == key })
+		require.GreaterOrEqual(t, i, 0)
+		require.NoError(t, d.sp.Types().RemoveDatasetField(ctx, typ, defs[0].Fields[i].Id))
+	}
+	write(a, "r1", "old")
+	b.pull(a, typ)
+	b.pull(a, obj)
+	require.Equal(t, []string{"old"}, b.record(obj, ds, "r1", "text"))
+
+	write(a, "r1", "new")
+	remove(a, "title")
+	remove(b, "text")
+	a.pull(b, typ)
+	b.pull(a, typ)
+	b.pull(a, obj)
+	b.settle(a, typ, obj)
+	for _, d := range devs {
+		defs, err := d.sp.Types().Datasets(ctx, typ)
+		require.NoError(t, err)
+		require.Len(t, defs, 1)
+		assert.True(t, defs[0].Invalid)
+		_, err = d.sp.Objects().Create(ctx, space.CreateObjectOpts{Type: typ})
+		require.NoError(t, err)
+	}
+	rows := b.parkedRows(obj)
+	require.Len(t, rows, 1)
+	assert.Empty(t, rows[0].Pending, "it waits for the dataset, not for a definition")
+
+	_, err = a.sp.Types().AddDatasetField(ctx, typ, headId, text)
+	require.NoError(t, err)
+	b.pull(a, typ)
+	b.settle(a, typ, obj)
+	assert.Empty(t, b.parkedRows(obj))
+	for _, d := range devs {
+		assert.Equal(t, []string{"new"}, d.record(obj, ds, "r1", "text"))
+	}
+	write(b, "r2", "after")
+	a.pull(b, obj)
+	a.settle(b, typ, obj)
+	assert.Equal(t, []string{"after"}, a.record(obj, ds, "r2", "text"))
+}
+
 // A stamped field lands and the object is evicted while a call writes
 // its third batch. That batch is written on the reloaded object and
 // stamped again; the fourth, written on that object too, names the

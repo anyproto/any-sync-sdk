@@ -198,9 +198,12 @@ Per dataset:
 | `Shared` | every object's records in one collection per space (§ Shared datasets); pinned |
 | `Search` | `{title, text}` field mapping plus an optional `scope` slug (which index scope the entries land under), surfaced as `x-search` for external indexers; SDK-opaque. `text` names one or more field keys, which the indexer joins into one body; on the wire a single key is a bare string, several are an array (a single-element array marshals as the string) |
 
-Declaration well-formedness (`schema.ValidateDatasetDecl`, shared by
-every entry path so a bad declaration can neither register nor sync):
-stamps force derived scope; at most one field per stamp kind;
+Declaration well-formedness (`schema.ValidateDatasetDecl`). `sdk.Open`,
+the `Types()` writes and a bundle install refuse a bad declaration. Two
+devices can still produce one by a merge: it syncs, compiles invalid and
+is not registered (§ Compile). The rules: a dataset declares at least one
+field or is `Dynamic`; stamps force derived scope; at most one field per
+stamp kind;
 `Required` excludes `Stamp` and requires synced scope; any
 `MutableBy: author` field or `DeleteBy: author` requires a
 `Stamp: creator` field (the authorship fact must live ON the record so
@@ -413,7 +416,8 @@ predate is enforced on this device's writes only:
   exist only from `AddPart` / `AddDataset`.
 - **`RemoveDatasetField` re-validates the remaining declaration** and
   refuses removals that would invalidate it (e.g. the creator stamp of
-  an author-gated dataset). Already-invalid definitions stay removable.
+  an author-gated dataset, or the last field of a dataset that is not
+  `Dynamic`). Already-invalid definitions stay removable.
   A field a valid declared index names is refused until the index is
   removed.
 - **A field not declared with its dataset is additive** — added by

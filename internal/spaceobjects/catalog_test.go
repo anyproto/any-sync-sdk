@@ -818,6 +818,56 @@ func TestGate_ParksUnknownDatasetChange(t *testing.T) {
 	assert.False(t, verdict.Park)
 }
 
+// The fields of a dataset arrive after its head. Meanwhile its records park
+// and every other object loads; a record lands once the field it writes is
+// declared.
+func TestCatalog_RecordsWaitForTheFieldsOfTheirDataset(t *testing.T) {
+	notes := types.CollectionName(ucTypeId, "notes")
+	for name, restart := range map[string]bool{"no restart": false, "restart": true} {
+		t.Run(name, func(t *testing.T) {
+			d := newUCDev(t, "d", nil)
+			a := &anyenc.Arena{}
+			create := func(obj string, seq int64) ucStep {
+				return defRebuildStep(obj, "create", seq, ucRow(obj, "", true, crdt.Op{Type: crdt.OpSet,
+					Payload: ucMulti(a, anytype.TypeId+"."+anytype.FieldType, a.NewString(ucTypeId))}))
+			}
+			field := datasetDefStep("field-text", 40, "def", "field", "key", "text", "dataset", "head-notes", "kind", "string")
+			d.deliver(defRebuildStep(ucTypeId, "type", 1, ucTypeRow(ucTypeId)))
+			d.deliver(datasetDefStep("part-notes", 20, "def", "part", "key", "notes"))
+			d.deliver(datasetDefStep("head-notes", 21, "def", "dataset", "key", "notes", "part", "part-notes",
+				"module", types.RecordsModule, "idRule", "user"))
+			d.deliver(create(ucObjs[0], 30))
+			d.deliver(defRebuildStep(ucObjs[0], "record", 31, crdt.Change{
+				Dataset: notes, DataVersion: ucPair(ucTypeId, field.ch.ChangeId),
+				Records: []crdt.RecordChange{{Id: "r1", Upsert: true,
+					Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"text"}, Payload: a.NewString("kept")}}}},
+			}))
+			if restart {
+				d.restart()
+			}
+			require.True(t, d.st.catalogHasType(ucTypeId))
+			d.deliver(create(ucObjs[1], 32))
+			d.drain()
+			require.Len(t, countDetached(t, d.ctx, d.st), 1)
+			defs, err := d.st.DatasetDefs(d.ctx, ucTypeId)
+			require.NoError(t, err)
+			require.Len(t, defs, 1)
+			assert.True(t, defs[0].Invalid)
+			assert.False(t, d.st.DatasetRegistered(notes))
+
+			d.deliver(field)
+			d.drain()
+			require.Empty(t, countDetached(t, d.ctx, d.st))
+			obj, err := d.st.GetCurrent(d.ctx, ucObjs[0], notes)
+			require.NoError(t, err)
+			rec := obj.Controller().Get(d.ctx, notes, "r1")
+			require.NotNil(t, rec)
+			assert.Equal(t, "kept", rec.GetString("text"))
+			assert.Empty(t, d.rejKeys(ucObjs[0]))
+		})
+	}
+}
+
 // blocksHandler is a stateless module handler whose identity the tests
 // can recognise on a registration.
 type blocksHandler struct {

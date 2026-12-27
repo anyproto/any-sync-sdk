@@ -227,7 +227,8 @@ type TombstoneAbsorber interface {
 // once per applied synced change on any OTHER dataset of the same
 // object — inside the apply tx, after the change's records ran, and
 // whenever at least one record created, deleted, or had an op accepted
-// by BeforeModify (a fully rejected change stamps nothing). Ops queued
+// by BeforeModify (a fully rejected change stamps nothing). A well-formed
+// write to a tombstone stamps too, without asking the handler. Ops queued
 // on sink via Derive/DeriveOnce are applied to the object's row in the
 // stamper's dataset with the triggering change's VersionId, so the row
 // carries the "object changed" marks (modifiedAt / modifiedBy) that

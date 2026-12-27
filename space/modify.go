@@ -242,7 +242,7 @@ type OpRejection struct {
 // ErrRecordDeleted is the ReasonErr (match with errors.Is) of the
 // whole-record rejection emitted when a modify or upsert lands on a
 // tombstoned record. Record deletion is sticky (CRDT delete-wins):
-// the write is absorbed, nothing is stored, and the id can never be
+// the write is absorbed, the record stays deleted, and the id can never be
 // reused — without this rejection the absorbed write would be
 // indistinguishable from a successful create. Deleting an
 // already-deleted record stays silent (idempotent).

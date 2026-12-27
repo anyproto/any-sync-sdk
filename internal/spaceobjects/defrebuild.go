@@ -65,6 +65,9 @@ func (s *Store) rewindInTx(ctx context.Context, objectId string, d definitionReb
 			}
 			return s.unparkForBaseline(txCtx, detColl, objectId)
 		}
+	} else {
+		// An entry with no stored row is of a park that did not commit.
+		s.parkedAhead.removed(objectId)
 	}
 	if d.listed && !s.definitionRebuilding(objectId) {
 		metaColl, merr := s.metaCollection(ctx)
@@ -125,6 +128,10 @@ func (s *Store) freezeDefinition(ctx context.Context, objectId string) error {
 	parts, err := types.CompileTypeParts(ctx, s.db, objectId, s.moduleInfos)
 	if err != nil {
 		return err
+	}
+	// The catalog entry the freeze keeps matches the definitions the registry captures.
+	if !s.refreshType(ctx, objectId) {
+		return fmt.Errorf("spaceobjects: catalog refresh of %s failed", objectId)
 	}
 	if err = s.reg.Freeze(ctx, objectId); err != nil {
 		return err

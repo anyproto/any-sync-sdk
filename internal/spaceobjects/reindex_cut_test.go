@@ -12,6 +12,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/query"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -82,20 +83,35 @@ func (f *defRebuild) deliverCounter() ucStep {
 	return def
 }
 
-// crossFreeze starts the type's rebuild at the first collection open that at
-// accepts and lets that open go on once the type is wiped. finish ends the
-// rebuild.
-func (f *defRebuild) crossFreeze(p *wipeProbeDB, at func(name string) bool) (crossed *atomic.Bool, finish func()) {
-	d := f.d
+// rebuildToWipe returns start, which runs rebuild until the type's
+// collections are wiped, and finish, which lets it end.
+func (f *defRebuild) rebuildToWipe(p *wipeProbeDB, rebuild func() error) (start, finish func()) {
 	wiped, release, typeDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-	var paused, finished atomic.Bool
-	crossed = &atomic.Bool{}
+	var paused, started, finished atomic.Bool
+	// The type's replay starts once its collections are wiped.
+	p.onWrite(func() {
+		if cpCalledFrom("ColdRestore") && paused.CompareAndSwap(false, true) {
+			close(wiped)
+			<-release
+		}
+	})
+	start = func() {
+		if !started.CompareAndSwap(false, true) {
+			return
+		}
+		go func() { typeDone <- rebuild() }()
+		select {
+		case <-wiped:
+		case <-time.After(10 * time.Second):
+			assert.Fail(f.t, "the type was not wiped")
+		}
+	}
 	finish = func() {
 		if !finished.CompareAndSwap(false, true) {
 			return
 		}
 		close(release)
-		if !crossed.Load() {
+		if !started.Load() {
 			return
 		}
 		select {
@@ -106,22 +122,16 @@ func (f *defRebuild) crossFreeze(p *wipeProbeDB, at func(name string) bool) (cro
 		}
 	}
 	f.t.Cleanup(finish)
-	// The type's replay starts once its collections are wiped.
-	p.onWrite(func() {
-		if cpCalledFrom("ColdRestore") && paused.CompareAndSwap(false, true) {
-			close(wiped)
-			<-release
-		}
-	})
+	return start, finish
+}
+
+// crossFreeze wipes the type under the first collection open that at accepts.
+func (f *defRebuild) crossFreeze(p *wipeProbeDB, at func(name string) bool) (crossed *atomic.Bool, finish func()) {
+	start, finish := f.rebuildToWipe(p, func() error { _, err := f.d.st.Get(f.d.ctx, ucTypeId); return err })
+	crossed = &atomic.Bool{}
 	p.onOpen(func(name string) {
-		if !at(name) || !crossed.CompareAndSwap(false, true) {
-			return
-		}
-		go func() { _, err := d.st.Get(d.ctx, ucTypeId); typeDone <- err }()
-		select {
-		case <-wiped:
-		case <-time.After(10 * time.Second):
-			assert.Fail(f.t, "the type was not wiped")
+		if at(name) && crossed.CompareAndSwap(false, true) {
+			start()
 		}
 	})
 	return crossed, finish
@@ -287,6 +297,82 @@ func TestDefinitionRebuild_TypePartsAcrossTheFreezeAnswersTheFrozenParts(t *test
 	require.Len(t, defs, 1)
 	assert.Equal(t, "notes", defs[0].Key)
 	finish()
+}
+
+// A catalog refresh reads the type's row after a rebuild froze the type and
+// wiped the row: the catalog keeps the entry it has.
+func TestDefinitionRebuild_RefreshAcrossTheFreezeKeepsTheCatalogEntry(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	f.deliverCounter()
+	setXKey := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		ns := a.NewObject()
+		ns.Set(typetype.FieldXKeyProp, a.NewString("x1"))
+		v.Set(typetype.TypeId, ns)
+		return v, true, nil
+	})
+	objects, err := d.db.Collection(d.ctx, ucSpaceId+"_"+SpaceObjectsCollection)
+	require.NoError(t, err)
+	_, err = objects.UpsertId(d.ctx, ucTypeId, setXKey)
+	require.NoError(t, err)
+	p := f.reopenProbed()
+	require.Equal(t, "x1", d.st.catalog.snap.Load().xkeyByType[ucTypeId])
+	objects, err = d.db.Collection(d.ctx, ucSpaceId+"_"+SpaceObjectsCollection)
+	require.NoError(t, err)
+
+	var crossed atomic.Bool
+	p.onOpen(func(name string) {
+		if !strings.HasSuffix(name, "_"+SpaceObjectsCollection) || !cpCalledFrom("readTypeXKey") || !crossed.CompareAndSwap(false, true) {
+			return
+		}
+		assert.NoError(t, d.st.reg.Freeze(d.ctx, ucTypeId))
+		assert.NoError(t, objects.DeleteId(d.ctx, ucTypeId))
+	})
+	require.True(t, d.st.refreshType(d.ctx, ucTypeId))
+	require.True(t, crossed.Load(), "the refresh did not cross the freeze")
+	assert.Equal(t, "x1", d.st.catalog.snap.Load().xkeyByType[ucTypeId])
+}
+
+// The catalog misses a field whose refresh failed. A change of another
+// object that waited for the field drains while the type is rebuilt: the
+// frozen catalog holds the field and the value lands.
+func TestDefinitionRebuild_DrainDuringTheFreezeKnowsEveryFrozenField(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	f.deliverCounter()
+	d.deliver(f.def)
+	d.deliver(f.create)
+	p := f.reopenProbed()
+	_ = d.st.drainer.Close()
+
+	a := &anyenc.Arena{}
+	field := datasetDefStep("field-m", 23, "def", "field", "key", "m", "dataset", "head-notes", "kind", "number", "mutableBy", "any")
+	d.deliver(defRebuildStep(f.obj, "setM", 30, crdt.Change{
+		Dataset: notesOfType, DataVersion: ucPair(ucTypeId, field.ch.ChangeId),
+		Records: []crdt.RecordChange{{Id: "c", Upsert: true,
+			Ops: []crdt.Op{{Type: crdt.OpSet, Path: []string{"m"}, Payload: a.NewNumberInt(2)}}}},
+	}))
+	require.Len(t, countDetached(t, d.ctx, d.st), 1)
+	// The refresh behind the field's apply fails: the catalog stays as it was.
+	before := d.st.catalog.snap.Load()
+	d.deliver(field)
+	d.st.catalog.snap.Store(before)
+	require.Len(t, countDetached(t, d.ctx, d.st), 1)
+
+	start, finish := f.rebuildToWipe(p, func() error { return d.st.Reindex(d.ctx, ucTypeId) })
+	start()
+	require.True(t, d.st.reg.IsFrozen(ucTypeId))
+	require.NoError(t, d.st.Drain(d.ctx))
+	finish()
+	d.drain()
+
+	assert.Empty(t, countDetached(t, d.ctx, d.st))
+	coll, ok, err := d.st.KeyedCollection(d.ctx, notesOfType)
+	require.NoError(t, err)
+	require.True(t, ok)
+	doc, err := coll.FindId(d.ctx, f.obj+"/c")
+	require.NoError(t, err)
+	assert.Equal(t, 2, doc.Value().GetInt("m"))
 }
 
 // Two types cut after their wipe, stale objects with local values of both and

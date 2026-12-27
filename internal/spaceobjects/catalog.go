@@ -204,7 +204,7 @@ func (s *Store) catalogHasType(typeId string) bool {
 }
 
 // refreshType recompiles one type object's defs and swaps the snapshot;
-// it reports false when it swapped nothing. Reads
+// it reports false when the compile failed. Reads
 // committed collections via the DB directly — never through the object
 // cache (deadlock: afterApply may run inside a LoadFunc, see
 // postValueFor). The read and the swap are one section of the catalog
@@ -223,6 +223,9 @@ func (s *Store) refreshType(ctx context.Context, typeId string) (ok bool) {
 		storeLog.Warn("catalog: refresh compile failed", zap.String("typeId", typeId), zap.Error(err))
 		return false
 	}
+	xkey := s.readTypeXKey(ctx, typeId)
+	bundles := s.readBundleTypes(ctx)
+	// Checked after every read: a freeze that follows them wipes nothing they saw.
 	if s.reg.IsFrozen(typeId) {
 		if compiled == nil {
 			compiled = &types.CompiledType{}
@@ -231,8 +234,6 @@ func (s *Store) refreshType(ctx context.Context, typeId string) (ok bool) {
 		s.catalog.mu.Unlock()
 		return true
 	}
-	xkey := s.readTypeXKey(ctx, typeId)
-	bundles := s.readBundleTypes(ctx)
 	// Both reads answer an ended ctx with nothing.
 	if ctx.Err() != nil {
 		s.catalog.mu.Unlock()

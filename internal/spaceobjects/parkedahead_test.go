@@ -300,3 +300,24 @@ func TestParkedBefore_BaselineUnparkEndsTheHold(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, held)
 }
+
+// A park that did not commit leaves an entry with no stored row: a rebuild's
+// rewind drops it.
+func TestParkedBefore_RewindDropsAnEntryWithNoStoredRow(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	held, _, err := f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	require.False(t, held)
+	f.store.parkedAhead.add(parkedRow("c1", "o1", "a", pairOf("x")))
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	require.True(t, held)
+
+	_, err = f.store.rewindInTx(ctx, "o1", definitionRebuild{})
+	require.NoError(t, err)
+
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	assert.False(t, held)
+}

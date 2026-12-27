@@ -96,7 +96,7 @@ replaying it needs no per-version migration code.
 - **Type objects keep remote changes.** Wiping a type object drops its
   `shortIds` / `properties` / `datasets` collections, so the registry reads
   empty until the replay restores them. A remote change for that type
-  arriving in the window fails the DataVersion gate's `KnownShortId` lookup
+  arriving in the window fails the DataVersion gate's `KnownShortIds` lookup
   and is parked, then drained once the definitions are back. Local writes in
   the window see a transient `type_unknown` rejection.
 - **Read state is untouched.** Replaying every change would mark the whole

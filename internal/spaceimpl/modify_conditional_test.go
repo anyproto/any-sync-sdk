@@ -18,7 +18,7 @@ func TestDeleteRecords(t *testing.T) {
 	ch, err := buildChange(space.ModifyBatch{Dataset: "notes", Records: []space.RecordModify{
 		{Id: "keep", Ops: []space.Op{set}},
 		{Id: "gone", Ops: []space.Op{del}},
-	}}, "v1")
+	}})
 	require.NoError(t, err)
 	assert.Equal(t, crdt.OpDelete, ch.Records[1].Ops[0].Type, "a delete record rides the same change")
 

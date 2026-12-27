@@ -270,7 +270,7 @@ func (s *Store) readApplyHook(ctrl *crdt.Controller) crdt.ApplyHook {
 // clearReplayedDeletes drops the records a replayed change deletes from
 // the unread entries older changes of its dataset made: a change the
 // rebuild applies for the first time can make a record unread that the
-// replay deletes further on. The object's unread records are read once.
+// replay deletes further on.
 func (s *Store) clearReplayedDeletes(txCtx context.Context, ls *loadState, ch *crdt.Change, res *crdt.ApplyResult) error {
 	if res == nil {
 		return nil

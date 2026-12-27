@@ -160,8 +160,7 @@ type ReindexMetaState uint8
 const (
 	// ReindexMetaKeep leaves rp and rw untouched.
 	ReindexMetaKeep ReindexMetaState = iota
-	// ReindexMetaReset sets rp=true and clears rw; rr stays, and is set
-	// for a row that held rp and rw.
+	// ReindexMetaReset sets rp=true and clears rw; rr stays.
 	ReindexMetaReset
 	// ReindexMetaWiped sets rp, rw and rr.
 	ReindexMetaWiped

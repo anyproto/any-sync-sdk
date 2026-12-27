@@ -69,22 +69,74 @@ func (f *defRebuild) counter(rec string) int {
 	return doc.Value().GetInt("n")
 }
 
+// deliverCounter creates the type with a per-space dataset `notes` of its
+// own, holding one number field `n`.
+func (f *defRebuild) deliverCounter() ucStep {
+	head := datasetDefStep("head-notes", 21, "def", "dataset", "key", "notes", "part", "part-notes",
+		"module", types.RecordsModule, "idRule", "user")
+	head.ch.Records[0].Ops[0].Payload.Set(typetype.DefFieldPerSpace, (&anyenc.Arena{}).NewTrue())
+	def := mergeSteps(datasetDefStep("part-notes", 20, "def", "part", "key", "notes"), head,
+		datasetDefStep("field-n", 22, "def", "field", "key", "n", "dataset", "head-notes", "kind", "number", "mutableBy", "any"))
+	f.d.deliver(f.typ)
+	f.d.deliver(def)
+	return def
+}
+
+// crossFreeze starts the type's rebuild at the first collection open that at
+// accepts and lets that open go on once the type is wiped. finish ends the
+// rebuild.
+func (f *defRebuild) crossFreeze(p *wipeProbeDB, at func(name string) bool) (crossed *atomic.Bool, finish func()) {
+	d := f.d
+	wiped, release, typeDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var paused, finished atomic.Bool
+	crossed = &atomic.Bool{}
+	finish = func() {
+		if !finished.CompareAndSwap(false, true) {
+			return
+		}
+		close(release)
+		if !crossed.Load() {
+			return
+		}
+		select {
+		case err := <-typeDone:
+			assert.NoError(f.t, err)
+		case <-time.After(10 * time.Second):
+			assert.Fail(f.t, "the type's rebuild did not end")
+		}
+	}
+	f.t.Cleanup(finish)
+	// The type's replay starts once its collections are wiped.
+	p.onWrite(func() {
+		if cpCalledFrom("ColdRestore") && paused.CompareAndSwap(false, true) {
+			close(wiped)
+			<-release
+		}
+	})
+	p.onOpen(func(name string) {
+		if !at(name) || !crossed.CompareAndSwap(false, true) {
+			return
+		}
+		go func() { _, err := d.st.Get(d.ctx, ucTypeId); typeDone <- err }()
+		select {
+		case <-wiped:
+		case <-time.After(10 * time.Second):
+			assert.Fail(f.t, "the type was not wiped")
+		}
+	})
+	return crossed, finish
+}
+
 // A type holds a counter in a per-space dataset of its own. Its rebuild is
-// cut ahead of each of its write transactions and finished after a restart:
+// cut ahead of each write transaction it opens and finished after a restart:
 // every increment counts once.
 func TestDefinitionRebuild_CutAtEachWriteCountsAnIncrementOnce(t *testing.T) {
 	for n := int64(1); ; n++ {
 		require.Less(t, n, int64(60))
 		f := newDefRebuild(t)
 		d := f.d
-		d.deliver(f.typ)
 		a := &anyenc.Arena{}
-		head := datasetDefStep("head-notes", 21, "def", "dataset", "key", "notes", "part", "part-notes",
-			"module", types.RecordsModule, "idRule", "user")
-		head.ch.Records[0].Ops[0].Payload.Set(typetype.DefFieldPerSpace, a.NewTrue())
-		def := mergeSteps(datasetDefStep("part-notes", 20, "def", "part", "key", "notes"), head,
-			datasetDefStep("field-n", 22, "def", "field", "key", "n", "dataset", "head-notes", "kind", "number", "mutableBy", "any"))
-		d.deliver(def)
+		def := f.deliverCounter()
 		for i := range 3 {
 			d.deliver(defRebuildStep(ucTypeId, fmt.Sprintf("inc%d", i), 30+int64(i), crdt.Change{
 				Dataset: notesOfType, DataVersion: ucPair(ucTypeId, def.ch.ChangeId),
@@ -113,8 +165,8 @@ func TestDefinitionRebuild_CutAtEachWriteCountsAnIncrementOnce(t *testing.T) {
 
 // A type with a dataset of its own, whose schema grew between a record's
 // create and a strict edit of it, and an object with a synced and a local
-// value of the type. The type's rebuild is cut ahead of each of its write
-// transactions; after a restart the store recovers in any order.
+// value of the type. The type's rebuild is cut ahead of each write
+// transaction it opens; after a restart the store recovers in any order.
 func TestDefinitionRebuild_CutAtEachWriteRecoversInAnyOrder(t *testing.T) {
 	const obj = "objO"
 	orders := []struct {
@@ -199,36 +251,8 @@ func TestDefinitionRebuild_LookupAcrossTheFreezeKeepsLocalValues(t *testing.T) {
 	p := f.reopenProbed()
 	f.markStale(ucTypeId, f.obj)
 
-	wiped, release, typeDone := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-	var paused, crossed, finished atomic.Bool
-	// finish lets the type's rebuild end, also when the test stops early.
-	finish := func() {
-		if !finished.CompareAndSwap(false, true) {
-			return
-		}
-		close(release)
-		if crossed.Load() {
-			assert.NoError(t, <-typeDone)
-		}
-	}
-	defer finish()
-	// The type's replay starts once its collections are wiped.
-	p.onWrite(func() {
-		if cpCalledFrom("ColdRestore") && paused.CompareAndSwap(false, true) {
-			close(wiped)
-			<-release
-		}
-	})
-	p.onOpen(func(name string) {
-		if !strings.HasSuffix(name, ucTypeId+"_properties") || !cpCalledFrom("captureSharedRow") || !crossed.CompareAndSwap(false, true) {
-			return
-		}
-		go func() { _, err := d.st.Get(d.ctx, ucTypeId); typeDone <- err }()
-		select {
-		case <-wiped:
-		case <-time.After(10 * time.Second):
-			assert.Fail(t, "the type was not wiped")
-		}
+	crossed, finish := f.crossFreeze(p, func(name string) bool {
+		return strings.HasSuffix(name, ucTypeId+"_properties") && cpCalledFrom("captureSharedRow")
 	})
 
 	got := make(chan error, 1)
@@ -243,6 +267,26 @@ func TestDefinitionRebuild_LookupAcrossTheFreezeKeepsLocalValues(t *testing.T) {
 	finish()
 	d.drain()
 	assert.Equal(t, "mine", f.localValue())
+}
+
+// A lookup of the type's parts starts before the type's rebuild freezes the
+// type and compiles after the wipe: it answers with the parts the type held.
+func TestDefinitionRebuild_TypePartsAcrossTheFreezeAnswersTheFrozenParts(t *testing.T) {
+	f := newDefRebuild(t)
+	d := f.d
+	f.deliverNotes()
+	p := f.reopenProbed()
+	f.markStale(ucTypeId)
+	crossed, finish := f.crossFreeze(p, func(name string) bool {
+		return strings.HasPrefix(name, ucTypeId+"_") && cpCalledFrom("TypeParts")
+	})
+
+	defs, err := d.st.DatasetDefs(d.ctx, ucTypeId)
+	require.NoError(t, err)
+	require.True(t, crossed.Load(), "the lookup did not cross the freeze")
+	require.Len(t, defs, 1)
+	assert.Equal(t, "notes", defs[0].Key)
+	finish()
 }
 
 // Two types cut after their wipe, stale objects with local values of both and

@@ -113,9 +113,8 @@ replaying it needs no per-version migration code.
   controller was built with, and parks otherwise. A record written before
   its dataset's last definition change therefore parks and drains after
   the replay, and a later change of that dataset waits behind it. The
-  catalog takes the replayed
-  definitions when the rebuild finishes, whether or not the load's caller
-  is still there. A rebuild that fails keeps the captured view; the sweep
+  catalog takes the replayed definitions when the rebuild finishes,
+  whether or not the load's caller is still there. A rebuild that fails keeps the captured view; the sweep
   runs it again after a delay that doubles up to a minute.
   The captured view covers the registry, the catalog and the compiled
   parts. `Types().Properties`, `PatchProperty` and `RemoveProperty` read
@@ -239,9 +238,11 @@ Object load (spaceobjects/reindex.go, spaceobjects/lifecycle.go::loadObject):
      object in `space:<id>.rd`, in one WriteTx before anything is wiped
   5a. Freeze a definition object: the registry captures its property
      definitions and shortIds, the store its compiled parts
-  6. Wipe the object's row in each shared collection and the space-level
-     history rows, then drop every `<objectId>_*` collection and record
-     the wipe (`rw`, `rr`) in one WriteTx
+  6. Wipe the object's rows in each per-space dataset collection, then
+     its row in each shared collection and the space-level history rows
+     (a store that opens on a cut wipe finds a type's datasets through
+     its `objects` row), then drop every `<objectId>_*` collection and
+     record the wipe (`rw`, `rr`) in one WriteTx
   7. ColdRestore replays the tree through the current handlers
      (read classification limited to the changes past the baseline; any
      change still ahead of this build re-records its `_meta.uv` mark)

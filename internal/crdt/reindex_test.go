@@ -616,8 +616,9 @@ func TestReindex_RewindWithoutABaselineWritesNone(t *testing.T) {
 	assert.NotContains(t, names, ReindexParkedCollectionName)
 }
 
-// A pending rebuild keeps its baseline and its replay mark through a write
-// and a rewind. One that was rewound without a baseline gets none later.
+// A pending rebuild keeps its baseline and its replay mark through a write,
+// and its replay mark through a rewind. One rewound without a baseline gets
+// none later.
 func TestReindex_PendingRebuildKeepsItsMarks(t *testing.T) {
 	const pending = `{"id":"obj1","q":4,"as":9,"sp":"spaceA","hv":{"blocks":2},"rp":true,"rw":true,"rr":true`
 

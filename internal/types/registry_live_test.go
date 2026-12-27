@@ -197,8 +197,6 @@ func TestLiveRegistry_FrozenOwnerServesWhatItHeld(t *testing.T) {
 	assert.Len(t, props, 1)
 }
 
-// An owner without a properties collection stays unknown while frozen, and
-// one with an empty collection stays known with no properties.
 // freezeOnOpenDB runs onOpen ahead of each collection open.
 type freezeOnOpenDB struct {
 	anystore.DB
@@ -266,6 +264,8 @@ func TestLiveRegistry_LookupAcrossTheFreezeServesTheFrozenView(t *testing.T) {
 	}
 }
 
+// An owner without a properties collection stays unknown while frozen, and
+// one with an empty collection stays known with no properties.
 func TestLiveRegistry_FrozenOwnerKeepsUnknownApartFromEmpty(t *testing.T) {
 	ctx := context.Background()
 	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "t.db"), nil)

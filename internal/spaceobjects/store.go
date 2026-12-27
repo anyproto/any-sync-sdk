@@ -1052,7 +1052,12 @@ func (s *Store) TypeParts(ctx context.Context, typeId string) (*types.CompiledTy
 	if parts, frozen := s.frozenPartsOf(typeId); frozen {
 		return parts, nil
 	}
-	return types.CompileTypeParts(ctx, s.db, typeId, s.moduleInfos)
+	ct, err := types.CompileTypeParts(ctx, s.db, typeId, s.moduleInfos)
+	// A rebuild that froze the type during the compile may have wiped what it read.
+	if parts, frozen := s.frozenPartsOf(typeId); frozen {
+		return parts, nil
+	}
+	return ct, err
 }
 
 // Modules returns the compile-time module catalog (records included).

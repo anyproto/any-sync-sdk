@@ -107,8 +107,8 @@ type ModifyBatch struct {
 // object, or the plain record id; a "/" anywhere else is
 // ErrRecordIdOfAnotherObject.
 //
-// Upsert: false (default) = strict update-if-exists — modifies on an
-// absent record are silent no-ops. true = create-or-update; the
+// Upsert: false (default) = strict update-if-exists — a modify of an
+// absent record is rejected. true = create-or-update; the
 // record is auto-created if absent. Tombstones stay sticky in both
 // modes.
 type RecordModify struct {
@@ -162,7 +162,8 @@ const (
 // DeleteBatch produces sticky tombstones for the listed record ids.
 // Ignores RecordModify.Upsert semantics — tombstones always win and
 // are always created, including for records that never existed
-// locally (seeds a tombstone to preserve "delete wins absolutely").
+// locally (seeds a tombstone to preserve "delete wins absolutely"),
+// unless the dataset's handler refuses that delete.
 type DeleteBatch struct {
 	ObjectId  string
 	Dataset   string
@@ -193,6 +194,10 @@ type DeleteBatch struct {
 //     change still committed with a fresh VersionId, but those ops
 //     did not land. HTTP layers can surface this as a partial
 //     success or a hard error per their policy.
+//     The exception is a record refused because it does not exist on
+//     this device: the change leaves it out. When that is every
+//     record of a synced write, nothing is written: VersionId, ChangeId
+//     and ApplySeq are empty.
 //   - ApplySeq is the per-space apply sequence stamped on records or shared
 //     `objects` rows mutated by this write (0 when nothing mutated in
 //     storage — e.g. zero-landed writes when no `objects` row stamp advanced,
@@ -214,7 +219,8 @@ type ModifyResult struct {
 }
 
 // OpRejection describes one op the handler refused to apply. The
-// containing change still committed; this op's effect did not.
+// containing change still committed; this op's effect did not. See
+// ModifyResult.Rejections for records that are not in the change.
 //
 //   - RecordIndex / RecordId identify the affected record in the
 //     input batch.
@@ -236,7 +242,7 @@ type OpRejection struct {
 // ErrRecordDeleted is the ReasonErr (match with errors.Is) of the
 // whole-record rejection emitted when a modify or upsert lands on a
 // tombstoned record. Record deletion is sticky (CRDT delete-wins):
-// the write is absorbed, nothing is stored, and the id can never be
+// the write is absorbed, the record stays deleted, and the id can never be
 // reused — without this rejection the absorbed write would be
 // indistinguishable from a successful create. Deleting an
 // already-deleted record stays silent (idempotent).

@@ -134,6 +134,7 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 		if ch == nil {
 			return
 		}
+		_, _, _ = s.parkedBefore(ctx, ch.ObjectId, ch, false) // the gate reports a failure
 		needDetached := false
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
@@ -159,7 +160,8 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 	}
 }
 
-// gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied.
+// gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied
+// and changes behind an earlier parked one of the same dataset.
 func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate {
 	return func(ctx context.Context, ch *crdt.Change, raw []byte) (object.GateVerdict, error) {
 		allowSpaceRead := ctrl == nil || !ctrl.InBatch()
@@ -183,13 +185,26 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 			}
 		}
 		inBatch := ctrl != nil && ctrl.InBatch()
+		// ch may depend on an earlier parked change, such as its record's create.
+		held, waits, herr := s.parkedBefore(ctx, objectId, ch, inBatch)
+		if herr != nil {
+			return object.GateVerdict{}, fmt.Errorf("gate: read detached: %w", herr)
+		}
+		if held {
+			waits = append(waits, pairs...) // a rebuild can take back a definition that is here now
+		}
+		for _, p := range waits {
+			if !slices.Contains(missing, p) {
+				missing = append(missing, p)
+			}
+		}
 		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
-		if len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
+		if !held && len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
 			var beforeTx func(context.Context) error
 			if ch.ChangeId != "" {
 				changeId := ch.ChangeId
 				beforeTx = func(txCtx context.Context) error {
-					return s.unparkIfExistsInTx(txCtx, changeId, !inBatch)
+					return s.unparkIfExistsInTx(txCtx, objectId, changeId, !inBatch)
 				}
 			}
 			return object.GateVerdict{
@@ -197,12 +212,12 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 				BeforeApplyTx: beforeTx,
 			}, nil
 		}
-		if len(missing) == 0 && !staleDataset {
+		if !held && len(missing) == 0 && !staleDataset {
 			var beforeTx func(context.Context) error
 			if ch.ChangeId != "" {
 				changeId := ch.ChangeId
 				beforeTx = func(txCtx context.Context) error {
-					return s.unparkIfExistsInTx(txCtx, changeId, !inBatch)
+					return s.unparkIfExistsInTx(txCtx, objectId, changeId, !inBatch)
 				}
 			}
 			return object.GateVerdict{
@@ -228,6 +243,7 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 			Pending:   missing,
 			Dataset:   ch.Dataset,
 		}
+		s.parkedAhead.add(row)
 		return object.GateVerdict{
 			Park: true,
 			ParkInTx: func(txCtx context.Context) error {
@@ -915,8 +931,8 @@ func (s *Store) Drain(ctx context.Context) error {
 	satMemo := make(map[types.DataVersionPair]bool)
 	dsMemo := make(map[string]bool)
 	var (
-		ready    []DetachedRow
-		purgeIds []string
+		ready []DetachedRow
+		purge []DetachedRow
 	)
 	if err := s.iterDetachedValues(ctx, func(v *anyenc.Value) bool {
 		row := decodeDetachedHeader(v)
@@ -937,7 +953,7 @@ func (s *Store) Drain(ctx context.Context) error {
 			}
 			if !reg {
 				if s.isRuntimeDatasetOwnerDeleted(ctx, row.Dataset, row.Pending) {
-					purgeIds = append(purgeIds, row.ChangeId)
+					purge = append(purge, row)
 				}
 				return true
 			}
@@ -948,8 +964,8 @@ func (s *Store) Drain(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	for _, id := range purgeIds {
-		_ = s.Unpark(ctx, id)
+	for _, row := range purge {
+		_ = s.Unpark(ctx, row.ObjectId, row.ChangeId)
 	}
 	slices.SortFunc(ready, func(a, b DetachedRow) int {
 		if c := strings.Compare(a.ObjectId, b.ObjectId); c != 0 {
@@ -972,7 +988,7 @@ func (s *Store) Drain(ctx context.Context) error {
 		if len(group) == 1 {
 			if err := s.replayParked(ctx, group[0]); err != nil {
 				if treeDeleted(err) || errors.Is(err, crdt.ErrInvalidChange) {
-					_ = s.Unpark(ctx, group[0].ChangeId)
+					_ = s.Unpark(ctx, objectId, group[0].ChangeId)
 				}
 				continue
 			}
@@ -1124,7 +1140,7 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 			}
 		}
 		err = obj.ApplyClaimed(ctx, decoded, func(txCtx context.Context) (bool, error) {
-			return claimDetachedInColl(txCtx, detColl, row.ChangeId)
+			return s.claimDetachedInColl(txCtx, detColl, row.ObjectId, row.ChangeId)
 		})
 		if errors.Is(err, object.ErrClosed) {
 			_ = s.cache.RemoveSame(context.Background(), row.ObjectId, obj)
@@ -1172,7 +1188,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 		claimed = append(claimed, object.ClaimedChange{
 			Change: decoded,
 			ClaimInTx: func(txCtx context.Context) (bool, error) {
-				return claimDetachedInColl(txCtx, detColl, changeId)
+				return s.claimDetachedInColl(txCtx, detColl, objectId, changeId)
 			},
 		})
 	}
@@ -1199,7 +1215,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 				if gerr != nil {
 					if treeDeleted(gerr) {
 						for _, row := range group[subStart:] {
-							_ = s.Unpark(ctx, row.ChangeId)
+							_ = s.Unpark(ctx, objectId, row.ChangeId)
 						}
 					}
 					if totalCommitted > 0 && lastObj != nil {
@@ -1228,7 +1244,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 					if obj, gerr = s.Get(ctx, objectId); gerr != nil {
 						if treeDeleted(gerr) {
 							for _, row := range group[subStart:] {
-								_ = s.Unpark(ctx, row.ChangeId)
+								_ = s.Unpark(ctx, objectId, row.ChangeId)
 							}
 						}
 						if totalCommitted > 0 && lastObj != nil {
@@ -1247,7 +1263,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 				if berr != nil {
 					if treeDeleted(berr) {
 						for _, row := range group[subStart:] {
-							_ = s.Unpark(ctx, row.ChangeId)
+							_ = s.Unpark(ctx, objectId, row.ChangeId)
 						}
 					} else {
 						storeLog.Warn("drain: parked batch replay halted",
@@ -1284,12 +1300,12 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 			if err := s.replayParked(ctx, row); err != nil {
 				if treeDeleted(err) {
 					for _, rem := range group[i:] {
-						_ = s.Unpark(ctx, rem.ChangeId)
+						_ = s.Unpark(ctx, objectId, rem.ChangeId)
 					}
 					break
 				}
 				if errors.Is(err, crdt.ErrInvalidChange) {
-					_ = s.Unpark(ctx, row.ChangeId)
+					_ = s.Unpark(ctx, objectId, row.ChangeId)
 					continue
 				}
 				if errors.Is(err, crdt.ErrUnknownDataset) {
@@ -1311,12 +1327,12 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 		if err := s.replayParked(ctx, row); err != nil {
 			if treeDeleted(err) {
 				for _, rem := range group[i:] {
-					_ = s.Unpark(ctx, rem.ChangeId)
+					_ = s.Unpark(ctx, objectId, rem.ChangeId)
 				}
 				break
 			}
 			if errors.Is(err, crdt.ErrInvalidChange) {
-				_ = s.Unpark(ctx, row.ChangeId)
+				_ = s.Unpark(ctx, objectId, row.ChangeId)
 				continue
 			}
 			if errors.Is(err, crdt.ErrUnknownDataset) {

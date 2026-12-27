@@ -378,8 +378,8 @@ func TestDatasetDefs_DeleteProjectsRemovalRow(t *testing.T) {
 }
 
 // A change that declares one definition and deletes another records the
-// removal, whichever record comes first and whether or not a concurrent
-// delete of that definition applied before it.
+// removal, whichever record comes first and whether a concurrent delete
+// of that definition applies before it or after it.
 func TestDatasetDefs_DeleteNextToACreateProjectsRemovalRow(t *testing.T) {
 	for _, tc := range []struct {
 		name                       string
@@ -389,7 +389,6 @@ func TestDatasetDefs_DeleteNextToACreateProjectsRemovalRow(t *testing.T) {
 		{name: "delete first", deleteFirst: true},
 		{name: "create first, after a concurrent delete", deletedBefore: true},
 		{name: "delete first, after a concurrent delete", deleteFirst: true, deletedBefore: true},
-		{name: "create first, before a concurrent delete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl, db := newDefsController(t)

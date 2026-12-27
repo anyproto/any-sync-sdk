@@ -170,8 +170,7 @@ func (s *Store) catalogHasType(typeId string) bool {
 }
 
 // refreshType recompiles one type object's defs and swaps the snapshot;
-// it reports false when it swapped nothing. Called from afterApplyFor
-// when a `datasets` change applies, and from the drain path. Reads
+// it reports false when it swapped nothing. Reads
 // committed collections via the DB directly — never through the object
 // cache (deadlock: afterApply may run inside a LoadFunc, see
 // postValueFor). The read and the swap are one section of the catalog

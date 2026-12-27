@@ -1,33 +1,52 @@
 ------------------------------ MODULE CRDTDAG ------------------------------
 (***************************************************************************)
-(* Causal-DAG delivery model for internal/crdt.                            *)
+(* One record from its create to its delete, with changes delivered in     *)
+(* every causal order.                                                     *)
 (*                                                                         *)
-(* Models any-sync's PreviousIds invariant (crdt-spec.md §17): a receiver  *)
-(* delivers change `v` only after every causal ancestor in `prevs[v]` has  *)
-(* been applied.                                                           *)
+(* Init picks NumChanges changes and their parents in the object tree; the *)
+(* version of a change is its index. One action, Deliver, applies one      *)
+(* change whole, after all its parents (crdt-spec 17). `applied` means     *)
+(* delivered and applied: the apply gate, which can park a parent while    *)
+(* its child applies, is in CRDTPark.                                      *)
 (*                                                                         *)
-(* Modes:                                                                  *)
-(*   - "dag_disjoint":       root create + concurrent $inc (counter "c"),  *)
-(*                           $addToSet ("tags", modeled as unordered set   *)
-(*                           membership — Go appends in delivery order),   *)
-(*                           $set/$unset ("name"), and delete.             *)
-(*   - "dag_mixed_set":      adds $set on "tags" racing $addToSet.         *)
-(*   - "dag_incgated":       $incGated on "c" (crdt-spec.md §15.6).        *)
-(*   - "dag_lifecycle":      absent record -> upsert, strict modify        *)
-(*                           (strictly requiring an upsert ancestor),      *)
-(*                           and SDK-style delete (upsert = FALSE).        *)
-(*   - "dag_lifecycle_wire": same, also allowing wire-level upsert=TRUE    *)
-(*                           on delete.                                    *)
+(* Modes, by the ops of the changes. The first three start from one root   *)
+(* create, the others from an absent record:                               *)
+(*   "dag_disjoint"        every op but $incGated, without the races below *)
+(*   "dag_races"           $set and $unset racing $inc, $incGated,         *)
+(*                         $addToSet and $pull, $addToSet racing $pull,    *)
+(*                         and ops that meet a value of another type       *)
+(*   "dag_incgated"        $incGated racing itself (crdt-spec 15.6)        *)
+(*   "dag_lifecycle"       one op per change: upsert, strict modify or     *)
+(*                         delete                                          *)
+(*   "dag_lifecycle_wire"  also changes of two ops or none, without a      *)
+(*                         trace, and $inc and $addToSet on absent fields  *)
+(*                                                                         *)
+(* The passing runs assume that a writer stores no strict modify of a      *)
+(* record it lacks (StrictModifyHasCreator). any-sync does not ensure it.  *)
+(*                                                                         *)
+(* Variant adds two values to those of CRDTModel:                          *)
+(*   "anyOrder"             a change is delivered before its parents       *)
+(*   "rejectedWriteStored"  no such assumption: LocalWrite stores a strict *)
+(*                          modify that its own device rejects. This is    *)
+(*                          the shipped code, an open bug.                 *)
+(*                                                                         *)
+(* Left out: nested fields (CRDTConvergence), handlers and object stamps   *)
+(* (StampDAG has the stamps).                                              *)
 (***************************************************************************)
 EXTENDS CRDTModel
 
 CONSTANTS
     NumChanges,     \* Total changes in the DAG
-    Mode            \* "dag_disjoint" | "dag_mixed_set" | "dag_incgated"
-                    \* | "dag_lifecycle" | "dag_lifecycle_wire"
+    Mode
+
+LifecycleModes == {"dag_lifecycle", "dag_lifecycle_wire"}
+
+ASSUME /\ Variant \in RecordVariants \cup {"anyOrder", "rejectedWriteStored"}
+       /\ Mode \in {"dag_disjoint", "dag_races", "dag_incgated"} \cup LifecycleModes
+       /\ NumChanges \in Nat \ {0}
 
 VARIABLES
-    changes,        \* [1..NumChanges -> Change template]
+    changes,        \* [1..NumChanges -> Change]
     prevs,          \* [1..NumChanges -> SUBSET 1..NumChanges], DAG edges
     applied,        \* SUBSET 1..NumChanges applied so far
     rec             \* Current record state
@@ -35,34 +54,37 @@ VARIABLES
 vars == <<changes, prevs, applied, rec>>
 
 \* ---------------------------------------------------------------------------
-\* Operations
+\* Changes per mode
 \* ---------------------------------------------------------------------------
 
-SetOp(path, val)   == [type |-> "$set",      path |-> path, val |-> val]
-UnsetOp(path)      == [type |-> "$unset",    path |-> path, val |-> NoneVal]
-IncOp(path, d)     == [type |-> "$inc",      path |-> path, val |-> NumVal(d)]
-IncGatedOp(path,d) == [type |-> "$incGated", path |-> path, val |-> NumVal(d)]
-AddToSetOp(path,e) == [type |-> "$addToSet", path |-> path, val |-> ScalarVal(e)]
-DeleteOp           == [type |-> "delete",    path |-> <<>>, val |-> NoneVal]
-
 RootChange ==
-    [upsert |-> TRUE,
-     ops    |-> <<SetOp(<<"c">>, NumVal(0)),
-                  SetOp(<<"tags">>, SetVal({})),
-                  SetOp(<<"name">>, ScalarVal("s1"))>>,
-     hasTrace |-> TRUE]
+    Change(TRUE, <<SetOp(<<"c">>, NumVal(0)),
+                   SetOp(<<"tags">>, SetVal({"t0"})),
+                   SetOp(<<"name">>, ScalarVal("s1"))>>, TRUE)
 
 DisjointOps ==
     {IncOp(<<"c">>, 1),
      IncOp(<<"c">>, 2),
      AddToSetOp(<<"tags">>, "t1"),
      AddToSetOp(<<"tags">>, "t2"),
+     PullOp(<<"tags">>, "t0"),
      SetOp(<<"name">>, ScalarVal("s2")),
      UnsetOp(<<"name">>),
      DeleteOp}
 
-MixedSetOps ==
-    DisjointOps \cup {SetOp(<<"tags">>, SetVal({"t1"}))}
+RaceOps ==
+    {SetOp(<<"c">>, NumVal(5)),
+     SetOp(<<"c">>, ScalarVal("s1")),       \* $inc and $incGated skip it
+     UnsetOp(<<"c">>),
+     IncOp(<<"c">>, 1),
+     IncGatedOp(<<"c">>, 1),
+     SetOp(<<"tags">>, SetVal({"t1"})),
+     SetOp(<<"tags">>, ScalarVal("s1")),    \* $addToSet and $pull skip it
+     UnsetOp(<<"tags">>),
+     AddToSetOp(<<"tags">>, "t1"),
+     AddToSetOp(<<"tags">>, "t2"),
+     PullOp(<<"tags">>, "t1"),
+     DeleteOp}
 
 IncGatedOps ==
     {IncGatedOp(<<"c">>, 1),
@@ -72,103 +94,78 @@ LifeModifyOps ==
     {SetOp(<<k>>, ScalarVal(s)) : k \in Keys, s \in Scalars}
     \cup {UnsetOp(<<k>>) : k \in Keys}
 
+\* The SDK never sets upsert on a delete; the wire format allows it.
 LifecycleChanges(allowUpsertDelete) ==
-    {[upsert |-> u, ops |-> <<op>>, hasTrace |-> t] :
-        u \in {FALSE, TRUE}, op \in LifeModifyOps, t \in {FALSE, TRUE}}
-    \cup {[upsert |-> u, ops |-> <<DeleteOp>>, hasTrace |-> t] :
-        u \in (IF allowUpsertDelete THEN {FALSE, TRUE} ELSE {FALSE}),
-        t \in {FALSE, TRUE}}
+    {Change(u, <<op>>, t) : u \in BOOLEAN, op \in LifeModifyOps, t \in BOOLEAN}
+    \cup {Change(u, <<DeleteOp>>, t) :
+            u \in (IF allowUpsertDelete THEN BOOLEAN ELSE {FALSE}), t \in BOOLEAN}
 
-ChildBaseChanges ==
-    CASE Mode = "dag_disjoint" ->
-        {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] : op \in DisjointOps}
-      [] Mode = "dag_mixed_set" ->
-        {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] : op \in MixedSetOps}
-      [] Mode = "dag_incgated" ->
-        {[upsert |-> FALSE, ops |-> <<op>>, hasTrace |-> TRUE] : op \in IncGatedOps}
-      [] OTHER -> {}
+WireChanges ==
+    LET set1 == SetOp(<<"a">>, ScalarVal("s1"))
+        set2 == SetOp(<<"a">>, ScalarVal("s2"))
+        opLists ==
+            {<<>>, <<set1>>, <<UnsetOp(<<"a">>)>>, <<DeleteOp>>,
+             <<set1, set2>>, <<set1, DeleteOp>>, <<DeleteOp, set1>>,
+             <<IncOp(<<"c">>, 1)>>, <<IncOp(<<"c">>, 2)>>,
+             <<AddToSetOp(<<"tags">>, "t1")>>, <<AddToSetOp(<<"tags">>, "t2")>>}
+    IN {Change(u, ops, TRUE) : u \in BOOLEAN, ops \in opLists}
+       \cup {Change(u, ops, FALSE) : u \in BOOLEAN, ops \in {<<set1>>, <<DeleteOp>>}}
 
-ChangeAt(chs, v) ==
-    [v |-> v, upsert |-> chs[v].upsert, ops |-> chs[v].ops, hasTrace |-> chs[v].hasTrace]
+\* The change at version v.
+Choices(v) ==
+    LET children(ops) == IF v = 1 THEN {RootChange} ELSE {Change(FALSE, <<op>>, TRUE) : op \in ops}
+    IN CASE Mode = "dag_disjoint"       -> children(DisjointOps)
+         [] Mode = "dag_races"          -> children(RaceOps)
+         [] Mode = "dag_incgated"       -> children(IncGatedOps)
+         [] Mode = "dag_lifecycle"      -> {c \in LifecycleChanges(TRUE) : c.hasTrace}
+         [] Mode = "dag_lifecycle_wire" -> WireChanges
 
-IsLifecycleMode == Mode \in {"dag_lifecycle", "dag_lifecycle_wire"}
+Scenarios ==
+    {f \in [1..NumChanges -> UNION {Choices(v) : v \in 1..NumChanges}] :
+        \A v \in 1..NumChanges : f[v] \in Choices(v)}
 
-\* Transitive ancestors of node `v` in DAG `p` (where p[u] \subseteq 1..(u-1)).
+\* ---------------------------------------------------------------------------
+\* The DAG. Parents have lower versions, so 1..NumChanges is a causal order.
+\* ---------------------------------------------------------------------------
+
 RECURSIVE Ancestors(_, _)
 Ancestors(p, v) ==
     p[v] \cup UNION {Ancestors(p, u) : u \in p[v]}
 
-\* Rooted DAGs (v=1 is the creating root; every v >= 2 depends on 1).
-ValidRootedPrevs ==
-    {p \in [1..NumChanges -> SUBSET (1..NumChanges)] :
-        /\ p[1] = {}
-        /\ \A v \in 2..NumChanges : p[v] /= {} /\ p[v] \subseteq 1..(v-1)}
-
-\* General DAGs (multiple concurrent creates/deletes can start at tree root).
+\* Any number of changes may have no parent.
 ValidGeneralPrevs ==
     {p \in [1..NumChanges -> SUBSET (1..NumChanges)] :
         \A v \in 1..NumChanges : p[v] \subseteq 1..(v-1)}
 
-\* any-sync causal rule: a strict modify (upsert=FALSE, non-delete) must have
-\* an upsert creator in its causal ancestry.
+\* Change 1 is the only root.
+ValidRootedPrevs ==
+    {p \in ValidGeneralPrevs : \A v \in 2..NumChanges : p[v] /= {}}
+
+\* Every strict modify has a create among its ancestors.
 StrictModifyHasCreator(chs, p) ==
     \A v \in 1..NumChanges :
         (~chs[v].upsert /\ ~HasDelete(chs[v].ops)) =>
             \E u \in Ancestors(p, v) : chs[u].upsert /\ ~HasDelete(chs[u].ops)
 
 \* ---------------------------------------------------------------------------
-\* Canonical topological order: 1..NumChanges is always valid because
-\* prevs[v] \subseteq 1..(v-1).
-\* ---------------------------------------------------------------------------
-
-RECURSIVE ApplySorted(_, _, _, _)
-ApplySorted(r, chs, idx, S) ==
-    IF idx > NumChanges THEN r
-    ELSE LET nextR == IF idx \in S THEN ApplyChange(r, ChangeAt(chs, idx)) ELSE r
-         IN ApplySorted(nextR, chs, idx + 1, S)
-
-RefRec(chs, S) == ApplySorted(AbsentRec, chs, 1, S)
-
-UserView(r) ==
-    CASE r.state = "absent" -> [state |-> "absent"]
-      [] r.state = "tomb"   -> [state |-> "tomb"]
-      [] r.state = "live"   -> [state |-> "live", doc |-> r.doc]
-
-CreationMarker(r) ==
-    IF r.state = "absent" THEN 0
-    ELSE IF IdField \in DOMAIN r.ver.m THEN r.ver.m[IdField].v
-    ELSE 0
-
-TracesView(r) ==
-    IF r.state = "absent" THEN EmptyMap ELSE r.traces
-
-CheckPaths == {<<k>> : k \in (Keys \cup {"u"})}
-
-\* ---------------------------------------------------------------------------
 \* State machine
 \* ---------------------------------------------------------------------------
 
 Init ==
-    /\ IF IsLifecycleMode THEN
-           /\ changes \in [1..NumChanges -> LifecycleChanges(Mode = "dag_lifecycle_wire")]
-           /\ prevs \in ValidGeneralPrevs
-           /\ StrictModifyHasCreator(changes, prevs)
-       ELSE
-           /\ changes \in {f \in [1..NumChanges -> ({RootChange} \cup ChildBaseChanges)] :
-                               /\ f[1] = RootChange
-                               /\ \A v \in 2..NumChanges : f[v] \in ChildBaseChanges}
-           /\ prevs \in ValidRootedPrevs
+    /\ changes \in Scenarios
+    /\ prevs \in (IF Mode \in LifecycleModes THEN ValidGeneralPrevs ELSE ValidRootedPrevs)
+    /\ Variant = "rejectedWriteStored" \/ StrictModifyHasCreator(changes, prevs)
     /\ applied = {}
     /\ rec = AbsentRec
 
-\* Causal delivery: v can be delivered only after all its DAG parents.
 Deliver(v) ==
     /\ v \in (1..NumChanges) \ applied
-    /\ prevs[v] \subseteq applied
+    /\ Variant = "anyOrder" \/ prevs[v] \subseteq applied
     /\ applied' = applied \cup {v}
     /\ rec' = ApplyChange(rec, ChangeAt(changes, v))
     /\ UNCHANGED <<changes, prevs>>
 
+\* Stutters at the end, so the checker's deadlock check still reports a stuck delivery.
 Done ==
     /\ applied = 1..NumChanges
     /\ UNCHANGED vars
@@ -180,67 +177,100 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* ---------------------------------------------------------------------------
-\* Invariants & Safety Properties
+\* Properties
 \* ---------------------------------------------------------------------------
 
-InvUserContentConverges ==
-    UserView(rec) = UserView(RefRec(changes, applied))
+TypeOK ==
+    /\ \A v \in 1..NumChanges : changes[v] \in Choices(v)
+    /\ prevs \in [1..NumChanges -> SUBSET (1..NumChanges)]
+    /\ applied \subseteq 1..NumChanges
+    /\ IsRecord(rec)
 
-InvVersionLookupConverges ==
-    LET ref == RefRec(changes, applied) IN
-    \A p \in CheckPaths : GetRecordVersion(rec, p) = GetRecordVersion(ref, p)
+\* Every field the changes name, and "u", which none does. A delete names no field.
+CheckPaths ==
+    ({<<"u">>} \cup UNION {{changes[v].ops[i].path : i \in DOMAIN changes[v].ops} : v \in 1..NumChanges})
+        \ {<<>>}
 
-InvCreationMarkerConverges ==
-    CreationMarker(rec) = CreationMarker(RefRec(changes, applied))
+MinOf(S) == CHOOSE x \in S : \A y \in S : x <= y
 
-InvTracesConverge ==
-    TracesView(rec) = TracesView(RefRec(changes, applied))
+Deletes == {v \in applied : \E i \in DOMAIN changes[v].ops : changes[v].ops[i].type = "delete"}
+Upserts == {v \in applied : changes[v].upsert}
 
-\* Accepted two-delete exceptions (documented, not fixed):
-\*   1. When two concurrent deletes race, the first delivered delete wins
-\*      `_ver.*`, `_deletedAt`, and `_traces`.
-\*   2. Final `_ver.id = min(all upsert versions, first delivered delete)`, so
-\*      `_ver.id` depends on order only when two concurrent deletes race and
-\*      the lower one is a non-upsert delete below every upsert version.
-HasConcurrentDeletes ==
-    \E d1, d2 \in applied :
-        /\ d1 < d2
-        /\ HasDelete(changes[d1].ops)
-        /\ HasDelete(changes[d2].ops)
-        /\ ~(d1 \in Ancestors(prevs, d2))
+\* The record after the changes of S in version order.
+RefRec(chs, S) == ApplySorted(AbsentRec, chs, S, NumChanges)
 
-HasUnboundedConcurrentDeletes ==
-    \E d1, d2 \in applied :
-        /\ d1 < d2
-        /\ HasDelete(changes[d1].ops)
-        /\ HasDelete(changes[d2].ops)
-        /\ ~(d1 \in Ancestors(prevs, d2))
-        /\ ~changes[d1].upsert
-        /\ \A u \in applied : changes[u].upsert => d1 < u
+\* What the user sees doesn't depend on the delivery order.
+InvUserContentConverges == UserView(rec) = UserView(RefRec(changes, applied))
 
-InvVersionLookupConvergesExceptConcurrentDeletes ==
-    ~HasConcurrentDeletes => InvVersionLookupConverges
+\* A delete wins over everything, an upsert creates, a strict change creates nothing.
+\* StrictModifyHasCreator keeps the last case out of the passing runs; ConformDAG has it.
+InvStateFollowsApplied ==
+    rec.state = IF Deletes /= {} THEN "tomb" ELSE IF Upserts /= {} THEN "live" ELSE "absent"
 
-InvTracesConvergeExceptConcurrentDeletes ==
-    ~HasConcurrentDeletes => InvTracesConverge
+InvDocIsVersionOrderReplay ==
+    rec.state = "live" => rec.doc = PlainDoc(changes, applied, NumChanges)
 
-InvCreationMarkerConvergesExceptConcurrentDeletes ==
-    ~HasUnboundedConcurrentDeletes => InvCreationMarkerConverges
+InvLookupIsHighestWriter ==
+    rec.state = "live" =>
+        \A p \in CheckPaths : GetRecordVersion(rec, p) = HighestWriter(changes, applied, p)
+
+InvLiveMarkerIsOldestUpsert ==
+    rec.state = "live" => rec.ver.m[IdField].v = MinOf(Upserts)
+
+\* The first delivered delete writes `*` and `_deletedAt`; `_ver.id` is the older of
+\* it and the oldest upsert (crdt-spec 3.4, 3.5). With concurrent deletes any of them
+\* may be first, so the tombstone may differ between devices by that choice only.
+InvTombstoneShape ==
+    rec.state = "tomb" =>
+        \E d \in Deletes :
+            /\ Ancestors(prevs, d) \cap Deletes = {}
+            /\ rec.deletedAt = d
+            /\ rec.ver = ObjVer(IdField :> StrVer(MinOf(Upserts \cup {d})) @@ DefaultKey :> StrVer(d))
+
+\* The versions `_ver` must hold, stated from the ops and `_deletedAt`, not by reading `_ver`.
+ExpectedVersions ==
+    IF rec.state = "tomb" THEN {rec.deletedAt, MinOf(Upserts \cup {rec.deletedAt})}
+    ELSE {MinOf(Upserts)} \cup ({HighestWriter(changes, applied, p) : p \in CheckPaths} \ {0})
+
+InvTracesExact ==
+    rec.state /= "absent" => rec.traces = ExpectedTraces(changes, ExpectedVersions)
 
 InvIdempotent ==
     \A v \in applied : ApplyChange(rec, ChangeAt(changes, v)) = rec
 
-InvCompactionLossless ==
-    /\ CompactVersions(rec) = rec
-    /\ \A v \in 1..NumChanges :
-        LET u == ApplyChangeUncompacted(rec, ChangeAt(changes, v))
-            c == CompactVersions(u)
-        IN /\ (u.state = "absent" /\ c.state = "absent")
-              \/ (u.state /= "absent" /\ c.state /= "absent"
-                  /\ CollectVersionIds(u.ver) = CollectVersionIds(c.ver)
-                  /\ \A p \in CheckPaths : GetVersion(u.ver, p) = GetVersion(c.ver, p))
+\* $inc writes no version, so only the replay cursor keeps it from counting twice.
+InvIdempotentExceptInc ==
+    \A v \in applied :
+        (\A i \in DOMAIN changes[v].ops : changes[v].ops[i].type /= "$inc")
+            => ApplyChange(rec, ChangeAt(changes, v)) = rec
 
+\* A tombstone stays, and a later delete doesn't rewrite it (crdt-spec 3.4).
 PropStickyTombstone ==
-    [][rec.state = "tomb" => rec'.state = "tomb"]_vars
+    [][rec.state = "tomb" =>
+        /\ rec'.state = "tomb" /\ rec'.deletedAt = rec.deletedAt
+        /\ rec'.ver.m[DefaultKey] = rec.ver.m[DefaultKey]]_vars
+
+\* The documented races (mode "dag_races"): a $set or $unset older than a concurrent
+\* $inc, $addToSet or $pull on its field, anything older than a concurrent $incGated of
+\* its field, and concurrent $addToSet and $pull of one element.
+HasUnversionedRace ==
+    \E a, b \in applied \ {1} :
+        LET opA == changes[a].ops[1]
+            opB == changes[b].ops[1]
+        IN /\ a < b
+           /\ a \notin Ancestors(prevs, b)
+           /\ opA.path = opB.path
+           /\ \/ /\ opA.type \in {"$set", "$unset"}
+                 /\ opB.type \in {"$inc", "$addToSet", "$pull"}
+              \/ opB.type = "$incGated"
+              \/ {opA.type, opB.type} = {"$addToSet", "$pull"} /\ opA.val = opB.val
+
+InvReplayExceptUnversionedRaces == ~HasUnversionedRace => InvDocIsVersionOrderReplay
+
+\* The ops that write a version change nothing when replayed.
+InvVersionedOpsIdempotent ==
+    ~HasUnversionedRace =>
+        \A v \in applied : changes[v].ops[1].type \in {"$set", "$unset", "$incGated"} =>
+            ApplyChange(rec, ChangeAt(changes, v)) = rec
 
 =============================================================================

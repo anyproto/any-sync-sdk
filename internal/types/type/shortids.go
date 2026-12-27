@@ -33,13 +33,8 @@ const (
 	ShortIdFieldSrc      = "src"      // discriminator: absent = properties, "datasets" = dataset defs
 )
 
-// ShortIdSrcDatasets marks rows projected by DatasetDefsHandler.
-// Property rows carry no `src` — the absent value is the legacy
-// discriminant, so old readers keep working. The gate never inspects
-// fields (KnownShortId is a FindId), so mixing both streams in one
-// collection is free; LatestShortId then gates data changes against the
-// type's WHOLE schema state (properties + dataset defs), which is
-// strictly safer.
+// ShortIdSrcDatasets marks rows projected by DatasetDefsHandler;
+// property rows carry no `src`.
 const ShortIdSrcDatasets = "datasets"
 
 // shortIdRow returns the RecordChange that records an "added" shortId

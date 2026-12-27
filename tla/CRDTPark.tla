@@ -36,13 +36,10 @@
 (*   "heldWhileAbsent"   "behind" holds a change only while the record is  *)
 (*                       absent; it takes three changes to go wrong        *)
 (*   "namesOne"          a change names only one of the definitions it     *)
-(*                       uses. This is the shipped code, an open bug: the  *)
-(*                       writer names the newest of each owner, and x and  *)
-(*                       y are concurrent definitions of one owner.        *)
-(*   "modifyNamesNone"   a strict change names no definition. This is the  *)
-(*                       shipped code, an open bug: Modify on `objects`    *)
-(*                       writes no DataVersion, while a create names the   *)
-(*                       definitions it uses.                              *)
+(*                       uses, such as the newest of each owner, while x   *)
+(*                       and y are concurrent definitions of one owner     *)
+(*   "modifyNamesNone"   a strict change names no definition, while a      *)
+(*                       create names the ones it uses                     *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences
 

@@ -522,7 +522,7 @@ func isSystemDocKey(k string) bool {
 // type registry reads empty until the replay finishes. Same window a
 // fresh joiner's first materialization has always had, now reachable
 // mid-session. Remote changes for the type in that window fail the
-// gate's KnownShortId lookup (the collection is gone) and park, draining
+// gate's KnownShortIds lookup (the collection is gone) and park, draining
 // once the replay lands the defs; only local writes see a transient
 // type_unknown rejection.
 //
@@ -672,18 +672,7 @@ func (s *Store) restoreLocalLeavesWith(ctx context.Context, obj *object.Object, 
 			retryable = append(retryable, allDatasetLeaves[dataset]...)
 			continue
 		}
-		dataVersion, err := s.DataVersionFor(ctx, dataset)
-		if err != nil {
-			retryable = append(retryable, allDatasetLeaves[dataset]...)
-			storeLog.Warn("reindex: resolve data version",
-				zap.String("objectId", obj.Id()), zap.String("dataset", dataset), zap.Error(err))
-			continue
-		}
-		res, err := localSet(ctx, crdt.Change{
-			Dataset:     dataset,
-			DataVersion: dataVersion,
-			Records:     records,
-		})
+		res, err := localSet(ctx, crdt.Change{Dataset: dataset, Records: records})
 		if err != nil {
 			retryable = append(retryable, allDatasetLeaves[dataset]...)
 			storeLog.Warn("reindex: restore local values",

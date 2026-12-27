@@ -336,8 +336,9 @@ func TestSpaceImpl_ObjectStampEchoesTracesAndBatchSnapshots(t *testing.T) {
 			Dataset:  "wt_notes",
 			TraceIds: []string{"batch-" + ver},
 			Records:  []space.RecordModify{{Id: "r1", Ops: []space.Op{{Type: space.OpSet, Path: "title", Value: ver}}}},
-		}, "wt-notes-v1")
+		})
 		require.NoError(t, berr)
+		ch.DataVersion = "wt-notes-v1"
 		ch.SpaceId = s.Id()
 		ch.ObjectId = objId
 		ch.VersionId = crdt.VersionId(ver)

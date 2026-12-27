@@ -89,10 +89,8 @@ Each value of a module's `Variant` constant except `correct` puts back one bug o
 
 ### 4. Open bugs of the shipped code
 
-These runs follow the code as it is and must fail until it is fixed. `CRDTPark` passes only with changes that name every definition they use, which is **not** in the code.
+A run in this group follows the code as it is and must fail until it is fixed. No run is in it now; the bug below has no model.
 
-- **A value is lost when two devices extended its type apart** (`CRDTPark`, `namesOne`, breaks `InvAppliedHasDefinitions`): a change names only the newest definition of each owner, which says nothing about a concurrent one. A device that has the named definition but not the other applies the change without the other's values, and lacks them until the object is rebuilt.
-- **A value written with `Modify` on `objects` is lost** (`CRDTPark`, `modifyNamesNone`, breaks `InvDrainedKeepsEveryWrite`): the change names no schema, so a device without the property's definition drops the value instead of parking the change, and lacks it until the object is rebuilt. The gate doesn't help, because nothing before the change is parked. `Properties().Set` names the newest definition of the owner and parks until that one arrives.
 - **A change loses its values while its type object is rebuilt** (no run): the wipe drops the type's `properties` before its `shortIds`, so between the two drops the gate passes a change whose properties the handler no longer knows. The drain doesn't ask the gate again, so a parked change that it had already collected loses its values at any time until the type's replay restores the definition. `CursorWindowCheck` and `CRDTPark` assume that a definition never disappears.
 
 ## Go tests

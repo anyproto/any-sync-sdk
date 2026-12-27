@@ -1109,3 +1109,56 @@ func TestReindex_CaptureAllBranchesAndDeferredReadErrors(t *testing.T) {
 	_, err = s.captureMaterializedLocalLeaves(ctx, "obj1", keyedFailCtrl)
 	require.ErrorContains(t, err, "keyed read error")
 }
+
+// shortIdsDownDB fails the opens of a type's shortIds collection once
+// down is set.
+type shortIdsDownDB struct {
+	anystore.DB
+	down bool
+}
+
+func (d *shortIdsDownDB) OpenCollection(ctx context.Context, name string) (anystore.Collection, error) {
+	if d.down && name == types.CollectionName(catTypeId, typetype.ShortIdsDataset) {
+		return nil, errors.New("shortIds are down")
+	}
+	return d.DB.OpenCollection(ctx, name)
+}
+
+// A local value reaches no peer: restoring one on a runtime dataset
+// names no definition and reads none.
+func TestReindex_LocalLeafRestoreNamesNoDefinition(t *testing.T) {
+	ctx := context.Background()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "local-leaf.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	seedTypeObject(t, ctx, db, "spaceA", catTypeId)
+	seedDatasetDefs(t, ctx, db, catTypeId, "notes", "a")
+	dataset := types.CollectionName(catTypeId, "notes")
+
+	sp := newScriptSpace()
+	failing := &shortIdsDownDB{DB: db}
+	st := NewStore(StoreConfig{DB: failing, SpaceId: "spaceA"})
+	t.Cleanup(func() { _ = st.Close() })
+	sp.serve(t, st)
+	sp.tree("obj-local-leaf")
+	obj, err := st.Get(ctx, "obj-local-leaf")
+	require.NoError(t, err)
+	require.True(t, obj.Controller().HasDataset(dataset))
+	failing.down = true
+	_, err = st.DataVersionForChange(ctx, &crdt.Change{Dataset: dataset})
+	require.Error(t, err, "a stamp of the dataset reads the shortIds")
+
+	var restored []crdt.Change
+	localSet := func(_ context.Context, ch crdt.Change) (object.WriteResult, error) {
+		restored = append(restored, ch)
+		return object.WriteResult{}, nil
+	}
+	leaf := localLeaf{Dataset: dataset, RecordId: "r1", Path: []string{"pin"}, Value: anyenc.MustParseJson(`5`).MarshalTo(nil)}
+	absent, retryable := st.restoreLocalLeavesWith(ctx, obj, []localLeaf{leaf}, localSet)
+
+	assert.Empty(t, absent)
+	assert.Empty(t, retryable)
+	require.Len(t, restored, 1)
+	assert.Equal(t, dataset, restored[0].Dataset)
+	assert.Empty(t, restored[0].DataVersion)
+}

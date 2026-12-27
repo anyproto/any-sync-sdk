@@ -168,7 +168,8 @@ scope or kind violation. Nothing these checks refuse enters the DAG;
 inbound drops cover cross-peer bugs and definitions that changed after the
 write. A handler with no pre-flight (`crdt.LocalPreValidator` /
 `LocalPreValidatorMulti`) rejects at apply: the change is already in the
-DAG, and the write result carries the rejections.
+DAG, and the write result carries the rejections. A write refused because
+its record does not exist here is never stored (crdt-spec.md §3.3).
 
 ### Detached-changes collection
 

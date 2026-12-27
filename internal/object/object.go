@@ -95,6 +95,7 @@ type PlaintextSpec struct {
 // Object binds one any-sync object tree to one crdt.Controller; all apply and write paths serialize under tree.Lock.
 type Object struct {
 	signKey       crypto.PrivKey
+	account       string // of signKey
 	codec         *Codec
 	alloc         *VersionAllocator
 	ctrl          *crdt.Controller
@@ -240,6 +241,9 @@ func New(cfg Config, treeFunc TreeFunc) (*Object, error) {
 		plaintextSpecs:       cfg.PlaintextSpecs,
 		onClose:              cfg.OnClose,
 		accountScopedUpgrade: cfg.AccountScopedUpgrade,
+	}
+	if o.signKey != nil {
+		o.account = o.signKey.GetPublic().Account()
 	}
 	tree, err := treeFunc(o)
 	if err != nil {
@@ -812,6 +816,10 @@ func (o *Object) Id() string {
 //     mismatch, terminal status, immutable field, etc.). The change
 //     still committed with a fresh VersionId, but those ops did
 //     not land. Empty list means everything applied.
+//
+// The exception is a record refused because it does not exist here: the
+// change leaves it out. When that is every record there is no change, and
+// VersionId, ChangeId and ApplySeq are empty.
 type WriteResult struct {
 	VersionId  crdt.VersionId
 	ChangeId   string
@@ -951,6 +959,28 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, err
 	}
 
+	// The handler of a refused delete sees the envelope it gets at apply, less
+	// the ids any-sync assigns. ts() preserves caller-supplied positive values.
+	ch.SpaceId = o.spaceId
+	ch.ObjectId = o.tree.Id()
+	ch.Creator = o.account
+	ch.Timestamp = ts(ch.Timestamp)
+	stampRootMeta(&ch, o.tree)
+	// A peer that has the record would apply such a write, so it isn't stored.
+	absent, err := o.ctrl.RejectAbsent(ctx, &ch)
+	if err != nil {
+		return WriteResult{}, fmt.Errorf("object: pre-flight: %w", err)
+	}
+	if len(absent) > 0 {
+		ch.Records = slices.Clone(ch.Records)
+		for _, rej := range slices.Backward(absent) {
+			ch.Records = slices.Delete(ch.Records, rej.RecordIndex, rej.RecordIndex+1)
+		}
+		if len(ch.Records) == 0 {
+			return mergeAbsent(WriteResult{TraceIds: slices.Clone(ch.TraceIds)}, absent), nil
+		}
+	}
+
 	if !isSchemaRefDataVersion(ch.DataVersion) && (o.ctrl == nil || !o.ctrl.PreserveDataVersion(ch.Dataset)) {
 		ch.DataVersion = ""
 	}
@@ -964,12 +994,6 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		return WriteResult{}, fmt.Errorf("object: encode: %w", err)
 	}
 
-	// Back-fill the apply-time timestamp before AddContent so the
-	// downstream apply path (BeforeCreate / BeforeModify hooks) sees
-	// the same value any-sync stamps on the wire. Mirrors how
-	// replayLocked sets decoded.Timestamp = full.Timestamp on the
-	// inbound side. ts() preserves caller-supplied positive values.
-	ch.Timestamp = ts(ch.Timestamp)
 	// Plaintext-class changes go out with ShouldBeEncrypted:false —
 	// any-sync stamps ReadKeyId=="" and writes Data verbatim, which is
 	// what lets a keyless reader (filenode-v2 broker) materialize them.
@@ -1009,8 +1033,6 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 	// the future device-scope path. Using OrderId is what survives
 	// process restart: any-sync owns the watermark.
 	added := res.Added[0]
-	ch.SpaceId = o.spaceId
-	ch.ObjectId = o.tree.Id()
 	ch.ChangeId = added.Id
 	ch.AddSeq = added.AddSeq
 	ch.VersionId = crdt.VersionId(added.OrderId)
@@ -1053,14 +1075,14 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 			zap.Error(applyErr))
 		return WriteResult{}, fmt.Errorf("object: apply local: %w", applyErr)
 	}
-	return WriteResult{
+	return mergeAbsent(WriteResult{
 		VersionId:  ch.VersionId,
 		ChangeId:   ch.ChangeId,
 		RecordIds:  recordIds,
 		Rejections: applyRes.Rejections,
 		ApplySeq:   applyRes.ApplySeq,
 		TraceIds:   slices.Clone(ch.TraceIds),
-	}, nil
+	}, absent), nil
 }
 
 // LocalSet applies a device-local materialization: it writes only
@@ -1829,6 +1851,25 @@ func headsMoved(before, after []string) bool {
 		}
 	}
 	return false
+}
+
+// mergeAbsent puts the refused records, in batch order, back into the result
+// of the others, so its indices are those of the caller's batch.
+func mergeAbsent(res WriteResult, absent []crdt.OpRejection) WriteResult {
+	if len(absent) == 0 {
+		return res
+	}
+	res.Rejections = slices.Clone(res.Rejections)
+	for _, rej := range absent {
+		res.RecordIds = slices.Insert(res.RecordIds, rej.RecordIndex, rej.RecordId)
+		for i := range res.Rejections {
+			if res.Rejections[i].RecordIndex >= rej.RecordIndex {
+				res.Rejections[i].RecordIndex++
+			}
+		}
+	}
+	res.Rejections = append(res.Rejections, absent...)
+	return res
 }
 
 // ts replaces a zero/negative timestamp with time.Now — matches the

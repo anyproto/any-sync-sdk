@@ -209,6 +209,9 @@ type Handler interface {
 	BeforeCreate(ctx *ChangeCtx, rec *RecordChange, sink *Sink) error
 	// BeforeModify may run more than once for a multi-field op (combined probe, then per-key salvage on rejection), so implementations must be pure or write sink idempotently.
 	BeforeModify(ctx *ChangeCtx, rec *RecordChange, op *Op, sink *Sink) error
+	// BeforeDelete also runs before a local delete of an absent record is
+	// stored, with only the id in ctx.Before, no ChangeId or VersionId yet and
+	// a sink that is thrown away.
 	BeforeDelete(ctx *ChangeCtx, rec *RecordChange, sink *Sink) error
 }
 

@@ -233,7 +233,7 @@ func TestInspect_HealthFromDetached(t *testing.T) {
 	assert.True(t, s.inspectTree(otherId).Complete(), "another object's parked changes do not count")
 
 	for i := range 2 {
-		require.NoError(t, s.st.Unpark(env.ctx, fmt.Sprintf("parked-%d", i)))
+		require.NoError(t, s.st.Unpark(env.ctx, objectId, fmt.Sprintf("parked-%d", i)))
 	}
 	require.True(t, s.inspectTree(objectId).Complete())
 

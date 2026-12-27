@@ -21,6 +21,7 @@ import (
 	"github.com/anyproto/any-store/v2/query"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
+	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -207,11 +208,6 @@ type rowEventsEnv struct {
 }
 
 func newRowEventsEnv(t *testing.T) *rowEventsEnv {
-	return buildRowEventsEnv(t, true)
-}
-
-// buildRowEventsEnv makes the store allocate apply sequences only when sequenced is set.
-func buildRowEventsEnv(t *testing.T, sequenced bool) *rowEventsEnv {
 	e := &rowEventsEnv{t: t, ctx: context.Background(), sp: newScriptSpace(), db: &rowEventsDB{}, seqs: map[string]uint64{}}
 	raw, err := anystore.Open(e.ctx, filepath.Join(t.TempDir(), "rows.db"), nil)
 	require.NoError(t, err)
@@ -223,11 +219,7 @@ func buildRowEventsEnv(t *testing.T, sequenced bool) *rowEventsEnv {
 			{Id: "text", Schema: schema.Leaf(schema.KindString), MutableBy: schema.MutableByAnyone},
 		}},
 	}}}}})
-	if sequenced {
-		require.NoError(t, e.st.EnsureApplySeq(e.ctx))
-	} else {
-		e.st.applySeqs = nil
-	}
+	require.NoError(t, e.st.EnsureApplySeq(e.ctx))
 	_ = e.st.cache.Close(e.ctx)
 	e.st.cache = stubCache(e.load)
 	t.Cleanup(func() { _ = e.st.Close() })
@@ -283,6 +275,14 @@ func (e *rowEventsEnv) nextOrder() string {
 func (e *rowEventsEnv) stage(id string, ch crdt.Change) func() error {
 	e.seqs[id]++
 	return cpStageAndApply(e.t, e.sp, e.st, id, e.seqs[id], e.nextOrder(), ch)
+}
+
+// signLast makes author the signer of id's last staged change.
+func (e *rowEventsEnv) signLast(id string, author crypto.PubKey) {
+	tr := e.sp.tree(id)
+	tr.changesMu.Lock()
+	defer tr.changesMu.Unlock()
+	tr.changes[len(tr.changes)-1].Identity = author
 }
 
 func (e *rowEventsEnv) deliver(id string, ch crdt.Change) {
@@ -384,6 +384,8 @@ func (e *rowEventsEnv) startPass(pass func() error) *rowEventsPass {
 			select {
 			case <-resume:
 			case <-p.released:
+			case <-time.After(10 * time.Second):
+				assert.Fail(e.t, "nothing resumed the stopped pass")
 			}
 		}
 		hook.Store(&stop)
@@ -933,13 +935,17 @@ func TestCollectionRowEvents_ConcurrentReparentStress(t *testing.T) {
 // no subscriber covered it when its change applied.
 func TestCollectionRowEvents_EventBehindACommittedPassReportsTheRowSequence(t *testing.T) {
 	objectsWrite := func(e *rowEventsEnv) func() error {
-		return e.stage("M", rowEventsDescribe("M-own", "d"))
+		ch := rowEventsDescribe("M-own", "d")
+		ch.TraceIds = []string{"trace-own"}
+		return e.stage("M", ch)
 	}
 	replayedNote := func(e *rowEventsEnv) func() error {
 		return e.stage("M", rowEventsNote("M-own"))
 	}
 	directNote := func(e *rowEventsEnv) func() error {
-		return e.applyDirect(rowEventsNote("M-own"))
+		ch := rowEventsNote("M-own")
+		ch.TraceIds = []string{"trace-own"}
+		return e.applyDirect(ch)
 	}
 	for _, tc := range []struct {
 		name string
@@ -965,6 +971,7 @@ func TestCollectionRowEvents_EventBehindACommittedPassReportsTheRowSequence(t *t
 				openEvery()
 			}
 			own := tc.own(e)
+			version := crdt.VersionId(e.ord)
 			away := e.stage("C", cpSetParentChange("C", "C-out", ""))
 
 			var (
@@ -998,6 +1005,11 @@ func TestCollectionRowEvents_EventBehindACommittedPassReportsTheRowSequence(t *t
 			require.Len(t, carried, 1, "M's event went out ahead of the pass's")
 			require.Len(t, carried[0].Updated, 1)
 			assert.Equal(t, tc.changeId, carried[0].ChangeId)
+			assert.Equal(t, version, carried[0].VersionId)
+			assert.Equal(t, e.st.eventStoreEpoch(e.ctx), carried[0].StoreEpoch)
+			if tc.changeId != "" {
+				assert.Equal(t, []string{"trace-own"}, carried[0].TraceIds)
+			}
 			assert.Equal(t, passSeq, carried[0].ApplySeq)
 			assert.Equal(t, passSeq, uint64(carried[0].Updated[0].Doc.GetInt(crdt.ApplySeqField)))
 			assert.Equal(t, []string{"C"}, cpRowStrings(carried[0].Updated[0].Doc, anytype.TypeId, anytype.FieldCollections))
@@ -1296,27 +1308,6 @@ func TestCollectionRowEvents_StampOfEarlierChunkKeepsReparentedRow(t *testing.T)
 	}
 }
 
-// In a store that allocates no apply sequences a member pass leaves no mark: a
-// stamp of an earlier chunk is not sent ahead of a change of another apply unit,
-// and that change's own event carries the stored row. No event takes M out of
-// P's windows.
-func TestCollectionRowEvents_PendingStampAheadOfAnotherUnitWithoutSequences(t *testing.T) {
-	e := buildRowEventsEnv(t, false)
-	sub := e.subscribe(subscribe.Scope{Shared: true}, rowEventsUnderP)
-	own := e.stageBatch(object.ReplayBatchChunk, "a")
-	e.reparentBetween("C")
-	require.NoError(t, own())
-	require.Nil(t, e.between)
-	require.Zero(t, e.st.memberPassMaxSeq.Load())
-	require.Zero(t, e.storedRow("M").GetInt(crdt.ApplySeqField))
-
-	events := sub.Events().GetAll()
-	assert.Zero(t, stampEvents(events))
-	assert.Zero(t, removalsOf("M", events))
-	assert.Equal(t, e.heldNow(rowEventsUnderP), heldAfter(map[string]bool{}, events))
-	require.NoError(t, sub.Err())
-}
-
 // A stamp of M's first chunk is pending, a member pass commits and dispatches
 // ahead of a notification of M, and a change of a later apply unit takes M out
 // of a window: the window loses M once, in that change's own event, under its
@@ -1389,8 +1380,7 @@ func TestCollectionRowEvents_RemovalBehindAPendingStampIsTheChangesOwn(t *testin
 
 // A pending stamp flushed ahead of a change of another apply unit is sent only
 // with a captured row that no member pass can have written after: not when the
-// row was not captured, when a pass took a sequence since the stamp, or when the
-// store or the stamp has no sequence to compare. A pass does not write the rows
+// row was not captured or when a pass took a sequence since the stamp. A pass does not write the rows
 // of another shared dataset. Ahead of a change of the chunk that last queued it,
 // and after the replay, the stamp is sent.
 func TestCollectionRowEvents_PendingStampAheadOfAnotherUnit(t *testing.T) {
@@ -1399,10 +1389,10 @@ func TestCollectionRowEvents_PendingStampAheadOfAnotherUnit(t *testing.T) {
 		name                     string
 		queuedBy, flushedIn      uint64
 		aheadOfChange, passSince bool
-		// uncaptured, unsequenced and noSeq drop the stamp's row, the store's sequences and the stamp's own.
-		uncaptured, unsequenced, noSeq bool
-		dataset                        string
-		sent                           bool
+		// uncaptured drops the stamp's row.
+		uncaptured bool
+		dataset    string
+		sent       bool
 	}
 	for _, tc := range []stampCase{
 		{name: "single change after a single change", aheadOfChange: true, passSince: true},
@@ -1415,8 +1405,6 @@ func TestCollectionRowEvents_PendingStampAheadOfAnotherUnit(t *testing.T) {
 		{name: "another unit, row not captured", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, uncaptured: true},
 		{name: "change of the stamp's chunk, row not captured", queuedBy: chunk, flushedIn: chunk, aheadOfChange: true, uncaptured: true, sent: true},
 		{name: "after the replay, row not captured", queuedBy: earlier, uncaptured: true, sent: true},
-		{name: "another unit, store without sequences", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, unsequenced: true},
-		{name: "another unit, stamp without a sequence", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, noSeq: true},
 		{name: "another unit, pass since, another shared dataset", queuedBy: earlier, flushedIn: chunk, aheadOfChange: true, passSince: true, dataset: rowEventsNotes, sent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1428,7 +1416,7 @@ func TestCollectionRowEvents_PendingStampAheadOfAnotherUnit(t *testing.T) {
 			seq := uint64(row.GetInt(crdt.ApplySeqField))
 			require.Zero(t, e.st.memberPassMaxSeq.Load(), "no pass wrote a row")
 			if tc.passSince {
-				e.st.raiseMemberPassMaxSeq(seq + 1)
+				e.st.memberPassMaxSeq.Store(seq + 1)
 			}
 			dataset := cmp.Or(tc.dataset, properties.Dataset)
 			sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: dataset}, nil)
@@ -1441,12 +1429,6 @@ func TestCollectionRowEvents_PendingStampAheadOfAnotherUnit(t *testing.T) {
 			}
 			if tc.uncaptured {
 				entry.stamp.PostDoc = nil
-			}
-			if tc.noSeq {
-				entry.applySeq = 0
-			}
-			if tc.unsequenced {
-				e.st.applySeqs = nil
 			}
 
 			e.st.emitCoalescedStampEntries(e.ctx, coalescedStampBatch{
@@ -1626,7 +1608,17 @@ func TestCollectionRowEvents_OpsReproduceDocWhenAStampIsNotSent(t *testing.T) {
 			mirror := &rowEventsMirror{doc: e.storedRow("M")}
 			before := mirror.doc.Get("modifiedAt").String()
 
-			own := e.stageBatch(object.ReplayBatchChunk, tc.descriptions...)
+			own := e.stageBatch(object.ReplayBatchChunk)
+			var authors []string
+			for i, d := range tc.descriptions {
+				_, author, err := crypto.GenerateRandomEd25519KeyPair()
+				require.NoError(t, err)
+				authors = append(authors, author.Account())
+				ch := rowEventsDescribe(fmt.Sprintf("M-describe-%d", i), d)
+				ch.Timestamp += int64(i + 1)
+				own = e.stage("M", ch)
+				e.signLast("M", author)
+			}
 			e.reparentBetween("X")
 			require.NoError(t, own())
 			require.Nil(t, e.between)
@@ -1634,9 +1626,10 @@ func TestCollectionRowEvents_OpsReproduceDocWhenAStampIsNotSent(t *testing.T) {
 			events := sub.Events().GetAll()
 			require.Zero(t, stampEvents(events))
 			require.Len(t, events, len(tc.descriptions))
-			for _, ev := range events {
+			for i, ev := range events {
 				require.Len(t, ev.Updated, 1)
 				mirror.apply(ev.Updated[0].Ops)
+				assert.Equal(t, authors[i], mirror.doc.GetString("modifiedBy"), "change %s", ev.ChangeId)
 				assert.Equal(t, rowEventsFields(ev.Updated[0].Doc), rowEventsFields(mirror.doc), "change %s", ev.ChangeId)
 			}
 			assert.Equal(t, rowEventsFields(e.storedRow("M")), rowEventsFields(mirror.doc))
@@ -1988,6 +1981,81 @@ func TestCollectionRowEvents_TwoRecordChangeReadsItsRowOnce(t *testing.T) {
 	require.NoError(t, sub.Err())
 }
 
+// rowEventsMove takes M out of C and files it under C2, in two records.
+func rowEventsMove(changeId string) crdt.Change {
+	a := &anyenc.Arena{}
+	path := []string{anytype.TypeId, anytype.FieldDirectCollections}
+	return crdt.Change{
+		ChangeId: changeId, Dataset: properties.Dataset, FormatVersion: properties.FormatVersion, Timestamp: 1_700_000_050,
+		Records: []crdt.RecordChange{
+			{Id: "M", Ops: []crdt.Op{{Type: crdt.OpPull, Path: path, Payload: a.NewString("C")}}},
+			{Id: "M", Ops: []crdt.Op{{Type: crdt.OpAddToSet, Path: path, Payload: a.NewString("C2")}}},
+		},
+	}
+}
+
+// A change of two records of the objects row sends one row: every projected op
+// holds the value of the document the event carries.
+func TestCollectionRowEvents_TwoRecordChangeOfTheRowProjectsOneRow(t *testing.T) {
+	e := newRowEventsEnv(t)
+	e.deliver("C2", cpCollectionCreateChange("C2", "P"))
+	e.deliver("C", cpSetParentChange("C", "C-in", "P"))
+	sub := e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: properties.Dataset}, nil)
+	require.NoError(t, e.stage("M", rowEventsMove("M-move"))())
+
+	events := sub.Events().GetAll()
+	require.Len(t, events, 1)
+	require.Len(t, events[0].Updated, 1)
+	u := events[0].Updated[0]
+	sets := 0
+	for _, op := range u.Ops {
+		if op.Type == crdt.OpSet && len(op.Path) > 0 {
+			sets++
+			assert.Equal(t, u.Doc.Get(op.Path...).String(), op.Payload.String(), "op %v", op.Path)
+		}
+	}
+	assert.NotZero(t, sets)
+	require.NoError(t, sub.Err())
+}
+
+// M stays under P through such a change: a window past an offset keeps it.
+func TestCollectionRowEvents_TwoRecordChangeOfTheRowKeepsAnOffsetWindow(t *testing.T) {
+	e := newRowEventsEnv(t)
+	e.deliver("C2", cpCollectionCreateChange("C2", "P"))
+	e.deliver("C", cpSetParentChange("C", "C-in", "P"))
+	for _, id := range []string{"A0", "Z0", "Z1"} {
+		e.deliver(id, cpMemberCreateChange(id, "P"))
+	}
+	const limit, offset = 2, 1
+	var window []string
+	sub, err := e.st.engine.Subscribe(subscribe.SubConfig{
+		Scope: subscribe.Scope{Shared: true}, Filter: rowEventsUnderP, Sort: query.MustParseSort(crdt.IdField),
+		Limit: limit, Offset: offset, MailboxCap: 4096,
+	}, func(yield func(string, *anyenc.Value)) error {
+		it, err := e.coll.Find(rowEventsUnderP).Sort(crdt.IdField).Limit(limit + 1).Offset(offset).Iter(e.ctx)
+		if err != nil {
+			return err
+		}
+		for it.Next() {
+			d, derr := it.Doc()
+			if derr != nil {
+				return errors.Join(derr, it.Close())
+			}
+			id := d.Value().GetString(crdt.IdField)
+			window = append(window, id)
+			yield(id, anyencx.Clone(d.Value()))
+		}
+		return errors.Join(it.Err(), it.Close())
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Close() })
+	require.Contains(t, window[:limit], "M")
+
+	require.NoError(t, e.stage("M", rowEventsMove("M-move"))())
+	require.Equal(t, []string{"C2", "P"}, cpRowStrings(e.storedRow("M"), anytype.TypeId, anytype.FieldCollections))
+	assert.NoError(t, sub.Err())
+}
+
 // A record write of two records, with no row captured, reads each record's row
 // from storage once: the event carries both.
 func TestCollectionRowEvents_TwoRecordChangeOfAnotherDatasetReadsEachRow(t *testing.T) {
@@ -2003,7 +2071,22 @@ func TestCollectionRowEvents_TwoRecordChangeOfAnotherDatasetReadsEachRow(t *test
 		reads *atomic.Int64
 	)
 	e.between = func() {
-		sub = e.subscribe(subscribe.Scope{ObjectId: "M", Dataset: rowEventsNotes}, nil)
+		obj := e.st.PeekLoaded("M")
+		notes, err := obj.Controller().OpenForRead(e.ctx, rowEventsNotes)
+		require.NoError(t, err)
+		sub, err = e.st.engine.Subscribe(subscribe.SubConfig{Scope: subscribe.Scope{ObjectId: "M", Dataset: rowEventsNotes}, MailboxCap: 4096},
+			func(yield func(string, *anyenc.Value)) error {
+				for _, id := range []string{"n1", "n2"} {
+					doc, err := notes.FindId(e.ctx, id)
+					if err != nil {
+						return err
+					}
+					yield(id, anyencx.Clone(doc.Value()))
+				}
+				return nil
+			})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sub.Close() })
 		reads = e.countEventReads()
 	}
 	require.NoError(t, own())
@@ -2012,7 +2095,7 @@ func TestCollectionRowEvents_TwoRecordChangeOfAnotherDatasetReadsEachRow(t *test
 	events := sub.Events().GetAll()
 	require.Len(t, events, 1)
 	texts := map[string]string{}
-	for _, r := range events[0].Added {
+	for _, r := range events[0].Updated {
 		texts[r.Id] = r.Doc.GetString("text")
 	}
 	assert.Equal(t, map[string]string{"n1": "hi", "n2": "second"}, texts)
@@ -2183,7 +2266,6 @@ func TestCollectionRowEvents_ResolvePostDoc(t *testing.T) {
 		name     string
 		dataset  string
 		rowId    string
-		noSeqs   bool
 		docSeq   int
 		batchSeq uint64
 		passMax  uint64
@@ -2199,17 +2281,10 @@ func TestCollectionRowEvents_ResolvePostDoc(t *testing.T) {
 		{name: "row gone", rowId: "absent", docSeq: 5, passMax: 9},
 		{name: "row tombstoned below the capture", rowId: "deleted", docSeq: 5, passMax: 9},
 		{name: "read fails", rowId: "unreadable", docSeq: 5, passMax: 9, wantErr: true},
-		{name: "captured row without a sequence", rowId: "unstamped", passMax: 0, want: "stored"},
-		{name: "store without sequences", rowId: "unstamped", noSeqs: true, docSeq: 5, want: "stored"},
-		{name: "store without sequences, row tombstoned", rowId: "deleted", noSeqs: true, docSeq: 5},
-		{name: "store without sequences, read fails", rowId: "unreadable", noSeqs: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Store{}
-			if !tc.noSeqs {
-				s.applySeqs = crdt.NewApplySeqAllocator(nil)
-			}
-			s.raiseMemberPassMaxSeq(tc.passMax)
+			s.memberPassMaxSeq.Store(tc.passMax)
 			dataset := tc.dataset
 			if dataset == "" {
 				dataset = properties.Dataset
@@ -2272,15 +2347,6 @@ func TestCollectionRowEvents_RolledBackPassLeavesTheWatermark(t *testing.T) {
 	assert.Equal(t, before, e.st.memberPassMaxSeq.Load())
 }
 
-// The member-pass watermark only rises.
-func TestCollectionRowEvents_MemberPassMaxSeqIsMonotonic(t *testing.T) {
-	s := &Store{}
-	for _, seq := range []uint64{3, 7, 5, 7, 0} {
-		s.raiseMemberPassMaxSeq(seq)
-	}
-	assert.EqualValues(t, 7, s.memberPassMaxSeq.Load())
-}
-
 func TestCollectionRowEvents_CarriedSeq(t *testing.T) {
 	a := &anyenc.Arena{}
 	row := a.NewObject()
@@ -2296,7 +2362,6 @@ func TestCollectionRowEvents_CarriedSeq(t *testing.T) {
 		{"row written after the event's chunk", 5, 8, row, 9},
 		{"row of the event's chunk", 5, 9, row, 5},
 		{"row of the event", 9, 0, row, 9},
-		{"event without a sequence", 0, 0, row, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, carriedSeq(tc.seq, tc.batchSeq, tc.row))

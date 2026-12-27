@@ -716,7 +716,7 @@ func (s *Store) emitCoalescedStampEntries(ctx context.Context, b coalescedStampB
 // memberPassMayFollow reports whether a collection member pass may have
 // written the dataset's row of an object after seq.
 func (s *Store) memberPassMayFollow(dataset string, seq uint64) bool {
-	return dataset == properties.Dataset && (s.applySeqs == nil || seq == 0 || seq < s.memberPassMaxSeq.Load())
+	return dataset == properties.Dataset && seq < s.memberPassMaxSeq.Load()
 }
 
 // emitObjectStamp feeds the subscription engine one synthetic update carrying ev.stamp when scope matches.
@@ -797,9 +797,8 @@ func (s *Store) resolvePostDoc(ctx context.Context, r postDocRead) (*anyenc.Valu
 		return r.captured, nil
 	}
 	docSeq := uint64(r.captured.GetInt(crdt.ApplySeqField))
-	ordered := s.applySeqs != nil && docSeq > 0
 	seen := max(docSeq, r.batchSeq)
-	if ordered && seen >= s.memberPassMaxSeq.Load() {
+	if seen >= s.memberPassMaxSeq.Load() {
 		return r.captured, nil
 	}
 	// The controller holds the objects collection: the read opens nothing under the engine's lock.
@@ -807,7 +806,7 @@ func (s *Store) resolvePostDoc(ctx context.Context, r postDocRead) (*anyenc.Valu
 	if err != nil || stored == nil {
 		return nil, err
 	}
-	if ordered && uint64(stored.GetInt(crdt.ApplySeqField)) <= seen {
+	if uint64(stored.GetInt(crdt.ApplySeqField)) <= seen {
 		return r.captured, nil
 	}
 	return stored, nil
@@ -850,8 +849,6 @@ func (s *Store) appliedPostValueFor(ctx context.Context, obj *object.Object, ch 
 	}
 	if err != nil {
 		logPostValueReadFailed(ch, ar.Id, err)
-	} else if captured && row == ar.PostDoc {
-		return capturedRows(records)
 	}
 	return func(i int) (*anyenc.Value, error) {
 		if i < 0 || i >= len(records) || !liveRecord(&records[i]) {
@@ -1498,7 +1495,7 @@ func stampOps(ops []crdt.Op, row *anyenc.Value) []crdt.Op {
 // row's own when the row was written after the event's apply unit, seq
 // otherwise. batchSeq is the unit's highest sequence in a chunk, 0 outside one.
 func carriedSeq(seq, batchSeq uint64, row *anyenc.Value) uint64 {
-	if row == nil || seq == 0 {
+	if row == nil {
 		return seq
 	}
 	if rowSeq := uint64(row.GetInt(crdt.ApplySeqField)); rowSeq > max(seq, batchSeq) {

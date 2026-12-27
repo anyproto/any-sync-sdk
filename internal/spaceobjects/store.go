@@ -3049,7 +3049,7 @@ func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectio
 		if len(updated) > 0 {
 			// Raised ahead of the commit: an event built once the rows are
 			// visible finds the mark above them.
-			s.raiseMemberPassMaxSeq(updated[len(updated)-1].seq)
+			s.memberPassMaxSeq.Store(updated[len(updated)-1].seq)
 		}
 		if cErr := tx.Commit(); cErr != nil {
 			storeLog.Warn("collections: commit member refinalize failed", zap.Error(cErr))
@@ -3060,15 +3060,6 @@ func (s *Store) refinalizeCollectionMembersLocked(ctx context.Context, collectio
 			if !isLast && s.CollectionParent(collectionId) != targetParent {
 				return
 			}
-		}
-	}
-}
-
-func (s *Store) raiseMemberPassMaxSeq(seq uint64) {
-	for {
-		cur := s.memberPassMaxSeq.Load()
-		if seq <= cur || s.memberPassMaxSeq.CompareAndSwap(cur, seq) {
-			return
 		}
 	}
 }

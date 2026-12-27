@@ -116,7 +116,7 @@ type RemovedRecord struct {
 //     An event of an `objects` row that a collection member pass rewrote after
 //     the change committed carries the stored row and reports that row's
 //     ApplySeq; its VersionId, and its ChangeId and TraceIds when it has them,
-//     stay the change's. An event of an `objects` change that finds its row
+//     stay the change's. An event of a change of any dataset that finds its row
 //     deleted or purged by the time it is built reports the row as
 //     RemoveDeleted under its own ChangeId and ApplySeq.
 //  3. Per-path optimistic rebase: compare field versions via record._ver, never

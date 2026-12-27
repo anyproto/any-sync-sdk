@@ -222,7 +222,8 @@ type TypesAPI interface {
 	RemovePart(ctx context.Context, typeId, partId string) error
 
 	// Datasets returns the type's dataset definitions across every part
-	// (the compiled view — orphan/invalid records folded out).
+	// (the compiled view — orphan records folded out, invalid datasets
+	// listed with Invalid and InvalidReason).
 	Datasets(ctx context.Context, typeId string) ([]DatasetDef, error)
 
 	// AddDataset declares a dataset on an existing part. The definition
@@ -425,8 +426,9 @@ type DatasetDraft struct {
 
 	// Indexes are the initial declared indexes. Records datasets only.
 	Indexes []IndexDraft
-	// Fields are the initial field definitions. Records datasets only —
-	// a module owns its schema and refuses fields.
+	// Fields are the initial field definitions, at least one unless the
+	// dataset is Dynamic. Records datasets only — a module owns its
+	// schema and refuses fields.
 	Fields []DatasetFieldDraft
 }
 

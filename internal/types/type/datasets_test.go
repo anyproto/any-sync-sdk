@@ -536,7 +536,7 @@ func TestCompileDatasetDefs_SearchTextForms(t *testing.T) {
 	single.Set(typetype.SearchKeyTitle, arena.NewString("title"))
 	single.Set(typetype.SearchKeyText, arena.NewString("body"))
 	require.NoError(t, ctrl.ApplyChange(ctx, defsChange("v1", "c1", "head-single", true,
-		headPayload(arena, "articles", map[string]any{typetype.DefFieldSearch: single}))))
+		headPayload(arena, "articles", map[string]any{typetype.DefFieldDynamic: true, typetype.DefFieldSearch: single}))))
 
 	// Array wire form keeps declaration order.
 	multiArr := arena.NewArray()
@@ -546,7 +546,7 @@ func TestCompileDatasetDefs_SearchTextForms(t *testing.T) {
 	multi.Set(typetype.SearchKeyText, multiArr)
 	multi.Set(typetype.SearchKeyScope, arena.NewString("email"))
 	require.NoError(t, ctrl.ApplyChange(ctx, defsChange("v2", "c2", "head-multi", true,
-		headPayload(arena, "emails", map[string]any{typetype.DefFieldSearch: multi}))))
+		headPayload(arena, "emails", map[string]any{typetype.DefFieldDynamic: true, typetype.DefFieldSearch: multi}))))
 
 	// A duplicate-key array (a raw peer write — the create hook doesn't
 	// inspect search) folds Invalid via ValidateDatasetDecl: visible for
@@ -557,7 +557,7 @@ func TestCompileDatasetDefs_SearchTextForms(t *testing.T) {
 	dup := arena.NewObject()
 	dup.Set(typetype.SearchKeyText, dupArr)
 	require.NoError(t, ctrl.ApplyChange(ctx, defsChange("v3", "c3", "head-dup", true,
-		headPayload(arena, "dups", map[string]any{typetype.DefFieldSearch: dup}))))
+		headPayload(arena, "dups", map[string]any{typetype.DefFieldDynamic: true, typetype.DefFieldSearch: dup}))))
 
 	compiled, err := types.CompileDatasetDefs(ctx, db, testObjectId, nil)
 	require.NoError(t, err)
@@ -737,6 +737,8 @@ func TestCompileTypeParts_ModulesAndCollections(t *testing.T) {
 		fieldPayload(arena, "h-canonical", "text", "string", nil))))
 	require.NoError(t, ctrl.ApplyChange(ctx, defsChange("f2", "cf2", "f-seg", true,
 		fieldPayload(arena, "h-records", "speaker", "string", nil))))
+	require.NoError(t, ctrl.ApplyChange(ctx, defsChange("f3", "cf3", "f-samples", true,
+		fieldPayload(arena, "h-samples", "value", "string", nil))))
 
 	ct, err := types.CompileTypeParts(ctx, db, testObjectId, modules)
 	require.NoError(t, err)

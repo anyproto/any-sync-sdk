@@ -376,8 +376,8 @@ func TestE2E_UserDatasets_DefineAndUpsert(t *testing.T) {
 		Key: "notes", Fields: []space.DatasetFieldDraft{{Key: "text", Kind: space.PropertyKindString, MutableBy: space.MutableByAnyone}},
 	})
 	require.NoError(t, err)
-	_, err = sp.Types().AddDataset(ctx, typeId, partId, space.DatasetDraft{Key: "notes"})
-	require.Error(t, err, "duplicate key within the type")
+	_, err = sp.Types().AddDataset(ctx, typeId, partId, space.DatasetDraft{Key: "notes", Dynamic: true})
+	require.ErrorContains(t, err, "already declared", "duplicate key within the type")
 
 	// A field added to a Dynamic dataset is free keyspace: a draft asking
 	// for an author rule, a stamp or a non-synced scope is a validation

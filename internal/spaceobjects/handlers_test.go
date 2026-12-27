@@ -296,8 +296,9 @@ func landDefinition(t *testing.T, ctx context.Context, store *Store, typeId, dat
 	require.NoError(t, coll.UpsertOne(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%q,"_ver":{"id":%q}}`, row[0], row[1]))))
 }
 
-// A change to the objects row names the properties a $set writes; an
-// $unset names its owner only, and an owner with no id names nothing.
+// A change to the objects row names the properties a $set or a path $unset
+// writes; a multi-field $unset names its owner only, and an owner with no id
+// names nothing.
 func TestStore_DataVersionForChange_ObjectsRow(t *testing.T) {
 	ctx, store := gateStore(t)
 	landDefinition(t, ctx, store, "typeT", typetype.ShortIdsDataset, [2]string{"sA", "v001"})

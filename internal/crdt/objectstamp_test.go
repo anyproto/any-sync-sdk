@@ -3,6 +3,7 @@ package crdt
 import (
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
@@ -386,8 +387,8 @@ func TestObjectStamp_GatedOutStampNotReported(t *testing.T) {
 	assert.NotNil(t, ctrl.Get(ctx, stampNotes, "r2"), "the dataset write itself landed")
 }
 
-// Deleting an already-deleted record writes nothing and stamps nothing.
-func TestObjectStamp_RedeleteNoStamp(t *testing.T) {
+// Deleting an already-deleted record keeps the tombstone and stamps the object.
+func TestObjectStamp_RedeleteStamps(t *testing.T) {
 	ctrl, _ := newStampFixture(t, notesSchema)
 	a := &anyenc.Arena{}
 	createObjectsRow(t, ctrl, "v1", 100)
@@ -400,8 +401,47 @@ func TestObjectStamp_RedeleteNoStamp(t *testing.T) {
 	res, err := ctrl.ApplyChangeWithResult(ctx, stampChange(stampNotes, "v4", 400,
 		RecordChange{Id: "r1", Ops: []Op{{Type: OpDelete}}}))
 	require.NoError(t, err)
-	assert.Empty(t, res.ObjectStamps)
-	assert.EqualValues(t, 300, modifiedAtOf(t, ctrl))
+	assert.Len(t, res.ObjectStamps, 1)
+	assert.EqualValues(t, 400, modifiedAtOf(t, ctrl))
+}
+
+// A write that races the delete of its record leaves the same stamp in either
+// delivery order.
+func TestObjectStamp_RaceWithDeleteConverges(t *testing.T) {
+	notes := notesSchema
+	notes.Fields = append(slices.Clone(notes.Fields), schema.Field{Id: "tags", Schema: &schema.Schema{Kind: schema.KindArray, Items: schema.Leaf(schema.KindString)}})
+	a := &anyenc.Arena{}
+	del := RecordChange{Id: "r1", Ops: []Op{{Type: OpDelete}}}
+	mixed := a.NewObject()
+	mixed.Set("tags.x", a.NewString("no"))
+	mixed.Set("text", a.NewString("bye"))
+	for name, tc := range map[string]struct {
+		racing RecordChange
+		stamp  VersionId
+	}{
+		"edit":                    {RecordChange{Id: "r1", Ops: []Op{setOp(a, "text", "bye")}}, "v4"},
+		"upsert":                  {RecordChange{Id: "r1", Upsert: true, Ops: []Op{setOp(a, "text", "bye")}}, "v4"},
+		"delete":                  {del, "v4"},
+		"partly malformed":        {RecordChange{Id: "r1", Ops: []Op{{Type: OpSet, Payload: mixed}}}, "v4"},
+		"no ops":                  {RecordChange{Id: "r1"}, "v3"},
+		"upsert, no ops":          {RecordChange{Id: "r1", Upsert: true}, "v3"},
+		"reserved field":          {RecordChange{Id: "r1", Ops: []Op{setOp(a, "_x", "bye")}}, "v3"},
+		"set on an array's child": {RecordChange{Id: "r1", Ops: []Op{setOp(a, "tags.x", "no")}}, "v3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first, second := stampChange(stampNotes, "v3", 300, del), stampChange(stampNotes, "v4", 400, tc.racing)
+			for _, order := range [][]Change{{first, second}, {second, first}} {
+				ctrl, _ := newStampFixture(t, notes)
+				createObjectsRow(t, ctrl, "v1", 100)
+				require.NoError(t, ctrl.ApplyChange(ctx, stampChange(stampNotes, "v2", 200,
+					RecordChange{Id: "r1", Upsert: true, Ops: []Op{setOp(a, "text", "hello")}})))
+				for _, ch := range order {
+					require.NoError(t, ctrl.ApplyChange(ctx, ch))
+				}
+				assert.Equal(t, tc.stamp, GetRecordVersion(ctrl.Get(ctx, stampShared, stampObjectId), "modifiedAt"), "%s delivered first", order[0].VersionId)
+			}
+		})
+	}
 }
 
 // An upsert with no ops still materializes the record: a write.

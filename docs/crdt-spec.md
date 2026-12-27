@@ -104,6 +104,8 @@ A create is usually `upsert: true` with a multi-field `$set` (§5.1). Concurrent
 
 `delete` needs no flag: deleting an absent record writes a tombstone, so a delete beats a create it hasn't seen. A delete that carries the flag also applies the creation-marker min rule when it reaches a tombstone (§3.4).
 
+**A write refused for want of its record is not stored.** On the local-write path, a strict modify of a record that does not exist here, and a delete that the handler's `BeforeDelete` refuses for such a record, are left out of the change and returned as rejections, because a peer that has the record would accept them. When no record of the batch is left, no change is created and the result has no `ChangeId`.
+
 #### Empty record id
 
 A `RecordChange` with an empty `id` gets one derived from the change's `changeId`:
@@ -531,7 +533,7 @@ type Handler interface {
 }
 ```
 
-Any hook may be a no-op; `DefaultHandler` is the embeddable no-op base. Errors follow §7.2: a `BeforeModify` error drops the op (per key for the multi-field form); a `BeforeCreate` or `BeforeDelete` error drops the whole `RecordChange`. Rejections wrap `ErrValidation` and appear in the apply result; the change still commits to the tree.
+Any hook may be a no-op; `DefaultHandler` is the embeddable no-op base. Errors follow §7.2: a `BeforeModify` error drops the op (per key for the multi-field form); a `BeforeCreate` or `BeforeDelete` error drops the whole `RecordChange`. Rejections wrap `ErrValidation` and appear in the apply result; the change is in the tree already. A local delete of an absent record asks `BeforeDelete` before that as well (§3.3).
 
 **ChangeCtx** carries:
 
@@ -548,7 +550,7 @@ Any hook may be a no-op; `DefaultHandler` is the embeddable no-op base. Errors f
 
 Fields a schema declares `derived` are writable only through `Sink`: the content gate rejects input ops on them.
 
-**ObjectStamper** is the reverse direction, for the handler of a shared dataset (the per-space `objects` row). `StampObject(ctx, sink)` runs once per applied synced change on any other dataset of the object, after its records ran and whenever at least one record created, deleted, or had an op accepted by `BeforeModify` (a fully rejected change stamps nothing). The derived ops apply to the object's row with the change's versionId as a strict update; an absent or tombstoned row is left alone. This is how `modifiedAt` / `modifiedBy` track writes to editor blocks, chat messages and runtime datasets. Local and account-route changes never trigger it, because their versions belong to other domains. It is SDK-internal; consumer datasets can't declare one.
+**ObjectStamper** is the reverse direction, for the handler of a shared dataset (the per-space `objects` row). `StampObject(ctx, sink)` runs once per applied synced change on any other dataset of the object, after its records ran and whenever at least one record created, deleted, or had an op accepted by `BeforeModify` (a fully rejected change stamps nothing). A well-formed write to a tombstone changes no content but stamps too, so an edit that races a delete leaves the same stamp in either delivery order. The handler can't judge that write, because the tombstone keeps no fields: one that it rejects on the live record stamps only when it arrives after the delete. The derived ops apply to the object's row with the change's versionId as a strict update; an absent or tombstoned row is left alone. This is how `modifiedAt` / `modifiedBy` track writes to editor blocks, chat messages and runtime datasets. Local and account-route changes never trigger it, because their versions belong to other domains. It is SDK-internal; consumer datasets can't declare one.
 
 ### 8.1 Registration
 
@@ -699,8 +701,8 @@ type ModifyResult struct {
 - Records are strict by default; `RecordModify.Upsert` creates absent records. A typical create is one multi-field `$set` with `Upsert: true`.
 - `Modify` returns once any-sync has committed the change locally, online or not.
 - `RecordIds[i]` is the resolved id. Empty ids become `base58(xxh3-64(ChangeId))`, with `:<index>` from the second empty id on (§3.3). Type and property creates read their id from `RecordIds[0]`.
-- `Rejections` lists what the change carried but didn't apply; the change still committed.
-- `Delete` writes sticky tombstones for `RecordIds`, including ids with no local record.
+- `Rejections` lists what didn't apply. The change still committed, without the records refused because this device doesn't have them; if that is all of them, there is no change (§3.3).
+- `Delete` writes sticky tombstones for `RecordIds`, including ids with no local record unless the handler refuses that delete (§3.3).
 - `ScopeLocal` writes device-local fields on existing records without a DAG change (§9.1).
 
 ### 12.1 Property-scope Writes
@@ -714,7 +716,7 @@ Properties().Set(ctx, objectId, ownerId, patch) (ModifyResult, error)  // ownerI
 All keys in a patch must share one scope, because routes commit independently and can't roll back together; mixed-scope patches are rejected. `synced` properties go through the object's CRDT, `account` properties through the tech-space carrier record, `local` properties through `Object.LocalSet`. The returned `VersionId` is in the domain of the route that wrote.
 
 ### 12.2 Batches
-One `ModifyBatch` is one change on one dataset of one object, with any number of records. `ModifyMany` takes several batches for the same object, possibly on different datasets: it validates all of them first and writes none if any fails, then writes one change per batch in input order. There is no cross-object atomicity. `Space.Upsert(UpsertBatch)` is the schema-driven bulk ingest ([user-datasets.md](user-datasets.md)).
+One `ModifyBatch` is one change on one dataset of one object, with any number of records. `ModifyMany` takes several batches for the same object, possibly on different datasets: it validates all of them first and writes none if any fails, then writes one change per batch in input order (none for a batch whose records are all absent here, §3.3). There is no cross-object atomicity. `Space.Upsert(UpsertBatch)` is the schema-driven bulk ingest ([user-datasets.md](user-datasets.md)).
 
 ---
 
@@ -864,7 +866,7 @@ Device B: $inc(views, 1) at v31
 ```
 Both apply in either order: `views = previous + 2`, `_ver.views` untouched.
 
-A `$inc` never arrives before the change that created its record: the DAG delivers ancestors first (§17).
+A received `$inc` never applies before the change that created its record: the DAG delivers ancestors first, and the apply gate holds it back while that change is parked (§17).
 
 ### 15.6 Concurrent `$incGated` (not convergent)
 
@@ -897,9 +899,9 @@ Use `$inc` for counters. Use `$incGated` only when the absolute post-mutation va
 
 ## 17. Design Notes
 
-1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
+1. **Modify-before-create can't happen.** any-sync is a DAG: every change lists its causal parents in `prevIds`, and a receiver applies a change only after all of them. A modify of a record has the creating change in its ancestry, so it can't be delivered first by a correct peer. Nor can it apply first when the creating change is parked (§8.2): the apply gate parks it behind that change ([types-properties.md](types-properties.md) § Gate). A writer can't break this by naming a record it doesn't have: a local strict modify of one, also of one whose create is still parked, is refused before it is stored (§3.3). Other local writes skip the gate and apply at once, also over a parked change. The strict-modify skip on an absent record is a backstop against buggy or adversarial peers, not a race to design for.
 
-2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and always applies first. Divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. Declared array fields avoid this restriction via hashed LWW-Element-Set `_ver` nodes (§5.3–5.4); undeclared `Dynamic` arrays follow the same single-mode rule as `$inc` (§15.4).
+2. **`$inc` converges under DAG delivery.** `$inc` doesn't update `_ver`, which makes it commute with itself. A stale `$set` can't clobber an increment that saw it: the `$set` is in the `$inc`'s ancestry and applies first, also when it is parked (note 1). The exception is a local `$inc` over a `$set` still parked on that device: the `$set` applies after it there and overwrites it. Any other divergence needs a `$set` and an `$inc` on the same field that are concurrent, which has no correct answer ("reset to 100" and "add 1" in parallel) and signals a schema mistake: a field is either a counter (only `$inc`) or a settable value (only `$set`). `$incGated` exists for the last-writer-wins case. Declared array fields avoid this restriction via hashed LWW-Element-Set `_ver` nodes (§5.3–5.4); undeclared `Dynamic` arrays follow the same single-mode rule as `$inc` (§15.4).
 
 3. **`_ver.id` min-update is transactional.** `lowerCreationMarker` mutates the record even when every op is otherwise dropped (the sticky-tombstone case). It runs inside the change's `WriteTx`, so a crash can't persist the marker without the rest of the change.
 

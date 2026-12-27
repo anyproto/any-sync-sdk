@@ -55,6 +55,8 @@ any of its datasets (editor blocks, chat messages, runtime datasets).
   change's VersionId, LWW like any field. The pair moves together, so a
   converged row names the signer of the change that set the time.
   Concurrent writers resolve by VersionId, not wall clock.
+- A write to a deleted dataset record moves them too, so an edit that
+  races the delete leaves the same stamps in either delivery order.
 - Local- and account-route writes never move them.
 - A stamp never creates a row. If a content change applies before the
   row's creating change (a parked create draining later), the row

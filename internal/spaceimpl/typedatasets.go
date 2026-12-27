@@ -760,6 +760,11 @@ func (t *typesAPI) RemovePart(ctx context.Context, typeId, partId string) error 
 	if partId == "" {
 		return errors.New("typesAPI: part id required")
 	}
+	// The ids to delete are read from the type's collections, which a
+	// rebuild of the type empties until it finishes.
+	if _, err := t.parent.store.Get(ctx, typeId); err != nil {
+		return fmt.Errorf("typesAPI: remove part: %w", err)
+	}
 	ct, err := t.compiled(ctx, typeId)
 	if err != nil {
 		return err
@@ -919,6 +924,11 @@ func (t *typesAPI) RemoveDataset(ctx context.Context, typeId, datasetDefId strin
 	}
 	if datasetDefId == "" {
 		return errors.New("typesAPI: definition id required")
+	}
+	// The heads are read from the type's collections, which a rebuild of
+	// the type empties until it finishes.
+	if _, err := t.parent.store.Get(ctx, typeId); err != nil {
+		return fmt.Errorf("typesAPI: remove dataset definition: %w", err)
 	}
 	// Resolve the id's dataset key from the raw heads — the caller may
 	// hold a LOSING duplicate's id (a DefId read before convergence),

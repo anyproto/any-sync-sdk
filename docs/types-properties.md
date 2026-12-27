@@ -175,8 +175,8 @@ applies it. Local writes skip it.
    with a lower `orderId`, whichever records the two name. It can depend on
    that change: a strict modify lands nothing before the create of its
    record, and a `$inc` before it is overwritten by it. It waits for the
-   parked change's `pending` pairs and for all of its own, which a rebuild of
-   their owner can take away again.
+   parked change's `pending` pairs and for all of its own: a rebuild of
+   their owner that a restart cut takes them away until it finishes.
 4. Nothing to wait for and a current registration: the change applies.
    Values under a deleted owner are shed at apply.
 5. Nothing to wait for, and the dataset is registered nowhere because its
@@ -242,8 +242,11 @@ scans the whole collection. A row is ready when every pending pair is
 satisfied and its dataset is registered. Each ready row is decoded and
 applied through its object, bypassing the gate, with `orderId` as the
 VersionId; a Controller with a stale registration is evicted and reloaded
-first. The transaction that applies the change deletes the row, so a parked
-change applies once.
+first. Before it applies a row the pass checks every pair of the decoded
+change's `DataVersion` again, not only the pending ones, so a change that
+names a definition whose rebuild a restart cut stays parked until that
+rebuild finishes. The transaction that applies the change deletes the row,
+so a parked change applies once.
 
 The ready rows of one object are applied in `orderId` order, the order of
 its tree, because a handler's verdict can depend on it: a strict update

@@ -522,7 +522,7 @@ func TestObject_ProtoMarksDrainAndNormalizerPaths(t *testing.T) {
 
 		normCalls = 0
 		o2 := &Object{signKey: priv, codec: NewCodec(), ctrl: newCtrl(), spaceId: "space-p", tree: tree}
-		require.NoError(t, o2.ctrl.ResetForReindexWith(ctx, nil, nil))
+		require.NoError(t, o2.ctrl.ResetForReindexWith(ctx, nil, crdt.ReindexRewind{}))
 		require.NoError(t, o2.ctrl.MarkReindexWiped(ctx))
 		require.NoError(t, o2.ColdRestore(ctx))
 		assert.Equal(t, 3, normCalls)

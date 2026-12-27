@@ -87,6 +87,11 @@ func (d *ucDev) open() {
 	db, err := anystore.Open(d.ctx, d.path, nil)
 	require.NoError(d.t, err)
 	d.db = db
+	d.openStore(db)
+}
+
+// openStore opens the store over db, which wraps d.db.
+func (d *ucDev) openStore(db anystore.DB) {
 	st := NewStore(StoreConfig{DB: db, SpaceId: ucSpaceId, ExtTypes: d.ext})
 	require.NoError(d.t, st.EnsureApplySeq(d.ctx))
 	_ = st.cache.Close(context.Background())
@@ -131,6 +136,12 @@ func (d *ucDev) load(ctx context.Context, s *Store, id string) (ret *object.Obje
 	needWipe := len(stale) > 0 || (pending && !ctrl.ReindexWiped())
 	resume := !needWipe && pending
 	rebuilding := needWipe || resume
+	ls := s.beginLoad(id)
+	defer s.endLoad(id, ls)
+	ls.publish(nil)
+	if rebuilding {
+		ls.addFlags(loadFlagRebuilding)
+	}
 	wasGapped := s.gaps != nil && s.gaps.Has(id)
 	if rebuilding && s.gaps != nil {
 		s.gaps.Set(id, true)

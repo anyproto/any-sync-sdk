@@ -182,7 +182,7 @@ func (o storeOver) open(t *testing.T, e *loadEnv) (*Store, *GapSet) {
 }
 
 // failingTreeSpace is a space whose tree builds fail with the error
-// fail returns.
+// fail returns, and run when it returns nil.
 type failingTreeSpace struct {
 	commonspace.Space
 	fail func() error
@@ -192,14 +192,16 @@ func (s failingTreeSpace) TreeBuilder() objecttreebuilder.TreeBuilder {
 	return failingTreeBuilder{TreeBuilder: s.Space.TreeBuilder(), fail: s.fail}
 }
 
-// failingTreeBuilder fails every BuildTree with the error fail returns.
 type failingTreeBuilder struct {
 	objecttreebuilder.TreeBuilder
 	fail func() error
 }
 
-func (b failingTreeBuilder) BuildTree(context.Context, string, objecttreebuilder.BuildTreeOpts) (objecttree.ObjectTree, error) {
-	return nil, b.fail()
+func (b failingTreeBuilder) BuildTree(ctx context.Context, id string, opts objecttreebuilder.BuildTreeOpts) (objecttree.ObjectTree, error) {
+	if err := b.fail(); err != nil {
+		return nil, err
+	}
+	return b.TreeBuilder.BuildTree(ctx, id, opts)
 }
 
 // openedTreeSpace is a space that runs opened after every tree build.

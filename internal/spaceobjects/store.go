@@ -309,6 +309,16 @@ type Store struct {
 	// indexHeld: type objects mid-replay, whose datasets the worker
 	// leaves alone.
 	indexHeld map[string]struct{}
+
+	// defRebuilds: the definition objects listed on the space row as
+	// rebuilding (defrebuild.go). defRebuildCount is its size, read
+	// without the lock.
+	defRebuildMu    sync.Mutex
+	defRebuilds     map[string]struct{}
+	defRebuildCount atomic.Int32
+	// frozenParts: the parts of each definition object that answers from
+	// a frozen view, as compiled before its wipe.
+	frozenParts map[string]*types.CompiledType
 	// buildMu orders build reports against a subscription being added;
 	// building is the dataset whose build is in flight.
 	buildMu  sync.Mutex
@@ -347,6 +357,8 @@ type Store struct {
 	sweepActive    sync.WaitGroup
 	sweepStarted   bool
 	sweepClosed    bool
+	// sweepRetries: objects whose rebuild failed, by id.
+	sweepRetries map[string]*sweepRetry
 	// datasetVersions holds per-dataset runtime handler version overrides.
 	datasetVersions map[string]int
 	// gaps holds the ids of objects whose stored changes may sit above
@@ -874,6 +886,7 @@ func NewStore(cfg StoreConfig) *Store {
 	s.cache = ocache2.New(s.load, ocache2.Options{TTL: objectCacheTTL, GCPeriod: objectCacheGC})
 	s.readers = ocache2.New(s.openReader, ocache2.Options{TTL: objectCacheTTL, GCPeriod: objectCacheGC})
 	s.passCond = sync.NewCond(&s.passStateMu)
+	s.loadDefinitionRebuilds(context.Background())
 	s.initCollectionParents(context.Background())
 	s.drainer = newDrainer(s)
 	s.drainer.Run()
@@ -900,6 +913,7 @@ func (s *Store) Close() error {
 	}
 	s.closeReaders()
 	s.closeCollectionPasses()
+	s.reg.UnfreezeAll()
 	if s.engine != nil {
 		_ = s.engine.Close()
 	}
@@ -1024,13 +1038,26 @@ func datasetSchema(d handler.Dataset) schema.Dataset {
 // object (deterministic fold of its `datasets` records), every part's
 // datasets flattened.
 func (s *Store) DatasetDefs(ctx context.Context, typeId string) ([]types.CompiledDataset, error) {
-	return types.CompileDatasetDefs(ctx, s.db, typeId, s.moduleInfos)
+	ct, err := s.TypeParts(ctx, typeId)
+	if err != nil || ct == nil {
+		return nil, err
+	}
+	return ct.Datasets, nil
 }
 
 // TypeParts returns the compiled parts of one type object with their
-// datasets. Nil when the type declares nothing.
+// datasets. Nil when the type declares nothing. A type that is being
+// rebuilt answers with the parts it held before the rebuild.
 func (s *Store) TypeParts(ctx context.Context, typeId string) (*types.CompiledType, error) {
-	return types.CompileTypeParts(ctx, s.db, typeId, s.moduleInfos)
+	if parts, frozen := s.frozenPartsOf(typeId); frozen {
+		return parts, nil
+	}
+	ct, err := types.CompileTypeParts(ctx, s.db, typeId, s.moduleInfos)
+	// A rebuild that froze the type during the compile may have wiped what it read.
+	if parts, frozen := s.frozenPartsOf(typeId); frozen {
+		return parts, nil
+	}
+	return ct, err
 }
 
 // Modules returns the compile-time module catalog (records included).
@@ -1109,8 +1136,10 @@ func (s *Store) DatasetOwners(dataset string) ([]string, bool) {
 // objectsHandler is the objects-row handler: kinds off the registry,
 // module namespaces off the catalog's owner sets, and the reserved
 // carrier rule off the same sets.
-func (s *Store) objectsHandler() *properties.SystemPropertiesHandler {
-	h := properties.NewWithGrants(s.reg, s.ModuleGrants)
+// objectId's controller reads the definitions objectId holds from its
+// collections.
+func (s *Store) objectsHandler(objectId string) *properties.SystemPropertiesHandler {
+	h := properties.NewWithGrants(s.reg.Own(objectId), s.ModuleGrants)
 	h.ReservedCarrier = s.ReservedCarrier
 	h.Classify = s.Classify
 	h.SpaceIndexId = s.spaceIndexObjId
@@ -2813,6 +2842,18 @@ func (s *Store) initCollectionParents(ctx context.Context) {
 	}
 
 	parents := make(map[string]string)
+	// The row of a collection whose rebuild a restart cut holds a replay
+	// in progress: at open the collection takes the parent its members
+	// were last finalized with.
+	ackedForCut := func(m map[string]string) {
+		for _, cid := range s.rebuildingDefinitions() {
+			if ap := acked[cid]; ap != "" {
+				m[cid] = ap
+			} else {
+				delete(m, cid)
+			}
+		}
+	}
 	seedFromAckedOnScanErr := func() {
 		fallback := make(map[string]string, len(acked)+len(parents))
 		for cid, ap := range acked {
@@ -2821,6 +2862,7 @@ func (s *Store) initCollectionParents(ctx context.Context) {
 			}
 		}
 		maps.Copy(fallback, parents)
+		ackedForCut(fallback)
 		s.collectionParentsMu.Lock()
 		s.collectionParents = fallback
 		s.collectionParentsMu.Unlock()
@@ -2867,6 +2909,7 @@ func (s *Store) initCollectionParents(ctx context.Context) {
 			_ = iter.Close()
 		}
 	}
+	ackedForCut(parents)
 	s.collectionParentsMu.Lock()
 	s.collectionParents = parents
 	s.collectionParentsMu.Unlock()

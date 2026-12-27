@@ -89,9 +89,7 @@ Each value of a module's `Variant` constant except `correct` puts back one bug o
 
 ### 4. Open bugs of the shipped code
 
-A run in this group follows the code as it is and must fail until it is fixed. No run is in it now; the bug below has no model.
-
-- **A change loses its values while its type object is rebuilt** (no run): the wipe drops the type's `properties` before its `shortIds`, so between the two drops the gate passes a change whose properties the handler no longer knows. The drain doesn't ask the gate again, so a parked change that it had already collected loses its values at any time until the type's replay restores the definition. `CursorWindowCheck` and `CRDTPark` assume that a definition never disappears.
+A run in this group follows the code as it is and must fail until it is fixed. No run is in it now.
 
 ## Go tests
 
@@ -111,11 +109,12 @@ No test compares the other modules with the code: `StampDAG`, `CRDTPark`, `Curso
 - **Object stamps** beyond the rule in `StampDAG` (`objectstamp_test.go` in `internal/crdt` and `internal/spaceobjects`).
 - **`applySeq` and the change feed** (`TestApplySeq_SeedCoversReadState`, `TestReindex_ResetNeverLowersApplySeqWatermark`, `internal/spaceobjects/purge_test.go`).
 - **Around the cursor.** Read tracking (`internal/readstate`, `sdk_readtracking_*_test.go`), the space watermark, which decides the objects that a restart loads (`sdk_watermark_test.go`), and the account mirror, which writes the injected rows (`internal/accountvalues/accountvalues_test.go` covers its diff).
+- **Rebuilds of a type object.** `CursorWindowCheck` and `CRDTPark` assume that a definition never disappears. The code keeps that with a frozen view of the type's definitions while its rebuild runs, and with the stored list of types whose rebuild a restart cut (`internal/spaceobjects/reindex_test.go`, `reindex_cut_test.go`).
 - **Batches and savepoints.** A replay applies one change per step (`internal/crdt/batch_test.go`, `TestApplyClaimedBatch_SavepointIsolatesFailedItem`).
 - **Lost commits.** The cursor is sound only while the space storage keeps every commit the rows were built from.
 - **Rebuild details.** A failed drop, local values deferred behind a parked change, and the rows of a dataset that is not registered during the rebuild, which stay (`reindex_test.go` in both packages).
 - **Subscriptions.** Filters, limits, refills and mailbox overflow (`internal/subscribe/refill_test.go`), deleted rows (`internal/spaceobjects/collection_parents_extra_test.go`), and the re-read after a rebuild (`internal/subscribe/resync_test.go`).
-- **Nested collections.** Failed database reads and writes, a crash inside recovery, member deletion, the purge of a deleted collection's row (a delete is a tombstone), and the ancestor limit. The `dirty` flag is carried and must be clear at rest, but it never decides a recovery here. The Go tests in `internal/spaceobjects` and `internal/properties/system_membership_test.go` cover these paths, except a crash inside recovery. A rebuild of a collection's or a member's row together with the member pass isn't modelled, and no Go test combines them.
+- **Nested collections.** Failed database reads and writes, a crash inside recovery, member deletion, the purge of a deleted collection's row (a delete is a tombstone), and the ancestor limit. The `dirty` flag is carried and must be clear at rest, but it never decides a recovery here. The Go tests in `internal/spaceobjects` and `internal/properties/system_membership_test.go` cover these paths, except a crash inside recovery. A rebuild of a collection's or a member's row together with the member pass isn't modelled; `internal/spaceobjects/reindex_test.go` covers a collection's rebuild cut around the pass.
 
 ## Boundaries
 

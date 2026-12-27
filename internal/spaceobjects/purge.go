@@ -127,6 +127,7 @@ func (s *Store) purgeAndDrop(ctx context.Context, objectId string) (purgeResult,
 		s.gaps.Set(objectId, false)
 	}
 	s.Drop(objectId)
+	s.forgetDefinitionRebuild(objectId)
 	return res, nil
 }
 
@@ -244,6 +245,9 @@ func (s *Store) purgeObjectResult(ctx context.Context, objectId string) (purgeRe
 	s.unparkObject(ctx, objectId)
 	_ = crdt.PurgeObjectReindexLocal(ctx, s.db, objectId)
 	_ = s.unmarkSkipped(ctx, objectId)
+	// A purged definition serves no captured view: readers and the
+	// catalog see its collections gone.
+	s.forgetDefinitionRebuild(objectId)
 	// A deleted TYPE object must leave the runtime catalog, or its
 	// dataset names stay occupied forever (blocking e.g. a bundle
 	// reinstall after uninstall). refreshType compiles from the now-
@@ -295,6 +299,11 @@ func (s *Store) purgeRowInTx(txCtx context.Context, coll, metaColl anystore.Coll
 	}
 	if lerr := crdt.PurgeObjectReindexLocalInTx(txCtx, s.db, objectId); lerr != nil {
 		return res, fmt.Errorf("spaceobjects: purge reindex local %s: %w", objectId, lerr)
+	}
+	if s.definitionRebuilding(objectId) {
+		if rerr := crdt.RemoveRebuildingDefinition(txCtx, metaColl, s.spaceId, objectId); rerr != nil {
+			return res, fmt.Errorf("spaceobjects: purge rebuild listing %s: %w", objectId, rerr)
+		}
 	}
 	if _, ferr := coll.FindId(txCtx, objectId); ferr == nil {
 		if derr := coll.DeleteId(txCtx, objectId); derr != nil {
@@ -487,6 +496,7 @@ func (s *Store) PurgeObjects(ctx context.Context, objectIds []string) error {
 			s.unparkObject(ctx, id)
 		}
 		s.Drop(id)
+		s.forgetDefinitionRebuild(id)
 		// See purgeObject: a deleted type object leaves the catalog.
 		if materialized && s.catalogHasType(id) {
 			s.refreshType(ctx, id)
@@ -731,41 +741,35 @@ func (s *Store) dropObjectCollectionsNamed(ctx context.Context, objectId string,
 		if i <= 0 || name[:i] != objectId {
 			continue
 		}
-		s.dropCollectionByName(ctx, name)
+		if err := s.dropCollectionByName(ctx, name); err != nil {
+			storeLog.Warn("purge: drop collection", zap.String("treeId", objectId), zap.Error(err))
+		}
 	}
 }
 
-// dropCollectionByName opens and drops one collection, retrying once
-// when the handle turns out closed: an eviction (or the twin deletion
-// callback's own drop) can close the handle between our open and the
-// Drop, and without the retry the purge would report success while the
-// collection survives on disk. The retry's fresh open disambiguates
-// what the error alone cannot — ErrCollectionClosed WRAPS
-// ErrCollectionNotFound by definition, so "closed but still on disk"
-// and "concurrently reclaimed" look identical on the failed Drop. The
-// reopen resolves from the catalog: a live handle to drop, or a bare
-// ErrCollectionNotFound meaning the concurrent path already reclaimed
-// it (the goal state, not worth a warn).
-func (s *Store) dropCollectionByName(ctx context.Context, name string) {
+// dropCollectionByName opens and drops one collection; a collection that
+// is already gone is a success. ErrCollectionClosed wraps
+// ErrCollectionNotFound, so a closed handle is told apart first: an
+// eviction or the twin deletion callback can close the handle between the
+// open and the Drop while the collection stays on disk. One reopen
+// resolves it: a live handle to drop, or a bare ErrCollectionNotFound when
+// the concurrent path reclaimed it.
+func (s *Store) dropCollectionByName(ctx context.Context, name string) error {
 	for attempt := 0; ; attempt++ {
 		coll, err := s.db.OpenCollection(ctx, name)
-		if err != nil {
-			if !errors.Is(err, anystore.ErrCollectionNotFound) {
-				storeLog.Warn("purge: open collection", zap.String("coll", name), zap.Error(err))
-			}
-			return
-		}
-		err = coll.Drop(ctx)
 		if err == nil {
-			return
+			err = coll.Drop(ctx)
 		}
-		if errors.Is(err, anystore.ErrCollectionClosed) && attempt == 0 {
-			continue // reopen resolves: still on disk → drop; gone → silent
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, anystore.ErrCollectionClosed), errors.Is(err, anystore.ErrCollectionClosedDuringOpen):
+			if attempt == 0 {
+				continue
+			}
+		case errors.Is(err, anystore.ErrCollectionNotFound):
+			return nil
 		}
-		if errors.Is(err, anystore.ErrCollectionNotFound) {
-			return // already reclaimed by the concurrent deletion path
-		}
-		storeLog.Warn("purge: drop collection", zap.String("coll", name), zap.Error(err))
-		return
+		return fmt.Errorf("spaceobjects: drop collection %s: %w", name, err)
 	}
 }

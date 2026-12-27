@@ -208,6 +208,14 @@ func TestReplay_RebuildPendingBlocksWritesAndFlagsGap(t *testing.T) {
 
 	require.NoError(t, o.ctrl.MarkReindexWiped(ctx))
 	require.True(t, o.ctrl.ReplayReady())
+	o.setApplyGap(false)
+	require.NoError(t, o.Update(tree))
+	assert.True(t, o.applyGap, "Update leaves a change to the rebuild in flight")
+	o.setApplyGap(false)
+	require.NoError(t, o.Rebuild(tree))
+	assert.True(t, o.applyGap, "Rebuild leaves a change to the rebuild in flight")
+	assert.Nil(t, o.ctrl.Get(ctx, "blocks", "rec-0"))
+
 	require.NoError(t, o.ColdRestore(ctx))
 	assert.False(t, o.applyGap)
 	requireRecords(t, o, map[string]string{"rec-0": "v0"})

@@ -132,6 +132,11 @@ func (s *Store) catalogChangeFor(objectId string) func(dataset string) bool {
 // warmGateFor pre-resolves deleted definition trees and warms _detached outside sdk.db WriteTx chunks.
 // The gate does its own lookup: a definition can be wiped for a rebuild before the chunk's transaction opens.
 func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch *crdt.Change) {
+	var objectId string
+	if ctrl != nil {
+		objectId = ctrl.ObjectId()
+	}
+	reg := s.reg.Own(objectId)
 	return func(ctx context.Context, ch *crdt.Change) {
 		if ch == nil {
 			return
@@ -140,10 +145,10 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 		needDetached := false
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
-			missing, err := s.missingPairs(ctx, pairs, true)
+			missing, err := s.missingPairsIn(ctx, reg, pairs, true)
 			needDetached = err != nil || len(missing) > 0
 		}
-		if s.controllerStaleFor(ctrl, ch.Dataset) &&
+		if s.gateStaleFor(ctrl, ch.Dataset) &&
 			(s.DatasetRegistered(ch.Dataset) || !s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, true)) {
 			needDetached = true
 		}
@@ -158,13 +163,15 @@ func (s *Store) warmGateFor(ctrl *crdt.Controller) func(ctx context.Context, ch 
 // gateFor returns the apply-time DataVersion gate for objectId, parking changes whose schema pairs or dataset handler are not yet satisfied
 // and changes behind an earlier parked one of the same dataset.
 func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate {
+	// The object's own definitions are read as it replays them.
+	reg := s.reg.Own(objectId)
 	return func(ctx context.Context, ch *crdt.Change, raw []byte) (object.GateVerdict, error) {
 		allowSpaceRead := ctrl == nil || !ctrl.InBatch()
 		var missing []types.DataVersionPair
 		pairs, perr := types.ParseDataVersion(ch.DataVersion)
 		if perr == nil {
 			var kerr error
-			if missing, kerr = s.missingPairs(ctx, pairs, allowSpaceRead); kerr != nil {
+			if missing, kerr = s.missingPairsIn(ctx, reg, pairs, allowSpaceRead); kerr != nil {
 				if ctx.Err() != nil {
 					return object.GateVerdict{}, fmt.Errorf("gate: KnownShortIds: %w", kerr)
 				}
@@ -186,7 +193,7 @@ func (s *Store) gateFor(objectId string, ctrl *crdt.Controller) object.ApplyGate
 				missing = append(missing, p)
 			}
 		}
-		staleDataset := s.controllerStaleFor(ctrl, ch.Dataset)
+		staleDataset := s.gateStaleFor(ctrl, ch.Dataset)
 		if !held && len(missing) == 0 && staleDataset && !s.DatasetRegistered(ch.Dataset) && s.isRuntimeDatasetOwnerDeletedMode(ctx, ch.Dataset, pairs, allowSpaceRead) {
 			var beforeTx func(context.Context) error
 			if ch.ChangeId != "" {
@@ -438,6 +445,9 @@ func (s *Store) afterApplyFor() object.AfterApply {
 				s.holdIndexSync(ch.ObjectId)
 			}
 			s.refreshType(ctx, ch.ObjectId)
+		}
+		if s.cutDefinition(ch.ObjectId) {
+			return
 		}
 		if idsErr != nil {
 			s.drainer.Notify(types.DataVersionPair{TypeId: ch.ObjectId})
@@ -766,7 +776,11 @@ func (s *Store) afterReplayFor() object.AfterReplay {
 			return
 		}
 		s.flushObjectStamps(ctx, obj.Controller(), obj, obj.Controller().ObjectId())
-		s.releaseIndexSync(obj.Controller().ObjectId())
+		// A definition listed as rebuilding holds the index worker until
+		// the rebuild finishes, not until the batch does.
+		if !s.definitionRebuilding(obj.Controller().ObjectId()) {
+			s.releaseIndexSync(obj.Controller().ObjectId())
+		}
 	}
 }
 
@@ -1073,6 +1087,11 @@ func (s *Store) allPendingKnownMemo(ctx context.Context, pending []types.DataVer
 // missing and is returned as err; with ctx done nothing is returned
 // but the error.
 func (s *Store) missingPairs(ctx context.Context, pairs []types.DataVersionPair, allowSpaceRead bool) (missing []types.DataVersionPair, err error) {
+	return s.missingPairsIn(ctx, s.reg, pairs, allowSpaceRead)
+}
+
+// missingPairsIn is missingPairs against reg, a view of the registry.
+func (s *Store) missingPairsIn(ctx context.Context, reg *types.LiveRegistry, pairs []types.DataVersionPair, allowSpaceRead bool) (missing []types.DataVersionPair, err error) {
 	var buf [8]string
 	for i, p := range pairs {
 		if slices.ContainsFunc(pairs[:i], func(q types.DataVersionPair) bool { return q.TypeId == p.TypeId }) {
@@ -1084,7 +1103,7 @@ func (s *Store) missingPairs(ctx context.Context, pairs []types.DataVersionPair,
 				ids = append(ids, q.ShortId)
 			}
 		}
-		unknown, kerr := s.reg.KnownShortIds(ctx, p.TypeId, ids)
+		unknown, kerr := reg.KnownShortIds(ctx, p.TypeId, ids)
 		if len(unknown) == 0 && kerr == nil {
 			continue
 		}
@@ -1172,6 +1191,9 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 	decoded.Timestamp = row.Timestamp
 	decoded.VersionId = crdt.VersionId(row.OrderId)
 
+	if !s.definitionsKnown(ctx, decoded.DataVersion) {
+		return fmt.Errorf("drain: %s: a definition it names is not here", row.ChangeId)
+	}
 	detColl, err := s.Detached(ctx)
 	if err != nil {
 		return fmt.Errorf("drain: open detached %s: %w", row.ChangeId, err)
@@ -1206,6 +1228,18 @@ func (s *Store) replayParked(ctx context.Context, row DetachedRow) error {
 	return fmt.Errorf("drain: replay %s on %s: concurrent contention retry limit exceeded", row.ChangeId, row.ObjectId)
 }
 
+// definitionsKnown checks every definition a parked change was written
+// against. Its row names only those missing when it parked, and a rebuild
+// may have wiped another one since.
+func (s *Store) definitionsKnown(ctx context.Context, dataVersion string) bool {
+	pairs, err := types.ParseDataVersion(dataVersion)
+	if err != nil {
+		return true
+	}
+	missing, err := s.missingPairs(ctx, pairs, true)
+	return err == nil && len(missing) == 0
+}
+
 func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []DetachedRow) (anyDrained bool) {
 	detColl, err := s.Detached(ctx)
 	if err != nil {
@@ -1219,14 +1253,14 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 			object.ReleaseCodec(c, rawLens[i])
 		}
 	}()
-	decodeFailed := false
+	perRow := false
 	for _, row := range group {
 		c := object.AcquireCodec()
 		codecs = append(codecs, c)
 		rawLens = append(rawLens, len(row.Payload))
 		decoded, derr := c.Decode(row.Payload)
-		if derr != nil {
-			decodeFailed = true
+		if derr != nil || !s.definitionsKnown(ctx, decoded.DataVersion) {
+			perRow = true
 			break
 		}
 		decoded.SpaceId = row.SpaceId
@@ -1244,7 +1278,7 @@ func (s *Store) replayParkedGroup(ctx context.Context, objectId string, group []
 		})
 	}
 
-	if !decodeFailed && len(claimed) > 0 {
+	if !perRow && len(claimed) > 0 {
 		isCat := s.catalogChangeFor(objectId)
 		var (
 			totalCommitted int

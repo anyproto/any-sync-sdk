@@ -577,9 +577,8 @@ func (d *writeTxHookDB) WriteTx(ctx context.Context) (anystore.WriteTx, error) {
 
 // A rebuild wipes a definition after a replay chunk was warmed and
 // before the chunk's transaction opens. The chunk's change that names
-// the definition parks, and applies with its value once the definition
-// is rebuilt.
-func TestGate_DefinitionWipedBeforeTheChunkParks(t *testing.T) {
+// the definition applies by the definitions the rebuild keeps readable.
+func TestGate_DefinitionWipedBeforeTheChunkApplies(t *testing.T) {
 	f := newDefFixture(t)
 	db := &writeTxHookDB{DB: f.db}
 	f.db = db
@@ -641,9 +640,9 @@ func TestGate_DefinitionWipedBeforeTheChunkParks(t *testing.T) {
 
 	require.True(t, wipedInTime.Load(), "the rebuild did not wipe the definition before the chunk")
 	parked := countDetached(t, f.ctx, f.store)
+	applied := f.memberRow().GetString(goneColl, collProp)
 	require.NoError(t, finish())
-	require.NotEmpty(t, parked)
-	assert.Equal(t, "c-member-create", parked[0].ChangeId)
-	f.eventuallyApplied()
+	assert.Empty(t, parked)
+	assert.Equal(t, "five", applied)
 	assert.Equal(t, "five", f.memberRow().GetString(goneColl, collProp))
 }

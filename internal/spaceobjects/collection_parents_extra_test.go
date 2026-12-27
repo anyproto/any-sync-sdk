@@ -506,12 +506,17 @@ func (q *cpInitReadFailQuery) Iter(ctx context.Context) (anystore.Iterator, erro
 	if q.d.fire("itererr") {
 		return &cpFailIter{Iterator: it, endErr: true}, nil
 	}
+	if q.d.fire("lateerr") {
+		return &cpFailIter{Iterator: it, lateErr: true}, nil
+	}
 	return it, nil
 }
 
+// cpFailIter fails at the first document (docErr), before it (endErr),
+// or after the last one (lateErr).
 type cpFailIter struct {
 	anystore.Iterator
-	docErr, endErr bool
+	docErr, endErr, lateErr bool
 }
 
 func (i *cpFailIter) Next() bool {
@@ -529,7 +534,7 @@ func (i *cpFailIter) Doc() (anystore.Doc, error) {
 }
 
 func (i *cpFailIter) Err() error {
-	if i.endErr {
+	if i.endErr || i.lateErr {
 		return errors.New("injected iterator error")
 	}
 	return i.Iterator.Err()

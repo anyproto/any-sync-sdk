@@ -137,6 +137,9 @@ func (a *spaceAttachment) buildStore(ctx context.Context) error {
 	if err := st.EnsureApplySeq(context.Background()); err != nil {
 		storeLog.Warn("eager applySeq seed failed", zap.String("spaceId", a.id), zap.Error(err))
 	}
+	// A definition rebuild cut by a restart finishes before anything
+	// reads the definitions.
+	st.ResumePendingDefinitions(ctx)
 	return nil
 }
 

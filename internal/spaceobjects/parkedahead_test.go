@@ -277,3 +277,47 @@ func TestWarmGate_ReadsParkedRows(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, held)
 }
+
+// A rebuild with a read-state baseline unparks the object's rows: what
+// comes after them is held no more.
+func TestParkedBefore_BaselineUnparkEndsTheHold(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	require.NoError(t, f.store.Park(ctx, parkedRow("c1", "o1", "a", pairOf("x"))))
+	held, _, err := f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	require.True(t, held)
+
+	coll, err := f.store.Detached(ctx)
+	require.NoError(t, err)
+	tx, err := f.db.WriteTx(ctx)
+	require.NoError(t, err)
+	_, err = f.store.unparkForBaseline(tx.Context(), coll, "o1")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	assert.False(t, held)
+}
+
+// A park that did not commit leaves an entry with no stored row: a rebuild's
+// rewind drops it.
+func TestParkedBefore_RewindDropsAnEntryWithNoStoredRow(t *testing.T) {
+	ctx := context.Background()
+	f := newDefFixture(t)
+	held, _, err := f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	require.False(t, held)
+	f.store.parkedAhead.add(parkedRow("c1", "o1", "a", pairOf("x")))
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	require.True(t, held)
+
+	_, err = f.store.rewindInTx(ctx, "o1", definitionRebuild{})
+	require.NoError(t, err)
+
+	held, _, err = f.store.parkedBefore(ctx, "o1", changeAt("notes", "b"), false)
+	require.NoError(t, err)
+	assert.False(t, held)
+}

@@ -47,7 +47,7 @@ func TestOpen_NotOpenGate(t *testing.T) {
 		"MarkRead":      func() error { _, err := e.MarkRead(ctx, "obj", []string{"c1"}); return err },
 		"MarkReadUpTo":  func() error { _, err := e.MarkReadUpTo(ctx, "obj", ""); return err },
 		"MergeHeads":    func() error { _, err := e.MergeHeads(ctx, "obj", []string{"c1"}); return err },
-		"ClearRecords":  func() error { return e.ClearRecords(ctx, "obj", []string{"r1"}, 1) },
+		"ClearRecords":  func() error { return e.ClearRecords(ctx, Cleared{ObjectId: "obj", RecordIds: []string{"r1"}}, 1) },
 		"UnreadEntries": func() error { _, _, err := e.UnreadEntries(ctx, "obj"); return err },
 		"Counts":        func() error { _, err := e.Counts(ctx, "obj"); return err },
 		"Frontier":      func() error { _, _, err := e.Frontier(ctx, "obj"); return err },

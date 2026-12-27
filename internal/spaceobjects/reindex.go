@@ -82,7 +82,7 @@ func (s *Store) reindexPrepare(ctx context.Context, objectId string, ctrl *crdt.
 	var unparkInTx func(context.Context) error
 	if detColl != nil {
 		unparkInTx = func(txCtx context.Context) error {
-			return unparkObjectInColl(txCtx, detColl, objectId)
+			return s.unparkObjectInColl(txCtx, detColl, objectId)
 		}
 	}
 	if err := ctrl.ResetForReindexWith(ctx, leaves, unparkInTx); err != nil {
@@ -922,7 +922,7 @@ func (s *Store) Reindex(ctx context.Context, objectId string) error {
 		var unparkInTx func(context.Context) error
 		if detColl != nil {
 			unparkInTx = func(txCtx context.Context) error {
-				return unparkObjectInColl(txCtx, detColl, objectId)
+				return s.unparkObjectInColl(txCtx, detColl, objectId)
 			}
 		}
 		err = obj.RetireForRebuild(func() error {

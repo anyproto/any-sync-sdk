@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus"
+	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -610,4 +611,154 @@ func TestRealTree_EmptyDataPlaintextLocalAndInbound(t *testing.T) {
 	remoteDoc := o2.Controller().Get(f.ctx, "blocks", "b-remote")
 	require.NotNil(t, remoteDoc)
 	assert.Equal(t, "remote-plain", remoteDoc.GetString("text"))
+}
+
+// DefaultSnapshotInterval and DefaultSnapshotJitter are active by default,
+// and a tree crossing them marks one write in [interval, interval+jitter) as
+// a snapshot before resetting the loaded tree.
+func TestDefaultSnapshotInterval_CrossesOnce(t *testing.T) {
+	require.Equal(t, int64(1000), DefaultSnapshotInterval)
+	require.Equal(t, int64(500), DefaultSnapshotJitter)
+	require.Equal(t, DefaultSnapshotInterval, SnapshotInterval.Load())
+	require.Equal(t, DefaultSnapshotJitter, SnapshotJitter.Load())
+
+	f := newRealFixture(t)
+	f.acl.RLock()
+	aclHead := f.acl.Head().Id
+	f.acl.RUnlock()
+
+	seedCount := int(DefaultSnapshotInterval) - 2
+	cb := objecttree.NewEmptyDataChangeBuilder(crypto.NewKeyStorage(), f.root)
+	raws := make([]*treechangeproto.RawTreeChangeWithId, 0, seedCount)
+	prev := f.root.Id
+	for i := range seedCount {
+		_, raw, err := cb.Build(objecttree.BuilderContent{
+			TreeHeadIds:    []string{prev},
+			AclHeadId:      aclHead,
+			SnapshotBaseId: f.root.Id,
+			Unencrypted:    true,
+			PrivKey:        f.keys.SignKey,
+			Content:        []byte{0},
+			Timestamp:      1700000001 + int64(i),
+		})
+		require.NoError(t, err)
+		raws = append(raws, raw)
+		prev = raw.Id
+	}
+
+	seedTree, err := objecttree.BuildEmptyDataObjectTree(f.storage(), f.acl)
+	require.NoError(t, err)
+	seedTree.Lock()
+	_, err = seedTree.AddRawChanges(f.ctx, objecttree.RawChangesPayload{
+		NewHeads:     []string{prev},
+		RawChanges:   raws,
+		SnapshotPath: []string{f.root.Id},
+	})
+	seedTree.Unlock()
+	require.NoError(t, err)
+
+	o := f.load(Config{Controller: f.controller()})
+	treeLen := func() int {
+		o.Tree().Lock()
+		defer o.Tree().Unlock()
+		return o.Tree().Len()
+	}
+	require.Equal(t, int(DefaultSnapshotInterval)-1, treeLen())
+
+	w1, err := o.LocalWrite(f.ctx, f.blocksChange(1))
+	require.NoError(t, err)
+	assert.Equal(t, int(DefaultSnapshotInterval), treeLen())
+	cs, err := f.storage().CommonSnapshot(f.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, f.root.Id, cs)
+
+	expected := map[string]string{recId(1): "v1"}
+	nextRec := 2
+	var snapChangeId string
+	for range int(DefaultSnapshotJitter) {
+		w, err := o.LocalWrite(f.ctx, f.blocksChange(nextRec))
+		require.NoError(t, err)
+		expected[recId(nextRec)] = fmt.Sprintf("v%d", nextRec)
+		nextRec++
+		if treeLen() == 1 {
+			snapChangeId = w.ChangeId
+			break
+		}
+	}
+	require.NotEmpty(t, snapChangeId, "snapshot must fire within [DefaultSnapshotInterval, DefaultSnapshotInterval+DefaultSnapshotJitter)")
+	assert.NotEqual(t, w1.ChangeId, snapChangeId)
+	cs, err = f.storage().CommonSnapshot(f.ctx)
+	require.NoError(t, err)
+	assert.Equal(t, snapChangeId, cs)
+
+	for expectedLen := 2; expectedLen <= 3; expectedLen++ {
+		w, err := o.LocalWrite(f.ctx, f.blocksChange(nextRec))
+		require.NoError(t, err)
+		expected[recId(nextRec)] = fmt.Sprintf("v%d", nextRec)
+		nextRec++
+		assert.NotEqual(t, snapChangeId, w.ChangeId)
+		assert.Equal(t, expectedLen, treeLen())
+		cs, err = f.storage().CommonSnapshot(f.ctx)
+		require.NoError(t, err)
+		assert.Equal(t, snapChangeId, cs)
+	}
+
+	var snapshotIds []string
+	err = f.storage().GetAfterOrder(f.ctx, "", func(_ context.Context, sc objecttree.StorageChange) (bool, error) {
+		if sc.Id == f.root.Id {
+			return true, nil
+		}
+		var raw treechangeproto.RawTreeChange
+		if err := raw.UnmarshalVT(sc.RawChange); err != nil {
+			return false, err
+		}
+		var ch treechangeproto.TreeChange
+		if err := ch.UnmarshalVT(raw.Payload); err != nil {
+			return false, err
+		}
+		if ch.IsSnapshot {
+			snapshotIds = append(snapshotIds, sc.Id)
+		}
+		return true, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{snapChangeId}, snapshotIds)
+	requireRecords(t, o, expected)
+}
+
+type fakeLenTree struct {
+	objecttree.ObjectTree
+	length int
+}
+
+func (f *fakeLenTree) Len() int { return f.length }
+
+// TestSnapshotJitter_SpreadsTargetsAndResetsBelowInterval verifies that
+// jitter chooses varied thresholds within [interval, interval+jitter) across
+// objects and clears a cached threshold when a remote snapshot shrinks the
+// loaded tree below SnapshotInterval.
+func TestSnapshotJitter_SpreadsTargetsAndResetsBelowInterval(t *testing.T) {
+	targets := make(map[int64]struct{}, 32)
+	for range 32 {
+		o := &Object{tree: &fakeLenTree{length: int(DefaultSnapshotInterval)}}
+		var target int64
+		if o.snapshotDue() {
+			target = DefaultSnapshotInterval
+		} else {
+			target = o.snapshotAt
+		}
+		assert.GreaterOrEqual(t, target, DefaultSnapshotInterval)
+		assert.Less(t, target, DefaultSnapshotInterval+DefaultSnapshotJitter)
+		targets[target] = struct{}{}
+	}
+	assert.Greater(t, len(targets), 1, "jitter should spread targets across objects")
+
+	tr := &fakeLenTree{length: int(DefaultSnapshotInterval)}
+	o := &Object{tree: tr, snapshotAt: DefaultSnapshotInterval + 250}
+	assert.False(t, o.snapshotDue())
+	assert.Equal(t, DefaultSnapshotInterval+250, o.snapshotAt)
+
+	tr.length = 1
+	assert.False(t, o.snapshotDue())
+	assert.Zero(t, o.snapshotAt)
 }

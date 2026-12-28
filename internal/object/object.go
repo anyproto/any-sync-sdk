@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -138,6 +139,10 @@ type Object struct {
 	spaceId       string
 	catchUpWait   time.Duration
 	batchApplySeq uint64
+	// snapshotAt is the per-object tree length threshold in
+	// [SnapshotInterval, SnapshotInterval+jitter) for the next snapshot.
+	// Guarded by tree.Lock.
+	snapshotAt int64
 
 	accountScopedUpgrade bool
 	closed               bool
@@ -1029,7 +1034,7 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		ShouldBeEncrypted: spec == nil,
 		DataType:          dataType,
 		Timestamp:         ch.Timestamp,
-		IsSnapshot:        snapshotDue(o.tree),
+		IsSnapshot:        o.snapshotDue(),
 	})
 	if err != nil {
 		if headsMoved(headsBefore, o.tree.Heads()) {
@@ -1786,6 +1791,30 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 // AfterApply hook, which runs under the same lock.
 func (o *Object) Replaying() bool { return o.replaying }
 
+func (o *Object) snapshotDue() bool {
+	n := SnapshotInterval.Load()
+	if n <= 0 {
+		return false
+	}
+	l := int64(o.tree.Len())
+	if l < n {
+		o.snapshotAt = 0
+		return false
+	}
+	j := min(SnapshotJitter.Load(), n/2)
+	if o.snapshotAt < n || o.snapshotAt >= n+max(j, 1) {
+		o.snapshotAt = n
+		if j > 0 {
+			o.snapshotAt += rand.Int64N(j)
+		}
+	}
+	if l < o.snapshotAt {
+		return false
+	}
+	o.snapshotAt = 0
+	return true
+}
+
 // replayItem is one stored change buffered by a replay: its
 // envelope and its decrypted payload, which the schema gate parks.
 type replayItem struct {
@@ -1798,10 +1827,30 @@ type replayItem struct {
 	timestamp int64
 }
 
-// SnapshotInterval is the loaded-tree length at which a local write also
-// becomes a tree snapshot: later loads and full syncs start from it. Zero,
-// the default, writes none.
+// DefaultSnapshotInterval is the minimum loaded-tree length at which a local
+// write can be marked as a tree snapshot. Lowering or zeroing SnapshotInterval
+// stops only new snapshots; snapshots already written stay in the tree.
+const DefaultSnapshotInterval int64 = 1000
+
+// DefaultSnapshotJitter bounds the random extra changes [0, DefaultSnapshotJitter)
+// added above DefaultSnapshotInterval per object so concurrent writers do not
+// snapshot at the same height.
+const DefaultSnapshotJitter int64 = 500
+
+// SnapshotInterval is the minimum loaded-tree length at which a local write also
+// becomes a tree snapshot: later loads and full syncs start from it. Zero or
+// negative writes none; initialized to DefaultSnapshotInterval.
 var SnapshotInterval atomic.Int64
+
+// SnapshotJitter bounds the random extra changes [0, min(SnapshotJitter, SnapshotInterval/2))
+// added above SnapshotInterval before flagging a snapshot. Zero or negative
+// disables jitter; initialized to DefaultSnapshotJitter.
+var SnapshotJitter atomic.Int64
+
+func init() {
+	SnapshotInterval.Store(DefaultSnapshotInterval)
+	SnapshotJitter.Store(DefaultSnapshotJitter)
+}
 
 // stampRootMeta fills ch.ObjectAuthor and ch.ObjectCreatedAt, the same for
 // every change of the object, from its root. The tree is passed in because a
@@ -1838,11 +1887,6 @@ func treeChange(tree objecttree.ObjectTree, id string) (*objecttree.Change, erro
 	}
 	builder := objecttree.NewEmptyDataChangeBuilder(crypto.NewKeyStorage(), tree.Header())
 	return builder.Unmarshall(stored.RawTreeChangeWithId(), false)
-}
-
-func snapshotDue(tree objecttree.ObjectTree) bool {
-	n := SnapshotInterval.Load()
-	return n > 0 && int64(tree.Len()) >= n
 }
 
 // RetryPause is the pause after a failed attempt: Min after the first,

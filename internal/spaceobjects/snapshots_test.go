@@ -22,7 +22,11 @@ import (
 func snapshotEvery(t *testing.T, n int64) {
 	t.Helper()
 	prev := object.SnapshotInterval.Swap(n)
-	t.Cleanup(func() { object.SnapshotInterval.Store(prev) })
+	prevJitter := object.SnapshotJitter.Swap(0)
+	t.Cleanup(func() {
+		object.SnapshotInterval.Store(prev)
+		object.SnapshotJitter.Store(prevJitter)
+	})
 }
 
 // forkedSnapshots counts the snapshots of the object's stored tree and those

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -136,8 +137,15 @@ type Object struct {
 	// appeared. Guarded by tree.Lock.
 	catchUpAt     time.Time
 	spaceId       string
+	snapshotBase  string
 	catchUpWait   time.Duration
 	batchApplySeq uint64
+	// snapshotEvery is the number of loaded changes that makes the next
+	// local write a snapshot, 0 while not picked. snapshotBase and
+	// snapshotLen are the root and the length of the loaded tree at the
+	// last one. Guarded by tree.Lock.
+	snapshotEvery int64
+	snapshotLen   int64
 
 	accountScopedUpgrade bool
 	closed               bool
@@ -1029,7 +1037,7 @@ func (o *Object) LocalWriteIf(ctx context.Context, ch crdt.Change, ifUnchangedSi
 		ShouldBeEncrypted: spec == nil,
 		DataType:          dataType,
 		Timestamp:         ch.Timestamp,
-		IsSnapshot:        snapshotDue(o.tree),
+		IsSnapshot:        o.snapshotDue(),
 	})
 	if err != nil {
 		if headsMoved(headsBefore, o.tree.Heads()) {
@@ -1786,6 +1794,30 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 // AfterApply hook, which runs under the same lock.
 func (o *Object) Replaying() bool { return o.replaying }
 
+// snapshotDue reports whether the next local write is a snapshot, and counts
+// it as written when it is.
+func (o *Object) snapshotDue() bool {
+	n := SnapshotInterval.Load()
+	l := int64(o.tree.Len())
+	if n <= 0 || l < n {
+		return false
+	}
+	if o.snapshotEvery == 0 {
+		o.snapshotEvery = n + rand.Int64N(max(min(SnapshotJitter.Load(), n/2), 0)+1)
+	}
+	at, base := o.snapshotEvery, o.tree.Root().Id
+	if base == o.snapshotBase {
+		// Concurrent changes keep the tree on the base it had before the
+		// last snapshot, or bring it back there.
+		at += o.snapshotLen
+	}
+	if l < at {
+		return false
+	}
+	o.snapshotEvery, o.snapshotLen, o.snapshotBase = 0, l, base
+	return true
+}
+
 // replayItem is one stored change buffered by a replay: its
 // envelope and its decrypted payload, which the schema gate parks.
 type replayItem struct {
@@ -1798,10 +1830,30 @@ type replayItem struct {
 	timestamp int64
 }
 
-// SnapshotInterval is the loaded-tree length at which a local write also
-// becomes a tree snapshot: later loads and full syncs start from it. Zero,
-// the default, writes none.
+// DefaultSnapshotInterval is the minimum loaded-tree length at which a local
+// write can be marked as a tree snapshot. Zeroing SnapshotInterval
+// stops only new snapshots; snapshots already written stay in the tree.
+const DefaultSnapshotInterval int64 = 1000
+
+// DefaultSnapshotJitter bounds the random extra changes [0, DefaultSnapshotJitter]
+// added above DefaultSnapshotInterval per object so concurrent writers do not
+// snapshot at the same height.
+const DefaultSnapshotJitter int64 = 500
+
+// SnapshotInterval is the minimum loaded-tree length at which a local write also
+// becomes a tree snapshot: later loads and full syncs start from it. Zero or
+// negative writes none; initialized to DefaultSnapshotInterval.
 var SnapshotInterval atomic.Int64
+
+// SnapshotJitter bounds the random extra changes [0, min(SnapshotJitter, SnapshotInterval/2)]
+// added above SnapshotInterval before flagging a snapshot. Zero or negative
+// disables jitter; initialized to DefaultSnapshotJitter.
+var SnapshotJitter atomic.Int64
+
+func init() {
+	SnapshotInterval.Store(DefaultSnapshotInterval)
+	SnapshotJitter.Store(DefaultSnapshotJitter)
+}
 
 // stampRootMeta fills ch.ObjectAuthor and ch.ObjectCreatedAt, the same for
 // every change of the object, from its root. The tree is passed in because a
@@ -1838,11 +1890,6 @@ func treeChange(tree objecttree.ObjectTree, id string) (*objecttree.Change, erro
 	}
 	builder := objecttree.NewEmptyDataChangeBuilder(crypto.NewKeyStorage(), tree.Header())
 	return builder.Unmarshall(stored.RawTreeChangeWithId(), false)
-}
-
-func snapshotDue(tree objecttree.ObjectTree) bool {
-	n := SnapshotInterval.Load()
-	return n > 0 && int64(tree.Len()) >= n
 }
 
 // RetryPause is the pause after a failed attempt: Min after the first,

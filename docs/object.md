@@ -149,8 +149,17 @@ stay in any-sync storage, where replays and version history read them
 its last common snapshot; code that needs the object's root or an older
 change must not look in the loaded tree alone.
 
-The SDK reads trees with snapshots and writes none; when to write them is an
-open question (below).
+A local write becomes a snapshot once the loaded tree holds
+`DefaultSnapshotInterval` (1,000) changes plus a random number up to
+`DefaultSnapshotJitter` (500), so concurrent writers do not snapshot at the
+same length. While concurrent changes keep the tree on the base it had before
+an object's last snapshot, the next one waits for as many changes again.
+Snapshots already in a tree stay part of its history.
+
+SDK versions up to v0.10.3 build wrong rows from a tree with snapshots: no
+authors, author-only edits and deletes missing, a wrong creation time. The
+first open with a newer SDK rebuilds them, once per space, so do not open a
+data dir with such a version again.
 
 ## Sync and conflicts
 
@@ -171,9 +180,3 @@ open question (below).
   any-store inside write transactions.
 - **Parallelism.** any-sync caps concurrent syncs; the SDK adds no limits of
   its own.
-
-## Open questions
-
-1. **Snapshot policy.** When the SDK should write snapshot changes to bound
-   sync and load cost; anytype-heart's chat and store-source heuristics are
-   the reference.

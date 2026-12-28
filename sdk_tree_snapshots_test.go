@@ -29,7 +29,11 @@ const (
 func tsSnapshotEvery(t *testing.T, n int64) {
 	t.Helper()
 	prev := object.SnapshotInterval.Swap(n)
-	t.Cleanup(func() { object.SnapshotInterval.Store(prev) })
+	prevJitter := object.SnapshotJitter.Swap(0)
+	t.Cleanup(func() {
+		object.SnapshotInterval.Store(prev)
+		object.SnapshotJitter.Store(prevJitter)
+	})
 }
 
 // tsConfig declares messages only their author may edit or delete.

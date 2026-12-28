@@ -135,7 +135,8 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 
 	// Opening the tree is the slow part. Reads go on through ctrl meanwhile
 	// when the rows are already current.
-	if last, ok := s.storedHead(ctx, objectId); ok && last <= ctrl.MaxAddSeq() && s.rowsComplete(ctx, ctrl) {
+	storedLast, hasStored := s.storedHead(ctx, objectId)
+	if hasStored && storedLast <= ctrl.MaxAddSeq() && s.rowsComplete(ctx, ctrl) {
 		ls.publish(&rowReader{ctrl: ctrl, maxAddSeq: ctrl.MaxAddSeq()})
 	} else {
 		ls.publish(nil)
@@ -238,11 +239,19 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if firstRestore && !s.disableHistory {
 		_, _ = s.HistoryIndex(ctx)
 	}
+	startApplySeq := ctrl.MaxApplySeq()
+	hadTail := hasStored && storedLast > ctrl.MaxAddSeq()
 	coldStart := time.Now()
 	cErr := obj.ColdRestore(ctx)
 	coldRestoreDur = time.Since(coldStart)
 	if cErr != nil {
 		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, cErr)
+	}
+	// A replay that consumed stored changes and wrote no row leaves the
+	// object's last feed entry where a reader that could not open the
+	// object has already passed.
+	if hadTail && startApplySeq > 0 && ctrl.MaxApplySeq() == startApplySeq {
+		s.nameInFeed(ctx, objectId, ctrl)
 	}
 	if rebuilding {
 		if err := s.reindexFinish(ctx, obj, ctrl, reindexLeaves); err != nil {
@@ -804,4 +813,44 @@ func (s *Store) historyApplyHook() crdt.ApplyHook {
 		}
 		return nil
 	}
+}
+
+// nameInFeed gives objectId a fresh apply seq without touching its rows,
+// so the change feed names it again. Best-effort: a failure is logged.
+func (s *Store) nameInFeed(ctx context.Context, objectId string, ctrl *crdt.Controller) {
+	if s.applySeqs == nil || s.db == nil {
+		return
+	}
+	seq, err := s.bumpApplySeq(ctx, objectId)
+	if err != nil {
+		storeLog.Warn("feed entry of a replayed object", zap.String("objectId", objectId), zap.Error(err))
+		return
+	}
+	ctrl.RaiseMaxApplySeq(seq)
+	if s.changeSubs.HasSubscribers() {
+		s.changeSubs.Dispatch(ObjectChange{ObjectId: objectId, ApplySeq: seq})
+	}
+}
+
+func (s *Store) bumpApplySeq(ctx context.Context, objectId string) (seq uint64, err error) {
+	metaColl, err := s.metaCollection(ctx)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := s.db.WriteTx(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if seq, err = s.applySeqs.Next(tx.Context()); err == nil {
+		err = crdt.BumpMetaApplySeq(tx.Context(), metaColl, crdt.ApplySeqBump{
+			ObjectId: objectId,
+			SpaceId:  s.spaceId,
+			ApplySeq: seq,
+		})
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	return seq, tx.Commit()
 }

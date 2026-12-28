@@ -115,6 +115,11 @@ type SpaceIndexRecord struct {
 	// Service.SetOwnRole.
 	OwnRole space.Permission
 
+	// Owner is the account identity of the space's ACL owner
+	// (FieldOwner, ScopeLocal), mirrored like OwnRole. Empty until the
+	// mirror first runs, and always for a 1-1 space.
+	Owner string
+
 	// Derived marks a row written by the account's own Spaces().Derive
 	// (FieldDerived, synced, set-once). Gates the Delete refusal —
 	// derived spaces are permanent. False on created / joined /
@@ -165,6 +170,7 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		OneToOnePeer:        v.GetString(FieldOneToOnePeer),
 		OneToOneInviteState: v.GetString(FieldOneToOneInviteState),
 		OwnRole:             space.ParsePermission(v.GetString(FieldOwnRole)),
+		Owner:               v.GetString(FieldOwner),
 		GuestKey:            v.GetString(FieldGuestKey),
 		Derived:             v.GetBool(FieldDerived),
 		ParentSpaceId:       v.GetString(FieldParentSpaceId),

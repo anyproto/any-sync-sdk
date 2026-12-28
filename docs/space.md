@@ -171,7 +171,7 @@ client (no storage, no pull).
 |-----------------------|-----------------|------------|
 | `joining`             | `StatusJoining` | `Join`: request posted, or already on the chain (the joining client dedupes a repeat request from the same identity) |
 | `active`              | `StatusActive`  | the device whose waiter observes the acceptance, after its own load succeeds; other devices converge and load lazily |
-| `joinEnded`           | `StatusDeleted` | a waiter observing the owner's decline (any device holding a head), or `CancelJoin` (any device). Non-terminal and classified as deleted: `Get` refuses it, `Subscribe` emits `Removed`, `Join` revives it, a direct add (`AddAccounts`) registers over it as `invitePending` (docs/direct-add-invites.md) |
+| `joinEnded`           | `StatusDeleted` | a waiter observing the owner's decline (any device holding a head), `CancelJoin` (any device), or a device that holds the space once its ACL removes the account (§ Removed member). Non-terminal and classified as deleted: `Get` refuses it, `Subscribe` emits `Removed`, `Join` revives it, a direct add (`AddAccounts`) registers over it as `invitePending` (docs/direct-add-invites.md) |
 | `deleted`             | `StatusDeleted` | `Delete`, or the reconciler for a space the network deleted. Only `Join` leaves it, to `joining` (§ Re-join below) |
 
 **Waiters.** The join controller runs one any-sync ACL waiter per joining
@@ -228,6 +228,17 @@ deleted row of a regular space, on every device of the account:
   the network's to finish;
 - the invite is gone or the network has deleted the space → the error of
   the network; the row stays deleted.
+
+**Removed member.** When the ACL of a space removes the account, a device
+that holds the space writes `joinEnded`: the row reads `StatusDeleted` on
+every device of the account and `Subscribe` emits `Removed`. The join
+controller asks the coordinator's ACL about each ended row that still has
+local storage, on every pass, throttled per row. A row whose account reads
+as removed there loses its local copy; one the ACL grants loads and turns
+active. Nothing else turns an ended row active: the ACL of the local copy
+may be behind the removal. A later direct add registers over the row as
+`invitePending` (docs/direct-add-invites.md). Guest, derived and 1-1 rows
+are not ended this way.
 
 1-1 and guest rows come back through `OneToOne` and `JoinGuest`, derived
 spaces are never shared. A device on an SDK without this rule drops the

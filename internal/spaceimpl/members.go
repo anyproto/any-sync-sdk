@@ -741,8 +741,8 @@ func (w *memberWatcher) tick() {
 	acl.RUnlock()
 
 	// Self-heal the tech-space row when the owner has accepted our join
-	// but the row still says joining or ended (the join controller's
-	// flip lost a race, or a legacy device-local marker never flipped),
+	// but the row still says joining (the join controller's flip lost a
+	// race, or a legacy device-local marker never flipped),
 	// so Service.List / Space.Info stop reporting a member's space as
 	// pending while members.Me already reads "active" off the live
 	// AclList. The watcher ticks on every ACL record add via
@@ -845,7 +845,7 @@ func (w *memberWatcher) tick() {
 }
 
 // maybeFlipTechSpaceJoining flips the space-index row to active if (and
-// only if) it still reads joining or ended — Service.healJoinMembership,
+// only if) it still reads joining — Service.healJoinMembership,
 // which reads the current value first so a settled row never burns a
 // CRDT change per tick.
 //

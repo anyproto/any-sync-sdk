@@ -36,6 +36,7 @@ import (
 	"github.com/anyproto/any-sync/app/ocache2"
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
@@ -481,14 +482,23 @@ func (s *Store) get(ctx context.Context, objectId string, payload *treestorage.T
 	obj, err = s.cache.Get(ctx, objectId, in)
 	var loadErr *payloadLoadError
 	if errors.As(err, &loadErr) {
-		return nil, loadErr.payload == payload, loadErr.error
+		return nil, loadErr.payload == payload, noReadKey(loadErr.error)
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, false, noReadKey(err)
 	}
 	s.touchReleased(objectId)
 	s.catchUpGap(ctx, objectId, obj)
 	return obj, false, nil
+}
+
+// noReadKey adds space.ErrNoReadKey to a load error any-sync raised for
+// a missing read key; list.ErrNoReadKey stays in the chain.
+func noReadKey(err error) error {
+	if err == nil || !errors.Is(err, list.ErrNoReadKey) || errors.Is(err, space.ErrNoReadKey) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", space.ErrNoReadKey, err)
 }
 
 // gapRetryMin is the pause after an object's first failed catch-up; it

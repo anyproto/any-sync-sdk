@@ -100,6 +100,7 @@ shape (tombstone, offload markers, ended join) surfaces as `Removed`.
 | `createdAt` | derived | Added-to-account time, below |
 | `push` | local | Push-notification keys, below |
 | `ownRole` | local | This account's ACL permission, below |
+| `owner` | local | Account identity of the ACL's owner, below |
 | `guestKey` | synced | Guest identity private key on a guest-mode row; presence marks guest mode |
 | `issuedInviteKeys` | synced | Invite private keys this account issued, below |
 | `derived` | synced | Row written by this account's `Derive`, below |
@@ -200,6 +201,12 @@ of `push` (a keyless reader still gets a role). Absent until the mirror
 first runs (e.g. a space this device never loaded) and means "unknown
 yet", not no access; `Members().Me` is authoritative. On a 1-1 the ACL
 owner is the synthetic shared key, so participants read `writer`.
+
+**`owner`** — the account identity of the space's ACL owner, written by
+the same ACL mirror. `SpaceInfo.Author` of a space that is not loaded
+reads it, so a space list loads no space; a loaded space answers from its
+ACL. Absent until the mirror first runs and on a 1-1, whose `Author` is
+`oneToOnePeer`.
 
 **`issuedInviteKeys`** — per-kind subkeys `member` (written by
 `ACL.CreateInvite`) and `guest` (`ACL.CreateGuestKey`). ACL invite

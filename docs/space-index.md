@@ -10,7 +10,7 @@ these fields on its `spaces` row, mirrored from this object.
 
 | Aspect | Value |
 |---|---|
-| Object id | Derived from the fixed seed `builtin:spaceIndex` (encrypted derive). Same id on every member's device; `Space.SpaceIndexObjectId()` returns it. |
+| Object id | Derived from the fixed seed `builtin:spaceIndex` (encrypted derive). Same id on every member's device; `Space.SpaceIndexObjectId()` returns it, and `space.SpaceIndexObjectId(spaceId)` computes it without loading the space. |
 | Type | Built-in type `spaceIndex` (`any.type = "spaceIndex"` on the object's row). |
 | Metadata | Synced string properties under the `spaceIndex` namespace of the object's row in the per-space `objects` dataset: `name`, `description`, `icon` (CID), `spaceType`. |
 | Other datasets | `bundles`, the installed-bundles registry ([bundles.md](bundles.md)); `identityKeys`, the one-to-one key exchange ([one-to-one-spaces.md](one-to-one-spaces.md) § Key exchange inside the space). |

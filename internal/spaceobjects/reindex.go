@@ -55,7 +55,7 @@ var reindexSweepStartDelay = 2 * time.Second
 // reindexSweepRetryBase, doubled per failure up to reindexSweepRetryMax.
 var (
 	reindexSweepRetryBase = time.Second
-	reindexSweepRetryMax  = time.Minute
+	reindexSweepRetryMax  = 5 * time.Minute
 )
 
 // sweepRetry is the retry state of one object whose rebuild failed.
@@ -1086,6 +1086,28 @@ func (s *Store) sweepTaskEnded(objectId string, failed bool) {
 			s.enqueueObjectForSweep(objectId)
 		}
 	})
+}
+
+// RetrySweepNow runs every delayed rebuild of the sweep again at once and
+// forgets its failures: an ACL record may carry the read key a rebuild
+// failed on.
+func (s *Store) RetrySweepNow() {
+	if s == nil {
+		return
+	}
+	s.sweepMu.Lock()
+	var ids []string
+	for id, retry := range s.sweepRetries {
+		if retry.timer != nil && retry.timer.Stop() {
+			retry.timer = nil
+			retry.failures = 0
+			ids = append(ids, id)
+		}
+	}
+	s.sweepMu.Unlock()
+	for _, id := range ids {
+		s.enqueueObjectForSweep(id)
+	}
 }
 
 // markSnapshotRows marks the objects whose tree loads from a snapshot for a

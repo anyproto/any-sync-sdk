@@ -101,7 +101,7 @@ func (s *spaceImpl) Info() space.SpaceInfo {
 		}
 	}
 	info := s.parent.recordToInfo(ctx, rec)
-	if (info.Status == space.StatusJoining || rec.JoinEnded()) && s.localIdentityActive() {
+	if info.Status == space.StatusJoining && s.localIdentityActive() {
 		info.Status = space.StatusActive
 		// Fire-and-forget self-heal so the next List() / Get() reads
 		// the right cached status without a live AclList round-trip.
@@ -113,8 +113,8 @@ func (s *spaceImpl) Info() space.SpaceInfo {
 }
 
 // localIdentityActive returns true when the live AclList places our
-// account in StatusActive. Used by Info() to override a stale joining /
-// ended row left over from before the owner's accept landed.
+// account in StatusActive. Used by Info() to override a stale joining
+// row left over from before the owner's accept landed.
 // Reads a loaded space only, without waiting on a load in flight: a join
 // that is not accepted loads nothing. Best-effort: a space that is not
 // loaded or an unreadable ACL returns false (caller falls back to the

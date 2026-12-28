@@ -70,16 +70,21 @@ devices processes the message, and the row must carry pending to the rest.
 - **Nothing materializes while pending.** `Service.Get` refuses rows in the
   invite-pending and invite-declined states (`ErrSpaceNotAccepted`), so no
   read path can bypass the gate.
-- **`AcceptInvite`** stamps the device-local `inviteLoading` marker first,
-  then flips the synced status to active, then tries one load. The order
+- **`AcceptInvite`** asks the coordinator's ACL first. An account the
+  ACL has removed since the add gets `ErrNotMember`, and the row turns
+  `joinEnded`. An unreadable ACL (offline) does not hold the accept back.
+  It then stamps the device-local `inviteLoading` marker,
+  flips the synced status to active, and tries one load. The order
   matters: a crash between the writes leaves the resumable marker, and the
   background load completes the synced flip. If the content isn't pullable
   yet, it returns `ErrInviteAcceptPending` and the join controller finishes
   the load in the background (`loadAcceptedInvite`, resumed at boot; no ACL
   waiter, since the account is already a member). Each attempt re-reads the
   row and stops on a synced decline or a delete, so `Delete` is the cleanup
-  for an accept that can never complete (spoofed `spaceId`, membership
-  revoked before accept).
+  for an accept that can never complete (spoofed `spaceId`). A row that
+  another device ended under the marker is settled by the coordinator's
+  ACL: a member's accept turns it active again, otherwise the marker is
+  cleared.
 - **`DeclineInvite`** writes the sticky marker only. There is no ACL write:
   the account stays a member, and the sender gets no signal.
 - **Spoofed `spaceId`.** Trust is spam-level, as for the 1-1 inbox: a bogus

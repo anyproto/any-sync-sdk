@@ -503,6 +503,14 @@ func (s *Service) SetOwnRole(ctx context.Context, spaceId string, role space.Per
 	})
 }
 
+// SetOwner mirrors the ACL owner's account identity onto the space's
+// row (FieldOwner, device-local). The caller skips no-op writes.
+func (s *Service) SetOwner(ctx context.Context, spaceId, owner string) (object.WriteResult, error) {
+	return s.setRowField(ctx, spaceId, FieldOwner, true, func(a *anyenc.Arena) *anyenc.Value {
+		return a.NewString(owner)
+	})
+}
+
 // SetRefusal records on the space's row what the coordinator last
 // refused for it (FieldRefusal, synced account-wide), RefusalNone once
 // that is over. The caller skips no-op writes.

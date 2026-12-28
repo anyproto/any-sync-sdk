@@ -51,14 +51,16 @@ type joinWaiter struct {
 // joinResolution is what one chain snapshot says about this account's
 // join on a space: granted (a member — load, nothing to wait for; owner
 // when the account owns the space), a pending request (head is a chain
-// head at-or-after it, so a waiter built on it can detect a decline), or
-// neither (the request is gone, or never landed). err is an unreadable
-// chain (offline).
+// head at-or-after it, so a waiter built on it can detect a decline),
+// removed (the ACL lists the account as removed and it has no pending
+// request), or none of these (the request is gone, or never landed). err
+// is an unreadable chain (offline).
 type joinResolution struct {
+	err     error
+	head    string
 	granted bool
 	owner   bool
-	head    string
-	err     error
+	removed bool
 }
 
 // joinResolveTimeout bounds one chain snapshot. The controller runs its
@@ -84,7 +86,7 @@ func (s *Service) resolveJoin(ctx context.Context, spaceId string) joinResolutio
 	if _, err := st.JoinRecord(st.Identity(), false); err == nil {
 		return joinResolution{head: acl.Head().Id}
 	}
-	return joinResolution{}
+	return joinResolution{removed: selfAclRemoved(st)}
 }
 
 // startJoinController launches the background join loop, bound to its own
@@ -155,19 +157,25 @@ func (s *Service) reconcileJoins(ctx context.Context, full bool) {
 		return
 	}
 	joining := make(map[string]techspace.SpaceIndexRecord)
+	// probed holds the ended rows that keep their probe throttle.
+	probed := make(map[string]struct{})
 	for _, r := range rows {
 		switch {
 		case mapStatus(r.Type, r.LocalStatus, r.RemoteStatus) == space.StatusJoining:
 			joining[r.Id] = r
 			continue
-		case full && r.JoinEnded() && s.app.SpaceExists(r.Id):
-			// Storage under an ended join is the accept-vs-cancel race:
-			// one device loaded the accepted space while another device's
-			// withdrawal won the row. Membership is the truth — when the
-			// ACL grants it, the space loads and the row flips active.
-			// Storage-gated so this never probes every declined join in
-			// the account's history.
-			s.probeEndedJoin(ctx, r.Id)
+		case r.JoinEnded() && s.app.SpaceExists(r.Id):
+			// Storage under an ended row: a member the ACL removed, or
+			// the accept-vs-cancel race, where one device loaded the
+			// accepted space while another device's withdrawal won the
+			// row. The coordinator's ACL is the truth — granted loads
+			// the space and flips the row active, removed drops the
+			// local copy. Storage-gated so this never probes every
+			// declined join in the account's history.
+			probed[r.Id] = struct{}{}
+			if s.joinProbeDue(r.Id, full) {
+				s.probeEndedJoin(ctx, r.Id)
+			}
 		}
 		// A head outlives the request it was resolved for only until the
 		// row leaves joining — however it left (a verdict written here,
@@ -202,7 +210,9 @@ func (s *Service) reconcileJoins(ctx context.Context, full bool) {
 		}
 	}
 	for spaceId := range s.joinProbes {
-		if _, ok := joining[spaceId]; !ok {
+		_, isJoining := joining[spaceId]
+		_, isProbed := probed[spaceId]
+		if !isJoining && !isProbed {
 			delete(s.joinProbes, spaceId)
 		}
 	}
@@ -265,17 +275,23 @@ func (s *Service) storeJoinHead(ctx context.Context, spaceId, head string) {
 	}
 }
 
-// probeEndedJoin runs the membership probe for an ended-join row that
-// still holds local storage (see reconcileJoins): granted means the
-// accept happened and the load flips the row active; anything else
-// leaves the row ended. Tick-pass only, so the storage gate and the tick
-// are its bound.
+// probeEndedJoin runs the membership probe for an ended row that still
+// holds local storage (see reconcileJoins): granted means the account is
+// a member and the load flips the row active; removed drops the local
+// copy; anything else, an unreadable chain included, leaves the row and
+// its storage. The storage gate and the probe throttle are its bound.
 func (s *Service) probeEndedJoin(ctx context.Context, spaceId string) {
 	res := s.resolveJoin(ctx, spaceId)
-	if res.granted {
+	switch {
+	case res.granted:
 		joinLog.Info("ended join holds storage and the ACL grants membership; loading",
 			zap.String("spaceId", spaceId))
 		s.startJoinLoad(spaceId)
+	case res.removed:
+		joinLog.Info("the ACL removed the account; dropping the local copy", zap.String("spaceId", spaceId))
+		if err := s.OffloadDeleted(ctx, spaceId); err != nil {
+			joinLog.Warn("offload a removed member's space", zap.String("spaceId", spaceId), zap.Error(err))
+		}
 	}
 }
 
@@ -357,16 +373,23 @@ func (s *Service) loadAcceptedInvite(ctx context.Context, spaceId string) {
 	defer s.joinWG.Done()
 	backoff := time.Second
 	const maxBackoff = 20 * time.Second
+	// pause waits out the backoff; false when the controller stops.
+	pause := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*3/2, maxBackoff)
+		return true
+	}
 	for {
 		rec, ok, err := s.tsp.Lookup(ctx, spaceId)
 		if err != nil {
 			joinLog.Warn("accepted invite: read row", zap.String("spaceId", spaceId), zap.Error(err))
-			select {
-			case <-ctx.Done():
+			if !pause() {
 				return
-			case <-time.After(backoff):
 			}
-			backoff = min(backoff*3/2, maxBackoff)
 			continue
 		}
 		if !ok {
@@ -382,7 +405,28 @@ func (s *Service) loadAcceptedInvite(ctx context.Context, spaceId string) {
 					zap.String("spaceId", spaceId), zap.Error(err))
 			}
 		} else if rec.IsDeleted() {
-			return
+			// An ended row under the loading marker is another device's
+			// verdict over this accept: the coordinator's ACL decides.
+			if !rec.JoinEnded() || rec.GuestKey != "" || rec.LocalStatus != inviteLoadingLocalStatus {
+				return
+			}
+			res := s.resolveJoin(ctx, spaceId)
+			if res.err != nil {
+				if !pause() {
+					return
+				}
+				continue
+			}
+			if !res.granted {
+				if _, err := s.tsp.SetLocalStatus(ctx, spaceId, ""); err != nil {
+					joinLog.Warn("clear loading marker on ended invite",
+						zap.String("spaceId", spaceId), zap.Error(err))
+				}
+				return
+			}
+			if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusActive); err != nil {
+				joinLog.Warn("revive accepted invite", zap.String("spaceId", spaceId), zap.Error(err))
+			}
 		}
 		if rec.RemoteStatus == techspace.InviteDeclinedRemoteStatus {
 			if _, err := s.tsp.SetLocalStatus(ctx, spaceId, ""); err != nil {
@@ -407,13 +451,8 @@ func (s *Service) loadAcceptedInvite(ctx context.Context, spaceId string) {
 				joinLog.Warn("flip accepted invite active", zap.String("spaceId", spaceId), zap.Error(err))
 			}
 		}
-		select {
-		case <-ctx.Done():
+		if !pause() {
 			return
-		case <-time.After(backoff):
-		}
-		if backoff = backoff * 3 / 2; backoff > maxBackoff {
-			backoff = maxBackoff
 		}
 	}
 }
@@ -572,19 +611,19 @@ func (s *Service) flipJoinActive(ctx context.Context, spaceId string) error {
 	return nil
 }
 
-// healJoinMembership flips a join row to active when the live ACL of the
-// LOADED space already grants membership and the row still says
-// otherwise: its synced verdict lost a race with the acceptance (a
-// withdrawal from another device landing over the accept), or a legacy
-// device-local marker never flipped. Callers have verified membership on
-// the ACL; this only writes the row. Best-effort — the next Info() /
-// watcher tick retries.
+// healJoinMembership flips a joining row to active when the live ACL of
+// the LOADED space already grants membership: the join controller's flip
+// lost a race, or a legacy device-local marker never flipped. An ended
+// row is not healed from the local ACL, which may be behind a removal:
+// probeEndedJoin settles it. Callers have verified membership on the
+// ACL; this only writes the row. Best-effort — the next Info() / watcher
+// tick retries.
 func (s *Service) healJoinMembership(ctx context.Context, spaceId string) {
 	rec, ok := s.tsp.Get(ctx, spaceId)
 	if !ok {
 		return
 	}
-	if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) != space.StatusJoining && !rec.JoinEnded() {
+	if mapStatus(rec.Type, rec.LocalStatus, rec.RemoteStatus) != space.StatusJoining {
 		return
 	}
 	if err := s.flipJoinActive(ctx, spaceId); err != nil {

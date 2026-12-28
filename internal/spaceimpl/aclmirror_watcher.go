@@ -221,6 +221,12 @@ func (w *aclMirrorWatcher) mirror() bool {
 	if !w.mirrorOwnRole(ctx, cur, role) {
 		done = false
 	}
+	if !w.mirrorOwner(ctx, cur) {
+		done = false
+	}
+	if !w.mirrorRemoved(ctx, cur) {
+		done = false
+	}
 	w.mirrorWriteGate(cur, role)
 	if !w.mirrorGuestRevoked(ctx, cur, role) {
 		done = false
@@ -305,6 +311,45 @@ func (w *aclMirrorWatcher) mirrorOwnRole(ctx context.Context, cur techspace.Spac
 		w.s.app.SyncStatus().Refresh(w.id)
 		w.s.app.SyncStatus().PresenceChanged()
 	}
+	return true
+}
+
+// mirrorOwner writes the ACL owner's account identity onto the row when
+// it differs. A 1-1 space has no owner account and is left alone.
+func (w *aclMirrorWatcher) mirrorOwner(ctx context.Context, cur techspace.SpaceIndexRecord) bool {
+	owner := aclOwner(w.a.cs.Acl())
+	if owner == "" || cur.Owner == owner {
+		return true
+	}
+	if _, err := w.s.tsp.SetOwner(ctx, w.id, owner); err != nil {
+		aclMirrorLog.Warn("mirror owner write failed", zap.String("spaceId", w.id), zap.Error(err))
+		return false
+	}
+	return true
+}
+
+// mirrorRemoved ends the membership on the row of a regular space whose
+// ACL lists this account as removed: the synced "not a member" state.
+// The join controller then asks the coordinator's ACL and drops the
+// local copy. Guest-mode, 1-1, derived and deleted rows are left alone.
+func (w *aclMirrorWatcher) mirrorRemoved(ctx context.Context, cur techspace.SpaceIndexRecord) bool {
+	if cur.GuestKey != "" || cur.Derived || cur.Type == space.SpaceTypeOneToOne || cur.IsDeleted() {
+		return true
+	}
+	acl := w.a.cs.Acl()
+	acl.RLock()
+	state := acl.AclState()
+	removed := !state.IsOneToOne() && selfAclRemoved(state)
+	acl.RUnlock()
+	if !removed {
+		return true
+	}
+	if err := w.s.markJoinEnded(ctx, w.id); err != nil {
+		aclMirrorLog.Warn("mirror removed write failed", zap.String("spaceId", w.id), zap.Error(err))
+		return false
+	}
+	aclMirrorLog.Info("the ACL removed the account; membership ended", zap.String("spaceId", w.id))
+	w.s.kickJoinController()
 	return true
 }
 

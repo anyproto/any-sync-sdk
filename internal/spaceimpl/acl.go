@@ -880,6 +880,20 @@ func selfAclActive(state *list.AclState) bool {
 	return false
 }
 
+// selfAclRemoved reports whether the ACL lists this account as removed.
+func selfAclRemoved(state *list.AclState) bool {
+	me := state.Identity()
+	if me == nil {
+		return false
+	}
+	for _, acc := range state.CurrentAccounts() {
+		if acc.PubKey.Equals(me) {
+			return acc.Status == list.StatusRemoved
+		}
+	}
+	return false
+}
+
 // toAclPermissions maps the SDK Permission enum to any-sync's value.
 // Defined as a 1:1 lookup (rather than int conversion) so a future
 // reorder of either enum surfaces here as a compile error.

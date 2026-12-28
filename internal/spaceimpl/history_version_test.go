@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/stretchr/testify/assert"
 
@@ -64,4 +65,10 @@ func TestRequireVersion(t *testing.T) {
 func TestMapHistoryErr_ChangeOutsideTheTree(t *testing.T) {
 	err := mapHistoryErr(fmt.Errorf("build: %w", objecttree.ErrNoChangeInTree))
 	assert.ErrorIs(t, err, space.ErrVersionNotFound)
+}
+
+func TestMapHistoryErr_NoReadKey(t *testing.T) {
+	err := mapHistoryErr(fmt.Errorf("build: %w", list.ErrNoReadKey))
+	assert.ErrorIs(t, err, space.ErrNoReadKey)
+	assert.ErrorIs(t, err, list.ErrNoReadKey)
 }

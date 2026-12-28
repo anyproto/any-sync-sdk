@@ -827,6 +827,9 @@ func (c *Controller) SetSpaceId(spaceId string) {
 // SetMaxAddSeq seeds the watermark from persisted storage on restore.
 func (c *Controller) SetMaxAddSeq(seq uint64) { c.maxAddSeq = seq }
 
+// MaxApplySeq returns the highest apply seq the object has reached.
+func (c *Controller) MaxApplySeq() uint64 { return c.maxApplySeq.Load() }
+
 // RaiseMaxApplySeq advances the in-memory maxApplySeq watermark monotonically and safely across goroutines.
 func (c *Controller) RaiseMaxApplySeq(seq uint64) {
 	if c == nil {

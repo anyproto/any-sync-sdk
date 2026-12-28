@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -429,6 +430,8 @@ func mapHistoryErr(err error) error {
 		return fmt.Errorf("%w: %v", space.ErrHistoryTruncated, err)
 	case errors.Is(err, history.ErrVersionNotFound), errors.Is(err, objecttree.ErrNoChangeInTree):
 		return fmt.Errorf("%w: %v", space.ErrVersionNotFound, err)
+	case errors.Is(err, list.ErrNoReadKey) && !errors.Is(err, space.ErrNoReadKey):
+		return fmt.Errorf("%w: %w", space.ErrNoReadKey, err)
 	default:
 		return err
 	}

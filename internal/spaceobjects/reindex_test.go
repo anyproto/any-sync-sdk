@@ -2197,6 +2197,40 @@ func TestDefinitionRebuild_SweepRetriesAFailedControllerOpen(t *testing.T) {
 	assert.Empty(t, listedRebuilds(t, s))
 }
 
+// RetrySweepNow runs a rebuild that waits for its delay at once.
+func TestSweep_RetrySweepNowEndsTheDelay(t *testing.T) {
+	setSweepRetry(t, time.Hour, time.Hour)
+	env := newLoadEnv(t, "d")
+	typeId := realType(t, env)
+
+	s := env.openTypes(t, "sdk", nil)
+	require.NoError(t, crdt.MarkSnapshotRowsStale(env.ctx, s.db, env.spaceId, []string{typeId}))
+	p := failAfterTypeWipe(s, typeId)
+	var busy atomic.Bool
+	busy.Store(true)
+	p.failCollections(func(name string) error {
+		if name == crdt.MetaCollectionName && s.st.reg.IsFrozen(typeId) && busy.Load() {
+			return errors.New("storage busy")
+		}
+		return nil
+	})
+	_, err := s.st.Get(env.ctx, typeId)
+	require.ErrorContains(t, err, "disk full")
+	p.failWrites(nil)
+	waiting := func() bool {
+		s.st.sweepMu.Lock()
+		defer s.st.sweepMu.Unlock()
+		r := s.st.sweepRetries[typeId]
+		return r != nil && r.timer != nil
+	}
+	require.Eventually(t, waiting, 10*time.Second, 5*time.Millisecond, "the failed rebuild waits for its delay")
+	busy.Store(false)
+	require.True(t, s.st.reg.IsFrozen(typeId))
+
+	s.st.RetrySweepNow()
+	require.Eventually(t, func() bool { return !s.st.reg.IsFrozen(typeId) }, 10*time.Second, 5*time.Millisecond)
+}
+
 func listedRebuilds(t *testing.T, s *loadSession) []string {
 	t.Helper()
 	meta, err := s.db.Collection(s.env.ctx, crdt.MetaCollectionName)

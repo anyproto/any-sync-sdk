@@ -1620,6 +1620,18 @@ func (a *App) ClearParkedTree(spaceId, treeId string) {
 	p.mu.Unlock()
 }
 
+// RetryParked lets every parked tree of spaceId retry on the next sync
+// round, whatever backoff it holds: an ACL record may carry the read key
+// a tree was parked for.
+func (a *App) RetryParked(spaceId string) {
+	a.syncersMu.Lock()
+	p := a.parked[spaceId]
+	a.syncersMu.Unlock()
+	if p != nil {
+		p.retryNow()
+	}
+}
+
 // ForgetParked drops spaceId's parked trees: its storage is gone.
 func (a *App) ForgetParked(spaceId string) {
 	a.syncersMu.Lock()

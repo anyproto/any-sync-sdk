@@ -44,11 +44,11 @@ import (
 var aclMirrorLog = logger.NewNamed("sdk.aclmirror")
 
 const (
-	// aclMirrorTimeout bounds one mirror pass. Everything it
-	// touches is local (loaded space's ACL under RLock, tech-space
-	// store write); the generous bound only guards teardown races —
-	// and stop() cancels the watcher ctx, so shutdown never waits it
-	// out.
+	// aclMirrorTimeout bounds one mirror pass. It is local (loaded
+	// space's ACL under RLock, tech-space store write) but for one read
+	// of the coordinator's ACL before a membership ends
+	// (joinResolveTimeout). stop() cancels the watcher ctx, so shutdown
+	// never waits it out.
 	aclMirrorTimeout = 30 * time.Second
 	// aclMirrorRetryDelay / aclMirrorRetryMax bound the failed-pass retry
 	// loop. Retries stop after the cap so an expected-persistent

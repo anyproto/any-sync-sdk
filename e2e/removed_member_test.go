@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-store/v2/query"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -24,42 +25,6 @@ type membership struct {
 	bob    *anysyncsdk.SDK
 	sp     space.Space
 	typeId string
-}
-
-// newMembership opens both accounts and creates Alice's space. It skips
-// the test when no network is configured.
-func newMembership(t *testing.T) *membership {
-	t.Helper()
-	yaml, confPath, err := loadAnySyncNetwork()
-	if err != nil {
-		t.Skipf("no any-sync network config available: %v", err)
-	}
-	t.Logf("using any-sync network config from %s", confPath)
-	if testing.Short() {
-		t.Skip("needs a live network; rerun without -short")
-	}
-	t.Cleanup(spaceimpl.SetOneToOneInboxIntervalsForTest(time.Second, time.Second))
-	t.Cleanup(spaceimpl.SetJoinReconcileIntervalForTest(2 * time.Second))
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
-	t.Cleanup(cancel)
-
-	open := func(name string) *anysyncsdk.SDK {
-		lanOff := false
-		sdk, err := anysyncsdk.Open(ctx, config.Config{
-			Storage: config.Storage{DataDir: t.TempDir(), Topology: config.StorageShared},
-			Network: config.Network{NodeConfYAML: yaml},
-			P2P:     config.P2P{LocalDiscovery: &lanOff},
-		}, newFixedSeedProvider(t))
-		require.NoError(t, err, "%s: Open", name)
-		t.Cleanup(func() { _ = sdk.Close() })
-		return sdk
-	}
-	m := &membership{t: t, ctx: ctx, alice: open("alice"), bob: open("bob")}
-	m.sp, err = m.alice.Spaces().Create(ctx, space.CreateRequest{Name: "Team"})
-	require.NoError(t, err)
-	m.typeId, err = m.sp.Types().Create(ctx, space.TypeCreateParams{Name: "Note"})
-	require.NoError(t, err)
-	return m
 }
 
 // add makes Bob a writer and waits for the invite on his device.
@@ -114,22 +79,65 @@ func (m *membership) note(sp space.Space) string {
 	return id
 }
 
+// reads reports whether sp holds the applied row of the note. A note
+// whose changes are stored and not applied has none.
+func (m *membership) reads(sp space.Space, id string) bool {
+	row, err := sp.QueryObjects().
+		Filter(query.Key{Path: []string{"id"}, Filter: query.NewComp(query.CompOpEq, id)}).
+		One(m.ctx)
+	return err == nil && row != nil
+}
+
 // waitReads waits until sp reads every one of the notes.
 func (m *membership) waitReads(sp space.Space, who string, notes ...string) {
 	m.t.Helper()
 	for _, id := range notes {
 		require.Eventually(m.t, func() bool {
 			_ = sp.SyncHeads(m.ctx)
-			row, err := sp.Objects().Get(m.ctx, id)
-			return err == nil && row != nil
+			return m.reads(sp, id)
 		}, 2*time.Minute, time.Second, "%s never read note %s", who, id)
 	}
+}
+
+// newMembership opens both accounts and creates Alice's space. It skips
+// the test when no network is configured.
+func newMembership(t *testing.T) *membership {
+	t.Helper()
+	yaml, confPath, err := loadAnySyncNetwork()
+	if err != nil {
+		t.Skipf("no any-sync network config available: %v", err)
+	}
+	t.Logf("using any-sync network config from %s", confPath)
+	if testing.Short() {
+		t.Skip("needs a live network; rerun without -short")
+	}
+	t.Cleanup(spaceimpl.SetOneToOneInboxIntervalsForTest(time.Second, time.Second))
+	t.Cleanup(spaceimpl.SetJoinReconcileIntervalForTest(2 * time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	t.Cleanup(cancel)
+
+	open := func(name string) *anysyncsdk.SDK {
+		lanOff := false
+		sdk, err := anysyncsdk.Open(ctx, config.Config{
+			Storage: config.Storage{DataDir: t.TempDir(), Topology: config.StorageShared},
+			Network: config.Network{NodeConfYAML: yaml},
+			P2P:     config.P2P{LocalDiscovery: &lanOff},
+		}, newFixedSeedProvider(t))
+		require.NoError(t, err, "%s: Open", name)
+		t.Cleanup(func() { _ = sdk.Close() })
+		return sdk
+	}
+	m := &membership{t: t, ctx: ctx, alice: open("alice"), bob: open("bob")}
+	m.sp, err = m.alice.Spaces().Create(ctx, space.CreateRequest{Name: "Team"})
+	require.NoError(t, err)
+	m.typeId, err = m.sp.Types().Create(ctx, space.TypeCreateParams{Name: "Note"})
+	require.NoError(t, err)
+	return m
 }
 
 // An account the owner removed before it accepted the invite gets no
 // space: the accept is refused and the row reads deleted.
 func TestE2E_RemovedMember_AcceptAfterRemoval(t *testing.T) {
-	t.Parallel()
 	m := newMembership(t)
 	m.note(m.sp)
 	m.add()
@@ -153,7 +161,6 @@ func TestE2E_RemovedMember_AcceptAfterRemoval(t *testing.T) {
 // again, it accepts the new invite, reads what was written before and
 // during its absence, its own notes included, and writes again.
 func TestE2E_RemovedMember_AddedAgain(t *testing.T) {
-	t.Parallel()
 	m := newMembership(t)
 	before := m.note(m.sp)
 	m.add()
@@ -182,4 +189,43 @@ func TestE2E_RemovedMember_AddedAgain(t *testing.T) {
 	}, time.Minute, time.Second, "bob's role never read writer")
 	again := m.note(bobSp)
 	m.waitReads(m.sp, "alice", again)
+}
+
+// A member whose permission the owner takes away keeps the space. A
+// note written after the next change of the read key reaches the
+// member's device and cannot be read there; it is read once the owner
+// gives the permission back.
+func TestE2E_KeylessMember_NoteWaitsForItsKey(t *testing.T) {
+	m := newMembership(t)
+	m.add()
+	bobSp := m.accept()
+	before := m.note(m.sp)
+	m.waitReads(bobSp, "bob", before)
+
+	bob := m.bob.Account().Id()
+	acl := m.sp.ACL()
+	require.NoError(t, acl.ChangePermissions(m.ctx, []space.PermissionChange{{Identity: bob, Permission: space.PermissionNone}}))
+	// Revoking a guest key changes the read key; an account without a
+	// permission gets no copy of the new one.
+	_, err := acl.CreateGuestKey(m.ctx)
+	require.NoError(t, err)
+	require.NoError(t, acl.RevokeGuestKey(m.ctx))
+	hidden := m.note(m.sp)
+
+	require.Eventually(t, func() bool {
+		_ = bobSp.SyncHeads(m.ctx)
+		_, err := bobSp.History().ListChanges(m.ctx, hidden, space.HistoryFilter{}, 1, "")
+		return errors.Is(err, space.ErrNoReadKey)
+	}, 2*time.Minute, time.Second, "bob's device never met the note without its key")
+	assert.False(t, m.reads(bobSp, hidden))
+	assert.True(t, m.reads(bobSp, before), "what was read before stays readable")
+	si, ok := infoByID(t, m.ctx, m.bob, m.sp.Id())
+	require.True(t, ok)
+	assert.Equal(t, space.StatusActive, si.Status, "the member keeps the space")
+
+	require.NoError(t, acl.AddAccounts(m.ctx, []space.MemberAdd{{Identity: bob, Permission: space.PermissionWriter}}))
+	m.waitReads(bobSp, "bob", hidden)
+	si, ok = infoByID(t, m.ctx, m.bob, m.sp.Id())
+	require.True(t, ok)
+	assert.Equal(t, space.StatusActive, si.Status)
 }

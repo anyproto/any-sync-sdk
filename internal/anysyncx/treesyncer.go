@@ -156,6 +156,15 @@ func (p *parkedSet) count() int {
 	return len(p.trees)
 }
 
+// park adds a tree that is in storage and not in the projection.
+func (p *parkedSet) park(id string) {
+	p.mu.Lock()
+	if _, parked := p.trees[id]; !parked {
+		p.trees[id] = parkedTree{}
+	}
+	p.mu.Unlock()
+}
+
 // retryNow lets every parked tree retry on the next round, whatever
 // backoff it holds.
 func (p *parkedSet) retryNow() {

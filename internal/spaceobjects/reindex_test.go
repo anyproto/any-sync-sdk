@@ -2124,8 +2124,8 @@ func TestSweep_EndedTaskKeepsAWaitingRetry(t *testing.T) {
 	started := d.st.ensureSweepContextLocked()
 	d.st.sweepMu.Unlock()
 	require.True(t, started)
-	d.st.sweepTaskEnded("obj", true)
-	d.st.sweepTaskEnded("obj", false)
+	d.st.sweepTaskEnded("obj", true, 0)
+	d.st.sweepTaskEnded("obj", false, 0)
 	d.st.sweepMu.Lock()
 	_, waiting := d.st.sweepRetries["obj"]
 	d.st.sweepMu.Unlock()
@@ -2229,6 +2229,30 @@ func TestSweep_RetrySweepNowEndsTheDelay(t *testing.T) {
 
 	s.st.RetrySweepNow()
 	require.Eventually(t, func() bool { return !s.st.reg.IsFrozen(typeId) }, 10*time.Second, 5*time.Millisecond)
+}
+
+// A rebuild that was running when RetrySweepNow came and then failed
+// waits the first delay, not the one its earlier failures earned.
+func TestSweep_RetrySweepNowOvertakesARunningRebuild(t *testing.T) {
+	setSweepRetry(t, time.Hour, time.Hour)
+	d := newUCDev(t, "d", nil)
+	d.st.sweepMu.Lock()
+	require.True(t, d.st.ensureSweepContextLocked())
+	d.st.sweepRetries = map[string]*sweepRetry{"obj": {failures: 9}}
+	d.st.sweepMu.Unlock()
+
+	kick := d.st.sweepKick()
+	d.st.RetrySweepNow()
+	d.st.sweepTaskEnded("obj", true, kick)
+	d.st.sweepMu.Lock()
+	assert.Equal(t, 1, d.st.sweepRetries["obj"].failures)
+	d.st.sweepMu.Unlock()
+
+	d.st.sweepTaskEnded("obj", true, d.st.sweepKick())
+	d.st.sweepMu.Lock()
+	assert.Equal(t, 2, d.st.sweepRetries["obj"].failures)
+	d.st.sweepRetries["obj"].timer.Stop()
+	d.st.sweepMu.Unlock()
 }
 
 func listedRebuilds(t *testing.T, s *loadSession) []string {

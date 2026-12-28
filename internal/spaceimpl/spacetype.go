@@ -66,17 +66,6 @@ func headerSpaceType(hdr *spacesyncproto.SpaceHeader) string {
 	return hdr.SpaceType
 }
 
-// residentHeader returns the header of a space that is already
-// resident, nil when it is not or the header does not parse. It never
-// loads the space, and waits for a load in flight.
-func (s *Service) residentHeader(ctx context.Context, spaceId string) *spacesyncproto.SpaceHeader {
-	handle, ok := s.app.PickSpace(ctx, spaceId)
-	if !ok {
-		return nil
-	}
-	return spaceHeader(ctx, handle)
-}
-
 // aclOwner returns the account identity of the ACL's owner. It is empty
 // for a 1-1 space, whose owner is a shared key no account holds.
 func aclOwner(acl list.AclList) string {
@@ -89,12 +78,11 @@ func aclOwner(acl list.AclList) string {
 	if state.IsOneToOne() {
 		return ""
 	}
-	for _, acc := range state.CurrentAccounts() {
-		if acc.Permissions == list.AclPermissionsOwner {
-			return acc.PubKey.Account()
-		}
+	owner, err := state.OwnerPubKey()
+	if err != nil {
+		return ""
 	}
-	return ""
+	return owner.Account()
 }
 
 // spaceHeader returns the header of a loaded space, nil when it does

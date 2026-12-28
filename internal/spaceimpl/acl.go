@@ -881,17 +881,15 @@ func selfAclActive(state *list.AclState) bool {
 }
 
 // selfAclRemoved reports whether the ACL lists this account as removed.
+// Caller holds the ACL lock.
 func selfAclRemoved(state *list.AclState) bool {
 	me := state.Identity()
 	if me == nil {
 		return false
 	}
-	for _, acc := range state.CurrentAccounts() {
-		if acc.PubKey.Equals(me) {
-			return acc.Status == list.StatusRemoved
-		}
-	}
-	return false
+	return slices.ContainsFunc(state.CurrentAccounts(), func(acc list.AccountState) bool {
+		return acc.Status == list.StatusRemoved && acc.PubKey.Equals(me)
+	})
 }
 
 // toAclPermissions maps the SDK Permission enum to any-sync's value.

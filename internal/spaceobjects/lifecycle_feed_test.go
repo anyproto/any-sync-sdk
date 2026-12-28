@@ -47,11 +47,16 @@ func TestLoad_ReplayWithoutRowsNamesTheObjectInTheFeed(t *testing.T) {
 		s.t.Cleanup(s.st.SubscribeChanges(func(c ObjectChange) { got = append(got, c) }))
 		return &got
 	}
+	// A load that failed for the missing read key left the object gapped.
 	r = env.open(t, "reader", 1)
+	gaps := NewGapSet()
+	gaps.Set(objectId, true)
+	r.st.SetGapSet(gaps)
 	got := feed(r)
 	named := r.get(objectId).Controller().MaxApplySeq()
 	assert.Greater(t, named, before)
 	assert.Equal(t, []ObjectChange{{ObjectId: objectId, ApplySeq: named}}, *got)
+	assert.False(t, gaps.Has(objectId))
 	r.close()
 
 	r = env.open(t, "reader", 1)

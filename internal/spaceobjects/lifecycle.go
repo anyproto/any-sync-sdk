@@ -135,8 +135,7 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 
 	// Opening the tree is the slow part. Reads go on through ctrl meanwhile
 	// when the rows are already current.
-	storedLast, hasStored := s.storedHead(ctx, objectId)
-	if hasStored && storedLast <= ctrl.MaxAddSeq() && s.rowsComplete(ctx, ctrl) {
+	if last, ok := s.storedHead(ctx, objectId); ok && last <= ctrl.MaxAddSeq() && s.rowsComplete(ctx, ctrl) {
 		ls.publish(&rowReader{ctrl: ctrl, maxAddSeq: ctrl.MaxAddSeq()})
 	} else {
 		ls.publish(nil)
@@ -239,19 +238,12 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if firstRestore && !s.disableHistory {
 		_, _ = s.HistoryIndex(ctx)
 	}
-	startApplySeq := ctrl.MaxApplySeq()
-	hadTail := hasStored && storedLast > ctrl.MaxAddSeq()
+	startAddSeq, startApplySeq := ctrl.MaxAddSeq(), ctrl.MaxApplySeq()
 	coldStart := time.Now()
 	cErr := obj.ColdRestore(ctx)
 	coldRestoreDur = time.Since(coldStart)
 	if cErr != nil {
 		return nil, fmt.Errorf("spaceobjects: cold restore %s: %w", objectId, cErr)
-	}
-	// A replay that consumed stored changes and wrote no row leaves the
-	// object's last feed entry where a reader that could not open the
-	// object has already passed.
-	if hadTail && startApplySeq > 0 && ctrl.MaxApplySeq() == startApplySeq {
-		s.nameInFeed(ctx, objectId, ctrl)
 	}
 	if rebuilding {
 		if err := s.reindexFinish(ctx, obj, ctrl, reindexLeaves); err != nil {
@@ -267,6 +259,12 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		s.restoreDeferredIfPresent(ctx, obj, objectId)
 		// Listed with nothing to rebuild: another run finished it.
 		s.settleDefinitionRebuild(ctx, objectId)
+	}
+	// A replay that consumed stored changes and wrote no row leaves the
+	// object's last feed entry where a reader that could not open the
+	// object has already passed.
+	if startApplySeq > 0 && ctrl.MaxAddSeq() > startAddSeq && ctrl.MaxApplySeq() == startApplySeq {
+		s.nameInFeed(ctx, objectId, ctrl)
 	}
 	closeOnErr = false
 	markStale := firstRestore && !s.hasLoadFlag(objectId, loadFlagMarkedStale)
@@ -835,6 +833,10 @@ func (s *Store) nameInFeed(ctx context.Context, objectId string, ctrl *crdt.Cont
 func (s *Store) bumpApplySeq(ctx context.Context, objectId string) (seq uint64, err error) {
 	metaColl, err := s.metaCollection(ctx)
 	if err != nil {
+		return 0, err
+	}
+	// The seed opens a write tx of its own.
+	if err = s.applySeqs.Seed(ctx); err != nil {
 		return 0, err
 	}
 	tx, err := s.db.WriteTx(ctx)

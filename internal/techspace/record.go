@@ -102,6 +102,11 @@ type SpaceIndexRecord struct {
 	// revoked it.
 	IssuedInviteKeys map[string]string
 
+	// Owner is the account identity of the space's ACL owner
+	// (FieldOwner, ScopeLocal), mirrored from ACL state like OwnRole. Empty until the
+	// mirror first runs, and always for a 1-1 space.
+	Owner string
+
 	// CreatedAt is the added-to-account time in unix seconds, stamped by
 	// SpaceIndexHandler.BeforeCreate when the row first lands (see
 	// FieldCreatedAt). Zero on rows created before the field existed —
@@ -114,11 +119,6 @@ type SpaceIndexRecord struct {
 	// first runs — "unknown yet", not a verdict. Written via
 	// Service.SetOwnRole.
 	OwnRole space.Permission
-
-	// Owner is the account identity of the space's ACL owner
-	// (FieldOwner, ScopeLocal), mirrored like OwnRole. Empty until the
-	// mirror first runs, and always for a 1-1 space.
-	Owner string
 
 	// Derived marks a row written by the account's own Spaces().Derive
 	// (FieldDerived, synced, set-once). Gates the Delete refusal —

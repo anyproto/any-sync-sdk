@@ -931,6 +931,7 @@ func (w *ReindexSweeper) loop() {
 		delete(sq.callbacks, objectId)
 		w.mu.Unlock()
 
+		kick := st.sweepKick()
 		st.runSweepTask(w.ctx, objectId)
 
 		w.mu.Lock()
@@ -948,7 +949,7 @@ func (w *ReindexSweeper) loop() {
 		}
 		w.mu.Unlock()
 
-		st.sweepTaskEnded(objectId, failed)
+		st.sweepTaskEnded(objectId, failed, kick)
 		for _, cb := range cbs {
 			cb()
 		}
@@ -1051,8 +1052,10 @@ func (s *Store) enqueueObjectForSweep(objectId string) {
 
 // sweepTaskEnded settles the retry of a sweep task: a failed rebuild runs
 // again after a delay that doubles per failure up to
-// reindexSweepRetryMax, a finished one forgets its failures.
-func (s *Store) sweepTaskEnded(objectId string, failed bool) {
+// reindexSweepRetryMax, a finished one forgets its failures. kick is
+// sweepKick at the task's start: a failure that a RetrySweepNow call
+// overtook counts as the first.
+func (s *Store) sweepTaskEnded(objectId string, failed bool, kick uint64) {
 	s.sweepMu.Lock()
 	defer s.sweepMu.Unlock()
 	retry := s.sweepRetries[objectId]
@@ -1075,32 +1078,46 @@ func (s *Store) sweepTaskEnded(objectId string, failed bool) {
 	if retry.timer != nil {
 		retry.timer.Stop()
 	}
+	if kick != s.sweepKicks {
+		retry.failures = 0
+	}
 	delay := min(reindexSweepRetryBase<<min(retry.failures, 16), reindexSweepRetryMax)
 	retry.failures++
 	ctx := s.sweepCtx
-	retry.timer = time.AfterFunc(delay, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
 		s.sweepMu.Lock()
-		retry.timer = nil
+		if retry.timer == timer {
+			retry.timer = nil
+		}
 		s.sweepMu.Unlock()
 		if ctx.Err() == nil {
 			s.enqueueObjectForSweep(objectId)
 		}
 	})
+	retry.timer = timer
 }
 
-// RetrySweepNow runs every delayed rebuild of the sweep again at once and
-// forgets its failures: an ACL record may carry the read key a rebuild
-// failed on.
+func (s *Store) sweepKick() uint64 {
+	s.sweepMu.Lock()
+	defer s.sweepMu.Unlock()
+	return s.sweepKicks
+}
+
+// RetrySweepNow forgets the failures of every rebuild of the sweep and
+// runs the delayed ones at once: an ACL record may carry the read key a
+// rebuild failed on.
 func (s *Store) RetrySweepNow() {
 	if s == nil {
 		return
 	}
 	s.sweepMu.Lock()
-	var ids []string
+	s.sweepKicks++
+	ids := make([]string, 0, len(s.sweepRetries))
 	for id, retry := range s.sweepRetries {
+		retry.failures = 0
 		if retry.timer != nil && retry.timer.Stop() {
 			retry.timer = nil
-			retry.failures = 0
 			ids = append(ids, id)
 		}
 	}

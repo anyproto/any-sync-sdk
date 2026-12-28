@@ -797,6 +797,17 @@ func (s *Service) backfillHeader(ctx context.Context, spaceId string) {
 	}
 }
 
+// residentHeader returns the header of a space that is already
+// resident, nil when it is not or the header does not parse. It never
+// loads the space, and waits for a load in flight.
+func (s *Service) residentHeader(ctx context.Context, spaceId string) *spacesyncproto.SpaceHeader {
+	handle, ok := s.app.PickSpace(ctx, spaceId)
+	if !ok {
+		return nil
+	}
+	return spaceHeader(ctx, handle)
+}
+
 // SyncSpaceList forces an immediate head-sync round on the tech space
 // so spaces added or removed on other devices land in the local index
 // without waiting for the periodic headsync timer. Call before List to
@@ -2098,16 +2109,29 @@ func (s *Service) markJoinEnded(ctx context.Context, spaceId string) error {
 	}
 	if rec, ok := s.tsp.Get(ctx, spaceId); ok {
 		s.clearLegacyJoinMarker(ctx, rec)
-		// A later accept of the space must find no leftover of this
-		// membership on the device.
-		if rec.GuestKey == "" && (rec.LocalStatus == techspace.StatusActive || rec.LocalStatus == inviteLoadingLocalStatus) {
-			if _, err := s.tsp.SetLocalStatus(ctx, spaceId, ""); err != nil {
-				joinLog.Warn("clear local status of an ended row", zap.String("spaceId", spaceId), zap.Error(err))
-			}
-		}
+		s.clearEndedLocal(ctx, rec)
 		s.clearJoinHead(ctx, rec)
 	}
 	return nil
+}
+
+// clearEndedLocal drops what an ended membership left on this device's
+// row, the loaded status and the own role, so a later accept of the
+// space starts clean. Guest rows are left alone. Best-effort.
+func (s *Service) clearEndedLocal(ctx context.Context, rec techspace.SpaceIndexRecord) {
+	if rec.GuestKey != "" {
+		return
+	}
+	if rec.LocalStatus == techspace.StatusActive || rec.LocalStatus == inviteLoadingLocalStatus {
+		if _, err := s.tsp.SetLocalStatus(ctx, rec.Id, ""); err != nil {
+			joinLog.Warn("clear local status of an ended row", zap.String("spaceId", rec.Id), zap.Error(err))
+		}
+	}
+	if rec.OwnRole != space.PermissionNone {
+		if _, err := s.tsp.SetOwnRole(ctx, rec.Id, space.PermissionNone); err != nil {
+			joinLog.Warn("clear own role of an ended row", zap.String("spaceId", rec.Id), zap.Error(err))
+		}
+	}
 }
 
 // clearJoinHead drops the device-local ACL head off a row that has left
@@ -2309,10 +2333,11 @@ func (s *Service) AcceptInvite(ctx context.Context, spaceId string) (space.Space
 		// an account removed since the add gets no space. Offline the
 		// accept goes on, and the ACL mirror of the loaded space ends
 		// the membership.
-		if res := s.resolveJoin(ctx, spaceId); res.err == nil && res.removed {
+		if res := s.resolveJoin(ctx, spaceId); rec.GuestKey == "" && res.err == nil && res.removed {
 			if err := s.markJoinEnded(ctx, spaceId); err != nil {
 				return nil, fmt.Errorf("spaceimpl: AcceptInvite: end invite: %w", err)
 			}
+			s.kickJoinController()
 			return nil, fmt.Errorf("spaceimpl: AcceptInvite: space %q: %w", spaceId, space.ErrNotMember)
 		}
 		// Persist the loading obligation BEFORE the synced accept flip:

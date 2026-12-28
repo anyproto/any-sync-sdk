@@ -360,6 +360,8 @@ type Store struct {
 	sweepClosed    bool
 	// sweepRetries: objects whose rebuild failed, by id.
 	sweepRetries map[string]*sweepRetry
+	// sweepKicks counts RetrySweepNow calls.
+	sweepKicks uint64
 	// datasetVersions holds per-dataset runtime handler version overrides.
 	datasetVersions map[string]int
 	// gaps holds the ids of objects whose stored changes may sit above
@@ -490,15 +492,6 @@ func (s *Store) get(ctx context.Context, objectId string, payload *treestorage.T
 	s.touchReleased(objectId)
 	s.catchUpGap(ctx, objectId, obj)
 	return obj, false, nil
-}
-
-// noReadKey adds space.ErrNoReadKey to a load error any-sync raised for
-// a missing read key; list.ErrNoReadKey stays in the chain.
-func noReadKey(err error) error {
-	if err == nil || !errors.Is(err, list.ErrNoReadKey) || errors.Is(err, space.ErrNoReadKey) {
-		return err
-	}
-	return fmt.Errorf("%w: %w", space.ErrNoReadKey, err)
 }
 
 // gapRetryMin is the pause after an object's first failed catch-up; it
@@ -3425,4 +3418,13 @@ func eachWrittenPath(ops []crdt.Op, fn func(first, second string)) {
 			})
 		}
 	}
+}
+
+// noReadKey adds space.ErrNoReadKey to a load error any-sync raised for
+// a missing read key; list.ErrNoReadKey stays in the chain.
+func noReadKey(err error) error {
+	if err == nil || !errors.Is(err, list.ErrNoReadKey) || errors.Is(err, space.ErrNoReadKey) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", space.ErrNoReadKey, err)
 }

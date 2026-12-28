@@ -236,9 +236,12 @@ controller asks the coordinator's ACL about each ended row that still has
 local storage, on every pass, throttled per row. A row whose account reads
 as removed there loses its local copy; one the ACL grants loads and turns
 active. Nothing else turns an ended row active: the ACL of the local copy
-may be behind the removal. A later direct add registers over the row as
-`invitePending` (docs/direct-add-invites.md). Guest, derived and 1-1 rows
-are not ended this way.
+may be behind the removal. It may also be behind a later add, so a copy
+ends only a row that reads active, and a copy that reads the account as a
+member under an ended row has the controller ask the coordinator again. A
+later direct add registers over the row as `invitePending`
+(docs/direct-add-invites.md). Guest, derived and 1-1 rows are not ended
+this way.
 
 1-1 and guest rows come back through `OneToOne` and `JoinGuest`, derived
 spaces are never shared. A device on an SDK without this rule drops the
@@ -247,13 +250,12 @@ writes a new one, which every device takes.
 
 **Heals.**
 
-- A loaded space whose row reads joining or ended while the live ACL
-  grants membership (e.g. a withdrawal from another device landing over
-  the accept) is flipped to active by `Info()` and the members watcher.
-- An ended row that still holds local storage (the same race, seen at
-  boot) is probed by the controller's tick pass and reloaded when the ACL
-  grants membership; the boot pass and the orphan-collection sweep keep
-  its storage.
+- A loaded space whose row reads joining while the live ACL grants
+  membership is flipped to active by `Info()` and the members watcher.
+- An ended row that still holds local storage (e.g. a withdrawal from
+  another device landing over the accept) is probed by the controller on
+  every pass and reloaded when the coordinator's ACL grants membership;
+  the boot pass and the orphan-collection sweep keep its storage.
 - `Join` on a non-active row the network ACL already grants loads the
   space without a new request; on an active row it returns
   `ErrAlreadyMember`. With a gone invite this holds for active and

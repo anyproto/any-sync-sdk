@@ -57,13 +57,13 @@ func removedAcl(t *testing.T, network testNetworkKey, spaceId string, keys *acco
 
 // removedMemberSDK opens an offline SDK whose network key the test
 // holds, once its boot pass is over. The test's cleanup closes it.
-func removedMemberSDK(t *testing.T) (*SDK, testNetworkKey, context.Context) {
+func removedMemberSDK(t *testing.T) (sdk *SDK, network testNetworkKey, ctx context.Context) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
 	dir := t.TempDir()
 	cfg := offlineConfig(t, dir)
-	network := newTestNetworkKey(t, &cfg)
+	network = newTestNetworkKey(t, &cfg)
 	sdk, err := Open(ctx, cfg, wmProvider(t, dir))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sdk.Close() })
@@ -87,6 +87,73 @@ func unstoredSpaceId(sdk *SDK, key string) string {
 	return cid + "." + key
 }
 
+// heldSpace is another account's space that the SDK under test holds as
+// a writer. The test extends the owner's ACL and hands the records to
+// the loaded copy.
+type heldSpace struct {
+	t   *testing.T
+	sp  *networkSpace
+	acl list.AclList
+}
+
+// add accepts a record of the owner that adds identity as a writer.
+func (h *heldSpace) add(identity crypto.PubKey) *consensusproto.RawRecordWithId {
+	h.t.Helper()
+	rec, err := h.sp.ownerAcl(h.t).RecordBuilder().BuildAccountsAdd(list.AccountsAddPayload{Additions: []list.AccountAdd{{
+		Identity:    identity,
+		Permissions: list.AclPermissionsWriter,
+		Metadata:    []byte("metadata"),
+	}}})
+	require.NoError(h.t, err)
+	return h.sp.accept(rec)
+}
+
+// remove accepts a record of the owner that removes identity.
+func (h *heldSpace) remove(identity crypto.PubKey) *consensusproto.RawRecordWithId {
+	h.t.Helper()
+	readKey, err := crypto.NewRandomAES()
+	require.NoError(h.t, err)
+	metadataKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(h.t, err)
+	rec, err := h.sp.ownerAcl(h.t).RecordBuilder().BuildAccountRemove(list.AccountRemovePayload{
+		Identities: []crypto.PubKey{identity},
+		Change:     list.ReadKeyChangePayload{MetadataKey: metadataKey, ReadKey: readKey},
+	})
+	require.NoError(h.t, err)
+	return h.sp.accept(rec)
+}
+
+// deliver applies rec to the loaded copy's ACL.
+func (h *heldSpace) deliver(rec *consensusproto.RawRecordWithId) {
+	h.t.Helper()
+	h.acl.Lock()
+	defer h.acl.Unlock()
+	require.NoError(h.t, h.acl.AddRawRecord(rec))
+}
+
+// newHeldSpace loads a new space of another account on sdk, with the
+// SDK's account added as a writer and the row mirroring it.
+func newHeldSpace(t *testing.T, ctx context.Context, sdk *SDK, network testNetworkKey) *heldSpace {
+	t.Helper()
+	owner, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	h := &heldSpace{t: t, sp: network.newSpace(t, owner, space.SpaceTypeAny, "")}
+	added := h.add(sdk.app.AccountKeys().SignKey.GetPublic())
+	addRow(t, ctx, sdk, techspace.SpaceIndexRecord{
+		Id: h.sp.id, Type: space.SpaceTypeAny, SpaceType: space.SpaceTypeAny,
+		RemoteStatus: techspace.StatusActive, LocalStatus: techspace.StatusActive,
+	})
+	handle, _, err := sdk.app.LoadSeeded(ctx, anysyncx.SpaceSeed{Payload: h.sp.storage})
+	require.NoError(t, err)
+	h.acl = handle.Inner().Acl()
+	h.deliver(added)
+	require.Eventually(t, func() bool {
+		rec, ok := sdk.tsp.Get(ctx, h.sp.id)
+		return ok && rec.Owner == owner.SignKey.GetPublic().Account() && rec.OwnRole == space.PermissionWriter
+	}, 10*time.Second, 20*time.Millisecond, "the row mirrors the member's ACL")
+	return h
+}
+
 // An accept by an account the ACL removed ends the invite; while the ACL
 // cannot be read the accept is recorded and waits for its load.
 func TestSDK_AcceptInvite_RemovedAccount(t *testing.T) {
@@ -101,6 +168,15 @@ func TestSDK_AcceptInvite_RemovedAccount(t *testing.T) {
 	require.True(t, ok)
 	assert.True(t, rec.JoinEnded())
 	assert.Empty(t, rec.LocalStatus)
+
+	// A guest row is not the account's membership to end.
+	guest := unstoredSpaceId(sdk, "3")
+	addRow(t, ctx, sdk, techspace.SpaceIndexRecord{Id: guest, RemoteStatus: techspace.StatusActive, GuestKey: encodedGuestKey(t)})
+	joiner.set(nil, removedAcl(t, network, guest, sdk.app.AccountKeys()))
+	require.NotErrorIs(t, acceptInvite(ctx, sdk, guest), space.ErrNotMember)
+	rec, ok = sdk.tsp.Get(ctx, guest)
+	require.True(t, ok)
+	assert.Equal(t, techspace.StatusActive, rec.RemoteStatus)
 
 	unread := unstoredSpaceId(sdk, "2")
 	addRow(t, ctx, sdk, techspace.SpaceIndexRecord{Id: unread, RemoteStatus: techspace.InvitePendingRemoteStatus})
@@ -138,8 +214,13 @@ func TestSDK_EndedRow_RemovedAccountOffloads(t *testing.T) {
 	joiner.failReads(errors.New("no node reachable"))
 	sdk, network, ctx := removedMemberSDK(t)
 
+	// The row ended on another device: this one's values are still there.
 	id := storedSpace(t, ctx, sdk)
-	addRow(t, ctx, sdk, techspace.SpaceIndexRecord{Id: id, RemoteStatus: techspace.JoinEndedRemoteStatus})
+	addRow(t, ctx, sdk, techspace.SpaceIndexRecord{
+		Id: id, RemoteStatus: techspace.JoinEndedRemoteStatus, LocalStatus: techspace.StatusActive,
+	})
+	_, err := sdk.tsp.SetOwnRole(ctx, id, space.PermissionReader)
+	require.NoError(t, err)
 	stranger, err := accountdata.NewRandom()
 	require.NoError(t, err)
 	foreign, err := list.NewInMemoryDerivedAcl(id, stranger)
@@ -155,9 +236,10 @@ func TestSDK_EndedRow_RemovedAccountOffloads(t *testing.T) {
 	joiner.set(nil, removedAcl(t, network, id, sdk.app.AccountKeys()))
 	require.Eventually(t, func() bool { return !sdk.app.SpaceExists(id) }, 30*time.Second, 50*time.Millisecond,
 		"the copy of a removed member is dropped")
-	rec, ok := sdk.tsp.Get(ctx, id)
-	require.True(t, ok)
-	assert.True(t, rec.JoinEnded())
+	require.Eventually(t, func() bool {
+		rec, ok := sdk.tsp.Get(ctx, id)
+		return ok && rec.JoinEnded() && rec.LocalStatus == "" && rec.OwnRole == space.PermissionNone
+	}, 10*time.Second, 50*time.Millisecond, "the row keeps nothing of the membership")
 }
 
 // An ended row under a loading marker is settled by the ACL: a member's
@@ -210,70 +292,76 @@ func TestSDK_RemovedMember_RowEndsAndCopyGoes(t *testing.T) {
 	defer spaceimpl.SetJoinReconcileIntervalForTest(100 * time.Millisecond)()
 	joiner := installFakeJoiner(t)
 	sdk, network, ctx := removedMemberSDK(t)
-	owner, err := accountdata.NewRandom()
-	require.NoError(t, err)
-	sp := network.newSpace(t, owner, space.SpaceTypeAny, "")
 	me := sdk.app.AccountKeys().SignKey.GetPublic()
-	add := func() *consensusproto.RawRecordWithId {
-		rec, err := sp.ownerAcl(t).RecordBuilder().BuildAccountsAdd(list.AccountsAddPayload{Additions: []list.AccountAdd{{
-			Identity:    me,
-			Permissions: list.AclPermissionsWriter,
-			Metadata:    []byte("metadata"),
-		}}})
-		require.NoError(t, err)
-		return sp.accept(rec)
-	}
-	added := add()
+	h := newHeldSpace(t, ctx, sdk, network)
+	id := h.sp.id
 
-	addRow(t, ctx, sdk, techspace.SpaceIndexRecord{
-		Id: sp.id, Type: space.SpaceTypeAny, SpaceType: space.SpaceTypeAny,
-		RemoteStatus: techspace.StatusActive, LocalStatus: techspace.StatusActive,
-	})
-	handle, _, err := sdk.app.LoadSeeded(ctx, anysyncx.SpaceSeed{Payload: sp.storage})
-	require.NoError(t, err)
-	acl := handle.Inner().Acl()
-	deliver := func(rec *consensusproto.RawRecordWithId) {
-		acl.Lock()
-		defer acl.Unlock()
-		require.NoError(t, acl.AddRawRecord(rec))
-	}
-	deliver(added)
+	removed := h.remove(me)
+	joiner.set(nil, h.sp.ownerAcl(t))
+	h.deliver(removed)
 	require.Eventually(t, func() bool {
-		rec, ok := sdk.tsp.Get(ctx, sp.id)
-		return ok && rec.Owner == owner.SignKey.GetPublic().Account() && rec.OwnRole == space.PermissionWriter
-	}, 10*time.Second, 20*time.Millisecond, "the row mirrors the member's ACL")
-
-	readKey, err := crypto.NewRandomAES()
-	require.NoError(t, err)
-	metadataKey, _, err := crypto.GenerateRandomEd25519KeyPair()
-	require.NoError(t, err)
-	remove, err := sp.ownerAcl(t).RecordBuilder().BuildAccountRemove(list.AccountRemovePayload{
-		Identities: []crypto.PubKey{me},
-		Change:     list.ReadKeyChangePayload{MetadataKey: metadataKey, ReadKey: readKey},
-	})
-	require.NoError(t, err)
-	removed := sp.accept(remove)
-	joiner.set(nil, sp.ownerAcl(t))
-	deliver(removed)
-
-	require.Eventually(t, func() bool {
-		rec, ok := sdk.tsp.Get(ctx, sp.id)
-		return ok && rec.JoinEnded() && rec.LocalStatus == "" && !sdk.app.SpaceExists(sp.id)
+		rec, ok := sdk.tsp.Get(ctx, id)
+		return ok && rec.JoinEnded() && rec.LocalStatus == "" && !sdk.app.SpaceExists(id)
 	}, 30*time.Second, 50*time.Millisecond, "the row ends and the copy is dropped")
 	list, err := sdk.Spaces().List(ctx)
 	require.NoError(t, err)
-	idx := slices.IndexFunc(list, func(info space.SpaceInfo) bool { return info.Id == sp.id })
+	idx := slices.IndexFunc(list, func(info space.SpaceInfo) bool { return info.Id == id })
 	require.GreaterOrEqual(t, idx, 0)
 	assert.Equal(t, space.StatusDeleted, list[idx].Status)
 
 	// The owner adds the account again: the invite it sends is accepted.
-	add()
-	joiner.set(nil, sp.ownerAcl(t))
-	_, err = sdk.tsp.SetRemoteStatus(ctx, sp.id, techspace.InvitePendingRemoteStatus)
+	h.add(me)
+	joiner.set(nil, h.sp.ownerAcl(t))
+	_, err = sdk.tsp.SetRemoteStatus(ctx, id, techspace.InvitePendingRemoteStatus)
 	require.NoError(t, err)
-	require.ErrorIs(t, acceptInvite(ctx, sdk, sp.id), space.ErrInviteAcceptPending)
-	rec, ok := sdk.tsp.Get(ctx, sp.id)
+	require.ErrorIs(t, acceptInvite(ctx, sdk, id), space.ErrInviteAcceptPending)
+	rec, ok := sdk.tsp.Get(ctx, id)
 	require.True(t, ok)
 	assert.Equal(t, techspace.StatusActive, rec.RemoteStatus)
 	assert.Equal(t, inviteLoading, rec.LocalStatus)
+}
+
+// A copy that outlives the removal, because the coordinator cannot be
+// asked, ends no later invite with its own ACL; once that ACL reads the
+// account as a member again, the coordinator's ACL revives an ended row.
+func TestSDK_RemovedMember_CopyBehindALaterAdd(t *testing.T) {
+	defer spaceimpl.SetJoinReconcileIntervalForTest(100 * time.Millisecond)()
+	joiner := installFakeJoiner(t)
+	joiner.failReads(errors.New("no node reachable"))
+	sdk, network, ctx := removedMemberSDK(t)
+	me := sdk.app.AccountKeys().SignKey.GetPublic()
+	h := newHeldSpace(t, ctx, sdk, network)
+	id := h.sp.id
+	row := func() techspace.SpaceIndexRecord {
+		rec, ok := sdk.tsp.Get(ctx, id)
+		require.True(t, ok)
+		return rec
+	}
+
+	h.deliver(h.remove(me))
+	require.Eventually(t, func() bool { return row().JoinEnded() }, 10*time.Second, 20*time.Millisecond)
+	require.True(t, sdk.app.SpaceExists(id), "the copy stays while the ACL cannot be read")
+
+	// The invite of a later add lands; the copy's ACL is behind it.
+	_, err := sdk.tsp.SetRemoteStatus(ctx, id, techspace.InvitePendingRemoteStatus)
+	require.NoError(t, err)
+	stranger, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	h.deliver(h.add(stranger.SignKey.GetPublic()))
+	require.Never(t, func() bool { return row().RemoteStatus != techspace.InvitePendingRemoteStatus },
+		time.Second, 20*time.Millisecond, "the invite stands")
+
+	// The row ended again; the copy's ACL then receives the add.
+	_, err = sdk.tsp.SetRemoteStatus(ctx, id, techspace.JoinEndedRemoteStatus)
+	require.NoError(t, err)
+	again := h.add(me)
+	joiner.set(nil, h.sp.ownerAcl(t))
+	joiner.failReads(nil)
+	h.deliver(again)
+	require.Eventually(t, func() bool {
+		rec := row()
+		return rec.RemoteStatus == techspace.StatusActive && rec.LocalStatus == techspace.StatusActive &&
+			rec.OwnRole == space.PermissionWriter
+	}, 30*time.Second, 50*time.Millisecond, "the member's row is active again")
+	require.Never(t, func() bool { return row().JoinEnded() }, time.Second, 50*time.Millisecond)
 }

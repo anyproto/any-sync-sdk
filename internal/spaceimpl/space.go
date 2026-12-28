@@ -81,7 +81,7 @@ func (s *spaceImpl) indexObjectId(_ context.Context) (string, error) {
 
 // Info reads the space-index snapshot.
 //
-// A row still reading joining or ended is fact-checked against the live
+// A row still reading joining is fact-checked against the live
 // AclList: if the local identity is already StatusActive in the ACL
 // (owner accepted, records replicated locally) we return StatusActive
 // without waiting for the tech-space record to flip. The self-heal

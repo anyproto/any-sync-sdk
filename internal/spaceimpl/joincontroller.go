@@ -2,6 +2,7 @@ package spaceimpl
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -145,10 +146,11 @@ func (s *Service) joinLoop(ctx context.Context) {
 // invite and guest loads (localStatus="inviteLoading"/"guestLoading" —
 // pull-until-available, no ACL waiter; the account is already a member).
 //
-// A full pass (boot, tick) additionally re-resolves a head for waiters
-// running without one and probes ended joins that still hold local
-// storage; a kick pass skips both and throttles per-row chain probes, so
-// a burst of index changes cannot turn into a burst of network rounds.
+// Every pass probes ended rows that still hold local storage. A full
+// pass (boot, tick) additionally re-resolves a head for waiters running
+// without one; a kick pass skips that and throttles per-row chain
+// probes, so a burst of index changes cannot turn into a burst of
+// network rounds.
 // Single-threaded: only joinLoop calls it.
 func (s *Service) reconcileJoins(ctx context.Context, full bool) {
 	rows, lerr := s.tsp.List(ctx)
@@ -209,13 +211,11 @@ func (s *Service) reconcileJoins(ctx context.Context, full bool) {
 			stale = append(stale, spaceId)
 		}
 	}
-	for spaceId := range s.joinProbes {
+	maps.DeleteFunc(s.joinProbes, func(spaceId string, _ time.Time) bool {
 		_, isJoining := joining[spaceId]
 		_, isProbed := probed[spaceId]
-		if !isJoining && !isProbed {
-			delete(s.joinProbes, spaceId)
-		}
-	}
+		return !isJoining && !isProbed
+	})
 	s.mu.Unlock()
 	for _, spaceId := range stale {
 		s.stopJoinWaiter(spaceId)
@@ -291,6 +291,11 @@ func (s *Service) probeEndedJoin(ctx context.Context, spaceId string) {
 		joinLog.Info("the ACL removed the account; dropping the local copy", zap.String("spaceId", spaceId))
 		if err := s.OffloadDeleted(ctx, spaceId); err != nil {
 			joinLog.Warn("offload a removed member's space", zap.String("spaceId", spaceId), zap.Error(err))
+			return
+		}
+		// The row ended on another device: this one's values are left.
+		if rec, ok := s.tsp.Get(ctx, spaceId); ok && rec.JoinEnded() {
+			s.clearEndedLocal(ctx, rec)
 		}
 	}
 }
@@ -426,6 +431,10 @@ func (s *Service) loadAcceptedInvite(ctx context.Context, spaceId string) {
 			}
 			if _, err := s.tsp.SetRemoteStatus(ctx, spaceId, techspace.StatusActive); err != nil {
 				joinLog.Warn("revive accepted invite", zap.String("spaceId", spaceId), zap.Error(err))
+				if !pause() {
+					return
+				}
+				continue
 			}
 		}
 		if rec.RemoteStatus == techspace.InviteDeclinedRemoteStatus {
@@ -546,20 +555,26 @@ func (s *Service) loadJoinedSpace(ctx context.Context, spaceId string) {
 	for {
 		// Only a join known to be over ends the load: nothing starts it
 		// again after a failed read.
+		vouched := true
 		if rec, ok, err := s.tsp.Lookup(ctx, spaceId); err == nil {
 			if !ok || rec.RemoteStatus == techspace.StatusDeleted {
 				return
 			}
 			if rec.JoinEnded() {
-				// An ended join loads only for a member of the ACL.
-				if res := s.resolveJoin(ctx, spaceId); res.err == nil && !res.granted {
+				// An ended join loads only for a member of the
+				// coordinator's ACL; an unreadable ACL is asked again.
+				res := s.resolveJoin(ctx, spaceId)
+				if res.err == nil && !res.granted {
 					return
 				}
+				vouched = res.err == nil
 			}
 		}
 		// Vouched: the row stays "joining", or ended, until the load
 		// succeeds.
-		if _, err := s.loadVouched(ctx, spaceId); err == nil {
+		if !vouched {
+			joinLog.Debug("ended join: ACL unreadable, asking again", zap.String("spaceId", spaceId))
+		} else if _, err := s.loadVouched(ctx, spaceId); err == nil {
 			if err := s.flipJoinActive(ctx, spaceId); err == nil {
 				s.kickJoinController()
 				return

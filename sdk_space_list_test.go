@@ -15,8 +15,7 @@ import (
 // space is held, and the row of a space that is not loaded still names
 // its author and type.
 func TestSDK_List_AnswersFromRows(t *testing.T) {
-	dir := t.TempDir()
-	sdk, ctx := admissionSDK(t, dir)
+	sdk, ctx := admissionSDK(t, t.TempDir())
 	created, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Listed"})
 	require.NoError(t, err)
 	id := created.Id()
@@ -28,9 +27,9 @@ func TestSDK_List_AnswersFromRows(t *testing.T) {
 		rec, ok := sdk.tsp.Get(ctx, id)
 		return ok && rec.Owner == account
 	}, 10*time.Second, 20*time.Millisecond, "the row names the owner")
-	require.NoError(t, sdk.Close())
-
-	sdk, _ = openOffline(t, ctx, dir)
+	waitBoot(t, ctx, sdk)
+	require.NoError(t, sdk.Spaces().Evict(ctx, id))
+	require.False(t, resident(sdk, id))
 	gate := holdAdmission(t, sdk, id)
 	loaded := make(chan error, 1)
 	go func() {
@@ -60,6 +59,8 @@ func TestSpaceIndexObjectId_BadId(t *testing.T) {
 		"bafyreibls6gvs7tnqnbci2hvum3apmggkuqicuidkg2iwmivk47kqxride.",
 		"not-a-cid.1ufw88v1uozle",
 		"bafyreibls6gvs7tnqnbci2hvum3apmggkuqicuidkg2iwmivk47kqxride.1-2",
+		".1ufw88v1uozle",
+		"bafyreibls6gvs7tnqnbci2hvum3apmggkuqicuidkg2iwmivk47kqxride.zzzzzzzzzzzzzzzzzzzz",
 	} {
 		_, err := space.SpaceIndexObjectId(id)
 		assert.ErrorIs(t, err, space.ErrBadSpaceId, "%q", id)

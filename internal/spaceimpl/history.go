@@ -137,7 +137,7 @@ func (h *historyAPI) ensureFresh(ctx context.Context, ix *history.Index, obj *ob
 	if err != nil {
 		return mapHistoryErr(err)
 	}
-	return ix.Backfill(ctx, histTree, objectId, h.parent.store.IsKeyedDataset, 0)
+	return mapHistoryErr(ix.Backfill(ctx, histTree, objectId, h.parent.store.IsKeyedDataset, 0))
 }
 
 func (h *historyAPI) ListChanges(ctx context.Context, objectId string, f space.HistoryFilter, limit int, cursor string) (space.ChangeList, error) {

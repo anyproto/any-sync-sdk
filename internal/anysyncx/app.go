@@ -574,6 +574,10 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	out.tree.onFetched = func(spaceId, peerId, treeId string, heads []string) {
 		out.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
+	// Sync rounds retry it; an ACL record ends its backoff.
+	out.tree.onNoReadKey = func(spaceId, treeId string) {
+		out.parkedFor(spaceId).park(treeId)
+	}
 	// Peer presence for sync status: live-connection counts via a
 	// pool.Pick that never dials or waits, re-read after a pool
 	// connection event, a nodeconf change or a global peer leaving the

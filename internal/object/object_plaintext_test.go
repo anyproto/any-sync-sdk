@@ -36,8 +36,8 @@ type fakePlaintextTree struct {
 func (f *fakePlaintextTree) Lock()         { f.mu.Lock() }
 func (f *fakePlaintextTree) Unlock()       { f.mu.Unlock() }
 func (f *fakePlaintextTree) TryLock() bool { return f.mu.TryLock() }
-func (f *fakePlaintextTree) Id() string { return f.id }
-func (f *fakePlaintextTree) Len() int   { return 1 + len(f.stored) + len(f.captured) }
+func (f *fakePlaintextTree) Id() string    { return f.id }
+func (f *fakePlaintextTree) Len() int      { return 1 + len(f.stored) + len(f.captured) }
 func (f *fakePlaintextTree) UnmarshalledHeader() *objecttree.Change {
 	return f.root
 }

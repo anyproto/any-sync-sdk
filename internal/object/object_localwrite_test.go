@@ -59,8 +59,8 @@ func (f *fakeLocalWriteTree) Heads() []string {
 func (f *fakeLocalWriteTree) Lock()         { f.mu.Lock() }
 func (f *fakeLocalWriteTree) Unlock()       { f.mu.Unlock() }
 func (f *fakeLocalWriteTree) TryLock() bool { return f.mu.TryLock() }
-func (f *fakeLocalWriteTree) Id() string { return f.id }
-func (f *fakeLocalWriteTree) Len() int   { return 1 + len(f.changes) + len(f.stored) }
+func (f *fakeLocalWriteTree) Id() string    { return f.id }
+func (f *fakeLocalWriteTree) Len() int      { return 1 + len(f.changes) + len(f.stored) }
 func (f *fakeLocalWriteTree) UnmarshalledHeader() *objecttree.Change {
 	return f.root
 }

@@ -139,9 +139,8 @@ type Object struct {
 	spaceId       string
 	catchUpWait   time.Duration
 	batchApplySeq uint64
-	// snapshotAt is the per-object tree length threshold in
-	// [SnapshotInterval, SnapshotInterval+jitter) for the next snapshot.
-	// Guarded by tree.Lock.
+	// snapshotAt is the loaded-tree length at which the next local write
+	// becomes a snapshot, 0 while unset. Guarded by tree.Lock.
 	snapshotAt int64
 
 	accountScopedUpgrade bool
@@ -1801,17 +1800,16 @@ func (o *Object) snapshotDue() bool {
 		o.snapshotAt = 0
 		return false
 	}
-	j := min(SnapshotJitter.Load(), n/2)
-	if o.snapshotAt < n || o.snapshotAt >= n+max(j, 1) {
-		o.snapshotAt = n
-		if j > 0 {
-			o.snapshotAt += rand.Int64N(j)
-		}
+	jitter := max(min(SnapshotJitter.Load(), n/2), 0)
+	// A target further away was set before the tree shrank.
+	if o.snapshotAt == 0 || o.snapshotAt > l+n+jitter {
+		o.snapshotAt = n + rand.Int64N(jitter+1)
 	}
 	if l < o.snapshotAt {
 		return false
 	}
-	o.snapshotAt = 0
+	// Concurrent writes can keep the tree from shrinking to this snapshot.
+	o.snapshotAt = l + n + rand.Int64N(jitter+1)
 	return true
 }
 
@@ -1828,11 +1826,11 @@ type replayItem struct {
 }
 
 // DefaultSnapshotInterval is the minimum loaded-tree length at which a local
-// write can be marked as a tree snapshot. Lowering or zeroing SnapshotInterval
+// write can be marked as a tree snapshot. Zeroing SnapshotInterval
 // stops only new snapshots; snapshots already written stay in the tree.
 const DefaultSnapshotInterval int64 = 1000
 
-// DefaultSnapshotJitter bounds the random extra changes [0, DefaultSnapshotJitter)
+// DefaultSnapshotJitter bounds the random extra changes [0, DefaultSnapshotJitter]
 // added above DefaultSnapshotInterval per object so concurrent writers do not
 // snapshot at the same height.
 const DefaultSnapshotJitter int64 = 500
@@ -1842,7 +1840,7 @@ const DefaultSnapshotJitter int64 = 500
 // negative writes none; initialized to DefaultSnapshotInterval.
 var SnapshotInterval atomic.Int64
 
-// SnapshotJitter bounds the random extra changes [0, min(SnapshotJitter, SnapshotInterval/2))
+// SnapshotJitter bounds the random extra changes [0, min(SnapshotJitter, SnapshotInterval/2)]
 // added above SnapshotInterval before flagging a snapshot. Zero or negative
 // disables jitter; initialized to DefaultSnapshotJitter.
 var SnapshotJitter atomic.Int64

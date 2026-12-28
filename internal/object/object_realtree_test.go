@@ -614,7 +614,7 @@ func TestRealTree_EmptyDataPlaintextLocalAndInbound(t *testing.T) {
 }
 
 // DefaultSnapshotInterval and DefaultSnapshotJitter are active by default,
-// and a tree crossing them marks one write in [interval, interval+jitter) as
+// and a tree crossing them marks one write in [interval, interval+jitter] as
 // a snapshot before resetting the loaded tree.
 func TestDefaultSnapshotInterval_CrossesOnce(t *testing.T) {
 	require.Equal(t, int64(1000), DefaultSnapshotInterval)
@@ -675,7 +675,7 @@ func TestDefaultSnapshotInterval_CrossesOnce(t *testing.T) {
 	expected := map[string]string{recId(1): "v1"}
 	nextRec := 2
 	var snapChangeId string
-	for range int(DefaultSnapshotJitter) {
+	for range int(DefaultSnapshotJitter) + 1 {
 		w, err := o.LocalWrite(f.ctx, f.blocksChange(nextRec))
 		require.NoError(t, err)
 		expected[recId(nextRec)] = fmt.Sprintf("v%d", nextRec)
@@ -685,7 +685,7 @@ func TestDefaultSnapshotInterval_CrossesOnce(t *testing.T) {
 			break
 		}
 	}
-	require.NotEmpty(t, snapChangeId, "snapshot must fire within [DefaultSnapshotInterval, DefaultSnapshotInterval+DefaultSnapshotJitter)")
+	require.NotEmpty(t, snapChangeId, "snapshot must fire within [DefaultSnapshotInterval, DefaultSnapshotInterval+DefaultSnapshotJitter]")
 	assert.NotEqual(t, w1.ChangeId, snapChangeId)
 	cs, err = f.storage().CommonSnapshot(f.ctx)
 	require.NoError(t, err)
@@ -734,7 +734,7 @@ type fakeLenTree struct {
 func (f *fakeLenTree) Len() int { return f.length }
 
 // TestSnapshotJitter_SpreadsTargetsAndResetsBelowInterval verifies that
-// jitter chooses varied thresholds within [interval, interval+jitter) across
+// jitter chooses varied thresholds within [interval, interval+jitter] across
 // objects and clears a cached threshold when a remote snapshot shrinks the
 // loaded tree below SnapshotInterval.
 func TestSnapshotJitter_SpreadsTargetsAndResetsBelowInterval(t *testing.T) {
@@ -748,7 +748,7 @@ func TestSnapshotJitter_SpreadsTargetsAndResetsBelowInterval(t *testing.T) {
 			target = o.snapshotAt
 		}
 		assert.GreaterOrEqual(t, target, DefaultSnapshotInterval)
-		assert.Less(t, target, DefaultSnapshotInterval+DefaultSnapshotJitter)
+		assert.LessOrEqual(t, target, DefaultSnapshotInterval+DefaultSnapshotJitter)
 		targets[target] = struct{}{}
 	}
 	assert.Greater(t, len(targets), 1, "jitter should spread targets across objects")
@@ -761,4 +761,32 @@ func TestSnapshotJitter_SpreadsTargetsAndResetsBelowInterval(t *testing.T) {
 	tr.length = 1
 	assert.False(t, o.snapshotDue())
 	assert.Zero(t, o.snapshotAt)
+}
+
+// Concurrent writes can keep the loaded tree from shrinking to a snapshot:
+// the next one still waits for another interval of changes.
+func TestSnapshotDue_SpacedWhileTheTreeKeepsItsLength(t *testing.T) {
+	tr := &fakeLenTree{length: int(DefaultSnapshotInterval)}
+	o := &Object{tree: tr}
+	var at []int
+	for ; tr.length < 10_000; tr.length++ {
+		if o.snapshotDue() {
+			at = append(at, tr.length)
+		}
+	}
+	require.NotEmpty(t, at)
+	for i := 1; i < len(at); i++ {
+		gap := int64(at[i] - at[i-1])
+		assert.GreaterOrEqual(t, gap, DefaultSnapshotInterval)
+		assert.LessOrEqual(t, gap, DefaultSnapshotInterval+DefaultSnapshotJitter)
+	}
+}
+
+// A target set on a long tree does not hold back snapshots once the tree is short.
+func TestSnapshotDue_TargetFollowsAShrunkTree(t *testing.T) {
+	tr := &fakeLenTree{length: 1_000_000}
+	o := &Object{tree: tr}
+	require.True(t, o.snapshotDue())
+	tr.length = int(DefaultSnapshotInterval + DefaultSnapshotJitter)
+	assert.True(t, o.snapshotDue())
 }

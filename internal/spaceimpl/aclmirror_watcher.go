@@ -335,9 +335,10 @@ func (w *aclMirrorWatcher) mirrorOwner(ctx context.Context, cur techspace.SpaceI
 // mirrorMembership settles a regular row that disagrees with the ACL on
 // this account's membership. An active row of a removed account ends:
 // the synced "not a member" state, after which the join controller asks
-// the coordinator's ACL and drops the local copy. An ended row of an
-// active member is the coordinator's to revive, so the join controller
-// is kicked and the pass retried. Guest-mode, 1-1 and derived rows are
+// the coordinator's ACL and drops the local copy; a row whose account
+// the coordinator's ACL still grants is kept and the pass retried. An
+// ended row of an active member is the coordinator's to revive, so the
+// join controller is kicked and the pass retried. Guest-mode, 1-1 and derived rows are
 // left alone. over reports that the row has nothing else to mirror.
 func (w *aclMirrorWatcher) mirrorMembership(ctx context.Context, cur techspace.SpaceIndexRecord) (over, ok bool) {
 	if cur.GuestKey != "" || cur.Derived || cur.Type == space.SpaceTypeOneToOne {
@@ -352,7 +353,13 @@ func (w *aclMirrorWatcher) mirrorMembership(ctx context.Context, cur techspace.S
 	switch {
 	case oneToOne:
 		return false, true
-	case removed && cur.RemoteStatus == techspace.StatusActive && !cur.IsDeleted():
+	case removed && cur.RemoteStatus == techspace.StatusActive && !cur.IsDeleted() && cur.LocalStatus != joiningLocalStatus:
+		// A copy opened from storage may be behind a later add: a member
+		// of the coordinator's ACL keeps the row. An unreadable ACL does
+		// not hold the end back; the join controller asks again.
+		if res := w.s.resolveJoin(ctx, w.id); res.err == nil && res.granted {
+			return true, false
+		}
 		if err := w.s.markJoinEnded(ctx, w.id); err != nil {
 			aclMirrorLog.Warn("mirror removed write failed", zap.String("spaceId", w.id), zap.Error(err))
 			return true, false

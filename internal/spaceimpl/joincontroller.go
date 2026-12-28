@@ -569,11 +569,13 @@ func (s *Service) loadJoinedSpace(ctx context.Context, spaceId string) {
 				}
 				vouched = res.err == nil
 			}
+		} else {
+			vouched = false
 		}
 		// Vouched: the row stays "joining", or ended, until the load
 		// succeeds.
 		if !vouched {
-			joinLog.Debug("ended join: ACL unreadable, asking again", zap.String("spaceId", spaceId))
+			joinLog.Debug("join load: row or ACL unreadable, asking again", zap.String("spaceId", spaceId))
 		} else if _, err := s.loadVouched(ctx, spaceId); err == nil {
 			if err := s.flipJoinActive(ctx, spaceId); err == nil {
 				s.kickJoinController()
@@ -623,6 +625,10 @@ func (s *Service) flipJoinActive(ctx context.Context, spaceId string) error {
 		}
 	}
 	s.clearJoinHead(ctx, rec)
+	// A space that stayed resident mirrors the rest of its ACL state now.
+	if a := s.attached(spaceId); a != nil {
+		a.kickAclMirror()
+	}
 	return nil
 }
 

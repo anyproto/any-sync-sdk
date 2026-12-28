@@ -238,7 +238,14 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if firstRestore && !s.disableHistory {
 		_, _ = s.HistoryIndex(ctx)
 	}
-	startAddSeq, startApplySeq := ctrl.MaxAddSeq(), ctrl.MaxApplySeq()
+	// A live change applies under the tree lock from the open on.
+	addSeq := func() uint64 {
+		tree := obj.Tree()
+		tree.Lock()
+		defer tree.Unlock()
+		return ctrl.MaxAddSeq()
+	}
+	startAddSeq, startApplySeq := addSeq(), ctrl.MaxApplySeq()
 	coldStart := time.Now()
 	cErr := obj.ColdRestore(ctx)
 	coldRestoreDur = time.Since(coldStart)
@@ -262,8 +269,9 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	}
 	// A replay that consumed stored changes and wrote no row leaves the
 	// object's last feed entry where a reader that could not open the
-	// object has already passed.
-	if startApplySeq > 0 && ctrl.MaxAddSeq() > startAddSeq && ctrl.MaxApplySeq() == startApplySeq {
+	// object has already passed. A resumed rebuild may have consumed
+	// them in an earlier run.
+	if startApplySeq > 0 && ctrl.MaxApplySeq() == startApplySeq && (resume || addSeq() > startAddSeq) {
 		s.nameInFeed(ctx, objectId, ctrl)
 	}
 	closeOnErr = false

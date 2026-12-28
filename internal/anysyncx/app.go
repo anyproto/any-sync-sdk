@@ -576,7 +576,13 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	}
 	// Sync rounds retry it; an ACL record ends its backoff.
 	out.tree.onNoReadKey = func(spaceId, treeId string) {
-		out.parkedFor(spaceId).park(treeId)
+		// Only a space with a syncer: one that closed has dropped its set.
+		out.syncersMu.Lock()
+		ts := out.syncers[spaceId]
+		out.syncersMu.Unlock()
+		if ts != nil {
+			ts.parked.park(treeId)
+		}
 	}
 	// Peer presence for sync status: live-connection counts via a
 	// pool.Pick that never dials or waits, re-read after a pool

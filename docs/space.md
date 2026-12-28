@@ -229,6 +229,11 @@ deleted row of a regular space, on every device of the account:
 - the invite is gone or the network has deleted the space → the error of
   the network; the row stays deleted.
 
+1-1 and guest rows come back through `OneToOne` and `JoinGuest`, derived
+spaces are never shared. A device on an SDK without this rule drops the
+revive and keeps the row deleted, also after it updates; a `Join` there
+writes a new one, which every device takes.
+
 **Removed member.** When the ACL of a space removes the account, a device
 that holds the space writes `joinEnded`: the row reads `StatusDeleted` on
 every device of the account and `Subscribe` emits `Removed`. The join
@@ -242,11 +247,6 @@ member under an ended row has the controller ask the coordinator again. A
 later direct add registers over the row as `invitePending`
 (docs/direct-add-invites.md). Guest, derived and 1-1 rows are not ended
 this way.
-
-1-1 and guest rows come back through `OneToOne` and `JoinGuest`, derived
-spaces are never shared. A device on an SDK without this rule drops the
-revive and keeps the row deleted, also after it updates; a `Join` there
-writes a new one, which every device takes.
 
 **Heals.**
 

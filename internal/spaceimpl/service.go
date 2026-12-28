@@ -2298,6 +2298,10 @@ func (s *Service) AcceptInvite(ctx context.Context, spaceId string) (space.Space
 	if rec.Type == space.SpaceTypeOneToOne {
 		return nil, fmt.Errorf("spaceimpl: AcceptInvite: %q %w — use AcceptOneToOne", spaceId, space.ErrIsOneToOne)
 	}
+	if rec.GuestKey != "" {
+		// No direct add lands on a guest row.
+		return nil, fmt.Errorf("spaceimpl: AcceptInvite: space %q is %w", spaceId, space.ErrNotInvitePending)
+	}
 	if rec.IsDeleted() {
 		return nil, fmt.Errorf("spaceimpl: AcceptInvite: space %q is deleted", spaceId)
 	}
@@ -2333,7 +2337,7 @@ func (s *Service) AcceptInvite(ctx context.Context, spaceId string) (space.Space
 		// an account removed since the add gets no space. Offline the
 		// accept goes on, and the ACL mirror of the loaded space ends
 		// the membership.
-		if res := s.resolveJoin(ctx, spaceId); rec.GuestKey == "" && res.err == nil && res.removed {
+		if res := s.resolveJoin(ctx, spaceId); res.err == nil && res.removed {
 			if err := s.markJoinEnded(ctx, spaceId); err != nil {
 				return nil, fmt.Errorf("spaceimpl: AcceptInvite: end invite: %w", err)
 			}

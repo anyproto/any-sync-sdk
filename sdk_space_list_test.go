@@ -27,7 +27,6 @@ func TestSDK_List_AnswersFromRows(t *testing.T) {
 		rec, ok := sdk.tsp.Get(ctx, id)
 		return ok && rec.Owner == account
 	}, 10*time.Second, 20*time.Millisecond, "the row names the owner")
-	waitBoot(t, ctx, sdk)
 	require.NoError(t, sdk.Spaces().Evict(ctx, id))
 	require.False(t, resident(sdk, id))
 	gate := holdAdmission(t, sdk, id)

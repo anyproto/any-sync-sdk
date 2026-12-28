@@ -2,12 +2,12 @@ package space
 
 import (
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
+	"github.com/stretchr/testify/assert"
 	"storj.io/drpc/drpcerr"
 )
 
@@ -33,6 +33,8 @@ func TestSentinelMessages(t *testing.T) {
 		{ErrUnsupported, "unsupported on this space"},
 		{ErrObjectDeleted, "object deleted"},
 		{ErrObjectNotFound, "object not found"},
+		{ErrNoReadKey, "no read key"},
+		{ErrNotMember, "not a member of the space"},
 		{ErrNotAType, "names a collection, not a type"},
 		{ErrNotACollection, "names a type, not a collection"},
 		{ErrWrongSlot, "a type goes in any.type, a collection in any.directCollections"},
@@ -41,9 +43,7 @@ func TestSentinelMessages(t *testing.T) {
 		{ErrDatasetUnknown, "unknown dataset"},
 	}
 	for _, c := range cases {
-		if !strings.Contains(c.err.Error(), c.phrase) {
-			t.Errorf("%v: message lost phrase %q", c.err, c.phrase)
-		}
+		assert.ErrorContains(t, c.err, c.phrase)
 	}
 }
 

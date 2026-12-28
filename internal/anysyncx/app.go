@@ -574,6 +574,16 @@ func New(ctx context.Context, cfg config.Config, provider auth.Provider) (*App, 
 	out.tree.onFetched = func(spaceId, peerId, treeId string, heads []string) {
 		out.syncStatus.For(spaceId).HeadsApply(peerId, treeId, heads, true)
 	}
+	// Sync rounds retry it; an ACL record ends its backoff.
+	out.tree.onNoReadKey = func(spaceId, treeId string) {
+		// Only a space with a syncer: one that closed has dropped its set.
+		out.syncersMu.Lock()
+		ts := out.syncers[spaceId]
+		out.syncersMu.Unlock()
+		if ts != nil {
+			ts.parked.park(treeId)
+		}
+	}
 	// Peer presence for sync status: live-connection counts via a
 	// pool.Pick that never dials or waits, re-read after a pool
 	// connection event, a nodeconf change or a global peer leaving the
@@ -1618,6 +1628,18 @@ func (a *App) ClearParkedTree(spaceId, treeId string) {
 	p.mu.Lock()
 	delete(p.trees, treeId)
 	p.mu.Unlock()
+}
+
+// RetryParked lets every parked tree of spaceId retry on the next sync
+// round, whatever backoff it holds: an ACL record may carry the read key
+// a tree was parked for.
+func (a *App) RetryParked(spaceId string) {
+	a.syncersMu.Lock()
+	p := a.parked[spaceId]
+	a.syncersMu.Unlock()
+	if p != nil {
+		p.retryNow()
+	}
 }
 
 // ForgetParked drops spaceId's parked trees: its storage is gone.

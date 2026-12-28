@@ -1,15 +1,16 @@
 // Per-space ACL mirror: ACL-derived state → tech-space row. Mirrors
 // the pattern of anytype-heart's SetAclInfo → space-view details
 // write. Each pass also ends a pending read key rotation when this
-// device can (rotation.go). Two row fields today:
+// device can (rotation.go), and ends the membership of an account the
+// ACL removed. Row fields:
 //
 //   - push keys — clients that must decrypt
 //     push payloads while the SDK process is down (mobile
 //     notification extensions) read the derived key material off the
 //     space row and cache it natively;
-//   - own role — this account's ACL permission, so
-//     List/Subscribe surface SpaceInfo.OwnRole without loading every
-//     space.
+//   - own role and owner — this account's ACL permission and the
+//     owner's account identity, so List/Subscribe surface
+//     SpaceInfo.OwnRole and Author without loading every space.
 //
 // Trigger model: one mirror attempt at wiring time (space load — the
 // freshest ACL state, covering anything missed while unloaded) plus a
@@ -43,11 +44,11 @@ import (
 var aclMirrorLog = logger.NewNamed("sdk.aclmirror")
 
 const (
-	// aclMirrorTimeout bounds one mirror pass. Everything it
-	// touches is local (loaded space's ACL under RLock, tech-space
-	// store write); the generous bound only guards teardown races —
-	// and stop() cancels the watcher ctx, so shutdown never waits it
-	// out.
+	// aclMirrorTimeout bounds one mirror pass. It is local (loaded
+	// space's ACL under RLock, tech-space store write) but for one read
+	// of the coordinator's ACL before a membership ends
+	// (joinResolveTimeout). stop() cancels the watcher ctx, so shutdown
+	// never waits it out.
 	aclMirrorTimeout = 30 * time.Second
 	// aclMirrorRetryDelay / aclMirrorRetryMax bound the failed-pass retry
 	// loop. Retries stop after the cap so an expected-persistent
@@ -190,9 +191,9 @@ func (w *aclMirrorWatcher) scheduleRetry(rotationOwed bool) {
 	})
 }
 
-// mirror derives the ACL-sourced row state — own role and push keys —
-// and writes each onto the tech-space row when it differs from what's
-// there. Returns false when the pass should be retried. The two
+// mirror derives the ACL-sourced row state — own role, owner,
+// membership and push keys — and writes each onto the tech-space row
+// when it differs from what's there. Returns false when the pass should be retried. The two
 // halves succeed independently: a keyless reader or pending joiner
 // still has a definite (possibly None) ACL permission entry, so the
 // role lands even while PushKeys keeps erroring until the accept
@@ -220,6 +221,12 @@ func (w *aclMirrorWatcher) mirror() bool {
 	role := ownRoleIn(w.a.cs.Acl())
 	if !w.mirrorOwnRole(ctx, cur, role) {
 		done = false
+	}
+	if !w.mirrorOwner(ctx, cur) {
+		done = false
+	}
+	if over, ok := w.mirrorMembership(ctx, cur); over {
+		return ok && done
 	}
 	w.mirrorWriteGate(cur, role)
 	if !w.mirrorGuestRevoked(ctx, cur, role) {
@@ -306,6 +313,68 @@ func (w *aclMirrorWatcher) mirrorOwnRole(ctx context.Context, cur techspace.Spac
 		w.s.app.SyncStatus().PresenceChanged()
 	}
 	return true
+}
+
+// mirrorOwner writes the ACL owner's account identity onto the row when
+// it differs. A 1-1 space has no owner account and is left alone.
+func (w *aclMirrorWatcher) mirrorOwner(ctx context.Context, cur techspace.SpaceIndexRecord) bool {
+	if cur.Type == space.SpaceTypeOneToOne {
+		return true
+	}
+	owner := aclOwner(w.a.cs.Acl())
+	if owner == "" || cur.Owner == owner {
+		return true
+	}
+	if _, err := w.s.tsp.SetOwner(ctx, w.id, owner); err != nil {
+		aclMirrorLog.Warn("mirror owner write failed", zap.String("spaceId", w.id), zap.Error(err))
+		return false
+	}
+	return true
+}
+
+// mirrorMembership settles a regular row that disagrees with the ACL on
+// this account's membership. An active row of a removed account ends:
+// the synced "not a member" state, after which the join controller asks
+// the coordinator's ACL and drops the local copy; a row whose account
+// the coordinator's ACL still grants is kept and the pass retried. An
+// ended row of an active member is the coordinator's to revive, so the
+// join controller is kicked and the pass retried. Guest-mode, 1-1 and derived rows are
+// left alone. over reports that the row has nothing else to mirror.
+func (w *aclMirrorWatcher) mirrorMembership(ctx context.Context, cur techspace.SpaceIndexRecord) (over, ok bool) {
+	if cur.GuestKey != "" || cur.Derived || cur.Type == space.SpaceTypeOneToOne {
+		return false, true
+	}
+	acl := w.a.cs.Acl()
+	acl.RLock()
+	state := acl.AclState()
+	oneToOne := state.IsOneToOne()
+	removed, active := selfAclRemoved(state), selfAclActive(state)
+	acl.RUnlock()
+	switch {
+	case oneToOne:
+		return false, true
+	case removed && cur.RemoteStatus == techspace.StatusActive && !cur.IsDeleted() && cur.LocalStatus != joiningLocalStatus:
+		// A copy opened from storage may be behind a later add: a member
+		// of the coordinator's ACL keeps the row. An unreadable ACL does
+		// not hold the end back; the join controller asks again.
+		if res := w.s.resolveJoin(ctx, w.id); res.err == nil && res.granted {
+			return true, false
+		}
+		if err := w.s.markJoinEnded(ctx, w.id); err != nil {
+			aclMirrorLog.Warn("mirror removed write failed", zap.String("spaceId", w.id), zap.Error(err))
+			return true, false
+		}
+		aclMirrorLog.Info("the ACL removed the account; membership ended", zap.String("spaceId", w.id))
+		w.s.kickJoinController()
+		return true, true
+	case removed:
+		// An invite, a join request or an ended row: its own flow settles it.
+		return true, true
+	case active && cur.JoinEnded():
+		w.s.kickJoinController()
+		return true, false
+	}
+	return false, true
 }
 
 func (w *aclMirrorWatcher) mirrorUpgradeRequired(ctx context.Context, cur techspace.SpaceIndexRecord) bool {

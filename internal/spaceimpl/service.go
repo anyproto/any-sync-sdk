@@ -797,6 +797,17 @@ func (s *Service) backfillHeader(ctx context.Context, spaceId string) {
 	}
 }
 
+// residentHeader returns the header of a space that is already
+// resident, nil when it is not or the header does not parse. It never
+// loads the space, and waits for a load in flight.
+func (s *Service) residentHeader(ctx context.Context, spaceId string) *spacesyncproto.SpaceHeader {
+	handle, ok := s.app.PickSpace(ctx, spaceId)
+	if !ok {
+		return nil
+	}
+	return spaceHeader(ctx, handle)
+}
+
 // SyncSpaceList forces an immediate head-sync round on the tech space
 // so spaces added or removed on other devices land in the local index
 // without waiting for the periodic headsync timer. Call before List to
@@ -855,31 +866,37 @@ func (s *Service) List(ctx context.Context) ([]space.SpaceInfo, error) {
 // Shared by List and the Subscribe translator so both surface the same
 // shape.
 func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord) space.SpaceInfo {
-	// The header/ACL peeks below never *trigger* a load (PickSpace),
-	// but the cache's Pick waits on a load already in flight — and rows
-	// with an empty type are exactly the mid-pull ones. Bound the
-	// peeks so a stuck pull can't stall List or the Subscribe
-	// translator; a timed-out peek just reports the row as-is.
-	peekCtx, cancelPeek := context.WithTimeout(ctx, time.Second)
-	defer cancelPeek()
-	// A 1-1 space's ACL "owner" is a synthetic shared key nobody holds
-	// (see docs/one-to-one-spaces.md), so resolveAuthor returns nothing meaningful. The
-	// useful value is the other participant's account identity, recorded
-	// on the row as OneToOnePeer; surface it as Author so clients can tell
-	// who a 1-1 is with — and resolve their profile — straight from
-	// List/Subscribe, without loading or even materializing the space.
+	// A loaded space fills what the row lacks. The peek loads nothing
+	// and does not wait for a load in flight, so List and the Subscribe
+	// translator never trail a space load.
+	handle, loaded := s.app.PeekSpace(r.Id)
+	// A 1-1 space's ACL owner is a shared key nobody holds
+	// (docs/one-to-one-spaces.md); its Author is the other participant's
+	// account identity, recorded on the row as OneToOnePeer.
 	author := r.OneToOnePeer
 	if r.Type != space.SpaceTypeOneToOne {
-		author = s.resolveAuthor(peekCtx, r.Id)
+		// The row holds the owner the ACL mirror last saw; a loaded
+		// space is ahead of it right after a create or an ownership
+		// change.
+		author = r.Owner
+		if loaded {
+			if owner := aclOwner(handle.Inner().Acl()); owner != "" {
+				author = owner
+			}
+		}
 	}
-	// An empty row type (joined/tracked space not yet loaded on any
-	// device) falls back to the header when the space happens to be
-	// resident, and so does the parent id; the durable backfill happens
-	// in load.
-	typ, parentSpaceId := r.Type, r.ParentSpaceId
-	if typ == "" {
-		if hdr := s.residentHeader(peekCtx, r.Id); hdr != nil {
-			typ, parentSpaceId = hdr.SpaceType, hdr.ParentSpaceId
+	// A row with no type yet (joined or tracked, not loaded on any
+	// device) takes it from the header, and the parent id with it; the
+	// durable backfill happens in load.
+	typ, parentSpaceId, spaceType := r.Type, r.ParentSpaceId, r.SpaceType
+	if loaded && (typ == "" || spaceType == "") {
+		if hdr := spaceHeader(ctx, handle); hdr != nil {
+			if typ == "" {
+				typ, parentSpaceId = hdr.SpaceType, hdr.ParentSpaceId
+			}
+			if spaceType == "" {
+				spaceType = headerSpaceType(hdr)
+			}
 		}
 	}
 	upgradeReq := r.UpgradeRequired
@@ -889,7 +906,7 @@ func (s *Service) recordToInfo(ctx context.Context, r techspace.SpaceIndexRecord
 	info := space.SpaceInfo{
 		Id:              r.Id,
 		Type:            typ,
-		SpaceType:       s.resolveSpaceType(peekCtx, r.Id, r.SpaceType),
+		SpaceType:       spaceType,
 		AnySpaceType:    r.AnySpaceType,
 		Author:          author,
 		Name:            r.Name,
@@ -2092,9 +2109,29 @@ func (s *Service) markJoinEnded(ctx context.Context, spaceId string) error {
 	}
 	if rec, ok := s.tsp.Get(ctx, spaceId); ok {
 		s.clearLegacyJoinMarker(ctx, rec)
+		s.clearEndedLocal(ctx, rec)
 		s.clearJoinHead(ctx, rec)
 	}
 	return nil
+}
+
+// clearEndedLocal drops what an ended membership left on this device's
+// row, the loaded status and the own role, so a later accept of the
+// space starts clean. Guest rows are left alone. Best-effort.
+func (s *Service) clearEndedLocal(ctx context.Context, rec techspace.SpaceIndexRecord) {
+	if rec.GuestKey != "" {
+		return
+	}
+	if rec.LocalStatus == techspace.StatusActive || rec.LocalStatus == inviteLoadingLocalStatus {
+		if _, err := s.tsp.SetLocalStatus(ctx, rec.Id, ""); err != nil {
+			joinLog.Warn("clear local status of an ended row", zap.String("spaceId", rec.Id), zap.Error(err))
+		}
+	}
+	if rec.OwnRole != space.PermissionNone {
+		if _, err := s.tsp.SetOwnRole(ctx, rec.Id, space.PermissionNone); err != nil {
+			joinLog.Warn("clear own role of an ended row", zap.String("spaceId", rec.Id), zap.Error(err))
+		}
+	}
 }
 
 // clearJoinHead drops the device-local ACL head off a row that has left
@@ -2261,6 +2298,10 @@ func (s *Service) AcceptInvite(ctx context.Context, spaceId string) (space.Space
 	if rec.Type == space.SpaceTypeOneToOne {
 		return nil, fmt.Errorf("spaceimpl: AcceptInvite: %q %w — use AcceptOneToOne", spaceId, space.ErrIsOneToOne)
 	}
+	if rec.GuestKey != "" {
+		// No direct add lands on a guest row.
+		return nil, fmt.Errorf("spaceimpl: AcceptInvite: space %q is %w", spaceId, space.ErrNotInvitePending)
+	}
 	if rec.IsDeleted() {
 		return nil, fmt.Errorf("spaceimpl: AcceptInvite: space %q is deleted", spaceId)
 	}
@@ -2286,12 +2327,28 @@ func (s *Service) AcceptInvite(ctx context.Context, spaceId string) (space.Space
 	default:
 		return nil, fmt.Errorf("spaceimpl: AcceptInvite: space %q is %w", spaceId, space.ErrNotInvitePending)
 	}
-	// Persist the loading obligation BEFORE the synced accept flip: a
-	// crash between the two writes must leave a resumable marker, never a
-	// durable account-wide accept nobody finishes. loadAcceptedInvite
-	// completes the remote flip when it finds the marker with the row
-	// still invite-pending.
-	if rec.LocalStatus != techspace.StatusActive {
+	// A row that is active with its storage is loaded on this device.
+	// Its local status alone does not say so: it outlives an ended
+	// membership on a device that did not end it.
+	loaded := rec.RemoteStatus == techspace.StatusActive && rec.LocalStatus == techspace.StatusActive &&
+		s.app.SpaceExists(spaceId)
+	if !loaded {
+		// The coordinator's ACL is asked before the row turns active:
+		// an account removed since the add gets no space. Offline the
+		// accept goes on, and the ACL mirror of the loaded space ends
+		// the membership.
+		if res := s.resolveJoin(ctx, spaceId); res.err == nil && res.removed {
+			if err := s.markJoinEnded(ctx, spaceId); err != nil {
+				return nil, fmt.Errorf("spaceimpl: AcceptInvite: end invite: %w", err)
+			}
+			s.kickJoinController()
+			return nil, fmt.Errorf("spaceimpl: AcceptInvite: space %q: %w", spaceId, space.ErrNotMember)
+		}
+		// Persist the loading obligation BEFORE the synced accept flip:
+		// a crash between the two writes must leave a resumable marker,
+		// never a durable account-wide accept nobody finishes.
+		// loadAcceptedInvite completes the remote flip when it finds the
+		// marker with the row still invite-pending.
 		if _, err := s.tsp.SetLocalStatus(ctx, spaceId, inviteLoadingLocalStatus); err != nil {
 			return nil, fmt.Errorf("spaceimpl: AcceptInvite: mark loading: %w", err)
 		}

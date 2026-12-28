@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
@@ -136,7 +137,7 @@ func (h *historyAPI) ensureFresh(ctx context.Context, ix *history.Index, obj *ob
 	if err != nil {
 		return mapHistoryErr(err)
 	}
-	return ix.Backfill(ctx, histTree, objectId, h.parent.store.IsKeyedDataset, 0)
+	return mapHistoryErr(ix.Backfill(ctx, histTree, objectId, h.parent.store.IsKeyedDataset, 0))
 }
 
 func (h *historyAPI) ListChanges(ctx context.Context, objectId string, f space.HistoryFilter, limit int, cursor string) (space.ChangeList, error) {
@@ -429,6 +430,8 @@ func mapHistoryErr(err error) error {
 		return fmt.Errorf("%w: %v", space.ErrHistoryTruncated, err)
 	case errors.Is(err, history.ErrVersionNotFound), errors.Is(err, objecttree.ErrNoChangeInTree):
 		return fmt.Errorf("%w: %v", space.ErrVersionNotFound, err)
+	case errors.Is(err, list.ErrNoReadKey) && !errors.Is(err, space.ErrNoReadKey):
+		return fmt.Errorf("%w: %w", space.ErrNoReadKey, err)
 	default:
 		return err
 	}

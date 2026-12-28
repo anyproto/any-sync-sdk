@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
@@ -82,6 +83,10 @@ type treeManagerAdapter struct {
 	// unknown tree makes any-sync pull it whole from the sender through
 	// GetTree, and that pull is the tree's sync with the sender. nil-safe.
 	onFetched func(spaceId, peerId, treeId string, heads []string)
+	// onNoReadKey reports a stored tree whose load failed for a missing
+	// read key. A tree that arrived by push is in no sync round, and no
+	// later diff names it. nil-safe.
+	onNoReadKey func(spaceId, treeId string)
 }
 
 func newTreeManager() *treeManagerAdapter { return &treeManagerAdapter{} }
@@ -102,6 +107,11 @@ func (t *treeManagerAdapter) GetTree(ctx context.Context, spaceId, treeId string
 		report = err == nil && !existed
 	}
 	tree, err := t.registry.GetTree(ctx, spaceId, treeId)
+	if err != nil && t.onNoReadKey != nil && errors.Is(err, list.ErrNoReadKey) {
+		if stored, hErr := t.registry.HasTree(ctx, spaceId, treeId); hErr == nil && stored {
+			t.onNoReadKey(spaceId, treeId)
+		}
+	}
 	if err != nil || !report || tree == nil {
 		return tree, err
 	}

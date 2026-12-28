@@ -65,6 +65,8 @@ func SpaceIndexSchema() schema.Dataset {
 			Description: "Push-notification key material mirrored from the ACL."},
 		{Id: FieldOwnRole, Name: "Own role", Schema: str(), Scope: schema.ScopeLocal,
 			Description: "This account's ACL permission in the space; absent means not mirrored yet."},
+		{Id: FieldOwner, Name: "Owner", Schema: str(), Scope: schema.ScopeLocal,
+			Description: "Account identity of the space's ACL owner; absent means not mirrored yet."},
 		{Id: FieldRefusal, Name: "Refusal", Schema: str(), Scope: schema.ScopeSynced,
 			Description: "What the coordinator last refused for the space; absent or none when nothing."},
 		{Id: FieldUpgradeRequired, Name: "Upgrade required", Schema: schema.Leaf(schema.KindBoolean), Scope: schema.ScopeLocal,
@@ -236,6 +238,11 @@ const (
 	// Object.LocalSet; absent until the mirror first runs, which
 	// readers must treat as "unknown yet", not as no-access.
 	FieldOwnRole = "ownRole"
+	// FieldOwner is a DEVICE-LOCAL string (schema.ScopeLocal): the
+	// account identity of the space's ACL owner, mirrored by the ACL
+	// watcher. It serves SpaceInfo.Author while the space is not
+	// loaded. Never written for a 1-1 space.
+	FieldOwner = "owner"
 	// FieldRefusal (SYNCED) is what the coordinator last refused for the
 	// space, in the space.Refusal wire vocabulary: the check a child
 	// space failed when the coordinator refused to sign it, or the

@@ -164,6 +164,7 @@ func (a *spaceAttachment) Start(ctx, life context.Context) error {
 	if su, ok := a.cs.Acl().(syncacl.SyncAcl); ok {
 		if s.app != nil {
 			a.mux.add(&pubsubAclWatcher{spaceId: a.id, app: s.app})
+			a.mux.add(keyRetryKick{a: a})
 		}
 		su.SetAclUpdater(a.mux)
 	}

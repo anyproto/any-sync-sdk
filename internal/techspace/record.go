@@ -102,6 +102,11 @@ type SpaceIndexRecord struct {
 	// revoked it.
 	IssuedInviteKeys map[string]string
 
+	// Owner is the account identity of the space's ACL owner
+	// (FieldOwner, ScopeLocal), mirrored from ACL state like OwnRole. Empty until the
+	// mirror first runs, and always for a 1-1 space.
+	Owner string
+
 	// CreatedAt is the added-to-account time in unix seconds, stamped by
 	// SpaceIndexHandler.BeforeCreate when the row first lands (see
 	// FieldCreatedAt). Zero on rows created before the field existed —
@@ -165,6 +170,7 @@ func DecodeSpaceIndexRecord(v *anyenc.Value) SpaceIndexRecord {
 		OneToOnePeer:        v.GetString(FieldOneToOnePeer),
 		OneToOneInviteState: v.GetString(FieldOneToOneInviteState),
 		OwnRole:             space.ParsePermission(v.GetString(FieldOwnRole)),
+		Owner:               v.GetString(FieldOwner),
 		GuestKey:            v.GetString(FieldGuestKey),
 		Derived:             v.GetBool(FieldDerived),
 		ParentSpaceId:       v.GetString(FieldParentSpaceId),

@@ -4,7 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
+
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/ipfs/go-cid"
+
+	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
 )
 
 // ErrSpaceNotAccepted is returned by Service.Get for a space this
@@ -160,6 +167,11 @@ var ErrInviteAcceptPending = errors.New("invite accepted; space load pending")
 // the space is not awaiting direct-add invite approval.
 var ErrNotInvitePending = errors.New("not invite-pending")
 
+// ErrNotMember is returned by AcceptInvite when the space's ACL reads
+// the account as removed. The invite is over: the row reads
+// StatusDeleted, and a later direct add registers a new invite.
+var ErrNotMember = errors.New("not a member of the space")
+
 // ErrIsOneToOne is returned when a regular-space invite op targets a
 // 1-1 space — use the OneToOne accept/decline methods instead.
 var ErrIsOneToOne = errors.New("is a 1-1 space")
@@ -168,9 +180,10 @@ var ErrIsOneToOne = errors.New("is a 1-1 space")
 // given identity is the caller's own account.
 var ErrSelfPair = errors.New("cannot pair with self")
 
-// ErrBadSpaceId is returned by Track and by every child-space call
-// (CreateChild for its parent id, RetryPush, Children and the calls
-// made from the parent side) when the given id does not have the
+// ErrBadSpaceId is returned by Track, SpaceIndexObjectId and every
+// child-space call (CreateChild for its parent id, RetryPush, Children
+// and the calls made from the parent side) when the given id does not
+// have the
 // any-sync spaceId shape (`<cid>.<replication key base36>`). A
 // malformed id would otherwise sit in the index and fail every Get
 // with an opaque remote error — Track rejects it up front instead.
@@ -887,4 +900,29 @@ type AccountMetadata struct {
 	Name        string
 	Description string
 	IconCID     string
+}
+
+// SpaceIndexObjectId returns the id of spaceId's spaceIndex object. It
+// is a pure function of the space id and loads no space. It returns
+// ErrBadSpaceId for an id that does not have the space-id shape.
+func SpaceIndexObjectId(spaceId string) (string, error) {
+	dot := strings.LastIndexByte(spaceId, '.')
+	if dot <= 0 || dot == len(spaceId)-1 {
+		return "", fmt.Errorf("space: %w: %q", ErrBadSpaceId, spaceId)
+	}
+	if _, err := cid.Decode(spaceId[:dot]); err != nil {
+		return "", fmt.Errorf("space: %w: %q: %w", ErrBadSpaceId, spaceId, err)
+	}
+	if _, err := strconv.ParseUint(spaceId[dot+1:], 36, 64); err != nil {
+		return "", fmt.Errorf("space: %w: %q: %w", ErrBadSpaceId, spaceId, err)
+	}
+	root, err := objecttree.DeriveObjectTreeRoot(objecttree.ObjectTreeDerivePayload{
+		ChangePayload: []byte(spaceindex.WellKnownDeriveSeed),
+		SpaceId:       spaceId,
+		IsEncrypted:   true,
+	}, nil)
+	if err != nil {
+		return "", fmt.Errorf("space: derive spaceIndex object id: %w", err)
+	}
+	return root.Id, nil
 }

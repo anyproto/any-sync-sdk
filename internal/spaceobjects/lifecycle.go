@@ -238,6 +238,14 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 	if firstRestore && !s.disableHistory {
 		_, _ = s.HistoryIndex(ctx)
 	}
+	// A live change applies under the tree lock from the open on.
+	addSeq := func() uint64 {
+		tree := obj.Tree()
+		tree.Lock()
+		defer tree.Unlock()
+		return ctrl.MaxAddSeq()
+	}
+	startAddSeq, startApplySeq := addSeq(), ctrl.MaxApplySeq()
 	coldStart := time.Now()
 	cErr := obj.ColdRestore(ctx)
 	coldRestoreDur = time.Since(coldStart)
@@ -258,6 +266,13 @@ func (s *Store) loadObject(ctx context.Context, objectId string, payload *treest
 		s.restoreDeferredIfPresent(ctx, obj, objectId)
 		// Listed with nothing to rebuild: another run finished it.
 		s.settleDefinitionRebuild(ctx, objectId)
+	}
+	// A replay that consumed stored changes and wrote no row leaves the
+	// object's last feed entry where a reader that could not open the
+	// object has already passed. A resumed rebuild may have consumed
+	// them in an earlier run.
+	if startApplySeq > 0 && ctrl.MaxApplySeq() == startApplySeq && (resume || addSeq() > startAddSeq) {
+		s.nameInFeed(ctx, objectId, ctrl)
 	}
 	closeOnErr = false
 	markStale := firstRestore && !s.hasLoadFlag(objectId, loadFlagMarkedStale)
@@ -804,4 +819,48 @@ func (s *Store) historyApplyHook() crdt.ApplyHook {
 		}
 		return nil
 	}
+}
+
+// nameInFeed gives objectId a fresh apply seq without touching its rows,
+// so the change feed names it again. Best-effort: a failure is logged.
+func (s *Store) nameInFeed(ctx context.Context, objectId string, ctrl *crdt.Controller) {
+	if s.applySeqs == nil || s.db == nil {
+		return
+	}
+	seq, err := s.bumpApplySeq(ctx, objectId)
+	if err != nil {
+		storeLog.Warn("feed entry of a replayed object", zap.String("objectId", objectId), zap.Error(err))
+		return
+	}
+	ctrl.RaiseMaxApplySeq(seq)
+	if s.changeSubs.HasSubscribers() {
+		s.changeSubs.Dispatch(ObjectChange{ObjectId: objectId, ApplySeq: seq})
+	}
+}
+
+func (s *Store) bumpApplySeq(ctx context.Context, objectId string) (seq uint64, err error) {
+	metaColl, err := s.metaCollection(ctx)
+	if err != nil {
+		return 0, err
+	}
+	// The seed opens a write tx of its own.
+	if err = s.applySeqs.Seed(ctx); err != nil {
+		return 0, err
+	}
+	tx, err := s.db.WriteTx(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if seq, err = s.applySeqs.Next(tx.Context()); err == nil {
+		err = crdt.BumpMetaApplySeq(tx.Context(), metaColl, crdt.ApplySeqBump{
+			ObjectId: objectId,
+			SpaceId:  s.spaceId,
+			ApplySeq: seq,
+		})
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return 0, err
+	}
+	return seq, tx.Commit()
 }

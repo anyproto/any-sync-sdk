@@ -156,6 +156,25 @@ func (p *parkedSet) count() int {
 	return len(p.trees)
 }
 
+// park adds a tree that is in storage and not in the projection.
+func (p *parkedSet) park(id string) {
+	p.mu.Lock()
+	if _, parked := p.trees[id]; !parked {
+		p.trees[id] = parkedTree{}
+	}
+	p.mu.Unlock()
+}
+
+// retryNow lets every parked tree retry on the next round, whatever
+// backoff it holds.
+func (p *parkedSet) retryNow() {
+	p.mu.Lock()
+	for id, cur := range p.trees {
+		p.trees[id] = parkedTree{missing: cur.missing}
+	}
+	p.mu.Unlock()
+}
+
 type syncOneOpts struct {
 	mayFetch bool
 	first    bool
@@ -846,12 +865,6 @@ func (t *treeSyncerAdapter) markPending(id string, missing bool) {
 // off exponentially across rounds (immediately on closed-store errors,
 // from the second consecutive failure on transient errors).
 func (t *treeSyncerAdapter) failPending(id string, missing bool, err error) {
-	if errors.Is(err, list.ErrNoReadKey) {
-		t.parked.mu.Lock()
-		t.parked.trees[id] = parkedTree{missing: t.parked.trees[id].missing || missing}
-		t.parked.mu.Unlock()
-		return
-	}
 	closedStore := isClosedStoreErr(err)
 	now := t.nowTime()
 	t.parked.mu.Lock()

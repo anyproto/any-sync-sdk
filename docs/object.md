@@ -115,6 +115,12 @@ hold every change on this device, queries, aggregations, live queries and a
 for a load that another call started. A write loads the tree, and so does a
 read of rows that lack a change, wait for a rebuild or were never built.
 
+A load that meets a change encrypted with a read key this device does not
+hold fails with `ErrNoReadKey`, as do reads and writes that need the load.
+The changes before it stay applied. Sync tries the load again with a pause
+that grows to 5 min, whether a sync round fetched the tree or a peer
+pushed it; an ACL record, which can carry the key, ends the pause.
+
 ### Deletion
 
 - **Local delete.** `Objects().Delete` records the deletion in the space's

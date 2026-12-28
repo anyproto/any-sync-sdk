@@ -513,41 +513,38 @@ func TestTreeSyncerClosedStoreShortCircuitsAndBacksOffImmediately(t *testing.T) 
 	require.True(t, isClosedStoreErr(fmt.Errorf("wrap: %w", errStorageClosed)))
 }
 
-func TestTreeSyncerNoReadKeyDoesNotBackOff(t *testing.T) {
+func TestTreeSyncerNoReadKeyBacksOff(t *testing.T) {
 	prevBase, prevMax := parkedRetryBase, parkedRetryMax
 	parkedRetryBase, parkedRetryMax = 10*time.Second, time.Minute
 	t.Cleanup(func() { parkedRetryBase, parkedRetryMax = prevBase, prevMax })
 
 	now := time.Unix(3_000, 0)
-	reg := &scriptedRegistry{fail: map[string]error{"t1": errors.New("transient")}}
+	reg := &scriptedRegistry{fail: map[string]error{"t1": list.ErrNoReadKey}}
 	ts := newTreeSyncer("space1", reg, nil)
 	ts.now = func() time.Time { return now }
 	p := fakePeer{id: "peer1"}
-
-	// Two transient failures arm a 10s backoff (failures=2).
-	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
-	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
-	now = now.Add(10 * time.Second)
-
-	// Switching to ErrNoReadKey clears the prior failure count and backoff.
-	reg.fail["t1"] = list.ErrNoReadKey
-	for range 3 {
+	round := func() []string {
 		reg.calls = nil
-		require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
-		require.Equal(t, []string{"t1"}, reg.got())
+		require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
+		return reg.got()
 	}
 
-	// A single new transient error after ErrNoReadKey starts fresh at failures=1
-	// (immediate next-round retry, no leftover backoff).
-	reg.fail["t1"] = errors.New("transient-after-key")
-	reg.calls = nil
-	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
-	require.Equal(t, []string{"t1"}, reg.got())
+	// The second failure arms the backoff, as for any other failure.
+	require.NoError(t, ts.SyncAll(context.Background(), p, nil, []string{"t1"}))
+	require.Equal(t, []string{"t1"}, round())
+	require.Empty(t, round())
+	require.Equal(t, 1, ts.pendingCount())
 
+	// An ACL record ends the backoff and the failure count.
+	ts.parked.retryNow()
+	require.Equal(t, []string{"t1"}, round())
+	require.Equal(t, []string{"t1"}, round())
+	require.Empty(t, round())
+
+	// The key arrived with the record: the tree recovers on the next round.
 	delete(reg.fail, "t1")
-	reg.calls = nil
-	require.NoError(t, ts.SyncAll(context.Background(), p, nil, nil))
-	require.Equal(t, []string{"t1"}, reg.got())
+	ts.parked.retryNow()
+	require.Equal(t, []string{"t1"}, round())
 	require.Zero(t, ts.pendingCount())
 }
 

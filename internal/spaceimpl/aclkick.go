@@ -48,3 +48,15 @@ func (m *aclKickMux) remove(u headupdater.AclUpdater) {
 		m.subs = slices.Delete(m.subs, i, i+1)
 	}
 }
+
+// keyRetryKick ends the retry backoff of a space's parked trees and
+// delayed rebuilds when an ACL record applies: the record may carry a
+// read key the account lacked.
+type keyRetryKick struct {
+	a *spaceAttachment
+}
+
+func (k keyRetryKick) UpdateAcl(list.AclList) {
+	k.a.s.app.RetryParked(k.a.id)
+	k.a.store.RetrySweepNow()
+}

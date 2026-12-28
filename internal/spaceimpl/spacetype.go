@@ -56,75 +56,33 @@ func decodeDerivePayload(b []byte) (spaceType string, ok bool) {
 	return p.Type, true
 }
 
-// spaceTypeFromHeader resolves a space's app-level SpaceType straight from
-// its header — the authoritative, always-present source that survives
-// cold restore (the header is the root of the space, stored locally once
-// the space exists). For SDK-derived spaces it reads the structured
-// SpaceHeaderPayload; for created spaces (no structured payload) it falls
-// back to the on-wire header SpaceType, which IS their type.
-//
-// Best-effort: returns "" on any parse failure or when the space is not
-// already resident. Reading the header needs the space loaded, but this
-// runs on the cheap List/Info path, so it only peeks at an in-memory
-// space (PickSpace) and never triggers a load — callers should prefer
-// the cached tech-space record value and only fall back here.
-func (s *Service) spaceTypeFromHeader(ctx context.Context, spaceId string) string {
-	hdr := s.residentHeader(ctx, spaceId)
-	if hdr == nil {
-		return ""
-	}
+// headerSpaceType returns a space's app-level SpaceType from its
+// header: the structured SpaceHeaderPayload of an SDK-derived space,
+// else the on-wire header SpaceType, which is the type of a created one.
+func headerSpaceType(hdr *spacesyncproto.SpaceHeader) string {
 	if t, ok := decodeDerivePayload(hdr.SpaceHeaderPayload); ok && t != "" {
 		return t
 	}
 	return hdr.SpaceType
 }
 
-// residentHeader returns the header of a space that is already
-// resident, nil when it is not or the header does not parse. It never
-// loads the space. The on-wire SpaceType (any.space / anytype.space / …)
-// and the parent space id are read from it.
-func (s *Service) residentHeader(ctx context.Context, spaceId string) *spacesyncproto.SpaceHeader {
-	handle, ok := s.app.PickSpace(ctx, spaceId)
-	if !ok {
-		return nil
-	}
-	return spaceHeader(ctx, handle)
-}
-
-// resolveSpaceType returns the cached tech-space SpaceType when present,
-// otherwise falls back to the authoritative header value. Keeps List/Info
-// cheap on the common path while guaranteeing correctness on cold restore
-// or for spaces discovered via sync whose cache is not yet populated.
-func (s *Service) resolveSpaceType(ctx context.Context, spaceId, cached string) string {
-	if cached != "" {
-		return cached
-	}
-	return s.spaceTypeFromHeader(ctx, spaceId)
-}
-
-// resolveAuthor returns the space owner's account identity from the ACL.
-// Best-effort: empty when the space is not already resident. This runs
-// on the cheap List/Info path, so it only peeks at an in-memory space
-// (PickSpace) and never triggers a load — a per-row GetSpace here would
-// hang List whenever a space's Init blocks on an unreachable sync-node.
-// Surfaced as space.SpaceInfo.Author.
-func (s *Service) resolveAuthor(ctx context.Context, spaceId string) string {
-	handle, ok := s.app.PickSpace(ctx, spaceId)
-	if !ok {
-		return ""
-	}
-	acl := handle.Inner().Acl()
+// aclOwner returns the account identity of the ACL's owner. It is empty
+// for a 1-1 space, whose owner is a shared key no account holds.
+func aclOwner(acl list.AclList) string {
 	if acl == nil {
 		return ""
 	}
 	acl.RLock()
 	defer acl.RUnlock()
-	for _, acc := range acl.AclState().CurrentAccounts() {
-		if acc.Permissions == list.AclPermissionsOwner {
-			return acc.PubKey.Account()
-		}
+	state := acl.AclState()
+	if state.IsOneToOne() {
+		return ""
 	}
-	return ""
+	owner, err := state.OwnerPubKey()
+	if err != nil {
+		return ""
+	}
+	return owner.Account()
 }
 
 // spaceHeader returns the header of a loaded space, nil when it does

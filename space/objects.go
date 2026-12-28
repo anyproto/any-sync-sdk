@@ -42,6 +42,11 @@ var ErrObjectDeleted = errors.New("space: object deleted")
 // needs the distinction reads the row through Get.
 var ErrObjectNotFound = errors.New("space: object not found")
 
+// ErrNoReadKey is returned by a per-object operation when the object's
+// history holds a change under a read key this account does not hold.
+// The object opens once the space's ACL gives the account the key.
+var ErrNoReadKey = errors.New("space: no read key")
+
 // ObjectService is the object lifecycle surface on a space, plus the
 // single-object row read. Record reads, writes and subscriptions
 // happen at the space level keyed by objectId.

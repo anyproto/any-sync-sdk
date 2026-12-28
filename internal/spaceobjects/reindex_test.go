@@ -2124,8 +2124,8 @@ func TestSweep_EndedTaskKeepsAWaitingRetry(t *testing.T) {
 	started := d.st.ensureSweepContextLocked()
 	d.st.sweepMu.Unlock()
 	require.True(t, started)
-	d.st.sweepTaskEnded("obj", true)
-	d.st.sweepTaskEnded("obj", false)
+	d.st.sweepTaskEnded("obj", true, 0)
+	d.st.sweepTaskEnded("obj", false, 0)
 	d.st.sweepMu.Lock()
 	_, waiting := d.st.sweepRetries["obj"]
 	d.st.sweepMu.Unlock()
@@ -2195,6 +2195,64 @@ func TestDefinitionRebuild_SweepRetriesAFailedControllerOpen(t *testing.T) {
 	require.Eventually(t, func() bool { return !s.st.reg.IsFrozen(typeId) }, 10*time.Second, 5*time.Millisecond)
 	assert.Greater(t, opens.Load(), int32(3), "the controller opens failed first")
 	assert.Empty(t, listedRebuilds(t, s))
+}
+
+// RetrySweepNow runs a rebuild that waits for its delay at once.
+func TestSweep_RetrySweepNowEndsTheDelay(t *testing.T) {
+	setSweepRetry(t, time.Hour, time.Hour)
+	env := newLoadEnv(t, "d")
+	typeId := realType(t, env)
+
+	s := env.openTypes(t, "sdk", nil)
+	require.NoError(t, crdt.MarkSnapshotRowsStale(env.ctx, s.db, env.spaceId, []string{typeId}))
+	p := failAfterTypeWipe(s, typeId)
+	var busy atomic.Bool
+	busy.Store(true)
+	p.failCollections(func(name string) error {
+		if name == crdt.MetaCollectionName && s.st.reg.IsFrozen(typeId) && busy.Load() {
+			return errors.New("storage busy")
+		}
+		return nil
+	})
+	_, err := s.st.Get(env.ctx, typeId)
+	require.ErrorContains(t, err, "disk full")
+	p.failWrites(nil)
+	waiting := func() bool {
+		s.st.sweepMu.Lock()
+		defer s.st.sweepMu.Unlock()
+		r := s.st.sweepRetries[typeId]
+		return r != nil && r.timer != nil
+	}
+	require.Eventually(t, waiting, 10*time.Second, 5*time.Millisecond, "the failed rebuild waits for its delay")
+	busy.Store(false)
+	require.True(t, s.st.reg.IsFrozen(typeId))
+
+	s.st.RetrySweepNow()
+	require.Eventually(t, func() bool { return !s.st.reg.IsFrozen(typeId) }, 10*time.Second, 5*time.Millisecond)
+}
+
+// A rebuild that was running when RetrySweepNow came and then failed
+// waits the first delay, not the one its earlier failures earned.
+func TestSweep_RetrySweepNowOvertakesARunningRebuild(t *testing.T) {
+	setSweepRetry(t, time.Hour, time.Hour)
+	d := newUCDev(t, "d", nil)
+	d.st.sweepMu.Lock()
+	require.True(t, d.st.ensureSweepContextLocked())
+	d.st.sweepRetries = map[string]*sweepRetry{"obj": {failures: 9}}
+	d.st.sweepMu.Unlock()
+
+	kick := d.st.sweepKick()
+	d.st.RetrySweepNow()
+	d.st.sweepTaskEnded("obj", true, kick)
+	d.st.sweepMu.Lock()
+	assert.Equal(t, 1, d.st.sweepRetries["obj"].failures)
+	d.st.sweepMu.Unlock()
+
+	d.st.sweepTaskEnded("obj", true, d.st.sweepKick())
+	d.st.sweepMu.Lock()
+	assert.Equal(t, 2, d.st.sweepRetries["obj"].failures)
+	d.st.sweepRetries["obj"].timer.Stop()
+	d.st.sweepMu.Unlock()
 }
 
 func listedRebuilds(t *testing.T, s *loadSession) []string {

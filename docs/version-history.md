@@ -325,8 +325,7 @@ only the display: the handles stay correct cuts.
   history is best-effort depth, never a durability promise.
 - **Missing read keys.** A change in the replayed range whose read key
   the member does not hold fails the whole call, including the
-  `ListChanges` backfill, with an error wrapping any-sync's
-  `list.ErrNoReadKey`.
+  `ListChanges` backfill, with `space.ErrNoReadKey`.
 - **Clock skew.** Timestamps are author-supplied labels; list order is
   causal. UIs must expect non-monotonic dates.
 - **Deleted objects** have no history: deletion drops the tree.

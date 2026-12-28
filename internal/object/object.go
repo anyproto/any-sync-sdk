@@ -137,11 +137,15 @@ type Object struct {
 	// appeared. Guarded by tree.Lock.
 	catchUpAt     time.Time
 	spaceId       string
+	snapshotBase  string
 	catchUpWait   time.Duration
 	batchApplySeq uint64
-	// snapshotAt is the loaded-tree length at which the next local write
-	// becomes a snapshot, 0 while unset. Guarded by tree.Lock.
-	snapshotAt int64
+	// snapshotEvery is the number of loaded changes that makes the next
+	// local write a snapshot, 0 while not picked. snapshotBase and
+	// snapshotLen are the root and the length of the loaded tree at the
+	// last one. Guarded by tree.Lock.
+	snapshotEvery int64
+	snapshotLen   int64
 
 	accountScopedUpgrade bool
 	closed               bool
@@ -1790,26 +1794,27 @@ func (o *Object) replayLocked(ctx context.Context, tree objecttree.ObjectTree) (
 // AfterApply hook, which runs under the same lock.
 func (o *Object) Replaying() bool { return o.replaying }
 
+// snapshotDue reports whether the next local write is a snapshot, and counts
+// it as written when it is.
 func (o *Object) snapshotDue() bool {
 	n := SnapshotInterval.Load()
-	if n <= 0 {
-		return false
-	}
 	l := int64(o.tree.Len())
-	if l < n {
-		o.snapshotAt = 0
+	if n <= 0 || l < n {
 		return false
 	}
-	jitter := max(min(SnapshotJitter.Load(), n/2), 0)
-	// A target further away was set before the tree shrank.
-	if o.snapshotAt == 0 || o.snapshotAt > l+n+jitter {
-		o.snapshotAt = n + rand.Int64N(jitter+1)
+	if o.snapshotEvery == 0 {
+		o.snapshotEvery = n + rand.Int64N(max(min(SnapshotJitter.Load(), n/2), 0)+1)
 	}
-	if l < o.snapshotAt {
+	at, base := o.snapshotEvery, o.tree.Root().Id
+	if base == o.snapshotBase {
+		// Concurrent changes keep the tree on the base it had before the
+		// last snapshot, or bring it back there.
+		at += o.snapshotLen
+	}
+	if l < at {
 		return false
 	}
-	// Concurrent writes can keep the tree from shrinking to this snapshot.
-	o.snapshotAt = l + n + rand.Int64N(jitter+1)
+	o.snapshotEvery, o.snapshotLen, o.snapshotBase = 0, l, base
 	return true
 }
 

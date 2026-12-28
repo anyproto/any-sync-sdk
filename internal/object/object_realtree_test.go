@@ -728,65 +728,63 @@ func TestDefaultSnapshotInterval_CrossesOnce(t *testing.T) {
 
 type fakeLenTree struct {
 	objecttree.ObjectTree
+	root   string
 	length int
 }
 
-func (f *fakeLenTree) Len() int { return f.length }
+func (f *fakeLenTree) Len() int                 { return f.length }
+func (f *fakeLenTree) Root() *objecttree.Change { return &objecttree.Change{Id: f.root} }
 
-// TestSnapshotJitter_SpreadsTargetsAndResetsBelowInterval verifies that
-// jitter chooses varied thresholds within [interval, interval+jitter] across
-// objects and clears a cached threshold when a remote snapshot shrinks the
-// loaded tree below SnapshotInterval.
-func TestSnapshotJitter_SpreadsTargetsAndResetsBelowInterval(t *testing.T) {
-	targets := make(map[int64]struct{}, 32)
+// Objects pick different lengths for their snapshot, all within the jitter.
+func TestSnapshotDue_JitterSpreadsTheLengths(t *testing.T) {
+	lengths := make(map[int]struct{}, 32)
 	for range 32 {
-		o := &Object{tree: &fakeLenTree{length: int(DefaultSnapshotInterval)}}
-		var target int64
-		if o.snapshotDue() {
-			target = DefaultSnapshotInterval
-		} else {
-			target = o.snapshotAt
+		tr := &fakeLenTree{root: "root"}
+		o := &Object{tree: tr}
+		for !o.snapshotDue() {
+			tr.length++
 		}
-		assert.GreaterOrEqual(t, target, DefaultSnapshotInterval)
-		assert.LessOrEqual(t, target, DefaultSnapshotInterval+DefaultSnapshotJitter)
-		targets[target] = struct{}{}
+		assert.GreaterOrEqual(t, int64(tr.length), DefaultSnapshotInterval)
+		assert.LessOrEqual(t, int64(tr.length), DefaultSnapshotInterval+DefaultSnapshotJitter)
+		lengths[tr.length] = struct{}{}
 	}
-	assert.Greater(t, len(targets), 1, "jitter should spread targets across objects")
-
-	tr := &fakeLenTree{length: int(DefaultSnapshotInterval)}
-	o := &Object{tree: tr, snapshotAt: DefaultSnapshotInterval + 250}
-	assert.False(t, o.snapshotDue())
-	assert.Equal(t, DefaultSnapshotInterval+250, o.snapshotAt)
-
-	tr.length = 1
-	assert.False(t, o.snapshotDue())
-	assert.Zero(t, o.snapshotAt)
+	assert.Greater(t, len(lengths), 1)
 }
 
-// Concurrent writes can keep the loaded tree from shrinking to a snapshot:
-// the next one still waits for another interval of changes.
-func TestSnapshotDue_SpacedWhileTheTreeKeepsItsLength(t *testing.T) {
-	tr := &fakeLenTree{length: int(DefaultSnapshotInterval)}
-	o := &Object{tree: tr}
-	var at []int
-	for ; tr.length < 10_000; tr.length++ {
-		if o.snapshotDue() {
-			at = append(at, tr.length)
-		}
-	}
-	require.NotEmpty(t, at)
-	for i := 1; i < len(at); i++ {
-		gap := int64(at[i] - at[i-1])
-		assert.GreaterOrEqual(t, gap, DefaultSnapshotInterval)
-		assert.LessOrEqual(t, gap, DefaultSnapshotInterval+DefaultSnapshotJitter)
+// Concurrent changes can keep the loaded tree on its base after a snapshot, or
+// bring it back there after it shrank: the next snapshot still waits for
+// another interval of changes.
+func TestSnapshotDue_SpacedOnTheSameBase(t *testing.T) {
+	for _, shrinks := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shrinks=%v", shrinks), func(t *testing.T) {
+			tr := &fakeLenTree{root: "root"}
+			o := &Object{tree: tr}
+			var at []int64
+			for l := 0; l < 10_000; l++ {
+				tr.root, tr.length = "root", l
+				if !o.snapshotDue() {
+					continue
+				}
+				at = append(at, int64(l))
+				if shrinks {
+					tr.root, tr.length = "snapshot", 2
+					require.False(t, o.snapshotDue())
+				}
+			}
+			require.Greater(t, len(at), 1)
+			for i := 1; i < len(at); i++ {
+				assert.GreaterOrEqual(t, at[i]-at[i-1], DefaultSnapshotInterval)
+				assert.LessOrEqual(t, at[i]-at[i-1], DefaultSnapshotInterval+DefaultSnapshotJitter)
+			}
+		})
 	}
 }
 
-// A target set on a long tree does not hold back snapshots once the tree is short.
-func TestSnapshotDue_TargetFollowsAShrunkTree(t *testing.T) {
-	tr := &fakeLenTree{length: 1_000_000}
+// A snapshot of a long tree does not hold back the next one on its new base.
+func TestSnapshotDue_NewBaseStartsOver(t *testing.T) {
+	tr := &fakeLenTree{root: "root", length: 1_000_000}
 	o := &Object{tree: tr}
 	require.True(t, o.snapshotDue())
-	tr.length = int(DefaultSnapshotInterval + DefaultSnapshotJitter)
+	tr.root, tr.length = "snapshot", int(DefaultSnapshotInterval+DefaultSnapshotJitter)
 	assert.True(t, o.snapshotDue())
 }

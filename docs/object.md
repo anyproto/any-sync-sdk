@@ -149,11 +149,17 @@ stay in any-sync storage, where replays and version history read them
 its last common snapshot; code that needs the object's root or an older
 change must not look in the loaded tree alone.
 
-When a local write sees at least `DefaultSnapshotInterval` (1,000) changes
-in the loaded tree, it picks a threshold with up to `DefaultSnapshotJitter`
-(500) extra changes so concurrent writers do not snapshot at the same height,
-and flags the crossing write as a snapshot, resetting the loaded tree to that
-head. Snapshots already in a tree stay part of its history.
+A local write becomes a snapshot once the loaded tree holds
+`DefaultSnapshotInterval` (1,000) changes plus a random number up to
+`DefaultSnapshotJitter` (500), so concurrent writers do not snapshot at the
+same length. While concurrent changes keep the tree on the base it had before
+an object's last snapshot, the next one waits for as many changes again.
+Snapshots already in a tree stay part of its history.
+
+SDK versions up to v0.10.3 build wrong rows from a tree with snapshots: no
+authors, author-only edits and deletes missing, a wrong creation time. The
+first open with a newer SDK rebuilds them, once per space, so do not open a
+data dir with such a version again.
 
 ## Sync and conflicts
 

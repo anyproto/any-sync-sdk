@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,10 @@ import (
 )
 
 var storageLog = logger.NewNamed("anysyncx.storage")
+
+// walSizeLimit is the size, in bytes, a space store's WAL file is cut
+// back to once a checkpoint has copied all of it.
+const walSizeLimit = 16 << 20
 
 var (
 	// errStorageHeld refuses to delete a space store that is open.
@@ -203,6 +208,9 @@ func (s *storageProvider) tmpDir() string {
 // autocheckpoint threshold is raised and the real checkpoint work
 // happens on idle — without the idle flush, busy stores never
 // checkpoint and all data accumulates in the WAL.
+// A checkpoint leaves the WAL file at its largest size; the size limit
+// cuts it back at the first write after a complete checkpoint, without
+// waiting for readers.
 func (s *storageProvider) anyStoreConfig() *anystorev1.Config {
 	return &anystorev1.Config{
 		ReadConnections: 8,
@@ -215,6 +223,7 @@ func (s *storageProvider) anyStoreConfig() *anystorev1.Config {
 			"temp_store_directory": "'" + strings.ReplaceAll(s.tmpDir(), "'", "''") + "'",
 			"synchronous":          s.synchronous(),
 			"wal_autocheckpoint":   "10000",
+			"journal_size_limit":   strconv.Itoa(walSizeLimit),
 		},
 		Durability: anystorev1.DurabilityConfig{
 			AutoFlush: true,

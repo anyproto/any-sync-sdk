@@ -171,10 +171,9 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 }
 
 // seedRetryDelays are the pauses of one seed after a round that proved
-// nothing.
-var seedRetryDelays = []time.Duration{
-	250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
-}
+// nothing. They stay short: each round puts off the space's next periodic
+// one.
+var seedRetryDelays = []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
 
 // confirmIndexAbsent runs sync rounds until one proves that no peer
 // holds the spaceIndex metadata. The first round can name an index only

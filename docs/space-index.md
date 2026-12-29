@@ -86,8 +86,8 @@ load, and only on an owner's device:
    index and every one compared the space in full. A node that takes this
    account's writes is enough alone, and so are the space's nodes when
    all answer that they do not hold the space. Otherwise repeat the round
-   for about 15 seconds, then stop; with no peer to reach, stop at once.
-   The next `Get` or `Derive` starts over.
+   up to four times over about 4 seconds, then stop; with no peer to
+   reach, stop at once. The next `Get` or `Derive` starts over.
 3. If the namespace arrived, or a stored change of the index is not
    applied, stop.
 4. Seed from this device's tech-space row (`spaceType` falls back to the

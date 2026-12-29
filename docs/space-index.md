@@ -63,7 +63,7 @@ IndexSeeded(ctx context.Context) bool
 - `IndexSeeded` is the first exit as a probe: it reports whether the
   metadata row is in this device's storage and runs no sync round. True
   does not prove that the creator's index is here: an owner's device also
-  seeds a space whose index one sync round did not bring (§ Seeding).
+  seeds a space whose sync peers hold no index (§ Seeding).
 
 The tech-space handle answers these methods differently
 ([tech-space.md](tech-space.md) § Restricted handle).
@@ -82,15 +82,24 @@ background after each `Get` or `Derive` of the space, not on the boot
 load, and only on an owner's device:
 
 1. If the namespace is present locally, stop.
-2. Run a head-sync round and check again. If the sync fails, stop; the
-   next `Get` or `Derive` retries.
-3. Seed from this device's tech-space row (`spaceType` falls back to the
+2. Run a head-sync round. Go on only if no peer it asked named the index
+   and a sync node compared the space in full, or, with no node to reach,
+   every other peer did. A node that refuses this account's writes counts
+   when every responsible node answers that it does not hold the space.
+   Otherwise stop; the next `Get` or `Derive` retries.
+3. If the namespace arrived, or a stored change of the index is not
+   applied, stop.
+4. Seed from this device's tech-space row (`spaceType` falls back to the
    header type on rows without one).
 
-The sync in step 2 is required. Another device of the same account may
-already have renamed the space. Seeding from this device's stale row
-would produce a newer version on the same derived object and revert the
-name on every device.
+Step 2 is required. Another device of the same account may already have
+renamed the space or installed bundles. Seeding from this device's stale
+row would produce a newer version on the same derived object and revert
+the name on every device, and `IndexSeeded` would answer true over an
+empty registry. An error-free `SyncHeads` is not enough: it returns nil
+also when a comparison or the fetch of the index failed.
+
+One seed runs per loaded space at a time.
 
 Non-owners never seed; they wait for the owner's write to sync. A
 one-to-one space has no owner among its participants, so it is never

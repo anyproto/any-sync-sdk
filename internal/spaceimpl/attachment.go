@@ -54,6 +54,8 @@ type spaceAttachment struct {
 	accountMirror *accountMirror
 	members       *memberWatcher
 	oneToOneKeys  *oneToOneKeysWatcher
+	// seeding is the slot of the spaceIndex seed in flight.
+	seeding bool
 	// publishing is the slot of the identity-key publish in flight.
 	publishing bool
 	closed     bool
@@ -280,9 +282,30 @@ func (a *spaceAttachment) goSeed() {
 	a.mu.Unlock()
 	go func() {
 		defer a.seeds.Done()
-		a.sp.maybeLazySeedSpaceIndex(a.ctx)
+		if a.beginSeed() {
+			a.sp.maybeLazySeedSpaceIndex(a.ctx)
+			a.endSeed()
+		}
 		a.sp.publishOneToOneKey(a.ctx)
 	}()
+}
+
+// beginSeed claims the spaceIndex seed slot; false when a seed is in
+// flight. Each Get starts one, and each runs a sync round.
+func (a *spaceAttachment) beginSeed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.seeding {
+		return false
+	}
+	a.seeding = true
+	return true
+}
+
+func (a *spaceAttachment) endSeed() {
+	a.mu.Lock()
+	a.seeding = false
+	a.mu.Unlock()
 }
 
 // beginPublish claims the identity-key publish slot; false when a

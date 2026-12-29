@@ -626,8 +626,9 @@ func (m *spacePeerManager) Name() string { return peermanager.CName }
 // ticks). The node error only surfaces when there is nobody at all to
 // sync with.
 func (m *spacePeerManager) GetResponsiblePeers(ctx context.Context) ([]peer.Peer, error) {
-	if c := syncRoundFrom(ctx); c != nil && c.quorum != space.SyncQuorumOne {
-		return m.roundNodePeers(ctx, c)
+	coll := syncRoundFrom(ctx)
+	if coll != nil && coll.quorum != space.SyncQuorumOne {
+		return m.roundNodePeers(ctx, coll)
 	}
 	var (
 		peers   []peer.Peer
@@ -662,6 +663,9 @@ func (m *spacePeerManager) GetResponsiblePeers(ctx context.Context) ([]peer.Peer
 	}
 	if len(peers) == 0 && nodeErr != nil {
 		return nil, nodeErr
+	}
+	if coll != nil {
+		coll.ask(peers)
 	}
 	return peers, nil
 }

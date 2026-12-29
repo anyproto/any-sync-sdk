@@ -2,11 +2,14 @@ package anysyncx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
 
 	"github.com/anyproto/any-sync-sdk/space"
@@ -28,6 +31,8 @@ type peerRound struct {
 	compared bool
 	// unreached: the peer could not be dialed, so it took no part.
 	unreached bool
+	// namesTree: the diff named the tree the round looks for.
+	namesTree bool
 }
 
 // clean reports a full comparison that named nothing to sync.
@@ -39,7 +44,11 @@ func (r peerRound) clean() bool {
 // travels in the round's context: the peer manager reads the quorum
 // from it and the tree syncer reports into it.
 type syncRoundCollector struct {
-	peers  map[string]peerRound
+	peers map[string]peerRound
+	// treeId is the tree the round looks for, empty for none.
+	treeId string
+	// asked holds the peers the round set out to compare with.
+	asked  []string
 	quorum space.SyncQuorum
 	mu     sync.Mutex
 }
@@ -57,6 +66,44 @@ func (c *syncRoundCollector) record(r peerRound) {
 		return
 	}
 	c.peers[r.peerId] = r
+}
+
+// ask keeps the peers the round starts with; a tree fetched within the
+// round asks for peers again.
+func (c *syncRoundCollector) ask(peers []peer.Peer) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.asked != nil {
+		return
+	}
+	c.asked = make([]string, 0, len(peers))
+	for _, p := range peers {
+		c.asked = append(c.asked, p.Id())
+	}
+}
+
+// treeAbsent fails if an asked peer named the tree. Otherwise it returns
+// the asked peers whose comparison did not end well, none once one of
+// nodeIds compared in full.
+func (c *syncRoundCollector) treeAbsent(nodeIds []string) (failed []string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	nodeCompared := false
+	for _, id := range c.asked {
+		r := c.peers[id]
+		if r.namesTree {
+			return nil, fmt.Errorf("%w: peer %s names tree %s", space.ErrSyncRoundIncomplete, id, c.treeId)
+		}
+		if r.err != nil || !r.compared {
+			failed = append(failed, id)
+			continue
+		}
+		nodeCompared = nodeCompared || slices.Contains(nodeIds, id)
+	}
+	if nodeCompared {
+		return nil, nil
+	}
+	return failed, nil
 }
 
 // verdict checks the results against the nodes responsible for the
@@ -146,6 +193,42 @@ func (a *App) syncRound(ctx context.Context, spec syncRoundSpec) error {
 		return fmt.Errorf("%w: %+v", space.ErrSyncRoundIncomplete, st)
 	}
 	return nil
+}
+
+// ConfirmTreeAbsent runs one sync round and returns nil only if no peer
+// it asked named treeId and a sync node compared spaceId in full, or,
+// with no node to reach, every other peer did. SyncHeads alone returns
+// nil also when a comparison or the fetch of the tree failed. A round
+// with nobody to ask, as on a local-only space, confirms.
+func (a *App) ConfirmTreeAbsent(ctx context.Context, spaceId, treeId string) error {
+	h, err := a.GetSpace(ctx, spaceId)
+	if err != nil {
+		return err
+	}
+	return a.confirmTreeAbsent(ctx, h, treeId)
+}
+
+func (a *App) confirmTreeAbsent(ctx context.Context, h SpaceHandle, treeId string) error {
+	coll := newSyncRoundCollector(space.SyncQuorumOne)
+	coll.treeId = treeId
+	if err := h.SyncHeads(withSyncRound(ctx, coll)); err != nil {
+		return err
+	}
+	spaceId := h.Id()
+	nodeIds := a.responsibleNodeIds(spaceId)
+	failed, err := coll.treeAbsent(nodeIds)
+	if err != nil || len(failed) == 0 {
+		return err
+	}
+	// A node that refuses this account's writes and lacks the space
+	// reports nothing to the round.
+	directFailed := slices.ContainsFunc(failed, func(id string) bool { return !slices.Contains(nodeIds, id) })
+	if !directFailed && a.nodes != nil && !a.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+		if _, err = a.nodes.SpaceHeader(ctx, spaceId); errors.Is(err, spacesyncproto.ErrSpaceMissing) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: not compared with %v", space.ErrSyncRoundIncomplete, failed)
 }
 
 // responsibleNodeIds returns the sorted ids of spaceId's sync nodes.

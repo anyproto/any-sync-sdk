@@ -257,8 +257,8 @@ type Space interface {
 	// False on a downloaded space until the index arrives,
 	// on a derived space until an owner's online load seeds it, on a
 	// 1-1 space always, and when the read fails. An owner's device also
-	// seeds a downloaded space whose index one sync round did not bring,
-	// so true does not prove the creator's index is here. The tech space
+	// seeds a downloaded space whose sync peers hold no index, so true
+	// does not prove the creator's index is here. The tech space
 	// always answers true; Service.WaitListSynced tells whether the
 	// account itself has synced.
 	IndexSeeded(ctx context.Context) bool

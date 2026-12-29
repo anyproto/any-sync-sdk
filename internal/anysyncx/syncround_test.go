@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/treesyncer"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -815,4 +817,65 @@ func TestClearParkedTree(t *testing.T) {
 	a.ClearParkedTree("space1", "t")
 	assert.Equal(t, 1, a.ParkedTreeCount("space1"))
 	assert.Contains(t, p.trees, "u")
+}
+
+// A tree is absent once a node compared the space in full without naming
+// it, or, with no node to reach, every other peer did.
+func TestConfirmTreeAbsent(t *testing.T) {
+	const tree = "index"
+	node, lan := []string{"n1"}, []string{"lan1"}
+	names := peerDiff{missing: []string{tree}}
+	other := peerDiff{missing: []string{"other"}}
+	for _, tc := range []struct {
+		name string
+		// nodes are the space's sync nodes, lan its LAN peers.
+		nodes, lan []string
+		// down peers cannot be dialed.
+		down   []string
+		diff   map[string]peerDiff
+		absent bool
+	}{
+		{name: "node compared", nodes: node, absent: true},
+		{name: "node names other trees only", nodes: node, diff: map[string]peerDiff{"n1": other}, absent: true},
+		{name: "node names the tree as missing", nodes: node, diff: map[string]peerDiff{"n1": names}},
+		{name: "node names the tree as changed", nodes: node, diff: map[string]peerDiff{"n1": {existing: []string{tree}}}},
+		{name: "node's diff failed", nodes: node, diff: map[string]peerDiff{"n1": {skip: true}}},
+		{name: "node down, nobody else", nodes: node, down: node},
+		{name: "LAN peer names the tree", nodes: node, lan: lan, diff: map[string]peerDiff{"lan1": names}},
+		{name: "LAN peer's diff failed, node compared", nodes: node, lan: lan, diff: map[string]peerDiff{"lan1": {skip: true}}, absent: true},
+		{name: "LAN peer compared, node's diff failed", nodes: node, lan: lan, diff: map[string]peerDiff{"n1": {skip: true}}},
+		{name: "LAN peer compared, node down", nodes: node, lan: lan, down: node, absent: true},
+		{name: "LAN peer's diff failed, node down", nodes: node, lan: lan, down: node, diff: map[string]peerDiff{"lan1": {skip: true}}},
+		{name: "nobody to ask", absent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reachable := slices.DeleteFunc(slices.Concat(tc.nodes, tc.lan), func(id string) bool { return slices.Contains(tc.down, id) })
+			f := newRoundFixture(t, tc.nodes, reachable...)
+			f.sp.pm.localPeers = &fakeLocalPeers{ids: tc.lan}
+			for id, d := range tc.diff {
+				f.sp.diff[id] = d
+			}
+			err := f.a.confirmTreeAbsent(context.Background(), f.rt, tree)
+			if tc.absent {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+		})
+	}
+
+	// A node that refuses writes and lacks the space reports nothing.
+	t.Run("space missing on refusing nodes", func(t *testing.T) {
+		f := newRoundFixture(t, node, node...)
+		f.sp.diff["n1"] = peerDiff{skip: true}
+		f.a.localOnly = newLocalOnlySpaces()
+		f.a.nodes = stubSpacePullNode{err: spacesyncproto.ErrSpaceMissing}
+		confirm := func() error { return f.a.confirmTreeAbsent(context.Background(), f.rt, tree) }
+		f.a.auth = &fakeAuthClient{writable: true}
+		require.ErrorIs(t, confirm(), space.ErrSyncRoundIncomplete, "a writable node was to take the space")
+		f.a.auth = &fakeAuthClient{writable: false}
+		require.NoError(t, confirm())
+		f.a.nodes = stubSpacePullNode{err: errors.New("unreachable")}
+		require.ErrorIs(t, confirm(), space.ErrSyncRoundIncomplete)
+	})
 }

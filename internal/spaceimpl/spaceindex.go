@@ -120,16 +120,16 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 	// renamed, it just hasn't synced to this device yet. Re-seeding from
 	// THIS device's stale tech-space row would derive the same object id
 	// with a fresh OrderId and win LWW, reverting the real name on every
-	// device (the "rename never converges" flake). So sync first and
-	// re-check; only seed when the object is genuinely absent everywhere
-	// (a legacy pre-spaceIndex space, or an owner that crashed after
-	// CreateSpace but before the initial seed LocalWrite). If the sync
-	// fails we can't prove absence — skip and let the next load retry,
-	// rather than risk the clobber.
-	if err := s.app.SyncHeads(ctx, s.id); err != nil {
+	// device (the "rename never converges" flake). An early seed also
+	// opens IndexSeeded over an empty bundles registry. So sync first and
+	// re-check; only seed when the round proves the object absent (a
+	// derived or legacy pre-spaceIndex space, or an owner that crashed
+	// after CreateSpace but before the initial seed LocalWrite). Without
+	// proof skip: the next load retries.
+	if err := s.app.ConfirmTreeAbsent(ctx, s.id, objectId); err != nil {
 		return
 	}
-	if spaceIndexHasNamespace(ctx, s.store, objectId) {
+	if !s.indexApplied(ctx, objectId) || spaceIndexHasNamespace(ctx, s.store, objectId) {
 		return
 	}
 
@@ -171,6 +171,19 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 			Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: payload}},
 		}},
 	})
+}
+
+// indexApplied reports that no stored change of the spaceIndex waits to
+// be applied. A fetched tree whose replay failed is in no diff.
+func (s *spaceImpl) indexApplied(ctx context.Context, objectId string) bool {
+	if !s.store.HoldsTree(ctx, objectId) {
+		return true
+	}
+	if _, err := s.store.Get(ctx, objectId); err != nil {
+		return false
+	}
+	gap, err := s.store.HasObjectApplyGap(ctx, objectId)
+	return err == nil && !gap
 }
 
 // lazySpaceTypeTag resolves the app-level spaceType to seed into the

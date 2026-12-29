@@ -137,7 +137,7 @@ which both entry points share:
    has its row written while the runtime is held open.
 2. `app.GetSpace` loads the space.
 3. The space's attachment wires the 1-1 keys watcher (`wireOneToOne`) and
-   seeds in the background (`goSeed`).
+   publishes this account's key in the background (`goAfterOpen`).
 4. The peer's name resolves onto the row in the background.
 
 `deriveOneToOneId` computes the id without creating storage;

@@ -35,6 +35,7 @@ SetMetadata(ctx context.Context, req SetMetadataRequest) error
 SpaceIndexObjectId() string
 WaitIndexSynced(ctx context.Context) error
 IndexSeeded(ctx context.Context) bool
+SeedIndex(ctx context.Context) error
 ```
 
 - `SetMetadata` writes the non-nil fields in one multi-field `$set`. A nil
@@ -61,56 +62,39 @@ IndexSeeded(ctx context.Context) bool
   ends or the space is closed, so an offline device with no local index
   keeps waiting.
 - `IndexSeeded` is the first exit as a probe: it reports whether the
-  metadata row is in this device's storage and runs no sync round. True
-  does not prove that the creator's index is here: an owner's device also
-  seeds a space whose sync peers hold no index (§ Seeding).
+  metadata row is in this device's storage and runs no sync round.
+- `SeedIndex` writes the metadata on a space that has none (§ Seeding).
 
 The tech-space handle answers these methods differently
 ([tech-space.md](tech-space.md) § Restricted handle).
 
 ## Seeding
 
-**At create.** `Service.Create` and `Service.CreateChild` derive the
-object and write its type and all four fields, empty strings included, in
-one change. Writing blanks keeps the namespace present, so "seeded with
-blanks" is distinguishable from "never seeded".
+The device that creates a space writes its index. `Service.Create`,
+`Service.CreateChild` and a `Service.Derive` that finds no tech-space row
+derive the object and write its type and all four fields, empty strings
+included, in one change. Writing blanks keeps the namespace present, so
+"seeded with blanks" is distinguishable from "never seeded". No peer is
+asked, so it works offline.
 
-**On load (lazy seed).** Covers owned spaces that have no metadata yet:
-derived spaces, and spaces whose owner crashed between creating the
-space and writing the seed. It runs in the
-background after each `Get` or `Derive` of the space, not on the boot
-load, and only on an owner's device:
+Opening a space writes nothing. A device that holds no index cannot tell
+whether another device has it: that device may be offline, and the sync
+nodes may not hold the space. A second index written there would revert a
+rename on every device and present an empty bundle registry as the real
+one. So `Get`, and a `Derive` that finds a row, leave `IndexSeeded` false
+until the index arrives. On an owner's device the first of them runs one
+head-sync round when the index is missing, because a tree whose fetch
+failed otherwise waits for the periodic round.
 
-1. If the namespace is present locally, stop.
-2. Run a head-sync round; if it fails, stop. Then ask the space's sync
-   nodes and direct peers what they list for the index object. Go on
-   only if no peer lists changes this device lacks, every peer reached
-   answered, and a majority of the nodes did. Two exceptions:
-   - With no node in reach, the answer of a direct peer is enough.
-   - A direct peer may fail to answer when a majority of the nodes holds
-     the space and takes this account's writes.
+**Repair.** A `Create` or `Derive` that stops between the tech-space row
+and the seed leaves a space with no index. `SeedIndex` writes it from this
+device's tech-space row (`spaceType` falls back to the header type on rows
+without one). It does nothing when the metadata is here, and refuses
+everyone but the owner with `space.ErrInsufficientPermissions`. It cannot
+tell a missing index from one that has not arrived, so it runs on a
+person's request, never automatically.
 
-   A node may answer that it does not hold the space. From a direct peer
-   that is a failure: it may store the space unloaded. Without proof
-   repeat this step up to four times over about 4 seconds, then stop; the
-   next `Get` or `Derive` starts over.
-3. If the namespace arrived, or a stored change of the index is not
-   applied, stop.
-4. Seed from this device's tech-space row (`spaceType` falls back to the
-   header type on rows without one).
-
-Step 2 is required. Another device of the same account may already have
-renamed the space or installed bundles. Seeding from this device's stale
-row would produce a newer version on the same derived object and revert
-the name on every device, and `IndexSeeded` would answer true over an
-empty registry. An error-free `SyncHeads` is not enough: it returns nil
-also when a comparison or the fetch of the index failed.
-
-One seed runs per loaded space at a time; a `Get` during it makes it run
-once more.
-
-Non-owners never seed; they wait for the owner's write to sync. A
-one-to-one space has no owner among its participants, so it is never
+A one-to-one space has no owner among its participants, so it is never
 seeded.
 
 ## Mirror to the tech space

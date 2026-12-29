@@ -258,35 +258,3 @@ func TestE2E_SpaceIndexMultiPeerConvergence(t *testing.T) {
 		return false
 	}), "bob's Service.List never reflected the rename")
 }
-
-// TestSpaceIndex_SeededAfterEarlyInstall: an install right after Derive
-// creates the index tree before the device seeded its metadata, so the
-// nodes may list a tree only this device wrote. The seed still lands,
-// with no further Get of the space, and keeps the bundle.
-func TestSpaceIndex_SeededAfterEarlyInstall(t *testing.T) {
-	t.Parallel()
-	yaml, _, err := loadAnySyncNetwork()
-	if err != nil {
-		t.Skipf("no any-sync network config available: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	sdk, err := anysyncsdk.Open(ctx, config.Config{
-		Storage: config.Storage{DataDir: t.TempDir(), Topology: config.StorageShared},
-		Network: config.Network{NodeConfYAML: yaml},
-	}, newFixedSeedProvider(t))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sdk.Close() })
-
-	sp, err := sdk.Spaces().Derive(ctx, space.DeriveRequest{Seed: []byte("early-install/v1"), Name: "Early"})
-	require.NoError(t, err)
-	_, _, err = sp.Bundles().Ensure(ctx, space.EnsureBundleRequest{Id: "early/v1", Name: "Early", XKey: "early", Parts: []space.PartDraft{}})
-	require.NoError(t, err)
-	require.True(t, waitFor(ctx, 20*time.Second, 50*time.Millisecond, func() bool {
-		return sp.IndexSeeded(ctx)
-	}), "the index metadata was never seeded")
-	assert.Equal(t, "Early", sp.Info().Name)
-	b, err := sp.Bundles().Get(ctx, "early/v1")
-	require.NoError(t, err)
-	assert.Len(t, b.Roots, 1)
-}

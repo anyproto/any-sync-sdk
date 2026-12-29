@@ -429,6 +429,10 @@ type Service interface {
 	// the tech space (never returned here) and future derived spaces.
 	// Derived spaces are permanent — Delete refuses them with
 	// ErrIsDerivedSpace (see the sentinel for why).
+	//
+	// With no row for the space in the space list, Derive creates it and
+	// seeds its index, offline too. With a row, the index arrives by sync
+	// (Space.IndexSeeded). On a new device call WaitListSynced first.
 	Derive(ctx context.Context, req DeriveRequest) (Space, error)
 
 	// DeriveId returns the deterministic spaceId for a DeriveRequest

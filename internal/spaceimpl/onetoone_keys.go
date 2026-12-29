@@ -52,15 +52,15 @@ func (s *Service) oneToOnePeerOf(ctx context.Context, spaceId string) string {
 // the space's identityKeys row when the space is a one-to-one and the
 // row is absent or stale. Idempotent: the key is deterministic, so
 // every device of the account writes the same bytes and a present,
-// equal row is left alone. Best-effort — runs from the post-load seed
-// goroutine; a failure is retried by the next load.
+// equal row is left alone. Best-effort — runs from goAfterOpen; a
+// failure is retried by the next load.
 func (s *spaceImpl) publishOneToOneKey(ctx context.Context) {
 	if s.techIndexId != "" || !s.parent.isOneToOne(ctx, s.id) {
 		return
 	}
-	// One publish per space at a time: each Get of the space runs a
-	// seed goroutine, and two of them seeing the row absent would write
-	// two identical changes.
+	// One publish per space at a time: each Get of the space
+	// starts one, and two of them seeing the row absent would write two
+	// identical changes.
 	a := s.parent.attached(s.id)
 	if a == nil || !a.beginPublish() {
 		return

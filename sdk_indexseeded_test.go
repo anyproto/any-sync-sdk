@@ -63,3 +63,76 @@ func TestSDK_IndexSeededOffline(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, downloaded.IndexSeeded(ctx), "nothing of the space's index is here")
 }
+
+// indexHeads returns the heads of the space's index tree, nil when this
+// device has no such tree.
+func indexHeads(t *testing.T, ctx context.Context, sp space.Space) []string {
+	t.Helper()
+	all, err := sp.TreeHeads(ctx)
+	require.NoError(t, err)
+	for _, th := range all {
+		if th.TreeId == sp.SpaceIndexObjectId() {
+			return th.Heads
+		}
+	}
+	return nil
+}
+
+// Derive with no row creates the space: with no node reachable its index
+// is seeded, and a second Derive writes nothing.
+func TestSDK_DeriveSeedsIndexOffline(t *testing.T) {
+	dataDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	sdk, err := Open(ctx, offlineConfig(t, dataDir), wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+
+	req := space.DeriveRequest{Seed: []byte("test/space/derived/v1"), Name: "Derived"}
+	sp, err := sdk.Spaces().Derive(ctx, req)
+	require.NoError(t, err)
+	assert.True(t, sp.IndexSeeded(ctx))
+	info := sp.Info()
+	assert.Equal(t, "Derived", info.Name)
+	assert.True(t, info.Derived)
+
+	before := indexHeads(t, ctx, sp)
+	require.NotEmpty(t, before)
+	again, err := sdk.Spaces().Derive(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, sp.Id(), again.Id())
+	assert.Equal(t, before, indexHeads(t, ctx, again))
+}
+
+// Derive on a row another device wrote seeds nothing, until SeedIndex
+// repairs the space from that row.
+func TestSDK_DeriveOnExistingRowSeedsNothingOffline(t *testing.T) {
+	dataDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	sdk, err := Open(ctx, offlineConfig(t, dataDir), wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+
+	req := space.DeriveRequest{Seed: []byte("test/space/derived/v1"), Name: "Local name"}
+	spaceId, err := sdk.Spaces().DeriveId(ctx, req)
+	require.NoError(t, err)
+	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
+		Id:           spaceId,
+		Type:         space.SpaceTypeAny,
+		SpaceType:    space.SpaceTypeAny,
+		Name:         "Their name",
+		RemoteStatus: techspace.StatusActive,
+		Derived:      true,
+	})
+	require.NoError(t, err)
+
+	sp, err := sdk.Spaces().Derive(ctx, req)
+	require.NoError(t, err)
+	assert.False(t, sp.IndexSeeded(ctx))
+	assert.Empty(t, indexHeads(t, ctx, sp))
+
+	require.NoError(t, sp.SeedIndex(ctx))
+	assert.True(t, sp.IndexSeeded(ctx))
+	assert.Equal(t, "Their name", sp.Info().Name)
+}

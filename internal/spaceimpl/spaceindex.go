@@ -25,15 +25,16 @@ import (
 // pre-flight admits the spaceIndex.* namespace.
 const spaceIndexTypeKey = anytype.TypeId + "." + anytype.FieldType
 
-// seedSpaceIndexOnCreate is the owner-side initial write of the
-// in-space spaceIndex object. Runs once during Service.Create after
-// the space loads. Materialises the spaceIndex tree (deterministic derive)
-// and stamps the four properties from CreateRequest in one multi-
-// field $set. The watcher's apply-time mirror then idempotently
-// overwrites the tech-space row this device just seeded via
-// tsp.Add — that round-trip is cheap (same DB) and keeps the two
-// sides eventually identical.
-func (s *Service) seedSpaceIndexOnCreate(ctx context.Context, store *spaceobjects.Store, spaceId string, req space.CreateRequest, normalizedSpaceType string) error {
+// seedSpaceIndex is the owner-side initial write of the in-space
+// spaceIndex object: Create and Derive run it on the space they made,
+// SeedIndex on demand. Opening a space never does: a missing index does
+// not prove that no device holds one. Materialises the spaceIndex tree
+// (deterministic derive) and stamps the four properties in one multi-
+// field $set; metadata that is already here stays. The watcher's
+// apply-time mirror then idempotently overwrites the tech-space row —
+// that round-trip is cheap (same DB) and keeps the two sides eventually
+// identical.
+func (s *Service) seedSpaceIndex(ctx context.Context, store *spaceobjects.Store, spaceId string, req space.CreateRequest, normalizedSpaceType string) error {
 	// Derive the spaceIndex object — idempotent on the any-sync side
 	// (a second Create with the same seed returns the existing tree).
 	// ChangeType intentionally left empty: the derived root hashes the
@@ -44,6 +45,9 @@ func (s *Service) seedSpaceIndexOnCreate(ctx context.Context, store *spaceobject
 	})
 	if err != nil {
 		return fmt.Errorf("derive spaceIndex tree: %w", err)
+	}
+	if spaceIndexHasNamespace(ctx, store, obj.Id()) {
+		return nil
 	}
 
 	arena := &anyenc.Arena{}
@@ -79,146 +83,34 @@ func (s *Service) seedSpaceIndexOnCreate(ctx context.Context, store *spaceobject
 	return nil
 }
 
-// maybeLazySeedSpaceIndex is the post-load reconciliation that covers
-// pre-existing spaces (created before this code shipped) and any
-// space where the initial owner-side seed never completed (crash
-// after CreateSpace but before LocalWrite). Runs in a background
-// goroutine spawned by Service.Get / Derive / OneToOne.
-//
-// Strictly owner-gated: non-owners do nothing — they wait for the
-// owner's eventual write to propagate via the normal sync path.
-// Writing from a non-owner would be authoritative-looking but
-// stale (the joiner's local tech-space row holds whatever the
-// joiner typed locally, not the truth-of-the-space), so we skip.
-//
-// Best-effort: every step that fails is silently dropped. The
-// background goroutine has no return path, and the next load
-// retries the whole sequence. Logging is deferred — none of the
-// failure modes here are actionable from a single space load.
-func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
-	if !s.localIdentityIsOwner(ctx) {
-		return
+// SeedIndex writes the space's index metadata from this device's
+// tech-space row when the device holds none. Owner only.
+func (s *spaceImpl) SeedIndex(ctx context.Context) error {
+	owner, err := s.localOwnership(ctx)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: SeedIndex: %w", err)
 	}
-
-	objectId, err := spaceIndexTreeId(s.id)
-	if err != nil || objectId == "" {
-		return
+	if !owner {
+		return fmt.Errorf("spaceimpl: SeedIndex: owner only: %w", space.ErrInsufficientPermissions)
 	}
-
-	// Already seeded? The row's spaceIndex namespace exists once
-	// LocalWrite has applied — even with empty strings (seed-with-
-	// blanks is still a seed). We only fill in when the namespace is
-	// entirely missing.
-	if spaceIndexHasNamespace(ctx, s.store, objectId) {
-		return
+	rec, ok, err := s.tsp.Lookup(ctx, s.id)
+	if err != nil {
+		return fmt.Errorf("spaceimpl: SeedIndex: read row: %w", err)
 	}
-
-	// The local copy has no spaceIndex namespace — but that does NOT mean
-	// the object is absent network-wide. A second device of the same
-	// account (every device is an owner) loading a space another device
-	// created races here: the spaceIndex object exists and may already be
-	// renamed, it just hasn't synced to this device yet. Re-seeding from
-	// THIS device's stale tech-space row would derive the same object id
-	// with a fresh OrderId and win LWW, reverting the real name on every
-	// device (the "rename never converges" flake). An early seed also
-	// opens IndexSeeded over an empty bundles registry. So sync first and
-	// only seed when the peers list no such object (a derived or legacy
-	// pre-spaceIndex space, or an owner that crashed after CreateSpace but
-	// before the initial seed LocalWrite). Without proof skip: the next
-	// load retries.
-	if !s.confirmIndexAbsent(ctx, objectId) {
-		return
-	}
-
-	// Pull the tech-space row to source the initial values. This is
-	// the legacy migration path — the tech-space row is what the
-	// owner created with via the pre-spaceIndex code.
-	rec, ok := s.tsp.Get(ctx, s.id)
 	if !ok {
-		return
+		return fmt.Errorf("spaceimpl: SeedIndex: %w %q", space.ErrSpaceUnknown, s.id)
 	}
-
-	obj, err := s.store.Derive(ctx, spaceobjects.DeriveOpts{
-		ChangePayload: []byte(spaceindex.WellKnownDeriveSeed),
-	})
-	// The metadata can arrive until the write below.
-	if err != nil || spaceIndexHasNamespace(ctx, s.store, objectId) {
-		return
+	req := space.CreateRequest{Name: rec.Name, Description: rec.Description, IconCID: rec.IconCID}
+	if err := s.parent.seedSpaceIndex(ctx, s.store, s.id, req, rowSpaceTypeTag(rec)); err != nil {
+		return fmt.Errorf("spaceimpl: SeedIndex: %w", err)
 	}
-	arena := &anyenc.Arena{}
-	payload := arena.NewObject()
-	payload.Set(spaceIndexTypeKey, arena.NewString(spaceindex.TypeId))
-	payload.Set(spaceindex.TypeId+"."+spaceindex.FieldName, arena.NewString(rec.Name))
-	payload.Set(spaceindex.TypeId+"."+spaceindex.FieldDescription, arena.NewString(rec.Description))
-	payload.Set(spaceindex.TypeId+"."+spaceindex.FieldIcon, arena.NewString(rec.IconCID))
-	// spaceIndex.spaceType carries the app-level tag (rec.SpaceType), not
-	// the on-wire header type. Fall back to rec.Type for legacy rows
-	// written before the SpaceType column existed.
-	payload.Set(spaceindex.TypeId+"."+spaceindex.FieldSpaceType, arena.NewString(lazySpaceTypeTag(rec)))
-
-	dataVersion, err := s.store.DataVersion(properties.Dataset)
-	if err != nil {
-		return
-	}
-	_, _ = obj.LocalWrite(ctx, crdt.Change{
-		Dataset:     properties.Dataset,
-		DataVersion: dataVersion,
-		Records: []crdt.RecordChange{{
-			Id:     obj.Id(),
-			Upsert: true,
-			Ops:    []crdt.Op{{Type: crdt.OpSet, Payload: payload}},
-		}},
-	})
+	return nil
 }
 
-// seedRetryDelays are the pauses of one seed between two sync rounds.
-// They stay short: each round puts off the space's next periodic one.
-var seedRetryDelays = []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
-
-// confirmIndexAbsent runs sync rounds until the metadata is here or the
-// peers list no spaceIndex. A round alone proves nothing: SyncHeads
-// returns nil also when a comparison or the fetch of the index failed.
-func (s *spaceImpl) confirmIndexAbsent(ctx context.Context, objectId string) bool {
-	for i := 0; ; i++ {
-		if err := s.app.SyncHeads(ctx, s.id); err != nil || spaceIndexHasNamespace(ctx, s.store, objectId) {
-			return false
-		}
-		err := s.app.ConfirmTreeAbsent(ctx, s.id, objectId)
-		if err == nil {
-			return s.indexApplied(ctx, objectId) && !spaceIndexHasNamespace(ctx, s.store, objectId)
-		}
-		if !errors.Is(err, space.ErrSyncRoundIncomplete) || i >= len(seedRetryDelays) {
-			return false
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(seedRetryDelays[i]):
-		}
-	}
-}
-
-// indexApplied reports that no stored change of the spaceIndex waits to
-// be applied. A fetched tree whose replay failed is in no diff.
-func (s *spaceImpl) indexApplied(ctx context.Context, objectId string) bool {
-	e, err := s.store.TreeEntry(ctx, objectId)
-	if err != nil {
-		return false
-	}
-	if !e.Present {
-		return true
-	}
-	if _, err := s.store.Get(ctx, objectId); err != nil {
-		return false
-	}
-	gap, err := s.store.HasObjectApplyGap(ctx, objectId)
-	return err == nil && !gap
-}
-
-// lazySpaceTypeTag resolves the app-level spaceType to seed into the
+// rowSpaceTypeTag resolves the app-level spaceType to seed into the
 // in-space spaceIndex object. Prefers the SpaceType column; falls back to
 // the header type (Type) for legacy rows written before SpaceType existed.
-func lazySpaceTypeTag(rec techspace.SpaceIndexRecord) string {
+func rowSpaceTypeTag(rec techspace.SpaceIndexRecord) string {
 	if rec.SpaceType != "" {
 		return rec.SpaceType
 	}
@@ -310,8 +202,8 @@ func (s *spaceImpl) SpaceIndexObjectId() string {
 //   - Fast path (offline-capable): the seeded metadata row is already
 //     projected locally — regular spaces get it at Create.
 //   - Converged path: a clean head-sync round with the sync-status
-//     rollup at Synced. Covers spaces that never seed metadata (1-1 /
-//     nameless derived spaces): after a converged round the network's
+//     rollup at Synced. Covers spaces that never seed metadata (such as a
+//     1-1): after a converged round the network's
 //     current index state is local — including "the index tree exists
 //     nowhere yet", a valid converged answer (callers then read an
 //     empty registry), NOT a wait-forever.

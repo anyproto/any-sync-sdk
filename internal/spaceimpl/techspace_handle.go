@@ -245,6 +245,9 @@ func (t *techSpace) WaitIndexSynced(ctx context.Context) error { return t.parent
 // here. Whether the account has synced is WaitListSynced's answer.
 func (t *techSpace) IndexSeeded(context.Context) bool { return true }
 
+// SeedIndex has nothing to write: see IndexSeeded.
+func (t *techSpace) SeedIndex(context.Context) error { return nil }
+
 func (t *techSpace) SyncHeads(ctx context.Context) error { return t.inner.SyncHeads(ctx) }
 func (t *techSpace) TreeHeads(ctx context.Context) ([]space.TreeHeads, error) {
 	return t.inner.TreeHeads(ctx)

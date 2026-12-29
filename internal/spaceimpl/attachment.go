@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace"
@@ -54,14 +55,13 @@ type spaceAttachment struct {
 	accountMirror *accountMirror
 	members       *memberWatcher
 	oneToOneKeys  *oneToOneKeysWatcher
-	// seeding is the slot of the spaceIndex seed in flight, seedAgain
-	// a seed asked for meanwhile.
-	seeding, seedAgain bool
 	// publishing is the slot of the identity-key publish in flight.
 	publishing bool
 	closed     bool
-	// seeds counts the background writes started for this runtime.
-	seeds sync.WaitGroup
+	// background counts the goAfterOpen runs of this runtime.
+	background sync.WaitGroup
+	// indexRound is set once fetchMissingIndex ran.
+	indexRound atomic.Bool
 }
 
 // buildStore constructs the Store and installs its gates and hooks.
@@ -270,48 +270,34 @@ func (a *spaceAttachment) kickAclMirror() {
 	}
 }
 
-// goSeed runs the lazy seed of the spaceIndex and the identity-key
-// publish in the background, under the runtime's lifetime. Only the
-// owner can write the initial spaceIndex properties; others skip.
-func (a *spaceAttachment) goSeed() {
+// goAfterOpen runs the work that follows an open of the space in the
+// background, under the runtime's lifetime: the fetch of a missing index
+// and the identity-key publish of a 1-1.
+func (a *spaceAttachment) goAfterOpen() {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
 		return
 	}
-	a.seeds.Add(1)
+	a.background.Add(1)
 	a.mu.Unlock()
 	go func() {
-		defer a.seeds.Done()
-		for run := a.beginSeed(); run; run = a.endSeed() {
-			a.sp.maybeLazySeedSpaceIndex(a.ctx)
-		}
+		defer a.background.Done()
+		a.fetchMissingIndex()
 		a.sp.publishOneToOneKey(a.ctx)
 	}()
 }
 
-// beginSeed claims the spaceIndex seed slot. While a seed is in flight
-// it returns false and asks that one to run again: each Get starts a
-// seed, and each seed runs sync rounds.
-func (a *spaceAttachment) beginSeed() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.seedAgain = a.seeding
-	if a.seeding {
-		return false
+// fetchMissingIndex runs one head-sync round when an owner's device
+// holds no index, once per loaded space. A tree whose first fetch failed
+// otherwise waits for the periodic round. It writes nothing.
+func (a *spaceAttachment) fetchMissingIndex() {
+	if !a.indexRound.CompareAndSwap(false, true) {
+		return
 	}
-	a.seeding = true
-	return true
-}
-
-// endSeed frees the slot, or keeps it and returns true when a seed was
-// asked for meanwhile.
-func (a *spaceAttachment) endSeed() (again bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	again, a.seedAgain = a.seedAgain, false
-	a.seeding = again
-	return again
+	if a.sp.localIdentityIsOwner(a.ctx) && !a.sp.IndexSeeded(a.ctx) {
+		_ = a.sp.SyncHeads(a.ctx)
+	}
 }
 
 // beginPublish claims the identity-key publish slot; false when a
@@ -346,7 +332,7 @@ func (a *spaceAttachment) Close(drained bool) error {
 	for _, w := range slices.Backward(watchers) {
 		w.stop()
 	}
-	a.seeds.Wait()
+	a.background.Wait()
 	err := a.store.Close()
 	if drained {
 		a.s.saveWatermark(a)

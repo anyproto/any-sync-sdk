@@ -923,7 +923,7 @@ func TestLifecycle_KeptHandleWaitIndexSyncedAfterEvict(t *testing.T) {
 	e := newLifecycleEnv(t, "kept-wait-index")
 	id := e.addSpace(t, techspace.SpaceIndexRecord{})
 	sp, a := e.load(t, id)
-	require.NoError(t, e.s.seedSpaceIndexOnCreate(e.ctx, a.store, id, space.CreateRequest{Name: "Kept"}, space.SpaceTypeAny))
+	require.NoError(t, e.s.seedSpaceIndex(e.ctx, a.store, id, space.CreateRequest{Name: "Kept"}, space.SpaceTypeAny))
 	require.NoError(t, sp.WaitIndexSynced(e.ctx), "the live handle")
 	require.NoError(t, e.s.Evict(e.ctx, id))
 

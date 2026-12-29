@@ -1174,7 +1174,7 @@ func (s *Store) validateCollectionParent(ctx context.Context, selfId, parentId s
 }
 
 // deriveSpaceIndexId is the space's derived spaceIndex object id, a
-// pure function of the space id: the root seedSpaceIndexOnCreate
+// pure function of the space id: the root seedSpaceIndex
 // derives. Empty when the derivation fails.
 func (s *Store) deriveSpaceIndexId() string {
 	id, err := s.DeriveId(context.Background(), DeriveOpts{ChangePayload: []byte(spaceindex.WellKnownDeriveSeed)})

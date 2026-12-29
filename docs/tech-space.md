@@ -63,7 +63,7 @@ Supported:
 - `Info()` (synthetic: owner-only, derived, `any.techspace`),
   `SyncStatus`, `Debug`, `SyncHeads`, `TreeHeads`, `WaitIndexSynced`
   (same as `WaitListSynced`), `IndexSeeded` (always true: `Open` derives
-  the tech index object).
+  the tech index object), `SeedIndex` (does nothing).
 
 Everything else returns `space.ErrUnsupported`: `Objects().Create` /
 `Derive`, `Types().Create` / `Delete`, `Collections().Create` /

@@ -741,8 +741,8 @@ type DeriveRequest struct {
 	// Name is the initial display name, written on FIRST
 	// materialization only (a pre-existing row keeps its metadata) and
 	// NOT hashed into the derivation — the id is stable regardless.
-	// Propagates into the in-space spaceIndex via the owner-side lazy
-	// seed; rename later with Space.SetMetadata.
+	// Written to the in-space spaceIndex by the Derive that creates the
+	// space; rename later with Space.SetMetadata.
 	Name string
 }
 

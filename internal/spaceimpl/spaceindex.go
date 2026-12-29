@@ -1,6 +1,7 @@
 package spaceimpl
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,7 +15,6 @@ import (
 	"github.com/anyproto/any-sync-sdk/internal/crdt"
 	"github.com/anyproto/any-sync-sdk/internal/properties"
 	"github.com/anyproto/any-sync-sdk/internal/spaceobjects"
-	"github.com/anyproto/any-sync-sdk/internal/techspace"
 	anytype "github.com/anyproto/any-sync-sdk/internal/types/any"
 	"github.com/anyproto/any-sync-sdk/internal/types/spaceindex"
 	"github.com/anyproto/any-sync-sdk/space"
@@ -34,7 +34,9 @@ const spaceIndexTypeKey = anytype.TypeId + "." + anytype.FieldType
 // apply-time mirror then idempotently overwrites the tech-space row —
 // that round-trip is cheap (same DB) and keeps the two sides eventually
 // identical.
-func (s *Service) seedSpaceIndex(ctx context.Context, store *spaceobjects.Store, spaceId string, req space.CreateRequest, normalizedSpaceType string) error {
+func (s *Service) seedSpaceIndex(ctx context.Context, store *spaceobjects.Store, req space.CreateRequest, normalizedSpaceType string) error {
+	s.seedMu.Lock()
+	defer s.seedMu.Unlock()
 	// Derive the spaceIndex object — idempotent on the any-sync side
 	// (a second Create with the same seed returns the existing tree).
 	// ChangeType intentionally left empty: the derived root hashes the
@@ -46,7 +48,11 @@ func (s *Service) seedSpaceIndex(ctx context.Context, store *spaceobjects.Store,
 	if err != nil {
 		return fmt.Errorf("derive spaceIndex tree: %w", err)
 	}
-	if spaceIndexHasNamespace(ctx, store, obj.Id()) {
+	seeded, err := spaceIndexSeeded(ctx, store, obj.Id())
+	if err != nil {
+		return fmt.Errorf("read spaceIndex row: %w", err)
+	}
+	if seeded {
 		return nil
 	}
 
@@ -86,6 +92,13 @@ func (s *Service) seedSpaceIndex(ctx context.Context, store *spaceobjects.Store,
 // SeedIndex writes the space's index metadata from this device's
 // tech-space row when the device holds none. Owner only.
 func (s *spaceImpl) SeedIndex(ctx context.Context) error {
+	// A handle kept across an evict must not load the space again.
+	if s.store.Closed() {
+		return fmt.Errorf("spaceimpl: SeedIndex %s: %w", s.id, spaceobjects.ErrStoreClosed)
+	}
+	if err := s.store.CheckWrite(); err != nil {
+		return fmt.Errorf("spaceimpl: SeedIndex: %w", err)
+	}
 	owner, err := s.localOwnership(ctx)
 	if err != nil {
 		return fmt.Errorf("spaceimpl: SeedIndex: %w", err)
@@ -100,21 +113,16 @@ func (s *spaceImpl) SeedIndex(ctx context.Context) error {
 	if !ok {
 		return fmt.Errorf("spaceimpl: SeedIndex: %w %q", space.ErrSpaceUnknown, s.id)
 	}
-	req := space.CreateRequest{Name: rec.Name, Description: rec.Description, IconCID: rec.IconCID}
-	if err := s.parent.seedSpaceIndex(ctx, s.store, s.id, req, rowSpaceTypeTag(rec)); err != nil {
+	if rec.IsDeleted() {
+		return fmt.Errorf("spaceimpl: SeedIndex: space %q: %w", s.id, space.ErrSpaceDeleted)
+	}
+	// The info resolves the type of a row without one from the header.
+	info := s.parent.recordToInfo(ctx, rec)
+	req := space.CreateRequest{Name: info.Name, Description: info.Description, IconCID: info.IconCID}
+	if err := s.parent.seedSpaceIndex(ctx, s.store, req, cmp.Or(info.SpaceType, info.Type)); err != nil {
 		return fmt.Errorf("spaceimpl: SeedIndex: %w", err)
 	}
 	return nil
-}
-
-// rowSpaceTypeTag resolves the app-level spaceType to seed into the
-// in-space spaceIndex object. Prefers the SpaceType column; falls back to
-// the header type (Type) for legacy rows written before SpaceType existed.
-func rowSpaceTypeTag(rec techspace.SpaceIndexRecord) string {
-	if rec.SpaceType != "" {
-		return rec.SpaceType
-	}
-	return rec.Type
 }
 
 // SetMetadata writes the spaceIndex object's properties for the
@@ -200,7 +208,7 @@ func (s *spaceImpl) SpaceIndexObjectId() string {
 // trustworthy, via either exit:
 //
 //   - Fast path (offline-capable): the seeded metadata row is already
-//     projected locally — regular spaces get it at Create.
+//     projected locally — regular spaces get it at Create or Derive.
 //   - Converged path: a clean head-sync round with the sync-status
 //     rollup at Synced. Covers spaces that never seed metadata (such as a
 //     1-1): after a converged round the network's
@@ -292,24 +300,31 @@ func (s *spaceImpl) IndexSeeded(ctx context.Context) bool {
 // collection holds a row at spaceIndexObjectId carrying a
 // `record.spaceIndex` namespace (i.e. at least one prior LocalWrite
 // has applied — empty fields still count). Absent row / tombstone /
-// no namespace returns false.
+// no namespace / a failed read returns false.
 func spaceIndexHasNamespace(ctx context.Context, store *spaceobjects.Store, spaceIndexObjectId string) bool {
+	seeded, err := spaceIndexSeeded(ctx, store, spaceIndexObjectId)
+	return err == nil && seeded
+}
+
+// spaceIndexSeeded is spaceIndexHasNamespace for a caller that must not
+// take a failed read for an absent row.
+func spaceIndexSeeded(ctx context.Context, store *spaceobjects.Store, spaceIndexObjectId string) (bool, error) {
 	coll, err := store.SharedObjects(ctx)
 	if err != nil {
-		return false
+		return false, err
 	}
 	doc, err := coll.FindId(ctx, spaceIndexObjectId)
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return false, nil
+	}
 	if err != nil {
-		if errors.Is(err, anystore.ErrDocNotFound) {
-			return false
-		}
-		return false
+		return false, err
 	}
 	v := doc.Value()
 	if v == nil || v.Get(crdt.DeletedAtField) != nil {
-		return false
+		return false, nil
 	}
-	return v.Get(spaceindex.TypeId) != nil
+	return v.Get(spaceindex.TypeId) != nil, nil
 }
 
 // localIdentityIsOwner reports whether the local account holds the

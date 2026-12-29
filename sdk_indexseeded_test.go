@@ -3,6 +3,7 @@ package anysyncsdk
 import (
 	"bytes"
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -43,6 +44,7 @@ func TestSDK_IndexSeededOffline(t *testing.T) {
 	tech, err := sdk.Spaces().Get(ctx, sdk.TechSpaceId())
 	require.NoError(t, err)
 	assert.True(t, tech.IndexSeeded(ctx))
+	assert.NoError(t, tech.SeedIndex(ctx), "nothing to repair")
 
 	// A derived space as another device of the account left it: a row,
 	// and storage this device builds from the seed.
@@ -70,12 +72,12 @@ func indexHeads(t *testing.T, ctx context.Context, sp space.Space) []string {
 	t.Helper()
 	all, err := sp.TreeHeads(ctx)
 	require.NoError(t, err)
-	for _, th := range all {
-		if th.TreeId == sp.SpaceIndexObjectId() {
-			return th.Heads
-		}
+	indexId := sp.SpaceIndexObjectId()
+	i := slices.IndexFunc(all, func(th space.TreeHeads) bool { return th.TreeId == indexId })
+	if i < 0 {
+		return nil
 	}
-	return nil
+	return all[i].Heads
 }
 
 // Derive with no row creates the space: with no node reachable its index
@@ -105,7 +107,8 @@ func TestSDK_DeriveSeedsIndexOffline(t *testing.T) {
 }
 
 // Derive on a row another device wrote seeds nothing, until SeedIndex
-// repairs the space from that row.
+// repairs the space from that row, and from the header for a row without
+// a type.
 func TestSDK_DeriveOnExistingRowSeedsNothingOffline(t *testing.T) {
 	dataDir := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -114,13 +117,11 @@ func TestSDK_DeriveOnExistingRowSeedsNothingOffline(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = sdk.Close() }()
 
-	req := space.DeriveRequest{Seed: []byte("test/space/derived/v1"), Name: "Local name"}
+	req := space.DeriveRequest{Seed: []byte("test/space/derived/v1"), SpaceType: "test.agent", Name: "Local name"}
 	spaceId, err := sdk.Spaces().DeriveId(ctx, req)
 	require.NoError(t, err)
 	_, err = sdk.tsp.Add(ctx, techspace.SpaceIndexRecord{
 		Id:           spaceId,
-		Type:         space.SpaceTypeAny,
-		SpaceType:    space.SpaceTypeAny,
 		Name:         "Their name",
 		RemoteStatus: techspace.StatusActive,
 		Derived:      true,
@@ -134,5 +135,8 @@ func TestSDK_DeriveOnExistingRowSeedsNothingOffline(t *testing.T) {
 
 	require.NoError(t, sp.SeedIndex(ctx))
 	assert.True(t, sp.IndexSeeded(ctx))
-	assert.Equal(t, "Their name", sp.Info().Name)
+	rec, err := sp.Properties().Get(ctx, sp.SpaceIndexObjectId())
+	require.NoError(t, err)
+	assert.Equal(t, "Their name", rec.GetString("spaceIndex", "name"))
+	assert.Equal(t, "test.agent", rec.GetString("spaceIndex", "spaceType"))
 }

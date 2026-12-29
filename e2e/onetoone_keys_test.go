@@ -278,14 +278,14 @@ func TestE2E_OneToOne_KeyPublishIsIdempotent(t *testing.T) {
 	assert.Len(t, changesBefore, 2, "one identityKeys change per participant")
 
 	// Same device, same data dir, same account+device seeds: close and
-	// reopen, then load the 1-1 again (which re-runs the seed pass).
+	// reopen, then load the 1-1 again (which re-runs the key publish).
 	p.closeAlice()
 	p.alice = openSDKAt(t, ctx, yaml, p.aliceDir, p.aliceProv, "alice-reopened")
 	reopened, err := p.alice.Spaces().Get(ctx, p.spaceId)
 	require.NoError(t, err, "alice: reload the 1-1 after reopen")
 	p.aliceSp = reopened
 
-	// Give the post-load seed pass time to run (and to misbehave).
+	// Give the post-load publish time to run (and to misbehave).
 	time.Sleep(10 * time.Second)
 
 	after := identityKeyRows(ctx, p.aliceSp)

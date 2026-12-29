@@ -59,7 +59,7 @@ materializes storage and syncs the space; it cannot gate membership.
 ┌─────────────────────────────────────────────────────────────┐
 │  Layer 1 — 1-1 primitive  (REQUIRED, zero server deps)       │
 │  derive → local state machine (pending/active/declined)      │
-│  → materialize + sync + seed (accept) / marker (decline)     │
+│  → materialize + sync (accept) / marker (decline)            │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -266,8 +266,8 @@ channel: its read key is held by exactly the two participants.
   inbox body use. The handler admits a row only from a change whose signer
   is the row id, refuses a change without a creator, and refuses deletes (a
   tombstone would ban that participant's key for good).
-- **Publish** (`spaceImpl.publishOneToOneKey`, from the post-load seed
-  goroutine, so on `OneToOne`, `AcceptOneToOne` and every later
+- **Publish** (`spaceImpl.publishOneToOneKey`, from the post-load
+  background goroutine, so on `OneToOne`, `AcceptOneToOne` and every later
   `Spaces().Get`; the boot eager-loader does not run it): for a 1-1 whose
   own row is absent or differs, upsert it, one publish per space at a time.
   The key is a pure function of the account key, so every device of the

@@ -209,7 +209,7 @@ type Space interface {
 	// clobbering the others.
 	//
 	// SpaceType is intentionally not settable — it's pinned by the
-	// initial Create write on the spaceIndex object.
+	// initial write of the spaceIndex object.
 	//
 	// v1 has no caller-side permission gate; non-writers are rejected
 	// downstream by the ACL at apply time on peers.

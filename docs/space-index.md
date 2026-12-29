@@ -87,9 +87,10 @@ head-sync round when the index is missing, because a tree whose fetch
 failed otherwise waits for the periodic round.
 
 **Repair.** A `Create` or `Derive` that stops between the tech-space row
-and the seed leaves a space with no index. `SeedIndex` writes it from this
-device's tech-space row (`spaceType` falls back to the header type on rows
-without one). It does nothing when the metadata is here, and refuses
+and the seed leaves a space with no index. A repeated `Derive` in the same
+process writes it; otherwise `SeedIndex` does, from this device's
+tech-space row (`spaceType` falls back to the header type on rows without
+one). It does nothing when the metadata is here, and refuses
 everyone but the owner with `space.ErrInsufficientPermissions`. It cannot
 tell a missing index from one that has not arrived, so it runs on a
 person's request, never automatically.

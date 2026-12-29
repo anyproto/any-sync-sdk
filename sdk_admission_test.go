@@ -790,6 +790,7 @@ func TestSDK_Admission_SpaceHusk(t *testing.T) {
 		require.True(t, sdk.app.SpaceExists(id))
 		sp, err := sdk.Spaces().Derive(quick(), req)
 		require.NoError(t, err)
+		assert.True(t, sp.IndexSeeded(ctx), "the rebuilt space is still a creation")
 		wmWrite(t, ctx, sp, 1)
 		rec, ok := sdk.tsp.Get(ctx, id)
 		require.True(t, ok)

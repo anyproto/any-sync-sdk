@@ -58,10 +58,10 @@ type spaceAttachment struct {
 	// publishing is the slot of the identity-key publish in flight.
 	publishing bool
 	closed     bool
-	// background counts the goAfterOpen runs of this runtime.
-	background sync.WaitGroup
 	// indexRound is set once fetchMissingIndex ran.
 	indexRound atomic.Bool
+	// background counts the goAfterOpen runs of this runtime.
+	background sync.WaitGroup
 }
 
 // buildStore constructs the Store and installs its gates and hooks.

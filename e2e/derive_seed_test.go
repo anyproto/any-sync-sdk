@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"slices"
 	"testing"
 	"time"
 
@@ -59,11 +60,12 @@ func TestE2E_DeriveCreatesHereDownloadsThere(t *testing.T) {
 		if isNoNetworkErr(err) {
 			t.Skipf("network unreachable on derive: %v", err)
 		}
-		t.Fatalf("device A: Derive: %v", err)
+		require.NoError(t, err, "device A: Derive")
 	}
 	require.True(t, spA.IndexSeeded(ctx), "device A: the creating device has the index at once")
 	indexId := spA.SpaceIndexObjectId()
-	seededLen := treeLen(t, ctx, spA, indexId)
+	seeded := treeHeadsOf(t, ctx, spA, indexId)
+	require.NotEmpty(t, seeded)
 
 	// A's row and space reach a node before B logs in.
 	require.True(t, waitFor(ctx, 90*time.Second, 500*time.Millisecond, func() bool {
@@ -97,11 +99,21 @@ func TestE2E_DeriveCreatesHereDownloadsThere(t *testing.T) {
 		return spB.IndexSeeded(ctx)
 	}), "device B: the index never arrived")
 
-	assert.Equal(t, "From A", spB.Info().Name, "device B keeps the creator's name")
-	assert.Equal(t, seededLen, treeLen(t, ctx, spB, indexId), "device B writes no seed of its own")
+	assert.Equal(t, seeded, treeHeadsOf(t, ctx, spB, indexId), "device B holds the creator's change alone")
+	rec, err := spB.Properties().Get(ctx, indexId)
+	require.NoError(t, err)
+	assert.Equal(t, "From A", rec.GetString("spaceIndex", "name"))
+}
 
-	// B's request name never reaches A.
-	_ = spA.SyncHeads(ctx)
-	assert.Equal(t, "From A", spA.Info().Name)
-	assert.Equal(t, seededLen, treeLen(t, ctx, spA, indexId))
+// treeHeadsOf returns the heads of treeId in sp, nil when sp has no such
+// tree.
+func treeHeadsOf(t *testing.T, ctx context.Context, sp space.Space, treeId string) []string {
+	t.Helper()
+	all, err := sp.TreeHeads(ctx)
+	require.NoError(t, err)
+	i := slices.IndexFunc(all, func(th space.TreeHeads) bool { return th.TreeId == treeId })
+	if i < 0 {
+		return nil
+	}
+	return all[i].Heads
 }

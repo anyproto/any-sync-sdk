@@ -84,10 +84,11 @@ load, and only on an owner's device:
 1. If the namespace is present locally, stop.
 2. Run a head-sync round. Go on only if no peer it reached named the
    index and every one compared the space in full. A node that takes this
-   account's writes is enough alone, and so are the space's nodes when
-   all answer that they do not hold the space. Otherwise repeat the round
-   up to four times over about 4 seconds, then stop; with no peer to
-   reach, stop at once. The next `Get` or `Derive` starts over.
+   account's writes is enough alone. A node that answers that it does not
+   hold the space counts as one that compared; a direct peer that refuses
+   the space does not, as it may store it unloaded. Otherwise repeat the
+   round up to four times over about 4 seconds, then stop; with no peer
+   to reach, stop at once. The next `Get` or `Derive` starts over.
 3. If the namespace arrived, or a stored change of the index is not
    applied, stop.
 4. Seed from this device's tech-space row (`spaceType` falls back to the

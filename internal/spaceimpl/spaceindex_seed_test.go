@@ -159,6 +159,21 @@ func TestLazySeed_RetriesAnUnprovenRound(t *testing.T) {
 	assert.True(t, sp.IndexSeeded(e.ctx))
 }
 
+// A node that lacks the space and is not given it, as for an account over
+// its space limit, proves that the network holds no index.
+func TestLazySeed_NodeLacksTheSpace(t *testing.T) {
+	setSeedRetries(t)
+	e := newLifecycleEnv(t, "seed-space-missing")
+	id := e.ownedSpace(t, "Refused")
+	node := &indexNode{spaceId: id}
+	node.set(spacesyncproto.ErrSpaceMissing)
+	node.join(t, e)
+
+	sp, a := e.load(t, id)
+	a.seeds.Wait()
+	assert.True(t, sp.IndexSeeded(e.ctx))
+}
+
 // One seed runs per loaded space at a time.
 func TestLazySeed_OneAtATime(t *testing.T) {
 	e := newLifecycleEnv(t, "seed-slot")

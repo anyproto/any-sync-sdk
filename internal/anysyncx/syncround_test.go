@@ -864,19 +864,21 @@ func TestConfirmTreeAbsent(t *testing.T) {
 		})
 	}
 
-	// A node that lacks the space and is not given it reports nothing.
-	t.Run("space missing on every node", func(t *testing.T) {
-		f := newRoundFixture(t, node, node...)
-		f.sp.diff["n1"] = peerDiff{skip: true}
-		f.a.localOnly = newLocalOnlySpaces()
-		for _, writable := range []bool{true, false} {
+	// A node that lacks the space and is not given it reports nothing; a
+	// direct peer that refuses the space may store it.
+	t.Run("space missing", func(t *testing.T) {
+		confirm := func(lacking string, writable bool) error {
+			f := newRoundFixture(t, node)
+			f.sp.pm.pool = &fakePool{peers: map[string]peer.Peer{lacking: fakePeer{id: lacking, rpcErr: spacesyncproto.ErrSpaceMissing}}}
+			f.sp.pm.localPeers = &fakeLocalPeers{ids: slices.DeleteFunc([]string{lacking}, func(id string) bool { return id == "n1" })}
+			f.sp.diff[lacking] = peerDiff{skip: true}
+			f.a.localOnly = newLocalOnlySpaces()
 			f.a.auth = &fakeAuthClient{writable: writable}
-			f.a.nodes = stubSpacePullNode{err: spacesyncproto.ErrSpaceMissing}
-			require.NoError(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree), "writable %v", writable)
-			f.a.nodes = stubSpacePullNode{err: errors.New("unreachable")}
-			require.ErrorIs(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree), space.ErrSyncRoundIncomplete, "writable %v", writable)
-			f.a.nodes = stubSpacePullNode{}
-			require.ErrorIs(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree), space.ErrSyncRoundIncomplete, "a node has the space, writable %v", writable)
+			return f.a.confirmTreeAbsent(context.Background(), f.rt, tree)
+		}
+		for _, writable := range []bool{true, false} {
+			require.NoError(t, confirm("n1", writable), "node, writable %v", writable)
+			require.ErrorIs(t, confirm("lan1", writable), space.ErrSyncRoundIncomplete, "LAN peer, writable %v", writable)
 		}
 	})
 
@@ -886,7 +888,6 @@ func TestConfirmTreeAbsent(t *testing.T) {
 		f.sp.pm.localPeers = &fakeLocalPeers{ids: lan}
 		f.sp.diff["lan1"] = peerDiff{skip: true}
 		f.a.localOnly = newLocalOnlySpaces()
-		f.a.nodes = stubSpacePullNode{err: spacesyncproto.ErrSpaceMissing}
 		f.a.auth = &fakeAuthClient{writable: false}
 		require.ErrorIs(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree), space.ErrSyncRoundIncomplete)
 		f.sp.diff["lan1"] = peerDiff{}

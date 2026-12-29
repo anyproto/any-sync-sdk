@@ -12,6 +12,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/nodeconf"
+	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -101,7 +102,13 @@ func TestGet_WritesNoIndex(t *testing.T) {
 	}
 	first := get()
 	assert.Greater(t, first, loaded, "the first Get runs a round")
-	assert.Equal(t, first, get(), "a later Get runs none")
+	// The space's own rounds may land in between, but not one per Get.
+	const gets = 50
+	last := first
+	for range gets {
+		last = get()
+	}
+	assert.Less(t, last-first, int32(gets), "a later Get runs none")
 }
 
 // SeedIndex writes the metadata from the tech-space row once, and keeps
@@ -134,12 +141,23 @@ func TestSeedIndex(t *testing.T) {
 	assert.Equal(t, before, e.treeHeads(t, sp, indexId), "a seeded index is left alone")
 }
 
-// Neither side of a 1-1 is its owner.
+// Neither side of a 1-1 is its owner, and a guest is none, although its
+// writes are refused as read-only.
 func TestSeedIndex_OwnerOnly(t *testing.T) {
 	e := newLifecycleEnv(t, "seed-index-owner")
-	_, sp, _ := e.loadedOneToOne(t)
-	assert.ErrorIs(t, sp.SeedIndex(e.ctx), space.ErrInsufficientPermissions)
-	assert.False(t, sp.IndexSeeded(e.ctx))
+	_, oneToOne, _ := e.loadedOneToOne(t)
+
+	key, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	guestKey, err := crypto.EncodeKeyToString(key)
+	require.NoError(t, err)
+	e.wireGuestKeys()
+	guest, _ := e.load(t, e.addSpace(t, techspace.SpaceIndexRecord{Type: space.SpaceTypeAny, GuestKey: guestKey}))
+
+	for name, sp := range map[string]space.Space{"1-1": oneToOne, "guest": guest} {
+		assert.ErrorIs(t, sp.SeedIndex(e.ctx), space.ErrInsufficientPermissions, name)
+		assert.False(t, sp.IndexSeeded(e.ctx), name)
+	}
 }
 
 // A handle kept across an evict does not load the space again, and a

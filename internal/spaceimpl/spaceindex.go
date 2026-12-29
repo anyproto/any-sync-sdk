@@ -96,9 +96,6 @@ func (s *spaceImpl) SeedIndex(ctx context.Context) error {
 	if s.store.Closed() {
 		return fmt.Errorf("spaceimpl: SeedIndex %s: %w", s.id, spaceobjects.ErrStoreClosed)
 	}
-	if err := s.store.CheckWrite(); err != nil {
-		return fmt.Errorf("spaceimpl: SeedIndex: %w", err)
-	}
 	owner, err := s.localOwnership(ctx)
 	if err != nil {
 		return fmt.Errorf("spaceimpl: SeedIndex: %w", err)
@@ -115,6 +112,10 @@ func (s *spaceImpl) SeedIndex(ctx context.Context) error {
 	}
 	if rec.IsDeleted() {
 		return fmt.Errorf("spaceimpl: SeedIndex: space %q: %w", s.id, space.ErrSpaceDeleted)
+	}
+	// Before the seed creates the tree.
+	if err := s.store.CheckWrite(); err != nil {
+		return fmt.Errorf("spaceimpl: SeedIndex: %w", err)
 	}
 	// The info resolves the type of a row without one from the header.
 	info := s.parent.recordToInfo(ctx, rec)

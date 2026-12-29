@@ -19,8 +19,9 @@ import (
 // devices, and the parent's side, as a pending rotation; a new device of
 // the child's Admin loads the child and rotates by itself, and the
 // pending state ends.
-// The removed member reads what was written before the rotation and
-// nothing after it. A parent Admin removes the same way, and a device
+// The removed member loses the child: its row reads deleted and Get
+// refuses it. Notes written while the rotation is pending reach the
+// members who stay. A parent Admin removes the same way, and a device
 // of the child's Owner, started again, rotates with no call on it. A
 // parent Writer and an outsider are refused.
 func childSpacesRemovalFromTheParent(t *testing.T, net *childNet) {
@@ -95,11 +96,15 @@ func childSpacesRemovalFromTheParent(t *testing.T, net *childNet) {
 			return !activeAs(m, m1.id(), space.PermissionWriter)
 		}})
 		handle{m2.name, m2Child}.waitRotationPending(t, ctx, true)
-		handle{m1.name, m1Child}.waitRotationPending(t, ctx, true)
 		owner.waitChildRotationPending(t, ctx, child.Id(), true)
+		m1.waitRow(t, ctx, child.Id(), rowIs{"the removed member loses the child", func(si space.SpaceInfo) bool {
+			return si.Status == space.StatusDeleted
+		}})
+		_, err := m1.spaces().Get(ctx, child.Id())
+		assert.ErrorIs(t, err, space.ErrSpaceDeleted, "Get of the child by the removed member")
 
 		x1 := writeNote(t, ctx, m2Child, "after the removal, before the rotation")
-		handle{m1.name + " (removed)", m1Child}.waitNote(t, ctx, written{x1, "after the removal, before the rotation"})
+		handle{m3.name, m3Child}.waitNote(t, ctx, written{x1, "after the removal, before the rotation"})
 
 		// A new device of the child's Admin loads the child and rotates.
 		cadminB := net.device(t, ctx, cadmin, "child's admin, second device")
@@ -111,7 +116,6 @@ func childSpacesRemovalFromTheParent(t *testing.T, net *childNet) {
 		x2 := writeNote(t, ctx, m2Child, "after the first rotation")
 		handle{cadminB.name, cadminChild}.waitNote(t, ctx, written{x2, "after the first rotation"})
 		handle{m1.name + " (removed)", m1Child}.neverNote(t, ctx, written{x2, "after the first rotation"}, 15*time.Second)
-		assert.True(t, readsNote(ctx, m1Child, x0, "before the removals"), "the removed member keeps what it read")
 		cadminB.stop()
 	})
 

@@ -82,11 +82,12 @@ background after each `Get` or `Derive` of the space, not on the boot
 load, and only on an owner's device:
 
 1. If the namespace is present locally, stop.
-2. Run a head-sync round. Go on only if no peer it asked named the index
-   and a sync node compared the space in full, or, with no node to reach,
-   every other peer did. A node that refuses this account's writes counts
-   when every responsible node answers that it does not hold the space.
-   Otherwise stop; the next `Get` or `Derive` retries.
+2. Run a head-sync round. Go on only if no peer it reached named the
+   index and every one compared the space in full. A node that takes this
+   account's writes is enough alone. Nodes that refuse them also count
+   when all answer that they do not hold the space. Otherwise repeat the
+   round up to four times within 15 seconds, then stop; the next `Get`
+   or `Derive` starts over.
 3. If the namespace arrived, or a stored change of the index is not
    applied, stop.
 4. Seed from this device's tech-space row (`spaceType` falls back to the

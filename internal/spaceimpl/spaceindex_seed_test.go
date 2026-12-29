@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/anyproto/any-sync/app/ldiff"
 	"github.com/anyproto/any-sync/commonspace/headsync"
@@ -28,7 +29,9 @@ type indexNode struct {
 	// trees are the ids its diff names.
 	trees   []string
 	diffErr error
-	asked   map[string]int
+	// failures is how many comparisons fail before diffErr applies.
+	failures int
+	asked    map[string]int
 }
 
 func (n *indexNode) set(diffErr error, trees ...string) {
@@ -48,6 +51,10 @@ func (n *indexNode) HeadSync(ctx context.Context, req *spacesyncproto.HeadSyncRe
 	defer n.mu.Unlock()
 	if req.SpaceId != n.spaceId {
 		return nil, spacesyncproto.ErrUnexpected
+	}
+	if n.failures > 0 {
+		n.failures--
+		return nil, errors.New("diff failed once")
 	}
 	if n.diffErr != nil {
 		return nil, n.diffErr
@@ -84,19 +91,36 @@ func (n *indexNode) join(t *testing.T, e *lifecycleEnv) {
 	}
 }
 
+// ownedSpace stores a space of the account that syncs, under an active
+// row and with no index. The space is not loaded.
+func (e *lifecycleEnv) ownedSpace(t *testing.T, name string) string {
+	t.Helper()
+	id := storedSpace(t, e.ctx, e.s.app)
+	_, err := e.s.tsp.Add(e.ctx, techspace.SpaceIndexRecord{
+		Id: id, Type: space.SpaceTypeAny, Name: name, RemoteStatus: techspace.StatusActive,
+	})
+	require.NoError(t, err)
+	_, err = e.s.tsp.SetLocalStatus(e.ctx, id, techspace.StatusActive)
+	require.NoError(t, err)
+	return id
+}
+
+// setSeedRetries sets the pauses of a seed until the test's stack closed.
+func setSeedRetries(t *testing.T, delays ...time.Duration) {
+	t.Helper()
+	prev := seedRetryDelays
+	seedRetryDelays = delays
+	t.Cleanup(func() { seedRetryDelays = prev })
+}
+
 // An owner's device seeds the index of a space only after a round that
 // proves no index exists: a node that names the index without giving it,
 // or fails the comparison, leaves the space unseeded, and a later Get
 // seeds it once a round is clean.
 func TestLazySeed_NeedsProofOfAbsence(t *testing.T) {
+	setSeedRetries(t)
 	e := newLifecycleEnv(t, "seed-proof")
-	id := storedSpace(t, e.ctx, e.s.app)
-	_, err := e.s.tsp.Add(e.ctx, techspace.SpaceIndexRecord{
-		Id: id, Type: space.SpaceTypeAny, Name: "Stale", RemoteStatus: techspace.StatusActive,
-	})
-	require.NoError(t, err)
-	_, err = e.s.tsp.SetLocalStatus(e.ctx, id, techspace.StatusActive)
-	require.NoError(t, err)
+	id := e.ownedSpace(t, "Stale")
 	indexId, err := spaceIndexTreeId(id)
 	require.NoError(t, err)
 	node := &indexNode{spaceId: id}
@@ -118,6 +142,21 @@ func TestLazySeed_NeedsProofOfAbsence(t *testing.T) {
 	sp := get()
 	require.True(t, sp.IndexSeeded(e.ctx), "no node holds an index")
 	assert.Equal(t, "Stale", sp.Info().Name)
+}
+
+// A seed whose first round proves nothing tries again by itself: the app
+// may keep its handle and never call Get.
+func TestLazySeed_RetriesAnUnprovenRound(t *testing.T) {
+	setSeedRetries(t, time.Millisecond, time.Millisecond)
+	e := newLifecycleEnv(t, "seed-retry")
+	id := e.ownedSpace(t, "Retried")
+	node := &indexNode{spaceId: id, failures: 2}
+	node.set(nil)
+	node.join(t, e)
+
+	sp, a := e.load(t, id)
+	a.seeds.Wait()
+	assert.True(t, sp.IndexSeeded(e.ctx))
 }
 
 // One seed runs per loaded space at a time.

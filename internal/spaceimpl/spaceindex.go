@@ -126,10 +126,7 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 	// derived or legacy pre-spaceIndex space, or an owner that crashed
 	// after CreateSpace but before the initial seed LocalWrite). Without
 	// proof skip: the next load retries.
-	if err := s.app.ConfirmTreeAbsent(ctx, s.id, objectId); err != nil {
-		return
-	}
-	if !s.indexApplied(ctx, objectId) || spaceIndexHasNamespace(ctx, s.store, objectId) {
+	if !s.confirmIndexAbsent(ctx, objectId) {
 		return
 	}
 
@@ -173,10 +170,42 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 	})
 }
 
+// seedRetryDelays are the pauses of one seed after a round that proved
+// nothing.
+var seedRetryDelays = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+
+// confirmIndexAbsent runs sync rounds until one proves that no peer
+// holds the spaceIndex metadata. The first round can name an index only
+// this device holds, as after an install on a new derived space: that
+// round pushes it and the next one confirms.
+func (s *spaceImpl) confirmIndexAbsent(ctx context.Context, objectId string) bool {
+	for i := 0; ; i++ {
+		err := s.app.ConfirmTreeAbsent(ctx, s.id, objectId)
+		if spaceIndexHasNamespace(ctx, s.store, objectId) {
+			return false
+		}
+		if err == nil {
+			return s.indexApplied(ctx, objectId) && !spaceIndexHasNamespace(ctx, s.store, objectId)
+		}
+		if !errors.Is(err, space.ErrSyncRoundIncomplete) || i >= len(seedRetryDelays) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(seedRetryDelays[i]):
+		}
+	}
+}
+
 // indexApplied reports that no stored change of the spaceIndex waits to
 // be applied. A fetched tree whose replay failed is in no diff.
 func (s *spaceImpl) indexApplied(ctx context.Context, objectId string) bool {
-	if !s.store.HoldsTree(ctx, objectId) {
+	e, err := s.store.TreeEntry(ctx, objectId)
+	if err != nil {
+		return false
+	}
+	if !e.Present {
 		return true
 	}
 	if _, err := s.store.Get(ctx, objectId); err != nil {

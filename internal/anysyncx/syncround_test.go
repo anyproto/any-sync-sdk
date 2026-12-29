@@ -819,8 +819,8 @@ func TestClearParkedTree(t *testing.T) {
 	assert.Contains(t, p.trees, "u")
 }
 
-// A tree is absent once a node compared the space in full without naming
-// it, or, with no node to reach, every other peer did.
+// A tree is absent once every reached peer compared the space in full
+// without naming it, or a node that takes writes did.
 func TestConfirmTreeAbsent(t *testing.T) {
 	const tree = "index"
 	node, lan := []string{"n1"}, []string{"lan1"}
@@ -877,5 +877,18 @@ func TestConfirmTreeAbsent(t *testing.T) {
 		require.NoError(t, confirm())
 		f.a.nodes = stubSpacePullNode{err: errors.New("unreachable")}
 		require.ErrorIs(t, confirm(), space.ErrSyncRoundIncomplete)
+	})
+
+	// A node that refuses writes can lack what the LAN peer holds.
+	t.Run("LAN peer's diff failed, refusing node compared", func(t *testing.T) {
+		f := newRoundFixture(t, node, "n1", "lan1")
+		f.sp.pm.localPeers = &fakeLocalPeers{ids: lan}
+		f.sp.diff["lan1"] = peerDiff{skip: true}
+		f.a.localOnly = newLocalOnlySpaces()
+		f.a.nodes = stubSpacePullNode{err: spacesyncproto.ErrSpaceMissing}
+		f.a.auth = &fakeAuthClient{writable: false}
+		require.ErrorIs(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree), space.ErrSyncRoundIncomplete)
+		f.sp.diff["lan1"] = peerDiff{}
+		require.NoError(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree))
 	})
 }

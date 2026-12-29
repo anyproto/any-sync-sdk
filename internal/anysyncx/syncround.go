@@ -83,16 +83,15 @@ func (c *syncRoundCollector) ask(peers []peer.Peer) {
 }
 
 // treeAbsent fails if an asked peer named the tree. Otherwise it returns
-// the asked peers whose comparison did not end well, none once one of
+// the asked peers whose comparison did not end well, and whether one of
 // nodeIds compared in full.
-func (c *syncRoundCollector) treeAbsent(nodeIds []string) (failed []string, err error) {
+func (c *syncRoundCollector) treeAbsent(nodeIds []string) (failed []string, nodeCompared bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	nodeCompared := false
 	for _, id := range c.asked {
 		r := c.peers[id]
 		if r.namesTree {
-			return nil, fmt.Errorf("%w: peer %s names tree %s", space.ErrSyncRoundIncomplete, id, c.treeId)
+			return nil, false, fmt.Errorf("%w: peer %s names tree %s", space.ErrSyncRoundIncomplete, id, c.treeId)
 		}
 		if r.err != nil || !r.compared {
 			failed = append(failed, id)
@@ -100,10 +99,7 @@ func (c *syncRoundCollector) treeAbsent(nodeIds []string) (failed []string, err 
 		}
 		nodeCompared = nodeCompared || slices.Contains(nodeIds, id)
 	}
-	if nodeCompared {
-		return nil, nil
-	}
-	return failed, nil
+	return failed, nodeCompared, nil
 }
 
 // verdict checks the results against the nodes responsible for the
@@ -196,10 +192,10 @@ func (a *App) syncRound(ctx context.Context, spec syncRoundSpec) error {
 }
 
 // ConfirmTreeAbsent runs one sync round and returns nil only if no peer
-// it asked named treeId and a sync node compared spaceId in full, or,
-// with no node to reach, every other peer did. SyncHeads alone returns
-// nil also when a comparison or the fetch of the tree failed. A round
-// with nobody to ask, as on a local-only space, confirms.
+// it reached named treeId and every one compared spaceId in full; a node
+// that did, and takes this account's writes, is enough. SyncHeads alone
+// returns nil also when a comparison or the fetch of the tree failed. A
+// round with nobody to ask, as on a local-only space, confirms.
 func (a *App) ConfirmTreeAbsent(ctx context.Context, spaceId, treeId string) error {
 	h, err := a.GetSpace(ctx, spaceId)
 	if err != nil {
@@ -216,14 +212,19 @@ func (a *App) confirmTreeAbsent(ctx context.Context, h SpaceHandle, treeId strin
 	}
 	spaceId := h.Id()
 	nodeIds := a.responsibleNodeIds(spaceId)
-	failed, err := coll.treeAbsent(nodeIds)
+	failed, nodeCompared, err := coll.treeAbsent(nodeIds)
 	if err != nil || len(failed) == 0 {
 		return err
 	}
-	// A node that refuses this account's writes and lacks the space
-	// reports nothing to the round.
+	writable := a.CanWrite(authproto.Permission_SyncWrite, spaceId)
+	if nodeCompared && writable {
+		return nil
+	}
+	// A node that refuses this account's writes can lack what a direct
+	// peer holds, and reports nothing to the round when it lacks the
+	// space.
 	directFailed := slices.ContainsFunc(failed, func(id string) bool { return !slices.Contains(nodeIds, id) })
-	if !directFailed && a.nodes != nil && !a.CanWrite(authproto.Permission_SyncWrite, spaceId) {
+	if !writable && !directFailed && a.nodes != nil {
 		if _, err = a.nodes.SpaceHeader(ctx, spaceId); errors.Is(err, spacesyncproto.ErrSpaceMissing) {
 			return nil
 		}

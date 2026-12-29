@@ -3,8 +3,11 @@ package anysyncx
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -661,4 +664,41 @@ func TestStorageProviderSynchronousLevel(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"a"}`)))
 	require.NoError(t, db.Close())
+}
+
+// A space store's WAL file is cut back to the size limit by the first
+// write after a complete checkpoint.
+func TestStorageProviderWALSizeLimit(t *testing.T) {
+	p := newTestProvider(t)
+	ctx := context.Background()
+	path := p.dbPath("space.wal")
+	db, err := anystorev1.Open(ctx, path, p.anyStoreConfig())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	coll, err := db.Collection(ctx, "c")
+	require.NoError(t, err)
+
+	walSize := func() int64 {
+		st, err := os.Stat(path + "-wal")
+		require.NoError(t, err)
+		return st.Size()
+	}
+	// Grow the WAL past the limit, below the commit-time checkpoint.
+	payload := strings.Repeat("x", 1024)
+	docs := make([]*anyenc.Value, 0, 500)
+	for n := 0; walSize() <= walSizeLimit*5/4; {
+		require.Less(t, n, 64<<10, "the WAL does not grow past the limit")
+		docs = docs[:0]
+		for range cap(docs) {
+			docs = append(docs, anyenc.MustParseJson(fmt.Sprintf(`{"id":"%d","v":"%s"}`, n, payload)))
+			n++
+		}
+		require.NoError(t, coll.Insert(ctx, docs...))
+	}
+
+	require.NoError(t, db.Flush(ctx, 0, anystorev1.FlushModeCheckpointPassive))
+	assert.Greater(t, walSize(), int64(walSizeLimit), "a checkpoint alone keeps the file")
+
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"last"}`)))
+	assert.LessOrEqual(t, walSize(), int64(walSizeLimit))
 }

@@ -3,9 +3,18 @@ package auth
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
+	"github.com/anyproto/any-sync/commonspace/spacepayloads"
+	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/util/crypto"
 )
 
@@ -107,5 +116,81 @@ func TestNewKeyProvider(t *testing.T) {
 	}
 	if _, err := NewKeyProvider(KeyConfig{AccountKey: acc}); err == nil {
 		t.Fatal("no device key: want an error")
+	}
+
+	// Reject 32-byte seeds and other bad key lengths; accept 96-byte keys.
+	_, err = NewKeyProvider(KeyConfig{AccountKey: acc[:ed25519.SeedSize], DeviceKey: dev})
+	require.Error(t, err)
+	_, err = NewKeyProvider(KeyConfig{AccountKey: acc, DeviceKey: dev[:ed25519.SeedSize]})
+	require.Error(t, err)
+
+	extAcc := make([]byte, rawEd25519ExtendedSize)
+	copy(extAcc, acc)
+	extDev := make([]byte, rawEd25519ExtendedSize)
+	copy(extDev, dev)
+	pExt, err := NewKeyProvider(KeyConfig{AccountKey: extAcc, DeviceKey: extDev})
+	require.NoError(t, err)
+	gotExt, err := pExt.AccountKey(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, extAcc, gotExt)
+}
+
+func TestAccountFromSeed_MatchesDeriveAccountAndDerivedACL(t *testing.T) {
+	m, err := GenerateMnemonic()
+	require.NoError(t, err)
+
+	peerPriv, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	masterPriv, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+
+	for _, index := range []uint32{0, 1, 7} {
+		wantId, wantKey, err := DeriveAccount(m, index)
+		require.NoError(t, err)
+		require.Len(t, wantKey, ed25519.PrivateKeySize)
+
+		gotId, gotKey, err := AccountFromSeed(wantKey[:ed25519.SeedSize])
+		require.NoError(t, err)
+		assert.Equal(t, wantId, gotId)
+		assert.Equal(t, wantKey, gotKey)
+
+		// Pin expansion against a real any-sync derived space ACL (SLIP-21 read key).
+		wantPriv, err := crypto.UnmarshalEd25519PrivateKey(wantKey)
+		require.NoError(t, err)
+		gotPriv, err := crypto.UnmarshalEd25519PrivateKey(gotKey)
+		require.NoError(t, err)
+
+		derivedPayload, err := spacepayloads.StoragePayloadForSpaceDeriveV1(spacepayloads.SpaceDerivePayload{
+			SigningKey:   wantPriv,
+			MasterKey:    masterPriv,
+			SpaceType:    "derived.space",
+			SpacePayload: []byte("auth-seed-test"),
+		})
+		require.NoError(t, err)
+
+		st1, err := list.NewInMemoryStorage(derivedPayload.AclWithId.Id, []*consensusproto.RawRecordWithId{derivedPayload.AclWithId})
+		require.NoError(t, err)
+		acl1, err := list.BuildAclListWithIdentity(accountdata.New(peerPriv, wantPriv), st1, recordverifier.NewValidateFull())
+		require.NoError(t, err)
+		rk1, err := acl1.AclState().CurrentReadKey()
+		require.NoError(t, err)
+		rk1Raw, err := rk1.Raw()
+		require.NoError(t, err)
+
+		st2, err := list.NewInMemoryStorage(derivedPayload.AclWithId.Id, []*consensusproto.RawRecordWithId{derivedPayload.AclWithId})
+		require.NoError(t, err)
+		acl2, err := list.BuildAclListWithIdentity(accountdata.New(peerPriv, gotPriv), st2, recordverifier.NewValidateFull())
+		require.NoError(t, err)
+		rk2, err := acl2.AclState().CurrentReadKey()
+		require.NoError(t, err)
+		rk2Raw, err := rk2.Raw()
+		require.NoError(t, err)
+
+		assert.Equal(t, rk1Raw, rk2Raw)
+	}
+
+	for _, badLen := range []int{0, 16, 31, 33, 64} {
+		_, _, err := AccountFromSeed(make([]byte, badLen))
+		require.ErrorIs(t, err, ErrInvalidAccountSeed)
 	}
 }

@@ -2,12 +2,16 @@ package auth
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync/util/crypto"
 )
@@ -296,5 +300,133 @@ func TestFileProvider_RejectsPasskeyOnPlainFile(t *testing.T) {
 	}
 	if _, err := NewFileProvider(FileProviderConfig{Path: path, Passkey: "x"}); err == nil {
 		t.Fatal("expected error when providing passkey for plain wallet")
+	}
+}
+
+func TestFileProvider_AccountSeedMatrix(t *testing.T) {
+	for _, passkey := range []string{"", "hunter2"} {
+		name := "plain"
+		if passkey != "" {
+			name = "encrypted"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+
+			m1, err := GenerateMnemonic()
+			require.NoError(t, err)
+			_, key1, err := DeriveAccount(m1, DefaultAccountIndex)
+			require.NoError(t, err)
+			seed1 := key1[:ed25519.SeedSize]
+
+			m2, err := GenerateMnemonic()
+			require.NoError(t, err)
+			_, key2, err := DeriveAccount(m2, DefaultAccountIndex)
+			require.NoError(t, err)
+			seed2 := key2[:ed25519.SeedSize]
+
+			// Create seed-only wallet.
+			seedPath := filepath.Join(dir, "seed.key")
+			p, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, AccountSeed: seed1})
+			require.NoError(t, err)
+			assert.True(t, p.Created())
+			assert.Empty(t, p.Mnemonic())
+			assert.Equal(t, uint32(0), p.AccountIndex())
+
+			gotAcc, err := p.AccountKey(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, key1, gotAcc)
+			devOrig, err := p.DeviceKey(ctx)
+			require.NoError(t, err)
+
+			// Reload without credential.
+			pReload, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey})
+			require.NoError(t, err)
+			assert.False(t, pReload.Created())
+			assert.Empty(t, pReload.Mnemonic())
+			gotReloadAcc, err := pReload.AccountKey(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, key1, gotReloadAcc)
+
+			// Reopen with matching seed -> OK.
+			pSame, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, AccountSeed: seed1})
+			require.NoError(t, err)
+			assert.False(t, pSame.Created())
+
+			// Reopen with another account's seed -> ErrAccountSeedMismatch.
+			_, err = NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, AccountSeed: seed2})
+			require.ErrorIs(t, err, ErrAccountSeedMismatch)
+
+			// Reopen with another account's phrase -> ErrMnemonicMismatch.
+			_, err = NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, Mnemonic: m2, Index: DefaultAccountIndex})
+			require.ErrorIs(t, err, ErrMnemonicMismatch)
+
+			// Reopen with same phrase at wrong index -> ErrMnemonicMismatch.
+			_, err = NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, Mnemonic: m1, Index: 0})
+			require.ErrorIs(t, err, ErrMnemonicMismatch)
+
+			// Phrase login for same account upgrades seed-only wallet in place, keeping DeviceKey and Passkey.
+			pUp, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, Mnemonic: m1, Index: DefaultAccountIndex})
+			require.NoError(t, err)
+			assert.False(t, pUp.Created())
+			assert.Equal(t, m1, pUp.Mnemonic())
+			assert.Equal(t, DefaultAccountIndex, pUp.AccountIndex())
+			devAfter, err := pUp.DeviceKey(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, devOrig, devAfter)
+
+			// Reload confirms upgrade persisted on disk.
+			pAfter, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey})
+			require.NoError(t, err)
+			assert.Equal(t, m1, pAfter.Mnemonic())
+			assert.Equal(t, DefaultAccountIndex, pAfter.AccountIndex())
+
+			// Seed login over a phrase wallet for the same account succeeds and preserves the phrase.
+			pSeedOverPhrase, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, AccountSeed: seed1})
+			require.NoError(t, err)
+			assert.False(t, pSeedOverPhrase.Created())
+			assert.Equal(t, m1, pSeedOverPhrase.Mnemonic())
+
+			// Seed login over a phrase wallet for another account fails.
+			_, err = NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, AccountSeed: seed2})
+			require.ErrorIs(t, err, ErrAccountSeedMismatch)
+		})
+	}
+}
+
+func TestFileProvider_AccountSeedValidationAndCorruptFiles(t *testing.T) {
+	dir := t.TempDir()
+	m, err := GenerateMnemonic()
+	require.NoError(t, err)
+	_, key, err := DeriveAccount(m, DefaultAccountIndex)
+	require.NoError(t, err)
+	seed := key[:ed25519.SeedSize]
+	dev, err := GenerateDeviceKey(context.Background())
+	require.NoError(t, err)
+
+	// Invalid seed length.
+	_, err = NewFileProvider(FileProviderConfig{Path: filepath.Join(dir, "badlen.key"), AccountSeed: seed[:16]})
+	require.ErrorIs(t, err, ErrInvalidAccountSeed)
+
+	// Conflicting config combinations.
+	_, err = NewFileProvider(FileProviderConfig{Path: filepath.Join(dir, "both.key"), Mnemonic: m, AccountSeed: seed})
+	require.Error(t, err)
+	_, err = NewFileProvider(FileProviderConfig{Path: filepath.Join(dir, "idx.key"), AccountSeed: seed, Index: 1})
+	require.Error(t, err)
+
+	// Corrupt files: neither mnemonic nor seed, both set, wrong seed length.
+	devB64 := base64.StdEncoding.EncodeToString(dev)
+	seedB64 := base64.StdEncoding.EncodeToString(seed)
+	shortB64 := base64.StdEncoding.EncodeToString(seed[:10])
+	for name, body := range map[string]string{
+		"neither.key":    fmt.Sprintf(`{"version":1,"payload":{"deviceKey":%q}}`, devB64),
+		"both.key":       fmt.Sprintf(`{"version":1,"payload":{"mnemonic":%q,"accountSeed":%q,"deviceKey":%q}}`, m, seedB64, devB64),
+		"short_seed.key": fmt.Sprintf(`{"version":1,"payload":{"accountSeed":%q,"deviceKey":%q}}`, shortB64, devB64),
+		"seed_idx.key":   fmt.Sprintf(`{"version":1,"payload":{"accountSeed":%q,"deviceKey":%q,"index":1}}`, seedB64, devB64),
+	} {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+		_, err := NewFileProvider(FileProviderConfig{Path: p})
+		require.Error(t, err, name)
 	}
 }

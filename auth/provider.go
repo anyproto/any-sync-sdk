@@ -9,10 +9,10 @@ import "context"
 // implementation's concern. The SDK does not persist keys — callers
 // are responsible for secure storage.
 //
-// Both keys are Ed25519. The SDK treats the byte slices as opaque
-// Ed25519 private-key seeds (the 32-byte secret form any-sync derives
-// everything else from). Wrappers that carry more than a seed should
-// return only the seed here.
+// Both keys are raw Ed25519 private keys in any-sync's PrivKey.Raw()
+// form (64 bytes: 32-byte seed followed by the 32-byte public key, or
+// the 96-byte form any-sync also accepts). Expand a 32-byte seed with
+// AccountFromSeed before passing it to KeyConfig.
 type Provider interface {
 	AccountKey(ctx context.Context) ([]byte, error)
 	DeviceKey(ctx context.Context) ([]byte, error)

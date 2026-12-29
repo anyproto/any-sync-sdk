@@ -261,8 +261,8 @@ func TestE2E_SpaceIndexMultiPeerConvergence(t *testing.T) {
 
 // TestSpaceIndex_SeededAfterEarlyInstall: an install right after Derive
 // creates the index tree before the device seeded its metadata, so the
-// first sync round names a tree only this device holds. The seed still
-// lands, with no further Get of the space.
+// nodes may list a tree only this device wrote. The seed still lands,
+// with no further Get of the space, and keeps the bundle.
 func TestSpaceIndex_SeededAfterEarlyInstall(t *testing.T) {
 	t.Parallel()
 	yaml, _, err := loadAnySyncNetwork()
@@ -286,4 +286,7 @@ func TestSpaceIndex_SeededAfterEarlyInstall(t *testing.T) {
 		return sp.IndexSeeded(ctx)
 	}), "the index metadata was never seeded")
 	assert.Equal(t, "Early", sp.Info().Name)
+	b, err := sp.Bundles().Get(ctx, "early/v1")
+	require.NoError(t, err)
+	assert.Len(t, b.Roots, 1)
 }

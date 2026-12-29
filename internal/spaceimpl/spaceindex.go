@@ -122,10 +122,10 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 	// with a fresh OrderId and win LWW, reverting the real name on every
 	// device (the "rename never converges" flake). An early seed also
 	// opens IndexSeeded over an empty bundles registry. So sync first and
-	// re-check; only seed when the round proves the object absent (a
-	// derived or legacy pre-spaceIndex space, or an owner that crashed
-	// after CreateSpace but before the initial seed LocalWrite). Without
-	// proof skip: the next load retries.
+	// only seed when the peers list no such object (a derived or legacy
+	// pre-spaceIndex space, or an owner that crashed after CreateSpace but
+	// before the initial seed LocalWrite). Without proof skip: the next
+	// load retries.
 	if !s.confirmIndexAbsent(ctx, objectId) {
 		return
 	}
@@ -141,7 +141,8 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 	obj, err := s.store.Derive(ctx, spaceobjects.DeriveOpts{
 		ChangePayload: []byte(spaceindex.WellKnownDeriveSeed),
 	})
-	if err != nil {
+	// The metadata can arrive until the write below.
+	if err != nil || spaceIndexHasNamespace(ctx, s.store, objectId) {
 		return
 	}
 	arena := &anyenc.Arena{}
@@ -170,21 +171,19 @@ func (s *spaceImpl) maybeLazySeedSpaceIndex(ctx context.Context) {
 	})
 }
 
-// seedRetryDelays are the pauses of one seed after a round that proved
-// nothing. They stay short: each round puts off the space's next periodic
-// one.
+// seedRetryDelays are the pauses of one seed between two sync rounds.
+// They stay short: each round puts off the space's next periodic one.
 var seedRetryDelays = []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
 
-// confirmIndexAbsent runs sync rounds until one proves that no peer
-// holds the spaceIndex metadata. The first round can name an index only
-// this device holds, as after an install on a new derived space: that
-// round pushes it and the next one confirms.
+// confirmIndexAbsent runs sync rounds until the metadata is here or the
+// peers list no spaceIndex. A round alone proves nothing: SyncHeads
+// returns nil also when a comparison or the fetch of the index failed.
 func (s *spaceImpl) confirmIndexAbsent(ctx context.Context, objectId string) bool {
 	for i := 0; ; i++ {
-		err := s.app.ConfirmTreeAbsent(ctx, s.id, objectId)
-		if spaceIndexHasNamespace(ctx, s.store, objectId) {
+		if err := s.app.SyncHeads(ctx, s.id); err != nil || spaceIndexHasNamespace(ctx, s.store, objectId) {
 			return false
 		}
+		err := s.app.ConfirmTreeAbsent(ctx, s.id, objectId)
 		if err == nil {
 			return s.indexApplied(ctx, objectId) && !spaceIndexHasNamespace(ctx, s.store, objectId)
 		}

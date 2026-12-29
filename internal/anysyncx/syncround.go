@@ -2,18 +2,12 @@ package anysyncx
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sync"
 	"time"
 
-	"github.com/anyproto/any-sync/auth/authproto"
-	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/net/peer"
-	"github.com/anyproto/any-sync/net/rpc/rpcerr"
-	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -34,8 +28,6 @@ type peerRound struct {
 	compared bool
 	// unreached: the peer could not be dialed, so it took no part.
 	unreached bool
-	// namesTree: the diff named the tree the round looks for.
-	namesTree bool
 }
 
 // clean reports a full comparison that named nothing to sync.
@@ -47,11 +39,7 @@ func (r peerRound) clean() bool {
 // travels in the round's context: the peer manager reads the quorum
 // from it and the tree syncer reports into it.
 type syncRoundCollector struct {
-	peers map[string]peerRound
-	// treeId is the tree the round looks for, empty for none.
-	treeId string
-	// asked holds the peers the round set out to compare with.
-	asked  []peer.Peer
+	peers  map[string]peerRound
 	quorum space.SyncQuorum
 	mu     sync.Mutex
 }
@@ -69,36 +57,6 @@ func (c *syncRoundCollector) record(r peerRound) {
 		return
 	}
 	c.peers[r.peerId] = r
-}
-
-// ask keeps the peers the round starts with; a tree fetched within the
-// round asks for peers again.
-func (c *syncRoundCollector) ask(peers []peer.Peer) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.asked == nil {
-		c.asked = append([]peer.Peer{}, peers...)
-	}
-}
-
-// treeAbsent fails if an asked peer named the tree. Otherwise it returns
-// the asked peers whose comparison did not end well, and whether one of
-// nodeIds compared in full.
-func (c *syncRoundCollector) treeAbsent(nodeIds []string) (failed []peer.Peer, nodeCompared bool, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, p := range c.asked {
-		r := c.peers[p.Id()]
-		if r.namesTree {
-			return nil, false, fmt.Errorf("%w: peer %s names tree %s", space.ErrSyncRoundIncomplete, p.Id(), c.treeId)
-		}
-		if r.err != nil || !r.compared {
-			failed = append(failed, p)
-			continue
-		}
-		nodeCompared = nodeCompared || slices.Contains(nodeIds, p.Id())
-	}
-	return failed, nodeCompared, nil
 }
 
 // verdict checks the results against the nodes responsible for the
@@ -188,63 +146,6 @@ func (a *App) syncRound(ctx context.Context, spec syncRoundSpec) error {
 		return fmt.Errorf("%w: %+v", space.ErrSyncRoundIncomplete, st)
 	}
 	return nil
-}
-
-// ConfirmTreeAbsent runs one sync round and returns nil only if no peer
-// it reached named treeId and every one compared spaceId in full; a node
-// that did, and takes this account's writes, is enough. SyncHeads alone
-// returns nil also when a comparison or the fetch of the tree failed. A
-// round with nobody to ask, as on a local-only space, confirms.
-func (a *App) ConfirmTreeAbsent(ctx context.Context, spaceId, treeId string) error {
-	h, err := a.GetSpace(ctx, spaceId)
-	if err != nil {
-		return err
-	}
-	return a.confirmTreeAbsent(ctx, h, treeId)
-}
-
-func (a *App) confirmTreeAbsent(ctx context.Context, h SpaceHandle, treeId string) error {
-	coll := newSyncRoundCollector(space.SyncQuorumOne)
-	coll.treeId = treeId
-	if err := h.SyncHeads(withSyncRound(ctx, coll)); err != nil {
-		return err
-	}
-	spaceId := h.Id()
-	nodeIds := a.responsibleNodeIds(spaceId)
-	failed, nodeCompared, err := coll.treeAbsent(nodeIds)
-	if err != nil || len(failed) == 0 {
-		return err
-	}
-	// A node that refuses this account's writes can lack what a direct
-	// peer holds.
-	if nodeCompared && a.CanWrite(authproto.Permission_SyncWrite, spaceId) {
-		return nil
-	}
-	// A node that lacks the space and is not given it, for want of a
-	// grant or of the coordinator's receipt, reports nothing to the round.
-	// A direct peer refuses a space it stores and has not loaded too, so
-	// its refusal proves nothing.
-	for _, p := range failed {
-		if !slices.Contains(nodeIds, p.Id()) || !lacksSpace(ctx, p, spaceId) {
-			return fmt.Errorf("%w: not compared with %s", space.ErrSyncRoundIncomplete, p.Id())
-		}
-	}
-	return nil
-}
-
-// lacksSpace reports that node p answers that it does not hold spaceId.
-func lacksSpace(ctx context.Context, p peer.Peer, spaceId string) bool {
-	ctx, cancel := context.WithTimeout(ctx, nodePullTimeout)
-	defer cancel()
-	err := p.DoDrpc(ctx, func(conn drpc.Conn) error {
-		_, err := spacesyncproto.NewDRPCSpaceSyncClient(conn).HeadSync(ctx, &spacesyncproto.HeadSyncRequest{
-			SpaceId:  spaceId,
-			DiffType: spacesyncproto.DiffType_V3,
-			Ranges:   []*spacesyncproto.HeadSyncRange{{To: math.MaxUint64}},
-		})
-		return err
-	})
-	return errors.Is(rpcerr.Unwrap(err), spacesyncproto.ErrSpaceMissing)
 }
 
 // responsibleNodeIds returns the sorted ids of spaceId's sync nodes.

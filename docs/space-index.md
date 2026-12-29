@@ -82,13 +82,18 @@ background after each `Get` or `Derive` of the space, not on the boot
 load, and only on an owner's device:
 
 1. If the namespace is present locally, stop.
-2. Run a head-sync round. Go on only if no peer it reached named the
-   index and every one compared the space in full. A node that takes this
-   account's writes is enough alone. A node that answers that it does not
-   hold the space counts as one that compared; a direct peer that refuses
-   the space does not, as it may store it unloaded. Otherwise repeat the
-   round up to four times over about 4 seconds, then stop; with no peer
-   to reach, stop at once. The next `Get` or `Derive` starts over.
+2. Run a head-sync round; if it fails, stop. Then ask the space's sync
+   nodes and direct peers what they list for the index object. Go on
+   only if no peer lists changes this device lacks, every peer reached
+   answered, and a majority of the nodes did. Two exceptions:
+   - With no node in reach, the answer of a direct peer is enough.
+   - A direct peer may fail to answer when a majority of the nodes holds
+     the space and takes this account's writes.
+
+   A node may answer that it does not hold the space. From a direct peer
+   that is a failure: it may store the space unloaded. Without proof
+   repeat this step up to four times over about 4 seconds, then stop; the
+   next `Get` or `Derive` starts over.
 3. If the namespace arrived, or a stored change of the index is not
    applied, stop.
 4. Seed from this device's tech-space row (`spaceType` falls back to the

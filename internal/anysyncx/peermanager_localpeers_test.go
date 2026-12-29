@@ -1,7 +1,6 @@
 package anysyncx
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -12,22 +11,15 @@ import (
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/stretchr/testify/require"
-	"storj.io/drpc"
 )
 
 // fakePeer implements just enough of peer.Peer for identity checks.
 type fakePeer struct {
 	peer.Peer
 	id string
-	// rpcErr is the answer to every call, errPeerUnreachable when nil.
-	rpcErr error
 }
 
 func (f fakePeer) Id() string { return f.id }
-
-func (f fakePeer) DoDrpc(context.Context, func(drpc.Conn) error) error {
-	return cmp.Or(f.rpcErr, errPeerUnreachable)
-}
 
 // fakePool serves peers from a fixed map; everything else errors.
 type fakePool struct {

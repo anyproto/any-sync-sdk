@@ -448,8 +448,8 @@ avoid demoting an unseen created install (§ Derived roots).
   converged round returns and the caller reads an empty registry. There
   is no forced re-setup.
 - An owner's device seeds the index of a space whose sync peers hold
-  none (space-index.md § Seeding). While no peer the round reached has
-  the creator's index, another owner's device can seed it: `IndexSeeded`
+  none (space-index.md § Seeding). While no peer it reaches has the
+  creator's index, another owner's device can seed it: `IndexSeeded`
   then reads true before the creator's registry is here.
 - `Losers` counts a root whose deletion status is unknown (tree not
   local) as live. `ResolveLoser` re-validates and deletion is idempotent,

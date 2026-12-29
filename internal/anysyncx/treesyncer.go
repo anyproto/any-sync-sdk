@@ -413,7 +413,6 @@ func (t *treeSyncerAdapter) syncRound(ctx context.Context, p peer.Peer, spec rou
 		if coll != nil {
 			res := peerRound{peerId: p.Id(), err: roundErr, compared: spec.compared}
 			res.unsettled = len(named) + spec.withheld - settled
-			_, res.namesTree = named[coll.treeId]
 			coll.record(res)
 		}
 		t.record(PeerRoundOutcome{

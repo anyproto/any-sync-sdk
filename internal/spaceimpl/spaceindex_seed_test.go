@@ -29,7 +29,8 @@ type indexNode struct {
 	// trees are the ids its diff names.
 	trees   []string
 	diffErr error
-	// failures is how many comparisons fail before diffErr applies.
+	// failures is how many questions for one entry fail before diffErr
+	// applies.
 	failures int
 	asked    map[string]int
 }
@@ -52,9 +53,9 @@ func (n *indexNode) HeadSync(ctx context.Context, req *spacesyncproto.HeadSyncRe
 	if req.SpaceId != n.spaceId {
 		return nil, spacesyncproto.ErrUnexpected
 	}
-	if n.failures > 0 {
+	if n.failures > 0 && req.Ranges[0].Elements && req.Ranges[0].From == req.Ranges[0].To {
 		n.failures--
-		return nil, errors.New("diff failed once")
+		return nil, errors.New("asked too early")
 	}
 	if n.diffErr != nil {
 		return nil, n.diffErr
@@ -105,7 +106,7 @@ func (e *lifecycleEnv) ownedSpace(t *testing.T, name string) string {
 	return id
 }
 
-// setSeedRetries sets the pauses of a seed until the test's stack closed.
+// setSeedRetries sets the pauses of a seed for one test.
 func setSeedRetries(t *testing.T, delays ...time.Duration) {
 	t.Helper()
 	prev := seedRetryDelays
@@ -113,10 +114,9 @@ func setSeedRetries(t *testing.T, delays ...time.Duration) {
 	t.Cleanup(func() { seedRetryDelays = prev })
 }
 
-// An owner's device seeds the index of a space only after a round that
-// proves no index exists: a node that names the index without giving it,
-// or fails the comparison, leaves the space unseeded, and a later Get
-// seeds it once a round is clean.
+// An owner's device seeds the index of a space only once its peers list
+// none: a node that lists the index without giving it, or fails to
+// answer, leaves the space unseeded, and a later Get seeds it.
 func TestLazySeed_NeedsProofOfAbsence(t *testing.T) {
 	setSeedRetries(t)
 	e := newLifecycleEnv(t, "seed-proof")
@@ -144,9 +144,9 @@ func TestLazySeed_NeedsProofOfAbsence(t *testing.T) {
 	assert.Equal(t, "Stale", sp.Info().Name)
 }
 
-// A seed whose first round proves nothing tries again by itself: the app
-// may keep its handle and never call Get.
-func TestLazySeed_RetriesAnUnprovenRound(t *testing.T) {
+// A seed that got no answer tries again by itself: the app may keep its
+// handle and never call Get.
+func TestLazySeed_RetriesWithoutAnAnswer(t *testing.T) {
 	setSeedRetries(t, time.Millisecond, time.Millisecond)
 	e := newLifecycleEnv(t, "seed-retry")
 	id := e.ownedSpace(t, "Retried")

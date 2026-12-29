@@ -864,19 +864,20 @@ func TestConfirmTreeAbsent(t *testing.T) {
 		})
 	}
 
-	// A node that refuses writes and lacks the space reports nothing.
-	t.Run("space missing on refusing nodes", func(t *testing.T) {
+	// A node that lacks the space and is not given it reports nothing.
+	t.Run("space missing on every node", func(t *testing.T) {
 		f := newRoundFixture(t, node, node...)
 		f.sp.diff["n1"] = peerDiff{skip: true}
 		f.a.localOnly = newLocalOnlySpaces()
-		f.a.nodes = stubSpacePullNode{err: spacesyncproto.ErrSpaceMissing}
-		confirm := func() error { return f.a.confirmTreeAbsent(context.Background(), f.rt, tree) }
-		f.a.auth = &fakeAuthClient{writable: true}
-		require.ErrorIs(t, confirm(), space.ErrSyncRoundIncomplete, "a writable node was to take the space")
-		f.a.auth = &fakeAuthClient{writable: false}
-		require.NoError(t, confirm())
-		f.a.nodes = stubSpacePullNode{err: errors.New("unreachable")}
-		require.ErrorIs(t, confirm(), space.ErrSyncRoundIncomplete)
+		for _, writable := range []bool{true, false} {
+			f.a.auth = &fakeAuthClient{writable: writable}
+			f.a.nodes = stubSpacePullNode{err: spacesyncproto.ErrSpaceMissing}
+			require.NoError(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree), "writable %v", writable)
+			f.a.nodes = stubSpacePullNode{err: errors.New("unreachable")}
+			require.ErrorIs(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree), space.ErrSyncRoundIncomplete, "writable %v", writable)
+			f.a.nodes = stubSpacePullNode{}
+			require.ErrorIs(t, f.a.confirmTreeAbsent(context.Background(), f.rt, tree), space.ErrSyncRoundIncomplete, "a node has the space, writable %v", writable)
+		}
 	})
 
 	// A node that refuses writes can lack what the LAN peer holds.

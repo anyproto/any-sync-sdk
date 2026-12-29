@@ -216,15 +216,15 @@ func (a *App) confirmTreeAbsent(ctx context.Context, h SpaceHandle, treeId strin
 	if err != nil || len(failed) == 0 {
 		return err
 	}
-	writable := a.CanWrite(authproto.Permission_SyncWrite, spaceId)
-	if nodeCompared && writable {
+	// A node that refuses this account's writes can lack what a direct
+	// peer holds.
+	if nodeCompared && a.CanWrite(authproto.Permission_SyncWrite, spaceId) {
 		return nil
 	}
-	// A node that refuses this account's writes can lack what a direct
-	// peer holds, and reports nothing to the round when it lacks the
-	// space.
+	// A node that lacks the space and is not given it, for want of a
+	// grant or of the coordinator's receipt, reports nothing to the round.
 	directFailed := slices.ContainsFunc(failed, func(id string) bool { return !slices.Contains(nodeIds, id) })
-	if !writable && !directFailed && a.nodes != nil {
+	if !directFailed && a.nodes != nil {
 		if _, err = a.nodes.SpaceHeader(ctx, spaceId); errors.Is(err, spacesyncproto.ErrSpaceMissing) {
 			return nil
 		}

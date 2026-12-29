@@ -84,10 +84,10 @@ load, and only on an owner's device:
 1. If the namespace is present locally, stop.
 2. Run a head-sync round. Go on only if no peer it reached named the
    index and every one compared the space in full. A node that takes this
-   account's writes is enough alone. Nodes that refuse them also count
-   when all answer that they do not hold the space. Otherwise repeat the
-   round up to four times within 15 seconds, then stop; the next `Get`
-   or `Derive` starts over.
+   account's writes is enough alone, and so are the space's nodes when
+   all answer that they do not hold the space. Otherwise repeat the round
+   for about 15 seconds, then stop; with no peer to reach, stop at once.
+   The next `Get` or `Derive` starts over.
 3. If the namespace arrived, or a stored change of the index is not
    applied, stop.
 4. Seed from this device's tech-space row (`spaceType` falls back to the
@@ -100,7 +100,8 @@ the name on every device, and `IndexSeeded` would answer true over an
 empty registry. An error-free `SyncHeads` is not enough: it returns nil
 also when a comparison or the fetch of the index failed.
 
-One seed runs per loaded space at a time.
+One seed runs per loaded space at a time; a `Get` during it makes it run
+once more.
 
 Non-owners never seed; they wait for the owner's write to sync. A
 one-to-one space has no owner among its participants, so it is never

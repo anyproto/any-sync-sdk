@@ -54,8 +54,9 @@ type spaceAttachment struct {
 	accountMirror *accountMirror
 	members       *memberWatcher
 	oneToOneKeys  *oneToOneKeysWatcher
-	// seeding is the slot of the spaceIndex seed in flight.
-	seeding bool
+	// seeding is the slot of the spaceIndex seed in flight, seedAgain
+	// a seed asked for meanwhile.
+	seeding, seedAgain bool
 	// publishing is the slot of the identity-key publish in flight.
 	publishing bool
 	closed     bool
@@ -282,19 +283,20 @@ func (a *spaceAttachment) goSeed() {
 	a.mu.Unlock()
 	go func() {
 		defer a.seeds.Done()
-		if a.beginSeed() {
+		for run := a.beginSeed(); run; run = a.endSeed() {
 			a.sp.maybeLazySeedSpaceIndex(a.ctx)
-			a.endSeed()
 		}
 		a.sp.publishOneToOneKey(a.ctx)
 	}()
 }
 
-// beginSeed claims the spaceIndex seed slot; false when a seed is in
-// flight. Each Get starts one, and each runs a sync round.
+// beginSeed claims the spaceIndex seed slot. While a seed is in flight
+// it returns false and asks that one to run again: each Get starts a
+// seed, and each seed runs sync rounds.
 func (a *spaceAttachment) beginSeed() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.seedAgain = a.seeding
 	if a.seeding {
 		return false
 	}
@@ -302,10 +304,14 @@ func (a *spaceAttachment) beginSeed() bool {
 	return true
 }
 
-func (a *spaceAttachment) endSeed() {
+// endSeed frees the slot, or keeps it and returns true when a seed was
+// asked for meanwhile.
+func (a *spaceAttachment) endSeed() (again bool) {
 	a.mu.Lock()
-	a.seeding = false
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	again, a.seedAgain = a.seedAgain, false
+	a.seeding = again
+	return again
 }
 
 // beginPublish claims the identity-key publish slot; false when a

@@ -12,7 +12,10 @@ type Provider interface {
 
 `sdk.Open(ctx, cfg, provider)` decodes both keys before starting
 any-sync; a provider error or an undecodable key fails `Open`. Keys are
-raw Ed25519 private keys in any-sync's `PrivKey.Raw()` form.
+raw Ed25519 private keys in any-sync's `PrivKey.Raw()` form: 64 bytes
+(`seed ‖ pub`), or the 96-byte extended form accepted by any-sync's
+`UnmarshalEd25519PrivateKey`. A bare 32-byte seed must be expanded via
+`auth.AccountFromSeed` before passing it to `NewKeyProvider`.
 
 | Key | Identity it yields | Used for |
 |-----|--------------------|----------|
@@ -45,25 +48,41 @@ uses `any.*` types regardless.
 
 ### `FileProvider`
 
-`auth.NewFileProvider(FileProviderConfig{Path, Passkey, Mnemonic, Index})`
-keeps a JSON wallet file holding the mnemonic, the device key and the
-account index.
+`auth.NewFileProvider(FileProviderConfig{Path, Passkey, Mnemonic, AccountSeed, Index})`
+keeps a JSON wallet file holding the device key and either a BIP-39
+mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
+(for a device paired without transferring the recovery phrase).
 
-- **No file at `Path`:** creates one. The mnemonic is `Mnemonic` when
-  set, otherwise freshly generated; the device key is always fresh;
-  `Index` is pinned in the file. `Created()` reports true so the caller
-  can show `Mnemonic()` once for backup.
-- **File exists:** loads it; the stored index wins. A set `Mnemonic`
-  that differs from the stored phrase, or matches it at a different
-  `Index`, fails with `ErrMnemonicMismatch`.
+- **No file at `Path`:** creates one. When `AccountSeed` is set
+  (mutually exclusive with `Mnemonic` and non-zero `Index`), writes a
+  seed-only wallet where `Mnemonic()` returns `""` and `AccountIndex()`
+  returns `0`. Otherwise uses `Mnemonic` when set or generates a fresh
+  12-word phrase, pinning `Index`. The device key is always fresh.
+  `Created()` reports true so the caller can show `Mnemonic()` once for
+  backup when phrase-backed.
+- **File exists:** loads it and reconciles any supplied credential:
+  - No `Mnemonic` or `AccountSeed`: loads as-is (the stored index wins
+    for phrase wallets).
+  - `AccountSeed` set: must match the wallet's account seed (preserving
+    the existing mnemonic if the wallet is phrase-backed); otherwise
+    returns `ErrAccountSeedMismatch`.
+  - `Mnemonic` set on a phrase wallet: phrase and `Index` must match,
+    otherwise returns `ErrMnemonicMismatch`.
+  - `Mnemonic` set on a seed-only wallet: derives the seed for
+    `(Mnemonic, Index)`; if it matches the stored seed, upgrades the
+    wallet file in place to store `Mnemonic` and `Index` while keeping
+    the existing device key and passkey encryption. A mismatch returns
+    `ErrMnemonicMismatch`.
 - **Passkey:** when set, the payload is encrypted with AES-256-GCM
   keyed by PBKDF2-HMAC-SHA256 (600k iterations, 16-byte salt). Opening
   an encrypted wallet without a passkey returns `ErrPasskeyRequired`;
   a wrong passkey or corrupted file returns `ErrWrongPasskey`.
-- An invalid phrase returns `ErrInvalidMnemonic`.
+- An invalid phrase returns `ErrInvalidMnemonic`; a seed whose length is
+  not 32 bytes returns `ErrInvalidAccountSeed`.
 
-Restoring from a mnemonic on a new installation produces a new device
-key, and therefore a new device of the same account.
+Restoring from a mnemonic or pairing from an `AccountSeed` on a new
+installation produces a new device key, and therefore a new device of
+the same account.
 
 ### `MnemonicProvider`
 
@@ -76,8 +95,10 @@ start.
 ### `KeyProvider`
 
 `auth.NewKeyProvider(KeyConfig{AccountKey, DeviceKey})` serves keys the
-host already holds, both required: an account key from
-`auth.DeriveAccount` and the device key from the host's secure storage.
+host already holds, both required: an account key (from
+`auth.DeriveAccount` or `auth.AccountFromSeed`) and the device key from
+the host's secure storage. Both keys are validated as 64- or 96-byte raw
+Ed25519 private keys; passing a 32-byte seed fails immediately.
 
 ### Helpers
 
@@ -92,6 +113,10 @@ host already holds, both required: an account key from
   the account id before it can build a provider (to locate the
   account's device key, for one) derives once with it and serves the
   key through `NewKeyProvider`.
+- `auth.AccountFromSeed(seed)` expands a 32-byte Ed25519 account seed
+  into the `A…` account id and 64-byte raw Ed25519 private key expected
+  by `NewKeyProvider` and the SDK. Returns `ErrInvalidAccountSeed` if
+  `len(seed) != 32`.
 
 ## Key encoding (StrKey)
 

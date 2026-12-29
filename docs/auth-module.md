@@ -13,9 +13,10 @@ type Provider interface {
 `sdk.Open(ctx, cfg, provider)` decodes both keys before starting
 any-sync; a provider error or an undecodable key fails `Open`. Keys are
 raw Ed25519 private keys in any-sync's `PrivKey.Raw()` form: 64 bytes
-(`seed ‖ pub`), or the 96-byte extended form accepted by any-sync's
-`UnmarshalEd25519PrivateKey`. A bare 32-byte seed must be expanded via
-`auth.AccountFromSeed` before passing it to `NewKeyProvider`.
+(`seed ‖ pub`), or the 96-byte legacy any-sync form (`seed ‖ pub ‖ pub`)
+validated via `crypto.UnmarshalEd25519PrivateKey`. A bare 32-byte seed
+must be expanded via `auth.AccountFromSeed` before passing it to
+`NewKeyProvider`.
 
 | Key | Identity it yields | Used for |
 |-----|--------------------|----------|
@@ -70,15 +71,19 @@ mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
     otherwise returns `ErrMnemonicMismatch`.
   - `Mnemonic` set on a seed-only wallet: derives the seed for
     `(Mnemonic, Index)`; if it matches the stored seed, upgrades the
-    wallet file in place to store `Mnemonic` and `Index` while keeping
-    the existing device key and passkey encryption. A mismatch returns
+    wallet file atomically (write sibling temp file, `fsync`, rename) to
+    store `Mnemonic` and `Index` while keeping the existing device key
+    and passkey encryption. A failed or out-of-space upgrade write leaves
+    the existing seed-only wallet untouched. A mismatch returns
     `ErrMnemonicMismatch`.
 - **Passkey:** when set, the payload is encrypted with AES-256-GCM
   keyed by PBKDF2-HMAC-SHA256 (600k iterations, 16-byte salt). Opening
   an encrypted wallet without a passkey returns `ErrPasskeyRequired`;
   a wrong passkey or corrupted file returns `ErrWrongPasskey`.
-- An invalid phrase returns `ErrInvalidMnemonic`; a seed whose length is
-  not 32 bytes returns `ErrInvalidAccountSeed`.
+- Caller-supplied credential errors return `ErrInvalidMnemonic` (bad
+  phrase) or `ErrInvalidAccountSeed` (seed length != 32); corrupt on-disk
+  wallet fields return non-sentinel parse errors instead of blaming the
+  caller.
 
 Restoring from a mnemonic or pairing from an `AccountSeed` on a new
 installation produces a new device key, and therefore a new device of
@@ -97,8 +102,9 @@ start.
 `auth.NewKeyProvider(KeyConfig{AccountKey, DeviceKey})` serves keys the
 host already holds, both required: an account key (from
 `auth.DeriveAccount` or `auth.AccountFromSeed`) and the device key from
-the host's secure storage. Both keys are validated as 64- or 96-byte raw
-Ed25519 private keys; passing a 32-byte seed fails immediately.
+the host's secure storage. Both keys are validated via
+`crypto.UnmarshalEd25519PrivateKey`; passing a 32-byte seed or malformed
+96-byte key fails immediately.
 
 ### Helpers
 

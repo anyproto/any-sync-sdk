@@ -36,14 +36,54 @@ const (
 
 var cpaceCodeMax = big.NewInt(cpaceCodeBound)
 
-// DrawCode draws an unbiased 6-digit ASCII verification code preserving
-// leading zeros.
-func DrawCode() (string, error) {
-	n, err := rand.Int(rand.Reader, cpaceCodeMax)
+type cpaceKeys struct {
+	jConfirm [32]byte
+	hConfirm [32]byte
+	grantKey [32]byte
+}
+
+func (k *cpaceKeys) zero() {
+	clear(k.jConfirm[:])
+	clear(k.hConfirm[:])
+	clear(k.grantKey[:])
+}
+
+type cpaceHolder struct {
+	rh *ristretto255.Scalar
+	yh []byte
+	th [32]byte
+}
+
+func (h *cpaceHolder) finish(yjBytes []byte) (cpaceKeys, error) {
+	yjElem, err := decodeNonIdentityElement(yjBytes)
 	if err != nil {
-		return "", fmt.Errorf("draw code: %w", err)
+		return cpaceKeys{}, err
 	}
-	return fmt.Sprintf("%06d", n.Int64()), nil
+	shared := ristretto255.NewIdentityElement().ScalarMult(h.rh, yjElem)
+	if shared.Equal(ristretto255.NewIdentityElement()) == 1 {
+		return cpaceKeys{}, fmt.Errorf("%w: cpace identity shared point", ErrProtocolError)
+	}
+	sharedBytes := shared.Bytes()
+	defer clear(sharedBytes)
+	return deriveCPaceKeys(h.th, sharedBytes, h.yh, yjBytes)
+}
+
+func (h *cpaceHolder) zero() {
+	if h == nil {
+		return
+	}
+	if h.rh != nil {
+		*h.rh = *ristretto255.NewScalar()
+		h.rh = nil
+	}
+	clear(h.yh)
+	clear(h.th[:])
+}
+
+type cpaceJoinerResult struct {
+	yj   []byte
+	tj   [32]byte
+	keys cpaceKeys
 }
 
 // ValidateCode verifies that code consists of exactly 6 ASCII digits.
@@ -59,10 +99,15 @@ func ValidateCode(code string) error {
 	return nil
 }
 
-// InitMAC computes the scanner-to-displayer admission MAC authenticating
-// possession of the pairing payload secret for the (displayerID, scannerID)
-// connection.
-func InitMAC(secret [16]byte, displayerID, scannerID [32]byte, payloadRaw []byte) ([32]byte, error) {
+func drawCode() (string, error) {
+	n, err := rand.Int(rand.Reader, cpaceCodeMax)
+	if err != nil {
+		return "", fmt.Errorf("draw code: %w", err)
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+func initMAC(secret [16]byte, displayerID, scannerID [32]byte, payloadRaw []byte) ([32]byte, error) {
 	var out [32]byte
 	salt := slices.Concat(displayerID[:], scannerID[:])
 	authKey, err := hkdf.Key(sha256.New, secret[:], salt, hkdfInfoAuth, 32)
@@ -79,9 +124,7 @@ func InitMAC(secret [16]byte, displayerID, scannerID [32]byte, payloadRaw []byte
 	return out, nil
 }
 
-// TranscriptHash hashes the pairing payload, scanner endpoint id, and the exact
-// wire bytes of the joiner's hello frame into the session transcript hash.
-func TranscriptHash(payloadRaw []byte, scannerID [32]byte, helloFrame []byte) [32]byte {
+func transcriptHash(payloadRaw []byte, scannerID [32]byte, helloFrame []byte) [32]byte {
 	h := sha256.New()
 	h.Write([]byte(transcriptPrefix))
 	h.Write(payloadRaw)
@@ -95,10 +138,7 @@ func TranscriptHash(payloadRaw []byte, scannerID [32]byte, helloFrame []byte) [3
 	return out
 }
 
-// OfferInput builds the canonical byte string authenticated by the holder's
-// CPace confirmation MAC, signed by the holder's account key, and used as AAD
-// for sealing the account seed.
-func OfferInput(th [32]byte, yh, yj []byte, offer Offer) []byte {
+func buildOfferInput(th [32]byte, yh, yj []byte, offer Offer) []byte {
 	size := len(offerInputPrefix) + len(th) + len(yh) + len(yj) +
 		4 + len(offer.AccountId) +
 		4 + len(offer.AccountName) +
@@ -114,17 +154,14 @@ func OfferInput(th [32]byte, yh, yj []byte, offer Offer) []byte {
 	return buf
 }
 
-// SignOffer signs offerInput with the holder's Ed25519 account private key.
-func SignOffer(priv crypto.PrivKey, offerInput []byte) ([]byte, error) {
+func signOffer(priv crypto.PrivKey, offerInput []byte) ([]byte, error) {
 	if priv == nil {
 		return nil, errors.New("pairing: signing key is nil")
 	}
 	return priv.Sign(offerInput)
 }
 
-// VerifyOfferSig verifies sig against offerInput using the Ed25519 public key
-// encoded in accountId.
-func VerifyOfferSig(accountId string, offerInput, sig []byte) error {
+func verifyOfferSig(accountId string, offerInput, sig []byte) error {
 	pub, err := crypto.DecodeAccountAddress(accountId)
 	if err != nil {
 		return fmt.Errorf("%w: decode accountId: %v", ErrBadOffer, err)
@@ -136,9 +173,7 @@ func VerifyOfferSig(accountId string, offerInput, sig []byte) error {
 	return nil
 }
 
-// SealSeed encrypts a 32-byte Ed25519 seed with AES-256-GCM under grantKey
-// (one-time per session, zero 12-byte nonce) bound to aad.
-func SealSeed(grantKey [32]byte, seed, aad []byte) ([]byte, error) {
+func sealSeed(grantKey [32]byte, seed, aad []byte) ([]byte, error) {
 	if len(seed) != ed25519.SeedSize {
 		return nil, fmt.Errorf("pairing: seed must be %d bytes, got %d", ed25519.SeedSize, len(seed))
 	}
@@ -154,8 +189,7 @@ func SealSeed(grantKey [32]byte, seed, aad []byte) ([]byte, error) {
 	return gcm.Seal(nil, nonce[:], seed, aad), nil
 }
 
-// OpenSeed decrypts and authenticates a sealed 32-byte account seed.
-func OpenSeed(grantKey [32]byte, sealed, aad []byte) ([]byte, error) {
+func openSeed(grantKey [32]byte, sealed, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(grantKey[:])
 	if err != nil {
 		return nil, err
@@ -176,34 +210,8 @@ func OpenSeed(grantKey [32]byte, sealed, aad []byte) ([]byte, error) {
 	return plain, nil
 }
 
-type cpaceKeys struct {
-	jConfirm [32]byte
-	hConfirm [32]byte
-	grantKey [32]byte
-}
-
-func (k *cpaceKeys) zero() {
-	clear(k.jConfirm[:])
-	clear(k.hConfirm[:])
-	clear(k.grantKey[:])
-}
-
-type cpaceHolder struct {
-	rh *ristretto255.Scalar
-	yh []byte
-	th [32]byte
-}
-
 func newCPaceHolder(th [32]byte, code string) (*cpaceHolder, error) {
 	rh, err := randomNonZeroScalar()
-	if err != nil {
-		return nil, err
-	}
-	return newCPaceHolderWithScalar(th, code, rh)
-}
-
-func newCPaceHolderFromUniform(th [32]byte, code string, scalarUniform []byte) (*cpaceHolder, error) {
-	rh, err := nonZeroScalarFromUniform(scalarUniform)
 	if err != nil {
 		return nil, err
 	}
@@ -226,37 +234,12 @@ func newCPaceHolderWithScalar(th [32]byte, code string, rh *ristretto255.Scalar)
 	}, nil
 }
 
-func (h *cpaceHolder) finish(yjBytes []byte) (cpaceKeys, error) {
-	yjElem, err := decodeNonIdentityElement(yjBytes)
-	if err != nil {
-		return cpaceKeys{}, err
-	}
-	shared := ristretto255.NewIdentityElement().ScalarMult(h.rh, yjElem)
-	if shared.Equal(ristretto255.NewIdentityElement()) == 1 {
-		return cpaceKeys{}, fmt.Errorf("%w: cpace identity shared point", ErrProtocolError)
-	}
-	return deriveCPaceKeys(h.th, shared.Bytes(), h.yh, yjBytes)
-}
-
-type cpaceJoinerResult struct {
-	yj   []byte
-	tj   [32]byte
-	keys cpaceKeys
-}
-
 func cpaceJoinerExchange(th [32]byte, code string, yhBytes []byte) (cpaceJoinerResult, error) {
 	rj, err := randomNonZeroScalar()
 	if err != nil {
 		return cpaceJoinerResult{}, err
 	}
-	return cpaceJoinerExchangeWithScalar(th, code, yhBytes, rj)
-}
-
-func cpaceJoinerExchangeFromUniform(th [32]byte, code string, yhBytes, scalarUniform []byte) (cpaceJoinerResult, error) {
-	rj, err := nonZeroScalarFromUniform(scalarUniform)
-	if err != nil {
-		return cpaceJoinerResult{}, err
-	}
+	defer func() { *rj = *ristretto255.NewScalar() }()
 	return cpaceJoinerExchangeWithScalar(th, code, yhBytes, rj)
 }
 
@@ -278,7 +261,9 @@ func cpaceJoinerExchangeWithScalar(th [32]byte, code string, yhBytes []byte, rj 
 		return cpaceJoinerResult{}, fmt.Errorf("%w: cpace identity shared point", ErrProtocolError)
 	}
 	yjBytes := yjElem.Bytes()
-	keys, err := deriveCPaceKeys(th, shared.Bytes(), yhBytes, yjBytes)
+	sharedBytes := shared.Bytes()
+	defer clear(sharedBytes)
+	keys, err := deriveCPaceKeys(th, sharedBytes, yhBytes, yjBytes)
 	if err != nil {
 		return cpaceJoinerResult{}, err
 	}
@@ -327,17 +312,6 @@ func randomNonZeroScalar() (*ristretto255.Scalar, error) {
 	return nil, errors.New("pairing: failed to sample non-zero scalar")
 }
 
-func nonZeroScalarFromUniform(uniform []byte) (*ristretto255.Scalar, error) {
-	s, err := ristretto255.NewScalar().SetUniformBytes(uniform)
-	if err != nil {
-		return nil, err
-	}
-	if s.Equal(ristretto255.NewScalar()) == 1 {
-		return nil, fmt.Errorf("%w: zero scalar", ErrProtocolError)
-	}
-	return s, nil
-}
-
 func decodeNonIdentityElement(b []byte) (*ristretto255.Element, error) {
 	elem, err := ristretto255.NewIdentityElement().SetCanonicalBytes(b)
 	if err != nil {
@@ -366,10 +340,13 @@ func deriveCPaceKeys(th [32]byte, sharedBytes, yhBytes, yjBytes []byte) (cpaceKe
 	}
 	hBytes, err := hkdf.Expand(sha256.New, isk, hkdfInfoCPaceH, 32)
 	if err != nil {
+		clear(jBytes)
 		return out, err
 	}
 	gBytes, err := hkdf.Expand(sha256.New, isk, hkdfInfoCPaceGrant, 32)
 	if err != nil {
+		clear(jBytes)
+		clear(hBytes)
 		return out, err
 	}
 	copy(out.jConfirm[:], jBytes)

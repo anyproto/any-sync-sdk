@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,29 +41,20 @@ const (
 	abortProtocolError abortReason = "protocol_error"
 )
 
-func (r abortReason) valid() bool {
-	switch r {
-	case abortRejected, abortWrongCode, abortBusy, abortExpired, abortProtocolError:
-		return true
-	default:
-		return false
-	}
-}
-
-func (r abortReason) toError() error {
+func (r abortReason) toError() (error, bool) {
 	switch r {
 	case abortRejected:
-		return ErrRejected
+		return ErrRejected, true
 	case abortWrongCode:
-		return ErrWrongCode
+		return ErrWrongCode, true
 	case abortBusy:
-		return ErrBusy
+		return ErrBusy, true
 	case abortExpired:
-		return ErrExpired
+		return ErrExpired, true
 	case abortProtocolError:
-		return ErrProtocolError
+		return ErrProtocolError, true
 	default:
-		return ErrProtocolError
+		return ErrProtocolError, false
 	}
 }
 
@@ -125,9 +116,10 @@ type abortMsg struct {
 type pairTransport interface {
 	readFrame(maxLen int) ([]byte, error)
 	writeFrame(body []byte) error
-	closeAsSender(reason string)
+	closeAsSender(reason string, readerDone <-chan struct{})
 	closeAsReceiver(reason string)
 	abortNow()
+	peerCloseError(err error) error
 }
 
 type irohTransport struct {
@@ -152,15 +144,46 @@ func (t *irohTransport) writeFrame(body []byte) error {
 	return err
 }
 
-func (t *irohTransport) closeAsSender(reason string) {
+func (t *irohTransport) closeAsSender(reason string, readerDone <-chan struct{}) {
 	t.closeOnce.Do(func() {
 		t.writeMu.Lock()
 		_ = t.stream.Close()
 		t.writeMu.Unlock()
 
-		// Wait briefly for the peer to consume the terminal frame and close
-		// the QUIC connection before shutting down the endpoint, otherwise
-		// Endpoint.Shutdown can drop the last unsent packets.
+		// Wait briefly for the peer's stream FIN (signaled by readerDone) or
+		// connection close so both unilateral and simultaneous endings flush in
+		// one RTT instead of sitting out the fallback timer.
+		_ = t.stream.SetReadDeadline(time.Now().Add(gracefulCloseWait))
+		timer := time.NewTimer(gracefulCloseWait)
+		if readerDone != nil {
+			select {
+			case <-readerDone:
+				timer.Stop()
+			case <-t.conn.Context().Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		} else {
+			select {
+			case <-t.conn.Context().Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		_ = t.conn.CloseWithError(0, reason)
+		time.Sleep(receiverCloseFlush)
+		shutdownEndpoint(t.ep)
+	})
+}
+
+func (t *irohTransport) closeAsReceiver(reason string) {
+	t.closeOnce.Do(func() {
+		// Half-close the stream first so the sender's reader observes EOF
+		// immediately and closes the QUIC connection cleanly.
+		t.writeMu.Lock()
+		_ = t.stream.Close()
+		t.writeMu.Unlock()
+
 		timer := time.NewTimer(gracefulCloseWait)
 		select {
 		case <-t.conn.Context().Done():
@@ -168,15 +191,6 @@ func (t *irohTransport) closeAsSender(reason string) {
 		case <-timer.C:
 		}
 		_ = t.conn.CloseWithError(0, reason)
-		shutdownEndpoint(t.ep)
-	})
-}
-
-func (t *irohTransport) closeAsReceiver(reason string) {
-	t.closeOnce.Do(func() {
-		_ = t.conn.CloseWithError(0, reason)
-		// Allow RelayActor to flush CONNECTION_CLOSE over the relay WebSocket
-		// before Endpoint.Shutdown cancels serveCtx.
 		time.Sleep(receiverCloseFlush)
 		shutdownEndpoint(t.ep)
 	})
@@ -186,6 +200,7 @@ func (t *irohTransport) abortNow() {
 	t.closeOnce.Do(func() {
 		if t.conn != nil {
 			_ = t.conn.CloseWithError(0, "aborted")
+			time.Sleep(receiverCloseFlush)
 		}
 		if t.ep != nil {
 			shutdownEndpoint(t.ep)
@@ -193,35 +208,16 @@ func (t *irohTransport) abortNow() {
 	})
 }
 
-type pipeTransport struct {
-	conn      net.Conn
-	writeMu   sync.Mutex
-	closeOnce sync.Once
-}
-
-func (t *pipeTransport) readFrame(maxLen int) ([]byte, error) {
-	return readFramed(t.conn, maxLen)
-}
-
-func (t *pipeTransport) writeFrame(body []byte) error {
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	_ = t.conn.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
-	err := writeFramed(t.conn, body)
-	_ = t.conn.SetWriteDeadline(time.Time{})
-	return err
-}
-
-func (t *pipeTransport) closeAsSender(_ string) {
-	t.closeOnce.Do(func() { _ = t.conn.Close() })
-}
-
-func (t *pipeTransport) closeAsReceiver(_ string) {
-	t.closeOnce.Do(func() { _ = t.conn.Close() })
-}
-
-func (t *pipeTransport) abortNow() {
-	t.closeOnce.Do(func() { _ = t.conn.Close() })
+func (t *irohTransport) peerCloseError(err error) error {
+	if mapped := classifyPeerCloseError(err); mapped != nil {
+		return mapped
+	}
+	if t.conn != nil {
+		if mapped := classifyPeerCloseError(context.Cause(t.conn.Context())); mapped != nil {
+			return mapped
+		}
+	}
+	return ErrPeerDisconnected
 }
 
 type acceptedPeer struct {
@@ -230,17 +226,192 @@ type acceptedPeer struct {
 }
 
 type displayerBind struct {
-	ep          *iroh.Endpoint
-	payload     Payload
-	encoded     string
-	winnerCh    chan acceptedPeer
-	acceptStop  context.CancelFunc
-	acceptDone  chan struct{}
+	ep           *iroh.Endpoint
+	payload      payload
+	encoded      string
+	winnerCh     chan acceptedPeer
+	acceptStop   context.CancelFunc
+	acceptDone   chan struct{}
+	inFlightCtx  context.Context
+	inFlightStop context.CancelFunc
+	inFlightWG   sync.WaitGroup
+
+	closeWhy    atomic.Pointer[abortReason]
+	closing     atomic.Bool
+	closedAny   atomic.Bool
 	slotClaimed atomic.Bool
 	inFlight    atomic.Int32
 }
 
-func bindDisplayer(ctx context.Context, role Role, relayURLs []string, allowInsecure bool) (*displayerBind, error) {
+func (db *displayerBind) stopAccept() {
+	db.inFlightStop()
+	db.acceptStop()
+}
+
+func (db *displayerBind) closeReason() string {
+	if r := db.closeWhy.Load(); r != nil && *r != "" {
+		return string(*r)
+	}
+	if db.slotClaimed.Load() {
+		return string(abortBusy)
+	}
+	return string(abortRejected)
+}
+
+func (db *displayerBind) shutdownUnused(reason abortReason) {
+	db.closeWhy.Store(&reason)
+	db.closing.Store(true)
+	db.inFlightStop()
+	db.inFlightWG.Wait()
+
+	// Drain any winner that passed init right as the session cancelled or
+	// expired so it receives an explicit abort/close instead of hanging until
+	// QUIC idle timeout.
+	select {
+	case winner := <-db.winnerCh:
+		db.closedAny.Store(true)
+		_ = winner.tr.writeFrame(marshalAbort(reason))
+		if it, ok := winner.tr.(*irohTransport); ok {
+			it.writeMu.Lock()
+			_ = it.stream.Close()
+			it.writeMu.Unlock()
+			_ = it.conn.CloseWithError(0, string(reason))
+		} else {
+			winner.tr.abortNow()
+		}
+	default:
+	}
+
+	// Keep acceptLoop refusing late handshakes and RelayActor alive briefly so
+	// every CONNECTION_CLOSE flushes before Endpoint.Shutdown cancels serveCtx.
+	time.Sleep(receiverCloseFlush)
+	db.acceptStop()
+	shutdownEndpoint(db.ep)
+	<-db.acceptDone
+	db.payload.zero()
+}
+
+func (db *displayerBind) acceptLoop(ctx context.Context) {
+	defer close(db.acceptDone)
+	for {
+		in, err := db.ep.AcceptIncoming(ctx)
+		if err != nil {
+			return
+		}
+		if db.closing.Load() {
+			db.closedAny.Store(true)
+			in.Refuse()
+			continue
+		}
+		if db.slotClaimed.Load() {
+			in.Refuse()
+			continue
+		}
+		if db.inFlight.Add(1) > maxPreProofInFlight {
+			db.inFlight.Add(-1)
+			in.Refuse()
+			continue
+		}
+		db.inFlightWG.Add(1)
+		go db.handleIncoming(db.inFlightCtx, in)
+	}
+}
+
+func (db *displayerBind) handleIncoming(ctx context.Context, in *iroh.Incoming) {
+	defer db.inFlightWG.Done()
+	defer db.inFlight.Add(-1)
+
+	// One total deadline covers handshake completion, stream open, and reading
+	// the initial admission frame.
+	deadline := time.Now().Add(preInitTimeout)
+	initCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	accepting, err := in.Accept()
+	if err != nil {
+		in.Refuse()
+		return
+	}
+	conn, err := accepting.Connection(initCtx)
+	if err != nil {
+		db.closedAny.Store(true)
+		in.Refuse()
+		return
+	}
+	stopCancelClose := context.AfterFunc(ctx, func() {
+		db.closedAny.Store(true)
+		_ = conn.CloseWithError(0, db.closeReason())
+	})
+	if ctx.Err() != nil {
+		stopCancelClose()
+		db.closedAny.Store(true)
+		_ = conn.CloseWithError(0, db.closeReason())
+		return
+	}
+
+	stream, err := conn.AcceptStream(initCtx)
+	if err != nil {
+		stopCancelClose()
+		_ = conn.CloseWithError(0, "no stream")
+		return
+	}
+
+	_ = stream.SetDeadline(deadline)
+	frame, err := readFramed(stream, maxPreInitFrame)
+	if err != nil {
+		stopCancelClose()
+		_ = conn.CloseWithError(0, "bad init")
+		return
+	}
+	var msg initMsg
+	if err := json.Unmarshal(frame, &msg); err != nil || msg.Type != "init" || len(msg.MAC) != 32 {
+		stopCancelClose()
+		_ = conn.CloseWithError(0, "bad init")
+		return
+	}
+
+	scannerID := conn.RemoteID().Bytes()
+	wantMAC, err := initMAC(db.payload.secret, db.payload.displayerID, scannerID, db.payload.raw)
+	if err != nil || !hmac.Equal(msg.MAC, wantMAC[:]) {
+		stopCancelClose()
+		_ = conn.CloseWithError(0, "bad init")
+		return
+	}
+	_ = stream.SetDeadline(time.Time{})
+
+	if !stopCancelClose() {
+		db.closedAny.Store(true)
+		_ = conn.CloseWithError(0, db.closeReason())
+		return
+	}
+
+	if !db.slotClaimed.CompareAndSwap(false, true) {
+		body := marshalAbort(abortBusy)
+		_ = stream.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
+		_ = writeFramed(stream, body)
+		_ = stream.Close()
+		timer := time.NewTimer(gracefulCloseWait)
+		select {
+		case <-conn.Context().Done():
+			timer.Stop()
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		_ = conn.CloseWithError(0, "busy")
+		return
+	}
+
+	tr := &irohTransport{ep: db.ep, conn: conn, stream: stream}
+	select {
+	case db.winnerCh <- acceptedPeer{tr: tr, scannerID: scannerID}:
+	case <-ctx.Done():
+		db.closedAny.Store(true)
+		_ = conn.CloseWithError(0, db.closeReason())
+	}
+}
+
+func bindDisplayer(ctx context.Context, r role, relayURLs []string, allowInsecure bool) (db *displayerBind, err error) {
 	urls, err := normalizeRelayList(relayURLs, allowInsecure)
 	if err != nil {
 		return nil, err
@@ -255,16 +426,16 @@ func bindDisplayer(ctx context.Context, role Role, relayURLs []string, allowInse
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		rURL, err := netaddr.ParseRelayURL(normURL)
-		if err != nil {
-			lastErr = err
+		rURL, parseErr := netaddr.ParseRelayURL(normURL)
+		if parseErr != nil {
+			lastErr = parseErr
 			continue
 		}
-		sk, err := key.GenerateSecretKey()
-		if err != nil {
-			return nil, fmt.Errorf("generate endpoint key: %w", err)
+		sk, keyErr := key.GenerateSecretKey()
+		if keyErr != nil {
+			return nil, fmt.Errorf("generate endpoint key: %w", keyErr)
 		}
-		cand, err := iroh.Bind(ctx,
+		cand, bindErr := iroh.Bind(ctx,
 			iroh.WithSecretKey(sk),
 			iroh.WithoutIPTransports(),
 			iroh.WithoutNetReport(),
@@ -273,8 +444,8 @@ func bindDisplayer(ctx context.Context, role Role, relayURLs []string, allowInse
 			iroh.WithRelayMode(relay.ModeCustomURLs(rURL)),
 			iroh.WithTransportConfig(&iroh.QUICTransportConfig{MaxIncomingStreams: 1}),
 		)
-		if err != nil {
-			lastErr = err
+		if bindErr != nil {
+			lastErr = bindErr
 			continue
 		}
 
@@ -282,14 +453,14 @@ func bindDisplayer(ctx context.Context, role Role, relayURLs []string, allowInse
 		// so a single broken relay does not burn the full timeout or spin retries.
 		fastFail := i < len(urls)-1
 		waitCtx, cancel := context.WithTimeout(ctx, relayConnectTimeout)
-		err = waitRelayConnected(waitCtx, cand, fastFail)
+		waitErr := waitRelayConnected(waitCtx, cand, fastFail)
 		cancel()
-		if err == nil {
+		if waitErr == nil {
 			ep = cand
 			chosenURL = normURL
 			break
 		}
-		lastErr = err
+		lastErr = waitErr
 		shutdownEndpoint(cand)
 	}
 	if ep == nil {
@@ -305,142 +476,51 @@ func bindDisplayer(ctx context.Context, role Role, relayURLs []string, allowInse
 		return nil, fmt.Errorf("generate pairing secret: %w", err)
 	}
 
-	encoded, payload, err := EncodePayload(Payload{
-		DisplayerRole: role,
-		DisplayerID:   ep.ID().Bytes(),
-		Secret:        secret,
-		RelayURL:      chosenURL,
+	encoded, p, err := encodePayload(payload{
+		displayerRole: r,
+		displayerID:   ep.ID().Bytes(),
+		secret:        secret,
+		relayURL:      chosenURL,
 	}, allowInsecure)
 	if err != nil {
+		clear(secret[:])
 		shutdownEndpoint(ep)
 		return nil, err
 	}
 
 	acceptCtx, acceptStop := context.WithCancel(context.Background())
-	db := &displayerBind{
-		ep:         ep,
-		payload:    payload,
-		encoded:    encoded,
-		winnerCh:   make(chan acceptedPeer, 1),
-		acceptStop: acceptStop,
-		acceptDone: make(chan struct{}),
+	inFlightCtx, inFlightStop := context.WithCancel(context.Background())
+	db = &displayerBind{
+		ep:           ep,
+		payload:      p,
+		encoded:      encoded,
+		winnerCh:     make(chan acceptedPeer, 1),
+		acceptStop:   acceptStop,
+		acceptDone:   make(chan struct{}),
+		inFlightCtx:  inFlightCtx,
+		inFlightStop: inFlightStop,
 	}
 	go db.acceptLoop(acceptCtx)
 	return db, nil
 }
 
-func (db *displayerBind) stopAccept() {
-	db.acceptStop()
-}
-
-func (db *displayerBind) shutdownUnused() {
-	db.acceptStop()
-	shutdownEndpoint(db.ep)
-	<-db.acceptDone
-}
-
-func (db *displayerBind) acceptLoop(ctx context.Context) {
-	defer close(db.acceptDone)
-	for {
-		in, err := db.ep.AcceptIncoming(ctx)
-		if err != nil {
-			return
-		}
-		if db.inFlight.Add(1) > maxPreProofInFlight {
-			db.inFlight.Add(-1)
-			in.Refuse()
-			continue
-		}
-		go db.handleIncoming(ctx, in)
-	}
-}
-
-func (db *displayerBind) handleIncoming(ctx context.Context, in *iroh.Incoming) {
-	defer db.inFlight.Add(-1)
-
-	initCtx, cancel := context.WithTimeout(ctx, preInitTimeout)
-	defer cancel()
-
-	accepting, err := in.Accept()
+func dialDisplayer(ctx context.Context, p payload, allowInsecure bool) (peer acceptedPeer, err error) {
+	normURL, err := NormalizeRelayURL(p.relayURL, allowInsecure)
 	if err != nil {
-		in.Refuse()
-		return
-	}
-	conn, err := accepting.Connection(initCtx)
-	if err != nil {
-		return
-	}
-	stream, err := conn.AcceptStream(initCtx)
-	if err != nil {
-		_ = conn.CloseWithError(0, "no stream")
-		return
-	}
-
-	_ = stream.SetDeadline(time.Now().Add(preInitTimeout))
-	frame, err := readFramed(stream, maxPreInitFrame)
-	if err != nil {
-		_ = conn.CloseWithError(0, "bad init")
-		return
-	}
-	var msg initMsg
-	if err := json.Unmarshal(frame, &msg); err != nil || msg.Type != "init" || len(msg.MAC) != 32 {
-		_ = conn.CloseWithError(0, "bad init")
-		return
-	}
-
-	scannerID := conn.RemoteID().Bytes()
-	wantMAC, err := InitMAC(db.payload.Secret, db.payload.DisplayerID, scannerID, db.payload.Raw)
-	if err != nil || !hmac.Equal(msg.MAC, wantMAC[:]) {
-		_ = conn.CloseWithError(0, "bad init")
-		return
-	}
-	_ = stream.SetDeadline(time.Time{})
-
-	if !db.slotClaimed.CompareAndSwap(false, true) {
-		body, _ := json.Marshal(abortMsg{Type: "abort", Reason: abortBusy})
-		_ = stream.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
-		_ = writeFramed(stream, body)
-		_ = stream.Close()
-		timer := time.NewTimer(gracefulCloseWait)
-		select {
-		case <-conn.Context().Done():
-			timer.Stop()
-		case <-timer.C:
-		}
-		_ = conn.CloseWithError(0, "busy")
-		return
-	}
-
-	tr := &irohTransport{ep: db.ep, conn: conn, stream: stream}
-	select {
-	case db.winnerCh <- acceptedPeer{tr: tr, scannerID: scannerID}:
-	case <-ctx.Done():
-		tr.abortNow()
-	}
-}
-
-type dialResult struct {
-	tr        pairTransport
-	scannerID [32]byte
-}
-
-func dialDisplayer(ctx context.Context, p Payload, allowInsecure bool) (dialResult, error) {
-	normURL, err := NormalizeRelayURL(p.RelayURL, allowInsecure)
-	if err != nil {
-		return dialResult{}, fmt.Errorf("%w: %v", ErrBadPayload, err)
+		return acceptedPeer{}, fmt.Errorf("%w: %v", ErrBadPayload, err)
 	}
 	rURL, err := netaddr.ParseRelayURL(normURL)
 	if err != nil {
-		return dialResult{}, fmt.Errorf("%w: %v", ErrBadPayload, err)
+		return acceptedPeer{}, fmt.Errorf("%w: %v", ErrBadPayload, err)
 	}
-	displayerID, err := key.NewEndpointID(p.DisplayerID)
+	displayerID, err := key.NewEndpointID(p.displayerID)
 	if err != nil {
-		return dialResult{}, fmt.Errorf("%w: %v", ErrBadPayload, err)
+		return acceptedPeer{}, fmt.Errorf("%w: %v", ErrBadPayload, err)
 	}
 
 	sk, err := key.GenerateSecretKey()
 	if err != nil {
-		return dialResult{}, fmt.Errorf("generate endpoint key: %w", err)
+		return acceptedPeer{}, fmt.Errorf("generate endpoint key: %w", err)
 	}
 	ep, err := iroh.Bind(ctx,
 		iroh.WithSecretKey(sk),
@@ -451,7 +531,7 @@ func dialDisplayer(ctx context.Context, p Payload, allowInsecure bool) (dialResu
 		iroh.WithTransportConfig(&iroh.QUICTransportConfig{MaxIncomingStreams: 1}),
 	)
 	if err != nil {
-		return dialResult{}, fmt.Errorf("%w: %v", ErrRelayUnreachable, err)
+		return acceptedPeer{}, fmt.Errorf("%w: %v", ErrRelayUnreachable, err)
 	}
 
 	waitCtx, waitCancel := context.WithTimeout(ctx, relayConnectTimeout)
@@ -460,9 +540,9 @@ func dialDisplayer(ctx context.Context, p Payload, allowInsecure bool) (dialResu
 	if err != nil {
 		shutdownEndpoint(ep)
 		if ctx.Err() != nil {
-			return dialResult{}, ctx.Err()
+			return acceptedPeer{}, ctx.Err()
 		}
-		return dialResult{}, fmt.Errorf("%w: %v", ErrRelayUnreachable, err)
+		return acceptedPeer{}, fmt.Errorf("%w: %v", ErrRelayUnreachable, err)
 	}
 
 	addr := netaddr.NewEndpointAddr(displayerID).WithRelayURL(rURL)
@@ -470,37 +550,78 @@ func dialDisplayer(ctx context.Context, p Payload, allowInsecure bool) (dialResu
 	if err != nil {
 		shutdownEndpoint(ep)
 		if ctx.Err() != nil {
-			return dialResult{}, ctx.Err()
+			return acceptedPeer{}, ctx.Err()
 		}
-		return dialResult{}, fmt.Errorf("%w: %v", ErrRelayUnreachable, err)
+		if mapped := classifyPeerCloseError(err); mapped != nil {
+			return acceptedPeer{}, mapped
+		}
+		// Relay connection succeeded above, so a Connect failure means the
+		// displaying peer is unreachable or gone; omit raw go-iroh text so
+		// the ephemeral endpoint id never reaches logs.
+		return acceptedPeer{}, ErrPeerDisconnected
 	}
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
+		mapped := classifyPeerCloseError(err)
+		if mapped == nil {
+			mapped = classifyPeerCloseError(context.Cause(conn.Context()))
+		}
 		_ = conn.CloseWithError(0, "open stream failed")
 		shutdownEndpoint(ep)
-		return dialResult{}, fmt.Errorf("%w: %v", ErrPeerDisconnected, err)
+		if mapped != nil {
+			return acceptedPeer{}, mapped
+		}
+		return acceptedPeer{}, ErrPeerDisconnected
 	}
 
 	scannerID := ep.ID().Bytes()
-	mac, err := InitMAC(p.Secret, p.DisplayerID, scannerID, p.Raw)
+	mac, err := initMAC(p.secret, p.displayerID, scannerID, p.raw)
 	if err != nil {
 		_ = conn.CloseWithError(0, "init failed")
 		shutdownEndpoint(ep)
-		return dialResult{}, err
+		return acceptedPeer{}, err
 	}
 	initBody, err := json.Marshal(initMsg{Type: "init", MAC: mac[:]})
 	if err != nil {
 		_ = conn.CloseWithError(0, "init failed")
 		shutdownEndpoint(ep)
-		return dialResult{}, err
+		return acceptedPeer{}, err
 	}
 
 	tr := &irohTransport{ep: ep, conn: conn, stream: stream}
 	if err := tr.writeFrame(initBody); err != nil {
+		mapped := tr.peerCloseError(err)
 		tr.abortNow()
-		return dialResult{}, fmt.Errorf("%w: %v", ErrPeerDisconnected, err)
+		return acceptedPeer{}, mapped
 	}
-	return dialResult{tr: tr, scannerID: scannerID}, nil
+	return acceptedPeer{tr: tr, scannerID: scannerID}, nil
+}
+
+func classifyPeerCloseError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if appErr, ok := iroh.AsApplicationError(err); ok && appErr.Remote {
+		switch appErr.Reason {
+		case "refused", string(abortBusy):
+			return ErrBusy
+		case string(abortRejected):
+			return ErrRejected
+		case string(abortExpired):
+			return ErrExpired
+		case string(abortProtocolError):
+			return ErrProtocolError
+		default:
+			return nil
+		}
+	}
+	// RFC 9000 §10.2.3: when a server calls CloseWithError (in.Refuse) before
+	// 1-RTT handshake confirmation, QUIC transmits transport error 0x0c
+	// (APPLICATION_ERROR) with an empty reason phrase.
+	if strings.Contains(err.Error(), "APPLICATION_ERROR (remote)") {
+		return ErrBusy
+	}
+	return nil
 }
 
 func normalizeRelayList(relayURLs []string, allowInsecure bool) ([]string, error) {
@@ -511,7 +632,7 @@ func normalizeRelayList(relayURLs []string, allowInsecure bool) ([]string, error
 	for _, raw := range relayURLs {
 		norm, err := NormalizeRelayURL(raw, allowInsecure)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrBadPayload, err)
+			return nil, fmt.Errorf("pairing: invalid configured relay url %q: %w", raw, err)
 		}
 		out = append(out, norm)
 	}
@@ -589,20 +710,27 @@ func parseEnvelope(frame []byte) (string, error) {
 
 func parseAbortError(frame []byte) error {
 	var msg abortMsg
-	if err := json.Unmarshal(frame, &msg); err != nil || !msg.Reason.valid() {
+	if err := json.Unmarshal(frame, &msg); err != nil {
 		return ErrProtocolError
 	}
-	return msg.Reason.toError()
+	err, ok := msg.Reason.toError()
+	if !ok {
+		return ErrProtocolError
+	}
+	return err
 }
 
-func sendTerminalAndClose(tr pairTransport, body []byte, reason string) {
+func sendTerminalAndClose(tr pairTransport, body []byte, reason string, readerDone <-chan struct{}) {
 	if tr == nil {
 		return
 	}
-	_ = tr.writeFrame(body)
-	tr.closeAsSender(reason)
+	if err := tr.writeFrame(body); err != nil {
+		tr.abortNow()
+		return
+	}
+	tr.closeAsSender(reason, readerDone)
 }
 
-func sendAbortAndClose(tr pairTransport, reason abortReason) {
-	sendTerminalAndClose(tr, marshalAbort(reason), string(reason))
+func sendAbortAndClose(tr pairTransport, reason abortReason, readerDone <-chan struct{}) {
+	sendTerminalAndClose(tr, marshalAbort(reason), string(reason), readerDone)
 }

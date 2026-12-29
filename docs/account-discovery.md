@@ -21,7 +21,7 @@ members that advertise.
 ## Keys
 
 Both keys derive from the identity key, so a fresh device recomputes them
-from the mnemonic alone:
+from the mnemonic or 32-byte account seed alone:
 
 - `discoveryKey` (ed25519): slip-10 `m/99999'/2'` rooted in the identity
   key's 32-byte ed25519 seed (`crypto.AnysyncDiscoveryKeyPath`, frozen). It
@@ -163,7 +163,8 @@ Relay session and connection costs are those of
 
 ## Threats
 
-- **Enumeration** needs the derived public key, i.e. the mnemonic.
+- **Enumeration** needs the derived public key, i.e. the mnemonic or
+  account seed.
 - **Forgery / replay**: signature plus monotonic timestamp at the relay.
 - **Withholding**: several relays; the space layer still works for
   advertised spaces.

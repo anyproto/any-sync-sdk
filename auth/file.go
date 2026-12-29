@@ -89,6 +89,36 @@ type FileProvider struct {
 	accountKey accountKeyOnce
 }
 
+// Path returns the resolved wallet-file path.
+func (p *FileProvider) Path() string { return p.path }
+
+// Created reports whether the wallet was freshly generated on this
+// call to NewFileProvider. When Mnemonic() is non-empty, callers
+// typically display the phrase once for the user to back up;
+// seed-only wallets return an empty mnemonic.
+func (p *FileProvider) Created() bool { return p.created }
+
+// Mnemonic returns the BIP-39 phrase backing this wallet, or "" for a
+// seed-only wallet. Sensitive — only surface to the user on first launch.
+func (p *FileProvider) Mnemonic() string { return p.w.Mnemonic }
+
+// AccountKey returns the 64-byte raw Ed25519 account private key.
+func (p *FileProvider) AccountKey(_ context.Context) ([]byte, error) {
+	if len(p.w.AccountSeed) == ed25519.SeedSize {
+		return []byte(ed25519.NewKeyFromSeed(p.w.AccountSeed)), nil
+	}
+	return p.accountKey.get(p.w.Mnemonic, p.w.Index)
+}
+
+// DeviceKey returns the stored device private key (raw Ed25519).
+func (p *FileProvider) DeviceKey(_ context.Context) ([]byte, error) {
+	return slices.Clone(p.w.DeviceKey), nil
+}
+
+// AccountIndex returns the derivation index pinned in the wallet file.
+// Returns 0 (unused) for a seed-only wallet where Mnemonic() is "".
+func (p *FileProvider) AccountIndex() uint32 { return p.w.Index }
+
 // NewFileProvider returns the default provider. On first use it
 // generates a fresh mnemonic (or adopts cfg.Mnemonic / cfg.AccountSeed
 // when set) plus a fresh device key, writes them to Path, and marks
@@ -123,36 +153,6 @@ func NewFileProvider(cfg FileProviderConfig) (*FileProvider, error) {
 
 	return &FileProvider{path: cfg.Path, passkey: cfg.Passkey, w: w, created: created}, nil
 }
-
-// Path returns the resolved wallet-file path.
-func (p *FileProvider) Path() string { return p.path }
-
-// Created reports whether the wallet was freshly generated on this
-// call to NewFileProvider. Callers typically use it to display the
-// mnemonic to the user once ("write this down") the first time the
-// SDK is initialized.
-func (p *FileProvider) Created() bool { return p.created }
-
-// Mnemonic returns the BIP-39 phrase backing this wallet, or "" for a
-// seed-only wallet. Sensitive — only surface to the user on first launch.
-func (p *FileProvider) Mnemonic() string { return p.w.Mnemonic }
-
-// AccountKey returns the 64-byte raw Ed25519 account private key.
-func (p *FileProvider) AccountKey(_ context.Context) ([]byte, error) {
-	if len(p.w.AccountSeed) == ed25519.SeedSize {
-		return []byte(ed25519.NewKeyFromSeed(p.w.AccountSeed)), nil
-	}
-	return p.accountKey.get(p.w.Mnemonic, p.w.Index)
-}
-
-// DeviceKey returns the stored device private key (raw Ed25519).
-func (p *FileProvider) DeviceKey(_ context.Context) ([]byte, error) {
-	return slices.Clone(p.w.DeviceKey), nil
-}
-
-// AccountIndex returns the derivation index pinned in the wallet file.
-// Returns 0 (unused) for a seed-only wallet where Mnemonic() is "".
-func (p *FileProvider) AccountIndex() uint32 { return p.w.Index }
 
 type wallet struct {
 	Mnemonic    string
@@ -215,6 +215,15 @@ func reconcileExistingWallet(cfg FileProviderConfig, w *wallet) error {
 	if len(cfg.AccountSeed) == 0 && cfg.Mnemonic == "" {
 		return nil
 	}
+	if cfg.Mnemonic != "" && w.Mnemonic != "" {
+		if cfg.Mnemonic != w.Mnemonic {
+			return ErrMnemonicMismatch
+		}
+		if cfg.Index != w.Index {
+			return fmt.Errorf("%w: wallet is index %d, requested %d", ErrMnemonicMismatch, w.Index, cfg.Index)
+		}
+		return nil
+	}
 	fileSeed, err := walletSeedBytes(w)
 	if err != nil {
 		return err
@@ -225,30 +234,24 @@ func reconcileExistingWallet(cfg FileProviderConfig, w *wallet) error {
 		}
 		return nil
 	}
-	// cfg.Mnemonic is set.
-	if w.Mnemonic != "" {
-		if cfg.Mnemonic != w.Mnemonic {
-			return ErrMnemonicMismatch
-		}
-		if cfg.Index != w.Index {
-			return fmt.Errorf("%w: wallet is index %d, requested %d", ErrMnemonicMismatch, w.Index, cfg.Index)
-		}
-		return nil
-	}
-	// Existing wallet is seed-only: verify derived seed matches, then upgrade in place.
+	// Existing wallet is seed-only: verify derived seed matches, then upgrade atomically.
 	_, raw, err := DeriveAccount(cfg.Mnemonic, cfg.Index)
 	if err != nil {
 		return err
 	}
+	defer clear(raw)
 	if subtle.ConstantTimeCompare(fileSeed, raw[:ed25519.SeedSize]) != 1 {
 		return ErrMnemonicMismatch
 	}
-	w.Mnemonic = cfg.Mnemonic
-	w.Index = cfg.Index
-	w.AccountSeed = nil
-	if err := saveWallet(cfg.Path, cfg.Passkey, w); err != nil {
+	upgraded := &wallet{
+		Mnemonic:  cfg.Mnemonic,
+		DeviceKey: w.DeviceKey,
+		Index:     cfg.Index,
+	}
+	if err := saveWallet(cfg.Path, cfg.Passkey, upgraded); err != nil {
 		return fmt.Errorf("upgrade wallet: %w", err)
 	}
+	*w = *upgraded
 	return nil
 }
 
@@ -258,9 +261,11 @@ func walletSeedBytes(w *wallet) ([]byte, error) {
 	}
 	_, raw, err := DeriveAccount(w.Mnemonic, w.Index)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("parse payload: invalid stored mnemonic")
 	}
-	return raw[:ed25519.SeedSize], nil
+	seed := slices.Clone(raw[:ed25519.SeedSize])
+	clear(raw)
+	return seed, nil
 }
 
 // generateWallet builds a fresh phrase-backed wallet. An empty mnemonic
@@ -325,7 +330,7 @@ func loadWallet(path, passkey string) (*wallet, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode device key: %w", err)
 	}
-	if err := validateRawEd25519Key("device key", devKey); err != nil {
+	if err := validateRawEd25519Key("device key", devKey, false); err != nil {
 		return nil, fmt.Errorf("parse payload: %w", err)
 	}
 	hasMnemonic := p.Mnemonic != ""
@@ -343,14 +348,15 @@ func loadWallet(path, passkey string) (*wallet, error) {
 			return nil, fmt.Errorf("decode account seed: %w", err)
 		}
 		if len(seed) != ed25519.SeedSize {
-			return nil, fmt.Errorf("parse payload: %w: expected %d bytes, got %d", ErrInvalidAccountSeed, ed25519.SeedSize, len(seed))
+			return nil, fmt.Errorf("parse payload: invalid stored account seed length: expected %d bytes, got %d", ed25519.SeedSize, len(seed))
 		}
 	}
 	return &wallet{Mnemonic: p.Mnemonic, AccountSeed: seed, DeviceKey: devKey, Index: p.Index}, nil
 }
 
 func saveWallet(path, passkey string, w *wallet) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 
@@ -382,7 +388,39 @@ func saveWallet(path, passkey string, w *wallet) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, body, 0o600)
+	return writeFileAtomic(path, body, 0o600)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".wallet-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func encryptPayload(p walletPayload, passkey string) (*walletCrypt, error) {
@@ -440,6 +478,9 @@ func decryptPayload(c *walletCrypt, passkey string) (walletPayload, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
 		return walletPayload{}, err
+	}
+	if len(nonce) != gcm.NonceSize() {
+		return walletPayload{}, ErrWrongPasskey
 	}
 	pt, err := gcm.Open(nil, nonce, ct, nil)
 	if err != nil {

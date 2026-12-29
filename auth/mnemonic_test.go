@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -118,21 +119,40 @@ func TestNewKeyProvider(t *testing.T) {
 		t.Fatal("no device key: want an error")
 	}
 
-	// Reject 32-byte seeds and other bad key lengths; accept 96-byte keys.
+	// Reject 32-byte seeds and other bad key lengths; accept 96-byte legacy
+	// keys (seed || pub || pub) and reject 96-byte keys with mismatched suffix.
 	_, err = NewKeyProvider(KeyConfig{AccountKey: acc[:ed25519.SeedSize], DeviceKey: dev})
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "AccountFromSeed")
 	_, err = NewKeyProvider(KeyConfig{AccountKey: acc, DeviceKey: dev[:ed25519.SeedSize]})
 	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "AccountFromSeed")
 
-	extAcc := make([]byte, rawEd25519ExtendedSize)
-	copy(extAcc, acc)
-	extDev := make([]byte, rawEd25519ExtendedSize)
-	copy(extDev, dev)
+	extAcc := slices.Concat(acc, acc[ed25519.SeedSize:])
+	extDev := slices.Concat(dev, dev[ed25519.SeedSize:])
 	pExt, err := NewKeyProvider(KeyConfig{AccountKey: extAcc, DeviceKey: extDev})
 	require.NoError(t, err)
 	gotExt, err := pExt.AccountKey(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, extAcc, gotExt)
+
+	badExt := make([]byte, 96)
+	copy(badExt, acc)
+	_, err = NewKeyProvider(KeyConfig{AccountKey: badExt, DeviceKey: dev})
+	require.Error(t, err)
+	badExtDev := make([]byte, 96)
+	copy(badExtDev, dev)
+	_, err = NewKeyProvider(KeyConfig{AccountKey: acc, DeviceKey: badExtDev})
+	require.Error(t, err)
+
+	ok := make([]byte, ed25519.PrivateKeySize)
+	for n := range 131 {
+		wantOK := n == 64 || n == 96
+		_, err := NewKeyProvider(KeyConfig{AccountKey: make([]byte, n), DeviceKey: ok})
+		assert.Equal(t, wantOK, err == nil, "account len %d", n)
+		_, err = NewKeyProvider(KeyConfig{AccountKey: ok, DeviceKey: make([]byte, n)})
+		assert.Equal(t, wantOK, err == nil, "device len %d", n)
+	}
 }
 
 func TestAccountFromSeed_MatchesDeriveAccountAndDerivedACL(t *testing.T) {

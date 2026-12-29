@@ -6,30 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-)
 
-// rawEd25519ExtendedSize is the 96-byte Ed25519 private key encoding
-// accepted alongside the standard 64-byte form by any-sync's
-// UnmarshalEd25519PrivateKey.
-const rawEd25519ExtendedSize = 96
+	"github.com/anyproto/any-sync/util/crypto"
+)
 
 // KeyConfig builds a Provider from keys the host already holds: an
 // account key (from DeriveAccount or AccountFromSeed) and a stored
-// device key, both raw Ed25519 private keys (64 or 96 bytes).
+// device key, both raw Ed25519 private keys (64 bytes, or the 96-byte
+// legacy any-sync form).
 type KeyConfig struct {
 	AccountKey []byte
 	DeviceKey  []byte
-}
-
-// NewKeyProvider returns a Provider serving cfg's keys as given.
-func NewKeyProvider(cfg KeyConfig) (Provider, error) {
-	if err := validateRawEd25519Key("account key", cfg.AccountKey); err != nil {
-		return nil, err
-	}
-	if err := validateRawEd25519Key("device key", cfg.DeviceKey); err != nil {
-		return nil, err
-	}
-	return keyProvider{account: slices.Clone(cfg.AccountKey), device: slices.Clone(cfg.DeviceKey)}, nil
 }
 
 type keyProvider struct{ account, device []byte }
@@ -37,13 +24,26 @@ type keyProvider struct{ account, device []byte }
 func (p keyProvider) AccountKey(context.Context) ([]byte, error) { return slices.Clone(p.account), nil }
 func (p keyProvider) DeviceKey(context.Context) ([]byte, error)  { return slices.Clone(p.device), nil }
 
-func validateRawEd25519Key(name string, raw []byte) error {
+// NewKeyProvider returns a Provider serving cfg's keys as given.
+func NewKeyProvider(cfg KeyConfig) (Provider, error) {
+	if err := validateRawEd25519Key("account key", cfg.AccountKey, true); err != nil {
+		return nil, err
+	}
+	if err := validateRawEd25519Key("device key", cfg.DeviceKey, false); err != nil {
+		return nil, err
+	}
+	return keyProvider{account: slices.Clone(cfg.AccountKey), device: slices.Clone(cfg.DeviceKey)}, nil
+}
+
+func validateRawEd25519Key(name string, raw []byte, isAccount bool) error {
 	if len(raw) == 0 {
 		return errors.New(name + " is required")
 	}
-	if len(raw) != ed25519.PrivateKeySize && len(raw) != rawEd25519ExtendedSize {
-		return fmt.Errorf("%s must be %d or %d bytes (raw Ed25519 private key), got %d; use AccountFromSeed for a 32-byte seed",
-			name, ed25519.PrivateKeySize, rawEd25519ExtendedSize, len(raw))
+	if _, err := crypto.UnmarshalEd25519PrivateKey(raw); err != nil {
+		if isAccount && len(raw) == ed25519.SeedSize {
+			return fmt.Errorf("%s must be a raw Ed25519 private key, got %d bytes; use AccountFromSeed for a 32-byte account seed", name, len(raw))
+		}
+		return fmt.Errorf("invalid %s (%d bytes): %w", name, len(raw), err)
 	}
 	return nil
 }

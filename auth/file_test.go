@@ -3,11 +3,15 @@ package auth
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/pbkdf2"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -428,5 +432,254 @@ func TestFileProvider_AccountSeedValidationAndCorruptFiles(t *testing.T) {
 		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
 		_, err := NewFileProvider(FileProviderConfig{Path: p})
 		require.Error(t, err, name)
+		assert.NotErrorIs(t, err, ErrInvalidAccountSeed, name)
+	}
+}
+
+func TestFileProvider_CorruptStoredCredentialsDoNotUseCallerSentinels(t *testing.T) {
+	m, err := GenerateMnemonic()
+	require.NoError(t, err)
+	_, raw, err := DeriveAccount(m, DefaultAccountIndex)
+	require.NoError(t, err)
+	seed := raw[:ed25519.SeedSize]
+	dev, err := GenerateDeviceKey(context.Background())
+	require.NoError(t, err)
+	devB64 := base64.StdEncoding.EncodeToString(dev)
+
+	t.Run("damaged_stored_phrase", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		body := fmt.Sprintf(`{"version":1,"payload":{"mnemonic":"damaged phrase","deviceKey":%q,"index":1}}`, devB64)
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+
+		_, err := NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrInvalidMnemonic)
+		assert.ErrorIs(t, err, ErrMnemonicMismatch)
+
+		_, err = NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrInvalidMnemonic)
+	})
+
+	t.Run("corrupt_stored_seed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		body := fmt.Sprintf(`{"version":1,"payload":{"accountSeed":%q,"deviceKey":%q}}`,
+			base64.StdEncoding.EncodeToString(seed[:10]), devB64)
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+
+		for name, cfg := range map[string]FileProviderConfig{
+			"no credential": {Path: path},
+			"valid seed":    {Path: path, AccountSeed: seed},
+		} {
+			_, err := NewFileProvider(cfg)
+			require.Error(t, err, name)
+			assert.NotErrorIs(t, err, ErrInvalidAccountSeed, name)
+		}
+	})
+
+	t.Run("damaged_nonce_does_not_panic", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		crypt := sealWalletBodyForTest(t, `{}`, "pk")
+		crypt.Nonce = ""
+		rawEnv, err := json.Marshal(walletEnvelope{Version: 1, Crypt: crypt})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, rawEnv, 0o600))
+
+		assert.NotPanics(t, func() {
+			_, err = NewFileProvider(FileProviderConfig{Path: path, Passkey: "pk", AccountSeed: seed})
+			assert.ErrorIs(t, err, ErrWrongPasskey)
+		})
+	})
+}
+
+func TestFileProvider_OnDiskInvariantsAndDamagedFiles(t *testing.T) {
+	ctx := context.Background()
+	for _, passkey := range []string{"", "pk"} {
+		indexes := []uint32{0, DefaultAccountIndex, 7}
+		if passkey != "" {
+			indexes = []uint32{0, DefaultAccountIndex}
+		}
+		for _, index := range indexes {
+			t.Run(fmt.Sprintf("pass=%q/index=%d", passkey, index), func(t *testing.T) {
+				mA, err := GenerateMnemonic()
+				require.NoError(t, err)
+				_, keyA, err := DeriveAccount(mA, index)
+				require.NoError(t, err)
+				seedA := keyA[:ed25519.SeedSize]
+
+				mB, err := GenerateMnemonic()
+				require.NoError(t, err)
+				_, keyB, err := DeriveAccount(mB, index)
+				require.NoError(t, err)
+				seedB := keyB[:ed25519.SeedSize]
+
+				dir := t.TempDir()
+				seedPath := filepath.Join(dir, "seed.key")
+				phrasePath := filepath.Join(dir, "sub", "phrase.key")
+
+				ps, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, AccountSeed: seedA})
+				require.NoError(t, err)
+				pp, err := NewFileProvider(FileProviderConfig{Path: phrasePath, Passkey: passkey, Mnemonic: mA, Index: index})
+				require.NoError(t, err)
+				devS, err := ps.DeviceKey(ctx)
+				require.NoError(t, err)
+				devP, err := pp.DeviceKey(ctx)
+				require.NoError(t, err)
+
+				if passkey != "" {
+					seedRaw, err := os.ReadFile(seedPath)
+					require.NoError(t, err)
+					phraseRaw, err := os.ReadFile(phrasePath)
+					require.NoError(t, err)
+					combined := string(seedRaw) + string(phraseRaw)
+					for _, secret := range []string{"accountSeed", "mnemonic", "deviceKey", mA, base64.StdEncoding.EncodeToString(seedA)} {
+						assert.NotContains(t, combined, secret)
+					}
+				}
+
+				for _, tc := range []struct {
+					name string
+					path string
+					cfg  FileProviderConfig
+					want error
+				}{
+					{"seed/none", seedPath, FileProviderConfig{}, nil},
+					{"seed/none with index", seedPath, FileProviderConfig{Index: 5}, nil},
+					{"seed/same seed", seedPath, FileProviderConfig{AccountSeed: seedA}, nil},
+					{"seed/other seed", seedPath, FileProviderConfig{AccountSeed: seedB}, ErrAccountSeedMismatch},
+					{"seed/other phrase", seedPath, FileProviderConfig{Mnemonic: mB, Index: index}, ErrMnemonicMismatch},
+					{"seed/other index", seedPath, FileProviderConfig{Mnemonic: mA, Index: index + 1}, ErrMnemonicMismatch},
+					{"phrase/none", phrasePath, FileProviderConfig{}, nil},
+					{"phrase/same phrase", phrasePath, FileProviderConfig{Mnemonic: mA, Index: index}, nil},
+					{"phrase/same seed", phrasePath, FileProviderConfig{AccountSeed: seedA}, nil},
+					{"phrase/other seed", phrasePath, FileProviderConfig{AccountSeed: seedB}, ErrAccountSeedMismatch},
+					{"phrase/other phrase", phrasePath, FileProviderConfig{Mnemonic: mB, Index: index}, ErrMnemonicMismatch},
+					{"phrase/other index", phrasePath, FileProviderConfig{Mnemonic: mA, Index: index + 1}, ErrMnemonicMismatch},
+				} {
+					before, err := os.ReadFile(tc.path)
+					require.NoError(t, err)
+					tc.cfg.Path = tc.path
+					tc.cfg.Passkey = passkey
+					p, err := NewFileProvider(tc.cfg)
+					assert.ErrorIs(t, err, tc.want, tc.name)
+					after, readErr := os.ReadFile(tc.path)
+					require.NoError(t, readErr)
+					assert.Equal(t, before, after, "%s must not rewrite the file", tc.name)
+					if tc.want != nil {
+						continue
+					}
+					require.NoError(t, err, tc.name)
+					dev, err := p.DeviceKey(ctx)
+					require.NoError(t, err)
+					if tc.path == seedPath {
+						assert.Equal(t, devS, dev, tc.name)
+					} else {
+						assert.Equal(t, devP, dev, tc.name)
+					}
+				}
+
+				// Wrong, missing, or superfluous passkey on seed and phrase wallets.
+				for _, path := range []string{seedPath, phrasePath} {
+					before, err := os.ReadFile(path)
+					require.NoError(t, err)
+					for _, pk := range []string{"", "wrong"} {
+						if pk == passkey {
+							continue
+						}
+						_, err := NewFileProvider(FileProviderConfig{Path: path, Passkey: pk})
+						require.Error(t, err)
+						if passkey != "" && pk == "" {
+							assert.ErrorIs(t, err, ErrPasskeyRequired)
+						}
+						if passkey != "" && pk != "" {
+							assert.ErrorIs(t, err, ErrWrongPasskey)
+						}
+					}
+					after, err := os.ReadFile(path)
+					require.NoError(t, err)
+					assert.Equal(t, before, after)
+				}
+
+				// Upgrade preserves device key, permissions, encryption, and leaves no temp files.
+				up, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, Mnemonic: mA, Index: index})
+				require.NoError(t, err)
+				devUp, err := up.DeviceKey(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, devS, devUp)
+
+				ents, err := os.ReadDir(dir)
+				require.NoError(t, err)
+				assert.Len(t, ents, 2)
+				st, err := os.Stat(seedPath)
+				require.NoError(t, err)
+				assert.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+			})
+		}
+	}
+
+	t.Run("damaged_files_no_panic_or_secret_leak", func(t *testing.T) {
+		// Use a deterministic BIP-39 phrase whose words cannot collide with error prose.
+		const m = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+		_, raw, err := DeriveAccount(m, DefaultAccountIndex)
+		require.NoError(t, err)
+		seed := raw[:ed25519.SeedSize]
+		dev, err := GenerateDeviceKey(ctx)
+		require.NoError(t, err)
+		d := base64.StdEncoding.EncodeToString(dev)
+		s := base64.StdEncoding.EncodeToString(seed)
+		payloads := map[string]string{
+			"not base64":    fmt.Sprintf(`{"accountSeed":"!!!%s","deviceKey":%q}`, s, d),
+			"31 bytes":      fmt.Sprintf(`{"accountSeed":%q,"deviceKey":%q}`, base64.StdEncoding.EncodeToString(seed[:31]), d),
+			"64 bytes":      fmt.Sprintf(`{"accountSeed":%q,"deviceKey":%q}`, base64.StdEncoding.EncodeToString(raw), d),
+			"newlines only": fmt.Sprintf(`{"accountSeed":"\n","deviceKey":%q}`, d),
+			"short device":  fmt.Sprintf(`{"accountSeed":%q,"deviceKey":%q}`, s, base64.StdEncoding.EncodeToString(dev[:32])),
+			"no device":     fmt.Sprintf(`{"accountSeed":%q}`, s),
+			"empty":         `{}`,
+			"null":          `null`,
+			"both":          fmt.Sprintf(`{"mnemonic":%q,"accountSeed":%q,"deviceKey":%q}`, m, s, d),
+		}
+		for name, body := range payloads {
+			for _, passkey := range []string{"", "pk"} {
+				t.Run(name+"/"+passkey, func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "w")
+					env := walletEnvelope{Version: 1, Payload: json.RawMessage(body)}
+					if passkey != "" {
+						env = walletEnvelope{Version: 1, Crypt: sealWalletBodyForTest(t, body, passkey)}
+					}
+					rawEnv, err := json.Marshal(env)
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(path, rawEnv, 0o600))
+					for _, cfg := range []FileProviderConfig{{}, {AccountSeed: seed}, {Mnemonic: m, Index: DefaultAccountIndex}} {
+						cfg.Path, cfg.Passkey = path, passkey
+						require.NotPanics(t, func() { _, err = NewFileProvider(cfg) })
+						require.Error(t, err)
+						for _, secret := range append(strings.Fields(m), s, d) {
+							if len(secret) > 6 {
+								assert.NotContains(t, err.Error(), secret)
+							}
+						}
+						after, readErr := os.ReadFile(path)
+						require.NoError(t, readErr)
+						assert.Equal(t, rawEnv, after)
+					}
+				})
+			}
+		}
+	})
+}
+
+func sealWalletBodyForTest(t *testing.T, body, passkey string) *walletCrypt {
+	t.Helper()
+	salt := make([]byte, saltLen)
+	key, err := pbkdf2.Key(sha256.New, passkey, salt, pbkdf2Iterations, pbkdf2KeyLen)
+	require.NoError(t, err)
+	gcm, err := newGCM(key)
+	require.NoError(t, err)
+	nonce := make([]byte, gcm.NonceSize())
+	return &walletCrypt{
+		KDF:        fmt.Sprintf("pbkdf2-sha256/%d", pbkdf2Iterations),
+		Salt:       base64.StdEncoding.EncodeToString(salt),
+		Nonce:      base64.StdEncoding.EncodeToString(nonce),
+		Ciphertext: base64.StdEncoding.EncodeToString(gcm.Seal(nil, nonce, []byte(body), nil)),
 	}
 }

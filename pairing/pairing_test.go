@@ -3,74 +3,23 @@ package pairing
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/go-iroh/iroh"
 	"github.com/tmc/go-iroh/key"
 	"github.com/tmc/go-iroh/netaddr"
 	"github.com/tmc/go-iroh/relay"
-	"github.com/tmc/go-iroh/relayserver"
 )
-
-func testEndpointID(t *testing.T) [32]byte {
-	t.Helper()
-	sk, err := key.GenerateSecretKey()
-	require.NoError(t, err)
-	return sk.Public().EndpointID().Bytes()
-}
-
-func testAccountKey(t *testing.T) (priv crypto.PrivKey, accountId string, seed []byte) {
-	t.Helper()
-	priv, _, err := crypto.GenerateRandomEd25519KeyPair()
-	require.NoError(t, err)
-	raw, err := priv.Raw()
-	require.NoError(t, err)
-	return priv, priv.GetPublic().Account(), append([]byte(nil), raw[:ed25519.SeedSize]...)
-}
-
-func waitJoinerState(t *testing.T, s *JoinerSession, want JoinerState, timeout time.Duration) JoinerSnapshot {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		snap := s.Snapshot()
-		if snap.State == want || (snap.State.Terminal() && snap.State != want) {
-			require.Equal(t, want, snap.State, "unexpected terminal error: %v", snap.Error)
-			return snap
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	snap := s.Snapshot()
-	require.Equal(t, want, snap.State, "timed out waiting for joiner state %s (got %s, err=%v)", want, snap.State, snap.Error)
-	return snap
-}
-
-func waitHolderState(t *testing.T, s *HolderSession, want HolderState, timeout time.Duration) HolderSnapshot {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		snap := s.Snapshot()
-		if snap.State == want || (snap.State.Terminal() && snap.State != want) {
-			require.Equal(t, want, snap.State, "unexpected terminal error: %v", snap.Error)
-			return snap
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	snap := s.Snapshot()
-	require.Equal(t, want, snap.State, "timed out waiting for holder state %s (got %s, err=%v)", want, snap.State, snap.Error)
-	return snap
-}
 
 func TestPayload_EncodeParseAndValidation(t *testing.T) {
 	displayerID := testEndpointID(t)
@@ -79,105 +28,111 @@ func TestPayload_EncodeParseAndValidation(t *testing.T) {
 		secret[i] = byte(i + 1)
 	}
 
-	encoded, out, err := EncodePayload(Payload{
-		DisplayerRole: RoleJoiner,
-		DisplayerID:   displayerID,
-		Secret:        secret,
-		RelayURL:      "HTTPS://Relay-1.Any.Org/",
+	encoded, out, err := encodePayload(payload{
+		displayerRole: roleJoiner,
+		displayerID:   displayerID,
+		secret:        secret,
+		relayURL:      "HTTPS://Relay-1.Any.Org:443/",
 	}, false)
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(encoded, PayloadPrefix))
 	assert.Equal(t, strings.ToUpper(encoded), encoded)
 	assert.NotContains(t, encoded, "=")
-	assert.Equal(t, "https://relay-1.any.org", out.RelayURL)
+	assert.Equal(t, "https://relay-1.any.org", out.relayURL)
 
-	// Case-insensitive parse and trailing-slash allowlist normalization.
-	parsed, err := ParsePayload("  "+strings.ToLower(encoded)+"\n", ParseOptions{
-		CallerRole:    RoleHolder,
-		AllowedRelays: []string{"https://RELAY-1.any.org/"},
+	// Case-insensitive parse and normalized allowlist matching.
+	parsed, err := parsePayload("  "+strings.ToLower(encoded)+"\n", parseOptions{
+		callerRole:       roleHolder,
+		allowedRelays:    []string{"https://RELAY-1.any.org./"},
+		enforceAllowlist: true,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, out.Raw, parsed.Raw)
-	assert.Equal(t, out.DisplayerID, parsed.DisplayerID)
-	assert.Equal(t, out.Secret, parsed.Secret)
-	assert.Equal(t, out.RelayURL, parsed.RelayURL)
-	assert.Equal(t, RoleJoiner, parsed.DisplayerRole)
+	assert.Equal(t, out.raw, parsed.raw)
+	assert.Equal(t, out.displayerID, parsed.displayerID)
+	assert.Equal(t, out.secret, parsed.secret)
+	assert.Equal(t, out.relayURL, parsed.relayURL)
+	assert.Equal(t, roleJoiner, parsed.displayerRole)
 
 	// Wrong role rejected.
-	_, err = ParsePayload(encoded, ParseOptions{CallerRole: RoleJoiner})
+	_, err = parsePayload(encoded, parseOptions{callerRole: roleJoiner})
 	require.ErrorIs(t, err, ErrWrongRole)
 
-	// Unlisted relay rejected when allowlist is set.
-	_, err = ParsePayload(encoded, ParseOptions{
-		CallerRole:    RoleHolder,
-		AllowedRelays: []string{"https://relay-2.any.org"},
+	// Unlisted relay rejected when allowlist is enforced.
+	_, err = parsePayload(encoded, parseOptions{
+		callerRole:       roleHolder,
+		allowedRelays:    []string{"https://relay-2.any.org"},
+		enforceAllowlist: true,
 	})
 	require.ErrorIs(t, err, ErrBadPayload)
 
 	// Trailing bytes rejected.
-	withTrailing := append(append([]byte(nil), out.Raw...), 0x00)
+	withTrailing := append(slices.Clone(out.raw), 0x00)
 	trailingToken := PayloadPrefix + base32NoPad.EncodeToString(withTrailing)
-	_, err = ParsePayload(trailingToken, ParseOptions{CallerRole: RoleHolder})
+	_, err = parsePayload(trailingToken, parseOptions{callerRole: roleHolder})
 	require.ErrorIs(t, err, ErrBadPayload)
 
 	// Truncated payload rejected.
-	truncatedToken := PayloadPrefix + base32NoPad.EncodeToString(out.Raw[:len(out.Raw)-1])
-	_, err = ParsePayload(truncatedToken, ParseOptions{CallerRole: RoleHolder})
+	truncatedToken := PayloadPrefix + base32NoPad.EncodeToString(out.raw[:len(out.raw)-1])
+	_, err = parsePayload(truncatedToken, parseOptions{callerRole: roleHolder})
 	require.ErrorIs(t, err, ErrBadPayload)
 
 	// Wrong version rejected.
-	badVer := append([]byte(nil), out.Raw...)
+	badVer := slices.Clone(out.raw)
 	badVer[0] = 0x02
-	_, err = ParsePayload(PayloadPrefix+base32NoPad.EncodeToString(badVer), ParseOptions{})
+	_, err = parsePayload(PayloadPrefix+base32NoPad.EncodeToString(badVer), parseOptions{})
 	require.ErrorIs(t, err, ErrBadPayload)
 
-	// Plaintext http rejected unless AllowInsecure is true.
-	_, _, err = EncodePayload(Payload{
-		DisplayerRole: RoleHolder,
-		DisplayerID:   displayerID,
-		Secret:        secret,
-		RelayURL:      "http://127.0.0.1:8080/",
+	// Plaintext http rejected unless allowInsecure is true.
+	_, _, err = encodePayload(payload{
+		displayerRole: roleHolder,
+		displayerID:   displayerID,
+		secret:        secret,
+		relayURL:      "http://127.0.0.1:8080/",
 	}, false)
 	require.ErrorIs(t, err, ErrBadPayload)
 
-	httpEncoded, httpOut, err := EncodePayload(Payload{
-		DisplayerRole: RoleHolder,
-		DisplayerID:   displayerID,
-		Secret:        secret,
-		RelayURL:      "http://127.0.0.1:8080/",
+	httpEncoded, httpOut, err := encodePayload(payload{
+		displayerRole: roleHolder,
+		displayerID:   displayerID,
+		secret:        secret,
+		relayURL:      "http://127.0.0.1:8080/",
 	}, true)
 	require.NoError(t, err)
-	assert.Equal(t, "http://127.0.0.1:8080", httpOut.RelayURL)
+	assert.Equal(t, "http://127.0.0.1:8080", httpOut.relayURL)
 
-	_, err = ParsePayload(httpEncoded, ParseOptions{AllowInsecure: false})
+	_, err = parsePayload(httpEncoded, parseOptions{allowInsecure: false})
 	require.ErrorIs(t, err, ErrBadPayload)
 
-	parsedHTTP, err := ParsePayload(httpEncoded, ParseOptions{
-		CallerRole:    RoleJoiner,
-		AllowedRelays: []string{"http://127.0.0.1:8080/"},
-		AllowInsecure: true,
+	parsedHTTP, err := parsePayload(httpEncoded, parseOptions{
+		callerRole:       roleJoiner,
+		allowedRelays:    []string{"http://127.0.0.1:8080/"},
+		enforceAllowlist: true,
+		allowInsecure:    true,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "http://127.0.0.1:8080", parsedHTTP.RelayURL)
+	assert.Equal(t, "http://127.0.0.1:8080", parsedHTTP.relayURL)
 
-	// Reject userinfo, query, fragment, missing host.
+	// Reject userinfo, query, fragment, missing host, non-ASCII host.
 	for _, bad := range []string{
 		"",
 		"ftp://relay.any.org",
 		"https://",
+		"https://.",
 		"https://user:pass@relay.any.org",
 		"https://relay.any.org?foo=bar",
 		"https://relay.any.org#frag",
 		" https://relay.any.org",
+		"https://рф.example",
 	} {
 		_, err := NormalizeRelayURL(bad, true)
 		require.Error(t, err, "expected error for %q", bad)
 	}
 }
 
-func TestValidatePlainText(t *testing.T) {
+func TestValidatePlainTextAndPeerInfo(t *testing.T) {
 	require.NoError(t, ValidatePlainText("", 10))
 	require.NoError(t, ValidatePlainText("Alice's MacBook Pro 🖥️", 32))
+	require.NoError(t, PeerInfo{Name: "Alice's MacBook Pro 🖥️", OS: "darwin", Version: "1.0"}.Validate())
 
 	for _, bad := range []string{
 		"line1\nline2",
@@ -188,127 +143,111 @@ func TestValidatePlainText(t *testing.T) {
 		"lri\u2066isolate",
 		"rlm\u200fmark",
 		"sep\u2028line",
+		"zwsp\u200bmark",
+		"bom\ufeffmark",
+		"wj\u2060mark",
+		"shy\u00admark",
+		"hangul\u3164fill",
+		"zwj\u200dmark",
+		"tag\U000e0041mark",
+		"ann\ufff9mark",
+		"nel\u0085mark",
+		"swap\u206amark",
 		string([]byte{0xff, 0xfe}),
 		"123456",
 	} {
 		require.Error(t, ValidatePlainText(bad, 5), "expected rejection for %q", bad)
 	}
+
+	// PeerInfo.Validate rejects empty, whitespace-only, invisible, and combining-only names with ErrBadPeerInfo.
+	for _, invisible := range []string{"", " ", "\u200b", "\ufeff", "\u2060", "\u3164", "\u00ad", "\u0301", "\u2800"} {
+		err := PeerInfo{Name: invisible}.Validate()
+		require.ErrorIs(t, err, ErrBadPeerInfo, "expected rejection for %+q", invisible)
+	}
 }
 
-func TestCPace_FixedScalarVectorAndLeadingZeroCode(t *testing.T) {
-	var (
-		th        [32]byte
-		rhUniform [64]byte
-		rjUniform [64]byte
-	)
-	for i := range th {
-		th[i] = byte(0xa0 + i)
+// Expected values come from an independent RFC 9496 / RFC 5869 derivation of the
+// written protocol specification, pinning every label and key-schedule step.
+func TestCPace_IndependentKeyScheduleVector(t *testing.T) {
+	unhex := func(s string) []byte {
+		b, err := hex.DecodeString(s)
+		require.NoError(t, err)
+		return b
 	}
-	for i := range rhUniform {
-		rhUniform[i] = byte(0x10 + i)
-		rjUniform[i] = byte(0x60 + i)
+	seq := func(from, n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte(from + i)
+		}
+		return b
 	}
+	disp := [32]byte(append([]byte{0x58}, bytes.Repeat([]byte{0x66}, 31)...))
+	scan := [32]byte(unhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+	secret := [16]byte(seq(1, 16))
+	hello := []byte(`{"type":"hello","name":"Laptop","os":"linux","version":"1.0"}`)
 
-	const code = "004207"
-	require.NoError(t, ValidateCode(code))
+	_, p, err := encodePayload(payload{displayerRole: roleHolder, displayerID: disp, secret: secret, relayURL: "https://relay.any.org/"}, false)
+	require.NoError(t, err)
+	assert.Equal(t, "010258666666666666666666666666666666666666666666666666666666666666660102030405060708090a0b0c0d0e0f101568747470733a2f2f72656c61792e616e792e6f7267", hex.EncodeToString(p.raw))
 
-	holder1, err := newCPaceHolderFromUniform(th, code, rhUniform[:])
+	mac, err := initMAC(secret, disp, scan, p.raw)
 	require.NoError(t, err)
-	joiner1, err := cpaceJoinerExchangeFromUniform(th, code, holder1.yh, rjUniform[:])
-	require.NoError(t, err)
-	holderKeys1, err := holder1.finish(joiner1.yj)
-	require.NoError(t, err)
+	assert.Equal(t, "127b7df41c8a6fa3d231629802e310d7b3130a6ebb7a2a74cf74dda0dcbd37b5", hex.EncodeToString(mac[:]))
 
-	assert.Equal(t, joiner1.keys.jConfirm, holderKeys1.jConfirm)
-	assert.Equal(t, joiner1.keys.hConfirm, holderKeys1.hConfirm)
-	assert.Equal(t, joiner1.keys.grantKey, holderKeys1.grantKey)
-	assert.Equal(t, joiner1.tj, computeJoinerConfirm(holderKeys1.jConfirm))
+	th := transcriptHash(p.raw, scan, hello)
+	assert.Equal(t, "c56ac4f0c3c84904192c82ff75197471cec49d206134fc6a9ab2eff29a24f124", hex.EncodeToString(th[:]))
 
-	// Deterministic replay matches bit-for-bit.
-	holder2, err := newCPaceHolderFromUniform(th, code, rhUniform[:])
+	h, err := newCPaceHolderFromUniform(th, "004207", seq(0x10, 64))
 	require.NoError(t, err)
-	joiner2, err := cpaceJoinerExchangeFromUniform(th, code, holder2.yh, rjUniform[:])
+	assert.Equal(t, "363b5ffdf712972957f8b2c3b9c926d892445ddac0375ffbe0c9856c0793c91c", hex.EncodeToString(h.yh))
+	j, err := cpaceJoinerExchangeFromUniform(th, "004207", h.yh, seq(0x60, 64))
 	require.NoError(t, err)
-	holderKeys2, err := holder2.finish(joiner2.yj)
+	assert.Equal(t, "18aa80a07820263c561bcd5fafe075ae93af6dc9006fff3ceaaf8beeb1ad421b", hex.EncodeToString(j.yj))
+	k, err := h.finish(j.yj)
 	require.NoError(t, err)
-	assert.Equal(t, hex.EncodeToString(holder1.yh), hex.EncodeToString(holder2.yh))
-	assert.Equal(t, hex.EncodeToString(joiner1.yj), hex.EncodeToString(joiner2.yj))
-	assert.Equal(t, holderKeys1.grantKey, holderKeys2.grantKey)
+	assert.Equal(t, j.keys, k)
+	assert.Equal(t, "bff3f47702bb2d45e797b65ec81df13a22797f2849cfe20186c0e1c0f92c32de", hex.EncodeToString(k.jConfirm[:]))
+	assert.Equal(t, "b6fbb7da5430fa063a6435dfd91e5031c6311e5497a6ec93e144af1458a83e40", hex.EncodeToString(k.hConfirm[:]))
+	assert.Equal(t, "5205429f3d8bf13d8b837ad8a612f0f507c193837524f47211b2633c04993905", hex.EncodeToString(k.grantKey[:]))
+	assert.Equal(t, "d513b5b59dcae16f45663c6e5d450427c29324c6e05adb467445aeb44d123f08", hex.EncodeToString(j.tj[:]))
+
+	in := buildOfferInput(th, h.yh, j.yj, Offer{AccountId: "ACCOUNT-ID", AccountName: "Alice é", NetworkId: "net-1"})
+	assert.Equal(t, "616e7973796e632d706169722f312f6f6666657200c56ac4f0c3c84904192c82ff75197471cec49d206134fc6a9ab2eff29a24f124363b5ffdf712972957f8b2c3b9c926d892445ddac0375ffbe0c9856c0793c91c18aa80a07820263c561bcd5fafe075ae93af6dc9006fff3ceaaf8beeb1ad421b0000000a4143434f554e542d494400000008416c69636520c3a9000000056e65742d31", hex.EncodeToString(in))
+	thMac := computeHolderOfferMAC(k.hConfirm, in)
+	assert.Equal(t, "188e3202ef5715076d11cc26eca80c8943fea747f72fffb183eb9915a88e08fa", hex.EncodeToString(thMac[:]))
+	sealed, err := sealSeed(k.grantKey, seq(0, 32), in)
+	require.NoError(t, err)
+	assert.Equal(t, "8a17ec6ba4c2f42ba2b89756a9ba8abce45e244595a9eb02d42587225060a7120b469132f0952161ad1b298ce100aae9", hex.EncodeToString(sealed))
 
 	// Wrong code yields different keys and fails confirmation MAC.
-	wrongJoiner, err := cpaceJoinerExchangeFromUniform(th, "004208", holder1.yh, rjUniform[:])
+	wrongJoiner, err := cpaceJoinerExchangeFromUniform(th, "004208", h.yh, seq(0x60, 64))
 	require.NoError(t, err)
-	wrongHolderKeys, err := holder1.finish(wrongJoiner.yj)
+	wrongHolderKeys, err := h.finish(wrongJoiner.yj)
 	require.NoError(t, err)
 	assert.NotEqual(t, wrongJoiner.tj, computeJoinerConfirm(wrongHolderKeys.jConfirm))
 	assert.NotEqual(t, wrongJoiner.keys.hConfirm, wrongHolderKeys.hConfirm)
 	assert.NotEqual(t, wrongJoiner.keys.grantKey, wrongHolderKeys.grantKey)
 
+	// Zeroing clears holder scalar and yh bytes.
+	h.zero()
+	assert.Nil(t, h.rh)
+
 	// Reject identity point and zero scalar.
 	var zeros [64]byte
-	_, err = newCPaceHolderFromUniform(th, code, zeros[:])
+	_, err = newCPaceHolderFromUniform(th, "004207", zeros[:])
 	require.ErrorIs(t, err, ErrProtocolError)
 	_, err = decodeNonIdentityElement(zeros[:32])
 	require.ErrorIs(t, err, ErrProtocolError)
 
-	// ValidateCode rejects malformed inputs; DrawCode produces valid 6-digit strings.
+	// ValidateCode rejects malformed inputs; drawCode produces valid 6-digit strings.
 	for _, bad := range []string{"", "12345", "1234567", "12345a", " 12345"} {
 		require.ErrorIs(t, ValidateCode(bad), ErrBadCode)
 	}
 	for range 10 {
-		drawn, err := DrawCode()
+		drawn, err := drawCode()
 		require.NoError(t, err)
 		require.NoError(t, ValidateCode(drawn))
 	}
-}
-
-func TestCPace_BridgedLegsPayloadSwapMITMFails(t *testing.T) {
-	// MITM bridges two independent sessions with distinct transcripts thA != thB,
-	// forwarding Holder's Yh and Joiner's Yj verbatim across legs under the same code.
-	holderID := testEndpointID(t)
-	mitmScanID := testEndpointID(t)
-	mitmDispID := testEndpointID(t)
-	joinerID := testEndpointID(t)
-
-	var secretA, secretB [16]byte
-	secretA[0] = 1
-	secretB[0] = 2
-
-	_, pA, err := EncodePayload(Payload{
-		DisplayerRole: RoleHolder,
-		DisplayerID:   holderID,
-		Secret:        secretA,
-		RelayURL:      "https://relay.any.org",
-	}, false)
-	require.NoError(t, err)
-	_, pB, err := EncodePayload(Payload{
-		DisplayerRole: RoleHolder,
-		DisplayerID:   mitmDispID,
-		Secret:        secretB,
-		RelayURL:      "https://relay.any.org",
-	}, false)
-	require.NoError(t, err)
-
-	hello := []byte(`{"type":"hello","name":"Laptop"}`)
-	thA := TranscriptHash(pA.Raw, mitmScanID, hello)
-	thB := TranscriptHash(pB.Raw, joinerID, hello)
-	require.NotEqual(t, thA, thB)
-
-	const code = "004207"
-	holder, err := newCPaceHolder(thA, code)
-	require.NoError(t, err)
-
-	// MITM forwards holder.yh into leg B; joiner uses thB.
-	joinerRes, err := cpaceJoinerExchange(thB, code, holder.yh)
-	require.NoError(t, err)
-
-	// MITM forwards joinerRes.yj back into leg A; holder uses thA.
-	holderKeys, err := holder.finish(joinerRes.yj)
-	require.NoError(t, err)
-
-	assert.NotEqual(t, joinerRes.tj, computeJoinerConfirm(holderKeys.jConfirm))
-	assert.NotEqual(t, joinerRes.keys.hConfirm, holderKeys.hConfirm)
-	assert.NotEqual(t, joinerRes.keys.grantKey, holderKeys.grantKey)
 }
 
 func TestOfferAndSeedCrypto(t *testing.T) {
@@ -317,48 +256,31 @@ func TestOfferAndSeedCrypto(t *testing.T) {
 	yh := bytes.Repeat([]byte{0x11}, 32)
 	yj := bytes.Repeat([]byte{0x22}, 32)
 	offer := Offer{AccountId: accountId, AccountName: "Alice", NetworkId: "net-1"}
-	input := OfferInput(th, yh, yj, offer)
+	input := buildOfferInput(th, yh, yj, offer)
 
-	sig, err := SignOffer(priv, input)
+	sig, err := signOffer(priv, input)
 	require.NoError(t, err)
-	require.NoError(t, VerifyOfferSig(accountId, input, sig))
+	require.NoError(t, verifyOfferSig(accountId, input, sig))
 
-	tampered := OfferInput(th, yh, yj, Offer{AccountId: accountId, AccountName: "Mallory", NetworkId: "net-1"})
-	require.ErrorIs(t, VerifyOfferSig(accountId, tampered, sig), ErrBadOffer)
+	tampered := buildOfferInput(th, yh, yj, Offer{AccountId: accountId, AccountName: "Mallory", NetworkId: "net-1"})
+	require.ErrorIs(t, verifyOfferSig(accountId, tampered, sig), ErrBadOffer)
 
 	var grantKey [32]byte
 	grantKey[0] = 0x55
-	sealed, err := SealSeed(grantKey, seed, input)
+	sealed, err := sealSeed(grantKey, seed, input)
 	require.NoError(t, err)
 
-	opened, err := OpenSeed(grantKey, sealed, input)
+	opened, err := openSeed(grantKey, sealed, input)
 	require.NoError(t, err)
 	assert.Equal(t, seed, opened)
 
-	_, err = OpenSeed(grantKey, sealed, tampered)
+	_, err = openSeed(grantKey, sealed, tampered)
 	require.ErrorIs(t, err, ErrBadOffer)
-}
-
-func testPipePair(t *testing.T) (net.Conn, net.Conn, Payload, [32]byte) {
-	t.Helper()
-	c1, c2 := net.Pipe()
-	t.Cleanup(func() {
-		_ = c1.Close()
-		_ = c2.Close()
-	})
-	_, p, err := EncodePayload(Payload{
-		DisplayerRole: RoleHolder,
-		DisplayerID:   testEndpointID(t),
-		Secret:        [16]byte{1, 2, 3, 4},
-		RelayURL:      "https://relay.any.org",
-	}, false)
-	require.NoError(t, err)
-	return c1, c2, p, testEndpointID(t)
 }
 
 func TestSessionPipe_HappyPathExpiresRefreshAndTakeSeed(t *testing.T) {
 	priv, accountId, wantSeed := testAccountKey(t)
-	jConn, hConn, p, scannerID := testPipePair(t)
+	f := testPipePair(t)
 
 	timeouts := Timeouts{StepTTL: 5 * time.Second, MaxLifetime: 30 * time.Second}
 	holder, err := startHolderOnPipe(HolderConfig{
@@ -367,7 +289,7 @@ func TestSessionPipe_HappyPathExpiresRefreshAndTakeSeed(t *testing.T) {
 		AccountName: "Alice",
 		NetworkId:   "net-main",
 		Timeouts:    timeouts,
-	}, hConn, p, scannerID)
+	}, f.hConn, f.p, f.scannerID)
 	require.NoError(t, err)
 	defer holder.Cancel()
 
@@ -375,7 +297,7 @@ func TestSessionPipe_HappyPathExpiresRefreshAndTakeSeed(t *testing.T) {
 		Peer:      PeerInfo{Name: "Linux CLI", OS: "linux", Version: "1.0.0"},
 		NetworkId: "net-main",
 		Timeouts:  timeouts,
-	}, jConn, p, scannerID)
+	}, f.jConn, f.p, f.scannerID)
 	require.NoError(t, err)
 	defer joiner.Cancel()
 
@@ -410,6 +332,9 @@ func TestSessionPipe_HappyPathExpiresRefreshAndTakeSeed(t *testing.T) {
 	hGranted := waitHolderState(t, holder, HolderStateGranted, 2*time.Second)
 	assert.True(t, hGranted.KeySent)
 
+	// Complete before TakeSeed must fail with ErrInvalidState.
+	require.ErrorIs(t, joiner.Complete("12D3KooWJoinedDevice"), ErrInvalidState)
+
 	gotAcc, gotSeed, err := joiner.TakeSeed()
 	require.NoError(t, err)
 	assert.Equal(t, accountId, gotAcc)
@@ -422,15 +347,18 @@ func TestSessionPipe_HappyPathExpiresRefreshAndTakeSeed(t *testing.T) {
 	require.NoError(t, joiner.Complete("12D3KooWJoinedDevice"))
 	jDone := waitJoinerState(t, joiner, JoinerStateCompleted, 2*time.Second)
 	assert.Equal(t, "12D3KooWJoinedDevice", jDone.PeerId)
+	assert.Empty(t, jDone.Payload)
 
 	hDone := waitHolderState(t, holder, HolderStateCompleted, 2*time.Second)
 	assert.Equal(t, "12D3KooWJoinedDevice", hDone.PeerId)
 	assert.True(t, hDone.KeySent)
+	assert.Empty(t, hDone.Code)
+	assert.Empty(t, hDone.Payload)
 }
 
 func TestSessionPipe_WrongCodeBurnsAndFiresCallbackOnce(t *testing.T) {
 	priv, accountId, _ := testAccountKey(t)
-	jConn, hConn, p, scannerID := testPipePair(t)
+	f := testPipePair(t)
 
 	var wrongCount atomic.Int32
 	holder, err := startHolderOnPipe(HolderConfig{
@@ -438,14 +366,14 @@ func TestSessionPipe_WrongCodeBurnsAndFiresCallbackOnce(t *testing.T) {
 		AccountId:   accountId,
 		NetworkId:   "net-1",
 		OnWrongCode: func() { wrongCount.Add(1) },
-	}, hConn, p, scannerID)
+	}, f.hConn, f.p, f.scannerID)
 	require.NoError(t, err)
 	defer holder.Cancel()
 
 	joiner, err := startJoinerOnPipe(JoinerConfig{
 		Peer:      PeerInfo{Name: "Device"},
 		NetworkId: "net-1",
-	}, jConn, p, scannerID)
+	}, f.jConn, f.p, f.scannerID)
 	require.NoError(t, err)
 	defer joiner.Cancel()
 
@@ -482,13 +410,13 @@ func TestSessionPipe_CheckOfferAndNetworkMismatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			priv, accountId, _ := testAccountKey(t)
-			jConn, hConn, p, scannerID := testPipePair(t)
+			f := testPipePair(t)
 
 			holder, err := startHolderOnPipe(HolderConfig{
 				SignKey:   priv,
 				AccountId: accountId,
 				NetworkId: "net-1",
-			}, hConn, p, scannerID)
+			}, f.hConn, f.p, f.scannerID)
 			require.NoError(t, err)
 			defer holder.Cancel()
 
@@ -496,7 +424,7 @@ func TestSessionPipe_CheckOfferAndNetworkMismatch(t *testing.T) {
 				Peer:       PeerInfo{Name: "Device"},
 				NetworkId:  tc.networkId,
 				CheckOffer: tc.checkHook,
-			}, jConn, p, scannerID)
+			}, f.jConn, f.p, f.scannerID)
 			require.NoError(t, err)
 			defer joiner.Cancel()
 
@@ -517,25 +445,25 @@ func TestSessionPipe_CheckOfferAndNetworkMismatch(t *testing.T) {
 
 func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 	t.Run("fake_holder_bad_thmac_returns_wrong_code", func(t *testing.T) {
-		jConn, rawH, p, scannerID := testPipePair(t)
-		joiner, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "net-1"}, jConn, p, scannerID)
+		f := testPipePair(t)
+		joiner, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "net-1"}, f.jConn, f.p, f.scannerID)
 		require.NoError(t, err)
 		defer joiner.Cancel()
 
-		hello, err := readFramed(rawH, maxFrame)
+		hello, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
-		th := TranscriptHash(p.Raw, scannerID, hello)
+		th := transcriptHash(f.p.raw, f.scannerID, hello)
 
 		ch, err := newCPaceHolder(th, "123456")
 		require.NoError(t, err)
 		body, _ := json.Marshal(codeReadyMsg{Type: "code_ready", Yh: ch.yh})
-		require.NoError(t, writeFramed(rawH, body))
+		require.NoError(t, writeFramed(f.hConn, body))
 
 		waitJoinerState(t, joiner, JoinerStateAwaitingCode, 2*time.Second)
 		submitErrCh := make(chan error, 1)
 		go func() { submitErrCh <- joiner.SubmitCode("123456") }()
 
-		proofBytes, err := readFramed(rawH, maxFrame)
+		proofBytes, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
 		require.NoError(t, <-submitErrCh)
 		var proof codeProofMsg
@@ -543,8 +471,8 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 
 		priv, accountId, _ := testAccountKey(t)
 		offer := Offer{AccountId: accountId, NetworkId: "net-1"}
-		in := OfferInput(th, ch.yh, proof.Yj, offer)
-		sig, err := SignOffer(priv, in)
+		in := buildOfferInput(th, ch.yh, proof.Yj, offer)
+		sig, err := signOffer(priv, in)
 		require.NoError(t, err)
 
 		offerBody, _ := json.Marshal(offerMsg{
@@ -554,9 +482,9 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 			Sig:       sig,
 			ThMac:     bytes.Repeat([]byte{0xde}, 32),
 		})
-		require.NoError(t, writeFramed(rawH, offerBody))
+		require.NoError(t, writeFramed(f.hConn, offerBody))
 
-		abortFrame, err := readFramed(rawH, maxFrame)
+		abortFrame, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
 		require.ErrorIs(t, parseAbortError(abortFrame), ErrWrongCode)
 
@@ -565,25 +493,25 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 	})
 
 	t.Run("tampered_offer_sig_returns_bad_offer", func(t *testing.T) {
-		jConn, rawH, p, scannerID := testPipePair(t)
-		joiner, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "net-1"}, jConn, p, scannerID)
+		f := testPipePair(t)
+		joiner, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "net-1"}, f.jConn, f.p, f.scannerID)
 		require.NoError(t, err)
 		defer joiner.Cancel()
 
-		hello, err := readFramed(rawH, maxFrame)
+		hello, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
-		th := TranscriptHash(p.Raw, scannerID, hello)
+		th := transcriptHash(f.p.raw, f.scannerID, hello)
 
 		ch, err := newCPaceHolder(th, "111222")
 		require.NoError(t, err)
 		body, _ := json.Marshal(codeReadyMsg{Type: "code_ready", Yh: ch.yh})
-		require.NoError(t, writeFramed(rawH, body))
+		require.NoError(t, writeFramed(f.hConn, body))
 
 		waitJoinerState(t, joiner, JoinerStateAwaitingCode, 2*time.Second)
 		submitErrCh := make(chan error, 1)
 		go func() { submitErrCh <- joiner.SubmitCode("111222") }()
 
-		proofBytes, err := readFramed(rawH, maxFrame)
+		proofBytes, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
 		require.NoError(t, <-submitErrCh)
 		var proof codeProofMsg
@@ -593,8 +521,8 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 		require.NoError(t, err)
 		priv, accountId, _ := testAccountKey(t)
 		offer := Offer{AccountId: accountId, NetworkId: "net-1"}
-		in := OfferInput(th, ch.yh, proof.Yj, offer)
-		sig, err := SignOffer(priv, in)
+		in := buildOfferInput(th, ch.yh, proof.Yj, offer)
+		sig, err := signOffer(priv, in)
 		require.NoError(t, err)
 		sig[0] ^= 0xff
 		thMac := computeHolderOfferMAC(keys.hConfirm, in)
@@ -606,9 +534,9 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 			Sig:       sig,
 			ThMac:     thMac[:],
 		})
-		require.NoError(t, writeFramed(rawH, offerBody))
+		require.NoError(t, writeFramed(f.hConn, offerBody))
 
-		abortFrame, err := readFramed(rawH, maxFrame)
+		abortFrame, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
 		require.ErrorIs(t, parseAbortError(abortFrame), ErrProtocolError)
 
@@ -617,25 +545,25 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 	})
 
 	t.Run("mismatched_seed_for_offer_returns_bad_offer", func(t *testing.T) {
-		jConn, rawH, p, scannerID := testPipePair(t)
-		joiner, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "net-1"}, jConn, p, scannerID)
+		f := testPipePair(t)
+		joiner, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "net-1"}, f.jConn, f.p, f.scannerID)
 		require.NoError(t, err)
 		defer joiner.Cancel()
 
-		hello, err := readFramed(rawH, maxFrame)
+		hello, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
-		th := TranscriptHash(p.Raw, scannerID, hello)
+		th := transcriptHash(f.p.raw, f.scannerID, hello)
 
 		ch, err := newCPaceHolder(th, "654321")
 		require.NoError(t, err)
 		body, _ := json.Marshal(codeReadyMsg{Type: "code_ready", Yh: ch.yh})
-		require.NoError(t, writeFramed(rawH, body))
+		require.NoError(t, writeFramed(f.hConn, body))
 
 		waitJoinerState(t, joiner, JoinerStateAwaitingCode, 2*time.Second)
 		submitErrCh := make(chan error, 1)
 		go func() { submitErrCh <- joiner.SubmitCode("654321") }()
 
-		proofBytes, err := readFramed(rawH, maxFrame)
+		proofBytes, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
 		require.NoError(t, <-submitErrCh)
 		var proof codeProofMsg
@@ -647,8 +575,8 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 		_, _, otherSeed := testAccountKey(t)
 
 		offer := Offer{AccountId: accountId, NetworkId: "net-1"}
-		in := OfferInput(th, ch.yh, proof.Yj, offer)
-		sig, err := SignOffer(priv, in)
+		in := buildOfferInput(th, ch.yh, proof.Yj, offer)
+		sig, err := signOffer(priv, in)
 		require.NoError(t, err)
 		thMac := computeHolderOfferMAC(keys.hConfirm, in)
 
@@ -659,22 +587,22 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 			Sig:       sig,
 			ThMac:     thMac[:],
 		})
-		require.NoError(t, writeFramed(rawH, offerBody))
+		require.NoError(t, writeFramed(f.hConn, offerBody))
 		waitJoinerState(t, joiner, JoinerStateOffered, 2*time.Second)
 
 		confirmErrCh := make(chan error, 1)
 		go func() { confirmErrCh <- joiner.ConfirmOffer() }()
-		_, err = readFramed(rawH, maxFrame)
+		_, err = readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
 		require.NoError(t, <-confirmErrCh)
 
 		// Seal a DIFFERENT account's seed under valid grantKey + offerInput AAD.
-		sealed, err := SealSeed(keys.grantKey, otherSeed, in)
+		sealed, err := sealSeed(keys.grantKey, otherSeed, in)
 		require.NoError(t, err)
 		grantBody, _ := json.Marshal(grantMsg{Type: "grant", SealedSeed: sealed})
-		require.NoError(t, writeFramed(rawH, grantBody))
+		require.NoError(t, writeFramed(f.hConn, grantBody))
 
-		abortFrame, err := readFramed(rawH, maxFrame)
+		abortFrame, err := readFramed(f.hConn, maxFrame)
 		require.NoError(t, err)
 		require.ErrorIs(t, parseAbortError(abortFrame), ErrProtocolError)
 
@@ -684,10 +612,10 @@ func TestSessionPipe_FakeHolderAndMismatchedSeedRejected(t *testing.T) {
 }
 
 func TestSessionPipe_PostGrantFailuresReportGrantUnconfirmed(t *testing.T) {
-	for _, mode := range []string{"disconnect", "abort", "expiry"} {
+	for _, mode := range []string{"disconnect", "abort", "fail", "expiry"} {
 		t.Run(mode, func(t *testing.T) {
 			priv, accountId, _ := testAccountKey(t)
-			jConn, hConn, p, scannerID := testPipePair(t)
+			f := testPipePair(t)
 
 			timeouts := Timeouts{StepTTL: 5 * time.Second, MaxLifetime: 30 * time.Second}
 			if mode == "expiry" {
@@ -699,7 +627,7 @@ func TestSessionPipe_PostGrantFailuresReportGrantUnconfirmed(t *testing.T) {
 				AccountId: accountId,
 				NetworkId: "net-1",
 				Timeouts:  timeouts,
-			}, hConn, p, scannerID)
+			}, f.hConn, f.p, f.scannerID)
 			require.NoError(t, err)
 			defer holder.Cancel()
 
@@ -707,7 +635,7 @@ func TestSessionPipe_PostGrantFailuresReportGrantUnconfirmed(t *testing.T) {
 				Peer:      PeerInfo{Name: "Dev"},
 				NetworkId: "net-1",
 				Timeouts:  Timeouts{StepTTL: 5 * time.Second, MaxLifetime: 30 * time.Second},
-			}, jConn, p, scannerID)
+			}, f.jConn, f.p, f.scannerID)
 			require.NoError(t, err)
 			defer joiner.Cancel()
 
@@ -721,11 +649,16 @@ func TestSessionPipe_PostGrantFailuresReportGrantUnconfirmed(t *testing.T) {
 			waitJoinerState(t, joiner, JoinerStateGranted, 2*time.Second)
 			waitHolderState(t, holder, HolderStateGranted, 2*time.Second)
 
+			bootErr := ErrNetworkMismatch
 			switch mode {
 			case "disconnect":
-				_ = jConn.Close()
+				_ = f.jConn.Close()
 			case "abort":
 				joiner.Cancel()
+			case "fail":
+				require.NoError(t, joiner.Fail(bootErr))
+				require.ErrorIs(t, joiner.Snapshot().Error, bootErr)
+				require.ErrorIs(t, joiner.Fail(ErrRejected), ErrInvalidState)
 			case "expiry":
 				// Let holder's 150ms post-grant step timer fire.
 			}
@@ -735,40 +668,6 @@ func TestSessionPipe_PostGrantFailuresReportGrantUnconfirmed(t *testing.T) {
 			require.ErrorIs(t, hFail.Error, ErrGrantUnconfirmed)
 		})
 	}
-}
-
-func TestSessionPipe_StepExpiry(t *testing.T) {
-	priv, accountId, _ := testAccountKey(t)
-	jConn, hConn, p, scannerID := testPipePair(t)
-
-	holder, err := startHolderOnPipe(HolderConfig{
-		SignKey:   priv,
-		AccountId: accountId,
-		NetworkId: "net-1",
-		Timeouts:  Timeouts{StepTTL: 80 * time.Millisecond, MaxLifetime: time.Second},
-	}, hConn, p, scannerID)
-	require.NoError(t, err)
-	defer holder.Cancel()
-
-	joiner, err := startJoinerOnPipe(JoinerConfig{
-		Peer:      PeerInfo{Name: "Dev"},
-		NetworkId: "net-1",
-		Timeouts:  Timeouts{StepTTL: 5 * time.Second, MaxLifetime: 10 * time.Second},
-	}, jConn, p, scannerID)
-	require.NoError(t, err)
-	defer joiner.Cancel()
-
-	hFail := waitHolderState(t, holder, HolderStateFailed, 2*time.Second)
-	require.ErrorIs(t, hFail.Error, ErrExpired)
-	jFail := waitJoinerState(t, joiner, JoinerStateFailed, 2*time.Second)
-	require.ErrorIs(t, jFail.Error, ErrExpired)
-}
-
-func startTestRelay(t *testing.T) *httptest.Server {
-	t.Helper()
-	srv := httptest.NewServer(relayserver.New())
-	t.Cleanup(srv.Close)
-	return srv
 }
 
 func TestRelayIntegration_BothDisplayDirections(t *testing.T) {
@@ -865,6 +764,8 @@ func TestRelayIntegration_BothDisplayDirections(t *testing.T) {
 			hDone := waitHolderState(t, holder, HolderStateCompleted, 5*time.Second)
 			assert.Equal(t, "12D3KooWRelayPeer", hDone.PeerId)
 			assert.True(t, hDone.KeySent)
+			assert.Empty(t, hDone.Payload)
+			assert.Empty(t, joiner.Snapshot().Payload)
 		})
 	}
 }
@@ -887,27 +788,14 @@ func TestRelayIntegration_BadInitIgnoredAndSecondValidScannerGetsBusy(t *testing
 	defer holder.Cancel()
 
 	token := holder.Snapshot().Payload
-	p, err := ParsePayload(token, ParseOptions{CallerRole: RoleJoiner, AllowInsecure: true})
+	p, err := parsePayload(token, parseOptions{callerRole: roleJoiner, allowInsecure: true})
 	require.NoError(t, err)
 
 	// Send an invalid init MAC from an attacker endpoint; slot must remain open.
-	rURL, err := netaddr.ParseRelayURL(p.RelayURL)
-	require.NoError(t, err)
-	rogueSK, err := key.GenerateSecretKey()
-	require.NoError(t, err)
-	rogueEP, err := iroh.Bind(ctx,
-		iroh.WithSecretKey(rogueSK),
-		iroh.WithoutIPTransports(),
-		iroh.WithoutNetReport(),
-		iroh.WithRelayMode(relay.ModeCustomURLs(rURL)),
-	)
-	require.NoError(t, err)
+	rogueEP, addr := rawScanner(t, ctx, p)
 	defer shutdownEndpoint(rogueEP)
-	require.NoError(t, waitRelayConnected(ctx, rogueEP, false))
 
-	dispID, err := key.NewEndpointID(p.DisplayerID)
-	require.NoError(t, err)
-	rogueConn, err := rogueEP.Connect(ctx, netaddr.NewEndpointAddr(dispID).WithRelayURL(rURL), ALPN)
+	rogueConn, err := rogueEP.Connect(ctx, addr, ALPN)
 	require.NoError(t, err)
 	rogueStream, err := rogueConn.OpenStreamSync(ctx)
 	require.NoError(t, err)
@@ -917,7 +805,7 @@ func TestRelayIntegration_BadInitIgnoredAndSecondValidScannerGetsBusy(t *testing
 	select {
 	case <-rogueConn.Context().Done():
 	case <-time.After(3 * time.Second):
-		t.Fatal("expected displayer to close bad-init connection")
+		require.FailNow(t, "expected displayer to close bad-init connection")
 	}
 	assert.Equal(t, HolderStateWaiting, holder.Snapshot().State)
 
@@ -934,7 +822,7 @@ func TestRelayIntegration_BadInitIgnoredAndSecondValidScannerGetsBusy(t *testing
 	defer joiner1.Cancel()
 	waitHolderState(t, holder, HolderStateAwaitingApproval, 5*time.Second)
 
-	// Legitimate joiner #2 scanning the same payload receives ErrBusy.
+	// Legitimate joiner #2 scanning the same payload receives ErrBusy (either on dial refuse or abort).
 	joiner2, err := StartJoiner(ctx, JoinerConfig{
 		Mode:          ModeScan,
 		Payload:       token,
@@ -943,10 +831,13 @@ func TestRelayIntegration_BadInitIgnoredAndSecondValidScannerGetsBusy(t *testing
 		Peer:          PeerInfo{Name: "Joiner 2"},
 		NetworkId:     "net-1",
 	})
-	require.NoError(t, err)
-	defer joiner2.Cancel()
-	j2Fail := waitJoinerState(t, joiner2, JoinerStateFailed, 5*time.Second)
-	require.ErrorIs(t, j2Fail.Error, ErrBusy)
+	if err != nil {
+		require.ErrorIs(t, err, ErrBusy)
+	} else {
+		defer joiner2.Cancel()
+		j2Fail := waitJoinerState(t, joiner2, JoinerStateFailed, 5*time.Second)
+		require.ErrorIs(t, j2Fail.Error, ErrBusy)
+	}
 
 	// Joiner #1 still completes cleanly.
 	code, err := holder.Approve()
@@ -956,6 +847,8 @@ func TestRelayIntegration_BadInitIgnoredAndSecondValidScannerGetsBusy(t *testing
 	waitJoinerState(t, joiner1, JoinerStateOffered, 5*time.Second)
 	require.NoError(t, joiner1.ConfirmOffer())
 	waitJoinerState(t, joiner1, JoinerStateGranted, 5*time.Second)
+	_, _, err = joiner1.TakeSeed()
+	require.NoError(t, err)
 	require.NoError(t, joiner1.Complete("12D3KooWJoiner1"))
 	waitHolderState(t, holder, HolderStateCompleted, 5*time.Second)
 }
@@ -964,76 +857,27 @@ func TestRelayIntegration_UnilateralCancelFastDelivery(t *testing.T) {
 	srv := startTestRelay(t)
 
 	t.Run("holder_cancels_delivers_rejected_fast", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-
-		priv, accountId, _ := testAccountKey(t)
-		holder, err := StartHolder(ctx, HolderConfig{
-			Mode:          ModeDisplay,
-			RelayURLs:     []string{srv.URL},
-			AllowInsecure: true,
-			SignKey:       priv,
-			AccountId:     accountId,
-			NetworkId:     "net-1",
-		})
-		require.NoError(t, err)
-
-		joiner, err := StartJoiner(ctx, JoinerConfig{
-			Mode:          ModeScan,
-			Payload:       holder.Snapshot().Payload,
-			RelayURLs:     []string{srv.URL},
-			AllowInsecure: true,
-			Peer:          PeerInfo{Name: "Dev"},
-			NetworkId:     "net-1",
-		})
-		require.NoError(t, err)
-		defer joiner.Cancel()
-
-		waitHolderState(t, holder, HolderStateAwaitingApproval, 5*time.Second)
-		_, err = holder.Approve()
-		require.NoError(t, err)
-		waitJoinerState(t, joiner, JoinerStateAwaitingCode, 5*time.Second)
+		r := startRig(t, srv.URL, false, Timeouts{})
+		r.advance(t, "awaiting_code")
 
 		start := time.Now()
-		holder.Cancel()
-		jFail := waitJoinerState(t, joiner, JoinerStateFailed, 2*time.Second)
+		r.h.Cancel()
+		jFail := waitJoinerState(t, r.j, JoinerStateFailed, 2*time.Second)
 		require.ErrorIs(t, jFail.Error, ErrRejected)
 		assert.Less(t, time.Since(start), 2*time.Second)
+		r.j.Cancel()
 	})
 
 	t.Run("joiner_cancels_delivers_rejected_fast", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-
-		priv, accountId, _ := testAccountKey(t)
-		holder, err := StartHolder(ctx, HolderConfig{
-			Mode:          ModeDisplay,
-			RelayURLs:     []string{srv.URL},
-			AllowInsecure: true,
-			SignKey:       priv,
-			AccountId:     accountId,
-			NetworkId:     "net-1",
-		})
-		require.NoError(t, err)
-		defer holder.Cancel()
-
-		joiner, err := StartJoiner(ctx, JoinerConfig{
-			Mode:          ModeScan,
-			Payload:       holder.Snapshot().Payload,
-			RelayURLs:     []string{srv.URL},
-			AllowInsecure: true,
-			Peer:          PeerInfo{Name: "Dev"},
-			NetworkId:     "net-1",
-		})
-		require.NoError(t, err)
-
-		waitHolderState(t, holder, HolderStateAwaitingApproval, 5*time.Second)
+		r := startRig(t, srv.URL, false, Timeouts{})
+		r.advance(t, "awaiting_approval")
 
 		start := time.Now()
-		joiner.Cancel()
-		hFail := waitHolderState(t, holder, HolderStateFailed, 2*time.Second)
+		r.j.Cancel()
+		hFail := waitHolderState(t, r.h, HolderStateFailed, 2*time.Second)
 		require.ErrorIs(t, hFail.Error, ErrRejected)
 		assert.Less(t, time.Since(start), 2*time.Second)
+		r.h.Cancel()
 	})
 }
 
@@ -1059,7 +903,6 @@ func TestRelayIntegration_MultiRelayFailover(t *testing.T) {
 	require.NoError(t, err)
 	defer joiner.Cancel()
 
-	// Fast-fail on dead first URL avoids burning the full 4s timeout.
 	assert.Less(t, time.Since(start), 3*time.Second)
 	assert.Equal(t, liveRelay.URL, joiner.Snapshot().RelayURL)
 
@@ -1084,6 +927,8 @@ func TestRelayIntegration_MultiRelayFailover(t *testing.T) {
 	waitJoinerState(t, joiner, JoinerStateOffered, 5*time.Second)
 	require.NoError(t, joiner.ConfirmOffer())
 	waitJoinerState(t, joiner, JoinerStateGranted, 5*time.Second)
+	_, _, err = joiner.TakeSeed()
+	require.NoError(t, err)
 	require.NoError(t, joiner.Complete("12D3KooWFailover"))
 	waitHolderState(t, holder, HolderStateCompleted, 5*time.Second)
 
@@ -1095,8 +940,19 @@ func TestRelayIntegration_MultiRelayFailover(t *testing.T) {
 		RelayURLs:     []string{deadRelay.URL},
 		AllowInsecure: true,
 		Peer:          PeerInfo{Name: "Dead Only"},
+		NetworkId:     "net-1",
 	})
 	require.ErrorIs(t, err, ErrRelayUnreachable)
+
+	// Invalid configured relay URL must not masquerade as ErrBadPayload.
+	_, err = StartJoiner(ctx, JoinerConfig{
+		Mode:      ModeDisplay,
+		RelayURLs: []string{"ftp://bad.relay"},
+		Peer:      PeerInfo{Name: "Bad Config"},
+		NetworkId: "net-1",
+	})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrBadPayload)
 }
 
 func TestRelayIntegration_PreProofInFlightCap(t *testing.T) {
@@ -1104,17 +960,16 @@ func TestRelayIntegration_PreProofInFlightCap(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	db, err := bindDisplayer(ctx, RoleHolder, []string{srv.URL}, true)
+	db, err := bindDisplayer(ctx, roleHolder, []string{srv.URL}, true)
 	require.NoError(t, err)
-	defer db.shutdownUnused()
+	defer db.shutdownUnused(abortRejected)
 
-	rURL, err := netaddr.ParseRelayURL(db.payload.RelayURL)
+	rURL, err := netaddr.ParseRelayURL(db.payload.relayURL)
 	require.NoError(t, err)
-	dispID, err := key.NewEndpointID(db.payload.DisplayerID)
+	dispID, err := key.NewEndpointID(db.payload.displayerID)
 	require.NoError(t, err)
 	addr := netaddr.NewEndpointAddr(dispID).WithRelayURL(rURL)
 
-	// Open 8 stalling peers that complete QUIC handshake + stream open without sending init.
 	type stallPeer struct {
 		ep   *iroh.Endpoint
 		conn *iroh.Conn
@@ -1144,23 +999,13 @@ func TestRelayIntegration_PreProofInFlightCap(t *testing.T) {
 		}
 	}()
 
-	// Wait until all 8 connections occupy the pre-proof inFlight cap.
 	require.Eventually(t, func() bool {
 		return db.inFlight.Load() == maxPreProofInFlight
 	}, 3*time.Second, 20*time.Millisecond)
 
 	// 9th concurrent unauthenticated peer is refused immediately by in.Refuse().
-	ninthSK, err := key.GenerateSecretKey()
-	require.NoError(t, err)
-	ninthEP, err := iroh.Bind(ctx,
-		iroh.WithSecretKey(ninthSK),
-		iroh.WithoutIPTransports(),
-		iroh.WithoutNetReport(),
-		iroh.WithRelayMode(relay.ModeCustomURLs(rURL)),
-	)
-	require.NoError(t, err)
+	ninthEP, _ := rawScanner(t, ctx, db.payload)
 	defer shutdownEndpoint(ninthEP)
-	require.NoError(t, waitRelayConnected(ctx, ninthEP, false))
 
 	ninthCtx, ninthCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer ninthCancel()
@@ -1169,7 +1014,7 @@ func TestRelayIntegration_PreProofInFlightCap(t *testing.T) {
 		select {
 		case <-ninthConn.Context().Done():
 		case <-time.After(2 * time.Second):
-			t.Fatal("expected 9th connection to be refused")
+			require.FailNow(t, "expected 9th connection to be refused")
 		}
 	}
 
@@ -1190,6 +1035,6 @@ func TestRelayIntegration_PreProofInFlightCap(t *testing.T) {
 		assert.Equal(t, dialed.scannerID, winner.scannerID)
 		winner.tr.abortNow()
 	case <-time.After(3 * time.Second):
-		t.Fatal("expected legitimate scanner to win after stalled peers cleared")
+		require.FailNow(t, "expected legitimate scanner to win after stalled peers cleared")
 	}
 }

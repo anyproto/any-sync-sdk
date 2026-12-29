@@ -22,19 +22,23 @@ version(1B = 0x01) ‖ displayerRole(1B: 0x01=joiner, 0x02=holder)
 - **Canonical string:** `"ANYPAIR1"` followed by RFC 4648 unpadded
   uppercase Base32 of the raw bytes (~136 characters, fits QR
   Alphanumeric mode without padding).
-- **Parsing (`ParsePayload`):** trims whitespace, parses
-  case-insensitively, rejects `'='`, rejects trailing bytes
-  (`len(raw) == 51 + relayLen`), verifies `displayerID` is a valid
-  Ed25519 point, and verifies `relayURL` is already canonical.
-- **Role check:** when `ParseOptions.CallerRole` is set and matches
-  `DisplayerRole`, `ParsePayload` returns `ErrWrongRole`.
+- **Parsing:** trims outer whitespace, requires strict printable ASCII
+  (case-insensitive ASCII), rejects `'='` and non-canonical trailing
+  Base32 bits, rejects trailing payload bytes (`len(raw) == 51 + relayLen`),
+  verifies `displayerID` is a valid Ed25519 point, and verifies
+  `relayURL` is already in normal form.
+- **Role check:** if the token's `displayerRole` matches the caller's
+  role (`StartJoiner` scanning a joiner token or `StartHolder` scanning
+  a holder token), start fails with `ErrWrongRole`.
 - **Relay URL normalization (`NormalizeRelayURL`) & allowlist:**
-  lowercases scheme and host, rejects userinfo/query/fragment, requires
-  `https` (or `http` only when `AllowInsecure` is true), enforces UTF-8
-  length `1..255`, and strips a single trailing `/` so `https://host`
-  and `https://host/` compare equal. When `ParseOptions.AllowedRelays`
-  is non-nil, the payload relay URL must match a normalized entry in the
-  list (`ErrBadPayload` otherwise).
+  lowercases scheme and ASCII host, strips trailing FQDN dots, omits
+  empty and default ports (`:443` for `https`, `:80` for `http`),
+  rejects userinfo/query/fragment, requires `https` (or `http` only when
+  `AllowInsecure` is true), enforces UTF-8 length `1..255`, and strips
+  trailing `/` characters into a single idempotent normal form. Both
+  `ModeDisplay` and `ModeScan` require non-empty `RelayURLs`
+  (`ErrDisabled` otherwise); `ModeScan` rejects any payload whose relay
+  URL is not in the normalized `RelayURLs` allowlist (`ErrBadPayload`).
 
 ## Relay-Only Transport
 
@@ -55,30 +59,43 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   attempt and advances to the next URL; on the final URL (and on the
   scanner), transient errors keep retrying until connected or timed out.
   Returns `ErrRelayUnreachable` if none connect (`ErrDisabled` if empty).
+  Malformed entries in `RelayURLs` return a configuration error (not
+  `ErrBadPayload`).
 - **Pre-proof admission:** the displayer accepts incoming connections
-  under an atomic cap of 8 concurrent pre-`init` handshakes and a 5s
-  pre-`init` deadline (`in.Refuse()` above cap). Frame 1 (max 256 bytes,
+  under an atomic cap of 8 concurrent pre-`init` handshakes and a single
+  total 5s deadline covering handshake, stream open, and reading the
+  `init` frame (`in.Refuse()` above cap). Frame 1 (max 256 bytes,
   `uint16be` length-prefixed JSON) must be `init {mac}` where:
   - `authKey = HKDF-SHA256(secret, salt = displayerID ‖ scannerID, info = "anysync-pair/1/auth")`
   - `mac = HMAC-SHA256(authKey, "anysync-pair/1/init" ‖ SHA-256(payloadRaw))`
   - An invalid `init` closes only that connection without claiming the
-    session slot. Once the first valid scanner claims the slot, any
-    subsequent valid scanner receives `abort{"reason":"busy"}` (`ErrBusy`).
-- **Graceful close:** on terminal frames (`done` / `abort`), the sender
-  flushes the frame, half-closes the stream, and waits up to 2s for
-  `conn.Context().Done()` before closing the connection and shutting down
-  the endpoint. The receiver calls `conn.CloseWithError(0, ...)` and
-  allows a brief flush window (50ms) for `CONNECTION_CLOSE` before
-  shutting down its endpoint.
+    session slot. Once the first valid scanner claims the slot,
+    subsequent incoming connections are refused immediately with
+    `in.Refuse()` (mapped to `ErrBusy` on the scanner), and any
+    concurrent pre-claim scanner that loses the slot race receives
+    `abort{"reason":"busy"}` (`ErrBusy`).
+- **Graceful close:** terminal state and secret zeroing are published
+  before sending wire aborts. On terminal frames (`done` / `abort`), the
+  sender writes the frame, half-closes the stream, and waits up to 2s
+  for the peer's stream FIN or connection close before calling
+  `CloseWithError` and shutting down the endpoint; the receiver
+  half-closes its stream first so both unilateral and simultaneous
+  endings settle in one RTT. If a displayer cancels or expires before a
+  peer claims the session, any in-flight or buffered pre-claim
+  connection is closed with the abort reason before endpoint shutdown.
 
 ## CPace PAKE & Wire Flow
 
-Post-`init` frames are `uint16be`-prefixed JSON capped at 4096 bytes.
-`abort` reasons belong to a closed enum: `rejected`, `wrong_code`,
-`busy`, `expired`, `protocol_error`. Plain-text metadata fields (`PeerInfo`,
+Post-`init` frames are `uint16be`-prefixed JSON capped at 4096 bytes
+(oversize frames trigger `abort{"reason":"protocol_error"}`). `abort`
+reasons belong to a closed enum: `rejected`, `wrong_code`, `busy`,
+`expired`, `protocol_error`. Plain-text metadata fields (`PeerInfo`,
 `Offer`, `peerId`) are validated with `ValidatePlainText` (valid UTF-8,
-rune caps, no control characters, line separators, or Unicode bidi
-overrides).
+rune caps, no control characters, line separators, Unicode `Cf` format
+characters including bidi overrides/zero-width marks, or invisible filler
+code points). `PeerInfo.Name` must contain visible graphic text
+(`ErrBadPeerInfo`). `HolderConfig.AccountName` is sanitized before
+advertising so accounts with unusual profile names can still pair.
 
 1. **`hello` (Joiner → Holder):** carries `PeerInfo{Name, OS, Version}`.
    Both sides hash the exact wire `hello` bytes into the session
@@ -102,39 +119,57 @@ overrides).
    `offerInput = "anysync-pair/1/offer\x00" ‖ th ‖ Yh ‖ Yj ‖ len32be(accountId)‖accountId ‖ len32be(accountName)‖accountName ‖ len32be(networkId)‖networkId`,
    signs `offerInput` with `HolderConfig.SignKey`, computes
    `thMac = HMAC(HConfirm, offerInput)`, and sends `offer`.
-   Joiner verifies `thMac` first (`ErrWrongCode` on mismatch), checks
-   `NetworkId` and optional `JoinerConfig.CheckOffer`
-   (`ErrNetworkMismatch`), then verifies the Ed25519 account signature
-   against `offer.AccountId` (`ErrBadOffer`).
+   Joiner validates the offer strictly in order:
+   1. `Offer.Validate()` (`ErrBadOffer`, `abort{"protocol_error"}`)
+   2. `thMac` verification (`ErrWrongCode`, `abort{"wrong_code"}`)
+   3. Ed25519 signature verification against decoded `offer.AccountId`
+      (`ErrBadOffer`, `abort{"protocol_error"}`)
+   4. `offer.NetworkId == JoinerConfig.NetworkId` (`ErrNetworkMismatch`,
+      `abort{"rejected"}`) — `JoinerConfig.NetworkId` is required
+   5. Optional `JoinerConfig.CheckOffer(offer)` (receives only a
+      signature-verified `AccountId`; any returned error is stored as
+      given and sends `abort{"rejected"}`).
 5. **`accept` (Joiner → Holder, on `JoinerSession.ConfirmOffer()`):**
    requests the sealed seed.
-6. **`grant` (Holder → Joiner):** holder enforces at-most-one grant,
-   marks `HolderStateGranted` with `KeySent = true` **before** writing
+6. **`grant` (Holder → Joiner):** holder checks cancellation and step
+   deadline atomically before marking `HolderStateGranted` with
+   `KeySent = true` and transmitting
    `grant {sealedSeed = AES-256-GCM(GrantKey, nonce=0^12, seed=SignKey.Raw()[:32], aad=offerInput)}`.
    Joiner decrypts `sealedSeed` and verifies `auth.AccountFromSeed(seed)`
    matches `offer.AccountId` (`ErrBadOffer` otherwise) before entering
    `JoinerStateGranted`.
 7. **`done` (Joiner → Holder, on `JoinerSession.Complete(peerId)`):**
    joiner claims the seed once via `TakeSeed()`, boots the account, and
-   sends its new `peerId`.
+   calls `Complete(peerId)` (`ErrInvalidState` if `TakeSeed` was not
+   called) or `Fail(err)` if local boot fails (recording `err` on the
+   joiner snapshot and aborting the holder with `ErrGrantUnconfirmed`).
 
-## Lifecycles, Deadlines & Secret Hygiene
+## Lifecycles, Callbacks, Deadlines & Secret Hygiene
 
 - **Joiner states:** `waiting` → `connected` → `awaiting_code` →
   `offered` → `granted` → `completed` (or `failed`).
 - **Holder states:** `waiting` → `awaiting_approval` → `awaiting_code`
   → `awaiting_accept` → `granted` → `completed` (or `failed`).
+- **Callbacks:** `OnChange` runs asynchronously on a per-session
+  serialized goroutine so callers may safely invoke any session method
+  (including `Cancel`, `Approve`, `SubmitCode`, `ConfirmOffer`,
+  `Complete`, `Fail`, and `Snapshot`) from `OnChange` without
+  deadlocking or stalling timers. `CheckOffer` and `OnWrongCode` run
+  synchronously on the session loop and must not call mutating session
+  methods.
 - **Deadlines (`Timeouts`):** default 2 minutes per interactive step and
   10 minutes maximum session lifetime. `Snapshot().ExpiresAt` advances
   on every non-terminal state transition, capped at the overall session
-  deadline. Expiry sends `abort{"expired"}` and ends in `failed` with
-  `ErrExpired` (or `ErrGrantUnconfirmed` on holder after `granted`).
+  deadline. Expiry immediately marks the session failed, clears secrets,
+  and sends `abort{"expired"}` (`ErrExpired`, or `ErrGrantUnconfirmed`
+  on holder after `granted`).
 - **Post-grant accounting:** once holder enters `granted` (`KeySent == true`),
   any subsequent disconnect, abort, cancellation, malformed `done`, or
   step expiry ends in `HolderStateFailed` with `KeySent == true` and
   `ErrGrantUnconfirmed`, signaling that the seed already left the holder.
 - **Seed & key zeroing:** `JoinerSnapshot` never exposes the seed.
   `TakeSeed()` returns a copy once, zeroes the session's buffer
-  immediately, and returns `ErrAlreadyClaimed` on repeat calls. `Cancel()`,
-  `Complete()`, and failure paths zero any unconsumed seed and CPace key
-  material.
+  immediately, refuses expired/terminal sessions, and returns
+  `ErrAlreadyClaimed` on repeat calls. Reaching a terminal state clears
+  `Snapshot().Payload` and `HolderSnapshot.Code`, and zeroes any
+  unconsumed seed, payload secret, CPace scalars, and derived keys.

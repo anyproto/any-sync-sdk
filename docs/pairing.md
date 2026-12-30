@@ -69,33 +69,41 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   - `authKey = HKDF-SHA256(secret, salt = displayerID ‖ scannerID, info = "anysync-pair/1/auth")`
   - `mac = HMAC-SHA256(authKey, "anysync-pair/1/init" ‖ SHA-256(payloadRaw))`
   - An invalid `init` closes only that connection without claiming the
-    session slot. Once the first valid scanner claims the slot,
-    subsequent incoming connections are refused immediately with
-    `in.Refuse()` (mapped to `ErrBusy` on the scanner), and any
-    concurrent pre-claim scanner that loses the slot race receives
-    `abort{"reason":"busy"}` (`ErrBusy`).
+    session slot. Connections arriving above the 8-slot pre-`init` cap
+    are refused immediately (`in.Refuse()`), and scanners retry
+    transient cap refusals within a bounded window until a slot opens or
+    return `ErrBusy`. Once the first valid scanner claims the slot,
+    idle pre-`init` connections are closed immediately with `"busy"`,
+    concurrent valid scanners that lose the slot race receive
+    `abort{"reason":"busy"}`, and later connections are rejected after
+    handshake with `"busy"` (`ErrBusy`).
 - **Graceful close:** terminal state and secret zeroing are published
   before sending wire aborts. On terminal frames (`done` / `abort`), the
   sender writes the frame, half-closes the stream, and waits up to 2s
   for the peer's stream FIN or connection close before calling
-  `CloseWithError` and shutting down the endpoint; the receiver
-  half-closes its stream first so both unilateral and simultaneous
-  endings settle in one RTT. If a displayer cancels or expires before a
-  peer claims the session, any in-flight or buffered pre-claim
-  connection is closed with the abort reason before endpoint shutdown.
+  `CloseWithError`; the receiver half-closes its stream and closes the
+  QUIC connection immediately after parsing the terminal frame so both
+  unilateral and simultaneous endings settle in one RTT. When a
+  displayer cancels or expires before a peer claims the session, active
+  and handshaking peers are rejected with the exact `"rejected"` or
+  `"expired"` close reason (`ErrRejected` / `ErrExpired`), the listener
+  stops accepting new handshakes before the flush pause, and queued
+  close frames flush before endpoint shutdown.
 
 ## CPace PAKE & Wire Flow
 
 Post-`init` frames are `uint16be`-prefixed JSON capped at 4096 bytes
 (oversize frames trigger `abort{"reason":"protocol_error"}`). `abort`
 reasons belong to a closed enum: `rejected`, `wrong_code`, `busy`,
-`expired`, `protocol_error`. Plain-text metadata fields (`PeerInfo`,
-`Offer`, `peerId`) are validated with `ValidatePlainText` (valid UTF-8,
-rune caps, no control characters, line separators, Unicode `Cf` format
-characters including bidi overrides/zero-width marks, or invisible filler
-code points). `PeerInfo.Name` must contain visible graphic text
-(`ErrBadPeerInfo`). `HolderConfig.AccountName` is sanitized before
-advertising so accounts with unusual profile names can still pair.
+`expired`, `protocol_error`. Plain-text metadata fields (`PeerInfo`, `Offer`, `peerId`) are validated
+with `ValidatePlainText` (valid UTF-8, rune caps, no control characters,
+line separators, bidi overrides/isolates, disallowed Unicode format
+characters, or invisible filler code points; safe joiners `ZWNJ`/`ZWJ`,
+implicit directional marks `LRM`/`RLM`, and emoji subdivision-flag tags
+are allowed). `PeerInfo.Name` and any non-empty `Offer.AccountName`
+must contain visible graphic text (`ErrBadPeerInfo` / `ErrBadOffer`).
+`HolderConfig.AccountName` is sanitized before advertising so accounts
+with unusual profile names can still pair.
 
 1. **`hello` (Joiner → Holder):** carries `PeerInfo{Name, OS, Version}`.
    Both sides hash the exact wire `hello` bytes into the session
@@ -154,9 +162,13 @@ advertising so accounts with unusual profile names can still pair.
   serialized goroutine so callers may safely invoke any session method
   (including `Cancel`, `Approve`, `SubmitCode`, `ConfirmOffer`,
   `Complete`, `Fail`, and `Snapshot`) from `OnChange` without
-  deadlocking or stalling timers. `CheckOffer` and `OnWrongCode` run
-  synchronously on the session loop and must not call mutating session
-  methods.
+  deadlocking or stalling timers. Signals are coalesced (always read
+  `Snapshot()`), a callback already queued may run briefly after
+  `Cancel()` returns, and closures referencing the variable assigned by
+  `Start*` must synchronize access (e.g. `atomic.Pointer`). `OnGranted`,
+  `CheckOffer`, and `OnWrongCode` run synchronously on the session loop
+  and must not block or call mutating session methods (`OnGranted` may
+  call `TakeSeed`).
 - **Deadlines (`Timeouts`):** default 2 minutes per interactive step and
   10 minutes maximum session lifetime. `Snapshot().ExpiresAt` advances
   on every non-terminal state transition, capped at the overall session

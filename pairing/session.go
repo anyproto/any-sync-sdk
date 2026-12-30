@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/cheggaaa/mb/v3"
 
 	"github.com/anyproto/any-sync-sdk/auth"
 )
@@ -72,11 +73,18 @@ func (s JoinerState) Terminal() bool {
 
 // JoinerConfig configures StartJoiner.
 type JoinerConfig struct {
-	// OnChange, when non-nil, is called asynchronously on a serialized
-	// callback goroutine whenever the session state changes. Any session
-	// method (including Snapshot, SubmitCode, ConfirmOffer, Complete, Fail,
-	// and Cancel) is safe to call from OnChange.
+	// OnChange, when non-nil, runs asynchronously on a serialized callback
+	// goroutine whenever state changes. Signals are coalesced (always inspect
+	// Snapshot), an already-queued callback may still run briefly after Cancel
+	// returns, and closures referencing the variable StartJoiner assigns must
+	// synchronize access (for example via atomic.Pointer). Any session method
+	// is safe to call from OnChange.
 	OnChange func()
+	// OnGranted, when non-nil, runs synchronously on the session goroutine
+	// right after entering JoinerStateGranted and before reading any later
+	// frame or EOF from the peer. Intended for hosts that auto-claim via
+	// TakeSeed; do not block or call Cancel/Complete from OnGranted.
+	OnGranted func()
 	// CheckOffer, when non-nil, runs synchronously during offer validation
 	// after the CPace MAC, account signature, and NetworkId match all succeed.
 	// Return a non-nil error to reject the offer; do not call mutating session
@@ -131,56 +139,54 @@ type readEvent struct {
 }
 
 type changeNotifier struct {
-	fn     func()
-	notify chan struct{}
-	stop   chan struct{}
-	once   sync.Once
+	fn   func()
+	wake *mb.MB[struct{}]
+	once sync.Once
 }
 
 func (n *changeNotifier) signal() {
 	if n == nil {
 		return
 	}
-	select {
-	case n.notify <- struct{}{}:
-	default:
-	}
+	_ = n.wake.TryAdd(struct{}{})
 }
 
 func (n *changeNotifier) close() {
 	if n == nil {
 		return
 	}
-	n.once.Do(func() { close(n.stop) })
+	n.once.Do(func() { _ = n.wake.Close() })
 }
 
 func (n *changeNotifier) run() {
 	for {
-		select {
-		case <-n.notify:
+		msgs, err := n.wake.Wait(context.Background())
+		if len(msgs) > 0 {
 			n.fn()
-		case <-n.stop:
-			select {
-			case <-n.notify:
+		}
+		if err != nil {
+			if len(n.wake.GetAll()) > 0 {
 				n.fn()
-			default:
 			}
 			return
 		}
 	}
 }
 
-func newChangeNotifier(fn func()) *changeNotifier {
-	if fn == nil {
-		return nil
-	}
-	n := &changeNotifier{
-		fn:     fn,
-		notify: make(chan struct{}, 1),
-		stop:   make(chan struct{}),
-	}
-	go n.run()
-	return n
+type joinerLoopState struct {
+	tr            pairTransport
+	stopRead      func()
+	readerDone    <-chan struct{}
+	clearSecrets  func()
+	resetTimer    func()
+	failAbort     func(abortReason, error)
+	th            [32]byte
+	yh            []byte
+	yj            []byte
+	keys          cpaceKeys
+	offerInput    []byte
+	codeProofSent bool
+	acceptSent    bool
 }
 
 // JoinerSession runs the joining device side of a pairing exchange.
@@ -309,7 +315,7 @@ func (s *JoinerSession) sendCmd(kind joinerCmdKind, value string) error {
 
 func (s *JoinerSession) runDisplay(db *displayerBind) {
 	defer func() {
-		s.notifier.close()
+		s.closeNotifier()
 		close(s.doneCh)
 	}()
 	stepTimer := time.NewTimer(time.Until(s.getExpiresAt()))
@@ -318,31 +324,32 @@ func (s *JoinerSession) runDisplay(db *displayerBind) {
 	for {
 		select {
 		case winner := <-db.winnerCh:
-			if err, reason, stopped := s.checkStopped(stepTimer); stopped {
+			if reason, stopped, err := s.checkStopped(stepTimer); stopped {
 				s.finishFailed(err)
-				db.closeWhy.Store(&reason)
-				db.acceptStop()
-				<-db.acceptDone
-				db.inFlightWG.Wait()
 				sendAbortAndClose(winner.tr, reason, nil)
-				db.payload.zero()
+				db.shutdown(reason)
 				return
 			}
-			s.runConnectedCore(winner.tr, db.payload, winner.scannerID)
-			db.stopAccept()
-			<-db.acceptDone
-			db.inFlightWG.Wait()
-			db.payload.zero()
+			p := payload{
+				raw:           slices.Clone(db.payload.raw),
+				relayURL:      db.payload.relayURL,
+				displayerID:   db.payload.displayerID,
+				secret:        db.payload.secret,
+				version:       db.payload.version,
+				displayerRole: db.payload.displayerRole,
+			}
+			s.runConnectedCore(winner.tr, p, winner.scannerID)
+			db.shutdown(abortBusy)
 			return
 		case cmd := <-s.cmdCh:
 			cmd.reply <- ErrInvalidState
 		case <-s.cancelCh:
 			s.finishFailed(ErrRejected)
-			db.shutdownUnused(abortRejected)
+			db.shutdown(abortRejected)
 			return
 		case <-stepTimer.C:
 			s.finishFailed(ErrExpired)
-			db.shutdownUnused(abortExpired)
+			db.shutdown(abortExpired)
 			return
 		}
 	}
@@ -350,15 +357,20 @@ func (s *JoinerSession) runDisplay(db *displayerBind) {
 
 func (s *JoinerSession) runConnected(tr pairTransport, p payload, scannerID [32]byte) {
 	defer func() {
-		p.zero()
-		s.notifier.close()
+		s.closeNotifier()
 		close(s.doneCh)
 	}()
 	s.runConnectedCore(tr, p, scannerID)
 }
 
 func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID [32]byte) {
-	defer s.zeroSeed()
+	var st joinerLoopState
+	clearSecrets := func() {
+		p.zero()
+		st.keys.zero()
+		s.zeroSeed()
+	}
+	defer clearSecrets()
 
 	stopReader := make(chan struct{})
 	framesCh, readerDone := startFrameReader(tr, stopReader)
@@ -368,6 +380,7 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 
 	failAbort := func(reason abortReason, err error) {
 		s.finishFailed(err)
+		clearSecrets()
 		stopRead()
 		sendAbortAndClose(tr, reason, readerDone)
 	}
@@ -380,15 +393,17 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 	})
 	if err != nil {
 		s.finishFailed(ErrProtocolError)
+		clearSecrets()
 		tr.abortNow()
 		return
 	}
 	th := transcriptHash(p.raw, scannerID, helloBody)
+	p.zero()
 
 	if err := tr.writeFrame(helloBody); err != nil {
-		// Check whether the displayer sent an immediate abort (e.g. busy) before closing.
-		mapped := s.drainAbortOr(framesCh, tr.peerCloseError(err))
+		mapped := drainAbortOr(framesCh, tr.peerCloseError(err))
 		s.finishFailed(mapped)
+		clearSecrets()
 		tr.abortNow()
 		return
 	}
@@ -397,215 +412,34 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 	stepTimer := time.NewTimer(time.Until(s.getExpiresAt()))
 	defer stepTimer.Stop()
 
-	var (
-		yh            []byte
-		yj            []byte
-		keys          cpaceKeys
-		offerInput    []byte
-		codeProofSent bool
-		acceptSent    bool
-	)
-	defer keys.zero()
-
-	resetStepTimer := func() {
-		resetTimer(stepTimer, time.Until(s.getExpiresAt()))
+	st = joinerLoopState{
+		tr:           tr,
+		stopRead:     stopRead,
+		readerDone:   readerDone,
+		clearSecrets: clearSecrets,
+		resetTimer:   func() { resetTimer(stepTimer, time.Until(s.getExpiresAt())) },
+		failAbort:    failAbort,
+		th:           th,
 	}
 
 	for {
 		select {
 		case ev := <-framesCh:
-			if stopErr, reason, stopped := s.checkStopped(stepTimer); stopped {
+			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
 				failAbort(reason, stopErr)
 				return
 			}
-			if ev.err != nil {
-				if errors.Is(ev.err, ErrProtocolError) {
-					s.finishFailed(ErrProtocolError)
-					stopRead()
-					sendAbortAndClose(tr, abortProtocolError, nil)
-				} else {
-					s.finishFailed(tr.peerCloseError(ev.err))
-					tr.abortNow()
-				}
-				return
-			}
-			msgType, err := parseEnvelope(ev.frame)
-			if err != nil {
-				failAbort(abortProtocolError, ErrProtocolError)
-				return
-			}
-			if msgType == "abort" {
-				err := parseAbortError(ev.frame)
-				s.finishFailed(err)
-				tr.closeAsReceiver("abort")
-				return
-			}
-
-			switch s.getState() {
-			case JoinerStateConnected:
-				if msgType != "code_ready" {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				var msg codeReadyMsg
-				if err := json.Unmarshal(ev.frame, &msg); err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				if _, err := decodeNonIdentityElement(msg.Yh); err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				yh = slices.Clone(msg.Yh)
-				s.advanceState(JoinerStateAwaitingCode)
-				resetStepTimer()
-
-			case JoinerStateAwaitingCode:
-				if !codeProofSent || msgType != "offer" {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				var msg offerMsg
-				if err := json.Unmarshal(ev.frame, &msg); err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				offer := Offer{
-					AccountId:   msg.AccountId,
-					AccountName: msg.AccountName,
-					NetworkId:   msg.NetworkId,
-				}
-				if err := offer.Validate(); err != nil {
-					failAbort(abortProtocolError, ErrBadOffer)
-					return
-				}
-				offerInput = buildOfferInput(th, yh, yj, offer)
-				wantThMac := computeHolderOfferMAC(keys.hConfirm, offerInput)
-				if !hmac.Equal(msg.ThMac, wantThMac[:]) {
-					failAbort(abortWrongCode, ErrWrongCode)
-					return
-				}
-				// Verify the Ed25519 signature before NetworkId/CheckOffer so
-				// offer.AccountId is guaranteed to be a decoded StrKey address.
-				if err := verifyOfferSig(offer.AccountId, offerInput, msg.Sig); err != nil {
-					failAbort(abortProtocolError, ErrBadOffer)
-					return
-				}
-				if offer.NetworkId != s.cfg.NetworkId {
-					failAbort(abortRejected, ErrNetworkMismatch)
-					return
-				}
-				if s.cfg.CheckOffer != nil {
-					if err := s.cfg.CheckOffer(offer); err != nil {
-						failAbort(abortRejected, err)
-						return
-					}
-				}
-				s.setOfferAndAdvance(offer)
-				resetStepTimer()
-
-			case JoinerStateOffered:
-				if !acceptSent || msgType != "grant" {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				var msg grantMsg
-				if err := json.Unmarshal(ev.frame, &msg); err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				seed, err := openSeed(keys.grantKey, msg.SealedSeed, offerInput)
-				if err != nil {
-					failAbort(abortProtocolError, ErrBadOffer)
-					return
-				}
-				derivedId, rawKey, err := auth.AccountFromSeed(seed)
-				clear(rawKey)
-				if err != nil || derivedId != s.getOfferAccountId() {
-					clear(seed)
-					failAbort(abortProtocolError, ErrBadOffer)
-					return
-				}
-				if !s.setSeedAndAdvance(seed) {
-					clear(seed)
-					failAbort(abortRejected, ErrRejected)
-					return
-				}
-				resetStepTimer()
-
-			default:
-				failAbort(abortProtocolError, ErrProtocolError)
+			if s.handleFrame(&st, ev) {
 				return
 			}
 
 		case cmd := <-s.cmdCh:
-			if stopErr, reason, stopped := s.checkStopped(stepTimer); stopped {
+			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
 				cmd.reply <- ErrInvalidState
 				failAbort(reason, stopErr)
 				return
 			}
-			switch cmd.kind {
-			case joinerCmdSubmitCode:
-				if s.getState() != JoinerStateAwaitingCode || codeProofSent {
-					cmd.reply <- ErrInvalidState
-					continue
-				}
-				res, err := cpaceJoinerExchange(th, cmd.value, yh)
-				if err != nil {
-					cmd.reply <- err
-					continue
-				}
-				yj = res.yj
-				keys = res.keys
-				res.keys.zero()
-				body, err := json.Marshal(codeProofMsg{Type: "code_proof", Yj: yj, Tj: res.tj[:]})
-				if err != nil {
-					cmd.reply <- ErrProtocolError
-					continue
-				}
-				if err := tr.writeFrame(body); err != nil {
-					mapped := tr.peerCloseError(err)
-					s.finishFailed(mapped)
-					cmd.reply <- mapped
-					tr.abortNow()
-					return
-				}
-				codeProofSent = true
-				cmd.reply <- nil
-
-			case joinerCmdConfirmOffer:
-				if s.getState() != JoinerStateOffered || acceptSent {
-					cmd.reply <- ErrInvalidState
-					continue
-				}
-				body, _ := json.Marshal(acceptMsg{Type: "accept"})
-				if err := tr.writeFrame(body); err != nil {
-					mapped := tr.peerCloseError(err)
-					s.finishFailed(mapped)
-					cmd.reply <- mapped
-					tr.abortNow()
-					return
-				}
-				acceptSent = true
-				cmd.reply <- nil
-
-			case joinerCmdComplete:
-				if !s.canComplete() {
-					cmd.reply <- ErrInvalidState
-					continue
-				}
-				body, _ := json.Marshal(doneMsg{Type: "done", PeerId: cmd.value})
-				if err := tr.writeFrame(body); err != nil {
-					mapped := tr.peerCloseError(err)
-					s.finishFailed(mapped)
-					cmd.reply <- mapped
-					tr.abortNow()
-					return
-				}
-				s.finishCompleted(cmd.value)
-				stopRead()
-				tr.closeAsSender("done", readerDone)
-				cmd.reply <- nil
+			if s.handleCmd(&st, cmd) {
 				return
 			}
 
@@ -620,39 +454,219 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 	}
 }
 
-func (s *JoinerSession) checkStopped(stepTimer *time.Timer) (err error, reason abortReason, stopped bool) {
-	select {
-	case <-s.cancelCh:
-		return ErrRejected, abortRejected, true
-	default:
+func (s *JoinerSession) handleFrame(st *joinerLoopState, ev readEvent) (done bool) {
+	if ev.err != nil {
+		if errors.Is(ev.err, ErrProtocolError) {
+			s.finishFailed(ErrProtocolError)
+			st.clearSecrets()
+			st.stopRead()
+			sendAbortAndClose(st.tr, abortProtocolError, nil)
+		} else {
+			s.finishFailed(st.tr.peerCloseError(ev.err))
+			st.clearSecrets()
+			st.tr.abortNow()
+		}
+		return true
 	}
-	if s.getState().Terminal() {
-		return ErrRejected, abortRejected, true
+	msgType, err := parseEnvelope(ev.frame)
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
 	}
-	select {
-	case <-stepTimer.C:
-		return ErrExpired, abortExpired, true
-	default:
+	if msgType == "abort" {
+		err := parseAbortError(ev.frame)
+		s.finishFailed(err)
+		st.clearSecrets()
+		st.tr.closeAsReceiver("abort")
+		return true
 	}
-	if !time.Now().Before(s.getExpiresAt()) {
-		return ErrExpired, abortExpired, true
-	}
-	return nil, "", false
-}
 
-func (s *JoinerSession) drainAbortOr(framesCh <-chan readEvent, fallback error) error {
-	timer := time.NewTimer(100 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case ev := <-framesCh:
-		if ev.err == nil {
-			if t, err := parseEnvelope(ev.frame); err == nil && t == "abort" {
-				return parseAbortError(ev.frame)
+	switch s.getState() {
+	case JoinerStateConnected:
+		if msgType != "code_ready" {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		var msg codeReadyMsg
+		if err := json.Unmarshal(ev.frame, &msg); err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		if _, err := decodeNonIdentityElement(msg.Yh); err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		st.yh = slices.Clone(msg.Yh)
+		s.advanceState(JoinerStateAwaitingCode)
+		st.resetTimer()
+
+	case JoinerStateAwaitingCode:
+		if !st.codeProofSent || msgType != "offer" {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		var msg offerMsg
+		if err := json.Unmarshal(ev.frame, &msg); err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		offer := Offer{
+			AccountId:   msg.AccountId,
+			AccountName: msg.AccountName,
+			NetworkId:   msg.NetworkId,
+		}
+		if err := offer.Validate(); err != nil {
+			st.failAbort(abortProtocolError, ErrBadOffer)
+			return true
+		}
+		st.offerInput = buildOfferInput(st.th, st.yh, st.yj, offer)
+		wantThMac := computeHolderOfferMAC(st.keys.hConfirm, st.offerInput)
+		if !hmac.Equal(msg.ThMac, wantThMac[:]) {
+			st.failAbort(abortWrongCode, ErrWrongCode)
+			return true
+		}
+		// Verify Ed25519 signature before NetworkId/CheckOffer so AccountId is a
+		// valid StrKey address.
+		if err := verifyOfferSig(offer.AccountId, st.offerInput, msg.Sig); err != nil {
+			st.failAbort(abortProtocolError, ErrBadOffer)
+			return true
+		}
+		if offer.NetworkId != s.cfg.NetworkId {
+			st.failAbort(abortRejected, ErrNetworkMismatch)
+			return true
+		}
+		if s.cfg.CheckOffer != nil {
+			if err := s.cfg.CheckOffer(offer); err != nil {
+				st.failAbort(abortRejected, err)
+				return true
 			}
 		}
-	case <-timer.C:
+		if reason, ok, err := s.setOfferAndAdvance(offer); !ok {
+			st.failAbort(reason, err)
+			return true
+		}
+		st.resetTimer()
+
+	case JoinerStateOffered:
+		if !st.acceptSent || msgType != "grant" {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		var msg grantMsg
+		if err := json.Unmarshal(ev.frame, &msg); err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		seed, err := openSeed(st.keys.grantKey, msg.SealedSeed, st.offerInput)
+		if err != nil {
+			st.failAbort(abortProtocolError, ErrBadOffer)
+			return true
+		}
+		derivedId, rawKey, err := auth.AccountFromSeed(seed)
+		clear(rawKey)
+		if err != nil || derivedId != s.getOfferAccountId() {
+			clear(seed)
+			st.failAbort(abortProtocolError, ErrBadOffer)
+			return true
+		}
+		if reason, ok, err := s.setSeedAndAdvance(seed); !ok {
+			clear(seed)
+			st.failAbort(reason, err)
+			return true
+		}
+		st.keys.zero()
+		if s.cfg.OnGranted != nil {
+			s.cfg.OnGranted()
+		}
+		st.resetTimer()
+
+	default:
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
 	}
-	return fallback
+	return false
+}
+
+func (s *JoinerSession) handleCmd(st *joinerLoopState, cmd joinerCmd) (done bool) {
+	switch cmd.kind {
+	case joinerCmdSubmitCode:
+		if s.getState() != JoinerStateAwaitingCode || st.codeProofSent {
+			cmd.reply <- ErrInvalidState
+			return false
+		}
+		res, err := cpaceJoinerExchange(st.th, cmd.value, st.yh)
+		if err != nil {
+			cmd.reply <- err
+			return false
+		}
+		st.yj = res.yj
+		st.keys = res.keys
+		res.keys.zero()
+		body, err := json.Marshal(codeProofMsg{Type: "code_proof", Yj: st.yj, Tj: res.tj[:]})
+		if err != nil {
+			cmd.reply <- ErrProtocolError
+			return false
+		}
+		if err := st.tr.writeFrame(body); err != nil {
+			mapped := st.tr.peerCloseError(err)
+			s.finishFailed(mapped)
+			st.clearSecrets()
+			cmd.reply <- mapped
+			st.tr.abortNow()
+			return true
+		}
+		st.codeProofSent = true
+		cmd.reply <- nil
+
+	case joinerCmdConfirmOffer:
+		if s.getState() != JoinerStateOffered || st.acceptSent {
+			cmd.reply <- ErrInvalidState
+			return false
+		}
+		body, _ := json.Marshal(acceptMsg{Type: "accept"})
+		if err := st.tr.writeFrame(body); err != nil {
+			mapped := st.tr.peerCloseError(err)
+			s.finishFailed(mapped)
+			st.clearSecrets()
+			cmd.reply <- mapped
+			st.tr.abortNow()
+			return true
+		}
+		st.acceptSent = true
+		cmd.reply <- nil
+
+	case joinerCmdComplete:
+		if !s.canComplete() {
+			cmd.reply <- ErrInvalidState
+			return false
+		}
+		body, _ := json.Marshal(doneMsg{Type: "done", PeerId: cmd.value})
+		if err := st.tr.writeFrame(body); err != nil {
+			mapped := st.tr.peerCloseError(err)
+			s.finishFailed(mapped)
+			st.clearSecrets()
+			cmd.reply <- mapped
+			st.tr.abortNow()
+			return true
+		}
+		if !s.finishCompleted(cmd.value) {
+			st.clearSecrets()
+			st.stopRead()
+			sendAbortAndClose(st.tr, abortRejected, st.readerDone)
+			cmd.reply <- ErrInvalidState
+			return true
+		}
+		st.clearSecrets()
+		st.stopRead()
+		st.tr.closeAsSender("done", st.readerDone)
+		cmd.reply <- nil
+		return true
+	}
+	return false
+}
+
+func (s *JoinerSession) checkStopped(stepTimer *time.Timer) (reason abortReason, stopped bool, err error) {
+	return checkSessionStopped(s.cancelCh, s.getState().Terminal(), stepTimer, s.getExpiresAt())
 }
 
 func (s *JoinerSession) getState() JoinerState {
@@ -679,7 +693,15 @@ func (s *JoinerSession) getOfferAccountId() string {
 func (s *JoinerSession) canComplete() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state == JoinerStateGranted && s.seedClaimed
+	if s.state != JoinerStateGranted || !s.seedClaimed || !time.Now().Before(s.expiresAt) {
+		return false
+	}
+	select {
+	case <-s.cancelCh:
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *JoinerSession) zeroSeed() {
@@ -691,74 +713,92 @@ func (s *JoinerSession) zeroSeed() {
 
 func (s *JoinerSession) advanceState(next JoinerState) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.state.Terminal() {
-		s.mu.Unlock()
 		return
 	}
 	changed := s.state != next
 	s.state = next
 	s.expiresAt = nextStepExpiry(time.Now(), s.maxDead, s.stepTTL)
-	s.mu.Unlock()
 	if changed {
 		s.notifier.signal()
 	}
 }
 
-func (s *JoinerSession) setOfferAndAdvance(offer Offer) {
+func (s *JoinerSession) setOfferAndAdvance(offer Offer) (reason abortReason, ok bool, err error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.state.Terminal() {
-		s.mu.Unlock()
-		return
+		return abortRejected, false, ErrRejected
+	}
+	now := time.Now()
+	if !now.Before(s.expiresAt) {
+		return abortExpired, false, ErrExpired
 	}
 	cp := offer
 	s.offer = &cp
 	s.state = JoinerStateOffered
-	s.expiresAt = nextStepExpiry(time.Now(), s.maxDead, s.stepTTL)
-	s.mu.Unlock()
+	s.expiresAt = nextStepExpiry(now, s.maxDead, s.stepTTL)
 	s.notifier.signal()
+	return "", true, nil
 }
 
-func (s *JoinerSession) setSeedAndAdvance(seed []byte) bool {
+func (s *JoinerSession) setSeedAndAdvance(seed []byte) (reason abortReason, ok bool, err error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.state.Terminal() {
-		s.mu.Unlock()
-		return false
+		return abortRejected, false, ErrRejected
+	}
+	now := time.Now()
+	if !now.Before(s.expiresAt) {
+		return abortExpired, false, ErrExpired
 	}
 	s.seed = seed
 	s.state = JoinerStateGranted
-	s.expiresAt = nextStepExpiry(time.Now(), s.maxDead, s.stepTTL)
-	s.mu.Unlock()
+	s.expiresAt = nextStepExpiry(now, s.maxDead, s.stepTTL)
 	s.notifier.signal()
-	return true
+	return "", true, nil
 }
 
-func (s *JoinerSession) finishCompleted(peerId string) {
+func (s *JoinerSession) finishCompleted(peerId string) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != JoinerStateGranted || !s.seedClaimed || !time.Now().Before(s.expiresAt) {
+		return false
+	}
+	select {
+	case <-s.cancelCh:
+		return false
+	default:
+	}
 	clear(s.seed)
 	s.seed = nil
 	s.payloadStr = ""
-	if !s.state.Terminal() {
-		s.peerId = peerId
-		s.state = JoinerStateCompleted
-	}
-	s.mu.Unlock()
+	s.peerId = peerId
+	s.state = JoinerStateCompleted
 	s.notifier.signal()
+	return true
 }
 
 func (s *JoinerSession) finishFailed(err error) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	clear(s.seed)
 	s.seed = nil
 	s.payloadStr = ""
 	if s.state.Terminal() {
-		s.mu.Unlock()
 		return false
 	}
 	s.state = JoinerStateFailed
 	s.err = err
-	s.mu.Unlock()
 	s.notifier.signal()
 	return true
+}
+
+func (s *JoinerSession) closeNotifier() {
+	s.mu.Lock()
+	s.notifier.close()
+	s.mu.Unlock()
 }
 
 // HolderState describes the lifecycle state of a HolderSession.
@@ -794,9 +834,12 @@ type HolderConfig struct {
 	// wrong verification code, right before the session burns. Keep it fast
 	// and do not call mutating session methods from it.
 	OnWrongCode func()
-	// OnChange, when non-nil, is called asynchronously on a serialized
-	// callback goroutine whenever the session state changes. Any session
-	// method (including Snapshot, Approve, and Cancel) is safe to call from it.
+	// OnChange, when non-nil, runs asynchronously on a serialized callback
+	// goroutine whenever state changes. Signals are coalesced (always inspect
+	// Snapshot), an already-queued callback may still run briefly after Cancel
+	// returns, and closures referencing the variable StartHolder assigns must
+	// synchronize access (for example via atomic.Pointer). Any session method
+	// is safe to call from OnChange.
 	OnChange func()
 	// RelayURLs lists the configured pairing relay URLs. Required in both
 	// display mode (sequential failover) and scan mode (strict allowlist).
@@ -840,6 +883,21 @@ type holderApproveCmd struct {
 type holderApproveReply struct {
 	err  error
 	code string
+}
+
+type holderLoopState struct {
+	tr           pairTransport
+	stopRead     func()
+	readerDone   <-chan struct{}
+	clearSecrets func()
+	resetTimer   func()
+	failAbort    func(abortReason, error)
+	p            *payload
+	cpace        *cpaceHolder
+	offerInput   []byte
+	keys         cpaceKeys
+	th           [32]byte
+	scannerID    [32]byte
 }
 
 // HolderSession runs the account-holding device side of a pairing exchange.
@@ -912,7 +970,7 @@ func (s *HolderSession) Cancel() {
 
 func (s *HolderSession) runDisplay(db *displayerBind) {
 	defer func() {
-		s.notifier.close()
+		s.closeNotifier()
 		close(s.doneCh)
 	}()
 	stepTimer := time.NewTimer(time.Until(s.getExpiresAt()))
@@ -921,31 +979,32 @@ func (s *HolderSession) runDisplay(db *displayerBind) {
 	for {
 		select {
 		case winner := <-db.winnerCh:
-			if err, reason, stopped := s.checkStopped(stepTimer); stopped {
+			if reason, stopped, err := s.checkStopped(stepTimer); stopped {
 				s.finishFailed(err)
-				db.closeWhy.Store(&reason)
-				db.acceptStop()
-				<-db.acceptDone
-				db.inFlightWG.Wait()
 				sendAbortAndClose(winner.tr, reason, nil)
-				db.payload.zero()
+				db.shutdown(reason)
 				return
 			}
-			s.runConnectedCore(winner.tr, db.payload, winner.scannerID)
-			db.stopAccept()
-			<-db.acceptDone
-			db.inFlightWG.Wait()
-			db.payload.zero()
+			p := payload{
+				raw:           slices.Clone(db.payload.raw),
+				relayURL:      db.payload.relayURL,
+				displayerID:   db.payload.displayerID,
+				secret:        db.payload.secret,
+				version:       db.payload.version,
+				displayerRole: db.payload.displayerRole,
+			}
+			s.runConnectedCore(winner.tr, p, winner.scannerID)
+			db.shutdown(abortBusy)
 			return
 		case cmd := <-s.approveCh:
 			cmd.reply <- holderApproveReply{err: ErrInvalidState}
 		case <-s.cancelCh:
 			s.finishFailed(ErrRejected)
-			db.shutdownUnused(abortRejected)
+			db.shutdown(abortRejected)
 			return
 		case <-stepTimer.C:
 			s.finishFailed(ErrExpired)
-			db.shutdownUnused(abortExpired)
+			db.shutdown(abortExpired)
 			return
 		}
 	}
@@ -953,14 +1012,24 @@ func (s *HolderSession) runDisplay(db *displayerBind) {
 
 func (s *HolderSession) runConnected(tr pairTransport, p payload, scannerID [32]byte) {
 	defer func() {
-		p.zero()
-		s.notifier.close()
+		s.closeNotifier()
 		close(s.doneCh)
 	}()
 	s.runConnectedCore(tr, p, scannerID)
 }
 
 func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID [32]byte) {
+	var st holderLoopState
+	clearSecrets := func() {
+		p.zero()
+		if st.cpace != nil {
+			st.cpace.zero()
+			st.cpace = nil
+		}
+		st.keys.zero()
+	}
+	defer clearSecrets()
+
 	stopReader := make(chan struct{})
 	framesCh, readerDone := startFrameReader(tr, stopReader)
 	var stopOnce sync.Once
@@ -969,6 +1038,7 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 
 	failAbort := func(reason abortReason, err error) {
 		s.finishFailed(err)
+		clearSecrets()
 		stopRead()
 		sendAbortAndClose(tr, reason, readerDone)
 	}
@@ -976,228 +1046,37 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 	stepTimer := time.NewTimer(time.Until(s.getExpiresAt()))
 	defer stepTimer.Stop()
 
-	var (
-		th         [32]byte
-		cpace      *cpaceHolder
-		keys       cpaceKeys
-		offerInput []byte
-	)
-	defer func() {
-		if cpace != nil {
-			cpace.zero()
-		}
-		keys.zero()
-	}()
-
-	resetStepTimer := func() {
-		resetTimer(stepTimer, time.Until(s.getExpiresAt()))
+	st = holderLoopState{
+		tr:           tr,
+		stopRead:     stopRead,
+		readerDone:   readerDone,
+		clearSecrets: clearSecrets,
+		resetTimer:   func() { resetTimer(stepTimer, time.Until(s.getExpiresAt())) },
+		failAbort:    failAbort,
+		p:            &p,
+		scannerID:    scannerID,
 	}
 
 	for {
 		select {
 		case ev := <-framesCh:
-			if stopErr, reason, stopped := s.checkStopped(stepTimer); stopped {
+			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
 				failAbort(reason, stopErr)
 				return
 			}
-			if ev.err != nil {
-				if errors.Is(ev.err, ErrProtocolError) {
-					s.finishFailed(ErrProtocolError)
-					stopRead()
-					sendAbortAndClose(tr, abortProtocolError, nil)
-				} else {
-					s.finishFailed(tr.peerCloseError(ev.err))
-					tr.abortNow()
-				}
-				return
-			}
-			msgType, err := parseEnvelope(ev.frame)
-			if err != nil {
-				failAbort(abortProtocolError, ErrProtocolError)
-				return
-			}
-			if msgType == "abort" {
-				err := parseAbortError(ev.frame)
-				s.finishFailed(err)
-				tr.closeAsReceiver("abort")
-				return
-			}
-
-			switch s.getState() {
-			case HolderStateWaiting:
-				if msgType != "hello" {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				var msg helloMsg
-				if err := json.Unmarshal(ev.frame, &msg); err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				peer := PeerInfo{Name: msg.Name, OS: msg.OS, Version: msg.Version}
-				if err := peer.Validate(); err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				th = transcriptHash(p.raw, scannerID, ev.frame)
-				s.setPeerAndAdvance(peer)
-				resetStepTimer()
-
-			case HolderStateAwaitingCode:
-				if msgType != "code_proof" || cpace == nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				var msg codeProofMsg
-				if err := json.Unmarshal(ev.frame, &msg); err != nil || len(msg.Tj) != 32 {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				derived, err := cpace.finish(msg.Yj)
-				yh := slices.Clone(cpace.yh)
-				cpace.zero()
-				cpace = nil
-				if err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				wantTj := computeJoinerConfirm(derived.jConfirm)
-				if !hmac.Equal(msg.Tj, wantTj[:]) {
-					derived.zero()
-					if s.cfg.OnWrongCode != nil {
-						s.cfg.OnWrongCode()
-					}
-					failAbort(abortWrongCode, ErrWrongCode)
-					return
-				}
-				keys = derived
-				derived.zero()
-
-				offer := Offer{
-					AccountId:   s.cfg.AccountId,
-					AccountName: s.cfg.AccountName,
-					NetworkId:   s.cfg.NetworkId,
-				}
-				offerInput = buildOfferInput(th, yh, msg.Yj, offer)
-				sig, err := signOffer(s.cfg.SignKey, offerInput)
-				if err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				thMac := computeHolderOfferMAC(keys.hConfirm, offerInput)
-				body, err := json.Marshal(offerMsg{
-					Type:        "offer",
-					AccountId:   offer.AccountId,
-					AccountName: offer.AccountName,
-					NetworkId:   offer.NetworkId,
-					Sig:         sig,
-					ThMac:       thMac[:],
-				})
-				if err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				if err := tr.writeFrame(body); err != nil {
-					s.finishFailed(tr.peerCloseError(err))
-					tr.abortNow()
-					return
-				}
-				s.advanceState(HolderStateAwaitingAccept, "")
-				resetStepTimer()
-
-			case HolderStateAwaitingAccept:
-				if msgType != "accept" {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				// Re-check cancellation and step deadline atomically before
-				// sealing or transmitting the account seed.
-				if grantErr := s.tryMarkGranted(); grantErr != nil {
-					if errors.Is(grantErr, ErrExpired) {
-						failAbort(abortExpired, ErrExpired)
-					} else {
-						failAbort(abortRejected, ErrRejected)
-					}
-					return
-				}
-				sealed, err := s.sealAccountSeed(keys.grantKey, offerInput)
-				if err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				body, err := json.Marshal(grantMsg{Type: "grant", SealedSeed: sealed})
-				if err != nil {
-					failAbort(abortProtocolError, ErrProtocolError)
-					return
-				}
-				resetStepTimer()
-				if err := tr.writeFrame(body); err != nil {
-					s.finishFailed(ErrGrantUnconfirmed)
-					tr.abortNow()
-					return
-				}
-
-			case HolderStateGranted:
-				if msgType != "done" {
-					failAbort(abortProtocolError, ErrGrantUnconfirmed)
-					return
-				}
-				var msg doneMsg
-				if err := json.Unmarshal(ev.frame, &msg); err != nil || msg.PeerId == "" {
-					failAbort(abortProtocolError, ErrGrantUnconfirmed)
-					return
-				}
-				if err := ValidatePlainText(msg.PeerId, MaxPeerIDRunes); err != nil {
-					failAbort(abortProtocolError, ErrGrantUnconfirmed)
-					return
-				}
-				s.finishCompleted(msg.PeerId)
-				tr.closeAsReceiver("done")
-				return
-
-			default:
-				failAbort(abortProtocolError, ErrProtocolError)
+			if s.handleFrame(&st, ev) {
 				return
 			}
 
 		case cmd := <-s.approveCh:
-			if stopErr, reason, stopped := s.checkStopped(stepTimer); stopped {
+			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
 				cmd.reply <- holderApproveReply{err: ErrInvalidState}
 				failAbort(reason, stopErr)
 				return
 			}
-			if s.getState() != HolderStateAwaitingApproval {
-				cmd.reply <- holderApproveReply{err: ErrInvalidState}
-				continue
-			}
-			code, err := drawCode()
-			if err != nil {
-				cmd.reply <- holderApproveReply{err: err}
-				continue
-			}
-			ch, err := newCPaceHolder(th, code)
-			if err != nil {
-				cmd.reply <- holderApproveReply{err: err}
-				continue
-			}
-			body, err := json.Marshal(codeReadyMsg{Type: "code_ready", Yh: ch.yh})
-			if err != nil {
-				ch.zero()
-				cmd.reply <- holderApproveReply{err: ErrProtocolError}
-				continue
-			}
-			if err := tr.writeFrame(body); err != nil {
-				ch.zero()
-				mapped := tr.peerCloseError(err)
-				s.finishFailed(mapped)
-				cmd.reply <- holderApproveReply{err: mapped}
-				tr.abortNow()
+			if s.handleApprove(&st, cmd) {
 				return
 			}
-			cpace = ch
-			s.advanceState(HolderStateAwaitingCode, code)
-			resetStepTimer()
-			cmd.reply <- holderApproveReply{code: code}
 
 		case <-s.cancelCh:
 			failAbort(abortRejected, ErrRejected)
@@ -1210,48 +1089,278 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 	}
 }
 
-func (s *HolderSession) checkStopped(stepTimer *time.Timer) (err error, reason abortReason, stopped bool) {
+func (s *HolderSession) handleFrame(st *holderLoopState, ev readEvent) (done bool) {
+	if ev.err != nil {
+		if errors.Is(ev.err, ErrProtocolError) {
+			s.finishFailed(ErrProtocolError)
+			st.clearSecrets()
+			st.stopRead()
+			sendAbortAndClose(st.tr, abortProtocolError, nil)
+		} else {
+			s.finishFailed(st.tr.peerCloseError(ev.err))
+			st.clearSecrets()
+			st.tr.abortNow()
+		}
+		return true
+	}
+	msgType, err := parseEnvelope(ev.frame)
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	if msgType == "abort" {
+		err := parseAbortError(ev.frame)
+		s.finishFailed(err)
+		st.clearSecrets()
+		st.tr.closeAsReceiver("abort")
+		return true
+	}
+
+	switch s.getState() {
+	case HolderStateWaiting:
+		if msgType != "hello" {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		var msg helloMsg
+		if err := json.Unmarshal(ev.frame, &msg); err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		peer := PeerInfo{Name: msg.Name, OS: msg.OS, Version: msg.Version}
+		if err := peer.Validate(); err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		st.th = transcriptHash(st.p.raw, st.scannerID, ev.frame)
+		st.p.zero()
+		s.setPeerAndAdvance(peer)
+		st.resetTimer()
+
+	case HolderStateAwaitingCode:
+		if msgType != "code_proof" || st.cpace == nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		var msg codeProofMsg
+		if err := json.Unmarshal(ev.frame, &msg); err != nil || len(msg.Tj) != 32 {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		derived, err := st.cpace.finish(msg.Yj)
+		yh := slices.Clone(st.cpace.yh)
+		st.cpace.zero()
+		st.cpace = nil
+		if err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		wantTj := computeJoinerConfirm(derived.jConfirm)
+		if !hmac.Equal(msg.Tj, wantTj[:]) {
+			derived.zero()
+			if s.cfg.OnWrongCode != nil {
+				s.cfg.OnWrongCode()
+			}
+			st.failAbort(abortWrongCode, ErrWrongCode)
+			return true
+		}
+		st.keys = derived
+		derived.zero()
+
+		offer := Offer{
+			AccountId:   s.cfg.AccountId,
+			AccountName: s.cfg.AccountName,
+			NetworkId:   s.cfg.NetworkId,
+		}
+		st.offerInput = buildOfferInput(st.th, yh, msg.Yj, offer)
+		sig, err := signOffer(s.cfg.SignKey, st.offerInput)
+		if err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		thMac := computeHolderOfferMAC(st.keys.hConfirm, st.offerInput)
+		body, err := json.Marshal(offerMsg{
+			Type:        "offer",
+			AccountId:   offer.AccountId,
+			AccountName: offer.AccountName,
+			NetworkId:   offer.NetworkId,
+			Sig:         sig,
+			ThMac:       thMac[:],
+		})
+		if err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		if err := st.tr.writeFrame(body); err != nil {
+			s.finishFailed(st.tr.peerCloseError(err))
+			st.clearSecrets()
+			st.tr.abortNow()
+			return true
+		}
+		s.advanceState(HolderStateAwaitingAccept, "")
+		st.resetTimer()
+
+	case HolderStateAwaitingAccept:
+		if msgType != "accept" {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		if grantErr := s.tryMarkGranted(); grantErr != nil {
+			if errors.Is(grantErr, ErrExpired) {
+				st.failAbort(abortExpired, ErrExpired)
+			} else {
+				st.failAbort(abortRejected, ErrRejected)
+			}
+			return true
+		}
+		sealed, err := s.sealAccountSeed(st.keys.grantKey, st.offerInput)
+		st.keys.zero()
+		if err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		body, err := json.Marshal(grantMsg{Type: "grant", SealedSeed: sealed})
+		if err != nil {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+			return true
+		}
+		st.resetTimer()
+		if err := st.tr.writeFrame(body); err != nil {
+			s.finishFailed(ErrGrantUnconfirmed)
+			st.clearSecrets()
+			st.tr.abortNow()
+			return true
+		}
+
+	case HolderStateGranted:
+		if msgType != "done" {
+			st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
+			return true
+		}
+		var msg doneMsg
+		if err := json.Unmarshal(ev.frame, &msg); err != nil || msg.PeerId == "" {
+			st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
+			return true
+		}
+		if err := ValidatePlainText(msg.PeerId, MaxPeerIDRunes); err != nil {
+			st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
+			return true
+		}
+		s.finishCompleted(msg.PeerId)
+		st.clearSecrets()
+		st.tr.closeAsReceiver("done")
+		return true
+
+	default:
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	return false
+}
+
+func (s *HolderSession) handleApprove(st *holderLoopState, cmd holderApproveCmd) (done bool) {
+	if !s.canApprove() {
+		cmd.reply <- holderApproveReply{err: ErrInvalidState}
+		return false
+	}
+	code, err := drawCode()
+	if err != nil {
+		cmd.reply <- holderApproveReply{err: err}
+		return false
+	}
+	ch, err := newCPaceHolder(st.th, code)
+	if err != nil {
+		cmd.reply <- holderApproveReply{err: err}
+		return false
+	}
+	body, err := json.Marshal(codeReadyMsg{Type: "code_ready", Yh: ch.yh})
+	if err != nil {
+		ch.zero()
+		cmd.reply <- holderApproveReply{err: ErrProtocolError}
+		return false
+	}
+	if err := st.tr.writeFrame(body); err != nil {
+		ch.zero()
+		mapped := st.tr.peerCloseError(err)
+		s.finishFailed(mapped)
+		st.clearSecrets()
+		cmd.reply <- holderApproveReply{err: mapped}
+		st.tr.abortNow()
+		return true
+	}
+	if !s.tryAdvanceToAwaitingCode(code) {
+		ch.zero()
+		st.clearSecrets()
+		st.stopRead()
+		sendAbortAndClose(st.tr, abortRejected, st.readerDone)
+		cmd.reply <- holderApproveReply{err: ErrInvalidState}
+		return true
+	}
+	st.cpace = ch
+	st.resetTimer()
+	cmd.reply <- holderApproveReply{code: code}
+	return false
+}
+
+func (s *HolderSession) checkStopped(stepTimer *time.Timer) (reason abortReason, stopped bool, err error) {
+	return checkSessionStopped(s.cancelCh, s.getState().Terminal(), stepTimer, s.getExpiresAt())
+}
+
+func (s *HolderSession) canApprove() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != HolderStateAwaitingApproval || !time.Now().Before(s.expiresAt) {
+		return false
+	}
 	select {
 	case <-s.cancelCh:
-		return ErrRejected, abortRejected, true
+		return false
 	default:
+		return true
 	}
-	if s.getState().Terminal() {
-		return ErrRejected, abortRejected, true
+}
+
+func (s *HolderSession) tryAdvanceToAwaitingCode(code string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != HolderStateAwaitingApproval {
+		return false
 	}
 	select {
-	case <-stepTimer.C:
-		return ErrExpired, abortExpired, true
+	case <-s.cancelCh:
+		return false
 	default:
 	}
-	if !time.Now().Before(s.getExpiresAt()) {
-		return ErrExpired, abortExpired, true
+	now := time.Now()
+	if !now.Before(s.expiresAt) {
+		return false
 	}
-	return nil, "", false
+	s.state = HolderStateAwaitingCode
+	s.code = code
+	s.expiresAt = nextStepExpiry(now, s.maxDead, s.stepTTL)
+	s.notifier.signal()
+	return true
 }
 
 func (s *HolderSession) tryMarkGranted() error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.state.Terminal() || s.keySent || s.state != HolderStateAwaitingAccept {
-		s.mu.Unlock()
 		return ErrRejected
 	}
 	select {
 	case <-s.cancelCh:
-		s.mu.Unlock()
 		return ErrRejected
 	default:
 	}
 	now := time.Now()
 	if !now.Before(s.expiresAt) {
-		s.mu.Unlock()
 		return ErrExpired
 	}
 	s.state = HolderStateGranted
 	s.code = ""
 	s.keySent = true
 	s.expiresAt = nextStepExpiry(now, s.maxDead, s.stepTTL)
-	s.mu.Unlock()
 	s.notifier.signal()
 	return nil
 }
@@ -1282,29 +1391,27 @@ func (s *HolderSession) getExpiresAt() time.Time {
 
 func (s *HolderSession) setPeerAndAdvance(peer PeerInfo) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.state.Terminal() {
-		s.mu.Unlock()
 		return
 	}
 	cp := peer
 	s.peer = &cp
 	s.state = HolderStateAwaitingApproval
 	s.expiresAt = nextStepExpiry(time.Now(), s.maxDead, s.stepTTL)
-	s.mu.Unlock()
 	s.notifier.signal()
 }
 
 func (s *HolderSession) advanceState(next HolderState, code string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.state.Terminal() {
-		s.mu.Unlock()
 		return
 	}
 	changed := s.state != next || s.code != code
 	s.state = next
 	s.code = code
 	s.expiresAt = nextStepExpiry(time.Now(), s.maxDead, s.stepTTL)
-	s.mu.Unlock()
 	if changed {
 		s.notifier.signal()
 	}
@@ -1312,22 +1419,22 @@ func (s *HolderSession) advanceState(next HolderState, code string) {
 
 func (s *HolderSession) finishCompleted(peerId string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.code = ""
 	s.payloadStr = ""
 	if !s.state.Terminal() {
 		s.peerId = peerId
 		s.state = HolderStateCompleted
+		s.notifier.signal()
 	}
-	s.mu.Unlock()
-	s.notifier.signal()
 }
 
 func (s *HolderSession) finishFailed(err error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.code = ""
 	s.payloadStr = ""
 	if s.state.Terminal() {
-		s.mu.Unlock()
 		return
 	}
 	s.state = HolderStateFailed
@@ -1336,8 +1443,13 @@ func (s *HolderSession) finishFailed(err error) {
 	} else {
 		s.err = err
 	}
-	s.mu.Unlock()
 	s.notifier.signal()
+}
+
+func (s *HolderSession) closeNotifier() {
+	s.mu.Lock()
+	s.notifier.close()
+	s.mu.Unlock()
 }
 
 // StartJoiner starts a new joiner pairing session in display or scan mode.
@@ -1346,10 +1458,11 @@ func StartJoiner(ctx context.Context, cfg JoinerConfig) (*JoinerSession, error) 
 		return nil, err
 	}
 	stepTTL, maxLife := cfg.Timeouts.resolve()
-	maxDead := time.Now().Add(maxLife)
+	maxDead := time.Now().UTC().Add(maxLife)
 
 	switch cfg.Mode {
 	case ModeDisplay:
+		cfg.Payload = ""
 		db, err := bindDisplayer(ctx, roleJoiner, cfg.RelayURLs, cfg.AllowInsecure)
 		if err != nil {
 			return nil, err
@@ -1371,6 +1484,7 @@ func StartJoiner(ctx context.Context, cfg JoinerConfig) (*JoinerSession, error) 
 			enforceAllowlist: true,
 			allowInsecure:    cfg.AllowInsecure,
 		})
+		cfg.Payload = ""
 		if err != nil {
 			return nil, err
 		}
@@ -1396,10 +1510,11 @@ func StartHolder(ctx context.Context, cfg HolderConfig) (*HolderSession, error) 
 		return nil, err
 	}
 	stepTTL, maxLife := cfg.Timeouts.resolve()
-	maxDead := time.Now().Add(maxLife)
+	maxDead := time.Now().UTC().Add(maxLife)
 
 	switch cfg.Mode {
 	case ModeDisplay:
+		cfg.Payload = ""
 		db, err := bindDisplayer(ctx, roleHolder, cfg.RelayURLs, cfg.AllowInsecure)
 		if err != nil {
 			return nil, err
@@ -1421,6 +1536,7 @@ func StartHolder(ctx context.Context, cfg HolderConfig) (*HolderSession, error) 
 			enforceAllowlist: true,
 			allowInsecure:    cfg.AllowInsecure,
 		})
+		cfg.Payload = ""
 		if err != nil {
 			return nil, err
 		}
@@ -1437,6 +1553,18 @@ func StartHolder(ctx context.Context, cfg HolderConfig) (*HolderSession, error) 
 	default:
 		return nil, fmt.Errorf("%w: unsupported mode %q", ErrBadPayload, cfg.Mode)
 	}
+}
+
+func newChangeNotifier(fn func()) *changeNotifier {
+	if fn == nil {
+		return nil
+	}
+	n := &changeNotifier{
+		fn:   fn,
+		wake: mb.New[struct{}](1),
+	}
+	go n.run()
+	return n
 }
 
 func validateJoinerConfig(cfg JoinerConfig) error {
@@ -1507,6 +1635,41 @@ func newHolderSession(cfg HolderConfig, stepTTL time.Duration, maxDead time.Time
 	}
 }
 
+func checkSessionStopped(cancelCh <-chan struct{}, terminal bool, stepTimer *time.Timer, expiresAt time.Time) (reason abortReason, stopped bool, err error) {
+	select {
+	case <-cancelCh:
+		return abortRejected, true, ErrRejected
+	default:
+	}
+	if terminal {
+		return abortRejected, true, ErrRejected
+	}
+	select {
+	case <-stepTimer.C:
+		return abortExpired, true, ErrExpired
+	default:
+	}
+	if !time.Now().Before(expiresAt) {
+		return abortExpired, true, ErrExpired
+	}
+	return "", false, nil
+}
+
+func drainAbortOr(framesCh <-chan readEvent, fallback error) error {
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case ev := <-framesCh:
+		if ev.err == nil {
+			if t, err := parseEnvelope(ev.frame); err == nil && t == "abort" {
+				return parseAbortError(ev.frame)
+			}
+		}
+	case <-timer.C:
+	}
+	return fallback
+}
+
 func startFrameReader(tr pairTransport, stop <-chan struct{}) (frames <-chan readEvent, done <-chan struct{}) {
 	ch := make(chan readEvent, 1)
 	doneCh := make(chan struct{})
@@ -1533,9 +1696,9 @@ func startFrameReader(tr pairTransport, stop <-chan struct{}) (frames <-chan rea
 }
 
 func nextStepExpiry(now, maxDead time.Time, stepTTL time.Duration) time.Time {
-	exp := now.Add(stepTTL)
+	exp := now.UTC().Add(stepTTL)
 	if exp.After(maxDead) {
-		return maxDead
+		return maxDead.UTC()
 	}
 	return exp
 }

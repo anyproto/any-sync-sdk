@@ -60,6 +60,7 @@ func (h *cpaceHolder) finish(yjBytes []byte) (cpaceKeys, error) {
 		return cpaceKeys{}, err
 	}
 	shared := ristretto255.NewIdentityElement().ScalarMult(h.rh, yjElem)
+	defer func() { *shared = *ristretto255.NewIdentityElement() }()
 	if shared.Equal(ristretto255.NewIdentityElement()) == 1 {
 		return cpaceKeys{}, fmt.Errorf("%w: cpace identity shared point", ErrProtocolError)
 	}
@@ -223,6 +224,7 @@ func newCPaceHolderWithScalar(th [32]byte, code string, rh *ristretto255.Scalar)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { *gen = *ristretto255.NewIdentityElement() }()
 	yhElem := ristretto255.NewIdentityElement().ScalarMult(rh, gen)
 	if yhElem.Equal(ristretto255.NewIdentityElement()) == 1 {
 		return nil, fmt.Errorf("%w: cpace identity point", ErrProtocolError)
@@ -252,11 +254,13 @@ func cpaceJoinerExchangeWithScalar(th [32]byte, code string, yhBytes []byte, rj 
 	if err != nil {
 		return cpaceJoinerResult{}, err
 	}
+	defer func() { *gen = *ristretto255.NewIdentityElement() }()
 	yjElem := ristretto255.NewIdentityElement().ScalarMult(rj, gen)
 	if yjElem.Equal(ristretto255.NewIdentityElement()) == 1 {
 		return cpaceJoinerResult{}, fmt.Errorf("%w: cpace identity point", ErrProtocolError)
 	}
 	shared := ristretto255.NewIdentityElement().ScalarMult(rj, yhElem)
+	defer func() { *shared = *ristretto255.NewIdentityElement() }()
 	if shared.Equal(ristretto255.NewIdentityElement()) == 1 {
 		return cpaceJoinerResult{}, fmt.Errorf("%w: cpace identity shared point", ErrProtocolError)
 	}

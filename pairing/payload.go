@@ -108,7 +108,7 @@ type Offer struct {
 	NetworkId   string `json:"networkId"`
 }
 
-// Validate checks Offer fields against plain-text and length limits.
+// Validate checks Offer fields against plain-text, visibility, and length limits.
 func (o Offer) Validate() error {
 	if o.AccountId == "" {
 		return fmt.Errorf("%w: empty accountId", ErrBadOffer)
@@ -116,8 +116,13 @@ func (o Offer) Validate() error {
 	if err := ValidatePlainText(o.AccountId, MaxPeerIDRunes); err != nil {
 		return fmt.Errorf("%w: accountId: %v", ErrBadOffer, err)
 	}
-	if err := ValidatePlainText(o.AccountName, MaxAccountNameRunes); err != nil {
-		return fmt.Errorf("%w: accountName: %v", ErrBadOffer, err)
+	if o.AccountName != "" {
+		if err := ValidatePlainText(o.AccountName, MaxAccountNameRunes); err != nil {
+			return fmt.Errorf("%w: accountName: %v", ErrBadOffer, err)
+		}
+		if !hasVisibleGraphic(o.AccountName) {
+			return fmt.Errorf("%w: accountName must contain visible text", ErrBadOffer)
+		}
 	}
 	if o.NetworkId == "" {
 		return fmt.Errorf("%w: empty networkId", ErrBadOffer)
@@ -187,6 +192,11 @@ func NormalizeRelayURL(raw string, allowInsecure bool) (normalized string, err e
 	if err := ValidatePlainText(raw, MaxRelayURLLen); err != nil {
 		return "", fmt.Errorf("relay url: %w", err)
 	}
+	for _, r := range raw {
+		if unicode.Is(unicode.Cf, r) {
+			return "", fmt.Errorf("relay url: disallowed format character U+%04X", r)
+		}
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "", fmt.Errorf("parse relay url: %w", err)
@@ -248,9 +258,10 @@ func NormalizeRelayURL(raw string, allowInsecure bool) (normalized string, err e
 }
 
 // ValidatePlainText checks that s is valid UTF-8, has at most maxRunes runes,
-// and contains no control characters, line separators, Unicode format
-// characters (including bidi overrides and zero-width marks), or invisible
-// filler code points.
+// and contains no control characters, line separators, bidi overrides/isolates,
+// disallowed Unicode format characters, or invisible filler code points. Safe
+// script/emoji joiners (ZWNJ/ZWJ), implicit directional marks (LRM/RLM), and
+// emoji subdivision-flag tags are permitted.
 func ValidatePlainText(s string, maxRunes int) error {
 	if !utf8.ValidString(s) {
 		return errors.New("invalid utf-8")
@@ -316,6 +327,13 @@ func parsePayload(token string, opts parseOptions) (out payload, err error) {
 	if err != nil {
 		return payload{}, fmt.Errorf("%w: %v", ErrBadPayload, err)
 	}
+	var secret [16]byte
+	defer func() {
+		if err != nil {
+			clear(raw)
+			clear(secret[:])
+		}
+	}()
 	if base32NoPad.EncodeToString(raw) != body {
 		return payload{}, fmt.Errorf("%w: non-canonical base32 body", ErrBadPayload)
 	}
@@ -332,11 +350,10 @@ func parsePayload(token string, opts parseOptions) (out payload, err error) {
 
 	var displayerID [32]byte
 	copy(displayerID[:], raw[2:34])
-	if _, err := key.NewEndpointID(displayerID); err != nil {
+	if _, err = key.NewEndpointID(displayerID); err != nil {
 		return payload{}, fmt.Errorf("%w: invalid displayer id", ErrBadPayload)
 	}
 
-	var secret [16]byte
 	copy(secret[:], raw[34:50])
 
 	urlLen := int(raw[50])
@@ -344,26 +361,30 @@ func parsePayload(token string, opts parseOptions) (out payload, err error) {
 		return payload{}, fmt.Errorf("%w: invalid relay length", ErrBadPayload)
 	}
 	rawURL := string(raw[payloadHeaderLen:])
-	normURL, err := NormalizeRelayURL(rawURL, opts.allowInsecure)
-	if err != nil {
-		return payload{}, fmt.Errorf("%w: %v", ErrBadPayload, err)
+	normURL, normErr := NormalizeRelayURL(rawURL, opts.allowInsecure)
+	if normErr != nil {
+		err = fmt.Errorf("%w: %v", ErrBadPayload, normErr)
+		return payload{}, err
 	}
 	if normURL != rawURL {
-		return payload{}, fmt.Errorf("%w: non-canonical relay url", ErrBadPayload)
+		err = fmt.Errorf("%w: non-canonical relay url", ErrBadPayload)
+		return payload{}, err
 	}
 
 	if opts.callerRole != 0 && r == opts.callerRole {
-		return payload{}, ErrWrongRole
+		err = ErrWrongRole
+		return payload{}, err
 	}
 	if opts.enforceAllowlist {
 		allowed := normalizeRelayAllowlist(opts.allowedRelays, opts.allowInsecure)
 		if !slices.Contains(allowed, normURL) {
-			return payload{}, fmt.Errorf("%w: relay not in allowlist", ErrBadPayload)
+			err = fmt.Errorf("%w: relay not in allowlist", ErrBadPayload)
+			return payload{}, err
 		}
 	}
 
 	return payload{
-		raw:           slices.Clone(raw),
+		raw:           raw,
 		relayURL:      normURL,
 		displayerID:   displayerID,
 		secret:        secret,
@@ -372,8 +393,26 @@ func parsePayload(token string, opts parseOptions) (out payload, err error) {
 	}, nil
 }
 
+func isAllowedFormatRune(r rune) bool {
+	switch {
+	case r == '\u200c', r == '\u200d', r == '\u200e', r == '\u200f':
+		return true
+	case r >= '\U000e0030' && r <= '\U000e0039':
+		return true
+	case r >= '\U000e0061' && r <= '\U000e007a':
+		return true
+	case r == '\U000e007f':
+		return true
+	default:
+		return false
+	}
+}
+
 func isDisallowedPlainTextRune(r rune) bool {
-	if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Cf, r) {
+	if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+		return true
+	}
+	if unicode.Is(unicode.Cf, r) && !isAllowedFormatRune(r) {
 		return true
 	}
 	switch r {
@@ -385,7 +424,7 @@ func isDisallowedPlainTextRune(r rune) bool {
 
 func hasVisibleGraphic(s string) bool {
 	for _, r := range s {
-		if unicode.IsSpace(r) || isDisallowedPlainTextRune(r) {
+		if unicode.IsSpace(r) || isDisallowedPlainTextRune(r) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) || unicode.Is(unicode.Me, r) {
@@ -411,7 +450,11 @@ func sanitizePlainText(s string, maxRunes int) string {
 		b.WriteRune(r)
 		count++
 	}
-	return strings.TrimSpace(b.String())
+	out := strings.TrimSpace(b.String())
+	if !hasVisibleGraphic(out) {
+		return ""
+	}
+	return out
 }
 
 func toUpperASCII(s string) (string, bool) {

@@ -134,6 +134,24 @@ func TestValidatePlainTextAndPeerInfo(t *testing.T) {
 	require.NoError(t, ValidatePlainText("Alice's MacBook Pro 🖥️", 32))
 	require.NoError(t, PeerInfo{Name: "Alice's MacBook Pro 🖥️", OS: "darwin", Version: "1.0"}.Validate())
 
+	for label, name := range map[string]string{
+		"latin":               "José's MacBook Pro",
+		"cjk":                 "小明的手机",
+		"combining marks":     "Zoe\u0308 Laptop",
+		"zwj technologist":    "👩\u200d💻 laptop",
+		"zwj family":          "👨\u200d👩\u200d👧 iPad",
+		"rainbow flag":        "🏳\ufe0f\u200d🌈 Mac",
+		"england flag (tags)": "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f Mac",
+		"persian zwnj":        "گوشی\u200cهای من",
+		"sinhala zwj":         "ශ්\u200dරී phone",
+		"malayalam zwnj":      "ഫോണ്\u200c",
+		"hebrew + rlm":        "PC של דנה\u200f",
+		"arabic + lrm":        "هاتف\u200e S24",
+		"non-breaking space":  "Alice’s\u00a0iPhone",
+	} {
+		require.NoError(t, PeerInfo{Name: name}.Validate(), "legitimate name %s (%+q)", label, name)
+	}
+
 	for _, bad := range []string{
 		"line1\nline2",
 		"tab\there",
@@ -141,14 +159,12 @@ func TestValidatePlainTextAndPeerInfo(t *testing.T) {
 		"esc\x1b[31mred",
 		"bidi\u202eoverride",
 		"lri\u2066isolate",
-		"rlm\u200fmark",
 		"sep\u2028line",
 		"zwsp\u200bmark",
 		"bom\ufeffmark",
 		"wj\u2060mark",
 		"shy\u00admark",
 		"hangul\u3164fill",
-		"zwj\u200dmark",
 		"tag\U000e0041mark",
 		"ann\ufff9mark",
 		"nel\u0085mark",
@@ -159,10 +175,18 @@ func TestValidatePlainTextAndPeerInfo(t *testing.T) {
 		require.Error(t, ValidatePlainText(bad, 5), "expected rejection for %q", bad)
 	}
 
-	// PeerInfo.Validate rejects empty, whitespace-only, invisible, and combining-only names with ErrBadPeerInfo.
-	for _, invisible := range []string{"", " ", "\u200b", "\ufeff", "\u2060", "\u3164", "\u00ad", "\u0301", "\u2800"} {
+	// PeerInfo.Validate and non-empty Offer.AccountName reject blank, invisible,
+	// format-only, and combining-only strings.
+	for _, invisible := range []string{
+		"", " ", "   ", "\u00a0", "\u200b", "\u200c", "\u200d", "\u200e", "\u200f",
+		"\ufeff", "\u2060", "\u3164", "\u00ad", "\u0301", "\ufe0f", "\u034f", "\u17b4", "\u180b", "\u2800",
+	} {
 		err := PeerInfo{Name: invisible}.Validate()
-		require.ErrorIs(t, err, ErrBadPeerInfo, "expected rejection for %+q", invisible)
+		require.ErrorIs(t, err, ErrBadPeerInfo, "expected PeerInfo rejection for %+q", invisible)
+		if invisible != "" {
+			err = Offer{AccountId: "A1", AccountName: invisible, NetworkId: "net-1"}.Validate()
+			require.ErrorIs(t, err, ErrBadOffer, "expected Offer rejection for %+q", invisible)
+		}
 	}
 }
 
@@ -933,7 +957,11 @@ func TestRelayIntegration_MultiRelayFailover(t *testing.T) {
 	waitHolderState(t, holder, HolderStateCompleted, 5*time.Second)
 
 	// Single dead relay returns ErrRelayUnreachable.
-	deadCtx, deadCancel := context.WithTimeout(context.Background(), 6*time.Second)
+	origRelayTimeout := relayConnectTimeout
+	relayConnectTimeout = 400 * time.Millisecond
+	t.Cleanup(func() { relayConnectTimeout = origRelayTimeout })
+
+	deadCtx, deadCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer deadCancel()
 	_, err = StartJoiner(deadCtx, JoinerConfig{
 		Mode:          ModeDisplay,

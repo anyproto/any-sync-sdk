@@ -163,6 +163,7 @@ func startJoinerOnPipe(cfg JoinerConfig, conn net.Conn, p payload, scannerID [32
 	if err := validateJoinerConfig(cfg); err != nil {
 		return nil, err
 	}
+	p.raw = slices.Clone(p.raw)
 	stepTTL, maxLife := cfg.Timeouts.resolve()
 	maxDead := time.Now().Add(maxLife)
 	s := newJoinerSession(cfg, stepTTL, maxDead, JoinerStateConnected)
@@ -176,6 +177,7 @@ func startHolderOnPipe(cfg HolderConfig, conn net.Conn, p payload, scannerID [32
 	if cfg, err = validateAndSanitizeHolderConfig(cfg); err != nil {
 		return nil, err
 	}
+	p.raw = slices.Clone(p.raw)
 	stepTTL, maxLife := cfg.Timeouts.resolve()
 	maxDead := time.Now().Add(maxLife)
 	s := newHolderSession(cfg, stepTTL, maxDead)

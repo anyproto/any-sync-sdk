@@ -178,7 +178,10 @@ type ACL interface {
 	// built on a stale head, not as ErrAlreadyMember. A batch that
 	// names one account twice sends nothing either and returns
 	// ErrDuplicateAccounts: ErrAlreadyMember only when one of the
-	// accounts is a member.
+	// accounts is a member. A batch that grants PermissionOwner
+	// (any-sync's list.ErrIsOwner) or PermissionNone
+	// (ErrInsufficientPermissions) sends nothing and leaves the space
+	// unshared too.
 	//
 	// In a child space every added account is a member of the parent:
 	// ErrNotParentMember otherwise, ErrParentSpaceNotAvailable when the

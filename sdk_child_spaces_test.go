@@ -2126,6 +2126,49 @@ func TestSDK_AddAccounts_AccountNamedTwice(t *testing.T) {
 	assert.Equal(t, sentBefore, sent.Load())
 }
 
+// A direct add with a permission no add grants is refused with nothing
+// sent, and the coordinator is not asked to make the space shareable.
+func TestSDK_AddAccounts_RefusedPermission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	net := installFakeNetwork(t)
+	dataDir := t.TempDir()
+	cfg := childTestConfig(t, dataDir)
+	network := newTestNetworkKey(t, &cfg)
+	var sent, shared atomic.Int32
+	net.coord.shareable = func(string) error {
+		shared.Add(1)
+		return nil
+	}
+	net.nodes.add = func(_ string, rec *consensusproto.RawRecord) (*consensusproto.RawRecordWithId, error) {
+		sent.Add(1)
+		return network.accept(rec), nil
+	}
+	sdk, err := Open(ctx, cfg, wmProvider(t, dataDir))
+	require.NoError(t, err)
+	defer func() { _ = sdk.Close() }()
+	plain, err := sdk.Spaces().Create(ctx, space.CreateRequest{Name: "Plain"})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		permission space.Permission
+		refusal    error
+	}{
+		{"owner", space.PermissionOwner, list.ErrIsOwner},
+		{"none", space.PermissionNone, space.ErrInsufficientPermissions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorIs(t, plain.ACL().AddAccounts(ctx, []space.MemberAdd{
+				{Identity: randomIdentity(t), Permission: space.PermissionWriter},
+				{Identity: randomIdentity(t), Permission: tc.permission},
+			}), tc.refusal)
+			assert.Zero(t, sent.Load(), "no record is sent")
+			assert.Zero(t, shared.Load(), "and the space stays private")
+		})
+	}
+}
+
 // The refusal is on the synced row: a device of the account with no
 // copy of the child reads why no node holds it, and is told that the
 // push is another device's to retry.

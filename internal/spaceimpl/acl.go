@@ -423,6 +423,11 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) (e
 	if len(named) != len(out) {
 		return fmt.Errorf("acl: AddAccounts: an account is named twice: %w", space.ErrDuplicateAccounts)
 	}
+	for i := range out {
+		if err := checkAddedPermission(out[i].Permissions); err != nil {
+			return fmt.Errorf("acl: AddAccounts: account %d: %w", i, err)
+		}
+	}
 	cl, err := a.client(ctx)
 	if err != nil {
 		return err
@@ -430,9 +435,8 @@ func (a *aclAPI) AddAccounts(ctx context.Context, accounts []space.MemberAdd) (e
 	// Same precondition as CreateInvite: the ACL record is rejected until
 	// the coordinator knows the space ("space not exists" / log not
 	// found), so register it shareable first. Idempotent + retried. It
-	// runs after the identities decode and the member check, so a
-	// malformed identity, a repeated add and an account named twice
-	// leave the space unshared.
+	// runs after the checks above, so a batch they refuse leaves the
+	// space unshared.
 	if err := ensureShareable(ctx, a.s); err != nil {
 		return err
 	}
@@ -890,6 +894,16 @@ func selfAclRemoved(state *list.AclState) bool {
 	return slices.ContainsFunc(state.CurrentAccounts(), func(acc list.AccountState) bool {
 		return acc.Status == list.StatusRemoved && acc.PubKey.Equals(me)
 	})
+}
+
+func checkAddedPermission(p list.AclPermissions) error {
+	switch {
+	case p.IsOwner():
+		return list.ErrIsOwner
+	case p.NoPermissions():
+		return space.ErrInsufficientPermissions
+	}
+	return nil
 }
 
 // toAclPermissions maps the SDK Permission enum to any-sync's value.

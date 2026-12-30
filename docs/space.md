@@ -139,6 +139,9 @@ type AclSpaceClient interface {
   the error is `ErrAlreadyMember` only when one of the accounts is a
   member. An `ErrAlreadyMember` of `AddAccounts` carries
   `ErrDuplicateAccounts` too: match it first.
+  A batch that grants `owner` (any-sync's `ErrIsOwner`) or `none`
+  (`ErrInsufficientPermissions`) sends nothing either, and the space is
+  not made shareable.
 - **Invite format.** SDK-defined: one base58 token carrying the space
   id, the invite private key minted by any-sync's `BuildInvite`, and the
   kind (member request-to-join, or guest). Not compatible with

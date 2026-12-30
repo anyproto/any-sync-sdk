@@ -767,7 +767,7 @@ func TestTransport_AdmissionCancelRaceOversizeAndDialErrors(t *testing.T) {
 				}
 				start := time.Now()
 				<-j.doneCh
-				if time.Since(start) > admissionAckTimeout+2*time.Second {
+				if time.Since(start) > 7*time.Second {
 					mu.Lock()
 					slow++
 					mu.Unlock()
@@ -2031,7 +2031,7 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 			name  string
 			frame string
 		}{
-			{"wrong_type", `{"type":"accept"}`},
+			{"wrong_type", `{"type":"accept","peerId":"p"}`},
 			{"empty_peer_id", `{"type":"done","peerId":""}`},
 		} {
 			priv4, acc4, _ := testAccountKey(t)
@@ -2868,7 +2868,12 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 					endErr = h.Snapshot().Error
 				}
 
-				at := <-lastInit
+				var at time.Time
+				select {
+				case at = <-lastInit:
+				case <-time.After(3 * time.Second):
+					require.FailNow(t, "scanner did not reach third redial init")
+				}
 				waited := time.Since(at)
 				assert.ErrorIs(t, endErr, ErrPeerDisconnected)
 				assert.GreaterOrEqual(t, waited, admissionAckTimeout-50*time.Millisecond, "redial must get a fresh admission bound")
@@ -2938,4 +2943,102 @@ func (k *cancelRawKey) Sign(data []byte) ([]byte, error) {
 		return nil, context.Canceled
 	}
 	return k.PrivKey.Sign(data)
+}
+
+func TestPairing_DefaultAdmissionBoundWindow(t *testing.T) {
+	t.Run("admits_ready_after_4200ms_stall", func(t *testing.T) {
+		f := testPipePair(t)
+		pCopy := f.p
+		pCopy.raw = slices.Clone(f.p.raw)
+		j := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateConnected)
+		go j.runConnectedWithDialer(&pipeTransport{conn: f.jConn}, pCopy, f.scannerID, &scannerDialer{initBody: []byte("init")})
+		go drainConn(f.hConn)
+		defer func() { _ = f.hConn.Close() }()
+
+		time.Sleep(4200 * time.Millisecond)
+		_ = f.hConn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		require.NoError(t, writeFramed(f.hConn, []byte(`{"type":"ready"}`)))
+		time.Sleep(1100 * time.Millisecond)
+		assert.NoError(t, j.Snapshot().Error, "default admission bound must tolerate a 4.2s stall before ready")
+		j.Cancel()
+		<-j.doneCh
+	})
+
+	t.Run("silent_peer_fails_between_4500ms_and_7s", func(t *testing.T) {
+		f := testPipePair(t)
+		pCopy := f.p
+		pCopy.raw = slices.Clone(f.p.raw)
+		start := time.Now()
+		j := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateConnected)
+		go j.runConnectedWithDialer(&pipeTransport{conn: f.jConn}, pCopy, f.scannerID, &scannerDialer{initBody: []byte("init")})
+		go drainConn(f.hConn)
+		defer func() { _ = f.hConn.Close() }()
+
+		select {
+		case <-j.doneCh:
+		case <-time.After(7 * time.Second):
+			j.Cancel()
+			require.FailNow(t, "silent peer exceeded 7s admission bound")
+		}
+		elapsed := time.Since(start)
+		assert.ErrorIs(t, j.Snapshot().Error, ErrPeerDisconnected)
+		assert.GreaterOrEqual(t, elapsed, 4500*time.Millisecond)
+		assert.Less(t, elapsed, 7*time.Second)
+	})
+}
+
+func TestPairing_TerminalAndLiveStateFrameGuards(t *testing.T) {
+	frame := readEvent{frame: []byte(`{"type":"hello","name":"x"}`)}
+
+	for _, tc := range []struct {
+		state  HolderState
+		reason abortReason
+		err    error
+	}{
+		{HolderStateFailed, abortRejected, ErrRejected},
+		{HolderStateCompleted, abortRejected, ErrRejected},
+		{HolderStateAwaitingApproval, abortProtocolError, ErrProtocolError},
+		{HolderStateAwaitingCode, abortProtocolError, ErrProtocolError},
+		{HolderStateAwaitingAccept, abortProtocolError, ErrProtocolError},
+	} {
+		var reason abortReason
+		var got error
+		h := newHolderSession(HolderConfig{}, time.Minute, time.Now().Add(time.Minute))
+		h.state = tc.state
+		done := h.handleFrame(&holderLoopState{failAbort: func(r abortReason, err error) { reason, got = r, err }}, frame)
+		assert.True(t, done, tc.state)
+		assert.Equal(t, tc.reason, reason, tc.state)
+		assert.ErrorIs(t, got, tc.err, tc.state)
+	}
+
+	for _, tc := range []struct {
+		state  JoinerState
+		reason abortReason
+		err    error
+	}{
+		{JoinerStateFailed, abortRejected, ErrRejected},
+		{JoinerStateCompleted, abortRejected, ErrRejected},
+		{JoinerStateConnected, abortProtocolError, ErrProtocolError},
+		{JoinerStateAwaitingCode, abortProtocolError, ErrProtocolError},
+		{JoinerStateOffered, abortProtocolError, ErrProtocolError},
+		{JoinerStateGranted, abortProtocolError, ErrProtocolError},
+	} {
+		var reason abortReason
+		var got error
+		j := newJoinerSession(JoinerConfig{}, time.Minute, time.Now().Add(time.Minute), tc.state)
+		done := j.handleFrame(&joinerLoopState{failAbort: func(r abortReason, err error) { reason, got = r, err }}, frame)
+		assert.True(t, done, tc.state)
+		assert.Equal(t, tc.reason, reason, tc.state)
+		assert.ErrorIs(t, got, tc.err, tc.state)
+	}
+
+	for _, typ := range []string{"accept", "hello", "ready", "grant"} {
+		h := newHolderSession(HolderConfig{}, time.Minute, time.Now().Add(time.Minute))
+		h.state, h.keySent = HolderStateGranted, true
+		var got error
+		raw := []byte(`{"type":"` + typ + `","peerId":"peer-1"}`)
+		require.True(t, h.handleFrame(&holderLoopState{failAbort: func(_ abortReason, err error) { got = err }}, readEvent{frame: raw}))
+		assert.ErrorIs(t, got, ErrGrantUnconfirmed, typ)
+		assert.NotEqual(t, HolderStateCompleted, h.getState(), typ)
+	}
 }

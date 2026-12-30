@@ -35,7 +35,6 @@ var (
 	receiverCloseFlush   = 50 * time.Millisecond
 	frameWriteTimeout    = 2 * time.Second
 	shutdownHandshakeCap = 1 * time.Second
-	claimedShutdownCap   = 1 * time.Second
 	drainIncomingBudget  = 20 * time.Millisecond
 	admissionAckTimeout  = 5 * time.Second
 	admissionRetryBudget = 6 * time.Second
@@ -282,11 +281,7 @@ type displayerBind struct {
 }
 
 func (db *displayerBind) shutdownHandshakeTimeout() time.Duration {
-	capDur := min(preInitTimeout, shutdownHandshakeCap)
-	if db.slotClaimed.Load() {
-		capDur = min(capDur, claimedShutdownCap)
-	}
-	return capDur
+	return min(preInitTimeout, shutdownHandshakeCap)
 }
 
 func (db *displayerBind) closeReason() string {

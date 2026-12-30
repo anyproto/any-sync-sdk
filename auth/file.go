@@ -42,8 +42,8 @@ type FileProviderConfig struct {
 	// preserving the device key, passkey encryption, and symlinks; an
 	// interrupted write or power loss shortly after creation or upgrade can
 	// leave an unparseable file. A concurrent open during first creation can
-	// also observe a transient parse error, so callers should retry once
-	// before removing a partial file and restoring or re-pairing.
+	// also observe a transient parse error, so callers should retry after a
+	// short pause before removing a partial file and restoring or re-pairing.
 	Mnemonic string
 
 	// AccountSeed, when non-empty, seeds wallet creation with a 32-byte

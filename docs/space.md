@@ -154,8 +154,9 @@ type AclSpaceClient interface {
 - **Members as a collection.** `Space.Members()` offers `List`, `Get`,
   `Me`, `JoinRequests`, `Invites`, `Subscribe`, and `Query()` over a
   materialized members system collection with the same query rules as
-  any other data. Pending join requests appear in the same view with
-  status `joining`.
+  any other data. The view holds one row per identity. A pending join
+  request is the row of its author, with status `joining` and the
+  `RequestRecordId` that `AcceptRequest` takes.
 
 ### Join lifecycle
 

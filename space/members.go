@@ -16,9 +16,10 @@ import (
 // AclList head id at a small interval (~250 ms); subscribers see new
 // state within one tick of arrival.
 type MembersAPI interface {
-	// List returns every account currently visible in the ACL: active
-	// members, removed-member tombstones (Status=Removed), and pending
-	// join requests (Status=Joining). Order is not stable across calls.
+	// List returns every account currently visible in the ACL, one row
+	// per identity: active members, removed-member tombstones
+	// (Status=Removed), and pending join requests (Status=Joining).
+	// Order is not stable across calls.
 	List(ctx context.Context) ([]Member, error)
 
 	// Get returns a single member entry by identity, or ErrNotFound.
@@ -42,10 +43,9 @@ type MembersAPI interface {
 	// own goroutine. The returned cancel function detaches the
 	// subscriber; it's safe to call multiple times.
 	//
-	// Events cover: a new member appearing (active or pending),
-	// permission/status flips, and members disappearing (pending
-	// requests dropped on accept/decline/cancel; full members keep
-	// a Status=Removed tombstone via a Changed event).
+	// Events cover: a new account appearing (active or pending) and
+	// permission/status flips. A declined, canceled or removed account
+	// keeps its row: it fires a Changed event.
 	Subscribe(cb func(MemberEvent)) (cancel func())
 
 	// Query returns a chainable query builder over the materialized
@@ -74,15 +74,13 @@ type MembersAPI interface {
 //   - MemberStatusActive — confirmed member with read/write access per
 //     Permission.
 //   - MemberStatusJoining — has an outstanding join request awaiting
-//     owner approval. RequestRecordId is set; Permission is None.
+//     owner approval. RequestRecordId is set.
 //   - MemberStatusRemoved — was a member, removed by the owner. Kept
 //     as a tombstone so UIs can render "Alice left this space".
 //   - other transient states mirror any-sync's AclStatus.
 //
-// Name / Description / IconCID are decoded from the metadata blob the
-// joiner attached at request time. identityRepo-backed enrichment
-// (resolving names/icons published by the account itself elsewhere)
-// is a follow-up.
+// Name / Description / IconCID come from the profile the account
+// publishes in identityRepo; empty until it is resolved.
 type Member struct {
 	Identity    string
 	Permission  Permission
@@ -92,15 +90,12 @@ type Member struct {
 	IconCID     string
 
 	// RequestRecordId is set only when Status == MemberStatusJoining.
-	// Pass it to ACL.AcceptRequest / DeclineRequest.
+	// Pass it to ACL.AcceptRequest.
 	RequestRecordId string
 }
 
 // MemberStatus is the membership lifecycle stage. Mirrors any-sync's
-// list.AclStatus, plus MemberStatusJoining for pending join requests
-// (which any-sync tracks in a separate map but the SDK surfaces as
-// part of the same members view — see docs/space.md § "Members as
-// a collection").
+// list.AclStatus (docs/space.md § "Members as a collection").
 type MemberStatus uint8
 
 const (
@@ -159,10 +154,9 @@ const (
 	// joining → active), or metadata updates.
 	MemberEventChanged
 
-	// MemberEventRemoved — identity gone from the snapshot. Fires for
-	// dropped pending requests (decline / cancel) and on full-member
-	// removal where the tombstone is also dropped (rare — usually a
-	// Changed event with Status=Removed lands instead).
+	// MemberEventRemoved — identity gone from the snapshot. Rare: the
+	// ACL keeps declined, canceled and removed accounts, and those fire
+	// MemberEventChanged.
 	MemberEventRemoved
 )
 
@@ -173,8 +167,8 @@ type JoinRequestInfo struct {
 	RecordId string
 	// Identity is the joiner's account id.
 	Identity string
-	// Name / Description / IconCID are decoded from the metadata blob
-	// the joiner attached at request time.
+	// Name / Description / IconCID come from the profile the joiner
+	// publishes in identityRepo; empty until it is resolved.
 	Name        string
 	Description string
 	IconCID     string

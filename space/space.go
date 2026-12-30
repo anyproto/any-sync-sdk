@@ -209,7 +209,7 @@ type Space interface {
 	// clobbering the others.
 	//
 	// SpaceType is intentionally not settable — it's pinned by the
-	// initial Create write on the spaceIndex object.
+	// initial write of the spaceIndex object.
 	//
 	// v1 has no caller-side permission gate; non-writers are rejected
 	// downstream by the ACL at apply time on peers.
@@ -244,24 +244,33 @@ type Space interface {
 	// including while outbound writes are gated by SyncStatePlanRequired
 	// once inbound reads settle or every responsible node confirms the
 	// space is absent — which also covers spaces that never seed
-	// metadata (1-1 / nameless derived spaces), where an absent index
+	// metadata (such as a 1-1), where an absent index
 	// after convergence is the valid answer "nothing set up yet", not a
 	// wait-forever. While waiting it forces head-sync rounds; bounded
 	// only by ctx (an offline device with no local index keeps waiting).
 	WaitIndexSynced(ctx context.Context) error
 
 	// IndexSeeded reports whether the space's index metadata is on this
-	// device: seeded here when Create made the space, or received by
-	// sync on a space this device downloaded. WaitIndexSynced's first
-	// exit as a probe: it reads local storage and runs no sync round.
-	// False on a downloaded space until the index arrives,
-	// on a derived space until an owner's online load seeds it, on a
-	// 1-1 space always, and when the read fails. An owner's device also
-	// seeds a downloaded space whose index one sync round did not bring,
-	// so true does not prove the creator's index is here. The tech space
-	// always answers true; Service.WaitListSynced tells whether the
+	// device: seeded here when Create or Derive made the space, or by
+	// SeedIndex, or received by sync on a space this device downloaded.
+	// WaitIndexSynced's first exit as a probe: it reads local storage and
+	// runs no sync round. False on a downloaded space until the index
+	// arrives, on a 1-1 space always, and when the read fails. The tech
+	// space always answers true; Service.WaitListSynced tells whether the
 	// account itself has synced.
 	IndexSeeded(ctx context.Context) bool
+
+	// SeedIndex repairs a space that has no index metadata on any device,
+	// such as one whose Create was cut off: it writes the metadata from
+	// this device's space list. It works offline and does nothing when
+	// IndexSeeded is true. Owner only (ErrInsufficientPermissions
+	// otherwise, a 1-1 space included).
+	//
+	// It cannot tell a missing index from one that has not synced yet.
+	// Over an index that arrives later it can revert the space's name,
+	// and a bundle installed in between forks. Call it on a person's
+	// request, never as a reaction to IndexSeeded.
+	SeedIndex(ctx context.Context) error
 
 	// SyncHeads forces an immediate head-sync (diff) round on this
 	// space against its responsible nodes, instead of waiting for the

@@ -61,7 +61,7 @@ type SpaceAttachment interface {
 ```
 
 `Start` runs under the load's context; what it leaves running (watchers,
-seeding) lives under the runtime context.
+`goAfterOpen`) lives under the runtime context.
 
 Rules:
 
@@ -113,8 +113,8 @@ references. After step 3 it runs the close sequence.
 3. Close the sync job, the space's pubsub subscriptions and global-p2p
    registration, then the commonspace. This releases the commonspace's own
    storage reference; the runtime's second one keeps the file open.
-4. Close the attachment: watchers and the seeding goroutine (joined), then
-   the Store. On SDK close it then saves the catch-up watermark when
+4. Close the attachment: watchers and the `goAfterOpen` goroutines
+   (joined), then the Store. On SDK close it then saves the catch-up watermark when
    step 2 saw every callback leave, the space is caught up and its
    parked set and gap set are empty.
 5. Release the runtime's storage reference.

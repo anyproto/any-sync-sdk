@@ -135,6 +135,11 @@ type Service struct {
 	// derivations holds the request behind every space id DeriveId or
 	// Derive computed in this process. Get builds missing storage from it.
 	derivations map[string]space.DeriveRequest
+	// unseeded holds the derived spaces whose row this process added and
+	// whose index it has not written yet: Derive writes it.
+	unseeded map[string]struct{}
+	// seedMu lets one seedSpaceIndex check and write at a time.
+	seedMu sync.Mutex
 
 	// seedWG / seedCtx track the account-level background goroutines
 	// the service owns: the boot identity-profile resolve
@@ -238,6 +243,7 @@ func New(app *anysyncx.App, tsp *techspace.Service, indexer space.Indexer, db an
 		sweeper:        spaceobjects.NewReindexSweeper(),
 		gapSets:        make(map[string]*spaceobjects.GapSet),
 		derivations:    make(map[string]space.DeriveRequest),
+		unseeded:       make(map[string]struct{}),
 		delKick:        make(chan struct{}, 1),
 		joinKick:       make(chan struct{}, 1),
 		joinWaiters:    make(map[string]*joinWaiter),
@@ -619,7 +625,7 @@ func (s *Service) create(ctx context.Context, req space.CreateRequest, parentSpa
 	if err != nil {
 		return nil, err
 	}
-	if err := s.seedSpaceIndexOnCreate(ctx, a.store, spaceId, req, spaceType); err != nil {
+	if err := s.seedSpaceIndex(ctx, a.store, req, spaceType); err != nil {
 		return nil, fmt.Errorf("spaceimpl: seed spaceIndex: %w", err)
 	}
 	s.spaceBorn(spaceId)
@@ -757,8 +763,7 @@ func (s *Service) load(ctx context.Context, spaceId string) (space.Space, error)
 	if err != nil {
 		return nil, fmt.Errorf("spaceimpl: load space %q: %w", spaceId, err)
 	}
-	// Background lazy-seed for legacy / never-seeded spaces.
-	a.goSeed()
+	a.goAfterOpen()
 	s.backfillHeader(ctx, spaceId)
 	return newSpace(spaceId, s.app, s.tsp, a.store, s), nil
 }
@@ -1318,6 +1323,10 @@ func (s *Service) SubscribeStatus(cb func(space.SpaceSyncStatus)) (cancel func()
 // The same (account, seed) pair always produces the same spaceId, so
 // repeat calls are idempotent and just return the existing space if
 // it already exists locally.
+//
+// With no row for the space this device creates it, and seeds its index.
+// An existing row means that the space was created before, here or on
+// another device: its index arrives by sync.
 func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Space, error) {
 	spaceId, created, err := s.loadDerived(ctx, req)
 	if err != nil {
@@ -1334,7 +1343,13 @@ func (s *Service) Derive(ctx context.Context, req space.DeriveRequest) (space.Sp
 	if err != nil {
 		return nil, err
 	}
-	a.goSeed()
+	if s.isUnseeded(spaceId) {
+		if err := s.seedSpaceIndex(ctx, a.store, space.CreateRequest{Name: req.Name}, deriveSpaceTypeTag(req.SpaceType)); err != nil {
+			return nil, fmt.Errorf("spaceimpl: Derive: seed spaceIndex: %w", err)
+		}
+		s.setUnseeded(spaceId, false)
+	}
+	a.goAfterOpen()
 	return newSpace(spaceId, s.app, s.tsp, a.store, s), nil
 }
 
@@ -1370,14 +1385,16 @@ func (s *Service) loadDerived(ctx context.Context, req space.DeriveRequest) (spa
 	return spaceId, created, nil
 }
 
-// ensureDerivedRow writes the row of the derived space, or flags an
-// existing row as derived.
+// ensureDerivedRow writes the row of the derived space, which is then
+// unseeded, or flags an existing row as derived.
 func (s *Service) ensureDerivedRow(ctx context.Context, spaceId string, req space.DeriveRequest) error {
 	rec, ok, err := s.tsp.Lookup(ctx, spaceId)
 	if err != nil {
 		return fmt.Errorf("spaceimpl: Derive: read row: %w", err)
 	}
 	if !ok {
+		// Before the row: a concurrent Derive that finds the row seeds too.
+		s.setUnseeded(spaceId, true)
 		if _, err := s.tsp.Add(ctx, techspace.SpaceIndexRecord{
 			Id:           spaceId,
 			Type:         space.SpaceTypeAny,
@@ -1389,6 +1406,7 @@ func (s *Service) ensureDerivedRow(ctx context.Context, spaceId string, req spac
 			// just the device that ran Derive.
 			Derived: true,
 		}); err != nil {
+			s.setUnseeded(spaceId, false)
 			return fmt.Errorf("spaceimpl: write index entry: %w", err)
 		}
 		return nil
@@ -1401,6 +1419,23 @@ func (s *Service) ensureDerivedRow(ctx context.Context, spaceId string, req spac
 		}
 	}
 	return nil
+}
+
+func (s *Service) isUnseeded(spaceId string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.unseeded[spaceId]
+	return ok
+}
+
+func (s *Service) setUnseeded(spaceId string, unseeded bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if unseeded {
+		s.unseeded[spaceId] = struct{}{}
+	} else {
+		delete(s.unseeded, spaceId)
+	}
 }
 
 // rememberDerivation records the request spaceId derives from.
@@ -1729,7 +1764,7 @@ func (s *Service) activateOneToOne(ctx context.Context, payload spacestorage.Spa
 	}
 	// A space loaded before its row said what it is has no key watcher.
 	a.wireOneToOne(ctx)
-	a.goSeed()
+	a.goAfterOpen()
 	// Resolve the friend's name onto the active 1-1 row so the space list
 	// shows it (no-op until we hold their symkey; best-effort).
 	s.goResolveOneToOnePeerName(peerIdentity)

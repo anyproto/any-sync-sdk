@@ -45,7 +45,7 @@ type Service struct {
 	db  anystore.DB
 
 	// open is read lock-free from many methods (incl. background
-	// goroutines like the spaceIndex lazy-seed) and flipped to false by
+	// goroutines like the 1-1 key publish) and flipped to false by
 	// Close — atomic to keep those concurrent accesses race-free.
 	open atomic.Bool
 	// spaceId is read by space loads while Open runs.

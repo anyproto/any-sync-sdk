@@ -402,15 +402,14 @@ root whose tree or row hasn't arrived; retry after sync),
   trustworthy: the seeded metadata row is projected locally (immediate,
   works offline), or a head-sync round converges with a connected peer
   (space-index.md § API). The second condition covers spaces with no
-  metadata: a 1-1 space, which never gets any, and a derived space not
-  seeded yet. An absent index after convergence reads as "nothing set up".
-  It covers projection, not just heads.
+  metadata, such as a 1-1 space, which never gets any. An absent index
+  after convergence reads as "nothing set up". It covers projection, not
+  just heads.
 - **`Space.IndexSeeded`** — the first condition as a probe: a read of
   local storage that runs no sync round. True on a space this device
-  created with `Create`, and on a downloaded space once its index has
-  arrived or an owner's device has seeded it (§ Known edges). A caller
-  that must not act on a registry it has not received refuses on false
-  instead of waiting. The tech space always answers true: its gate is
+  created with `Create` or `Derive`, and on a downloaded space once its
+  index has arrived. A caller that must not act on a registry it has not
+  received refuses on false instead of waiting. The tech space always answers true: its gate is
   `WaitListSynced`.
 
 ## Restore flow
@@ -445,14 +444,9 @@ avoid demoting an unseen created install (§ Derived roots).
   unreferenced object; the retried Ensure installs a fresh root. The
   orphan is unlisted, not a conflict.
 - A never-seeded index blocks `WaitIndexSynced` only while offline: a
-  converged round returns and the caller reads an empty registry. There
-  is no forced re-setup.
-- An owner's device seeds the index of a space whose creator never
-  did, after one head-sync round that brought no index. On a space
-  another device created, that round can end without the creator's
-  index: the index tree has not reached the node, or its fetch failed
-  while the round returned nil. `IndexSeeded` then reads true before
-  the creator's registry is here.
+  converged round returns and the caller reads an empty registry.
+  `IndexSeeded` stays false until the owner calls `Space.SeedIndex`
+  (space-index.md § Seeding).
 - `Losers` counts a root whose deletion status is unknown (tree not
   local) as live. `ResolveLoser` re-validates and deletion is idempotent,
   so over-reporting is safe.

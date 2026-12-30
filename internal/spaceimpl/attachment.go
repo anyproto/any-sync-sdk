@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-sync/commonspace"
@@ -57,8 +58,10 @@ type spaceAttachment struct {
 	// publishing is the slot of the identity-key publish in flight.
 	publishing bool
 	closed     bool
-	// seeds counts the background writes started for this runtime.
-	seeds sync.WaitGroup
+	// indexRound is set once fetchMissingIndex ran.
+	indexRound atomic.Bool
+	// background counts the goAfterOpen runs of this runtime.
+	background sync.WaitGroup
 }
 
 // buildStore constructs the Store and installs its gates and hooks.
@@ -267,22 +270,34 @@ func (a *spaceAttachment) kickAclMirror() {
 	}
 }
 
-// goSeed runs the lazy seed of the spaceIndex and the identity-key
-// publish in the background, under the runtime's lifetime. Only the
-// owner can write the initial spaceIndex properties; others skip.
-func (a *spaceAttachment) goSeed() {
+// goAfterOpen runs the work that follows an open of the space in the
+// background, under the runtime's lifetime: the fetch of a missing index
+// and the identity-key publish of a 1-1.
+func (a *spaceAttachment) goAfterOpen() {
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
 		return
 	}
-	a.seeds.Add(1)
+	a.background.Add(1)
 	a.mu.Unlock()
 	go func() {
-		defer a.seeds.Done()
-		a.sp.maybeLazySeedSpaceIndex(a.ctx)
+		defer a.background.Done()
+		a.fetchMissingIndex()
 		a.sp.publishOneToOneKey(a.ctx)
 	}()
+}
+
+// fetchMissingIndex runs one head-sync round when an owner's device
+// holds no index, once per loaded space. A tree whose first fetch failed
+// otherwise waits for the periodic round. It writes nothing.
+func (a *spaceAttachment) fetchMissingIndex() {
+	if !a.indexRound.CompareAndSwap(false, true) {
+		return
+	}
+	if a.sp.localIdentityIsOwner(a.ctx) && !a.sp.IndexSeeded(a.ctx) {
+		_ = a.sp.SyncHeads(a.ctx)
+	}
 }
 
 // beginPublish claims the identity-key publish slot; false when a
@@ -317,7 +332,7 @@ func (a *spaceAttachment) Close(drained bool) error {
 	for _, w := range slices.Backward(watchers) {
 		w.stop()
 	}
-	a.seeds.Wait()
+	a.background.Wait()
 	err := a.store.Close()
 	if drained {
 		a.s.saveWatermark(a)

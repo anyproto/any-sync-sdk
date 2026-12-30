@@ -54,14 +54,24 @@ keeps a JSON wallet file holding the device key and either a BIP-39
 mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
 (for a device paired without transferring the recovery phrase).
 
-- **No file at `Path`:** creates one. When `AccountSeed` is set
+- **No file at `Path`:** creates one exclusively (`O_CREATE|O_EXCL`,
+  mode `0600`, no `fsync`). Existing files and dangling symlinks at
+  `Path` are never overwritten or deleted (creation through a dangling
+  symlink fails with `os.ErrExist`). When `AccountSeed` is set
   (mutually exclusive with `Mnemonic` and non-zero `Index`), writes a
   seed-only wallet where `Mnemonic()` returns `""` and `AccountIndex()`
   returns `0`. Otherwise uses `Mnemonic` when set or generates a fresh
-  12-word phrase, pinning `Index`. The device key is always fresh.
+  12-word phrase, pinning `Index` (must be `< 2^31`, the SLIP-10
+  hardened derivation limit). The device key is always fresh.
   `Created()` reports true so the caller can show `Mnemonic()` once for
-  backup when phrase-backed. If writing the new file fails, any partial
-  file created by the call is removed so a subsequent retry can succeed.
+  backup when phrase-backed. If tightening permissions, writing, or
+  closing the newly created file fails, `NewFileProvider` removes the
+  file it created (joining any removal error into the returned error)
+  so a subsequent retry can succeed. Because creation writes do not
+  `fsync`, a process crash or power loss shortly after `NewFileProvider`
+  returns can leave a missing or truncated file; remove a truncated
+  file and recreate it (restore from the backup phrase, or re-pair if
+  it was a seed-only wallet).
 - **File exists:** loads it and reconciles any supplied credential:
   - No `Mnemonic` or `AccountSeed`: loads as-is (the stored index wins
     for phrase wallets).
@@ -72,9 +82,11 @@ mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
     otherwise returns `ErrMnemonicMismatch`.
   - `Mnemonic` set on a seed-only wallet: derives the seed for
     `(Mnemonic, Index)`; if it matches the stored seed, upgrades the
-    wallet file in place with a direct write (`os.WriteFile`, mode
-    `0600`, no `fsync`) to store `Mnemonic` and `Index` while keeping
-    the existing device key, passkey encryption, and symlinks. An
+    wallet file in place by opening the existing file directly,
+    tightening permissions to `0600` (`fchmod`) before truncating and
+    writing (no `fsync`), keeping the existing device key, passkey
+    encryption, and symlinks. If tightening permissions fails, the
+    error is returned and the seed-only wallet is left untouched. An
     interrupted upgrade write or power loss shortly after `NewFileProvider`
     returns can leave a truncated file whose next open fails with a
     non-sentinel `parse wallet:` error; delete that file and restore from

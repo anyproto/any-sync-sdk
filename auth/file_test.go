@@ -730,12 +730,90 @@ func TestFileProvider_WriteFailuresKDFIndexAndMode(t *testing.T) {
 	require.NoError(t, err)
 	seed := raw[:ed25519.SeedSize]
 
-	t.Run("create_write_failure_returns_error", func(t *testing.T) {
-		// An existing directory at Path causes os.WriteFile to fail on every OS.
+	t.Run("create_write_failure_cleans_partial_file_and_retry_succeeds", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		writeErr := errors.New("injected write error")
+		origWrite := writeWalletFile
+		writeWalletFile = func(f *os.File, b []byte) (int, error) {
+			n, _ := f.Write(b[:min(10, len(b))])
+			return n, writeErr
+		}
+		t.Cleanup(func() { writeWalletFile = origWrite })
+
+		_, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+		require.ErrorIs(t, err, writeErr)
+		_, statErr := os.Stat(path)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+		writeWalletFile = origWrite
+		p, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+		require.NoError(t, err)
+		assert.True(t, p.Created())
+	})
+
+	t.Run("existing_directory_at_path_preserved", func(t *testing.T) {
 		dirPath := filepath.Join(t.TempDir(), "blocked")
 		require.NoError(t, os.MkdirAll(dirPath, 0o700))
 		_, err := NewFileProvider(FileProviderConfig{Path: dirPath, AccountSeed: seed})
 		require.Error(t, err)
+		info, statErr := os.Lstat(dirPath)
+		require.NoError(t, statErr)
+		assert.True(t, info.IsDir())
+	})
+
+	t.Run("upgrade_chmod_failure_returns_error_and_preserves_seed_wallet", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		_, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+		require.NoError(t, err)
+		before, err := os.ReadFile(path)
+		require.NoError(t, err)
+
+		chmodErr := errors.New("injected chmod eperm")
+		origChmod := chmodWalletFile
+		chmodWalletFile = func(*os.File, os.FileMode) error { return chmodErr }
+		t.Cleanup(func() { chmodWalletFile = origChmod })
+
+		_, err = NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
+		require.ErrorIs(t, err, chmodErr)
+
+		chmodWalletFile = origChmod
+		after, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, before, after, "failed chmod must not truncate or rewrite seed wallet")
+
+		reloaded, err := NewFileProvider(FileProviderConfig{Path: path})
+		require.NoError(t, err)
+		assert.Empty(t, reloaded.Mnemonic())
+	})
+
+	t.Run("index_range_validated_at_creation", func(t *testing.T) {
+		for _, badIdx := range []uint32{1 << 31, 1<<32 - 1} {
+			for name, cfg := range map[string]FileProviderConfig{
+				"fresh":  {Index: badIdx},
+				"phrase": {Mnemonic: m, Index: badIdx},
+			} {
+				cfg.Path = filepath.Join(t.TempDir(), "wallet.key")
+				_, err := NewFileProvider(cfg)
+				require.Error(t, err, "%s index=%d", name, badIdx)
+				_, statErr := os.Stat(cfg.Path)
+				assert.ErrorIs(t, statErr, os.ErrNotExist, "%s index=%d must not create file", name, badIdx)
+			}
+		}
+
+		maxPath := filepath.Join(t.TempDir(), "max.key")
+		p1, err := NewFileProvider(FileProviderConfig{Path: maxPath, Mnemonic: m, Index: maxAccountIndex})
+		require.NoError(t, err)
+		assert.True(t, p1.Created())
+		assert.Equal(t, uint32(maxAccountIndex), p1.AccountIndex())
+		k1, err := p1.AccountKey(context.Background())
+		require.NoError(t, err)
+
+		p2, err := NewFileProvider(FileProviderConfig{Path: maxPath})
+		require.NoError(t, err)
+		assert.Equal(t, uint32(maxAccountIndex), p2.AccountIndex())
+		k2, err := p2.AccountKey(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, k1, k2)
 	})
 
 	t.Run("upgrade_read_only_file_returns_error_and_preserves_bytes", func(t *testing.T) {

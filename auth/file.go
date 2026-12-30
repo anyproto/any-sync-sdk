@@ -37,11 +37,12 @@ type FileProviderConfig struct {
 	// When the wallet file already exists as a phrase wallet, the stored
 	// phrase and index must match, otherwise NewFileProvider returns
 	// ErrMnemonicMismatch. When the wallet file is seed-only for the same
-	// account, the file is upgraded in place with a direct write
-	// (os.WriteFile, mode 0600, no fsync), preserving the device key,
-	// passkey encryption, and symlinks; an interrupted write or power
-	// loss shortly after an upgrade can leave an unparseable file that
-	// must be removed before restoring from the phrase.
+	// account, the file is upgraded in place with a direct write (tightening
+	// permissions to 0600 before truncating and writing, no fsync),
+	// preserving the device key, passkey encryption, and symlinks; an
+	// interrupted write or power loss shortly after creation or upgrade can
+	// leave an unparseable file that must be removed before restoring or
+	// re-pairing.
 	Mnemonic string
 
 	// AccountSeed, when non-empty, seeds wallet creation with a 32-byte
@@ -54,9 +55,10 @@ type FileProviderConfig struct {
 
 	// Index is the account derivation index applied when the wallet is
 	// created — both for a supplied Mnemonic and for a freshly
-	// generated one. Ignored when an existing phrase wallet is loaded
-	// without Mnemonic (the stored index wins). Zero means index 0, the
-	// anytype-compatible account; `any` accounts use DefaultAccountIndex.
+	// generated one. Must be < 2^31 (SLIP-10 hardened derivation limit).
+	// Ignored when an existing phrase wallet is loaded without Mnemonic
+	// (the stored index wins). Zero means index 0, the anytype-compatible
+	// account; `any` accounts use DefaultAccountIndex.
 	Index uint32
 }
 
@@ -145,8 +147,7 @@ func NewFileProvider(cfg FileProviderConfig) (*FileProvider, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := saveWallet(cfg.Path, cfg.Passkey, w); err != nil {
-			_ = os.Remove(cfg.Path)
+		if err := saveWallet(cfg.Path, cfg.Passkey, w, true); err != nil {
 			return nil, fmt.Errorf("save wallet: %w", err)
 		}
 		created = true
@@ -194,6 +195,12 @@ const (
 	pbkdf2Iterations = 600_000
 	pbkdf2KeyLen     = 32
 	saltLen          = 16
+	maxAccountIndex  = 1<<31 - 1
+)
+
+var (
+	chmodWalletFile = (*os.File).Chmod
+	writeWalletFile = (*os.File).Write
 )
 
 func validateFileProviderConfig(cfg FileProviderConfig) error {
@@ -207,6 +214,9 @@ func validateFileProviderConfig(cfg FileProviderConfig) error {
 		if cfg.Mnemonic != "" || cfg.Index != 0 {
 			return errors.New("account seed cannot be combined with mnemonic or index")
 		}
+	}
+	if cfg.Index > maxAccountIndex {
+		return fmt.Errorf("invalid account index %d: must be <= %d", cfg.Index, uint32(maxAccountIndex))
 	}
 	if cfg.Mnemonic != "" {
 		if _, err := crypto.Mnemonic(cfg.Mnemonic).Bytes(); err != nil {
@@ -253,7 +263,7 @@ func reconcileExistingWallet(cfg FileProviderConfig, w *wallet) error {
 		DeviceKey: w.DeviceKey,
 		Index:     cfg.Index,
 	}
-	if err := saveWallet(cfg.Path, cfg.Passkey, upgraded); err != nil {
+	if err := saveWallet(cfg.Path, cfg.Passkey, upgraded, false); err != nil {
 		return fmt.Errorf("upgrade wallet: %w", err)
 	}
 	*w = *upgraded
@@ -366,7 +376,7 @@ func loadWallet(path, passkey string) (*wallet, error) {
 	return &wallet{Mnemonic: p.Mnemonic, AccountSeed: seed, DeviceKey: devKey, Index: p.Index}, nil
 }
 
-func saveWallet(path, passkey string, w *wallet) error {
+func saveWallet(path, passkey string, w *wallet, create bool) (err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -400,11 +410,32 @@ func saveWallet(path, passkey string, w *wallet) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, body, 0o600); err != nil {
+
+	if create {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		if err = chmodWalletFile(f, 0o600); err == nil {
+			_, err = writeWalletFile(f, body)
+		}
+		if err = errors.Join(err, f.Close()); err != nil {
+			return errors.Join(err, os.Remove(path))
+		}
+		return nil
+	}
+
+	f, err := os.OpenFile(path, os.O_WRONLY, 0o600)
+	if err != nil {
 		return err
 	}
-	_ = os.Chmod(path, 0o600)
-	return nil
+	if err = chmodWalletFile(f, 0o600); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err = f.Truncate(0); err == nil {
+		_, err = writeWalletFile(f, body)
+	}
+	return errors.Join(err, f.Close())
 }
 
 func encryptPayload(p walletPayload, passkey string) (*walletCrypt, error) {

@@ -347,6 +347,15 @@ func TestE2E_OwnerInviteJoinerAccept(t *testing.T) {
 		return false
 	}, 5*time.Second, 50*time.Millisecond, "watcher never observed the joining state")
 
+	pending, err := sp.Members().List(ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 2, "owner + one row for the joiner")
+	pendingRow, err := sp.Members().Get(ctx, joiner.Account().Id())
+	require.NoError(t, err)
+	assert.Contains(t, pending, pendingRow)
+	assert.Equal(t, space.MemberStatusJoining, pendingRow.Status)
+	assert.Equal(t, joinReq.RecordId, pendingRow.RequestRecordId)
+
 	// 5. Owner accepts with PermissionWriter. AcceptRequest both pushes
 	// the record to consensus AND updates the owner's local AclList
 	// synchronously, so Members().List should reflect the new member

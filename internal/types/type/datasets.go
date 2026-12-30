@@ -287,6 +287,16 @@ func ValidateKey(what, key string) error {
 	return nil
 }
 
+// ValidateFieldKey checks a dataset field key: non-empty, with no dots
+// (they separate path segments); `id` and a leading `_` are reserved.
+// Shared by the create-time handler gate and the field draft preflight.
+func ValidateFieldKey(key string) error {
+	if key == "" || key == "id" || strings.HasPrefix(key, "_") || strings.Contains(key, ".") {
+		return fmt.Errorf("%w: %w: invalid field key %q", ErrBadDatasetDef, schema.ErrDecl, key)
+	}
+	return nil
+}
+
 // validatePartCreate checks a part record: a slug key, and `ui` — when
 // present — an object created whole (the descriptor rule).
 func validatePartCreate(ops []crdt.Op) error {
@@ -351,12 +361,9 @@ func validateFieldCreate(ops []crdt.Op) error {
 	if headId, ok := extractField(ops, DefFieldDataset); !ok || headId == "" {
 		return fmt.Errorf("%w: %w: field record requires its owning `dataset` id", crdt.ErrValidation, ErrBadDatasetDef)
 	}
-	key, ok := extractField(ops, FieldKey)
-	if !ok || key == "" {
-		return fmt.Errorf("%w: %w: field record requires a non-empty `key`", crdt.ErrValidation, ErrBadDatasetDef)
-	}
-	if key == "id" || strings.HasPrefix(key, "_") || strings.Contains(key, ".") {
-		return fmt.Errorf("%w: %w: invalid field key %q", crdt.ErrValidation, ErrBadDatasetDef, key)
+	key, _ := extractField(ops, FieldKey)
+	if err := ValidateFieldKey(key); err != nil {
+		return fmt.Errorf("%w: %w", crdt.ErrValidation, err)
 	}
 	kindLabel, ok := extractKind(ops)
 	if !ok {

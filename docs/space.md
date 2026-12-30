@@ -139,6 +139,9 @@ type AclSpaceClient interface {
   the error is `ErrAlreadyMember` only when one of the accounts is a
   member. An `ErrAlreadyMember` of `AddAccounts` carries
   `ErrDuplicateAccounts` too: match it first.
+  A batch that grants `owner` (any-sync's `ErrIsOwner`) or `none`
+  (`ErrInsufficientPermissions`) sends nothing either, and the space is
+  not made shareable.
 - **Invite format.** SDK-defined: one base58 token carrying the space
   id, the invite private key minted by any-sync's `BuildInvite`, and the
   kind (member request-to-join, or guest). Not compatible with
@@ -154,8 +157,9 @@ type AclSpaceClient interface {
 - **Members as a collection.** `Space.Members()` offers `List`, `Get`,
   `Me`, `JoinRequests`, `Invites`, `Subscribe`, and `Query()` over a
   materialized members system collection with the same query rules as
-  any other data. Pending join requests appear in the same view with
-  status `joining`.
+  any other data. The view holds one row per identity. A pending join
+  request is the row of its author, with status `joining` and the
+  `RequestRecordId` that `AcceptRequest` takes.
 
 ### Join lifecycle
 

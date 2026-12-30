@@ -435,7 +435,8 @@ type DatasetDraft struct {
 // DatasetFieldDraft is one field definition — input to AddDataset /
 // AddDatasetField.
 type DatasetFieldDraft struct {
-	// Key is the on-record field name — pinned.
+	// Key is the on-record field name — pinned. Not empty, `id` or `*`,
+	// no leading `_`, no dots.
 	Key string
 
 	Name        string

@@ -127,22 +127,9 @@ func (m *membersAPI) Get(ctx context.Context, identity string) (space.Member, er
 			continue
 		}
 		if acc.PubKey.Equals(pk) {
-			val := memberFromAccountState(acc)
+			val := memberFromAccountState(state, acc)
 			found = &val
 			break
-		}
-	}
-	if found == nil {
-		// Also check pending join requests so callers can Get a joining
-		// identity by their account id.
-		if reqs, _ := state.JoinRecords(true); reqs != nil {
-			for _, r := range reqs {
-				if r.RequestIdentity.Equals(pk) {
-					val := memberFromJoinRecord(r)
-					found = &val
-					break
-				}
-			}
 		}
 	}
 	acl.RUnlock()
@@ -164,7 +151,7 @@ func (m *membersAPI) Me(ctx context.Context) (space.Member, error) {
 	var found *space.Member
 	for _, acc := range state.CurrentAccounts() {
 		if acc.PubKey.Equals(me) {
-			val := memberFromAccountState(acc)
+			val := memberFromAccountState(state, acc)
 			found = &val
 			break
 		}
@@ -420,28 +407,23 @@ func (m *membersAPI) runningWatcher() *memberWatcher {
 	return a.members
 }
 
-// memberFromAccountState lifts one any-sync AccountState into the public
-// Member shape. The ACL holds only a member's metadata symkey, not their
-// name/icon — those are overlaid from the identityRepo profile cache by
-// applyProfile.
-func memberFromAccountState(acc list.AccountState) space.Member {
-	return space.Member{
+// memberFromAccountState lifts one account of state into the public
+// Member shape; a joining one carries its request's record id. The ACL
+// holds only a member's metadata symkey, not their name/icon — those
+// are overlaid from the identityRepo profile cache by applyProfile.
+// Caller holds the AclList read lock.
+func memberFromAccountState(state *list.AclState, acc list.AccountState) space.Member {
+	m := space.Member{
 		Identity:   acc.PubKey.Account(),
 		Permission: fromAclPermissions(acc.Permissions),
 		Status:     fromAclStatus(acc.Status),
 	}
-}
-
-// memberFromJoinRecord lifts a pending RequestRecord into a Member with
-// Status=Joining. Name/icon come from the identityRepo overlay, not the
-// record (which carries only the requester's metadata symkey).
-func memberFromJoinRecord(r list.RequestRecord) space.Member {
-	return space.Member{
-		Identity:        r.RequestIdentity.Account(),
-		Permission:      space.PermissionNone,
-		Status:          space.MemberStatusJoining,
-		RequestRecordId: r.RecordId,
+	if acc.Status == list.StatusJoining {
+		if r, err := state.JoinRecord(acc.PubKey, false); err == nil {
+			m.RequestRecordId = r.RecordId
+		}
 	}
+	return m
 }
 
 // syntheticOneToOneOwner returns the ACL's synthetic 1-1 owner key when
@@ -465,13 +447,13 @@ func syntheticOneToOneOwner(state *list.AclState) crypto.PubKey {
 	return owner
 }
 
-// collectMembers snapshots the ACL into the union view: active members
-// from CurrentAccounts (including removed tombstones) plus pending join
-// requests. The second return maps identity → metadata symkey string for
-// every member/requester whose symkey we could decrypt — the caller
-// caches these so each contact's profile resolves from identityRepo (and
-// so the account's other devices learn the key). Caller holds the
-// AclList read lock.
+// collectMembers snapshots the ACL into the members view: one row per
+// account, removed tombstones and pending joiners included (a join
+// request puts its author among CurrentAccounts). The second return
+// maps identity → metadata symkey string for every member/requester
+// whose symkey we could decrypt — the caller caches these so each
+// contact's profile resolves from identityRepo (and so the account's
+// other devices learn the key). Caller holds the AclList read lock.
 func collectMembers(acl list.AclList) ([]space.Member, map[string]string) {
 	state := acl.AclState()
 	keys := state.Keys()
@@ -483,24 +465,17 @@ func collectMembers(acl list.AclList) ([]space.Member, map[string]string) {
 		if syntheticOwner != nil && acc.PubKey.Equals(syntheticOwner) {
 			continue
 		}
-		out = append(out, memberFromAccountState(acc))
-		if sk := decodeSymKeyMetadata(acc.RequestMetadata, keys, acc.KeyRecordId); sk != "" {
-			symKeys[acc.PubKey.Account()] = sk
+		out = append(out, memberFromAccountState(state, acc))
+		sk := decodeSymKeyMetadata(acc.RequestMetadata, keys, acc.KeyRecordId)
+		if sk == "" {
+			// A direct add may carry no metadata, and leaves the account's
+			// pending request in place.
+			if req, err := state.JoinRecord(acc.PubKey, false); err == nil {
+				sk = decodeSymKeyMetadata(req.RequestMetadata, keys, req.KeyRecordId)
+			}
 		}
-	}
-	// JoinRecords(true) decrypts the request metadata when the caller
-	// holds the metadata key (owner / admin); the plaintext is the
-	// requester's symkey. JoinRecords(false) leaves it ciphertext (no
-	// symkey learned).
-	reqs, err := state.JoinRecords(true)
-	decrypted := err == nil
-	if err != nil {
-		reqs, _ = state.JoinRecords(false)
-	}
-	for _, r := range reqs {
-		out = append(out, memberFromJoinRecord(r))
-		if decrypted && len(r.RequestMetadata) > 0 {
-			symKeys[r.RequestIdentity.Account()] = string(r.RequestMetadata)
+		if sk != "" {
+			symKeys[acc.PubKey.Account()] = sk
 		}
 	}
 	return out, symKeys
@@ -508,25 +483,21 @@ func collectMembers(acl list.AclList) ([]space.Member, map[string]string) {
 
 // collectJoinRequests is the projection over collectMembers limited to
 // the Status=Joining rows. The second return maps requester identity →
-// metadata symkey string (from the decrypted join record) so the caller
-// can resolve each requester's name/icon from identityRepo — the record
-// itself no longer carries name/icon.
+// metadata symkey string so the caller can resolve each requester's
+// name/icon from identityRepo. Caller holds the AclList read lock.
 func collectJoinRequests(acl list.AclList) ([]space.JoinRequestInfo, map[string]string) {
-	reqs, err := acl.AclState().JoinRecords(true)
-	decrypted := err == nil
-	if err != nil {
-		reqs, _ = acl.AclState().JoinRecords(false)
-	}
-	out := make([]space.JoinRequestInfo, 0, len(reqs))
+	state := acl.AclState()
+	keys := state.Keys()
+	out := make([]space.JoinRequestInfo, 0)
 	symKeys := make(map[string]string)
-	for _, r := range reqs {
-		id := r.RequestIdentity.Account()
-		out = append(out, space.JoinRequestInfo{
-			RecordId: r.RecordId,
-			Identity: id,
-		})
-		if decrypted && len(r.RequestMetadata) > 0 {
-			symKeys[id] = string(r.RequestMetadata)
+	for _, acc := range state.CurrentAccounts() {
+		if acc.Status != list.StatusJoining {
+			continue
+		}
+		m := memberFromAccountState(state, acc)
+		out = append(out, space.JoinRequestInfo{RecordId: m.RequestRecordId, Identity: m.Identity})
+		if sk := decodeSymKeyMetadata(acc.RequestMetadata, keys, acc.KeyRecordId); sk != "" {
+			symKeys[m.Identity] = sk
 		}
 	}
 	return out, symKeys

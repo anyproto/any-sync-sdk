@@ -71,11 +71,12 @@ mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
     otherwise returns `ErrMnemonicMismatch`.
   - `Mnemonic` set on a seed-only wallet: derives the seed for
     `(Mnemonic, Index)`; if it matches the stored seed, upgrades the
-    wallet file atomically (write sibling temp file, `fsync`, rename) to
-    store `Mnemonic` and `Index` while keeping the existing device key
-    and passkey encryption. A failed or out-of-space upgrade write leaves
-    the existing seed-only wallet untouched. A mismatch returns
-    `ErrMnemonicMismatch`.
+    wallet file in place with a direct write (`os.WriteFile`) to store
+    `Mnemonic` and `Index` while keeping the existing device key,
+    passkey encryption, and symlinks (avoiding temporary files on
+    Android). A crash or full disk mid-upgrade can leave a partial file
+    that must be removed and restored from the phrase (generating a
+    fresh device key). A mismatch returns `ErrMnemonicMismatch`.
 - **Passkey:** when set, the payload is encrypted with AES-256-GCM
   keyed by PBKDF2-HMAC-SHA256 (600k iterations, 16-byte salt). Opening
   an encrypted wallet without a passkey returns `ErrPasskeyRequired`;

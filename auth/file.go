@@ -37,7 +37,10 @@ type FileProviderConfig struct {
 	// When the wallet file already exists as a phrase wallet, the stored
 	// phrase and index must match, otherwise NewFileProvider returns
 	// ErrMnemonicMismatch. When the wallet file is seed-only for the same
-	// account, the file is upgraded in place to store the phrase.
+	// account, the file is upgraded in place with a direct write
+	// (os.WriteFile), preserving the device key, passkey encryption, and
+	// symlinks; a crash or full disk mid-upgrade can leave a partial file
+	// requiring restore from the phrase.
 	Mnemonic string
 
 	// AccountSeed, when non-empty, seeds wallet creation with a 32-byte
@@ -234,7 +237,7 @@ func reconcileExistingWallet(cfg FileProviderConfig, w *wallet) error {
 		}
 		return nil
 	}
-	// Existing wallet is seed-only: verify derived seed matches, then upgrade atomically.
+	// Existing wallet is seed-only: verify derived seed matches, then upgrade in place.
 	_, raw, err := DeriveAccount(cfg.Mnemonic, cfg.Index)
 	if err != nil {
 		return err
@@ -350,6 +353,10 @@ func loadWallet(path, passkey string) (*wallet, error) {
 		if len(seed) != ed25519.SeedSize {
 			return nil, fmt.Errorf("parse payload: invalid stored account seed length: expected %d bytes, got %d", ed25519.SeedSize, len(seed))
 		}
+	} else {
+		if _, err := crypto.Mnemonic(p.Mnemonic).Bytes(); err != nil {
+			return nil, errors.New("parse payload: invalid stored mnemonic")
+		}
 	}
 	return &wallet{Mnemonic: p.Mnemonic, AccountSeed: seed, DeviceKey: devKey, Index: p.Index}, nil
 }
@@ -388,39 +395,7 @@ func saveWallet(path, passkey string, w *wallet) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, body, 0o600)
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".wallet-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(perm); err != nil {
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return os.WriteFile(path, body, 0o600)
 }
 
 func encryptPayload(p walletPayload, passkey string) (*walletCrypt, error) {
@@ -459,15 +434,15 @@ func encryptPayload(p walletPayload, passkey string) (*walletCrypt, error) {
 func decryptPayload(c *walletCrypt, passkey string) (walletPayload, error) {
 	salt, err := base64.StdEncoding.DecodeString(c.Salt)
 	if err != nil {
-		return walletPayload{}, err
+		return walletPayload{}, fmt.Errorf("%w: decode salt: %v", ErrWrongPasskey, err)
 	}
 	nonce, err := base64.StdEncoding.DecodeString(c.Nonce)
 	if err != nil {
-		return walletPayload{}, err
+		return walletPayload{}, fmt.Errorf("%w: decode nonce: %v", ErrWrongPasskey, err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(c.Ciphertext)
 	if err != nil {
-		return walletPayload{}, err
+		return walletPayload{}, fmt.Errorf("%w: decode ciphertext: %v", ErrWrongPasskey, err)
 	}
 
 	key, err := pbkdf2.Key(sha256.New, passkey, salt, pbkdf2Iterations, pbkdf2KeyLen)

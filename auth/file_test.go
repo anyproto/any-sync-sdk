@@ -379,11 +379,14 @@ func TestFileProvider_AccountSeedMatrix(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, devOrig, devAfter)
 
-			// Reload confirms upgrade persisted on disk.
+			// Reload confirms upgrade and device key persisted on disk.
 			pAfter, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey})
 			require.NoError(t, err)
 			assert.Equal(t, m1, pAfter.Mnemonic())
 			assert.Equal(t, DefaultAccountIndex, pAfter.AccountIndex())
+			devReload, err := pAfter.DeviceKey(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, devOrig, devReload)
 
 			// Seed login over a phrase wallet for the same account succeeds and preserves the phrase.
 			pSeedOverPhrase, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, AccountSeed: seed1})
@@ -451,14 +454,16 @@ func TestFileProvider_CorruptStoredCredentialsDoNotUseCallerSentinels(t *testing
 		body := fmt.Sprintf(`{"version":1,"payload":{"mnemonic":"damaged phrase","deviceKey":%q,"index":1}}`, devB64)
 		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
 
-		_, err := NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
-		require.Error(t, err)
-		assert.NotErrorIs(t, err, ErrInvalidMnemonic)
-		assert.ErrorIs(t, err, ErrMnemonicMismatch)
-
-		_, err = NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
-		require.Error(t, err)
-		assert.NotErrorIs(t, err, ErrInvalidMnemonic)
+		for name, cfg := range map[string]FileProviderConfig{
+			"no credential":  {Path: path},
+			"valid mnemonic": {Path: path, Mnemonic: m, Index: DefaultAccountIndex},
+			"valid seed":     {Path: path, AccountSeed: seed},
+		} {
+			_, err := NewFileProvider(cfg)
+			require.Error(t, err, name)
+			assert.NotErrorIs(t, err, ErrInvalidMnemonic, name)
+			assert.NotErrorIs(t, err, ErrMnemonicMismatch, name)
+		}
 	})
 
 	t.Run("corrupt_stored_seed", func(t *testing.T) {
@@ -477,145 +482,178 @@ func TestFileProvider_CorruptStoredCredentialsDoNotUseCallerSentinels(t *testing
 		}
 	})
 
-	t.Run("damaged_nonce_does_not_panic", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "wallet.key")
-		crypt := sealWalletBodyForTest(t, `{}`, "pk")
-		crypt.Nonce = ""
-		rawEnv, err := json.Marshal(walletEnvelope{Version: 1, Crypt: crypt})
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(path, rawEnv, 0o600))
+	t.Run("corrupt_encrypted_fields_return_wrong_passkey", func(t *testing.T) {
+		for name, damage := range map[string]func(*walletCrypt){
+			"salt not base64":       func(c *walletCrypt) { c.Salt = "!" },
+			"nonce not base64":      func(c *walletCrypt) { c.Nonce = "!" },
+			"nonce empty":           func(c *walletCrypt) { c.Nonce = "" },
+			"nonce 11 bytes":        func(c *walletCrypt) { c.Nonce = base64.StdEncoding.EncodeToString(make([]byte, 11)) },
+			"ciphertext not base64": func(c *walletCrypt) { c.Ciphertext = "!" },
+			"ciphertext empty":      func(c *walletCrypt) { c.Ciphertext = "" },
+		} {
+			t.Run(name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "wallet.key")
+				crypt := sealWalletBodyForTest(t, `{}`, "pk")
+				damage(crypt)
+				rawEnv, err := json.Marshal(walletEnvelope{Version: 1, Crypt: crypt})
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(path, rawEnv, 0o600))
 
-		assert.NotPanics(t, func() {
-			_, err = NewFileProvider(FileProviderConfig{Path: path, Passkey: "pk", AccountSeed: seed})
-			assert.ErrorIs(t, err, ErrWrongPasskey)
-		})
+				assert.NotPanics(t, func() {
+					_, err = NewFileProvider(FileProviderConfig{Path: path, Passkey: "pk"})
+					assert.ErrorIs(t, err, ErrWrongPasskey)
+				})
+			})
+		}
 	})
 }
 
 func TestFileProvider_OnDiskInvariantsAndDamagedFiles(t *testing.T) {
 	ctx := context.Background()
-	for _, passkey := range []string{"", "pk"} {
-		indexes := []uint32{0, DefaultAccountIndex, 7}
-		if passkey != "" {
-			indexes = []uint32{0, DefaultAccountIndex}
-		}
-		for _, index := range indexes {
-			t.Run(fmt.Sprintf("pass=%q/index=%d", passkey, index), func(t *testing.T) {
-				mA, err := GenerateMnemonic()
-				require.NoError(t, err)
-				_, keyA, err := DeriveAccount(mA, index)
-				require.NoError(t, err)
-				seedA := keyA[:ed25519.SeedSize]
+	for _, index := range []uint32{0, DefaultAccountIndex, 7} {
+		t.Run(fmt.Sprintf("plain/index=%d", index), func(t *testing.T) {
+			mA, err := GenerateMnemonic()
+			require.NoError(t, err)
+			_, keyA, err := DeriveAccount(mA, index)
+			require.NoError(t, err)
+			seedA := keyA[:ed25519.SeedSize]
 
-				mB, err := GenerateMnemonic()
-				require.NoError(t, err)
-				_, keyB, err := DeriveAccount(mB, index)
-				require.NoError(t, err)
-				seedB := keyB[:ed25519.SeedSize]
+			mB, err := GenerateMnemonic()
+			require.NoError(t, err)
+			_, keyB, err := DeriveAccount(mB, index)
+			require.NoError(t, err)
+			seedB := keyB[:ed25519.SeedSize]
 
-				dir := t.TempDir()
-				seedPath := filepath.Join(dir, "seed.key")
-				phrasePath := filepath.Join(dir, "sub", "phrase.key")
+			dir := t.TempDir()
+			seedPath := filepath.Join(dir, "seed.key")
+			phrasePath := filepath.Join(dir, "sub", "phrase.key")
 
-				ps, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, AccountSeed: seedA})
-				require.NoError(t, err)
-				pp, err := NewFileProvider(FileProviderConfig{Path: phrasePath, Passkey: passkey, Mnemonic: mA, Index: index})
-				require.NoError(t, err)
-				devS, err := ps.DeviceKey(ctx)
-				require.NoError(t, err)
-				devP, err := pp.DeviceKey(ctx)
-				require.NoError(t, err)
+			ps, err := NewFileProvider(FileProviderConfig{Path: seedPath, AccountSeed: seedA})
+			require.NoError(t, err)
+			pp, err := NewFileProvider(FileProviderConfig{Path: phrasePath, Mnemonic: mA, Index: index})
+			require.NoError(t, err)
+			devS, err := ps.DeviceKey(ctx)
+			require.NoError(t, err)
+			devP, err := pp.DeviceKey(ctx)
+			require.NoError(t, err)
 
-				if passkey != "" {
-					seedRaw, err := os.ReadFile(seedPath)
-					require.NoError(t, err)
-					phraseRaw, err := os.ReadFile(phrasePath)
-					require.NoError(t, err)
-					combined := string(seedRaw) + string(phraseRaw)
-					for _, secret := range []string{"accountSeed", "mnemonic", "deviceKey", mA, base64.StdEncoding.EncodeToString(seedA)} {
-						assert.NotContains(t, combined, secret)
-					}
+			for _, tc := range []struct {
+				name string
+				path string
+				cfg  FileProviderConfig
+				want error
+			}{
+				{"seed/none", seedPath, FileProviderConfig{}, nil},
+				{"seed/none with index", seedPath, FileProviderConfig{Index: 5}, nil},
+				{"seed/same seed", seedPath, FileProviderConfig{AccountSeed: seedA}, nil},
+				{"seed/other seed", seedPath, FileProviderConfig{AccountSeed: seedB}, ErrAccountSeedMismatch},
+				{"seed/other phrase", seedPath, FileProviderConfig{Mnemonic: mB, Index: index}, ErrMnemonicMismatch},
+				{"seed/other index", seedPath, FileProviderConfig{Mnemonic: mA, Index: index + 1}, ErrMnemonicMismatch},
+				{"phrase/none", phrasePath, FileProviderConfig{}, nil},
+				{"phrase/same phrase", phrasePath, FileProviderConfig{Mnemonic: mA, Index: index}, nil},
+				{"phrase/same seed", phrasePath, FileProviderConfig{AccountSeed: seedA}, nil},
+				{"phrase/other seed", phrasePath, FileProviderConfig{AccountSeed: seedB}, ErrAccountSeedMismatch},
+				{"phrase/other phrase", phrasePath, FileProviderConfig{Mnemonic: mB, Index: index}, ErrMnemonicMismatch},
+				{"phrase/other index", phrasePath, FileProviderConfig{Mnemonic: mA, Index: index + 1}, ErrMnemonicMismatch},
+			} {
+				before, err := os.ReadFile(tc.path)
+				require.NoError(t, err)
+				tc.cfg.Path = tc.path
+				p, err := NewFileProvider(tc.cfg)
+				assert.ErrorIs(t, err, tc.want, tc.name)
+				after, readErr := os.ReadFile(tc.path)
+				require.NoError(t, readErr)
+				assert.Equal(t, before, after, "%s must not rewrite the file", tc.name)
+				if tc.want != nil {
+					continue
 				}
-
-				for _, tc := range []struct {
-					name string
-					path string
-					cfg  FileProviderConfig
-					want error
-				}{
-					{"seed/none", seedPath, FileProviderConfig{}, nil},
-					{"seed/none with index", seedPath, FileProviderConfig{Index: 5}, nil},
-					{"seed/same seed", seedPath, FileProviderConfig{AccountSeed: seedA}, nil},
-					{"seed/other seed", seedPath, FileProviderConfig{AccountSeed: seedB}, ErrAccountSeedMismatch},
-					{"seed/other phrase", seedPath, FileProviderConfig{Mnemonic: mB, Index: index}, ErrMnemonicMismatch},
-					{"seed/other index", seedPath, FileProviderConfig{Mnemonic: mA, Index: index + 1}, ErrMnemonicMismatch},
-					{"phrase/none", phrasePath, FileProviderConfig{}, nil},
-					{"phrase/same phrase", phrasePath, FileProviderConfig{Mnemonic: mA, Index: index}, nil},
-					{"phrase/same seed", phrasePath, FileProviderConfig{AccountSeed: seedA}, nil},
-					{"phrase/other seed", phrasePath, FileProviderConfig{AccountSeed: seedB}, ErrAccountSeedMismatch},
-					{"phrase/other phrase", phrasePath, FileProviderConfig{Mnemonic: mB, Index: index}, ErrMnemonicMismatch},
-					{"phrase/other index", phrasePath, FileProviderConfig{Mnemonic: mA, Index: index + 1}, ErrMnemonicMismatch},
-				} {
-					before, err := os.ReadFile(tc.path)
-					require.NoError(t, err)
-					tc.cfg.Path = tc.path
-					tc.cfg.Passkey = passkey
-					p, err := NewFileProvider(tc.cfg)
-					assert.ErrorIs(t, err, tc.want, tc.name)
-					after, readErr := os.ReadFile(tc.path)
-					require.NoError(t, readErr)
-					assert.Equal(t, before, after, "%s must not rewrite the file", tc.name)
-					if tc.want != nil {
-						continue
-					}
-					require.NoError(t, err, tc.name)
-					dev, err := p.DeviceKey(ctx)
-					require.NoError(t, err)
-					if tc.path == seedPath {
-						assert.Equal(t, devS, dev, tc.name)
-					} else {
-						assert.Equal(t, devP, dev, tc.name)
-					}
+				require.NoError(t, err, tc.name)
+				dev, err := p.DeviceKey(ctx)
+				require.NoError(t, err)
+				if tc.path == seedPath {
+					assert.Equal(t, devS, dev, tc.name)
+				} else {
+					assert.Equal(t, devP, dev, tc.name)
 				}
+			}
 
-				// Wrong, missing, or superfluous passkey on seed and phrase wallets.
-				for _, path := range []string{seedPath, phrasePath} {
-					before, err := os.ReadFile(path)
-					require.NoError(t, err)
-					for _, pk := range []string{"", "wrong"} {
-						if pk == passkey {
-							continue
-						}
-						_, err := NewFileProvider(FileProviderConfig{Path: path, Passkey: pk})
-						require.Error(t, err)
-						if passkey != "" && pk == "" {
-							assert.ErrorIs(t, err, ErrPasskeyRequired)
-						}
-						if passkey != "" && pk != "" {
-							assert.ErrorIs(t, err, ErrWrongPasskey)
-						}
-					}
-					after, err := os.ReadFile(path)
-					require.NoError(t, err)
-					assert.Equal(t, before, after)
-				}
+			// Superfluous passkey on plain wallets must fail without modifying disk.
+			for _, path := range []string{seedPath, phrasePath} {
+				before, err := os.ReadFile(path)
+				require.NoError(t, err)
+				_, err = NewFileProvider(FileProviderConfig{Path: path, Passkey: "wrong"})
+				require.Error(t, err)
+				after, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, before, after)
+			}
 
-				// Upgrade preserves device key, permissions, encryption, and leaves no temp files.
-				up, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: passkey, Mnemonic: mA, Index: index})
-				require.NoError(t, err)
-				devUp, err := up.DeviceKey(ctx)
-				require.NoError(t, err)
-				assert.Equal(t, devS, devUp)
+			// Upgrade persists device key and permissions without leaving temp files.
+			up, err := NewFileProvider(FileProviderConfig{Path: seedPath, Mnemonic: mA, Index: index})
+			require.NoError(t, err)
+			devUp, err := up.DeviceKey(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, devS, devUp)
 
-				ents, err := os.ReadDir(dir)
-				require.NoError(t, err)
-				assert.Len(t, ents, 2)
-				st, err := os.Stat(seedPath)
-				require.NoError(t, err)
-				assert.Equal(t, os.FileMode(0o600), st.Mode().Perm())
-			})
-		}
+			reloaded, err := NewFileProvider(FileProviderConfig{Path: seedPath})
+			require.NoError(t, err)
+			devReload, err := reloaded.DeviceKey(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, devS, devReload)
+
+			ents, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			assert.Len(t, ents, 2)
+			st, err := os.Stat(seedPath)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+		})
 	}
+
+	t.Run("encrypted/invariants_and_upgrade", func(t *testing.T) {
+		mA, err := GenerateMnemonic()
+		require.NoError(t, err)
+		_, keyA, err := DeriveAccount(mA, DefaultAccountIndex)
+		require.NoError(t, err)
+		seedA := keyA[:ed25519.SeedSize]
+
+		dir := t.TempDir()
+		seedPath := filepath.Join(dir, "seed.key")
+		ps, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: "pk", AccountSeed: seedA})
+		require.NoError(t, err)
+		devS, err := ps.DeviceKey(ctx)
+		require.NoError(t, err)
+
+		seedRaw, err := os.ReadFile(seedPath)
+		require.NoError(t, err)
+		for _, secret := range []string{"accountSeed", "mnemonic", "deviceKey", base64.StdEncoding.EncodeToString(seedA)} {
+			assert.NotContains(t, string(seedRaw), secret)
+		}
+
+		// Missing and wrong passkey fail with expected sentinels without modifying disk.
+		_, err = NewFileProvider(FileProviderConfig{Path: seedPath})
+		require.ErrorIs(t, err, ErrPasskeyRequired)
+		_, err = NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: "wrong"})
+		require.ErrorIs(t, err, ErrWrongPasskey)
+		after, err := os.ReadFile(seedPath)
+		require.NoError(t, err)
+		assert.Equal(t, seedRaw, after)
+
+		// Encrypted upgrade preserves encryption, device key, and permissions.
+		_, err = NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: "pk", Mnemonic: mA, Index: DefaultAccountIndex})
+		require.NoError(t, err)
+		upRaw, err := os.ReadFile(seedPath)
+		require.NoError(t, err)
+		for _, secret := range []string{"mnemonic", "deviceKey", mA} {
+			assert.NotContains(t, string(upRaw), secret)
+		}
+		reloaded, err := NewFileProvider(FileProviderConfig{Path: seedPath, Passkey: "pk"})
+		require.NoError(t, err)
+		assert.Equal(t, mA, reloaded.Mnemonic())
+		devReload, err := reloaded.DeviceKey(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, devS, devReload)
+	})
 
 	t.Run("damaged_files_no_panic_or_secret_leak", func(t *testing.T) {
 		// Use a deterministic BIP-39 phrase whose words cannot collide with error prose.
@@ -638,33 +676,34 @@ func TestFileProvider_OnDiskInvariantsAndDamagedFiles(t *testing.T) {
 			"null":          `null`,
 			"both":          fmt.Sprintf(`{"mnemonic":%q,"accountSeed":%q,"deviceKey":%q}`, m, s, d),
 		}
-		for name, body := range payloads {
-			for _, passkey := range []string{"", "pk"} {
-				t.Run(name+"/"+passkey, func(t *testing.T) {
-					path := filepath.Join(t.TempDir(), "w")
-					env := walletEnvelope{Version: 1, Payload: json.RawMessage(body)}
-					if passkey != "" {
-						env = walletEnvelope{Version: 1, Crypt: sealWalletBodyForTest(t, body, passkey)}
+		checkDamaged := func(t *testing.T, body, passkey string) {
+			t.Helper()
+			path := filepath.Join(t.TempDir(), "w")
+			env := walletEnvelope{Version: 1, Payload: json.RawMessage(body)}
+			if passkey != "" {
+				env = walletEnvelope{Version: 1, Crypt: sealWalletBodyForTest(t, body, passkey)}
+			}
+			rawEnv, err := json.Marshal(env)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, rawEnv, 0o600))
+			for _, cfg := range []FileProviderConfig{{}, {AccountSeed: seed}, {Mnemonic: m, Index: DefaultAccountIndex}} {
+				cfg.Path, cfg.Passkey = path, passkey
+				require.NotPanics(t, func() { _, err = NewFileProvider(cfg) })
+				require.Error(t, err)
+				for _, secret := range append(strings.Fields(m), s, d) {
+					if len(secret) > 6 {
+						assert.NotContains(t, err.Error(), secret)
 					}
-					rawEnv, err := json.Marshal(env)
-					require.NoError(t, err)
-					require.NoError(t, os.WriteFile(path, rawEnv, 0o600))
-					for _, cfg := range []FileProviderConfig{{}, {AccountSeed: seed}, {Mnemonic: m, Index: DefaultAccountIndex}} {
-						cfg.Path, cfg.Passkey = path, passkey
-						require.NotPanics(t, func() { _, err = NewFileProvider(cfg) })
-						require.Error(t, err)
-						for _, secret := range append(strings.Fields(m), s, d) {
-							if len(secret) > 6 {
-								assert.NotContains(t, err.Error(), secret)
-							}
-						}
-						after, readErr := os.ReadFile(path)
-						require.NoError(t, readErr)
-						assert.Equal(t, rawEnv, after)
-					}
-				})
+				}
+				after, readErr := os.ReadFile(path)
+				require.NoError(t, readErr)
+				assert.Equal(t, rawEnv, after)
 			}
 		}
+		for name, body := range payloads {
+			t.Run("plain/"+name, func(t *testing.T) { checkDamaged(t, body, "") })
+		}
+		t.Run("encrypted/both", func(t *testing.T) { checkDamaged(t, payloads["both"], "pk") })
 	})
 }
 

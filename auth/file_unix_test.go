@@ -181,23 +181,60 @@ func TestFileProvider_UpgradeDirectWriteProperties(t *testing.T) {
 	})
 
 	t.Run("first_creation_enforces_0600_under_umask", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores file modes")
+		}
 		m, err := GenerateMnemonic()
 		require.NoError(t, err)
 		_, raw, err := DeriveAccount(m, DefaultAccountIndex)
 		require.NoError(t, err)
 		seed := raw[:ed25519.SeedSize]
 
-		for _, um := range []int{0o000, 0o022, 0o077, 0o777} {
-			path := filepath.Join(t.TempDir(), "wallet.key")
-			old := syscall.Umask(um)
-			_, createErr := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
-			syscall.Umask(old)
-			require.NoError(t, createErr, "umask=%04o", um)
-			info, err := os.Stat(path)
-			require.NoError(t, err)
-			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "umask=%04o", um)
-			_, openErr := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
-			require.NoError(t, openErr, "umask=%04o", um)
+		origChmod := chmodWalletFile
+		origWrite := writeWalletFile
+		t.Cleanup(func() {
+			chmodWalletFile = origChmod
+			writeWalletFile = origWrite
+		})
+
+		for _, chmodRefused := range []bool{false, true} {
+			for _, um := range []int{0o000, 0o022, 0o077, 0o777} {
+				path := filepath.Join(t.TempDir(), "wallet.key")
+				var atWrite os.FileMode
+				writeWalletFile = func(f *os.File, b []byte) (int, error) {
+					st, statErr := f.Stat()
+					require.NoError(t, statErr)
+					atWrite = st.Mode().Perm()
+					return f.Write(b)
+				}
+				if chmodRefused {
+					chmodWalletFile = func(f *os.File, _ os.FileMode) error {
+						return &os.PathError{Op: "chmod", Path: f.Name(), Err: syscall.EPERM}
+					}
+				} else {
+					chmodWalletFile = origChmod
+				}
+
+				old := syscall.Umask(um)
+				_, createErr := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+				syscall.Umask(old)
+				writeWalletFile = origWrite
+				chmodWalletFile = origChmod
+
+				require.NoError(t, createErr, "chmodRefused=%v umask=%04o", chmodRefused, um)
+				info, err := os.Stat(path)
+				require.NoError(t, err)
+				assert.Zero(t, atWrite&^0o600, "chmodRefused=%v umask=%04o atWrite=%04o", chmodRefused, um, atWrite)
+				assert.Zero(t, info.Mode().Perm()&^0o600, "chmodRefused=%v umask=%04o mode=%04o", chmodRefused, um, info.Mode().Perm())
+				if !chmodRefused {
+					assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "umask=%04o", um)
+				}
+				if info.Mode().Perm()&0o400 == 0 {
+					require.NoError(t, os.Chmod(path, 0o600))
+				}
+				_, openErr := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+				require.NoError(t, openErr, "chmodRefused=%v umask=%04o", chmodRefused, um)
+			}
 		}
 	})
 
@@ -275,6 +312,22 @@ func TestFileProvider_UpgradeDirectWriteProperties(t *testing.T) {
 		_, err := NewFileProvider(FileProviderConfig{Path: path, Index: DefaultAccountIndex})
 		require.ErrorIs(t, err, writeErr)
 		assert.ErrorIs(t, err, os.ErrPermission)
+	})
+
+	t.Run("failed_creation_close_error_removes_file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		origWrite := writeWalletFile
+		writeWalletFile = func(f *os.File, b []byte) (int, error) {
+			n, err := f.Write(b)
+			_ = f.Close()
+			return n, err
+		}
+		t.Cleanup(func() { writeWalletFile = origWrite })
+
+		_, err := NewFileProvider(FileProviderConfig{Path: path, Index: DefaultAccountIndex})
+		require.ErrorIs(t, err, os.ErrClosed)
+		_, statErr := os.Lstat(path)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
 	})
 
 	t.Run("torn_first_creation_cleans_partial_file_so_retry_succeeds", func(t *testing.T) {

@@ -79,7 +79,10 @@ mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
   the written bytes, whereas power loss or an OS crash before kernel
   writeback (no `fsync`) can still leave a missing or truncated file.
   Remove any partial or truncated file before recreating it (restore
-  from the backup phrase, or re-pair if it was a seed-only wallet).
+  from the backup phrase, or re-pair if it was a seed-only wallet). Note
+  that a second process opening `Path` during the brief first-creation
+  write window can also observe a transient `parse wallet:` error, so
+  retry once before concluding a partial file needs removal.
 - **File exists:** loads it and reconciles any supplied credential:
   - No `Mnemonic` or `AccountSeed`: loads as-is (the stored index wins
     for phrase wallets).

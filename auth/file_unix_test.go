@@ -201,6 +201,60 @@ func TestFileProvider_UpgradeDirectWriteProperties(t *testing.T) {
 		}
 	})
 
+	t.Run("upgrade_chmod_refused_and_mode_tightened_before_write", func(t *testing.T) {
+		m, err := GenerateMnemonic()
+		require.NoError(t, err)
+		_, raw, err := DeriveAccount(m, DefaultAccountIndex)
+		require.NoError(t, err)
+		seed := raw[:ed25519.SeedSize]
+
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		_, err = NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+		require.NoError(t, err)
+		require.NoError(t, os.Chmod(path, 0o644))
+		link := filepath.Join(t.TempDir(), "wallet.link")
+		require.NoError(t, os.Symlink(path, link))
+		before, err := os.ReadFile(path)
+		require.NoError(t, err)
+
+		origChmod := chmodWalletFile
+		chmodWalletFile = func(f *os.File, _ os.FileMode) error {
+			return &os.PathError{Op: "chmod", Path: f.Name(), Err: syscall.EPERM}
+		}
+		for _, target := range []string{path, link} {
+			_, upErr := NewFileProvider(FileProviderConfig{Path: target, Mnemonic: m, Index: DefaultAccountIndex})
+			require.ErrorIs(t, upErr, syscall.EPERM)
+			after, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			assert.Equal(t, before, after)
+		}
+		chmodWalletFile = origChmod
+
+		upgraded, err := NewFileProvider(FileProviderConfig{Path: link, Mnemonic: m, Index: DefaultAccountIndex})
+		require.NoError(t, err)
+		assert.Equal(t, m, upgraded.Mnemonic())
+
+		for _, mode := range []os.FileMode{0o600, 0o644, 0o640, 0o666, 0o777} {
+			wPath := filepath.Join(t.TempDir(), "wallet.key")
+			_, err = NewFileProvider(FileProviderConfig{Path: wPath, AccountSeed: seed})
+			require.NoError(t, err)
+			require.NoError(t, os.Chmod(wPath, mode))
+
+			origWrite := writeWalletFile
+			writeWalletFile = func(f *os.File, b []byte) (int, error) {
+				info, statErr := f.Stat()
+				require.NoError(t, statErr)
+				assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "mode=%04o", mode)
+				assert.Zero(t, info.Size(), "mode=%04o", mode)
+				assert.Contains(t, string(b), m)
+				return f.Write(b)
+			}
+			_, err = NewFileProvider(FileProviderConfig{Path: wPath, Mnemonic: m, Index: DefaultAccountIndex})
+			writeWalletFile = origWrite
+			require.NoError(t, err, "mode=%04o", mode)
+		}
+	})
+
 	t.Run("failed_creation_removal_error_is_joined", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root ignores directory modes")

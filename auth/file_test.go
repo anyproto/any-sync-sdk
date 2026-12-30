@@ -761,6 +761,23 @@ func TestFileProvider_WriteFailuresKDFIndexAndMode(t *testing.T) {
 		assert.True(t, info.IsDir())
 	})
 
+	t.Run("creation_succeeds_when_chmod_refused", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		chmodErr := errors.New("injected chmod eperm")
+		origChmod := chmodWalletFile
+		chmodWalletFile = func(*os.File, os.FileMode) error { return chmodErr }
+		t.Cleanup(func() { chmodWalletFile = origChmod })
+
+		p, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+		require.NoError(t, err)
+		assert.True(t, p.Created())
+
+		chmodWalletFile = origChmod
+		reloaded, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+		require.NoError(t, err)
+		assert.False(t, reloaded.Created())
+	})
+
 	t.Run("upgrade_chmod_failure_returns_error_and_preserves_seed_wallet", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "wallet.key")
 		_, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
@@ -792,11 +809,12 @@ func TestFileProvider_WriteFailuresKDFIndexAndMode(t *testing.T) {
 				"fresh":  {Index: badIdx},
 				"phrase": {Mnemonic: m, Index: badIdx},
 			} {
-				cfg.Path = filepath.Join(t.TempDir(), "wallet.key")
+				parent := filepath.Join(t.TempDir(), "sub")
+				cfg.Path = filepath.Join(parent, "wallet.key")
 				_, err := NewFileProvider(cfg)
 				require.Error(t, err, "%s index=%d", name, badIdx)
-				_, statErr := os.Stat(cfg.Path)
-				assert.ErrorIs(t, statErr, os.ErrNotExist, "%s index=%d must not create file", name, badIdx)
+				_, statErr := os.Stat(parent)
+				assert.ErrorIs(t, statErr, os.ErrNotExist, "%s index=%d must not create parent dir", name, badIdx)
 			}
 		}
 
@@ -814,6 +832,9 @@ func TestFileProvider_WriteFailuresKDFIndexAndMode(t *testing.T) {
 		k2, err := p2.AccountKey(context.Background())
 		require.NoError(t, err)
 		assert.Equal(t, k1, k2)
+
+		_, err = NewFileProvider(FileProviderConfig{Path: maxPath, Index: 1 << 31})
+		require.Error(t, err, "out-of-range index must be rejected even on existing wallet")
 	})
 
 	t.Run("upgrade_read_only_file_returns_error_and_preserves_bytes", func(t *testing.T) {

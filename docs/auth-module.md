@@ -55,23 +55,31 @@ mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
 (for a device paired without transferring the recovery phrase).
 
 - **No file at `Path`:** creates one exclusively (`O_CREATE|O_EXCL`,
-  mode `0600`, no `fsync`). Existing files and dangling symlinks at
-  `Path` are never overwritten or deleted (creation through a dangling
-  symlink fails with `os.ErrExist`). When `AccountSeed` is set
-  (mutually exclusive with `Mnemonic` and non-zero `Index`), writes a
-  seed-only wallet where `Mnemonic()` returns `""` and `AccountIndex()`
-  returns `0`. Otherwise uses `Mnemonic` when set or generates a fresh
-  12-word phrase, pinning `Index` (must be `< 2^31`, the SLIP-10
-  hardened derivation limit). The device key is always fresh.
+  mode `0600`, best-effort `fchmod(0600)` for restrictive umasks so
+  filesystems that reject `chmod` still succeed, no `fsync`). Existing
+  files and dangling symlinks at `Path` are never overwritten or deleted
+  (creation through a dangling symlink or losing a concurrent creation
+  race fails with `os.ErrExist`; after a race, retrying loads the
+  winner's wallet). When `AccountSeed` is set (mutually exclusive with
+  `Mnemonic` and non-zero `Index`), writes a seed-only wallet where
+  `Mnemonic()` returns `""` and `AccountIndex()` returns `0`. Otherwise
+  uses `Mnemonic` when set or generates a fresh 12-word phrase, pinning
+  `Index` (must be `< 2^31`, the SLIP-10 hardened derivation limit;
+  values `>= 2^31` are rejected upfront on every `NewFileProvider` call,
+  even when a wallet already exists). The device key is always fresh.
   `Created()` reports true so the caller can show `Mnemonic()` once for
-  backup when phrase-backed. If tightening permissions, writing, or
-  closing the newly created file fails, `NewFileProvider` removes the
-  file it created (joining any removal error into the returned error)
-  so a subsequent retry can succeed. Because creation writes do not
-  `fsync`, a process crash or power loss shortly after `NewFileProvider`
-  returns can leave a missing or truncated file; remove a truncated
-  file and recreate it (restore from the backup phrase, or re-pair if
-  it was a seed-only wallet).
+  backup when phrase-backed. If writing or closing the newly created
+  file fails, `NewFileProvider` removes the file it created (joining any
+  removal error into the returned error) so a subsequent retry can
+  succeed. A process crash during `NewFileProvider` (between creating
+  the file and finishing the write) or a failed cleanup removal can
+  leave a 0-byte or partial file whose later opens fail with a
+  `parse wallet:` error (such as `unexpected end of JSON input`); once
+  `NewFileProvider` returns, an ordinary process crash cannot truncate
+  the written bytes, whereas power loss or an OS crash before kernel
+  writeback (no `fsync`) can still leave a missing or truncated file.
+  Remove any partial or truncated file before recreating it (restore
+  from the backup phrase, or re-pair if it was a seed-only wallet).
 - **File exists:** loads it and reconciles any supplied credential:
   - No `Mnemonic` or `AccountSeed`: loads as-is (the stored index wins
     for phrase wallets).

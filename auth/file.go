@@ -55,10 +55,11 @@ type FileProviderConfig struct {
 
 	// Index is the account derivation index applied when the wallet is
 	// created — both for a supplied Mnemonic and for a freshly
-	// generated one. Must be < 2^31 (SLIP-10 hardened derivation limit).
-	// Ignored when an existing phrase wallet is loaded without Mnemonic
-	// (the stored index wins). Zero means index 0, the anytype-compatible
-	// account; `any` accounts use DefaultAccountIndex.
+	// generated one. Must be < 2^31 (SLIP-10 hardened derivation limit)
+	// on every NewFileProvider call, even when loading an existing wallet;
+	// any valid index < 2^31 is ignored when an existing phrase wallet is
+	// loaded without Mnemonic (the stored index wins). Zero means index 0,
+	// the anytype-compatible account; `any` accounts use DefaultAccountIndex.
 	Index uint32
 }
 
@@ -416,9 +417,8 @@ func saveWallet(path, passkey string, w *wallet, create bool) (err error) {
 		if err != nil {
 			return err
 		}
-		if err = chmodWalletFile(f, 0o600); err == nil {
-			_, err = writeWalletFile(f, body)
-		}
+		_ = chmodWalletFile(f, 0o600)
+		_, err = writeWalletFile(f, body)
 		if err = errors.Join(err, f.Close()); err != nil {
 			return errors.Join(err, os.Remove(path))
 		}

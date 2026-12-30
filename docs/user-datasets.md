@@ -212,6 +212,11 @@ constraints only under `IdRule: user`; a `search.text` mapping names at
 least one field key with no empty or duplicate keys (mapped keys are
 not required to be declared fields; the annotation is opaque).
 
+A field draft is checked against the field-record rules too, before
+anything is written: the key is not empty, `id` or `*`, has no leading
+`_` and no dots, derived scope comes with a stamp, and a `Shape` names
+its kind. A module dataset's `IdPattern` must compile too.
+
 ## The generic schema handler
 
 `crdt.SchemaHandler` interprets a declaration. A `handler.Dataset`

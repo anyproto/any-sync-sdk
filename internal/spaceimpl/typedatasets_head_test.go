@@ -6,6 +6,7 @@ import (
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/stretchr/testify/assert"
 
+	"github.com/anyproto/any-sync-sdk/internal/schema"
 	typetype "github.com/anyproto/any-sync-sdk/internal/types/type"
 	"github.com/anyproto/any-sync-sdk/space"
 )
@@ -35,5 +36,26 @@ func TestDraftToDecl_ModuleRefusesDeletePolicy(t *testing.T) {
 		assert.ErrorIs(t, err, space.ErrModuleOwned, module)
 		_, err = draftToDecl(&space.DatasetDraft{Key: "notes", Module: module})
 		assert.NoError(t, err, module)
+	}
+}
+
+// The head record of a module dataset carries the id pattern of a user
+// id rule, so one that does not compile fails the draft.
+func TestDraftToDecl_ModuleChecksIdPattern(t *testing.T) {
+	draft := space.DatasetDraft{Key: "notes", Module: "editor", IdRule: space.IdUser, IdPattern: "[a-z"}
+	_, err := draftToDecl(&draft)
+	assert.ErrorIs(t, err, schema.ErrDecl)
+	draft.IdPattern = "[a-z]+"
+	_, err = draftToDecl(&draft)
+	assert.NoError(t, err)
+}
+
+func TestDraftToDecl_FieldKeyIsDeclError(t *testing.T) {
+	for _, key := range []string{"", "id", "_a", "a.b", "*"} {
+		_, err := draftToDecl(&space.DatasetDraft{Key: "log", Fields: []space.DatasetFieldDraft{
+			{Key: key, Kind: space.PropertyKindString},
+		}})
+		assert.ErrorIs(t, err, schema.ErrDecl, key)
+		assert.ErrorIs(t, err, typetype.ErrBadDatasetDef, key)
 	}
 }

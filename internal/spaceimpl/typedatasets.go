@@ -63,8 +63,28 @@ func draftFieldDecl(draft *space.DatasetFieldDraft) (schema.Field, error) {
 		Stamp:       draft.Stamp,
 		XFormat:     draft.XFormat,
 	}
+	if err := typetype.ValidateFieldKey(draft.Key); err != nil {
+		return f, fmt.Errorf("typesAPI: %w", err)
+	}
+	// `*` is the version map's default entry, so no write reaches such a
+	// field. Draft-time only: an applied declaration stays valid.
+	if draft.Key == "*" {
+		return f, fmt.Errorf("typesAPI: %w: %w: invalid field key %q", typetype.ErrBadDatasetDef, schema.ErrDecl, draft.Key)
+	}
+	switch draft.Scope {
+	case 0, space.ScopeSynced, space.ScopeAccount, space.ScopeLocal:
+	case space.ScopeDerived:
+		if draft.Stamp == space.StampNone {
+			return f, fmt.Errorf("typesAPI: %w: field %q: derived scope requires a stamp", typetype.ErrBadDatasetDef, draft.Key)
+		}
+	default:
+		return f, fmt.Errorf("typesAPI: %w: field %q: unknown scope %d", typetype.ErrBadDatasetDef, draft.Key, draft.Scope)
+	}
 	kind := datasetPropertyKindToSchema(draft.Kind)
 	if draft.Shape != nil {
+		if _, ok := schema.ParseKind(draft.Shape.Kind.String()); !ok {
+			return f, fmt.Errorf("typesAPI: %w: field %q: Shape.Kind required", typetype.ErrBadDatasetDef, draft.Key)
+		}
 		if kind != schema.KindUnknown && kind != draft.Shape.Kind {
 			return f, fmt.Errorf("typesAPI: field %q: Kind and Shape.Kind disagree", draft.Key)
 		}
@@ -156,6 +176,11 @@ func draftToDecl(draft *space.DatasetDraft) (schema.Dataset, error) {
 		}
 		if draft.DeleteBy != space.DeleteByAnyone {
 			return ds, fmt.Errorf("%w: dataset %q: a %q dataset keeps its module's delete rule", space.ErrModuleOwned, draft.Key, draft.Module)
+		}
+		if draft.IdRule == space.IdUser {
+			if _, _, err := schema.CompileIdPattern(ds); err != nil {
+				return ds, fmt.Errorf("dataset %q: %w", draft.Key, err)
+			}
 		}
 		return ds, nil
 	}

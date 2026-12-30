@@ -1,10 +1,12 @@
 package pairing
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -420,11 +422,23 @@ func TestSession_LiveBridgedSessionsAndStateMachine(t *testing.T) {
 		grants := 0
 		for i := range 120 {
 			knowsCode := i == 0 || rng.IntN(2) == 0
+			scanMode := i%2 == 1
 			priv, acc, _ := testAccountKey(t)
 			f := testPipePair(t)
 			var wrong atomic.Int32
-			h, err := startHolderOnPipe(HolderConfig{SignKey: priv, AccountId: acc, NetworkId: "net-1", OnWrongCode: func() { wrong.Add(1) }}, f.hConn, f.p, f.scannerID)
-			require.NoError(t, err)
+			hc := HolderConfig{SignKey: priv, AccountId: acc, NetworkId: "net-1", OnWrongCode: func() { wrong.Add(1) }}
+			var h *HolderSession
+			var err error
+			if scanMode {
+				stepTTL, maxLife := hc.Timeouts.resolve()
+				h = newHolderSession(hc, stepTTL, time.Now().Add(maxLife))
+				pCopy := f.p
+				pCopy.raw = slices.Clone(f.p.raw)
+				go h.runConnectedWithDialer(&pipeTransport{conn: f.hConn}, pCopy, f.scannerID, &scannerDialer{initBody: []byte("init")})
+			} else {
+				h, err = startHolderOnPipe(hc, f.hConn, f.p, f.scannerID)
+				require.NoError(t, err)
+			}
 
 			inCh := make(chan []byte, 16)
 			var (
@@ -449,6 +463,9 @@ func TestSession_LiveBridgedSessionsAndStateMachine(t *testing.T) {
 				}
 			}()
 
+			if scanMode {
+				require.NoError(t, writeFramed(f.jConn, marshalReady()))
+			}
 			hello := []byte(`{"type":"hello","name":"Dev"}`)
 			th := transcriptHash(f.p.raw, f.scannerID, hello)
 			require.NoError(t, writeFramed(f.jConn, hello))
@@ -514,7 +531,7 @@ func TestSession_LiveBridgedSessionsAndStateMachine(t *testing.T) {
 					case 7:
 						ok = send("hello", hello)
 					case 8:
-						typ := []string{"init", "grant", "offer", "code_ready", "nope"}[rng.IntN(5)]
+						typ := []string{"init", "ready", "grant", "offer", "code_ready", "nope"}[rng.IntN(6)]
 						ok = send(typ, []byte(`{"type":"`+typ+`"}`))
 					}
 					if !ok {
@@ -750,7 +767,7 @@ func TestTransport_AdmissionCancelRaceOversizeAndDialErrors(t *testing.T) {
 				}
 				start := time.Now()
 				<-j.doneCh
-				if time.Since(start) > 3*time.Second {
+				if time.Since(start) > admissionAckTimeout+2*time.Second {
 					mu.Lock()
 					slow++
 					mu.Unlock()
@@ -1835,6 +1852,12 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 					assert.ErrorIs(t, cmdErr, ErrInvalidState)
 
 					if cmd == "TakeSeed" {
+						assert.ErrorIs(t, j.Complete("peer-1"), ErrInvalidState)
+						jFail := waitJoinerState(t, j, JoinerStateFailed, 2*time.Second)
+						assert.ErrorIs(t, jFail.Error, ErrExpired)
+						hFail := waitHolderState(t, h, HolderStateFailed, 2*time.Second)
+						assert.ErrorIs(t, hFail.Error, ErrGrantUnconfirmed)
+						require.Eventually(t, sawTerminal.Load, 2*time.Second, 2*time.Millisecond)
 						return
 					}
 					if cmd == "Approve" {
@@ -1980,6 +2003,90 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 		assert.ErrorIs(t, h2Fail.Error, ErrRejected)
 		j2Fail := waitJoinerState(t, j2, JoinerStateFailed, 5*time.Second)
 		assert.ErrorIs(t, j2Fail.Error, ErrRejected)
+
+		// SignKey.Sign() returning context.Canceled at offer sends abortRejected without setting KeySent.
+		priv3, acc3, _ := testAccountKey(t)
+		f3 := testPipePair(t)
+		signWrap := &cancelRawKey{PrivKey: priv3}
+		signWrap.failSign.Store(true)
+		h3, err := startHolderOnPipe(HolderConfig{SignKey: signWrap, AccountId: acc3, NetworkId: "n"}, f3.hConn, f3.p, f3.scannerID)
+		require.NoError(t, err)
+		defer h3.Cancel()
+		j3, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, f3.jConn, f3.p, f3.scannerID)
+		require.NoError(t, err)
+		defer j3.Cancel()
+		waitHolderState(t, h3, HolderStateAwaitingApproval, 5*time.Second)
+		code3, err := h3.Approve()
+		require.NoError(t, err)
+		waitJoinerState(t, j3, JoinerStateAwaitingCode, 5*time.Second)
+		require.NoError(t, j3.SubmitCode(code3))
+		h3Fail := waitHolderState(t, h3, HolderStateFailed, 5*time.Second)
+		assert.False(t, h3Fail.KeySent)
+		assert.ErrorIs(t, h3Fail.Error, ErrRejected)
+		j3Fail := waitJoinerState(t, j3, JoinerStateFailed, 5*time.Second)
+		assert.ErrorIs(t, j3Fail.Error, ErrRejected)
+
+		// Wrong frame type or empty peerId in HolderStateGranted fails with ErrGrantUnconfirmed and aborts peer.
+		for _, tc := range []struct {
+			name  string
+			frame string
+		}{
+			{"wrong_type", `{"type":"accept"}`},
+			{"empty_peer_id", `{"type":"done","peerId":""}`},
+		} {
+			priv4, acc4, _ := testAccountKey(t)
+			f4 := testPipePair(t)
+			h4, err := startHolderOnPipe(HolderConfig{SignKey: priv4, AccountId: acc4, NetworkId: "n"}, f4.hConn, f4.p, f4.scannerID)
+			require.NoError(t, err)
+			defer h4.Cancel()
+			j4, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, f4.jConn, f4.p, f4.scannerID)
+			require.NoError(t, err)
+			defer j4.Cancel()
+			waitHolderState(t, h4, HolderStateAwaitingApproval, 5*time.Second)
+			code4, err := h4.Approve()
+			require.NoError(t, err)
+			waitJoinerState(t, j4, JoinerStateAwaitingCode, 5*time.Second)
+			require.NoError(t, j4.SubmitCode(code4))
+			waitJoinerState(t, j4, JoinerStateOffered, 5*time.Second)
+			require.NoError(t, j4.ConfirmOffer())
+			waitHolderState(t, h4, HolderStateGranted, 5*time.Second)
+			waitJoinerState(t, j4, JoinerStateGranted, 5*time.Second)
+			require.NoError(t, writeFramed(f4.jConn, []byte(tc.frame)))
+			h4Fail := waitHolderState(t, h4, HolderStateFailed, 5*time.Second)
+			assert.True(t, h4Fail.KeySent, tc.name)
+			assert.ErrorIs(t, h4Fail.Error, ErrGrantUnconfirmed, tc.name)
+			j4Fail := waitJoinerState(t, j4, JoinerStateFailed, 5*time.Second)
+			assert.ErrorIs(t, j4Fail.Error, ErrProtocolError, tc.name)
+		}
+
+		// Failed grant frame write transitions holder to HolderStateFailed with ErrGrantUnconfirmed and KeySent=true.
+		priv5, acc5, _ := testAccountKey(t)
+		f5 := testPipePair(t)
+		hTr5 := &hookPipeTransport{
+			pipeTransport: &pipeTransport{conn: f5.hConn},
+			onWrite: func(typ string) error {
+				if typ == "grant" {
+					return errors.New("injected grant write failure")
+				}
+				return nil
+			},
+		}
+		h5 := newHolderSession(HolderConfig{SignKey: priv5, AccountId: acc5, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute))
+		go h5.runConnected(hTr5, f5.p, f5.scannerID)
+		defer h5.Cancel()
+		j5, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, f5.jConn, f5.p, f5.scannerID)
+		require.NoError(t, err)
+		defer j5.Cancel()
+		waitHolderState(t, h5, HolderStateAwaitingApproval, 5*time.Second)
+		code5, err := h5.Approve()
+		require.NoError(t, err)
+		waitJoinerState(t, j5, JoinerStateAwaitingCode, 5*time.Second)
+		require.NoError(t, j5.SubmitCode(code5))
+		waitJoinerState(t, j5, JoinerStateOffered, 5*time.Second)
+		require.NoError(t, j5.ConfirmOffer())
+		h5Fail := waitHolderState(t, h5, HolderStateFailed, 5*time.Second)
+		assert.True(t, h5Fail.KeySent)
+		assert.ErrorIs(t, h5Fail.Error, ErrGrantUnconfirmed)
 	})
 
 	t.Run("secrets_are_zeroed_on_cleanup_and_take_seed", func(t *testing.T) {
@@ -2007,6 +2114,22 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 		d.zero()
 		assert.Equal(t, make([]byte, 3), initRef)
 		assert.Nil(t, d.initBody)
+
+		jTake := newJoinerSession(JoinerConfig{NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateGranted)
+		takeBuf := bytes.Repeat([]byte{7}, 32)
+		jTake.seed, jTake.offer = takeBuf, &Offer{AccountId: "a", NetworkId: "n"}
+		gotAcc, gotSeed, takeErr := jTake.TakeSeed()
+		require.NoError(t, takeErr)
+		assert.Equal(t, "a", gotAcc)
+		assert.Equal(t, bytes.Repeat([]byte{7}, 32), gotSeed)
+		assert.Equal(t, make([]byte, 32), takeBuf, "TakeSeed must zero session seed backing buffer")
+
+		jZero := newJoinerSession(JoinerConfig{NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateGranted)
+		zeroBuf := bytes.Repeat([]byte{9}, 32)
+		jZero.seed = zeroBuf
+		jZero.zeroSeed()
+		assert.Equal(t, make([]byte, 32), zeroBuf, "zeroSeed must zero session seed backing buffer")
+		assert.Nil(t, jZero.seed)
 
 		// Verify call-site seed zeroing when OnGranted returns an error without calling TakeSeed.
 		priv, acc, _ := testAccountKey(t)
@@ -2567,11 +2690,240 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 		assert.ErrorIs(t, j.Snapshot().Error, ErrPeerDisconnected)
 		assert.Less(t, time.Since(s), 2*time.Second)
 	})
+
+	t.Run("ready_strictness_and_admission_timer_both_roles", func(t *testing.T) {
+		origAck := admissionAckTimeout
+		admissionAckTimeout = 200 * time.Millisecond
+		t.Cleanup(func() { admissionAckTimeout = origAck })
+
+		ch, err := newCPaceHolder([32]byte{}, "123456")
+		require.NoError(t, err)
+		codeReadyBytes, err := json.Marshal(codeReadyMsg{Type: "code_ready", Yh: ch.yh})
+		require.NoError(t, err)
+		const readyFrame = `{"type":"ready"}`
+		const helloFrame = `{"type":"hello","name":"Dev"}`
+
+		nextByRole := map[string]string{
+			"joiner": string(codeReadyBytes),
+			"holder": helloFrame,
+		}
+
+		for _, roleName := range []string{"joiner", "holder"} {
+			nextFrame := nextByRole[roleName]
+			for _, tc := range []struct {
+				name   string
+				scan   bool
+				frames []string
+				want   error // nil: session stays alive past admissionAckTimeout after ready
+			}{
+				{"ready_stops_admission_timer", true, []string{readyFrame}, nil},
+				{"ready_then_next", true, []string{readyFrame, nextFrame}, nil},
+				{"next_without_ready", true, []string{nextFrame}, ErrProtocolError},
+				{"ready_twice", true, []string{readyFrame, readyFrame}, ErrProtocolError},
+				{"abort_busy_first", true, []string{`{"type":"abort","reason":"busy"}`}, ErrBusy},
+				{"displayer_rejects_ready", false, []string{readyFrame}, ErrProtocolError},
+				{"silent_peer_hits_admission_bound", true, nil, ErrPeerDisconnected},
+			} {
+				t.Run(roleName+"/"+tc.name, func(t *testing.T) {
+					f := testPipePair(t)
+					var dialer *scannerDialer
+					if tc.scan {
+						dialer = &scannerDialer{initBody: []byte("init")}
+					}
+					pCopy := f.p
+					pCopy.raw = slices.Clone(f.p.raw)
+
+					var (
+						doneCh <-chan struct{}
+						getErr func() error
+						cancel func()
+						raw    net.Conn
+					)
+					if roleName == "joiner" {
+						j := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateConnected)
+						go j.runConnectedWithDialer(&pipeTransport{conn: f.jConn}, pCopy, f.scannerID, dialer)
+						doneCh = j.doneCh
+						getErr = func() error { return j.Snapshot().Error }
+						cancel = j.Cancel
+						raw = f.hConn
+					} else {
+						priv, acc, _ := testAccountKey(t)
+						h := newHolderSession(HolderConfig{SignKey: priv, AccountId: acc, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute))
+						go h.runConnectedWithDialer(&pipeTransport{conn: f.hConn}, pCopy, f.scannerID, dialer)
+						doneCh = h.doneCh
+						getErr = func() error { return h.Snapshot().Error }
+						cancel = h.Cancel
+						raw = f.jConn
+					}
+					go drainConn(raw)
+					defer func() { _ = raw.Close() }()
+
+					start := time.Now()
+					for _, fr := range tc.frames {
+						_ = raw.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+						if writeFramed(raw, []byte(fr)) != nil {
+							break
+						}
+					}
+
+					if tc.want == nil {
+						time.Sleep(admissionAckTimeout + 120*time.Millisecond)
+						assert.NoError(t, getErr(), "admitted session must not trip admission timer")
+						cancel()
+						<-doneCh
+						return
+					}
+					select {
+					case <-doneCh:
+					case <-time.After(3 * time.Second):
+						cancel()
+						require.FailNow(t, "session did not end")
+					}
+					assert.ErrorIs(t, getErr(), tc.want)
+					if tc.name == "silent_peer_hits_admission_bound" {
+						assert.Less(t, time.Since(start), 2*time.Second)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("redial_restarts_admission_bound_both_roles", func(t *testing.T) {
+		origAck := admissionAckTimeout
+		origDelay := admissionRetryDelay
+		admissionAckTimeout = 250 * time.Millisecond
+		admissionRetryDelay = 20 * time.Millisecond
+		t.Cleanup(func() {
+			admissionAckTimeout = origAck
+			admissionRetryDelay = origDelay
+		})
+
+		ctx := context.Background()
+		for _, dispRole := range []role{roleHolder, roleJoiner} {
+			t.Run(fmt.Sprintf("displayer=%d", dispRole), func(t *testing.T) {
+				db, err := bindDisplayer(ctx, dispRole, []string{srv.URL}, true)
+				require.NoError(t, err)
+				defer db.shutdown(abortRejected)
+				db.acceptStop()
+				<-db.acceptDone
+				loopCtx, loopStop := context.WithCancel(ctx)
+				db.acceptStop, db.acceptDone = loopStop, make(chan struct{})
+
+				lastInit := make(chan time.Time, 1)
+				go func() {
+					defer close(db.acceptDone)
+					for i := 0; ; i++ {
+						in, err := db.ep.AcceptIncoming(loopCtx)
+						if err != nil {
+							return
+						}
+						acc, err := in.Accept()
+						if err != nil {
+							continue
+						}
+						c, err := acc.Connection(loopCtx)
+						if err != nil {
+							continue
+						}
+						st, err := c.AcceptStream(loopCtx)
+						if err != nil {
+							continue
+						}
+						_, _ = readFramed(st, maxFrame)
+						if i < 2 {
+							time.Sleep(150 * time.Millisecond)
+							_ = c.CloseWithError(0, "refused")
+							continue
+						}
+						lastInit <- time.Now()
+					}
+				}()
+
+				var endErr error
+				if dispRole == roleHolder {
+					j, err := StartJoiner(ctx, JoinerConfig{
+						Mode:          ModeScan,
+						Payload:       db.encoded,
+						RelayURLs:     []string{srv.URL},
+						AllowInsecure: true,
+						Peer:          PeerInfo{Name: "Dev"},
+						NetworkId:     "n",
+					})
+					require.NoError(t, err)
+					<-j.doneCh
+					endErr = j.Snapshot().Error
+				} else {
+					priv, acc, _ := testAccountKey(t)
+					h, err := StartHolder(ctx, HolderConfig{
+						Mode:          ModeScan,
+						Payload:       db.encoded,
+						RelayURLs:     []string{srv.URL},
+						AllowInsecure: true,
+						SignKey:       priv,
+						AccountId:     acc,
+						NetworkId:     "n",
+					})
+					require.NoError(t, err)
+					<-h.doneCh
+					endErr = h.Snapshot().Error
+				}
+
+				at := <-lastInit
+				waited := time.Since(at)
+				assert.ErrorIs(t, endErr, ErrPeerDisconnected)
+				assert.GreaterOrEqual(t, waited, admissionAckTimeout-50*time.Millisecond, "redial must get a fresh admission bound")
+			})
+		}
+	})
+
+	t.Run("claimed_end_reaches_mid_handshake_second_scanner", func(t *testing.T) {
+		slowURL := startProxy(t, srv.URL, 160*time.Millisecond).url() // 320ms RTT
+		priv, acc, _ := testAccountKey(t)
+		db, err := bindDisplayer(context.Background(), roleHolder, []string{srv.URL}, true)
+		require.NoError(t, err)
+		cfg, err := validateAndSanitizeHolderConfig(HolderConfig{Mode: ModeDisplay, SignKey: priv, AccountId: acc, NetworkId: "n"})
+		require.NoError(t, err)
+		h := newHolderSession(cfg, time.Minute, time.Now().Add(time.Minute))
+		h.payloadStr = db.encoded
+		go h.runDisplay(db)
+
+		p := copyDisplayPayload(db)
+		d, err := dialDisplayer(context.Background(), p, true)
+		require.NoError(t, err)
+		j := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "First"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateConnected)
+		go j.runConnectedWithDialer(d.tr, p, d.scannerID, d.dialer)
+		defer j.Cancel()
+		waitHolderState(t, h, HolderStateAwaitingApproval, 5*time.Second)
+
+		cancelDone := make(chan struct{})
+		go func() {
+			defer close(cancelDone)
+			for db.inFlight.Load() == 0 {
+				time.Sleep(100 * time.Microsecond)
+			}
+			h.Cancel()
+		}()
+
+		p2 := copyDisplayPayload(db)
+		p2.relayURL = slowURL
+		start := time.Now()
+		d2, err := dialDisplayer(context.Background(), p2, true)
+		if err == nil {
+			j2 := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Second"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateConnected)
+			go j2.runConnectedWithDialer(d2.tr, p2, d2.scannerID, d2.dialer)
+			<-j2.doneCh
+			err = j2.Snapshot().Error
+		}
+		<-cancelDone
+		assert.Less(t, time.Since(start), 3*time.Second, "mid-handshake second scanner must finish promptly (err=%v)", err)
+		assert.True(t, errors.Is(err, ErrBusy) || errors.Is(err, ErrRejected), "expected busy/rejected, got %v", err)
+	})
 }
 
 type cancelRawKey struct {
 	crypto.PrivKey
-	failRaw atomic.Bool
+	failRaw  atomic.Bool
+	failSign atomic.Bool
 }
 
 func (k *cancelRawKey) Raw() ([]byte, error) {
@@ -2579,4 +2931,11 @@ func (k *cancelRawKey) Raw() ([]byte, error) {
 		return nil, context.Canceled
 	}
 	return k.PrivKey.Raw()
+}
+
+func (k *cancelRawKey) Sign(data []byte) ([]byte, error) {
+	if k.failSign.Load() {
+		return nil, context.Canceled
+	}
+	return k.PrivKey.Sign(data)
 }

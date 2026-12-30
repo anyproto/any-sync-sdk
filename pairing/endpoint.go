@@ -35,9 +35,9 @@ var (
 	receiverCloseFlush   = 50 * time.Millisecond
 	frameWriteTimeout    = 2 * time.Second
 	shutdownHandshakeCap = 1 * time.Second
-	claimedShutdownCap   = 150 * time.Millisecond
+	claimedShutdownCap   = 1 * time.Second
 	drainIncomingBudget  = 20 * time.Millisecond
-	admissionAckTimeout  = 2 * time.Second
+	admissionAckTimeout  = 5 * time.Second
 	admissionRetryBudget = 6 * time.Second
 	admissionRetryDelay  = 150 * time.Millisecond
 )
@@ -437,8 +437,8 @@ func (db *displayerBind) handleIncoming(in *iroh.Incoming) {
 
 	// One total deadline covers handshake completion, stream open, and reading
 	// the initial admission frame. Pre-claim handshakes use preClaimHsCtx so
-	// slot claim immediately cancels stalled strangers while post-claim dials
-	// can still complete 1-RTT and receive an explicit "busy" close reason.
+	// slot claim cuts stalled strangers after 1s while post-claim dials can
+	// still complete 1-RTT and receive an explicit "busy" close reason.
 	parentHsCtx := db.preClaimHsCtx
 	deadline := time.Now().Add(preInitTimeout)
 	if db.slotClaimed.Load() {

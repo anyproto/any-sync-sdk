@@ -86,9 +86,13 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
     concurrent valid scanners that lose the slot race receive
     `abort{"reason":"busy"}` or `"busy"`, and post-claim dials that
     complete within the 1s handshake window are closed with `"busy"`
-    (`ErrBusy`). Scanners await `ready` within a 2s admission bound so
+    (`ErrBusy`). Scanners await `ready` within a 5s admission bound so
     a dial racing displayer shutdown never idles out on the 30s QUIC
-    idle timeout (`ErrPeerDisconnected`).
+    idle timeout: if `ready` does not arrive within 5s (for example a
+    link stall longer than 5s after `init`), the scanner closes the
+    connection and fails with `ErrPeerDisconnected` (and on a downlink
+    stall after the displayer already claimed the slot, the displayer's
+    one-shot token is spent too).
 - **Graceful close:** terminal state and secret zeroing are published
   before sending wire aborts. On terminal frames (`done` / `abort`), the
   sender writes the frame, half-closes the stream, and waits up to 2s
@@ -96,10 +100,12 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   `CloseWithError`; the receiver half-closes its stream and closes the
   QUIC connection immediately after parsing the terminal frame so both
   unilateral and simultaneous endings settle in one RTT. When a
-  displayer cancels or expires before a peer claims the session, active
-  peers and in-flight handshakes completing within the 1s shutdown
-  handshake cap receive `"rejected"` or `"expired"` (`ErrRejected` /
-  `ErrExpired`); the accept loop stops, already-queued incoming
+  displayer shuts down (unclaimed cancel/expiry, or after a claimed
+  session ends), active peers and in-flight handshakes completing within
+  the 1s shutdown handshake cap receive `"rejected"`, `"expired"`, or
+  `"busy"` (`ErrRejected` / `ErrExpired` / `ErrBusy`), so a second
+  scanner in mid-handshake when a claimed session ends still receives
+  `"busy"` within 1 RTT; the accept loop stops, already-queued incoming
   connections are drained within a bounded 20ms window (refusing excess
   flood traffic above the 8-slot cap), the listener ALPN is cleared so
   dials arriving during the remaining ~50ms–1s drain/flush window fail
@@ -129,6 +135,11 @@ and `Offer.AccountName` (for example with Unicode `FSI`..`PDI`,
 `U+2068`..`U+2069`) so directional marks cannot reorder surrounding
 approval-prompt text or digits.
 
+0. **`ready` (Displayer → Scanner):** sent once immediately after `init`
+   claims the slot. Scanners reject any non-`abort` frame arriving before
+   `ready` or a duplicate `ready` with `abort{"protocol_error"}`
+   (`ErrProtocolError`); displayers reject any `ready` frame with
+   `ErrProtocolError`.
 1. **`hello` (Joiner → Holder):** carries `PeerInfo{Name, OS, Version}`.
    Both sides hash the exact wire `hello` bytes into the session
    transcript:
@@ -149,7 +160,9 @@ approval-prompt text or digits.
    the session (`ErrWrongCode`).
 4. **`offer` (Holder → Joiner):** builds
    `offerInput = "anysync-pair/1/offer\x00" ‖ th ‖ Yh ‖ Yj ‖ len32be(accountId)‖accountId ‖ len32be(accountName)‖accountName ‖ len32be(networkId)‖networkId`,
-   signs `offerInput` with `HolderConfig.SignKey`, computes
+   signs `offerInput` with `HolderConfig.SignKey` (a `SignKey.Sign` error
+   sends `abort{"rejected"}` and fails the holder with `ErrRejected` and
+   `KeySent = false`), computes
    `thMac = HMAC(HConfirm, offerInput)`, and sends `offer`.
    Joiner validates the offer strictly in order:
    1. `Offer.Validate()` (`ErrBadOffer`, `abort{"protocol_error"}`)
@@ -163,9 +176,12 @@ approval-prompt text or digits.
       given and sends `abort{"rejected"}`).
 5. **`accept` (Joiner → Holder, on `JoinerSession.ConfirmOffer()`):**
    requests the sealed seed.
-6. **`grant` (Holder → Joiner):** holder checks cancellation and step
-   deadline atomically before marking `HolderStateGranted` with
-   `KeySent = true` and transmitting
+6. **`grant` (Holder → Joiner):** holder reads `SignKey.Raw()[:32]` and
+   seals the seed (a `SignKey.Raw` error sends `abort{"rejected"}` and
+   fails the holder with `ErrRejected` and `KeySent = false`; `Cancel`
+   and step expiry wait for an in-flight synchronous `SignKey` call to
+   return), then checks cancellation and step deadline atomically before
+   marking `HolderStateGranted` with `KeySent = true` and transmitting
    `grant {sealedSeed = AES-256-GCM(GrantKey, nonce=0^12, seed=SignKey.Raw()[:32], aad=offerInput)}`.
    Joiner decrypts `sealedSeed` and verifies `auth.AccountFromSeed(seed)`
    matches `offer.AccountId` (`ErrBadOffer` otherwise) before entering
@@ -215,11 +231,15 @@ approval-prompt text or digits.
   on every non-terminal state transition, capped at the overall session
   deadline. Expiry immediately marks the session failed, clears secrets,
   and sends `abort{"expired"}` (`ErrExpired`, or `ErrGrantUnconfirmed`
-  on holder after `granted`).
-- **Post-grant accounting:** once holder enters `granted` (`KeySent == true`),
-  any subsequent disconnect, abort, cancellation, malformed `done`, or
-  step expiry ends in `HolderStateFailed` with `KeySent == true` and
-  `ErrGrantUnconfirmed`, signaling that the seed already left the holder.
+  on holder after `granted`). Session commands (`Approve`, `SubmitCode`,
+  `ConfirmOffer`, `TakeSeed`, `Complete`) invoked after a step or
+  lifetime deadline has elapsed return `ErrInvalidState`.
+- **Post-grant accounting:** once holder enters `granted` (`KeySent == true`,
+  set immediately before writing `grant`),
+  any subsequent write failure, disconnect, abort, cancellation,
+  malformed `done`, or step expiry ends in `HolderStateFailed` with
+  `KeySent == true` and `ErrGrantUnconfirmed`, signaling that the seed
+  may have left the holder.
   If the holder cancels or the link drops while `done` is in flight, the
   joiner can honestly end in `JoinerStateCompleted` while the holder
   ends in `HolderStateFailed` (`ErrGrantUnconfirmed`, `KeySent == true`).

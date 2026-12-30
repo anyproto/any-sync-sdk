@@ -625,6 +625,9 @@ func (s *JoinerSession) handleFrame(st *joinerLoopState, ev readEvent) (done boo
 		return s.handleAwaitingCodeFrame(st, msgType, ev.frame)
 	case JoinerStateOffered:
 		return s.handleOfferedFrame(st, msgType, ev.frame)
+	case JoinerStateFailed, JoinerStateCompleted:
+		st.failAbort(abortRejected, ErrRejected)
+		return true
 	default:
 		st.failAbort(abortProtocolError, ErrProtocolError)
 		return true
@@ -1398,6 +1401,9 @@ func (s *HolderSession) handleFrame(st *holderLoopState, ev readEvent) (done boo
 		return s.handleAwaitingAcceptFrame(st, msgType)
 	case HolderStateGranted:
 		return s.handleGrantedFrame(st, msgType, ev.frame)
+	case HolderStateFailed, HolderStateCompleted:
+		st.failAbort(abortRejected, ErrRejected)
+		return true
 	default:
 		st.failAbort(abortProtocolError, ErrProtocolError)
 		return true
@@ -1464,7 +1470,7 @@ func (s *HolderSession) handleAwaitingCodeFrame(st *holderLoopState, msgType str
 	st.offerInput = buildOfferInput(st.th, yh, msg.Yj, offer)
 	sig, err := signOffer(s.cfg.SignKey, st.offerInput)
 	if err != nil {
-		st.failAbort(abortProtocolError, ErrProtocolError)
+		st.failAbort(abortRejected, ErrRejected)
 		return true
 	}
 	thMac := computeHolderOfferMAC(st.keys.hConfirm, st.offerInput)

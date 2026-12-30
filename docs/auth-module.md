@@ -60,7 +60,8 @@ mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
   returns `0`. Otherwise uses `Mnemonic` when set or generates a fresh
   12-word phrase, pinning `Index`. The device key is always fresh.
   `Created()` reports true so the caller can show `Mnemonic()` once for
-  backup when phrase-backed.
+  backup when phrase-backed. If writing the new file fails, any partial
+  file created by the call is removed so a subsequent retry can succeed.
 - **File exists:** loads it and reconciles any supplied credential:
   - No `Mnemonic` or `AccountSeed`: loads as-is (the stored index wins
     for phrase wallets).
@@ -71,20 +72,24 @@ mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
     otherwise returns `ErrMnemonicMismatch`.
   - `Mnemonic` set on a seed-only wallet: derives the seed for
     `(Mnemonic, Index)`; if it matches the stored seed, upgrades the
-    wallet file in place with a direct write (`os.WriteFile`) to store
-    `Mnemonic` and `Index` while keeping the existing device key,
-    passkey encryption, and symlinks (avoiding temporary files on
-    Android). A crash or full disk mid-upgrade can leave a partial file
-    that must be removed and restored from the phrase (generating a
-    fresh device key). A mismatch returns `ErrMnemonicMismatch`.
+    wallet file in place with a direct write (`os.WriteFile`, mode
+    `0600`, no `fsync`) to store `Mnemonic` and `Index` while keeping
+    the existing device key, passkey encryption, and symlinks. An
+    interrupted upgrade write or power loss shortly after `NewFileProvider`
+    returns can leave a truncated file whose next open fails with a
+    non-sentinel `parse wallet:` error; delete that file and restore from
+    the recovery phrase (generating a fresh device key). A mismatch
+    returns `ErrMnemonicMismatch`.
 - **Passkey:** when set, the payload is encrypted with AES-256-GCM
   keyed by PBKDF2-HMAC-SHA256 (600k iterations, 16-byte salt). Opening
   an encrypted wallet without a passkey returns `ErrPasskeyRequired`;
-  a wrong passkey or corrupted file returns `ErrWrongPasskey`.
+  a wrong passkey or corrupted `crypt` salt, nonce, or ciphertext
+  returns `ErrWrongPasskey`.
 - Caller-supplied credential errors return `ErrInvalidMnemonic` (bad
-  phrase) or `ErrInvalidAccountSeed` (seed length != 32); corrupt on-disk
-  wallet fields return non-sentinel parse errors instead of blaming the
-  caller.
+  phrase) or `ErrInvalidAccountSeed` (seed length != 32); truncated
+  JSON, unsupported `kdf`, or corrupt stored payload fields (including
+  out-of-range derivation indices) return non-sentinel parse errors at
+  open time rather than blaming the caller.
 
 Restoring from a mnemonic or pairing from an `AccountSeed` on a new
 installation produces a new device key, and therefore a new device of

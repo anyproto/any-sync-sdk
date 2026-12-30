@@ -722,3 +722,75 @@ func sealWalletBodyForTest(t *testing.T, body, passkey string) *walletCrypt {
 		Ciphertext: base64.StdEncoding.EncodeToString(gcm.Seal(nil, nonce, []byte(body), nil)),
 	}
 }
+
+func TestFileProvider_WriteFailuresKDFIndexAndMode(t *testing.T) {
+	m, err := GenerateMnemonic()
+	require.NoError(t, err)
+	_, raw, err := DeriveAccount(m, DefaultAccountIndex)
+	require.NoError(t, err)
+	seed := raw[:ed25519.SeedSize]
+
+	t.Run("create_write_failure_returns_error", func(t *testing.T) {
+		// An existing directory at Path causes os.WriteFile to fail on every OS.
+		dirPath := filepath.Join(t.TempDir(), "blocked")
+		require.NoError(t, os.MkdirAll(dirPath, 0o700))
+		_, err := NewFileProvider(FileProviderConfig{Path: dirPath, AccountSeed: seed})
+		require.Error(t, err)
+	})
+
+	t.Run("upgrade_read_only_file_returns_error_and_preserves_bytes", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores file modes")
+		}
+		path := filepath.Join(t.TempDir(), "wallet.key")
+		_, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+		require.NoError(t, err)
+		before, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NoError(t, os.Chmod(path, 0o400))
+		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+		_, err = NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
+		require.Error(t, err)
+		after, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, before, after)
+	})
+
+	t.Run("unsupported_kdf_and_out_of_range_index_rejected_at_open", func(t *testing.T) {
+		dev, err := GenerateDeviceKey(context.Background())
+		require.NoError(t, err)
+		body := fmt.Sprintf(`{"mnemonic":%q,"deviceKey":%q,"index":1}`, m, base64.StdEncoding.EncodeToString(dev))
+
+		c := sealWalletBodyForTest(t, body, "pk")
+		c.KDF = "argon2id/3"
+		rawKDF, err := json.Marshal(walletEnvelope{Version: 1, Crypt: c})
+		require.NoError(t, err)
+		kdfPath := filepath.Join(t.TempDir(), "kdf.key")
+		require.NoError(t, os.WriteFile(kdfPath, rawKDF, 0o600))
+		_, err = NewFileProvider(FileProviderConfig{Path: kdfPath, Passkey: "pk"})
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrWrongPasskey)
+		assert.Contains(t, err.Error(), "unsupported kdf")
+
+		badIdx := fmt.Sprintf(`{"mnemonic":%q,"deviceKey":%q,"index":2147483648}`, m, base64.StdEncoding.EncodeToString(dev))
+		rawIdx, err := json.Marshal(walletEnvelope{Version: 1, Payload: json.RawMessage(badIdx)})
+		require.NoError(t, err)
+		idxPath := filepath.Join(t.TempDir(), "idx.key")
+		require.NoError(t, os.WriteFile(idxPath, rawIdx, 0o600))
+		_, err = NewFileProvider(FileProviderConfig{Path: idxPath})
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrInvalidMnemonic)
+
+		corruptDev := append([]byte(nil), dev...)
+		corruptDev[40] ^= 1
+		badDev := fmt.Sprintf(`{"mnemonic":%q,"deviceKey":%q,"index":1}`, m, base64.StdEncoding.EncodeToString(corruptDev))
+		rawDev, err := json.Marshal(walletEnvelope{Version: 1, Payload: json.RawMessage(badDev)})
+		require.NoError(t, err)
+		devPath := filepath.Join(t.TempDir(), "dev.key")
+		require.NoError(t, os.WriteFile(devPath, rawDev, 0o600))
+		_, err = NewFileProvider(FileProviderConfig{Path: devPath})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "public key does not match private seed")
+	})
+}

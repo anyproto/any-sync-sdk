@@ -38,9 +38,10 @@ type FileProviderConfig struct {
 	// phrase and index must match, otherwise NewFileProvider returns
 	// ErrMnemonicMismatch. When the wallet file is seed-only for the same
 	// account, the file is upgraded in place with a direct write
-	// (os.WriteFile), preserving the device key, passkey encryption, and
-	// symlinks; a crash or full disk mid-upgrade can leave a partial file
-	// requiring restore from the phrase.
+	// (os.WriteFile, mode 0600, no fsync), preserving the device key,
+	// passkey encryption, and symlinks; an interrupted write or power
+	// loss shortly after an upgrade can leave an unparseable file that
+	// must be removed before restoring from the phrase.
 	Mnemonic string
 
 	// AccountSeed, when non-empty, seeds wallet creation with a 32-byte
@@ -145,6 +146,7 @@ func NewFileProvider(cfg FileProviderConfig) (*FileProvider, error) {
 			return nil, err
 		}
 		if err := saveWallet(cfg.Path, cfg.Passkey, w); err != nil {
+			_ = os.Remove(cfg.Path)
 			return nil, fmt.Errorf("save wallet: %w", err)
 		}
 		created = true
@@ -336,6 +338,9 @@ func loadWallet(path, passkey string) (*wallet, error) {
 	if err := validateRawEd25519Key("device key", devKey, false); err != nil {
 		return nil, fmt.Errorf("parse payload: %w", err)
 	}
+	if subtle.ConstantTimeCompare(ed25519.NewKeyFromSeed(devKey[:ed25519.SeedSize]), devKey[:ed25519.PrivateKeySize]) != 1 {
+		return nil, errors.New("parse payload: invalid device key: public key does not match private seed")
+	}
 	hasMnemonic := p.Mnemonic != ""
 	hasSeed := p.AccountSeed != ""
 	if hasMnemonic == hasSeed {
@@ -354,8 +359,8 @@ func loadWallet(path, passkey string) (*wallet, error) {
 			return nil, fmt.Errorf("parse payload: invalid stored account seed length: expected %d bytes, got %d", ed25519.SeedSize, len(seed))
 		}
 	} else {
-		if _, err := crypto.Mnemonic(p.Mnemonic).Bytes(); err != nil {
-			return nil, errors.New("parse payload: invalid stored mnemonic")
+		if _, _, err := DeriveAccount(p.Mnemonic, p.Index); err != nil {
+			return nil, errors.New("parse payload: invalid stored mnemonic or index")
 		}
 	}
 	return &wallet{Mnemonic: p.Mnemonic, AccountSeed: seed, DeviceKey: devKey, Index: p.Index}, nil
@@ -395,7 +400,11 @@ func saveWallet(path, passkey string, w *wallet) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, body, 0o600)
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(path, 0o600)
+	return nil
 }
 
 func encryptPayload(p walletPayload, passkey string) (*walletCrypt, error) {
@@ -432,6 +441,10 @@ func encryptPayload(p walletPayload, passkey string) (*walletCrypt, error) {
 }
 
 func decryptPayload(c *walletCrypt, passkey string) (walletPayload, error) {
+	wantKDF := fmt.Sprintf("pbkdf2-sha256/%d", pbkdf2Iterations)
+	if c.KDF != wantKDF {
+		return walletPayload{}, fmt.Errorf("parse wallet: unsupported kdf %q", c.KDF)
+	}
 	salt, err := base64.StdEncoding.DecodeString(c.Salt)
 	if err != nil {
 		return walletPayload{}, fmt.Errorf("%w: decode salt: %v", ErrWrongPasskey, err)

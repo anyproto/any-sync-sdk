@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,21 +23,19 @@ const (
 	maxPreInitFrame     = 256
 	maxFrame            = 4096
 	maxPreProofInFlight = 8
-	maxPenalizedPeers   = 64
 )
 
 // Package-level transport timings default to the production wire limits and
 // may be shortened inside same-package unit tests.
 var (
-	relayConnectTimeout      = 4 * time.Second
-	preInitTimeout           = 5 * time.Second
-	postHandshakeInitTimeout = 1 * time.Second
-	gracefulCloseWait        = 2 * time.Second
-	receiverCloseFlush       = 50 * time.Millisecond
-	frameWriteTimeout        = 2 * time.Second
-	shutdownHandshakeCap     = 150 * time.Millisecond
-	admissionRetryBudget     = 6 * time.Second
-	admissionRetryDelay      = 150 * time.Millisecond
+	relayConnectTimeout  = 4 * time.Second
+	preInitTimeout       = 5 * time.Second
+	gracefulCloseWait    = 2 * time.Second
+	receiverCloseFlush   = 50 * time.Millisecond
+	frameWriteTimeout    = 2 * time.Second
+	shutdownHandshakeCap = 1 * time.Second
+	admissionRetryBudget = 6 * time.Second
+	admissionRetryDelay  = 150 * time.Millisecond
 )
 
 type abortReason string
@@ -270,14 +267,11 @@ type displayerBind struct {
 	inFlightWG     sync.WaitGroup
 	shutdownOnce   sync.Once
 
-	penalizeMu sync.Mutex
-	penalized  map[[32]byte]struct{}
-
-	closingGate *atomic.Bool
-	closeWhy    atomic.Pointer[abortReason]
-	closing     atomic.Bool
-	slotClaimed atomic.Bool
-	inFlight    atomic.Int32
+	closeWhy     atomic.Pointer[abortReason]
+	inFlight     atomic.Int32
+	closing      atomic.Bool
+	slotClaimed  atomic.Bool
+	alpnsCleared atomic.Bool
 }
 
 func (db *displayerBind) closeReason() string {
@@ -288,25 +282,6 @@ func (db *displayerBind) closeReason() string {
 		return string(abortBusy)
 	}
 	return string(abortRejected)
-}
-
-func (db *displayerBind) isPenalized(id [32]byte) bool {
-	db.penalizeMu.Lock()
-	defer db.penalizeMu.Unlock()
-	_, ok := db.penalized[id]
-	return ok
-}
-
-func (db *displayerBind) penalizePeer(id [32]byte) {
-	db.penalizeMu.Lock()
-	defer db.penalizeMu.Unlock()
-	if db.penalized == nil {
-		db.penalized = make(map[[32]byte]struct{})
-	}
-	if len(db.penalized) >= maxPenalizedPeers {
-		return
-	}
-	db.penalized[id] = struct{}{}
 }
 
 func (db *displayerBind) shutdown(reason abortReason) {
@@ -327,13 +302,6 @@ func (db *displayerBind) shutdown(reason abortReason) {
 			time.Sleep(receiverCloseFlush)
 		}
 
-		// Gate new QUIC Initial packets with Retry while acceptLoop drains any
-		// connections that passed admission just before the flush window ended.
-		if db.closingGate != nil {
-			db.closingGate.Store(true)
-			time.Sleep(10 * time.Millisecond)
-		}
-
 		// Stop acceptLoop before draining queued connections, replacing the
 		// listener, and waiting on inFlightWG so acceptLoop never races Wait
 		// and SetALPNs does not fail with ErrEndpointAcceptLoopInUse.
@@ -346,7 +314,9 @@ func (db *displayerBind) shutdown(reason abortReason) {
 
 		// Replace the listener with an empty ALPN set so late scanners fail
 		// TLS ALPN negotiation instead of queueing in an unserved listener.
-		_ = db.ep.SetALPNs([]string{})
+		if err := db.ep.SetALPNs([]string{}); err == nil {
+			db.alpnsCleared.Store(true)
+		}
 
 		waitDone := make(chan struct{})
 		go func() {
@@ -472,16 +442,7 @@ func (db *displayerBind) handleIncoming(in *iroh.Incoming) {
 		return
 	}
 	scannerID := conn.RemoteID().Bytes()
-	if db.isPenalized(scannerID) {
-		_ = conn.CloseWithError(0, "bad init")
-		return
-	}
-
-	initDeadline := deadline
-	if post := time.Now().Add(postHandshakeInitTimeout); post.Before(initDeadline) {
-		initDeadline = post
-	}
-	initCtx, initCancel := context.WithDeadline(db.inFlightCtx, initDeadline)
+	initCtx, initCancel := context.WithDeadline(db.inFlightCtx, deadline)
 	defer initCancel()
 
 	stopCancelClose := context.AfterFunc(db.inFlightCtx, func() {
@@ -499,20 +460,18 @@ func (db *displayerBind) handleIncoming(in *iroh.Incoming) {
 		if db.inFlightCtx.Err() != nil {
 			_ = conn.CloseWithError(0, db.closeReason())
 		} else {
-			db.penalizePeer(scannerID)
 			_ = conn.CloseWithError(0, "no stream")
 		}
 		return
 	}
 
-	_ = stream.SetDeadline(initDeadline)
+	_ = stream.SetDeadline(deadline)
 	frame, err := readFramed(stream, maxPreInitFrame)
 	if err != nil {
 		stopCancelClose()
 		if db.inFlightCtx.Err() != nil {
 			_ = conn.CloseWithError(0, db.closeReason())
 		} else {
-			db.penalizePeer(scannerID)
 			_ = conn.CloseWithError(0, "bad init")
 		}
 		return
@@ -520,7 +479,6 @@ func (db *displayerBind) handleIncoming(in *iroh.Incoming) {
 	var msg initMsg
 	if err := json.Unmarshal(frame, &msg); err != nil || msg.Type != "init" || len(msg.MAC) != 32 {
 		stopCancelClose()
-		db.penalizePeer(scannerID)
 		_ = conn.CloseWithError(0, "bad init")
 		return
 	}
@@ -528,7 +486,6 @@ func (db *displayerBind) handleIncoming(in *iroh.Incoming) {
 	wantMAC, err := initMAC(db.payload.secret, db.payload.displayerID, scannerID, db.payload.raw)
 	if err != nil || !hmac.Equal(msg.MAC, wantMAC[:]) {
 		stopCancelClose()
-		db.penalizePeer(scannerID)
 		_ = conn.CloseWithError(0, "bad init")
 		return
 	}
@@ -641,10 +598,19 @@ func (d *scannerDialer) dial(ctx context.Context) (*irohTransport, error) {
 		if err == nil {
 			return tr, nil
 		}
-		if retryable && time.Now().Before(d.retryDeadline) {
-			if !sleepRetry(ctx, admissionRetryDelay) {
+		if retryable {
+			rem := time.Until(d.retryDeadline)
+			if rem <= 0 {
+				shutdownEndpoint(d.ep)
+				return nil, ErrBusy
+			}
+			if !sleepRetry(ctx, min(admissionRetryDelay, rem)) {
 				shutdownEndpoint(d.ep)
 				return nil, ctx.Err()
+			}
+			if !time.Now().Before(d.retryDeadline) {
+				shutdownEndpoint(d.ep)
+				return nil, ErrBusy
 			}
 			continue
 		}
@@ -654,11 +620,23 @@ func (d *scannerDialer) dial(ctx context.Context) (*irohTransport, error) {
 }
 
 func (d *scannerDialer) redial(cancelCh <-chan struct{}, expiresAt time.Time) (*irohTransport, error) {
-	deadline := d.retryDeadline
-	if expiresAt.Before(deadline) {
-		deadline = expiresAt
+	select {
+	case <-cancelCh:
+		shutdownEndpoint(d.ep)
+		return nil, ErrRejected
+	default:
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	if !time.Now().Before(expiresAt) {
+		shutdownEndpoint(d.ep)
+		return nil, ErrExpired
+	}
+	rem := time.Until(d.retryDeadline)
+	if rem <= 0 {
+		shutdownEndpoint(d.ep)
+		return nil, ErrBusy
+	}
+
+	ctx, cancel := context.WithDeadline(context.Background(), expiresAt)
 	defer cancel()
 	go func() {
 		select {
@@ -667,17 +645,18 @@ func (d *scannerDialer) redial(cancelCh <-chan struct{}, expiresAt time.Time) (*
 		case <-ctx.Done():
 		}
 	}()
-	if !sleepRetry(ctx, admissionRetryDelay) {
+	if !sleepRetry(ctx, min(admissionRetryDelay, rem)) {
 		shutdownEndpoint(d.ep)
 		select {
 		case <-cancelCh:
 			return nil, ErrRejected
 		default:
-			if !time.Now().Before(expiresAt) {
-				return nil, ErrExpired
-			}
-			return nil, ErrBusy
+			return nil, ErrExpired
 		}
+	}
+	if !time.Now().Before(d.retryDeadline) {
+		shutdownEndpoint(d.ep)
+		return nil, ErrBusy
 	}
 	tr, err := d.dial(ctx)
 	if err != nil {
@@ -687,9 +666,6 @@ func (d *scannerDialer) redial(cancelCh <-chan struct{}, expiresAt time.Time) (*
 		default:
 			if !time.Now().Before(expiresAt) {
 				return nil, ErrExpired
-			}
-			if ctx.Err() != nil {
-				return nil, ErrBusy
 			}
 			return nil, err
 		}
@@ -704,10 +680,9 @@ func bindDisplayer(ctx context.Context, r role, relayURLs []string, allowInsecur
 	}
 
 	var (
-		ep          *iroh.Endpoint
-		closingGate *atomic.Bool
-		chosenURL   string
-		lastErr     error
+		ep        *iroh.Endpoint
+		chosenURL string
+		lastErr   error
 	)
 	for i, normURL := range urls {
 		if ctx.Err() != nil {
@@ -722,14 +697,12 @@ func bindDisplayer(ctx context.Context, r role, relayURLs []string, allowInsecur
 		if keyErr != nil {
 			return nil, fmt.Errorf("generate endpoint key: %w", keyErr)
 		}
-		candGate := &atomic.Bool{}
 		cand, bindErr := iroh.Bind(ctx,
 			iroh.WithSecretKey(sk),
 			iroh.WithoutIPTransports(),
 			iroh.WithoutNetReport(),
 			iroh.WithProxy(iroh.ProxyFromEnvironment),
 			iroh.WithALPNs(ALPN),
-			iroh.WithSourceAddressValidation(func(net.Addr) bool { return candGate.Load() }),
 			iroh.WithRelayMode(relay.ModeCustomURLs(rURL)),
 			iroh.WithTransportConfig(&iroh.QUICTransportConfig{MaxIncomingStreams: 1}),
 		)
@@ -746,7 +719,6 @@ func bindDisplayer(ctx context.Context, r role, relayURLs []string, allowInsecur
 		cancel()
 		if waitErr == nil {
 			ep = cand
-			closingGate = candGate
 			chosenURL = normURL
 			break
 		}
@@ -798,7 +770,6 @@ func bindDisplayer(ctx context.Context, r role, relayURLs []string, allowInsecur
 		inFlightStop:   inFlightStop,
 		shutdownCtx:    shutdownCtx,
 		shutdownStop:   shutdownStop,
-		closingGate:    closingGate,
 	}
 	go db.acceptLoop(acceptCtx)
 	return db, nil

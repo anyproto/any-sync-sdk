@@ -169,6 +169,10 @@ func TestValidatePlainTextAndPeerInfo(t *testing.T) {
 		"ann\ufff9mark",
 		"nel\u0085mark",
 		"swap\u206amark",
+		"alm\u061cmark",
+		"ltag\U000e0001mark",
+		"tspace\U000e0020mark",
+		"tpunct\U000e002dmark",
 		string([]byte{0xff, 0xfe}),
 	} {
 		require.Error(t, ValidatePlainText(bad, MaxNameRunes), "expected rejection for %q", bad)

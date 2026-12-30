@@ -62,25 +62,30 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   Malformed entries in `RelayURLs` return a configuration error (not
   `ErrBadPayload`).
 - **Pre-proof admission:** the displayer accepts incoming connections
-  under an atomic cap of 8 concurrent pre-`init` handshakes, a 5s total
-  deadline covering handshake, stream open, and reading the `init` frame,
-  and a 1s post-handshake window for stream open and `init`
-  (`in.Refuse()` above cap). Frame 1 (max 256 bytes,
+  under an atomic cap of 8 concurrent pre-`init` handshakes and a 5s
+  total deadline covering handshake, stream open, and reading the `init`
+  frame (`in.Refuse()` above cap). Frame 1 (max 256 bytes,
   `uint16be` length-prefixed JSON) must be `init {mac}` where:
   - `authKey = HKDF-SHA256(secret, salt = displayerID ‖ scannerID, info = "anysync-pair/1/auth")`
   - `mac = HMAC-SHA256(authKey, "anysync-pair/1/init" ‖ SHA-256(payloadRaw))`
   - An invalid or timed-out `init` closes only that connection without
-    claiming the session slot and penalizes that remote endpoint id so
-    renewing silent peers cannot hold slots. Connections arriving above
-    the 8-slot pre-`init` cap are refused immediately (`in.Refuse()`), and
+    claiming the session slot. The 8-slot cap bounds resource use rather
+    than preventing starvation: a determined attacker that knows the
+    displayer endpoint id can still generate fresh identities to occupy
+    the pre-`init` slots while a token is displayed. Connections
+    arriving above the cap are refused immediately (`in.Refuse()`), and
     scanners retry transient cap refusals — both during `Start*` and if
     a refusal arrives right after the initial `init` write before any
-    peer frame — within a 6s budget before returning `ErrBusy`. Once the
-    first valid scanner claims the slot, idle pre-`init` connections are
+    peer frame — within a 6s budget before returning `ErrBusy`; if the
+    displayer vanishes without answering during redial, the scanner
+    returns `ErrPeerDisconnected` rather than `ErrBusy`. Once the first
+    valid scanner claims the slot, idle pre-`init` connections are
     dismissed immediately, remaining pre-claim handshakes are bounded to
-    150ms, concurrent valid scanners that lose the slot race receive
-    `abort{"reason":"busy"}` or `"busy"`, and later connections are closed
-    with `"busy"` (`ErrBusy`).
+    1s, concurrent valid scanners that lose the slot race receive
+    `abort{"reason":"busy"}` or `"busy"`, and post-claim dials that
+    complete within the 1s handshake window are closed with `"busy"`
+    (`ErrBusy`); later dials after the listener ALPN is cleared or the
+    endpoint shuts down fail with `ErrPeerDisconnected`.
 - **Graceful close:** terminal state and secret zeroing are published
   before sending wire aborts. On terminal frames (`done` / `abort`), the
   sender writes the frame, half-closes the stream, and waits up to 2s
@@ -89,13 +94,13 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   QUIC connection immediately after parsing the terminal frame so both
   unilateral and simultaneous endings settle in one RTT. When a
   displayer cancels or expires before a peer claims the session, active
-  and handshaking peers receive `"rejected"` or `"expired"`
-  (`ErrRejected` / `ErrExpired`), new QUIC Initial packets are gated with
-  Retry while stopping the accept loop, draining queued incoming
-  connections, and clearing the listener ALPN so late dials fail fast
-  (`ErrPeerDisconnected`) instead of idling, stalled handshakes are
-  bounded to 150ms during shutdown, and queued close frames flush before
-  endpoint shutdown.
+  peers and in-flight handshakes completing within the 1s shutdown
+  handshake cap receive `"rejected"` or `"expired"` (`ErrRejected` /
+  `ErrExpired`); the accept loop stops, already-queued incoming
+  connections are drained and closed with that reason, the listener ALPN
+  is cleared so late dials fail TLS ALPN negotiation
+  (`ErrPeerDisconnected`), and queued close frames flush before endpoint
+  shutdown.
 
 ## CPace PAKE & Wire Flow
 
@@ -162,9 +167,12 @@ approval-prompt text or digits.
    calls `Complete(peerId)` (`ErrInvalidState` if `TakeSeed` was not
    called) or `Fail(err)` if local boot fails (recording `err` on the
    joiner snapshot and aborting the holder with `ErrGrantUnconfirmed`).
-   `Complete` commits completion under the session mutex before writing
-   `done` so a concurrent `Cancel` or `Fail` cannot fail the joiner
-   after `done` has already reached the holder.
+   `Complete` marks completion in progress under the session mutex
+   before writing `done` (so a concurrent `Cancel` or `Fail` waits for
+   the write rather than flipping the joiner to `failed`), then commits
+   `JoinerStateCompleted` once the write succeeds; if writing `done`
+   fails, `Complete` returns the error and transitions the joiner to
+   `JoinerStateFailed`.
 
 ## Lifecycles, Callbacks, Deadlines & Secret Hygiene
 
@@ -180,16 +188,18 @@ approval-prompt text or digits.
   `Snapshot()`), a callback already queued may run briefly after
   `Cancel()` returns, and closures referencing the variable assigned by
   `Start*` must synchronize access (e.g. `atomic.Pointer`). `OnGranted`
-  runs once synchronously on the session loop right after entering
-  `JoinerStateGranted` (outside the session mutex, before reading any
-  later frame or EOF); `CheckOffer` and `OnWrongCode` also run
-  synchronously on the session loop. Keep synchronous hooks fast (step
-  expiry and external `Cancel` wait until they return); a concurrent
-  external `Cancel` may still transition the session to `failed` before
-  `OnGranted` calls `TakeSeed`, so always check `TakeSeed`'s error.
-  Calling `Fail` or `Cancel` inside `OnGranted` aborts the session
-  without blocking; calling `Complete`, `ConfirmOffer`, or `SubmitCode`
-  re-entrantly returns `ErrInvalidState`.
+  (`func() error`) runs once synchronously on the session loop right
+  after entering `JoinerStateGranted` (outside the session mutex,
+  before reading any later frame or EOF); return a non-nil error to
+  fail and abort the session with that error. `CheckOffer` and
+  `OnWrongCode` also run synchronously on the session loop. Keep
+  synchronous hooks fast (step expiry and external `Cancel` wait until
+  they return); a concurrent external `Cancel` may still transition the
+  session to `failed` before `OnGranted` calls `TakeSeed`, so always
+  check `TakeSeed`'s error. Do not call mutating session methods
+  (`Cancel`, `Fail`, `Complete`, `ConfirmOffer`, `SubmitCode`,
+  `Approve`) from any synchronous hook; `TakeSeed` and `Snapshot` are
+  safe in `OnGranted`.
 - **Deadlines (`Timeouts`):** default 2 minutes per interactive step and
   10 minutes maximum session lifetime. `Snapshot().ExpiresAt` advances
   on every non-terminal state transition, capped at the overall session
@@ -200,6 +210,9 @@ approval-prompt text or digits.
   any subsequent disconnect, abort, cancellation, malformed `done`, or
   step expiry ends in `HolderStateFailed` with `KeySent == true` and
   `ErrGrantUnconfirmed`, signaling that the seed already left the holder.
+  If the holder cancels or the link drops while `done` is in flight, the
+  joiner can honestly end in `JoinerStateCompleted` while the holder
+  ends in `HolderStateFailed` (`ErrGrantUnconfirmed`, `KeySent == true`).
 - **Seed & key zeroing:** `JoinerSnapshot` never exposes the seed.
   `TakeSeed()` returns a copy once, zeroes the session's buffer
   immediately, refuses expired/terminal sessions, and returns

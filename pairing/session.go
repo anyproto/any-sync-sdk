@@ -1,18 +1,14 @@
 package pairing
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
-	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/util/crypto"
@@ -64,7 +60,7 @@ const (
 	JoinerStateOffered JoinerState = "offered"
 	// JoinerStateGranted indicates the sealed account seed was decrypted and verified.
 	JoinerStateGranted JoinerState = "granted"
-	// JoinerStateCompleted indicates Complete notified the holder and the session ended cleanly.
+	// JoinerStateCompleted indicates Complete wrote the done frame and committed local completion.
 	JoinerStateCompleted JoinerState = "completed"
 	// JoinerStateFailed indicates the session terminated unsuccessfully; Snapshot.Error gives the cause.
 	JoinerStateFailed JoinerState = "failed"
@@ -87,11 +83,12 @@ type JoinerConfig struct {
 	// OnGranted, when non-nil, runs once synchronously on the session goroutine
 	// right after entering JoinerStateGranted, outside the session mutex, and
 	// before reading any later frame or EOF from the peer. Intended for hosts
-	// that auto-claim via TakeSeed. A concurrent Cancel can still fail the
-	// session before TakeSeed runs, so always check TakeSeed's error. Calling
-	// Fail or Cancel inside OnGranted aborts the session without blocking;
-	// Complete, ConfirmOffer, and SubmitCode return ErrInvalidState.
-	OnGranted func()
+	// that auto-claim via TakeSeed. Return a non-nil error to fail and abort
+	// the session with that error. A concurrent Cancel can still fail the
+	// session before TakeSeed runs, so always check TakeSeed's error. Do not
+	// call mutating session methods (Cancel, Fail, Complete, ConfirmOffer,
+	// SubmitCode) from OnGranted; TakeSeed and Snapshot are safe.
+	OnGranted func() error
 	// CheckOffer, when non-nil, runs synchronously during offer validation
 	// after the CPace MAC, account signature, and NetworkId match all succeed.
 	// Return a non-nil error to reject the offer; do not call mutating session
@@ -204,7 +201,6 @@ type JoinerSession struct {
 	notifier *changeNotifier
 
 	cancelOnce sync.Once
-	hookGID    atomic.Int64
 
 	mu          sync.Mutex
 	state       JoinerState
@@ -243,7 +239,7 @@ func (s *JoinerSession) SubmitCode(code string) error {
 	if err := ValidateCode(code); err != nil {
 		return err
 	}
-	if s.getState() != JoinerStateAwaitingCode || s.inSyncHook() {
+	if s.getState() != JoinerStateAwaitingCode {
 		return ErrInvalidState
 	}
 	return s.sendCmd(joinerCmdSubmitCode, code)
@@ -251,7 +247,7 @@ func (s *JoinerSession) SubmitCode(code string) error {
 
 // ConfirmOffer confirms the holder's offered account and requests the seed.
 func (s *JoinerSession) ConfirmOffer() error {
-	if s.getState() != JoinerStateOffered || s.inSyncHook() {
+	if s.getState() != JoinerStateOffered {
 		return ErrInvalidState
 	}
 	return s.sendCmd(joinerCmdConfirmOffer, "")
@@ -287,9 +283,6 @@ func (s *JoinerSession) Complete(peerId string) error {
 	if err := ValidatePlainText(peerId, MaxPeerIDRunes); err != nil {
 		return fmt.Errorf("%w: peerId: %v", ErrProtocolError, err)
 	}
-	if s.inSyncHook() {
-		return ErrInvalidState
-	}
 	return s.sendCmd(joinerCmdComplete, peerId)
 }
 
@@ -302,15 +295,13 @@ func (s *JoinerSession) Fail(err error) error {
 		err = ErrRejected
 	}
 	if !s.finishFailed(err) {
-		if !s.inSyncHook() && s.isCompleting() {
+		if s.isCompleting() {
 			<-s.doneCh
 		}
 		return ErrInvalidState
 	}
 	s.cancelOnce.Do(func() { close(s.cancelCh) })
-	if !s.inSyncHook() {
-		<-s.doneCh
-	}
+	<-s.doneCh
 	return nil
 }
 
@@ -320,20 +311,7 @@ func (s *JoinerSession) Fail(err error) error {
 func (s *JoinerSession) Cancel() {
 	s.finishFailed(ErrRejected)
 	s.cancelOnce.Do(func() { close(s.cancelCh) })
-	if !s.inSyncHook() {
-		<-s.doneCh
-	}
-}
-
-func (s *JoinerSession) inSyncHook() bool {
-	gid := s.hookGID.Load()
-	return gid != 0 && gid == currentGoroutineID()
-}
-
-func (s *JoinerSession) withSyncHook(fn func()) {
-	s.hookGID.Store(currentGoroutineID())
-	defer s.hookGID.Store(0)
-	fn()
+	<-s.doneCh
 }
 
 func (s *JoinerSession) isCompleting() bool {
@@ -354,9 +332,6 @@ func (s *JoinerSession) sendCmd(kind joinerCmdKind, value string) error {
 
 func (s *JoinerSession) runDisplay(db *displayerBind) {
 	defer func() {
-		if !s.getState().Terminal() {
-			s.finishFailed(ErrExpired)
-		}
 		s.closeNotifier()
 		close(s.doneCh)
 	}()
@@ -395,9 +370,6 @@ func (s *JoinerSession) runConnected(tr pairTransport, p payload, scannerID [32]
 
 func (s *JoinerSession) runConnectedWithDialer(tr pairTransport, p payload, scannerID [32]byte, dialer *scannerDialer) {
 	defer func() {
-		if !s.getState().Terminal() {
-			s.finishFailed(ErrExpired)
-		}
 		s.closeNotifier()
 		close(s.doneCh)
 	}()
@@ -481,22 +453,28 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 		return true
 	}
 
-	startReader(tr)
-	for {
-		if err := st.tr.writeFrame(helloBody); err != nil {
-			if dialer != nil && st.tr.isTransientRefusal(err) {
-				if redial() {
-					continue
+	writeHello := func() bool {
+		for {
+			if err := st.tr.writeFrame(helloBody); err != nil {
+				if dialer != nil && st.tr.isTransientRefusal(err) {
+					if redial() {
+						continue
+					}
+					return false
 				}
-				return
+				mapped := drainAbortOr(framesCh, st.tr.peerCloseError(err))
+				s.finishFailed(mapped)
+				clearSecrets()
+				st.tr.abortNow()
+				return false
 			}
-			mapped := drainAbortOr(framesCh, st.tr.peerCloseError(err))
-			s.finishFailed(mapped)
-			clearSecrets()
-			st.tr.abortNow()
-			return
+			return true
 		}
-		break
+	}
+
+	startReader(tr)
+	if !writeHello() {
+		return
 	}
 	s.advanceState(JoinerStateConnected)
 
@@ -516,24 +494,8 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 				return
 			}
 			if ev.err != nil && !st.receivedFrame && dialer != nil && st.tr.isTransientRefusal(ev.err) {
-				if !redial() {
+				if !redial() || !writeHello() {
 					return
-				}
-				for {
-					if err := st.tr.writeFrame(helloBody); err != nil {
-						if st.tr.isTransientRefusal(err) {
-							if redial() {
-								continue
-							}
-							return
-						}
-						mapped := drainAbortOr(framesCh, st.tr.peerCloseError(err))
-						s.finishFailed(mapped)
-						clearSecrets()
-						st.tr.abortNow()
-						return
-					}
-					break
 				}
 				continue
 			}
@@ -663,16 +625,8 @@ func (s *JoinerSession) handleAwaitingCodeFrame(st *joinerLoopState, msgType str
 		return true
 	}
 	if s.cfg.CheckOffer != nil {
-		var checkErr error
-		s.withSyncHook(func() { checkErr = s.cfg.CheckOffer(offer) })
-		if checkErr != nil {
-			st.failAbort(abortRejected, checkErr)
-			return true
-		}
-		if s.getState().Terminal() {
-			st.clearSecrets()
-			st.stopRead()
-			sendAbortAndClose(st.tr, abortRejected, st.readerDone)
+		if err := s.cfg.CheckOffer(offer); err != nil {
+			st.failAbort(abortRejected, err)
 			return true
 		}
 	}
@@ -713,11 +667,8 @@ func (s *JoinerSession) handleOfferedFrame(st *joinerLoopState, msgType string, 
 	}
 	st.keys.zero()
 	if s.cfg.OnGranted != nil {
-		s.withSyncHook(s.cfg.OnGranted)
-		if s.getState().Terminal() {
-			st.clearSecrets()
-			st.stopRead()
-			sendAbortAndClose(st.tr, abortRejected, st.readerDone)
+		if err := s.cfg.OnGranted(); err != nil {
+			st.failAbort(abortRejected, err)
 			return true
 		}
 	}
@@ -901,7 +852,7 @@ func (s *JoinerSession) beginComplete() (reason abortReason, fatal bool, err err
 	}
 	if !time.Now().Before(s.expiresAt) {
 		s.finishFailedLocked(ErrExpired)
-		return abortExpired, true, ErrExpired
+		return abortExpired, true, ErrInvalidState
 	}
 	if s.state != JoinerStateGranted {
 		return "", false, ErrInvalidState
@@ -1074,7 +1025,6 @@ type HolderSession struct {
 	notifier  *changeNotifier
 
 	cancelOnce sync.Once
-	hookGID    atomic.Int64
 
 	mu         sync.Mutex
 	state      HolderState
@@ -1112,7 +1062,7 @@ func (s *HolderSession) Snapshot() HolderSnapshot {
 // Approve approves the connected joiner, draws a 6-digit verification code,
 // starts CPace, and returns the code to display to the user.
 func (s *HolderSession) Approve() (string, error) {
-	if s.inSyncHook() {
+	if s.getState() != HolderStateAwaitingApproval {
 		return "", ErrInvalidState
 	}
 	reply := make(chan holderApproveReply, 1)
@@ -1132,27 +1082,11 @@ func (s *HolderSession) Approve() (string, error) {
 func (s *HolderSession) Cancel() {
 	s.finishFailed(ErrRejected)
 	s.cancelOnce.Do(func() { close(s.cancelCh) })
-	if !s.inSyncHook() {
-		<-s.doneCh
-	}
-}
-
-func (s *HolderSession) inSyncHook() bool {
-	gid := s.hookGID.Load()
-	return gid != 0 && gid == currentGoroutineID()
-}
-
-func (s *HolderSession) withSyncHook(fn func()) {
-	s.hookGID.Store(currentGoroutineID())
-	defer s.hookGID.Store(0)
-	fn()
+	<-s.doneCh
 }
 
 func (s *HolderSession) runDisplay(db *displayerBind) {
 	defer func() {
-		if !s.getState().Terminal() {
-			s.finishFailed(ErrExpired)
-		}
 		s.closeNotifier()
 		close(s.doneCh)
 	}()
@@ -1191,9 +1125,6 @@ func (s *HolderSession) runConnected(tr pairTransport, p payload, scannerID [32]
 
 func (s *HolderSession) runConnectedWithDialer(tr pairTransport, p payload, scannerID [32]byte, dialer *scannerDialer) {
 	defer func() {
-		if !s.getState().Terminal() {
-			s.finishFailed(ErrExpired)
-		}
 		s.closeNotifier()
 		close(s.doneCh)
 	}()
@@ -1394,7 +1325,7 @@ func (s *HolderSession) handleAwaitingCodeFrame(st *holderLoopState, msgType str
 	if !hmac.Equal(msg.Tj, wantTj[:]) {
 		derived.zero()
 		if s.cfg.OnWrongCode != nil {
-			s.withSyncHook(s.cfg.OnWrongCode)
+			s.cfg.OnWrongCode()
 		}
 		st.failAbort(abortWrongCode, ErrWrongCode)
 		return true
@@ -1959,13 +1890,4 @@ func copyDisplayPayload(db *displayerBind) payload {
 		version:       db.payload.version,
 		displayerRole: db.payload.displayerRole,
 	}
-}
-
-func currentGoroutineID() int64 {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
-	rest := bytes.TrimPrefix(buf[:n], []byte("goroutine "))
-	idBytes, _, _ := bytes.Cut(rest, []byte{' '})
-	id, _ := strconv.ParseInt(string(idBytes), 10, 64)
-	return id
 }

@@ -68,6 +68,22 @@ func (t *pipeTransport) isTransientRefusal(_ error) bool {
 	return false
 }
 
+type hookPipeTransport struct {
+	*pipeTransport
+	onWrite func(typ string) error
+}
+
+func (t *hookPipeTransport) writeFrame(body []byte) error {
+	if t.onWrite != nil {
+		if typ, err := parseEnvelope(body); err == nil {
+			if herr := t.onWrite(typ); herr != nil {
+				return herr
+			}
+		}
+	}
+	return t.pipeTransport.writeFrame(body)
+}
+
 type pipeFixture struct {
 	jConn     net.Conn
 	hConn     net.Conn

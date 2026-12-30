@@ -83,16 +83,19 @@ type JoinerConfig struct {
 	// OnGranted, when non-nil, runs once synchronously on the session goroutine
 	// right after entering JoinerStateGranted, outside the session mutex, and
 	// before reading any later frame or EOF from the peer. Intended for hosts
-	// that auto-claim via TakeSeed. Return a non-nil error to fail and abort
-	// the session with that error. A concurrent Cancel can still fail the
-	// session before TakeSeed runs, so always check TakeSeed's error. Do not
-	// call mutating session methods (Cancel, Fail, Complete, ConfirmOffer,
-	// SubmitCode) from OnGranted; TakeSeed and Snapshot are safe.
+	// that auto-claim via TakeSeed. Return a non-nil error to zero any
+	// unconsumed seed, fail, and abort the session with that error. A
+	// concurrent Cancel can still fail the session before TakeSeed runs, so
+	// always check TakeSeed's error. Never call mutating session methods
+	// (Cancel, Fail, Complete, ConfirmOffer, SubmitCode) from OnGranted: doing
+	// so permanently deadlocks the session goroutine and causes every later
+	// Cancel call to hang as well. TakeSeed and Snapshot are safe.
 	OnGranted func() error
 	// CheckOffer, when non-nil, runs synchronously during offer validation
 	// after the CPace MAC, account signature, and NetworkId match all succeed.
-	// Return a non-nil error to reject the offer; do not call mutating session
-	// methods from CheckOffer.
+	// Return a non-nil error to reject the offer. Never call mutating session
+	// methods from CheckOffer: doing so permanently deadlocks the session
+	// goroutine and any subsequent Cancel call.
 	CheckOffer func(Offer) error
 	// RelayURLs lists the configured pairing relay URLs. Required in both
 	// display mode (sequential failover) and scan mode (strict allowlist).
@@ -306,8 +309,9 @@ func (s *JoinerSession) Fail(err error) error {
 }
 
 // Cancel aborts the session, immediately marks it failed (unless completion is
-// already committed) and zeroes any unconsumed seed, notifies the peer when
-// connected, and shuts down the transport.
+// already committed) and zeroes any unconsumed seed, then waits for bounded
+// peer notification and transport/endpoint teardown (up to a few seconds when
+// the peer or relay is unresponsive).
 func (s *JoinerSession) Cancel() {
 	s.finishFailed(ErrRejected)
 	s.cancelOnce.Do(func() { close(s.cancelCh) })
@@ -478,6 +482,17 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 	}
 	s.advanceState(JoinerStateConnected)
 
+	admitted := dialer == nil
+	var (
+		admTimer    *time.Timer
+		admissionCh <-chan time.Time
+	)
+	if !admitted {
+		admTimer = time.NewTimer(admissionAckTimeout)
+		defer admTimer.Stop()
+		admissionCh = admTimer.C
+	}
+
 	stepTimer := time.NewTimer(time.Until(s.getExpiresAt()))
 	defer stepTimer.Stop()
 
@@ -497,6 +512,21 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 				if !redial() || !writeHello() {
 					return
 				}
+				if admTimer != nil {
+					resetTimer(admTimer, admissionAckTimeout)
+				}
+				continue
+			}
+			if ev.err == nil && !admitted {
+				st.receivedFrame = true
+				dialer.zero()
+				dialer = nil
+				if s.handleAdmissionFrame(&st, ev.frame) {
+					return
+				}
+				admitted = true
+				admTimer.Stop()
+				admissionCh = nil
 				continue
 			}
 			if ev.err == nil && !st.receivedFrame {
@@ -507,6 +537,19 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 			if s.handleFrame(&st, ev) {
 				return
 			}
+
+		case <-admissionCh:
+			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
+				failAbort(reason, stopErr)
+				return
+			}
+			s.finishFailed(st.tr.peerCloseError(nil))
+			clearSecrets()
+			if stopRead != nil {
+				stopRead()
+			}
+			st.tr.abortNow()
+			return
 
 		case cmd := <-s.cmdCh:
 			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
@@ -527,6 +570,25 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 			return
 		}
 	}
+}
+
+func (s *JoinerSession) handleAdmissionFrame(st *joinerLoopState, frame []byte) (done bool) {
+	msgType, err := parseEnvelope(frame)
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	if msgType == "abort" {
+		s.finishFailed(parseAbortError(frame))
+		st.clearSecrets()
+		st.tr.closeAsReceiver("abort")
+		return true
+	}
+	if msgType != "ready" {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	return false
 }
 
 func (s *JoinerSession) handleFrame(st *joinerLoopState, ev readEvent) (done bool) {
@@ -944,8 +1006,10 @@ type HolderConfig struct {
 	// SignKey is the running account's Ed25519 private signing key. Required.
 	SignKey crypto.PrivKey
 	// OnWrongCode, when non-nil, runs synchronously when the joiner submits a
-	// wrong verification code, right before the session burns. Keep it fast
-	// and do not call mutating session methods from it.
+	// wrong verification code, right before the session burns. Keep it fast.
+	// Never call mutating session methods (Cancel, Approve) from OnWrongCode:
+	// doing so permanently deadlocks the session goroutine and any subsequent
+	// Cancel call.
 	OnWrongCode func()
 	// OnChange, when non-nil, runs asynchronously on a serialized callback
 	// goroutine whenever state changes. Signals are coalesced (always inspect
@@ -1076,8 +1140,9 @@ func (s *HolderSession) Approve() (string, error) {
 }
 
 // Cancel aborts the session, immediately marks it failed and clears any
-// displayed code or token, notifies the peer when connected, and shuts down
-// the transport. If the grant was already transmitted, the session ends in
+// displayed code or token, then waits for bounded peer notification and
+// transport/endpoint teardown (up to a few seconds when the peer or relay is
+// unresponsive). If the grant was already transmitted, the session ends in
 // HolderStateFailed with KeySent true and ErrGrantUnconfirmed.
 func (s *HolderSession) Cancel() {
 	s.finishFailed(ErrRejected)
@@ -1175,6 +1240,17 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 		sendAbortAndClose(st.tr, reason, st.readerDone)
 	}
 
+	admitted := dialer == nil
+	var (
+		admTimer    *time.Timer
+		admissionCh <-chan time.Time
+	)
+	if !admitted {
+		admTimer = time.NewTimer(admissionAckTimeout)
+		defer admTimer.Stop()
+		admissionCh = admTimer.C
+	}
+
 	stepTimer := time.NewTimer(time.Until(s.getExpiresAt()))
 	defer stepTimer.Stop()
 
@@ -1207,6 +1283,21 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 					return
 				}
 				startReader(nextTr)
+				if admTimer != nil {
+					resetTimer(admTimer, admissionAckTimeout)
+				}
+				continue
+			}
+			if ev.err == nil && !admitted {
+				st.receivedFrame = true
+				dialer.zero()
+				dialer = nil
+				if s.handleAdmissionFrame(&st, ev.frame) {
+					return
+				}
+				admitted = true
+				admTimer.Stop()
+				admissionCh = nil
 				continue
 			}
 			if ev.err == nil && !st.receivedFrame {
@@ -1217,6 +1308,19 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 			if s.handleFrame(&st, ev) {
 				return
 			}
+
+		case <-admissionCh:
+			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
+				failAbort(reason, stopErr)
+				return
+			}
+			s.finishFailed(st.tr.peerCloseError(nil))
+			clearSecrets()
+			if stopRead != nil {
+				stopRead()
+			}
+			st.tr.abortNow()
+			return
 
 		case cmd := <-s.approveCh:
 			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
@@ -1237,6 +1341,25 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 			return
 		}
 	}
+}
+
+func (s *HolderSession) handleAdmissionFrame(st *holderLoopState, frame []byte) (done bool) {
+	msgType, err := parseEnvelope(frame)
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	if msgType == "abort" {
+		s.finishFailed(parseAbortError(frame))
+		st.clearSecrets()
+		st.tr.closeAsReceiver("abort")
+		return true
+	}
+	if msgType != "ready" {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	return false
 }
 
 func (s *HolderSession) handleFrame(st *holderLoopState, ev readEvent) (done bool) {
@@ -1373,7 +1496,18 @@ func (s *HolderSession) handleAwaitingAcceptFrame(st *holderLoopState, msgType s
 		st.failAbort(abortProtocolError, ErrProtocolError)
 		return true
 	}
+	sealed, err := s.sealAccountSeed(st.keys.grantKey, st.offerInput)
+	st.keys.zero()
+	if err != nil {
+		if errors.Is(err, ErrProtocolError) {
+			st.failAbort(abortProtocolError, ErrProtocolError)
+		} else {
+			st.failAbort(abortRejected, ErrRejected)
+		}
+		return true
+	}
 	if grantErr := s.tryMarkGranted(); grantErr != nil {
+		clear(sealed)
 		if errors.Is(grantErr, ErrExpired) {
 			st.failAbort(abortExpired, ErrExpired)
 		} else {
@@ -1381,14 +1515,9 @@ func (s *HolderSession) handleAwaitingAcceptFrame(st *holderLoopState, msgType s
 		}
 		return true
 	}
-	sealed, err := s.sealAccountSeed(st.keys.grantKey, st.offerInput)
-	st.keys.zero()
-	if err != nil {
-		st.failAbort(abortProtocolError, ErrProtocolError)
-		return true
-	}
 	body, err := json.Marshal(grantMsg{Type: "grant", SealedSeed: sealed})
 	if err != nil {
+		clear(sealed)
 		st.failAbort(abortProtocolError, ErrProtocolError)
 		return true
 	}
@@ -1500,7 +1629,7 @@ func (s *HolderSession) tryAdvanceToAwaitingCode(code string) (reason abortReaso
 	now := time.Now()
 	if !now.Before(s.expiresAt) {
 		s.finishFailedLocked(ErrExpired)
-		return abortExpired, ErrExpired
+		return abortExpired, ErrInvalidState
 	}
 	s.state = HolderStateAwaitingCode
 	s.code = code
@@ -1829,14 +1958,26 @@ func checkSessionStopped(cancelCh <-chan struct{}, terminal bool, stepTimer *tim
 func drainAbortOr(framesCh <-chan readEvent, fallback error) error {
 	timer := time.NewTimer(100 * time.Millisecond)
 	defer timer.Stop()
-	select {
-	case ev := <-framesCh:
-		if ev.err == nil {
-			if t, err := parseEnvelope(ev.frame); err == nil && t == "abort" {
+	for range 2 {
+		select {
+		case ev := <-framesCh:
+			if ev.err != nil {
+				return fallback
+			}
+			t, err := parseEnvelope(ev.frame)
+			if err != nil {
+				return fallback
+			}
+			if t == "ready" {
+				continue
+			}
+			if t == "abort" {
 				return parseAbortError(ev.frame)
 			}
+			return fallback
+		case <-timer.C:
+			return fallback
 		}
-	case <-timer.C:
 	}
 	return fallback
 }

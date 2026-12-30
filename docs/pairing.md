@@ -71,21 +71,24 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   - An invalid or timed-out `init` closes only that connection without
     claiming the session slot. The 8-slot cap bounds resource use rather
     than preventing starvation: a determined attacker that knows the
-    displayer endpoint id can still generate fresh identities to occupy
-    the pre-`init` slots while a token is displayed. Connections
-    arriving above the cap are refused immediately (`in.Refuse()`), and
-    scanners retry transient cap refusals — both during `Start*` and if
-    a refusal arrives right after the initial `init` write before any
-    peer frame — within a 6s budget before returning `ErrBusy`; if the
-    displayer vanishes without answering during redial, the scanner
-    returns `ErrPeerDisconnected` rather than `ErrBusy`. Once the first
-    valid scanner claims the slot, idle pre-`init` connections are
-    dismissed immediately, remaining pre-claim handshakes are bounded to
-    1s, concurrent valid scanners that lose the slot race receive
+    displayer endpoint id can occupy all 8 pre-`init` slots while a
+    token is displayed (even by reusing a single identity across
+    concurrent connections). Connections arriving above the cap are
+    refused immediately (`in.Refuse()`), and scanners retry transient
+    cap refusals — both during `Start*` and if a refusal arrives right
+    after the initial `init` write before any peer frame — within a 6s
+    budget before returning `ErrBusy`; if the displayer vanishes without
+    answering during redial, the scanner returns `ErrPeerDisconnected`
+    rather than `ErrBusy`. Once the first valid scanner claims the slot,
+    the displayer sends `ready` (`{"type":"ready"}`) before handing the
+    stream to the session, dismisses idle pre-`init` connections
+    immediately, and cuts remaining pre-claim handshakes after 1s;
+    concurrent valid scanners that lose the slot race receive
     `abort{"reason":"busy"}` or `"busy"`, and post-claim dials that
     complete within the 1s handshake window are closed with `"busy"`
-    (`ErrBusy`); later dials after the listener ALPN is cleared or the
-    endpoint shuts down fail with `ErrPeerDisconnected`.
+    (`ErrBusy`). Scanners await `ready` within a 2s admission bound so
+    a dial racing displayer shutdown never idles out on the 30s QUIC
+    idle timeout (`ErrPeerDisconnected`).
 - **Graceful close:** terminal state and secret zeroing are published
   before sending wire aborts. On terminal frames (`done` / `abort`), the
   sender writes the frame, half-closes the stream, and waits up to 2s
@@ -97,10 +100,15 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   peers and in-flight handshakes completing within the 1s shutdown
   handshake cap receive `"rejected"` or `"expired"` (`ErrRejected` /
   `ErrExpired`); the accept loop stops, already-queued incoming
-  connections are drained and closed with that reason, the listener ALPN
-  is cleared so late dials fail TLS ALPN negotiation
-  (`ErrPeerDisconnected`), and queued close frames flush before endpoint
-  shutdown.
+  connections are drained within a bounded 20ms window (refusing excess
+  flood traffic above the 8-slot cap), the listener ALPN is cleared so
+  dials arriving during the remaining ~50ms–1s drain/flush window fail
+  TLS ALPN negotiation immediately (`ErrPeerDisconnected`), and queued
+  close frames flush before endpoint shutdown (dials arriving after the
+  endpoint has shut down time out after ~5s with `ErrPeerDisconnected`).
+  `Cancel()` marks the session failed and zeroes secrets immediately,
+  then waits for bounded peer notification and transport/endpoint
+  teardown (up to ~2–4s when a peer or relay is unresponsive).
 
 ## CPace PAKE & Wire Flow
 
@@ -191,15 +199,17 @@ approval-prompt text or digits.
   (`func() error`) runs once synchronously on the session loop right
   after entering `JoinerStateGranted` (outside the session mutex,
   before reading any later frame or EOF); return a non-nil error to
-  fail and abort the session with that error. `CheckOffer` and
-  `OnWrongCode` also run synchronously on the session loop. Keep
-  synchronous hooks fast (step expiry and external `Cancel` wait until
-  they return); a concurrent external `Cancel` may still transition the
-  session to `failed` before `OnGranted` calls `TakeSeed`, so always
-  check `TakeSeed`'s error. Do not call mutating session methods
-  (`Cancel`, `Fail`, `Complete`, `ConfirmOffer`, `SubmitCode`,
-  `Approve`) from any synchronous hook; `TakeSeed` and `Snapshot` are
-  safe in `OnGranted`.
+  zero any unconsumed seed immediately, fail, and abort the session with
+  that error. `CheckOffer` and `OnWrongCode` also run synchronously on
+  the session loop. Keep synchronous hooks fast (step expiry and
+  external `Cancel` wait until they return); a concurrent external
+  `Cancel` may still transition the session to `failed` before
+  `OnGranted` calls `TakeSeed`, so always check `TakeSeed`'s error.
+  Never call mutating session methods (`Cancel`, `Fail`, `Complete`,
+  `ConfirmOffer`, `SubmitCode`, `Approve`) from any synchronous hook:
+  doing so permanently deadlocks the session goroutine and causes every
+  subsequent `Cancel()` call to hang forever. `TakeSeed` and `Snapshot`
+  are safe in `OnGranted`.
 - **Deadlines (`Timeouts`):** default 2 minutes per interactive step and
   10 minutes maximum session lifetime. `Snapshot().ExpiresAt` advances
   on every non-terminal state transition, capped at the overall session

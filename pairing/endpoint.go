@@ -23,6 +23,7 @@ const (
 	maxPreInitFrame     = 256
 	maxFrame            = 4096
 	maxPreProofInFlight = 8
+	maxDrainIncoming    = 32
 )
 
 // Package-level transport timings default to the production wire limits and
@@ -34,6 +35,9 @@ var (
 	receiverCloseFlush   = 50 * time.Millisecond
 	frameWriteTimeout    = 2 * time.Second
 	shutdownHandshakeCap = 1 * time.Second
+	claimedShutdownCap   = 150 * time.Millisecond
+	drainIncomingBudget  = 20 * time.Millisecond
+	admissionAckTimeout  = 2 * time.Second
 	admissionRetryBudget = 6 * time.Second
 	admissionRetryDelay  = 150 * time.Millisecond
 )
@@ -72,6 +76,10 @@ type wireEnvelope struct {
 type initMsg struct {
 	Type string `json:"type"`
 	MAC  []byte `json:"mac"`
+}
+
+type readyMsg struct {
+	Type string `json:"type"`
 }
 
 type helloMsg struct {
@@ -267,11 +275,18 @@ type displayerBind struct {
 	inFlightWG     sync.WaitGroup
 	shutdownOnce   sync.Once
 
-	closeWhy     atomic.Pointer[abortReason]
-	inFlight     atomic.Int32
-	closing      atomic.Bool
-	slotClaimed  atomic.Bool
-	alpnsCleared atomic.Bool
+	closeWhy    atomic.Pointer[abortReason]
+	inFlight    atomic.Int32
+	closing     atomic.Bool
+	slotClaimed atomic.Bool
+}
+
+func (db *displayerBind) shutdownHandshakeTimeout() time.Duration {
+	capDur := min(preInitTimeout, shutdownHandshakeCap)
+	if db.slotClaimed.Load() {
+		capDur = min(capDur, claimedShutdownCap)
+	}
+	return capDur
 }
 
 func (db *displayerBind) closeReason() string {
@@ -314,16 +329,14 @@ func (db *displayerBind) shutdown(reason abortReason) {
 
 		// Replace the listener with an empty ALPN set so late scanners fail
 		// TLS ALPN negotiation instead of queueing in an unserved listener.
-		if err := db.ep.SetALPNs([]string{}); err == nil {
-			db.alpnsCleared.Store(true)
-		}
+		_ = db.ep.SetALPNs([]string{})
 
 		waitDone := make(chan struct{})
 		go func() {
 			db.inFlightWG.Wait()
 			close(waitDone)
 		}()
-		capTimer := time.NewTimer(min(preInitTimeout, shutdownHandshakeCap))
+		capTimer := time.NewTimer(db.shutdownHandshakeTimeout())
 		select {
 		case <-waitDone:
 			capTimer.Stop()
@@ -345,12 +358,22 @@ func (db *displayerBind) shutdown(reason abortReason) {
 }
 
 func (db *displayerBind) drainQueuedIncoming() {
-	for {
-		drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+	deadline := time.Now().Add(drainIncomingBudget)
+	for range maxDrainIncoming {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), min(2*time.Millisecond, rem))
 		in, err := db.ep.AcceptIncoming(drainCtx)
 		drainCancel()
 		if err != nil {
 			return
+		}
+		if db.inFlight.Add(1) > maxPreProofInFlight {
+			db.inFlight.Add(-1)
+			in.Refuse()
+			continue
 		}
 		db.inFlightWG.Add(1)
 		go db.closeQueuedIncoming(in)
@@ -359,12 +382,13 @@ func (db *displayerBind) drainQueuedIncoming() {
 
 func (db *displayerBind) closeQueuedIncoming(in *iroh.Incoming) {
 	defer db.inFlightWG.Done()
+	defer db.inFlight.Add(-1)
 	accepting, err := in.Accept()
 	if err != nil {
 		in.Refuse()
 		return
 	}
-	hsCtx, cancel := context.WithTimeout(db.hsCtx, min(preInitTimeout, shutdownHandshakeCap))
+	hsCtx, cancel := context.WithTimeout(db.hsCtx, db.shutdownHandshakeTimeout())
 	defer cancel()
 	conn, err := accepting.Connection(hsCtx)
 	if err != nil {
@@ -513,17 +537,26 @@ func (db *displayerBind) handleIncoming(in *iroh.Incoming) {
 		return
 	}
 
-	// Dismiss already-handshaked pre-init connections immediately and bound
-	// remaining pre-claim handshakes so healthy losers still receive 1-RTT
-	// "busy" while stalled strangers clear promptly.
+	// Dismiss already-handshaked pre-init connections immediately and cut
+	// remaining pre-claim handshakes after shutdownHandshakeCap (1s) so
+	// healthy losers still receive 1-RTT "busy" while stalled strangers clear.
 	db.inFlightStop()
 	time.AfterFunc(min(preInitTimeout, shutdownHandshakeCap), db.preClaimHsStop)
 
 	tr := &irohTransport{ep: db.ep, conn: conn, stream: stream, ownsEndpoint: false}
+	if err := tr.writeFrame(marshalReady()); err != nil && db.shutdownCtx.Err() != nil {
+		_ = conn.CloseWithError(0, db.closeReason())
+		return
+	}
 	select {
 	case db.winnerCh <- acceptedPeer{tr: tr, scannerID: scannerID}:
 	case <-db.shutdownCtx.Done():
-		_ = conn.CloseWithError(0, db.closeReason())
+		r := abortReason(db.closeReason())
+		_ = tr.writeFrame(marshalAbort(r))
+		tr.writeMu.Lock()
+		_ = tr.stream.Close()
+		tr.writeMu.Unlock()
+		_ = conn.CloseWithError(0, string(r))
 	}
 }
 
@@ -959,6 +992,11 @@ func readFramed(r io.Reader, maxLen int) ([]byte, error) {
 		return nil, err
 	}
 	return body, nil
+}
+
+func marshalReady() []byte {
+	b, _ := json.Marshal(readyMsg{Type: "ready"})
+	return b
 }
 
 func marshalAbort(reason abortReason) []byte {

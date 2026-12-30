@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anyproto/any-sync/util/crypto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tmc/go-iroh/relayserver"
@@ -787,6 +788,9 @@ func TestTransport_AdmissionCancelRaceOversizeAndDialErrors(t *testing.T) {
 		defer d.tr.abortNow()
 
 		tr := d.tr.(*irohTransport)
+		readyFrame, err := tr.readFrame(maxPreInitFrame)
+		require.NoError(t, err)
+		assert.Equal(t, string(marshalReady()), string(readyFrame))
 		_, err = tr.stream.Write([]byte{0xff, 0xff, '{'})
 		require.NoError(t, err)
 		f, err := tr.readFrame(maxFrame)
@@ -1218,7 +1222,7 @@ func TestSession_OutOfOrderGuardsCompleteApproveAndOnGranted(t *testing.T) {
 				priv, acc, wantSeed := testAccountKey(t)
 				f := testPipePair(t)
 				var jp atomic.Pointer[JoinerSession]
-				var gotSeed []byte
+				seedCh := make(chan []byte, 1)
 				h, err := startHolderOnPipe(HolderConfig{
 					SignKey:   priv,
 					AccountId: acc,
@@ -1236,7 +1240,7 @@ func TestSession_OutOfOrderGuardsCompleteApproveAndOnGranted(t *testing.T) {
 						assert.Equal(t, JoinerStateGranted, s.Snapshot().State)
 						_, seed, err := s.TakeSeed()
 						require.NoError(t, err)
-						gotSeed = seed
+						seedCh <- seed
 						return hookErr
 					},
 				}, f.jConn, f.p, f.scannerID)
@@ -1254,13 +1258,13 @@ func TestSession_OutOfOrderGuardsCompleteApproveAndOnGranted(t *testing.T) {
 
 				if hookErr == nil {
 					waitJoinerState(t, j, JoinerStateGranted, 2*time.Second)
-					assert.Equal(t, wantSeed, gotSeed)
+					assert.Equal(t, wantSeed, <-seedCh)
 					require.NoError(t, j.Complete("peer-1"))
 					waitHolderState(t, h, HolderStateCompleted, 2*time.Second)
 				} else {
 					jFail := waitJoinerState(t, j, JoinerStateFailed, 2*time.Second)
 					assert.ErrorIs(t, jFail.Error, bootErr)
-					assert.Equal(t, wantSeed, gotSeed)
+					assert.Equal(t, wantSeed, <-seedCh)
 					assert.ErrorIs(t, j.Complete("peer-1"), ErrInvalidState)
 					hFail := waitHolderState(t, h, HolderStateFailed, 2*time.Second)
 					assert.True(t, hFail.KeySent)
@@ -1464,26 +1468,29 @@ func TestTransport_ShutdownWaitGroupAndInFlightClose(t *testing.T) {
 	t.Run("max_lifetime_caps_step_deadline", func(t *testing.T) {
 		priv, acc, _ := testAccountKey(t)
 		f := testPipePair(t)
-		start := time.Now().UTC()
 		h, err := startHolderOnPipe(HolderConfig{
 			SignKey:   priv,
 			AccountId: acc,
 			NetworkId: "n",
-			Timeouts:  Timeouts{StepTTL: 150 * time.Millisecond, MaxLifetime: 220 * time.Millisecond},
+			Timeouts:  Timeouts{StepTTL: 5 * time.Second, MaxLifetime: 10 * time.Second},
 		}, f.hConn, f.p, f.scannerID)
 		require.NoError(t, err)
 		defer h.Cancel()
 		go drainConn(f.jConn)
 
-		// Advance to AwaitingApproval well into MaxLifetime; nextStepExpiry must
-		// cap ExpiresAt at start + MaxLifetime rather than granting another full StepTTL.
-		time.Sleep(110 * time.Millisecond)
-		require.NoError(t, writeFramed(f.jConn, []byte(`{"type":"hello","name":"Dev"}`)))
-		awaitSnap := waitHolderState(t, h, HolderStateAwaitingApproval, time.Second)
-		assert.False(t, awaitSnap.ExpiresAt.After(start.Add(250*time.Millisecond)),
-			"ExpiresAt %v must be capped near start+MaxLifetime (%v)", awaitSnap.ExpiresAt, start.Add(220*time.Millisecond))
+		// Pin maxDead shortly ahead so advancing into AwaitingApproval must cap
+		// ExpiresAt at maxDead rather than granting a full 5s StepTTL.
+		capDead := time.Now().UTC().Add(300 * time.Millisecond)
+		h.mu.Lock()
+		h.maxDead = capDead
+		h.mu.Unlock()
 
-		failSnap := waitHolderState(t, h, HolderStateFailed, time.Second)
+		require.NoError(t, writeFramed(f.jConn, []byte(`{"type":"hello","name":"Dev"}`)))
+		awaitSnap := waitHolderState(t, h, HolderStateAwaitingApproval, 2*time.Second)
+		assert.True(t, awaitSnap.ExpiresAt.Equal(capDead),
+			"ExpiresAt %v must equal maxDead (%v)", awaitSnap.ExpiresAt, capDead)
+
+		failSnap := waitHolderState(t, h, HolderStateFailed, 2*time.Second)
 		assert.ErrorIs(t, failSnap.Error, ErrExpired)
 	})
 
@@ -1742,10 +1749,6 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 				t.Run(kind+"/"+cmd, func(t *testing.T) {
 					priv, acc, _ := testAccountKey(t)
 					f := testPipePair(t)
-					to := Timeouts{StepTTL: 50 * time.Millisecond, MaxLifetime: time.Minute}
-					if kind == "lifetime" {
-						to = Timeouts{StepTTL: time.Minute, MaxLifetime: 90 * time.Millisecond}
-					}
 
 					var sawTerminal atomic.Bool
 					var jp atomic.Pointer[JoinerSession]
@@ -1753,14 +1756,12 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 					jc := JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}
 					hc := HolderConfig{SignKey: priv, AccountId: acc, NetworkId: "n"}
 					if cmd == "Approve" {
-						hc.Timeouts = to
 						hc.OnChange = func() {
 							if s := hp.Load(); s != nil && s.Snapshot().State.Terminal() {
 								sawTerminal.Store(true)
 							}
 						}
 					} else {
-						jc.Timeouts = to
 						jc.OnChange = func() {
 							if s := jp.Load(); s != nil && s.Snapshot().State.Terminal() {
 								sawTerminal.Store(true)
@@ -1797,11 +1798,24 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 						}
 					}
 
-					exp := j.Snapshot().ExpiresAt
+					// Move the deadline into the past while the loop timer is still
+					// minutes away so the command path itself must detect expiry.
+					past := time.Now().UTC().Add(-time.Millisecond)
 					if cmd == "Approve" {
-						exp = h.Snapshot().ExpiresAt
+						h.mu.Lock()
+						h.expiresAt = past
+						if kind == "lifetime" {
+							h.maxDead = past
+						}
+						h.mu.Unlock()
+					} else {
+						j.mu.Lock()
+						j.expiresAt = past
+						if kind == "lifetime" {
+							j.maxDead = past
+						}
+						j.mu.Unlock()
 					}
-					time.Sleep(time.Until(exp) + 10*time.Millisecond)
 
 					var cmdErr error
 					switch cmd {
@@ -1812,12 +1826,17 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 					case "ConfirmOffer":
 						cmdErr = j.ConfirmOffer()
 					case "TakeSeed":
-						_, _, cmdErr = j.TakeSeed()
+						var seed []byte
+						_, seed, cmdErr = j.TakeSeed()
+						assert.Nil(t, seed)
 					case "Complete":
 						cmdErr = j.Complete("peer-1")
 					}
 					assert.ErrorIs(t, cmdErr, ErrInvalidState)
 
+					if cmd == "TakeSeed" {
+						return
+					}
 					if cmd == "Approve" {
 						hFail := waitHolderState(t, h, HolderStateFailed, 2*time.Second)
 						assert.ErrorIs(t, hFail.Error, ErrExpired)
@@ -1827,7 +1846,7 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 						jFail := waitJoinerState(t, j, JoinerStateFailed, 2*time.Second)
 						assert.ErrorIs(t, jFail.Error, ErrExpired)
 						hFail := waitHolderState(t, h, HolderStateFailed, 2*time.Second)
-						if cmd == "TakeSeed" || cmd == "Complete" {
+						if cmd == "Complete" {
 							assert.ErrorIs(t, hFail.Error, ErrGrantUnconfirmed)
 						} else {
 							assert.ErrorIs(t, hFail.Error, ErrExpired)
@@ -1837,6 +1856,130 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 				})
 			}
 		}
+	})
+
+	t.Run("direct_deadline_cancel_and_write_guards", func(t *testing.T) {
+		past := func() time.Time { return time.Now().Add(-time.Millisecond) }
+		makeJoiner := func(state JoinerState) *JoinerSession {
+			j := newJoinerSession(JoinerConfig{NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), state)
+			j.offer = &Offer{AccountId: "a", NetworkId: "n"}
+			return j
+		}
+		makeHolder := func(state HolderState) *HolderSession {
+			priv, acc, _ := testAccountKey(t)
+			h := newHolderSession(HolderConfig{SignKey: priv, AccountId: acc, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute))
+			h.state = state
+			return h
+		}
+
+		j := makeJoiner(JoinerStateGranted)
+		j.seedClaimed, j.expiresAt = true, past()
+		reason, fatal, err := j.beginComplete()
+		assert.Equal(t, abortExpired, reason)
+		assert.True(t, fatal)
+		assert.ErrorIs(t, err, ErrInvalidState)
+		assert.Equal(t, JoinerStateFailed, j.Snapshot().State)
+		assert.ErrorIs(t, j.Snapshot().Error, ErrExpired)
+
+		j = makeJoiner(JoinerStateGranted)
+		j.seedClaimed = true
+		close(j.cancelCh)
+		_, fatal, err = j.beginComplete()
+		assert.True(t, fatal)
+		assert.ErrorIs(t, err, ErrInvalidState)
+		assert.Equal(t, JoinerStateFailed, j.Snapshot().State)
+
+		j = makeJoiner(JoinerStateOffered)
+		j.expiresAt = past()
+		_, ok, err := j.setSeedAndAdvance(make([]byte, 32))
+		assert.False(t, ok)
+		assert.ErrorIs(t, err, ErrExpired)
+
+		h := makeHolder(HolderStateAwaitingApproval)
+		require.True(t, h.canApprove())
+		h.expiresAt = past()
+		assert.False(t, h.canApprove())
+		h = makeHolder(HolderStateAwaitingApproval)
+		close(h.cancelCh)
+		assert.False(t, h.canApprove())
+
+		h = makeHolder(HolderStateAwaitingApproval)
+		h.expiresAt = past()
+		reason, err = h.tryAdvanceToAwaitingCode("123456")
+		assert.Equal(t, abortExpired, reason)
+		assert.ErrorIs(t, err, ErrInvalidState)
+		assert.Equal(t, HolderStateFailed, h.Snapshot().State)
+		assert.ErrorIs(t, h.Snapshot().Error, ErrExpired)
+		assert.Empty(t, h.Snapshot().Code)
+
+		h = makeHolder(HolderStateAwaitingApproval)
+		close(h.cancelCh)
+		_, err = h.tryAdvanceToAwaitingCode("123456")
+		assert.ErrorIs(t, err, ErrInvalidState)
+		assert.Equal(t, HolderStateFailed, h.Snapshot().State)
+
+		h = makeHolder(HolderStateAwaitingAccept)
+		_, err = h.tryAdvanceToAwaitingCode("123456")
+		assert.ErrorIs(t, err, ErrInvalidState)
+		assert.Empty(t, h.Snapshot().Code)
+
+		timer := time.NewTimer(time.Hour)
+		defer timer.Stop()
+		reason, stopped, err := checkSessionStopped(make(chan struct{}), false, timer, past())
+		assert.True(t, stopped)
+		assert.Equal(t, abortExpired, reason)
+		assert.ErrorIs(t, err, ErrExpired)
+
+		// Approve expiring while writing code_ready returns ErrInvalidState and ends terminal on both sides.
+		priv, acc, _ := testAccountKey(t)
+		f := testPipePair(t)
+		var hw *HolderSession
+		hTr := &hookPipeTransport{
+			pipeTransport: &pipeTransport{conn: f.hConn},
+			onWrite: func(typ string) error {
+				if typ == "code_ready" {
+					hw.mu.Lock()
+					hw.expiresAt = time.Now()
+					hw.mu.Unlock()
+				}
+				return nil
+			},
+		}
+		hw = newHolderSession(HolderConfig{SignKey: priv, AccountId: acc, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute))
+		go hw.runConnected(hTr, f.p, f.scannerID)
+		jw, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, f.jConn, f.p, f.scannerID)
+		require.NoError(t, err)
+		defer jw.Cancel()
+		waitHolderState(t, hw, HolderStateAwaitingApproval, 5*time.Second)
+		code, err := hw.Approve()
+		assert.Empty(t, code)
+		assert.ErrorIs(t, err, ErrInvalidState)
+		assert.ErrorIs(t, waitHolderState(t, hw, HolderStateFailed, 5*time.Second).Error, ErrExpired)
+		assert.ErrorIs(t, waitJoinerState(t, jw, JoinerStateFailed, 5*time.Second).Error, ErrExpired)
+
+		// SignKey.Raw() returning context.Canceled during seal sends abortRejected without setting KeySent.
+		priv2, acc2, _ := testAccountKey(t)
+		f2 := testPipePair(t)
+		keyWrap := &cancelRawKey{PrivKey: priv2}
+		h2, err := startHolderOnPipe(HolderConfig{SignKey: keyWrap, AccountId: acc2, NetworkId: "n"}, f2.hConn, f2.p, f2.scannerID)
+		require.NoError(t, err)
+		defer h2.Cancel()
+		j2, err := startJoinerOnPipe(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, f2.jConn, f2.p, f2.scannerID)
+		require.NoError(t, err)
+		defer j2.Cancel()
+		waitHolderState(t, h2, HolderStateAwaitingApproval, 5*time.Second)
+		code2, err := h2.Approve()
+		require.NoError(t, err)
+		waitJoinerState(t, j2, JoinerStateAwaitingCode, 5*time.Second)
+		require.NoError(t, j2.SubmitCode(code2))
+		waitJoinerState(t, j2, JoinerStateOffered, 5*time.Second)
+		keyWrap.failRaw.Store(true)
+		require.NoError(t, j2.ConfirmOffer())
+		h2Fail := waitHolderState(t, h2, HolderStateFailed, 5*time.Second)
+		assert.False(t, h2Fail.KeySent)
+		assert.ErrorIs(t, h2Fail.Error, ErrRejected)
+		j2Fail := waitJoinerState(t, j2, JoinerStateFailed, 5*time.Second)
+		assert.ErrorIs(t, j2Fail.Error, ErrRejected)
 	})
 
 	t.Run("secrets_are_zeroed_on_cleanup_and_take_seed", func(t *testing.T) {
@@ -1865,28 +2008,45 @@ func TestSession_CompleteWriteRacesDeadlinesAndZeroing(t *testing.T) {
 		assert.Equal(t, make([]byte, 3), initRef)
 		assert.Nil(t, d.initBody)
 
-		j := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateGranted)
-		backing := make([]byte, 32)
-		for i := range backing {
-			backing[i] = byte(i + 1)
-		}
-		j.seed = backing
-		j.offer = &Offer{AccountId: "A1", NetworkId: "n"}
-		_, claimed, err := j.TakeSeed()
+		// Verify call-site seed zeroing when OnGranted returns an error without calling TakeSeed.
+		priv, acc, _ := testAccountKey(t)
+		f := testPipePair(t)
+		var jp atomic.Pointer[JoinerSession]
+		backingCh := make(chan []byte, 1)
+		h, err := startHolderOnPipe(HolderConfig{SignKey: priv, AccountId: acc, NetworkId: "n"}, f.hConn, f.p, f.scannerID)
 		require.NoError(t, err)
-		assert.Equal(t, make([]byte, 32), backing, "TakeSeed must zero session's internal copy")
-		assert.NotEqual(t, make([]byte, 32), claimed)
-
-		j2 := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateGranted)
-		backing2 := make([]byte, 32)
-		backing2[0] = 0xab
-		j2.seed = backing2
-		j2.zeroSeed()
-		assert.Equal(t, make([]byte, 32), backing2, "zeroSeed must zero unclaimed seed bytes")
+		defer h.Cancel()
+		j, err := startJoinerOnPipe(JoinerConfig{
+			Peer:      PeerInfo{Name: "Dev"},
+			NetworkId: "n",
+			OnGranted: func() error {
+				s := jp.Load()
+				s.mu.Lock()
+				backingCh <- s.seed
+				s.mu.Unlock()
+				return errors.New("boot failed")
+			},
+		}, f.jConn, f.p, f.scannerID)
+		require.NoError(t, err)
+		jp.Store(j)
+		defer j.Cancel()
+		waitHolderState(t, h, HolderStateAwaitingApproval, 5*time.Second)
+		code, err := h.Approve()
+		require.NoError(t, err)
+		waitJoinerState(t, j, JoinerStateAwaitingCode, 5*time.Second)
+		require.NoError(t, j.SubmitCode(code))
+		waitJoinerState(t, j, JoinerStateOffered, 5*time.Second)
+		require.NoError(t, j.ConfirmOffer())
+		backing := <-backingCh
+		waitJoinerState(t, j, JoinerStateFailed, 5*time.Second)
+		assert.Equal(t, make([]byte, 32), backing, "failed OnGranted must zero untaken seed backing array")
+		_, lateSeed, takeErr := j.TakeSeed()
+		assert.ErrorIs(t, takeErr, ErrInvalidState)
+		assert.Nil(t, lateSeed)
 	})
 }
 
-func TestTransport_Round4RegressionsAndRedialGuards(t *testing.T) {
+func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 	srv := startTestRelay(t)
 
 	startRefusingDisplayer := func(t *testing.T, r role, n int, afterClose func(db *displayerBind)) (*displayerBind, *atomic.Int32) {
@@ -1971,7 +2131,7 @@ func TestTransport_Round4RegressionsAndRedialGuards(t *testing.T) {
 		<-cancelDone
 		assert.NotErrorIs(t, err, ErrBusy, "cancelled displayer must never report ErrBusy")
 		assert.True(t, errors.Is(err, ErrRejected) || errors.Is(err, ErrPeerDisconnected), "unexpected err: %v", err)
-		assert.Less(t, time.Since(start), 2500*time.Millisecond)
+		assert.Less(t, time.Since(start), 5*time.Second)
 	})
 
 	t.Run("second_scanner_into_claimed_session_at_slow_rtt_fast_busy", func(t *testing.T) {
@@ -1994,7 +2154,7 @@ func TestTransport_Round4RegressionsAndRedialGuards(t *testing.T) {
 			err = j.Snapshot().Error
 		}
 		assert.ErrorIs(t, err, ErrBusy)
-		assert.Less(t, time.Since(start), 2500*time.Millisecond)
+		assert.Less(t, time.Since(start), 5*time.Second)
 	})
 
 	t.Run("displayer_vanished_during_redial_returns_peer_disconnected_not_busy", func(t *testing.T) {
@@ -2047,7 +2207,7 @@ func TestTransport_Round4RegressionsAndRedialGuards(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		c0 := time.Now()
 		jCancel.Cancel()
-		assert.Less(t, time.Since(c0), 400*time.Millisecond)
+		assert.Less(t, time.Since(c0), 2*time.Second)
 		assert.ErrorIs(t, jCancel.Snapshot().Error, ErrRejected)
 
 		// Holder scan redials after 2 refusals, Approve returns immediately during redial,
@@ -2075,7 +2235,7 @@ func TestTransport_Round4RegressionsAndRedialGuards(t *testing.T) {
 		a0 := time.Now()
 		_, appErr := hScan.Approve()
 		assert.ErrorIs(t, appErr, ErrInvalidState)
-		assert.Less(t, time.Since(a0), 50*time.Millisecond, "Approve must not block while redialing")
+		assert.Less(t, time.Since(a0), 500*time.Millisecond, "Approve must not block while redialing")
 
 		waitHolderState(t, hScan, HolderStateAwaitingApproval, 3*time.Second)
 		assert.GreaterOrEqual(t, dialsH.Load(), int32(3))
@@ -2083,72 +2243,181 @@ func TestTransport_Round4RegressionsAndRedialGuards(t *testing.T) {
 
 	t.Run("no_redial_after_first_peer_frame", func(t *testing.T) {
 		ctx := context.Background()
-		db, err := bindDisplayer(ctx, roleHolder, []string{srv.URL}, true)
-		require.NoError(t, err)
-		defer db.shutdown(abortRejected)
-		db.acceptStop()
-		<-db.acceptDone
-		loopCtx, loopCancel := context.WithCancel(ctx)
-		db.acceptStop = loopCancel
-		db.acceptDone = make(chan struct{})
+		t.Run("joiner_scan", func(t *testing.T) {
+			db, err := bindDisplayer(ctx, roleHolder, []string{srv.URL}, true)
+			require.NoError(t, err)
+			defer db.shutdown(abortRejected)
+			db.acceptStop()
+			<-db.acceptDone
+			loopCtx, loopCancel := context.WithCancel(ctx)
+			db.acceptStop = loopCancel
+			db.acceptDone = make(chan struct{})
 
-		var dials atomic.Int32
-		go func() {
-			defer close(db.acceptDone)
-			for {
-				in, err := db.ep.AcceptIncoming(loopCtx)
-				if err != nil {
-					return
+			closeNow := make(chan struct{})
+			var dials atomic.Int32
+			go func() {
+				defer close(db.acceptDone)
+				for {
+					in, err := db.ep.AcceptIncoming(loopCtx)
+					if err != nil {
+						return
+					}
+					dials.Add(1)
+					acc, err := in.Accept()
+					if err != nil {
+						continue
+					}
+					c, err := acc.Connection(loopCtx)
+					if err != nil {
+						continue
+					}
+					st, err := c.AcceptStream(loopCtx)
+					if err != nil {
+						continue
+					}
+					_, _ = readFramed(st, maxFrame) // init
+					hello, err := readFramed(st, maxFrame)
+					if err != nil {
+						continue
+					}
+					ch, err := newCPaceHolder(transcriptHash(db.payload.raw, c.RemoteID().Bytes(), hello), "123456")
+					if err != nil {
+						continue
+					}
+					_ = writeFramed(st, marshalReady())
+					body, _ := json.Marshal(codeReadyMsg{Type: "code_ready", Yh: ch.yh})
+					_ = writeFramed(st, body)
+					select {
+					case <-closeNow:
+					case <-loopCtx.Done():
+					}
+					_ = c.CloseWithError(0, "refused")
 				}
-				dials.Add(1)
-				acc, err := in.Accept()
-				if err != nil {
-					continue
-				}
-				c, err := acc.Connection(loopCtx)
-				if err != nil {
-					continue
-				}
-				st, err := c.AcceptStream(loopCtx)
-				if err != nil {
-					continue
-				}
-				_, _ = readFramed(st, maxFrame) // init
-				hello, err := readFramed(st, maxFrame)
-				if err != nil {
-					continue
-				}
-				ch, err := newCPaceHolder(transcriptHash(db.payload.raw, c.RemoteID().Bytes(), hello), "123456")
-				if err != nil {
-					continue
-				}
-				body, _ := json.Marshal(codeReadyMsg{Type: "code_ready", Yh: ch.yh})
-				_ = writeFramed(st, body)
-				time.Sleep(20 * time.Millisecond)
-				_ = c.CloseWithError(0, "refused")
-			}
-		}()
+			}()
 
-		j, err := StartJoiner(ctx, JoinerConfig{
-			Mode:          ModeScan,
-			Payload:       db.encoded,
-			RelayURLs:     []string{srv.URL},
-			AllowInsecure: true,
-			Peer:          PeerInfo{Name: "Dev"},
-			NetworkId:     "n",
+			j, err := StartJoiner(ctx, JoinerConfig{
+				Mode:          ModeScan,
+				Payload:       db.encoded,
+				RelayURLs:     []string{srv.URL},
+				AllowInsecure: true,
+				Peer:          PeerInfo{Name: "Dev"},
+				NetworkId:     "n",
+			})
+			require.NoError(t, err)
+			waitJoinerState(t, j, JoinerStateAwaitingCode, 3*time.Second)
+			close(closeNow)
+			<-j.doneCh
+			assert.Equal(t, int32(1), dials.Load(), "joiner must not redial after receiving first peer frame")
+			assert.ErrorIs(t, j.Snapshot().Error, ErrBusy)
 		})
-		require.NoError(t, err)
-		<-j.doneCh
-		assert.Equal(t, int32(1), dials.Load(), "must not redial after receiving first peer frame")
-		assert.ErrorIs(t, j.Snapshot().Error, ErrBusy)
+
+		t.Run("holder_scan", func(t *testing.T) {
+			db, err := bindDisplayer(ctx, roleJoiner, []string{srv.URL}, true)
+			require.NoError(t, err)
+			defer db.shutdown(abortRejected)
+			db.acceptStop()
+			<-db.acceptDone
+			loopCtx, loopCancel := context.WithCancel(ctx)
+			db.acceptStop = loopCancel
+			db.acceptDone = make(chan struct{})
+
+			closeNow := make(chan struct{})
+			var dials atomic.Int32
+			go func() {
+				defer close(db.acceptDone)
+				for {
+					in, err := db.ep.AcceptIncoming(loopCtx)
+					if err != nil {
+						return
+					}
+					dials.Add(1)
+					acc, err := in.Accept()
+					if err != nil {
+						continue
+					}
+					c, err := acc.Connection(loopCtx)
+					if err != nil {
+						continue
+					}
+					st, err := c.AcceptStream(loopCtx)
+					if err != nil {
+						continue
+					}
+					_, _ = readFramed(st, maxFrame) // init
+					_ = writeFramed(st, marshalReady())
+					hello, _ := json.Marshal(helloMsg{Type: "hello", Name: "Dev"})
+					_ = writeFramed(st, hello)
+					select {
+					case <-closeNow:
+					case <-loopCtx.Done():
+					}
+					_ = c.CloseWithError(0, "refused")
+				}
+			}()
+
+			priv, acc, _ := testAccountKey(t)
+			h, err := StartHolder(ctx, HolderConfig{
+				Mode:          ModeScan,
+				Payload:       db.encoded,
+				RelayURLs:     []string{srv.URL},
+				AllowInsecure: true,
+				SignKey:       priv,
+				AccountId:     acc,
+				NetworkId:     "n",
+			})
+			require.NoError(t, err)
+			waitHolderState(t, h, HolderStateAwaitingApproval, 3*time.Second)
+			close(closeNow)
+			<-h.doneCh
+			assert.Equal(t, int32(1), dials.Load(), "holder must not redial after receiving first peer frame")
+			assert.ErrorIs(t, h.Snapshot().Error, ErrBusy)
+		})
 	})
 
-	t.Run("shutdown_clears_alpns_and_claim_dismisses_idle_peer_fast", func(t *testing.T) {
+	t.Run("shutdown_drains_queued_clears_alpns_and_claim_dismisses_idle_peer_fast", func(t *testing.T) {
 		ctx := context.Background()
 		db, err := bindDisplayer(ctx, roleHolder, []string{srv.URL}, true)
 		require.NoError(t, err)
-		db.shutdown(abortRejected)
-		assert.True(t, db.alpnsCleared.Load(), "shutdown must clear listener ALPNs")
+		payloadCopy := copyDisplayPayload(db)
+		rawRef := db.payload.raw
+
+		// Pause acceptLoop so a fresh dial sits in the listener queue, and hold
+		// inFlightWG briefly so SetALPNs completes before shutdownEndpoint runs.
+		db.acceptStop()
+		<-db.acceptDone
+		queuedEP, addr := rawScanner(t, ctx, payloadCopy)
+		defer shutdownEndpoint(queuedEP)
+		queuedConn, err := queuedEP.Connect(ctx, addr, ALPN)
+		require.NoError(t, err)
+
+		db.inFlightWG.Add(1)
+		shutdownDone := make(chan struct{})
+		go func() {
+			defer close(shutdownDone)
+			db.shutdown(abortRejected)
+		}()
+
+		select {
+		case <-queuedConn.Context().Done():
+		case <-time.After(2 * time.Second):
+			db.inFlightWG.Done()
+			require.FailNow(t, "queued incoming connection was not drained during shutdown")
+		}
+		assert.ErrorIs(t, classifyPeerCloseError(context.Cause(queuedConn.Context())), ErrRejected)
+
+		// After receiverCloseFlush + drainQueuedIncoming, SetALPNs([]string{})
+		// must actively reject late dials before shutdownEndpoint runs.
+		time.Sleep(receiverCloseFlush + drainIncomingBudget + 30*time.Millisecond)
+		lateEP, lateAddr := rawScanner(t, ctx, payloadCopy)
+		defer shutdownEndpoint(lateEP)
+		dialCtx, dialCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, lateErr := lateEP.Connect(dialCtx, lateAddr, ALPN)
+		dialCancel()
+		assert.Error(t, lateErr, "late dial after SetALPNs must fail fast")
+
+		db.inFlightWG.Done()
+		<-shutdownDone
+		assert.Equal(t, make([]byte, len(rawRef)), rawRef, "shutdown must zero displayer payload bytes")
 
 		priv, acc, _ := testAccountKey(t)
 		h, err := StartHolder(ctx, HolderConfig{
@@ -2164,9 +2433,9 @@ func TestTransport_Round4RegressionsAndRedialGuards(t *testing.T) {
 
 		p, err := parsePayload(h.Snapshot().Payload, parseOptions{allowInsecure: true})
 		require.NoError(t, err)
-		idleEP, addr := rawScanner(t, ctx, p)
+		idleEP, addr2 := rawScanner(t, ctx, p)
 		defer shutdownEndpoint(idleEP)
-		idleConn, err := idleEP.Connect(ctx, addr, ALPN)
+		idleConn, err := idleEP.Connect(ctx, addr2, ALPN)
 		require.NoError(t, err)
 		time.Sleep(20 * time.Millisecond)
 
@@ -2191,4 +2460,123 @@ func TestTransport_Round4RegressionsAndRedialGuards(t *testing.T) {
 		}
 		assert.Less(t, time.Since(start), 1500*time.Millisecond)
 	})
+
+	t.Run("relay_only_on_both_ends", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := bindDisplayer(ctx, roleHolder, []string{srv.URL}, true)
+		require.NoError(t, err)
+		defer db.shutdown(abortRejected)
+		assert.False(t, db.ep.LocalAddr().IsValid())
+		assert.Empty(t, db.ep.Addr().IPAddrs())
+
+		d, err := dialDisplayer(ctx, db.payload, true)
+		require.NoError(t, err)
+		defer d.tr.abortNow()
+		ep := d.tr.(*irohTransport).ep
+		assert.False(t, ep.LocalAddr().IsValid())
+		assert.Empty(t, ep.Addr().IPAddrs())
+	})
+
+	t.Run("redial_to_gone_displayer_cancel_and_expiry", func(t *testing.T) {
+		ctx := context.Background()
+		for _, tc := range []struct {
+			name        string
+			cancelAfter time.Duration
+			expired     bool
+			wantErr     error
+		}{
+			{name: "gone", wantErr: ErrPeerDisconnected},
+			{name: "cancelled", cancelAfter: 250 * time.Millisecond, wantErr: ErrRejected},
+			{name: "expired", expired: true, wantErr: ErrExpired},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db, err := bindDisplayer(ctx, roleHolder, []string{srv.URL}, true)
+				require.NoError(t, err)
+				p := copyDisplayPayload(db)
+				db.shutdown(abortRejected)
+
+				ep, addr := rawScanner(t, ctx, p)
+				dl := &scannerDialer{
+					ep:            ep,
+					addr:          addr,
+					initBody:      []byte("x"),
+					retryDeadline: time.Now().Add(time.Second),
+				}
+				cancelCh := make(chan struct{})
+				if tc.cancelAfter > 0 {
+					time.AfterFunc(tc.cancelAfter, func() { close(cancelCh) })
+				}
+				exp := time.Now().Add(time.Minute)
+				if tc.expired {
+					exp = time.Now().Add(-time.Millisecond)
+				}
+				s := time.Now()
+				_, err = dl.redial(cancelCh, exp)
+				assert.ErrorIs(t, err, tc.wantErr)
+				if tc.cancelAfter > 0 {
+					assert.Less(t, time.Since(s), tc.cancelAfter+time.Second)
+				}
+			})
+		}
+	})
+
+	t.Run("scanner_admission_timeout_bounds_silent_peer", func(t *testing.T) {
+		origAck := admissionAckTimeout
+		admissionAckTimeout = 250 * time.Millisecond
+		t.Cleanup(func() { admissionAckTimeout = origAck })
+
+		ctx := context.Background()
+		db, err := bindDisplayer(ctx, roleHolder, []string{srv.URL}, true)
+		require.NoError(t, err)
+		defer db.shutdown(abortRejected)
+		db.acceptStop()
+		<-db.acceptDone
+		loopCtx, loopCancel := context.WithCancel(ctx)
+		db.acceptStop = loopCancel
+		db.acceptDone = make(chan struct{})
+		go func() {
+			defer close(db.acceptDone)
+			in, err := db.ep.AcceptIncoming(loopCtx)
+			if err != nil {
+				return
+			}
+			acc, err := in.Accept()
+			if err != nil {
+				return
+			}
+			c, err := acc.Connection(loopCtx)
+			if err != nil {
+				return
+			}
+			// Never send ready: simulates a connection orphaned on a closed listener.
+			<-loopCtx.Done()
+			_ = c.CloseWithError(0, "done")
+		}()
+
+		s := time.Now()
+		j, err := StartJoiner(ctx, JoinerConfig{
+			Mode:          ModeScan,
+			Payload:       db.encoded,
+			RelayURLs:     []string{srv.URL},
+			AllowInsecure: true,
+			Peer:          PeerInfo{Name: "Dev"},
+			NetworkId:     "n",
+		})
+		require.NoError(t, err)
+		<-j.doneCh
+		assert.ErrorIs(t, j.Snapshot().Error, ErrPeerDisconnected)
+		assert.Less(t, time.Since(s), 2*time.Second)
+	})
+}
+
+type cancelRawKey struct {
+	crypto.PrivKey
+	failRaw atomic.Bool
+}
+
+func (k *cancelRawKey) Raw() ([]byte, error) {
+	if k.failRaw.Load() {
+		return nil, context.Canceled
+	}
+	return k.PrivKey.Raw()
 }

@@ -170,10 +170,10 @@ func TestValidatePlainTextAndPeerInfo(t *testing.T) {
 		"nel\u0085mark",
 		"swap\u206amark",
 		string([]byte{0xff, 0xfe}),
-		"123456",
 	} {
-		require.Error(t, ValidatePlainText(bad, 5), "expected rejection for %q", bad)
+		require.Error(t, ValidatePlainText(bad, MaxNameRunes), "expected rejection for %q", bad)
 	}
+	require.Error(t, ValidatePlainText("123456", 5), "expected rune-cap rejection")
 
 	// PeerInfo.Validate and non-empty Offer.AccountName reject blank, invisible,
 	// format-only, and combining-only strings.
@@ -990,7 +990,7 @@ func TestRelayIntegration_PreProofInFlightCap(t *testing.T) {
 
 	db, err := bindDisplayer(ctx, roleHolder, []string{srv.URL}, true)
 	require.NoError(t, err)
-	defer db.shutdownUnused(abortRejected)
+	defer db.shutdown(abortRejected)
 
 	rURL, err := netaddr.ParseRelayURL(db.payload.relayURL)
 	require.NoError(t, err)

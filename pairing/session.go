@@ -1,14 +1,18 @@
 package pairing
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/util/crypto"
@@ -80,10 +84,13 @@ type JoinerConfig struct {
 	// synchronize access (for example via atomic.Pointer). Any session method
 	// is safe to call from OnChange.
 	OnChange func()
-	// OnGranted, when non-nil, runs synchronously on the session goroutine
-	// right after entering JoinerStateGranted and before reading any later
-	// frame or EOF from the peer. Intended for hosts that auto-claim via
-	// TakeSeed; do not block or call Cancel/Complete from OnGranted.
+	// OnGranted, when non-nil, runs once synchronously on the session goroutine
+	// right after entering JoinerStateGranted, outside the session mutex, and
+	// before reading any later frame or EOF from the peer. Intended for hosts
+	// that auto-claim via TakeSeed. A concurrent Cancel can still fail the
+	// session before TakeSeed runs, so always check TakeSeed's error. Calling
+	// Fail or Cancel inside OnGranted aborts the session without blocking;
+	// Complete, ConfirmOffer, and SubmitCode return ErrInvalidState.
 	OnGranted func()
 	// CheckOffer, when non-nil, runs synchronously during offer validation
 	// after the CPace MAC, account signature, and NetworkId match all succeed.
@@ -141,7 +148,6 @@ type readEvent struct {
 type changeNotifier struct {
 	fn   func()
 	wake *mb.MB[struct{}]
-	once sync.Once
 }
 
 func (n *changeNotifier) signal() {
@@ -155,7 +161,7 @@ func (n *changeNotifier) close() {
 	if n == nil {
 		return
 	}
-	n.once.Do(func() { _ = n.wake.Close() })
+	_ = n.wake.Close()
 }
 
 func (n *changeNotifier) run() {
@@ -165,9 +171,6 @@ func (n *changeNotifier) run() {
 			n.fn()
 		}
 		if err != nil {
-			if len(n.wake.GetAll()) > 0 {
-				n.fn()
-			}
 			return
 		}
 	}
@@ -187,6 +190,7 @@ type joinerLoopState struct {
 	offerInput    []byte
 	codeProofSent bool
 	acceptSent    bool
+	receivedFrame bool
 }
 
 // JoinerSession runs the joining device side of a pairing exchange.
@@ -200,6 +204,7 @@ type JoinerSession struct {
 	notifier *changeNotifier
 
 	cancelOnce sync.Once
+	hookGID    atomic.Int64
 
 	mu          sync.Mutex
 	state       JoinerState
@@ -211,6 +216,7 @@ type JoinerSession struct {
 	expiresAt   time.Time
 	seed        []byte
 	seedClaimed bool
+	completing  bool
 }
 
 // Snapshot returns a copy of the session's current public state.
@@ -237,11 +243,17 @@ func (s *JoinerSession) SubmitCode(code string) error {
 	if err := ValidateCode(code); err != nil {
 		return err
 	}
+	if s.getState() != JoinerStateAwaitingCode || s.inSyncHook() {
+		return ErrInvalidState
+	}
 	return s.sendCmd(joinerCmdSubmitCode, code)
 }
 
 // ConfirmOffer confirms the holder's offered account and requests the seed.
 func (s *JoinerSession) ConfirmOffer() error {
+	if s.getState() != JoinerStateOffered || s.inSyncHook() {
+		return ErrInvalidState
+	}
 	return s.sendCmd(joinerCmdConfirmOffer, "")
 }
 
@@ -275,32 +287,59 @@ func (s *JoinerSession) Complete(peerId string) error {
 	if err := ValidatePlainText(peerId, MaxPeerIDRunes); err != nil {
 		return fmt.Errorf("%w: peerId: %v", ErrProtocolError, err)
 	}
+	if s.inSyncHook() {
+		return ErrInvalidState
+	}
 	return s.sendCmd(joinerCmdComplete, peerId)
 }
 
 // Fail records a caller-side failure (for example, a failed account boot after
 // TakeSeed), zeroes any unconsumed seed, aborts the peer connection, and waits
 // for transport teardown. Returns ErrInvalidState if the session is already
-// terminal.
+// terminal or committing completion.
 func (s *JoinerSession) Fail(err error) error {
 	if err == nil {
 		err = ErrRejected
 	}
 	if !s.finishFailed(err) {
+		if !s.inSyncHook() && s.isCompleting() {
+			<-s.doneCh
+		}
 		return ErrInvalidState
 	}
 	s.cancelOnce.Do(func() { close(s.cancelCh) })
-	<-s.doneCh
+	if !s.inSyncHook() {
+		<-s.doneCh
+	}
 	return nil
 }
 
-// Cancel aborts the session, immediately marks it failed and zeroes any
-// unconsumed seed, notifies the peer when connected, and shuts down the
-// transport.
+// Cancel aborts the session, immediately marks it failed (unless completion is
+// already committed) and zeroes any unconsumed seed, notifies the peer when
+// connected, and shuts down the transport.
 func (s *JoinerSession) Cancel() {
 	s.finishFailed(ErrRejected)
 	s.cancelOnce.Do(func() { close(s.cancelCh) })
-	<-s.doneCh
+	if !s.inSyncHook() {
+		<-s.doneCh
+	}
+}
+
+func (s *JoinerSession) inSyncHook() bool {
+	gid := s.hookGID.Load()
+	return gid != 0 && gid == currentGoroutineID()
+}
+
+func (s *JoinerSession) withSyncHook(fn func()) {
+	s.hookGID.Store(currentGoroutineID())
+	defer s.hookGID.Store(0)
+	fn()
+}
+
+func (s *JoinerSession) isCompleting() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.completing
 }
 
 func (s *JoinerSession) sendCmd(kind joinerCmdKind, value string) error {
@@ -315,6 +354,9 @@ func (s *JoinerSession) sendCmd(kind joinerCmdKind, value string) error {
 
 func (s *JoinerSession) runDisplay(db *displayerBind) {
 	defer func() {
+		if !s.getState().Terminal() {
+			s.finishFailed(ErrExpired)
+		}
 		s.closeNotifier()
 		close(s.doneCh)
 	}()
@@ -330,15 +372,7 @@ func (s *JoinerSession) runDisplay(db *displayerBind) {
 				db.shutdown(reason)
 				return
 			}
-			p := payload{
-				raw:           slices.Clone(db.payload.raw),
-				relayURL:      db.payload.relayURL,
-				displayerID:   db.payload.displayerID,
-				secret:        db.payload.secret,
-				version:       db.payload.version,
-				displayerRole: db.payload.displayerRole,
-			}
-			s.runConnectedCore(winner.tr, p, winner.scannerID)
+			s.runConnectedCore(winner.tr, copyDisplayPayload(db), winner.scannerID, nil)
 			db.shutdown(abortBusy)
 			return
 		case cmd := <-s.cmdCh:
@@ -356,36 +390,64 @@ func (s *JoinerSession) runDisplay(db *displayerBind) {
 }
 
 func (s *JoinerSession) runConnected(tr pairTransport, p payload, scannerID [32]byte) {
+	s.runConnectedWithDialer(tr, p, scannerID, nil)
+}
+
+func (s *JoinerSession) runConnectedWithDialer(tr pairTransport, p payload, scannerID [32]byte, dialer *scannerDialer) {
 	defer func() {
+		if !s.getState().Terminal() {
+			s.finishFailed(ErrExpired)
+		}
 		s.closeNotifier()
 		close(s.doneCh)
 	}()
-	s.runConnectedCore(tr, p, scannerID)
+	s.runConnectedCore(tr, p, scannerID, dialer)
 }
 
-func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID [32]byte) {
-	var st joinerLoopState
+func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID [32]byte, dialer *scannerDialer) {
+	var (
+		st         joinerLoopState
+		stopReader chan struct{}
+		framesCh   <-chan readEvent
+		readerDone <-chan struct{}
+		stopOnce   sync.Once
+		stopRead   func()
+		helloBody  []byte
+	)
 	clearSecrets := func() {
 		p.zero()
+		dialer.zero()
 		st.keys.zero()
 		s.zeroSeed()
 	}
 	defer clearSecrets()
 
-	stopReader := make(chan struct{})
-	framesCh, readerDone := startFrameReader(tr, stopReader)
-	var stopOnce sync.Once
-	stopRead := func() { stopOnce.Do(func() { close(stopReader) }) }
-	defer stopRead()
+	startReader := func(cur pairTransport) {
+		stopReader = make(chan struct{})
+		framesCh, readerDone = startFrameReader(cur, stopReader)
+		stopOnce = sync.Once{}
+		stopRead = func() { stopOnce.Do(func() { close(stopReader) }) }
+		st.tr = cur
+		st.stopRead = stopRead
+		st.readerDone = readerDone
+	}
+	defer func() {
+		if stopRead != nil {
+			stopRead()
+		}
+	}()
 
 	failAbort := func(reason abortReason, err error) {
 		s.finishFailed(err)
 		clearSecrets()
-		stopRead()
-		sendAbortAndClose(tr, reason, readerDone)
+		if stopRead != nil {
+			stopRead()
+		}
+		sendAbortAndClose(st.tr, reason, st.readerDone)
 	}
 
-	helloBody, err := json.Marshal(helloMsg{
+	var err error
+	helloBody, err = json.Marshal(helloMsg{
 		Type:    "hello",
 		Name:    s.cfg.Peer.Name,
 		OS:      s.cfg.Peer.OS,
@@ -400,27 +462,51 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 	th := transcriptHash(p.raw, scannerID, helloBody)
 	p.zero()
 
-	if err := tr.writeFrame(helloBody); err != nil {
-		mapped := drainAbortOr(framesCh, tr.peerCloseError(err))
-		s.finishFailed(mapped)
-		clearSecrets()
-		tr.abortNow()
-		return
+	redial := func() bool {
+		if dialer == nil {
+			return false
+		}
+		if stopRead != nil {
+			stopRead()
+			<-readerDone
+		}
+		st.tr.closeConnOnly()
+		nextTr, rerr := dialer.redial(s.cancelCh, s.getExpiresAt())
+		if rerr != nil {
+			s.finishFailed(rerr)
+			clearSecrets()
+			return false
+		}
+		startReader(nextTr)
+		return true
+	}
+
+	startReader(tr)
+	for {
+		if err := st.tr.writeFrame(helloBody); err != nil {
+			if dialer != nil && st.tr.isTransientRefusal(err) {
+				if redial() {
+					continue
+				}
+				return
+			}
+			mapped := drainAbortOr(framesCh, st.tr.peerCloseError(err))
+			s.finishFailed(mapped)
+			clearSecrets()
+			st.tr.abortNow()
+			return
+		}
+		break
 	}
 	s.advanceState(JoinerStateConnected)
 
 	stepTimer := time.NewTimer(time.Until(s.getExpiresAt()))
 	defer stepTimer.Stop()
 
-	st = joinerLoopState{
-		tr:           tr,
-		stopRead:     stopRead,
-		readerDone:   readerDone,
-		clearSecrets: clearSecrets,
-		resetTimer:   func() { resetTimer(stepTimer, time.Until(s.getExpiresAt())) },
-		failAbort:    failAbort,
-		th:           th,
-	}
+	st.clearSecrets = clearSecrets
+	st.resetTimer = func() { resetTimer(stepTimer, time.Until(s.getExpiresAt())) }
+	st.failAbort = failAbort
+	st.th = th
 
 	for {
 		select {
@@ -428,6 +514,33 @@ func (s *JoinerSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
 				failAbort(reason, stopErr)
 				return
+			}
+			if ev.err != nil && !st.receivedFrame && dialer != nil && st.tr.isTransientRefusal(ev.err) {
+				if !redial() {
+					return
+				}
+				for {
+					if err := st.tr.writeFrame(helloBody); err != nil {
+						if st.tr.isTransientRefusal(err) {
+							if redial() {
+								continue
+							}
+							return
+						}
+						mapped := drainAbortOr(framesCh, st.tr.peerCloseError(err))
+						s.finishFailed(mapped)
+						clearSecrets()
+						st.tr.abortNow()
+						return
+					}
+					break
+				}
+				continue
+			}
+			if ev.err == nil && !st.receivedFrame {
+				st.receivedFrame = true
+				dialer.zero()
+				dialer = nil
 			}
 			if s.handleFrame(&st, ev) {
 				return
@@ -483,107 +596,132 @@ func (s *JoinerSession) handleFrame(st *joinerLoopState, ev readEvent) (done boo
 
 	switch s.getState() {
 	case JoinerStateConnected:
-		if msgType != "code_ready" {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		var msg codeReadyMsg
-		if err := json.Unmarshal(ev.frame, &msg); err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		if _, err := decodeNonIdentityElement(msg.Yh); err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		st.yh = slices.Clone(msg.Yh)
-		s.advanceState(JoinerStateAwaitingCode)
-		st.resetTimer()
-
+		return s.handleConnectedFrame(st, msgType, ev.frame)
 	case JoinerStateAwaitingCode:
-		if !st.codeProofSent || msgType != "offer" {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		var msg offerMsg
-		if err := json.Unmarshal(ev.frame, &msg); err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		offer := Offer{
-			AccountId:   msg.AccountId,
-			AccountName: msg.AccountName,
-			NetworkId:   msg.NetworkId,
-		}
-		if err := offer.Validate(); err != nil {
-			st.failAbort(abortProtocolError, ErrBadOffer)
-			return true
-		}
-		st.offerInput = buildOfferInput(st.th, st.yh, st.yj, offer)
-		wantThMac := computeHolderOfferMAC(st.keys.hConfirm, st.offerInput)
-		if !hmac.Equal(msg.ThMac, wantThMac[:]) {
-			st.failAbort(abortWrongCode, ErrWrongCode)
-			return true
-		}
-		// Verify Ed25519 signature before NetworkId/CheckOffer so AccountId is a
-		// valid StrKey address.
-		if err := verifyOfferSig(offer.AccountId, st.offerInput, msg.Sig); err != nil {
-			st.failAbort(abortProtocolError, ErrBadOffer)
-			return true
-		}
-		if offer.NetworkId != s.cfg.NetworkId {
-			st.failAbort(abortRejected, ErrNetworkMismatch)
-			return true
-		}
-		if s.cfg.CheckOffer != nil {
-			if err := s.cfg.CheckOffer(offer); err != nil {
-				st.failAbort(abortRejected, err)
-				return true
-			}
-		}
-		if reason, ok, err := s.setOfferAndAdvance(offer); !ok {
-			st.failAbort(reason, err)
-			return true
-		}
-		st.resetTimer()
-
+		return s.handleAwaitingCodeFrame(st, msgType, ev.frame)
 	case JoinerStateOffered:
-		if !st.acceptSent || msgType != "grant" {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		var msg grantMsg
-		if err := json.Unmarshal(ev.frame, &msg); err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		seed, err := openSeed(st.keys.grantKey, msg.SealedSeed, st.offerInput)
-		if err != nil {
-			st.failAbort(abortProtocolError, ErrBadOffer)
-			return true
-		}
-		derivedId, rawKey, err := auth.AccountFromSeed(seed)
-		clear(rawKey)
-		if err != nil || derivedId != s.getOfferAccountId() {
-			clear(seed)
-			st.failAbort(abortProtocolError, ErrBadOffer)
-			return true
-		}
-		if reason, ok, err := s.setSeedAndAdvance(seed); !ok {
-			clear(seed)
-			st.failAbort(reason, err)
-			return true
-		}
-		st.keys.zero()
-		if s.cfg.OnGranted != nil {
-			s.cfg.OnGranted()
-		}
-		st.resetTimer()
-
+		return s.handleOfferedFrame(st, msgType, ev.frame)
 	default:
 		st.failAbort(abortProtocolError, ErrProtocolError)
 		return true
 	}
+}
+
+func (s *JoinerSession) handleConnectedFrame(st *joinerLoopState, msgType string, frame []byte) bool {
+	if msgType != "code_ready" {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	var msg codeReadyMsg
+	if err := json.Unmarshal(frame, &msg); err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	if _, err := decodeNonIdentityElement(msg.Yh); err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	st.yh = slices.Clone(msg.Yh)
+	s.advanceState(JoinerStateAwaitingCode)
+	st.resetTimer()
+	return false
+}
+
+func (s *JoinerSession) handleAwaitingCodeFrame(st *joinerLoopState, msgType string, frame []byte) bool {
+	if !st.codeProofSent || msgType != "offer" {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	var msg offerMsg
+	if err := json.Unmarshal(frame, &msg); err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	offer := Offer{
+		AccountId:   msg.AccountId,
+		AccountName: msg.AccountName,
+		NetworkId:   msg.NetworkId,
+	}
+	if err := offer.Validate(); err != nil {
+		st.failAbort(abortProtocolError, ErrBadOffer)
+		return true
+	}
+	st.offerInput = buildOfferInput(st.th, st.yh, st.yj, offer)
+	wantThMac := computeHolderOfferMAC(st.keys.hConfirm, st.offerInput)
+	if !hmac.Equal(msg.ThMac, wantThMac[:]) {
+		st.failAbort(abortWrongCode, ErrWrongCode)
+		return true
+	}
+	// Verify Ed25519 signature before NetworkId/CheckOffer so AccountId is a
+	// valid StrKey address.
+	if err := verifyOfferSig(offer.AccountId, st.offerInput, msg.Sig); err != nil {
+		st.failAbort(abortProtocolError, ErrBadOffer)
+		return true
+	}
+	if offer.NetworkId != s.cfg.NetworkId {
+		st.failAbort(abortRejected, ErrNetworkMismatch)
+		return true
+	}
+	if s.cfg.CheckOffer != nil {
+		var checkErr error
+		s.withSyncHook(func() { checkErr = s.cfg.CheckOffer(offer) })
+		if checkErr != nil {
+			st.failAbort(abortRejected, checkErr)
+			return true
+		}
+		if s.getState().Terminal() {
+			st.clearSecrets()
+			st.stopRead()
+			sendAbortAndClose(st.tr, abortRejected, st.readerDone)
+			return true
+		}
+	}
+	if reason, ok, err := s.setOfferAndAdvance(offer); !ok {
+		st.failAbort(reason, err)
+		return true
+	}
+	st.resetTimer()
+	return false
+}
+
+func (s *JoinerSession) handleOfferedFrame(st *joinerLoopState, msgType string, frame []byte) bool {
+	if !st.acceptSent || msgType != "grant" {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	var msg grantMsg
+	if err := json.Unmarshal(frame, &msg); err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	seed, err := openSeed(st.keys.grantKey, msg.SealedSeed, st.offerInput)
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrBadOffer)
+		return true
+	}
+	derivedId, rawKey, err := auth.AccountFromSeed(seed)
+	clear(rawKey)
+	if err != nil || derivedId != s.getOfferAccountId() {
+		clear(seed)
+		st.failAbort(abortProtocolError, ErrBadOffer)
+		return true
+	}
+	if reason, ok, err := s.setSeedAndAdvance(seed); !ok {
+		clear(seed)
+		st.failAbort(reason, err)
+		return true
+	}
+	st.keys.zero()
+	if s.cfg.OnGranted != nil {
+		s.withSyncHook(s.cfg.OnGranted)
+		if s.getState().Terminal() {
+			st.clearSecrets()
+			st.stopRead()
+			sendAbortAndClose(st.tr, abortRejected, st.readerDone)
+			return true
+		}
+	}
+	st.resetTimer()
 	return false
 }
 
@@ -636,26 +774,26 @@ func (s *JoinerSession) handleCmd(st *joinerLoopState, cmd joinerCmd) (done bool
 		cmd.reply <- nil
 
 	case joinerCmdComplete:
-		if !s.canComplete() {
-			cmd.reply <- ErrInvalidState
-			return false
+		reason, fatal, err := s.beginComplete()
+		if err != nil {
+			if fatal {
+				st.clearSecrets()
+				st.stopRead()
+				sendAbortAndClose(st.tr, reason, st.readerDone)
+			}
+			cmd.reply <- err
+			return fatal
 		}
 		body, _ := json.Marshal(doneMsg{Type: "done", PeerId: cmd.value})
 		if err := st.tr.writeFrame(body); err != nil {
 			mapped := st.tr.peerCloseError(err)
-			s.finishFailed(mapped)
+			s.abortComplete(mapped)
 			st.clearSecrets()
 			cmd.reply <- mapped
 			st.tr.abortNow()
 			return true
 		}
-		if !s.finishCompleted(cmd.value) {
-			st.clearSecrets()
-			st.stopRead()
-			sendAbortAndClose(st.tr, abortRejected, st.readerDone)
-			cmd.reply <- ErrInvalidState
-			return true
-		}
+		s.commitComplete(cmd.value)
 		st.clearSecrets()
 		st.stopRead()
 		st.tr.closeAsSender("done", st.readerDone)
@@ -688,20 +826,6 @@ func (s *JoinerSession) getOfferAccountId() string {
 		return ""
 	}
 	return s.offer.AccountId
-}
-
-func (s *JoinerSession) canComplete() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state != JoinerStateGranted || !s.seedClaimed || !time.Now().Before(s.expiresAt) {
-		return false
-	}
-	select {
-	case <-s.cancelCh:
-		return false
-	default:
-		return true
-	}
 }
 
 func (s *JoinerSession) zeroSeed() {
@@ -760,33 +884,71 @@ func (s *JoinerSession) setSeedAndAdvance(seed []byte) (reason abortReason, ok b
 	return "", true, nil
 }
 
-func (s *JoinerSession) finishCompleted(peerId string) bool {
+func (s *JoinerSession) beginComplete() (reason abortReason, fatal bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.state != JoinerStateGranted || !s.seedClaimed || !time.Now().Before(s.expiresAt) {
-		return false
+	if s.state == JoinerStateGranted && !s.seedClaimed {
+		return "", false, ErrInvalidState
+	}
+	if s.state.Terminal() || s.completing {
+		return "", false, ErrInvalidState
 	}
 	select {
 	case <-s.cancelCh:
-		return false
+		s.finishFailedLocked(ErrRejected)
+		return abortRejected, true, ErrInvalidState
 	default:
 	}
+	if !time.Now().Before(s.expiresAt) {
+		s.finishFailedLocked(ErrExpired)
+		return abortExpired, true, ErrExpired
+	}
+	if s.state != JoinerStateGranted {
+		return "", false, ErrInvalidState
+	}
+	s.completing = true
+	return "", false, nil
+}
+
+func (s *JoinerSession) commitComplete(peerId string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.completing = false
 	clear(s.seed)
 	s.seed = nil
 	s.payloadStr = ""
 	s.peerId = peerId
 	s.state = JoinerStateCompleted
+	s.err = nil
 	s.notifier.signal()
-	return true
+}
+
+func (s *JoinerSession) abortComplete(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.completing = false
+	clear(s.seed)
+	s.seed = nil
+	s.payloadStr = ""
+	if s.state.Terminal() {
+		return
+	}
+	s.state = JoinerStateFailed
+	s.err = err
+	s.notifier.signal()
 }
 
 func (s *JoinerSession) finishFailed(err error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.finishFailedLocked(err)
+}
+
+func (s *JoinerSession) finishFailedLocked(err error) bool {
 	clear(s.seed)
 	s.seed = nil
 	s.payloadStr = ""
-	if s.state.Terminal() {
+	if s.state.Terminal() || s.completing {
 		return false
 	}
 	s.state = JoinerStateFailed
@@ -886,18 +1048,19 @@ type holderApproveReply struct {
 }
 
 type holderLoopState struct {
-	tr           pairTransport
-	stopRead     func()
-	readerDone   <-chan struct{}
-	clearSecrets func()
-	resetTimer   func()
-	failAbort    func(abortReason, error)
-	p            *payload
-	cpace        *cpaceHolder
-	offerInput   []byte
-	keys         cpaceKeys
-	th           [32]byte
-	scannerID    [32]byte
+	tr            pairTransport
+	stopRead      func()
+	readerDone    <-chan struct{}
+	clearSecrets  func()
+	resetTimer    func()
+	failAbort     func(abortReason, error)
+	p             *payload
+	cpace         *cpaceHolder
+	offerInput    []byte
+	keys          cpaceKeys
+	th            [32]byte
+	scannerID     [32]byte
+	receivedFrame bool
 }
 
 // HolderSession runs the account-holding device side of a pairing exchange.
@@ -911,6 +1074,7 @@ type HolderSession struct {
 	notifier  *changeNotifier
 
 	cancelOnce sync.Once
+	hookGID    atomic.Int64
 
 	mu         sync.Mutex
 	state      HolderState
@@ -948,6 +1112,9 @@ func (s *HolderSession) Snapshot() HolderSnapshot {
 // Approve approves the connected joiner, draws a 6-digit verification code,
 // starts CPace, and returns the code to display to the user.
 func (s *HolderSession) Approve() (string, error) {
+	if s.inSyncHook() {
+		return "", ErrInvalidState
+	}
 	reply := make(chan holderApproveReply, 1)
 	select {
 	case s.approveCh <- holderApproveCmd{reply: reply}:
@@ -965,11 +1132,27 @@ func (s *HolderSession) Approve() (string, error) {
 func (s *HolderSession) Cancel() {
 	s.finishFailed(ErrRejected)
 	s.cancelOnce.Do(func() { close(s.cancelCh) })
-	<-s.doneCh
+	if !s.inSyncHook() {
+		<-s.doneCh
+	}
+}
+
+func (s *HolderSession) inSyncHook() bool {
+	gid := s.hookGID.Load()
+	return gid != 0 && gid == currentGoroutineID()
+}
+
+func (s *HolderSession) withSyncHook(fn func()) {
+	s.hookGID.Store(currentGoroutineID())
+	defer s.hookGID.Store(0)
+	fn()
 }
 
 func (s *HolderSession) runDisplay(db *displayerBind) {
 	defer func() {
+		if !s.getState().Terminal() {
+			s.finishFailed(ErrExpired)
+		}
 		s.closeNotifier()
 		close(s.doneCh)
 	}()
@@ -985,15 +1168,7 @@ func (s *HolderSession) runDisplay(db *displayerBind) {
 				db.shutdown(reason)
 				return
 			}
-			p := payload{
-				raw:           slices.Clone(db.payload.raw),
-				relayURL:      db.payload.relayURL,
-				displayerID:   db.payload.displayerID,
-				secret:        db.payload.secret,
-				version:       db.payload.version,
-				displayerRole: db.payload.displayerRole,
-			}
-			s.runConnectedCore(winner.tr, p, winner.scannerID)
+			s.runConnectedCore(winner.tr, copyDisplayPayload(db), winner.scannerID, nil)
 			db.shutdown(abortBusy)
 			return
 		case cmd := <-s.approveCh:
@@ -1011,17 +1186,32 @@ func (s *HolderSession) runDisplay(db *displayerBind) {
 }
 
 func (s *HolderSession) runConnected(tr pairTransport, p payload, scannerID [32]byte) {
+	s.runConnectedWithDialer(tr, p, scannerID, nil)
+}
+
+func (s *HolderSession) runConnectedWithDialer(tr pairTransport, p payload, scannerID [32]byte, dialer *scannerDialer) {
 	defer func() {
+		if !s.getState().Terminal() {
+			s.finishFailed(ErrExpired)
+		}
 		s.closeNotifier()
 		close(s.doneCh)
 	}()
-	s.runConnectedCore(tr, p, scannerID)
+	s.runConnectedCore(tr, p, scannerID, dialer)
 }
 
-func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID [32]byte) {
-	var st holderLoopState
+func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID [32]byte, dialer *scannerDialer) {
+	var (
+		st         holderLoopState
+		stopReader chan struct{}
+		framesCh   <-chan readEvent
+		readerDone <-chan struct{}
+		stopOnce   sync.Once
+		stopRead   func()
+	)
 	clearSecrets := func() {
 		p.zero()
+		dialer.zero()
 		if st.cpace != nil {
 			st.cpace.zero()
 			st.cpace = nil
@@ -1030,32 +1220,41 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 	}
 	defer clearSecrets()
 
-	stopReader := make(chan struct{})
-	framesCh, readerDone := startFrameReader(tr, stopReader)
-	var stopOnce sync.Once
-	stopRead := func() { stopOnce.Do(func() { close(stopReader) }) }
-	defer stopRead()
+	startReader := func(cur pairTransport) {
+		stopReader = make(chan struct{})
+		framesCh, readerDone = startFrameReader(cur, stopReader)
+		stopOnce = sync.Once{}
+		stopRead = func() { stopOnce.Do(func() { close(stopReader) }) }
+		st.tr = cur
+		st.stopRead = stopRead
+		st.readerDone = readerDone
+	}
+	defer func() {
+		if stopRead != nil {
+			stopRead()
+		}
+	}()
 
 	failAbort := func(reason abortReason, err error) {
 		s.finishFailed(err)
 		clearSecrets()
-		stopRead()
-		sendAbortAndClose(tr, reason, readerDone)
+		if stopRead != nil {
+			stopRead()
+		}
+		sendAbortAndClose(st.tr, reason, st.readerDone)
 	}
 
 	stepTimer := time.NewTimer(time.Until(s.getExpiresAt()))
 	defer stepTimer.Stop()
 
 	st = holderLoopState{
-		tr:           tr,
-		stopRead:     stopRead,
-		readerDone:   readerDone,
 		clearSecrets: clearSecrets,
 		resetTimer:   func() { resetTimer(stepTimer, time.Until(s.getExpiresAt())) },
 		failAbort:    failAbort,
 		p:            &p,
 		scannerID:    scannerID,
 	}
+	startReader(tr)
 
 	for {
 		select {
@@ -1063,6 +1262,26 @@ func (s *HolderSession) runConnectedCore(tr pairTransport, p payload, scannerID 
 			if reason, stopped, stopErr := s.checkStopped(stepTimer); stopped {
 				failAbort(reason, stopErr)
 				return
+			}
+			if ev.err != nil && !st.receivedFrame && dialer != nil && st.tr.isTransientRefusal(ev.err) {
+				if stopRead != nil {
+					stopRead()
+					<-readerDone
+				}
+				st.tr.closeConnOnly()
+				nextTr, rerr := dialer.redial(s.cancelCh, s.getExpiresAt())
+				if rerr != nil {
+					s.finishFailed(rerr)
+					clearSecrets()
+					return
+				}
+				startReader(nextTr)
+				continue
+			}
+			if ev.err == nil && !st.receivedFrame {
+				st.receivedFrame = true
+				dialer.zero()
+				dialer = nil
 			}
 			if s.handleFrame(&st, ev) {
 				return
@@ -1118,144 +1337,158 @@ func (s *HolderSession) handleFrame(st *holderLoopState, ev readEvent) (done boo
 
 	switch s.getState() {
 	case HolderStateWaiting:
-		if msgType != "hello" {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		var msg helloMsg
-		if err := json.Unmarshal(ev.frame, &msg); err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		peer := PeerInfo{Name: msg.Name, OS: msg.OS, Version: msg.Version}
-		if err := peer.Validate(); err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		st.th = transcriptHash(st.p.raw, st.scannerID, ev.frame)
-		st.p.zero()
-		s.setPeerAndAdvance(peer)
-		st.resetTimer()
-
+		return s.handleWaitingFrame(st, msgType, ev.frame)
 	case HolderStateAwaitingCode:
-		if msgType != "code_proof" || st.cpace == nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		var msg codeProofMsg
-		if err := json.Unmarshal(ev.frame, &msg); err != nil || len(msg.Tj) != 32 {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		derived, err := st.cpace.finish(msg.Yj)
-		yh := slices.Clone(st.cpace.yh)
-		st.cpace.zero()
-		st.cpace = nil
-		if err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		wantTj := computeJoinerConfirm(derived.jConfirm)
-		if !hmac.Equal(msg.Tj, wantTj[:]) {
-			derived.zero()
-			if s.cfg.OnWrongCode != nil {
-				s.cfg.OnWrongCode()
-			}
-			st.failAbort(abortWrongCode, ErrWrongCode)
-			return true
-		}
-		st.keys = derived
-		derived.zero()
-
-		offer := Offer{
-			AccountId:   s.cfg.AccountId,
-			AccountName: s.cfg.AccountName,
-			NetworkId:   s.cfg.NetworkId,
-		}
-		st.offerInput = buildOfferInput(st.th, yh, msg.Yj, offer)
-		sig, err := signOffer(s.cfg.SignKey, st.offerInput)
-		if err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		thMac := computeHolderOfferMAC(st.keys.hConfirm, st.offerInput)
-		body, err := json.Marshal(offerMsg{
-			Type:        "offer",
-			AccountId:   offer.AccountId,
-			AccountName: offer.AccountName,
-			NetworkId:   offer.NetworkId,
-			Sig:         sig,
-			ThMac:       thMac[:],
-		})
-		if err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		if err := st.tr.writeFrame(body); err != nil {
-			s.finishFailed(st.tr.peerCloseError(err))
-			st.clearSecrets()
-			st.tr.abortNow()
-			return true
-		}
-		s.advanceState(HolderStateAwaitingAccept, "")
-		st.resetTimer()
-
+		return s.handleAwaitingCodeFrame(st, msgType, ev.frame)
 	case HolderStateAwaitingAccept:
-		if msgType != "accept" {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		if grantErr := s.tryMarkGranted(); grantErr != nil {
-			if errors.Is(grantErr, ErrExpired) {
-				st.failAbort(abortExpired, ErrExpired)
-			} else {
-				st.failAbort(abortRejected, ErrRejected)
-			}
-			return true
-		}
-		sealed, err := s.sealAccountSeed(st.keys.grantKey, st.offerInput)
-		st.keys.zero()
-		if err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		body, err := json.Marshal(grantMsg{Type: "grant", SealedSeed: sealed})
-		if err != nil {
-			st.failAbort(abortProtocolError, ErrProtocolError)
-			return true
-		}
-		st.resetTimer()
-		if err := st.tr.writeFrame(body); err != nil {
-			s.finishFailed(ErrGrantUnconfirmed)
-			st.clearSecrets()
-			st.tr.abortNow()
-			return true
-		}
-
+		return s.handleAwaitingAcceptFrame(st, msgType)
 	case HolderStateGranted:
-		if msgType != "done" {
-			st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
-			return true
-		}
-		var msg doneMsg
-		if err := json.Unmarshal(ev.frame, &msg); err != nil || msg.PeerId == "" {
-			st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
-			return true
-		}
-		if err := ValidatePlainText(msg.PeerId, MaxPeerIDRunes); err != nil {
-			st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
-			return true
-		}
-		s.finishCompleted(msg.PeerId)
-		st.clearSecrets()
-		st.tr.closeAsReceiver("done")
-		return true
-
+		return s.handleGrantedFrame(st, msgType, ev.frame)
 	default:
 		st.failAbort(abortProtocolError, ErrProtocolError)
 		return true
 	}
+}
+
+func (s *HolderSession) handleWaitingFrame(st *holderLoopState, msgType string, frame []byte) bool {
+	if msgType != "hello" {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	var msg helloMsg
+	if err := json.Unmarshal(frame, &msg); err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	peer := PeerInfo{Name: msg.Name, OS: msg.OS, Version: msg.Version}
+	if err := peer.Validate(); err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	st.th = transcriptHash(st.p.raw, st.scannerID, frame)
+	st.p.zero()
+	s.setPeerAndAdvance(peer)
+	st.resetTimer()
 	return false
+}
+
+func (s *HolderSession) handleAwaitingCodeFrame(st *holderLoopState, msgType string, frame []byte) bool {
+	if msgType != "code_proof" || st.cpace == nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	var msg codeProofMsg
+	if err := json.Unmarshal(frame, &msg); err != nil || len(msg.Tj) != 32 {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	derived, err := st.cpace.finish(msg.Yj)
+	yh := slices.Clone(st.cpace.yh)
+	st.cpace.zero()
+	st.cpace = nil
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	wantTj := computeJoinerConfirm(derived.jConfirm)
+	if !hmac.Equal(msg.Tj, wantTj[:]) {
+		derived.zero()
+		if s.cfg.OnWrongCode != nil {
+			s.withSyncHook(s.cfg.OnWrongCode)
+		}
+		st.failAbort(abortWrongCode, ErrWrongCode)
+		return true
+	}
+	st.keys = derived
+	derived.zero()
+
+	offer := Offer{
+		AccountId:   s.cfg.AccountId,
+		AccountName: s.cfg.AccountName,
+		NetworkId:   s.cfg.NetworkId,
+	}
+	st.offerInput = buildOfferInput(st.th, yh, msg.Yj, offer)
+	sig, err := signOffer(s.cfg.SignKey, st.offerInput)
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	thMac := computeHolderOfferMAC(st.keys.hConfirm, st.offerInput)
+	body, err := json.Marshal(offerMsg{
+		Type:        "offer",
+		AccountId:   offer.AccountId,
+		AccountName: offer.AccountName,
+		NetworkId:   offer.NetworkId,
+		Sig:         sig,
+		ThMac:       thMac[:],
+	})
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	if err := st.tr.writeFrame(body); err != nil {
+		s.finishFailed(st.tr.peerCloseError(err))
+		st.clearSecrets()
+		st.tr.abortNow()
+		return true
+	}
+	s.advanceState(HolderStateAwaitingAccept, "")
+	st.resetTimer()
+	return false
+}
+
+func (s *HolderSession) handleAwaitingAcceptFrame(st *holderLoopState, msgType string) bool {
+	if msgType != "accept" {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	if grantErr := s.tryMarkGranted(); grantErr != nil {
+		if errors.Is(grantErr, ErrExpired) {
+			st.failAbort(abortExpired, ErrExpired)
+		} else {
+			st.failAbort(abortRejected, ErrRejected)
+		}
+		return true
+	}
+	sealed, err := s.sealAccountSeed(st.keys.grantKey, st.offerInput)
+	st.keys.zero()
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	body, err := json.Marshal(grantMsg{Type: "grant", SealedSeed: sealed})
+	if err != nil {
+		st.failAbort(abortProtocolError, ErrProtocolError)
+		return true
+	}
+	st.resetTimer()
+	if err := st.tr.writeFrame(body); err != nil {
+		s.finishFailed(ErrGrantUnconfirmed)
+		st.clearSecrets()
+		st.tr.abortNow()
+		return true
+	}
+	return false
+}
+
+func (s *HolderSession) handleGrantedFrame(st *holderLoopState, msgType string, frame []byte) bool {
+	if msgType != "done" {
+		st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
+		return true
+	}
+	var msg doneMsg
+	if err := json.Unmarshal(frame, &msg); err != nil || msg.PeerId == "" {
+		st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
+		return true
+	}
+	if err := ValidatePlainText(msg.PeerId, MaxPeerIDRunes); err != nil {
+		st.failAbort(abortProtocolError, ErrGrantUnconfirmed)
+		return true
+	}
+	s.finishCompleted(msg.PeerId)
+	st.clearSecrets()
+	st.tr.closeAsReceiver("done")
+	return true
 }
 
 func (s *HolderSession) handleApprove(st *holderLoopState, cmd holderApproveCmd) (done bool) {
@@ -1288,12 +1521,12 @@ func (s *HolderSession) handleApprove(st *holderLoopState, cmd holderApproveCmd)
 		st.tr.abortNow()
 		return true
 	}
-	if !s.tryAdvanceToAwaitingCode(code) {
+	if reason, advErr := s.tryAdvanceToAwaitingCode(code); advErr != nil {
 		ch.zero()
 		st.clearSecrets()
 		st.stopRead()
-		sendAbortAndClose(st.tr, abortRejected, st.readerDone)
-		cmd.reply <- holderApproveReply{err: ErrInvalidState}
+		sendAbortAndClose(st.tr, reason, st.readerDone)
+		cmd.reply <- holderApproveReply{err: advErr}
 		return true
 	}
 	st.cpace = ch
@@ -1320,26 +1553,29 @@ func (s *HolderSession) canApprove() bool {
 	}
 }
 
-func (s *HolderSession) tryAdvanceToAwaitingCode(code string) bool {
+func (s *HolderSession) tryAdvanceToAwaitingCode(code string) (reason abortReason, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state != HolderStateAwaitingApproval {
-		return false
+		s.finishFailedLocked(ErrRejected)
+		return abortRejected, ErrInvalidState
 	}
 	select {
 	case <-s.cancelCh:
-		return false
+		s.finishFailedLocked(ErrRejected)
+		return abortRejected, ErrInvalidState
 	default:
 	}
 	now := time.Now()
 	if !now.Before(s.expiresAt) {
-		return false
+		s.finishFailedLocked(ErrExpired)
+		return abortExpired, ErrExpired
 	}
 	s.state = HolderStateAwaitingCode
 	s.code = code
 	s.expiresAt = nextStepExpiry(now, s.maxDead, s.stepTTL)
 	s.notifier.signal()
-	return true
+	return "", nil
 }
 
 func (s *HolderSession) tryMarkGranted() error {
@@ -1432,6 +1668,10 @@ func (s *HolderSession) finishCompleted(peerId string) {
 func (s *HolderSession) finishFailed(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.finishFailedLocked(err)
+}
+
+func (s *HolderSession) finishFailedLocked(err error) {
 	s.code = ""
 	s.payloadStr = ""
 	if s.state.Terminal() {
@@ -1495,7 +1735,7 @@ func StartJoiner(ctx context.Context, cfg JoinerConfig) (*JoinerSession, error) 
 		}
 		s := newJoinerSession(cfg, stepTTL, maxDead, JoinerStateConnected)
 		s.relayURL = p.relayURL
-		go s.runConnected(dialed.tr, p, dialed.scannerID)
+		go s.runConnectedWithDialer(dialed.tr, p, dialed.scannerID, dialed.dialer)
 		return s, nil
 
 	default:
@@ -1547,7 +1787,7 @@ func StartHolder(ctx context.Context, cfg HolderConfig) (*HolderSession, error) 
 		}
 		s := newHolderSession(cfg, stepTTL, maxDead)
 		s.relayURL = p.relayURL
-		go s.runConnected(dialed.tr, p, dialed.scannerID)
+		go s.runConnectedWithDialer(dialed.tr, p, dialed.scannerID, dialed.dialer)
 		return s, nil
 
 	default:
@@ -1708,4 +1948,24 @@ func resetTimer(t *time.Timer, d time.Duration) {
 		d = 0
 	}
 	t.Reset(d)
+}
+
+func copyDisplayPayload(db *displayerBind) payload {
+	return payload{
+		raw:           slices.Clone(db.payload.raw),
+		relayURL:      db.payload.relayURL,
+		displayerID:   db.payload.displayerID,
+		secret:        db.payload.secret,
+		version:       db.payload.version,
+		displayerRole: db.payload.displayerRole,
+	}
+}
+
+func currentGoroutineID() int64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	rest := bytes.TrimPrefix(buf[:n], []byte("goroutine "))
+	idBytes, _, _ := bytes.Cut(rest, []byte{' '})
+	id, _ := strconv.ParseInt(string(idBytes), 10, 64)
+	return id
 }

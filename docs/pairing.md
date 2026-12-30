@@ -62,21 +62,25 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   Malformed entries in `RelayURLs` return a configuration error (not
   `ErrBadPayload`).
 - **Pre-proof admission:** the displayer accepts incoming connections
-  under an atomic cap of 8 concurrent pre-`init` handshakes and a single
-  total 5s deadline covering handshake, stream open, and reading the
-  `init` frame (`in.Refuse()` above cap). Frame 1 (max 256 bytes,
+  under an atomic cap of 8 concurrent pre-`init` handshakes, a 5s total
+  deadline covering handshake, stream open, and reading the `init` frame,
+  and a 1s post-handshake window for stream open and `init`
+  (`in.Refuse()` above cap). Frame 1 (max 256 bytes,
   `uint16be` length-prefixed JSON) must be `init {mac}` where:
   - `authKey = HKDF-SHA256(secret, salt = displayerID ‖ scannerID, info = "anysync-pair/1/auth")`
   - `mac = HMAC-SHA256(authKey, "anysync-pair/1/init" ‖ SHA-256(payloadRaw))`
-  - An invalid `init` closes only that connection without claiming the
-    session slot. Connections arriving above the 8-slot pre-`init` cap
-    are refused immediately (`in.Refuse()`), and scanners retry
-    transient cap refusals within a bounded window until a slot opens or
-    return `ErrBusy`. Once the first valid scanner claims the slot,
-    idle pre-`init` connections are closed immediately with `"busy"`,
-    concurrent valid scanners that lose the slot race receive
-    `abort{"reason":"busy"}`, and later connections are rejected after
-    handshake with `"busy"` (`ErrBusy`).
+  - An invalid or timed-out `init` closes only that connection without
+    claiming the session slot and penalizes that remote endpoint id so
+    renewing silent peers cannot hold slots. Connections arriving above
+    the 8-slot pre-`init` cap are refused immediately (`in.Refuse()`), and
+    scanners retry transient cap refusals — both during `Start*` and if
+    a refusal arrives right after the initial `init` write before any
+    peer frame — within a 6s budget before returning `ErrBusy`. Once the
+    first valid scanner claims the slot, idle pre-`init` connections are
+    dismissed immediately, remaining pre-claim handshakes are bounded to
+    150ms, concurrent valid scanners that lose the slot race receive
+    `abort{"reason":"busy"}` or `"busy"`, and later connections are closed
+    with `"busy"` (`ErrBusy`).
 - **Graceful close:** terminal state and secret zeroing are published
   before sending wire aborts. On terminal frames (`done` / `abort`), the
   sender writes the frame, half-closes the stream, and waits up to 2s
@@ -85,10 +89,13 @@ Both endpoints use fresh ephemeral Ed25519 keys and bind with:
   QUIC connection immediately after parsing the terminal frame so both
   unilateral and simultaneous endings settle in one RTT. When a
   displayer cancels or expires before a peer claims the session, active
-  and handshaking peers are rejected with the exact `"rejected"` or
-  `"expired"` close reason (`ErrRejected` / `ErrExpired`), the listener
-  stops accepting new handshakes before the flush pause, and queued
-  close frames flush before endpoint shutdown.
+  and handshaking peers receive `"rejected"` or `"expired"`
+  (`ErrRejected` / `ErrExpired`), new QUIC Initial packets are gated with
+  Retry while stopping the accept loop, draining queued incoming
+  connections, and clearing the listener ALPN so late dials fail fast
+  (`ErrPeerDisconnected`) instead of idling, stalled handshakes are
+  bounded to 150ms during shutdown, and queued close frames flush before
+  endpoint shutdown.
 
 ## CPace PAKE & Wire Flow
 
@@ -103,7 +110,11 @@ implicit directional marks `LRM`/`RLM`, and emoji subdivision-flag tags
 are allowed). `PeerInfo.Name` and any non-empty `Offer.AccountName`
 must contain visible graphic text (`ErrBadPeerInfo` / `ErrBadOffer`).
 `HolderConfig.AccountName` is sanitized before advertising so accounts
-with unusual profile names can still pair.
+with unusual profile names can still pair. Because `RLM` (`U+200F`) and
+flag tag characters are permitted, client UIs should isolate `Peer.Name`
+and `Offer.AccountName` (for example with Unicode `FSI`..`PDI`,
+`U+2068`..`U+2069`) so directional marks cannot reorder surrounding
+approval-prompt text or digits.
 
 1. **`hello` (Joiner → Holder):** carries `PeerInfo{Name, OS, Version}`.
    Both sides hash the exact wire `hello` bytes into the session
@@ -151,6 +162,9 @@ with unusual profile names can still pair.
    calls `Complete(peerId)` (`ErrInvalidState` if `TakeSeed` was not
    called) or `Fail(err)` if local boot fails (recording `err` on the
    joiner snapshot and aborting the holder with `ErrGrantUnconfirmed`).
+   `Complete` commits completion under the session mutex before writing
+   `done` so a concurrent `Cancel` or `Fail` cannot fail the joiner
+   after `done` has already reached the holder.
 
 ## Lifecycles, Callbacks, Deadlines & Secret Hygiene
 
@@ -165,10 +179,17 @@ with unusual profile names can still pair.
   deadlocking or stalling timers. Signals are coalesced (always read
   `Snapshot()`), a callback already queued may run briefly after
   `Cancel()` returns, and closures referencing the variable assigned by
-  `Start*` must synchronize access (e.g. `atomic.Pointer`). `OnGranted`,
-  `CheckOffer`, and `OnWrongCode` run synchronously on the session loop
-  and must not block or call mutating session methods (`OnGranted` may
-  call `TakeSeed`).
+  `Start*` must synchronize access (e.g. `atomic.Pointer`). `OnGranted`
+  runs once synchronously on the session loop right after entering
+  `JoinerStateGranted` (outside the session mutex, before reading any
+  later frame or EOF); `CheckOffer` and `OnWrongCode` also run
+  synchronously on the session loop. Keep synchronous hooks fast (step
+  expiry and external `Cancel` wait until they return); a concurrent
+  external `Cancel` may still transition the session to `failed` before
+  `OnGranted` calls `TakeSeed`, so always check `TakeSeed`'s error.
+  Calling `Fail` or `Cancel` inside `OnGranted` aborts the session
+  without blocking; calling `Complete`, `ConfirmOffer`, or `SubmitCode`
+  re-entrantly returns `ErrInvalidState`.
 - **Deadlines (`Timeouts`):** default 2 minutes per interactive step and
   10 minutes maximum session lifetime. `Snapshot().ExpiresAt` advances
   on every non-terminal state transition, capped at the overall session

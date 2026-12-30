@@ -56,8 +56,16 @@ func (t *pipeTransport) abortNow() {
 	t.closeOnce.Do(func() { _ = t.conn.Close() })
 }
 
+func (t *pipeTransport) closeConnOnly() {
+	t.closeOnce.Do(func() { _ = t.conn.Close() })
+}
+
 func (t *pipeTransport) peerCloseError(_ error) error {
 	return ErrPeerDisconnected
+}
+
+func (t *pipeTransport) isTransientRefusal(_ error) bool {
+	return false
 }
 
 type pipeFixture struct {

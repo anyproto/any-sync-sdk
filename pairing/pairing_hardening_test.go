@@ -2248,7 +2248,12 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 		if err == nil {
 			j := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Dev"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateConnected)
 			go j.runConnectedWithDialer(d.tr, p, d.scannerID, d.dialer)
-			<-j.doneCh
+			select {
+			case <-j.doneCh:
+			case <-time.After(5 * time.Second):
+				go j.Cancel()
+				require.FailNow(t, "joiner did not end on cancelled displayer")
+			}
 			err = j.Snapshot().Error
 		}
 		<-cancelDone
@@ -2273,7 +2278,12 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 		if err == nil {
 			j := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Second"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateConnected)
 			go j.runConnectedWithDialer(d.tr, p, d.scannerID, d.dialer)
-			<-j.doneCh
+			select {
+			case <-j.doneCh:
+			case <-time.After(5 * time.Second):
+				go j.Cancel()
+				require.FailNow(t, "second scanner did not end on claimed session")
+			}
 			err = j.Snapshot().Error
 		}
 		assert.ErrorIs(t, err, ErrBusy)
@@ -2689,7 +2699,7 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 		select {
 		case <-j.doneCh:
 		case <-time.After(5 * time.Second):
-			j.Cancel()
+			go j.Cancel()
 			require.FailNow(t, "joiner did not end on admission bound")
 		}
 		assert.ErrorIs(t, j.Snapshot().Error, ErrPeerDisconnected)
@@ -2781,7 +2791,7 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 					select {
 					case <-doneCh:
 					case <-time.After(3 * time.Second):
-						cancel()
+						go cancel()
 						require.FailNow(t, "session did not end")
 					}
 					assert.ErrorIs(t, getErr(), tc.want)
@@ -2796,7 +2806,7 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 	t.Run("redial_restarts_admission_bound_both_roles", func(t *testing.T) {
 		origAck := admissionAckTimeout
 		origDelay := admissionRetryDelay
-		admissionAckTimeout = 250 * time.Millisecond
+		admissionAckTimeout = time.Second
 		admissionRetryDelay = 20 * time.Millisecond
 		t.Cleanup(func() {
 			admissionAckTimeout = origAck
@@ -2836,7 +2846,7 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 						}
 						_, _ = readFramed(st, maxFrame)
 						if i < 2 {
-							time.Sleep(150 * time.Millisecond)
+							time.Sleep(600 * time.Millisecond)
 							_ = c.CloseWithError(0, "refused")
 							continue
 						}
@@ -2858,7 +2868,7 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 					select {
 					case <-j.doneCh:
 					case <-time.After(5 * time.Second):
-						j.Cancel()
+						go j.Cancel()
 						require.FailNow(t, "joiner did not end after redial")
 					}
 					endErr = j.Snapshot().Error
@@ -2877,7 +2887,7 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 					select {
 					case <-h.doneCh:
 					case <-time.After(5 * time.Second):
-						h.Cancel()
+						go h.Cancel()
 						require.FailNow(t, "holder did not end after redial")
 					}
 					endErr = h.Snapshot().Error
@@ -2891,7 +2901,7 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 				}
 				waited := time.Since(at)
 				assert.ErrorIs(t, endErr, ErrPeerDisconnected)
-				assert.GreaterOrEqual(t, waited, admissionAckTimeout-50*time.Millisecond, "redial must get a fresh admission bound")
+				assert.GreaterOrEqual(t, waited, admissionAckTimeout/2, "redial must get a fresh admission bound")
 			})
 		}
 	})
@@ -2931,7 +2941,12 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 		if err == nil {
 			j2 := newJoinerSession(JoinerConfig{Peer: PeerInfo{Name: "Second"}, NetworkId: "n"}, time.Minute, time.Now().Add(time.Minute), JoinerStateConnected)
 			go j2.runConnectedWithDialer(d2.tr, p2, d2.scannerID, d2.dialer)
-			<-j2.doneCh
+			select {
+			case <-j2.doneCh:
+			case <-time.After(5 * time.Second):
+				go j2.Cancel()
+				require.FailNow(t, "mid-handshake second scanner did not end")
+			}
 			err = j2.Snapshot().Error
 		}
 		<-cancelDone

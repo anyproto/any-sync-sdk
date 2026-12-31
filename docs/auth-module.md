@@ -94,16 +94,16 @@ mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
   - `Mnemonic` set on a seed-only wallet: derives the seed for
     `(Mnemonic, Index)`; if it matches the stored seed, upgrades the
     wallet file in place by opening the existing file directly,
-    tightening permissions to `0600` (`fchmod`), and overwriting in place
-    (shrinking only when shorter and restoring the prior seed-only bytes in
-    place if the write fails, no `fsync`), keeping the existing device key,
-    passkey encryption, and symlinks. If tightening permissions fails, the
-    error is returned and the seed-only wallet is left untouched. An abrupt
-    process kill mid-write or power loss shortly after `NewFileProvider`
-    returns can still leave a damaged file whose next open fails with a
-    non-sentinel `parse wallet:` error; delete that file and restore from
-    the recovery phrase (generating a fresh device key). A mismatch
-    returns `ErrMnemonicMismatch`.
+    tightening permissions to `0600` (`fchmod`), and overwriting the
+    contents (restoring the prior bytes if the write fails, no `fsync`),
+    keeping the existing device key, passkey encryption, and symlinks.
+    If opening or tightening permissions fails, the error is returned
+    and the seed-only wallet is left untouched. A disk error during the
+    upgrade, or power loss shortly after it, may leave a damaged file;
+    opening it returns a non-sentinel parse error, or `ErrWrongPasskey`
+    if it is encrypted. Delete it and restore from the recovery phrase
+    (generating a fresh device key). A mismatch returns
+    `ErrMnemonicMismatch`.
 - **Passkey:** when set, the payload is encrypted with AES-256-GCM
   keyed by PBKDF2-HMAC-SHA256 (600k iterations, 16-byte salt). Opening
   an encrypted wallet without a passkey returns `ErrPasskeyRequired`;

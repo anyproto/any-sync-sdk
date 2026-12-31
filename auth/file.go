@@ -37,13 +37,14 @@ type FileProviderConfig struct {
 	// When the wallet file already exists as a phrase wallet, the stored
 	// phrase and index must match, otherwise NewFileProvider returns
 	// ErrMnemonicMismatch. When the wallet file is seed-only for the same
-	// account, the file is upgraded in place by tightening permissions to
-	// 0600 and overwriting in place (shrinking only when shorter and
-	// restoring the prior bytes if the write fails, no fsync), preserving
-	// the device key, passkey encryption, and symlinks; an abrupt kill
-	// mid-write or power loss shortly after creation or upgrade can still
-	// leave an unparseable file. A concurrent open during first creation can
-	// also observe a transient parse error, so callers should retry after a
+	// account, it is upgraded in place (permissions tightened to 0600,
+	// prior bytes restored if the write fails, no fsync), preserving the
+	// device key, passkey encryption, and symlinks. A disk error during
+	// the upgrade or power loss shortly after creation or upgrade may
+	// leave a damaged file whose next open returns a parse error (or
+	// ErrWrongPasskey when encrypted); delete it and restore from the
+	// recovery phrase. A concurrent open during first creation may also
+	// observe a transient parse error, so callers should retry after a
 	// short pause before removing a partial file and restoring or re-pairing.
 	Mnemonic string
 
@@ -439,22 +440,17 @@ func saveWallet(path, passkey string, w *wallet, create bool) (err error) {
 		return errors.Join(err, f.Close())
 	}
 	defer clear(old)
-	// Overwrite before resizing so existing blocks stay allocated and a failed
-	// write can be undone in place.
+	// Overwrite before resizing: the file is never emptied, so a failed write
+	// can be undone in place.
 	n, err := writeWalletFile(f, body)
-	var shrinkTried bool
 	if err == nil && len(body) < len(old) {
-		shrinkTried = true
 		err = f.Truncate(int64(len(body)))
 	}
 	if err != nil {
 		restoreLen := min(max(n, 0), len(old))
-		if shrinkTried {
-			restoreLen = len(old)
-		}
 		_, undoErr := f.WriteAt(old[:restoreLen], 0)
 		var truncErr error
-		if n > len(old) || shrinkTried {
+		if n > len(old) {
 			truncErr = f.Truncate(int64(len(old)))
 		}
 		err = errors.Join(err, undoErr, truncErr)

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/pbkdf2"
@@ -839,6 +840,67 @@ func TestFileProvider_WriteFailuresKDFIndexAndMode(t *testing.T) {
 
 				reloaded, err := NewFileProvider(FileProviderConfig{Path: path})
 				require.NoError(t, err)
+				dev1, err := reloaded.DeviceKey(context.Background())
+				require.NoError(t, err)
+				assert.Equal(t, dev0, dev1)
+			})
+		}
+	})
+
+	t.Run("upgrade_shrinks_wider_seed_wallet_and_restores_cuts", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			indent string
+			shrink bool
+		}{
+			{"sdk", "  ", false},
+			{"wide", strings.Repeat(" ", 48), true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "wallet.key")
+				p0, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+				require.NoError(t, err)
+				dev0, err := p0.DeviceKey(context.Background())
+				require.NoError(t, err)
+
+				raw, err := os.ReadFile(path)
+				require.NoError(t, err)
+				var compact, formatted bytes.Buffer
+				require.NoError(t, json.Compact(&compact, raw))
+				require.NoError(t, json.Indent(&formatted, compact.Bytes(), "", tc.indent))
+				old := formatted.Bytes()
+				require.NoError(t, os.WriteFile(path, old, 0o600))
+
+				origWrite := writeWalletFile
+				t.Cleanup(func() { writeWalletFile = origWrite })
+				cutErr := errors.New("injected cut write error")
+				size := 1
+				for k := 0; k <= size; k++ {
+					writeWalletFile = func(f *os.File, b []byte) (int, error) {
+						size = len(b)
+						n, _ := f.Write(b[:k])
+						return n, cutErr
+					}
+					_, err := NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
+					require.ErrorIs(t, err, cutErr)
+					after, readErr := os.ReadFile(path)
+					require.NoError(t, readErr)
+					require.Equal(t, old, after, "cut=%d must restore prior bytes", k)
+				}
+
+				writeWalletFile = origWrite
+				_, err = NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
+				require.NoError(t, err)
+				after, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Len(t, after, size)
+				if tc.shrink {
+					assert.Less(t, len(after), len(old))
+				}
+
+				reloaded, err := NewFileProvider(FileProviderConfig{Path: path})
+				require.NoError(t, err)
+				assert.Equal(t, m, reloaded.Mnemonic())
 				dev1, err := reloaded.DeviceKey(context.Background())
 				require.NoError(t, err)
 				assert.Equal(t, dev0, dev1)

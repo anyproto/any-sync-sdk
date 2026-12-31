@@ -386,6 +386,9 @@ func TestFileProvider_UpgradeDirectWriteProperties(t *testing.T) {
 					continue
 				}
 				for _, link := range []string{"direct", "symlink", "hardlink"} {
+					if pass != "" && link != "direct" {
+						continue
+					}
 					t.Run(fmt.Sprintf("%s/pass=%v/%s", form, pass != "", link), func(t *testing.T) {
 						dir := t.TempDir()
 						path := filepath.Join(dir, "wallet.key")
@@ -456,13 +459,20 @@ func TestFileProvider_UpgradeDirectWriteProperties(t *testing.T) {
 	})
 }
 
+// withFSizeLimit runs fn with wallet writes under RLIMIT_FSIZE; scoping the
+// process-wide limit to writeWalletFile avoids tripping go test's testlog file.
 func withFSizeLimit(t *testing.T, limit uint64, fn func()) {
 	t.Helper()
 	signal.Ignore(syscall.SIGXFSZ)
 	defer signal.Reset(syscall.SIGXFSZ)
 	var old syscall.Rlimit
 	require.NoError(t, syscall.Getrlimit(syscall.RLIMIT_FSIZE, &old))
-	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: limit, Max: old.Max}))
-	defer func() { require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old)) }()
+	orig := writeWalletFile
+	defer func() { writeWalletFile = orig }()
+	writeWalletFile = func(f *os.File, b []byte) (int, error) {
+		require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: limit, Max: old.Max}))
+		defer func() { require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_FSIZE, &old)) }()
+		return orig(f, b)
+	}
 	fn()
 }

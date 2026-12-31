@@ -2,12 +2,18 @@ package auth
 
 import (
 	"context"
+	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
 
 	"github.com/anyproto/any-sync/util/crypto"
 )
+
+// ErrInvalidAccountSeed is returned when a supplied account seed is not
+// a 32-byte Ed25519 seed.
+var ErrInvalidAccountSeed = errors.New("invalid account seed")
 
 // MnemonicConfig builds a Provider from a BIP-39 mnemonic using the
 // SLIP-10 path m/44'/2046'/[Index]' for the account identity.
@@ -65,6 +71,21 @@ func DeriveAccount(mnemonic string, index uint32) (accountId string, accountKey 
 	}
 	if accountKey, err = priv.Raw(); err != nil {
 		return "", nil, err
+	}
+	return priv.GetPublic().Account(), accountKey, nil
+}
+
+// AccountFromSeed expands a 32-byte Ed25519 account seed into the
+// StrKey account id and 64-byte raw Ed25519 private key that
+// NewKeyProvider and the SDK expect.
+func AccountFromSeed(seed []byte) (accountId string, accountKey []byte, err error) {
+	if len(seed) != ed25519.SeedSize {
+		return "", nil, fmt.Errorf("%w: expected %d bytes, got %d", ErrInvalidAccountSeed, ed25519.SeedSize, len(seed))
+	}
+	accountKey = []byte(ed25519.NewKeyFromSeed(seed))
+	priv, err := crypto.UnmarshalEd25519PrivateKey(accountKey)
+	if err != nil {
+		return "", nil, fmt.Errorf("unmarshal account key: %w", err)
 	}
 	return priv.GetPublic().Account(), accountKey, nil
 }

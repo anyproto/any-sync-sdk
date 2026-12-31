@@ -12,7 +12,11 @@ type Provider interface {
 
 `sdk.Open(ctx, cfg, provider)` decodes both keys before starting
 any-sync; a provider error or an undecodable key fails `Open`. Keys are
-raw Ed25519 private keys in any-sync's `PrivKey.Raw()` form.
+raw Ed25519 private keys in any-sync's `PrivKey.Raw()` form: 64 bytes
+(`seed ‖ pub`), or the 96-byte legacy any-sync form (`seed ‖ pub ‖ pub`)
+validated via `crypto.UnmarshalEd25519PrivateKey`. A bare 32-byte seed
+must be expanded via `auth.AccountFromSeed` before passing it to
+`NewKeyProvider`.
 
 | Key | Identity it yields | Used for |
 |-----|--------------------|----------|
@@ -45,25 +49,75 @@ uses `any.*` types regardless.
 
 ### `FileProvider`
 
-`auth.NewFileProvider(FileProviderConfig{Path, Passkey, Mnemonic, Index})`
-keeps a JSON wallet file holding the mnemonic, the device key and the
-account index.
+`auth.NewFileProvider(FileProviderConfig{Path, Passkey, Mnemonic, AccountSeed, Index})`
+keeps a JSON wallet file holding the device key and either a BIP-39
+mnemonic (with its account index) or a 32-byte Ed25519 `AccountSeed`
+(for a device paired without transferring the recovery phrase).
 
-- **No file at `Path`:** creates one. The mnemonic is `Mnemonic` when
-  set, otherwise freshly generated; the device key is always fresh;
-  `Index` is pinned in the file. `Created()` reports true so the caller
-  can show `Mnemonic()` once for backup.
-- **File exists:** loads it; the stored index wins. A set `Mnemonic`
-  that differs from the stored phrase, or matches it at a different
-  `Index`, fails with `ErrMnemonicMismatch`.
+- **No file at `Path`:** creates one exclusively (`O_CREATE|O_EXCL`,
+  mode `0600`, best-effort `fchmod(0600)` for restrictive umasks so
+  filesystems that reject `chmod` still succeed, no `fsync`). Existing
+  files and dangling symlinks at `Path` are never overwritten or deleted
+  (creation through a dangling symlink or losing a concurrent creation
+  race fails with `os.ErrExist`; after a race, retrying loads the
+  winner's wallet). When `AccountSeed` is set (mutually exclusive with
+  `Mnemonic` and non-zero `Index`), writes a seed-only wallet where
+  `Mnemonic()` returns `""` and `AccountIndex()` returns `0`. Otherwise
+  uses `Mnemonic` when set or generates a fresh 12-word phrase, pinning
+  `Index` (must be `< 2^31`, the SLIP-10 hardened derivation limit;
+  values `>= 2^31` are rejected upfront on every `NewFileProvider` call,
+  even when a wallet already exists). The device key is always fresh.
+  `Created()` reports true so the caller can show `Mnemonic()` once for
+  backup when phrase-backed. If writing or closing the newly created
+  file fails, `NewFileProvider` removes the file it created (joining any
+  removal error into the returned error) so a subsequent retry can
+  succeed. A process crash during `NewFileProvider` (between creating
+  the file and finishing the write) or a failed cleanup removal can
+  leave a 0-byte or partial file whose later opens fail with a
+  `parse wallet:` error (such as `unexpected end of JSON input`); once
+  `NewFileProvider` returns, an ordinary process crash cannot truncate
+  the written bytes, whereas power loss or an OS crash before kernel
+  writeback (no `fsync`) can still leave a missing or truncated file.
+  Remove any partial or truncated file before recreating it (restore
+  from the backup phrase, or re-pair if it was a seed-only wallet). Note
+  that a second process opening `Path` during the brief first-creation
+  write window can also observe a transient `parse wallet:` error, so
+  retry after a short pause before concluding a partial file needs removal.
+- **File exists:** loads it and reconciles any supplied credential:
+  - No `Mnemonic` or `AccountSeed`: loads as-is (the stored index wins
+    for phrase wallets).
+  - `AccountSeed` set: must match the wallet's account seed (preserving
+    the existing mnemonic if the wallet is phrase-backed); otherwise
+    returns `ErrAccountSeedMismatch`.
+  - `Mnemonic` set on a phrase wallet: phrase and `Index` must match,
+    otherwise returns `ErrMnemonicMismatch`.
+  - `Mnemonic` set on a seed-only wallet: derives the seed for
+    `(Mnemonic, Index)`; if it matches the stored seed, upgrades the
+    wallet file in place by opening the existing file directly,
+    tightening permissions to `0600` (`fchmod`), and overwriting the
+    contents (restoring the prior bytes if the write fails, no `fsync`),
+    keeping the existing device key, passkey encryption, and symlinks.
+    If opening or tightening permissions fails, the error is returned
+    and the seed-only wallet is left untouched. A disk error during the
+    upgrade, or power loss shortly after it, may leave a damaged file;
+    opening it returns a non-sentinel parse error, or `ErrWrongPasskey`
+    if it is encrypted. Delete it and restore from the recovery phrase
+    (generating a fresh device key). A mismatch returns
+    `ErrMnemonicMismatch`.
 - **Passkey:** when set, the payload is encrypted with AES-256-GCM
   keyed by PBKDF2-HMAC-SHA256 (600k iterations, 16-byte salt). Opening
   an encrypted wallet without a passkey returns `ErrPasskeyRequired`;
-  a wrong passkey or corrupted file returns `ErrWrongPasskey`.
-- An invalid phrase returns `ErrInvalidMnemonic`.
+  a wrong passkey or corrupted `crypt` salt, nonce, or ciphertext
+  returns `ErrWrongPasskey`.
+- Caller-supplied credential errors return `ErrInvalidMnemonic` (bad
+  phrase) or `ErrInvalidAccountSeed` (seed length != 32); truncated
+  JSON, unsupported `kdf`, or corrupt stored payload fields (including
+  out-of-range derivation indices) return non-sentinel parse errors at
+  open time rather than blaming the caller.
 
-Restoring from a mnemonic on a new installation produces a new device
-key, and therefore a new device of the same account.
+Restoring from a mnemonic or pairing from an `AccountSeed` on a new
+installation produces a new device key, and therefore a new device of
+the same account.
 
 ### `MnemonicProvider`
 
@@ -76,8 +130,11 @@ start.
 ### `KeyProvider`
 
 `auth.NewKeyProvider(KeyConfig{AccountKey, DeviceKey})` serves keys the
-host already holds, both required: an account key from
-`auth.DeriveAccount` and the device key from the host's secure storage.
+host already holds, both required: an account key (from
+`auth.DeriveAccount` or `auth.AccountFromSeed`) and the device key from
+the host's secure storage. Both keys are validated via
+`crypto.UnmarshalEd25519PrivateKey`; passing a 32-byte seed or malformed
+96-byte key fails immediately.
 
 ### Helpers
 
@@ -92,6 +149,10 @@ host already holds, both required: an account key from
   the account id before it can build a provider (to locate the
   account's device key, for one) derives once with it and serves the
   key through `NewKeyProvider`.
+- `auth.AccountFromSeed(seed)` expands a 32-byte Ed25519 account seed
+  into the `A…` account id and 64-byte raw Ed25519 private key expected
+  by `NewKeyProvider` and the SDK. Returns `ErrInvalidAccountSeed` if
+  `len(seed) != 32`.
 
 ## Key encoding (StrKey)
 

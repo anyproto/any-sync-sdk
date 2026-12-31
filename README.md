@@ -12,16 +12,17 @@ Requires Go 1.26+.
 
 ## Public packages
 
-Everything outside these import paths lives under `internal/` and is not importable.
+The root package and the subpackages below form the public API; internal implementation packages live under `internal/` and are not importable.
 
 | Path | What it owns |
 |---|---|
 | `github.com/anyproto/any-sync-sdk` | `Open`, `Close`, the `SDK` handle (`Spaces`, `Account`, `Identities`, `Push`, `PubSub`, `P2PStatus`, `CRDTVersion`) |
-| `.../auth` | `Provider` interface, the file-backed wallet (`FileProvider`), mnemonic helpers |
+| `.../auth` | `Provider` interface, the file-backed wallet (`FileProvider`), mnemonic and seed helpers |
 | `.../config` | `Config`: storage layout, network YAML, sync and p2p tunables, registered types, collections and modules |
 | `.../space` | the caller surface: `Service`, `Space`, `ObjectService`, `TypesAPI`, `CollectionsAPI`, `PropertiesAPI`, `Query`, `ModifyBatch`, `ACL`, `MembersAPI`, `SyncStatusAPI`, `HistoryAPI`, `Files`, … |
 | `.../handler` | declarations for custom datasets, types, collections and modules |
 | `.../p2p` | local-network discovery driver injection, power hint, p2p status types |
+| `.../pairing` | relay-only iroh device pairing over CPace PAKE (`StartJoiner`, `StartHolder`) |
 
 ## Quick start
 
@@ -153,6 +154,7 @@ See [`docs/`](docs/):
 - `user-datasets.md`: parts, modules, runtime dataset schemas, batch upsert
 - `global-p2p.md`: internet-wide device-to-device sync
 - `account-discovery.md`: finding the account's own devices
+- `pairing.md`: relay-only device pairing protocol and session API
 - `bundles.md`: per-space registry of installed bundles
 - `read-tracking.md`: read/unread state
 - `scoped-properties.md`: property and field scopes

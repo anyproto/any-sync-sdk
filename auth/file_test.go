@@ -889,6 +889,25 @@ func TestFileProvider_WriteFailuresKDFIndexAndMode(t *testing.T) {
 				}
 
 				writeWalletFile = origWrite
+				if tc.shrink {
+					origTrunc := truncWalletFile
+					t.Cleanup(func() { truncWalletFile = origTrunc })
+					truncErr := errors.New("injected shrink truncate error")
+					for _, applyFirst := range []bool{false, true} {
+						truncWalletFile = func(f *os.File, size int64) error {
+							if applyFirst {
+								_ = origTrunc(f, size)
+							}
+							return truncErr
+						}
+						_, err = NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
+						require.ErrorIs(t, err, truncErr, "applyFirst=%v", applyFirst)
+						after, readErr := os.ReadFile(path)
+						require.NoError(t, readErr)
+						require.Equal(t, old, after, "failed shrink (applyFirst=%v) must restore full prior bytes", applyFirst)
+					}
+					truncWalletFile = origTrunc
+				}
 				_, err = NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
 				require.NoError(t, err)
 				after, err := os.ReadFile(path)

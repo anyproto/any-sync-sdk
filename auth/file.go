@@ -205,6 +205,7 @@ const (
 var (
 	chmodWalletFile = (*os.File).Chmod
 	writeWalletFile = (*os.File).Write
+	truncWalletFile = (*os.File).Truncate
 )
 
 func validateFileProviderConfig(cfg FileProviderConfig) error {
@@ -444,7 +445,8 @@ func saveWallet(path, passkey string, w *wallet, create bool) (err error) {
 	// can be undone in place.
 	n, err := writeWalletFile(f, body)
 	if err == nil && len(body) < len(old) {
-		err = f.Truncate(int64(len(body)))
+		n = len(old)
+		err = truncWalletFile(f, int64(len(body)))
 	}
 	if err != nil {
 		restoreLen := min(max(n, 0), len(old))

@@ -2686,7 +2686,12 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 			NetworkId:     "n",
 		})
 		require.NoError(t, err)
-		<-j.doneCh
+		select {
+		case <-j.doneCh:
+		case <-time.After(5 * time.Second):
+			j.Cancel()
+			require.FailNow(t, "joiner did not end on admission bound")
+		}
 		assert.ErrorIs(t, j.Snapshot().Error, ErrPeerDisconnected)
 		assert.Less(t, time.Since(s), 2*time.Second)
 	})
@@ -2850,7 +2855,12 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 						NetworkId:     "n",
 					})
 					require.NoError(t, err)
-					<-j.doneCh
+					select {
+					case <-j.doneCh:
+					case <-time.After(5 * time.Second):
+						j.Cancel()
+						require.FailNow(t, "joiner did not end after redial")
+					}
 					endErr = j.Snapshot().Error
 				} else {
 					priv, acc, _ := testAccountKey(t)
@@ -2864,7 +2874,12 @@ func TestTransport_ShutdownAndRedialGuards(t *testing.T) {
 						NetworkId:     "n",
 					})
 					require.NoError(t, err)
-					<-h.doneCh
+					select {
+					case <-h.doneCh:
+					case <-time.After(5 * time.Second):
+						h.Cancel()
+						require.FailNow(t, "holder did not end after redial")
+					}
 					endErr = h.Snapshot().Error
 				}
 

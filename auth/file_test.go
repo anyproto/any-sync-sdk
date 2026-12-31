@@ -803,6 +803,49 @@ func TestFileProvider_WriteFailuresKDFIndexAndMode(t *testing.T) {
 		assert.Empty(t, reloaded.Mnemonic())
 	})
 
+	t.Run("upgrade_write_failure_restores_seed_wallet_in_place", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			writeLen func(origLen int) int
+		}{
+			{"shorter_than_orig", func(int) int { return 12 }},
+			{"longer_than_orig", func(origLen int) int { return origLen + 10 }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "wallet.key")
+				p0, err := NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
+				require.NoError(t, err)
+				dev0, err := p0.DeviceKey(context.Background())
+				require.NoError(t, err)
+				before, err := os.ReadFile(path)
+				require.NoError(t, err)
+
+				writeErr := errors.New("injected upgrade write error")
+				origWrite := writeWalletFile
+				writeWalletFile = func(f *os.File, b []byte) (int, error) {
+					cut := min(tc.writeLen(len(before)), len(b))
+					n, _ := f.Write(b[:cut])
+					return n, writeErr
+				}
+				t.Cleanup(func() { writeWalletFile = origWrite })
+
+				_, err = NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
+				require.ErrorIs(t, err, writeErr)
+
+				writeWalletFile = origWrite
+				after, err := os.ReadFile(path)
+				require.NoError(t, err)
+				assert.Equal(t, before, after)
+
+				reloaded, err := NewFileProvider(FileProviderConfig{Path: path})
+				require.NoError(t, err)
+				dev1, err := reloaded.DeviceKey(context.Background())
+				require.NoError(t, err)
+				assert.Equal(t, dev0, dev1)
+			})
+		}
+	})
+
 	t.Run("index_range_validated_at_creation", func(t *testing.T) {
 		for _, badIdx := range []uint32{1 << 31, 1<<32 - 1} {
 			for name, cfg := range map[string]FileProviderConfig{

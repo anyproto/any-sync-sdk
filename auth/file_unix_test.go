@@ -3,9 +3,12 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -275,6 +278,8 @@ func TestFileProvider_UpgradeDirectWriteProperties(t *testing.T) {
 			wPath := filepath.Join(t.TempDir(), "wallet.key")
 			_, err = NewFileProvider(FileProviderConfig{Path: wPath, AccountSeed: seed})
 			require.NoError(t, err)
+			wBefore, err := os.ReadFile(wPath)
+			require.NoError(t, err)
 			require.NoError(t, os.Chmod(wPath, mode))
 
 			origWrite := writeWalletFile
@@ -282,7 +287,7 @@ func TestFileProvider_UpgradeDirectWriteProperties(t *testing.T) {
 				info, statErr := f.Stat()
 				require.NoError(t, statErr)
 				assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "mode=%04o", mode)
-				assert.Zero(t, info.Size(), "mode=%04o", mode)
+				assert.Equal(t, int64(len(wBefore)), info.Size(), "mode=%04o", mode)
 				assert.Contains(t, string(b), m)
 				return f.Write(b)
 			}
@@ -358,28 +363,96 @@ func TestFileProvider_UpgradeDirectWriteProperties(t *testing.T) {
 		}
 	})
 
-	t.Run("torn_upgrade_returns_error_and_leaves_parse_error_until_removed", func(t *testing.T) {
+	t.Run("failed_upgrade_under_rlimit_restores_seed_wallet_in_place", func(t *testing.T) {
 		m, err := GenerateMnemonic()
 		require.NoError(t, err)
 		_, raw, err := DeriveAccount(m, DefaultAccountIndex)
 		require.NoError(t, err)
 		seed := raw[:ed25519.SeedSize]
 
-		path := filepath.Join(t.TempDir(), "wallet.key")
-		_, err = NewFileProvider(FileProviderConfig{Path: path, AccountSeed: seed})
-		require.NoError(t, err)
+		forms := map[string]func([]byte) []byte{
+			"sdk": func(b []byte) []byte { return b },
+			"compact": func(b []byte) []byte {
+				var out bytes.Buffer
+				require.NoError(t, json.Compact(&out, b))
+				return out.Bytes()
+			},
+			"crlf": func(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\n"), []byte("\r\n")) },
+		}
 
-		var upErr error
-		withFSizeLimit(t, 40, func() {
-			_, upErr = NewFileProvider(FileProviderConfig{Path: path, Mnemonic: m, Index: DefaultAccountIndex})
-		})
-		require.Error(t, upErr)
+		for form, format := range forms {
+			for _, pass := range []string{"", "pk"} {
+				if pass != "" && form != "sdk" {
+					continue
+				}
+				for _, link := range []string{"direct", "symlink", "hardlink"} {
+					t.Run(fmt.Sprintf("%s/pass=%v/%s", form, pass != "", link), func(t *testing.T) {
+						dir := t.TempDir()
+						path := filepath.Join(dir, "wallet.key")
+						p0, err := NewFileProvider(FileProviderConfig{Path: path, Passkey: pass, AccountSeed: seed})
+						require.NoError(t, err)
+						dev0, err := p0.DeviceKey(ctx)
+						require.NoError(t, err)
+						orig, err := os.ReadFile(path)
+						require.NoError(t, err)
+						orig = format(orig)
+						require.NoError(t, os.WriteFile(path, orig, 0o600))
 
-		_, nextErr := NewFileProvider(FileProviderConfig{Path: path})
-		require.Error(t, nextErr)
-		assert.Contains(t, nextErr.Error(), "parse wallet:")
-		assert.NotErrorIs(t, nextErr, ErrInvalidMnemonic)
-		assert.NotErrorIs(t, nextErr, ErrWrongPasskey)
+						other := filepath.Join(t.TempDir(), "real.key")
+						switch link {
+						case "symlink":
+							require.NoError(t, os.Rename(path, other))
+							require.NoError(t, os.Symlink(other, path))
+						case "hardlink":
+							require.NoError(t, os.Link(path, other))
+						}
+
+						cutoffs := []uint64{0, 1, 40, 100, 200}
+						if len(orig) > 1 {
+							cutoffs = append(cutoffs, uint64(len(orig)-1), uint64(len(orig)), uint64(len(orig)+15))
+						}
+						for _, limit := range cutoffs {
+							var upErr error
+							withFSizeLimit(t, limit, func() {
+								_, upErr = NewFileProvider(FileProviderConfig{
+									Path:     path,
+									Passkey:  pass,
+									Mnemonic: m,
+									Index:    DefaultAccountIndex,
+								})
+							})
+							require.Error(t, upErr, "limit=%d", limit)
+							after, readErr := os.ReadFile(path)
+							require.NoError(t, readErr, "limit=%d", limit)
+							assert.Equal(t, orig, after, "failed upgrade at limit=%d must restore prior wallet bytes", limit)
+							reloaded, openErr := NewFileProvider(FileProviderConfig{Path: path, Passkey: pass})
+							require.NoError(t, openErr, "limit=%d", limit)
+							devAfter, devErr := reloaded.DeviceKey(ctx)
+							require.NoError(t, devErr)
+							assert.Equal(t, dev0, devAfter, "limit=%d", limit)
+						}
+
+						// Once the limit is lifted, upgrading succeeds with the original device key.
+						upgraded, err := NewFileProvider(FileProviderConfig{
+							Path:     path,
+							Passkey:  pass,
+							Mnemonic: m,
+							Index:    DefaultAccountIndex,
+						})
+						require.NoError(t, err)
+						assert.Equal(t, m, upgraded.Mnemonic())
+						devUp, err := upgraded.DeviceKey(ctx)
+						require.NoError(t, err)
+						assert.Equal(t, dev0, devUp)
+						if link == "symlink" {
+							li, lerr := os.Lstat(path)
+							require.NoError(t, lerr)
+							assert.NotZero(t, li.Mode()&os.ModeSymlink)
+						}
+					})
+				}
+			}
+		}
 	})
 }
 
